@@ -309,6 +309,10 @@ pub(crate) struct Analysis {
     /// see [`ty_python_semantic::AnalysisSettings::checked_operator_operands`]
     pub(crate) checked_operator_operands: Option<bool>,
 
+    pub(crate) lexical_return_callable_typevars: Option<bool>,
+
+    pub(crate) lexical_return_callable_typevars_in_typeshed: Option<bool>,
+
     pub(crate) overlapping_condition_exempt_types: Option<Vec<String>>,
 
     pub(crate) overlapping_condition_assume_truthy_instances: Option<bool>,
