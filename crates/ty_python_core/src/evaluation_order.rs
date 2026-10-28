@@ -286,7 +286,8 @@ fn for_each_certain_child<'a>(expression: &'a Expr, f: &mut impl FnMut(&'a Expr)
         | Expr::IpyEscapeCommand(_)
         | Expr::CallableType(_)
         | Expr::ProtocolType(_)
-        | Expr::ProtocolMethod(_) => {}
+        | Expr::ProtocolMethod(_)
+        | Expr::PredicateElse(_) => {}
     }
 }
 

@@ -29,6 +29,36 @@ a predicate cannot be negated. `-> x is not str` would narrow to everything but
 an error. write `-> x is str` and negate the call instead (`if not is_str(x):`),
 or [assert](#asserting-a-type) with `asserts x is not str`
 
+## narrowing each outcome on its own
+
+`x is T` narrows to `T` where the call returns `True` and away from `T` where
+it returns `False`. when the two outcomes say different things, `else` writes
+what `False` means:
+
+```by
+def check(x: int | str | bytes) -> x is int | str else x is not int:
+    return isinstance(x, int) or (isinstance(x, str) and len(x) > 0)
+
+def maybe(x: int | str) -> x is int else False:
+    return isinstance(x, int) and x > 0
+```
+
+`True` from `check` means `x` is an `int` or a `str`, and `False` only that it
+is not an `int`. `else False` says a `False` result means nothing. `x is T` alone
+is `x is T else x is not T`. the `else` side has to name the same place as the
+predicate, or it is `invalid-type-form`
+
+what the `else` side rules out has to be among what the predicate narrows to.
+`x is int else x is not str` is `invalid-type-form`: a `str` would make the call
+neither true nor false
+
+python has no spelling for `else x is not U`. the nearest one for `else False` is
+`TypeGuard[T]`, which only ever narrows the first parameter, and narrows it to `T`
+itself rather than to what it already was and `T` together: a `TypeGuard[int]`
+narrows an `int | str` argument to `int`, and an `object` one to `int`, where
+`x is int else False` narrows a `bool` argument to `bool`. so both lower to
+`-> bool`, and a python tool reading the output sees no narrowing
+
 ## naming the parameter
 
 `TypeIs` always narrows a function's first parameter. the name says which

@@ -136,6 +136,17 @@ impl<'db> Type<'db> {
                     signature.return_ty
                 };
 
+                // basedpython: a guard on the exception, `-> value is KeyError`, says what the
+                // exit method swallows in place of its return type
+                if let Some(swallows) =
+                    crate::types::exceptions::exit_guard_may_swallow(db, &env, signature)
+                {
+                    if swallows {
+                        return true;
+                    }
+                    continue;
+                }
+
                 if return_type.is_equivalent_to(db, &env, KnownClass::Bool.to_instance(db, &env))
                     || return_type.is_equivalent_to(db, &env, Type::bool_literal(true))
                 {

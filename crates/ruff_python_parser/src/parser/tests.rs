@@ -5,8 +5,8 @@ use ruff_python_ast::helpers::{
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::visitor::{Visitor, walk_body, walk_expr};
 use ruff_python_ast::{
-    CastKind, Expr, InterpolatedStringElement, IpyEscapeKind, ModModule, Number, Operator, Pattern,
-    Stmt, StmtFunctionDef, TypeParam, UnaryOp, is_destructure_binder,
+    self as ast, CastKind, Expr, InterpolatedStringElement, IpyEscapeKind, ModModule, Number,
+    Operator, Pattern, Stmt, StmtFunctionDef, TypeParam, UnaryOp, is_destructure_binder,
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -3651,6 +3651,208 @@ fn basedpython_raises_clause_parses() {
         raises,
         [true, true, true, true, true, false, true, true],
         "every `raises` clause should be recorded, and only those"
+    );
+}
+
+#[test]
+fn basedpython_raises_clause_follows_an_optional_return() {
+    // `bool? raises E` is an optional return with a clause, not the result type
+    // `bool ? raises` with a stray `E` after it
+    let parsed = parse_basedpython_module("def f() -> bool? raises TypeError: ...\n");
+    let Stmt::FunctionDef(function) = &parsed.syntax().body[0] else {
+        panic!("expected a function definition");
+    };
+    assert!(function.raises.is_some(), "the clause should be recorded");
+    assert!(
+        matches!(
+            function.returns.as_deref(),
+            Some(Expr::UnaryOp(unary)) if unary.op == UnaryOp::Optional
+        ),
+        "the return type should be the optional `bool?`"
+    );
+}
+
+#[test]
+fn basedpython_callable_type_raises_clause_parses() {
+    let source = "a: (int) -> str raises ValueError\n\
+                  b: (int) -> str raises (ValueError | KeyError)\n\
+                  c: (int) -> str raises ValueError | None\n\
+                  d: (int) -> str\n\
+                  def f() -> ((int) -> str raises ValueError): ...\n\
+                  def g() -> ((int) -> str) raises ValueError: ...\n";
+    let parsed = parse_basedpython_module(source);
+
+    let callable = |annotation: &Expr| -> ruff_python_ast::ExprCallableType {
+        match annotation {
+            Expr::CallableType(callable) => callable.clone(),
+            Expr::BinOp(union) => match union.left.as_ref() {
+                Expr::CallableType(callable) => callable.clone(),
+                other => panic!("expected a callable type, found {other:?}"),
+            },
+            other => panic!("expected a callable type, found {other:?}"),
+        }
+    };
+    let clauses: Vec<Option<&str>> = parsed
+        .syntax()
+        .body
+        .iter()
+        .map(|stmt| {
+            let annotation = match stmt {
+                Stmt::AnnAssign(assign) => assign.annotation.as_ref(),
+                Stmt::FunctionDef(function) => function.returns.as_deref().unwrap(),
+                other => panic!("unexpected statement {other:?}"),
+            };
+            callable(annotation)
+                .raises()
+                .map(|raises| &source[raises.range()])
+        })
+        .collect();
+
+    // the clause stops before `|`, so `c` is a union of a callable and `None`, and
+    // the parentheses say whether a clause after a callable return type is the
+    // callable's or the `def`'s
+    assert_eq!(
+        clauses,
+        [
+            Some("ValueError"),
+            Some("ValueError | KeyError"),
+            Some("ValueError"),
+            None,
+            Some("ValueError"),
+            None,
+        ]
+    );
+    let def_clauses: Vec<bool> = parsed.syntax().body[4..]
+        .iter()
+        .map(|stmt| match stmt {
+            Stmt::FunctionDef(function) => function.raises.is_some(),
+            other => panic!("unexpected statement {other:?}"),
+        })
+        .collect();
+    assert_eq!(def_clauses, [false, true]);
+}
+
+#[test]
+fn basedpython_predicate_else_parses() {
+    let source = "def f(x: object) -> x is int else x is not bool: ...\n\
+                  def g(x: object) -> x is int else False: ...\n\
+                  def h(x: object) -> x is int else x is not bool raises KeyError: ...\n";
+    let parsed = parse_basedpython_module(source);
+    let shapes: Vec<(&str, &str, bool)> = parsed
+        .syntax()
+        .body
+        .iter()
+        .map(|stmt| {
+            let Stmt::FunctionDef(function) = stmt else {
+                panic!("expected a function definition");
+            };
+            let Some(Expr::PredicateElse(predicate)) = function.returns.as_deref() else {
+                panic!("expected a narrowing predicate with `else`");
+            };
+            (
+                &source[predicate.when_true.range()],
+                &source[predicate.when_false.range()],
+                function.raises.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            ("x is int", "x is not bool", false),
+            ("x is int", "False", false),
+            ("x is int", "x is not bool", true),
+        ]
+    );
+}
+
+#[test]
+fn basedpython_predicate_else_is_basedpython_only() {
+    let has_error = match parse(
+        "def f(x: object) -> x is int else False: ...\n",
+        ParseOptions::from(Mode::Module),
+    ) {
+        Ok(parsed) => !parsed.errors().is_empty(),
+        Err(_) => true,
+    };
+    assert!(
+        has_error,
+        "a narrowing predicate with `else` should be a .py syntax error"
+    );
+}
+
+#[test]
+fn basedpython_predicate_else_is_not_parsed_in_python() {
+    // python's own recovery reads the `else` as where the `:` was expected, so the return
+    // annotation is the comparison alone
+    let parsed = parse_unchecked(
+        "def f(x: object) -> x is int else False: ...\n",
+        ParseOptions::from(Mode::Module),
+    );
+    let Some(Stmt::FunctionDef(function)) = parsed
+        .syntax()
+        .as_module()
+        .and_then(|module| module.body.first())
+    else {
+        panic!("expected a function definition");
+    };
+    assert!(
+        matches!(function.returns.as_deref(), Some(Expr::Compare(_))),
+        "the return annotation should stop before `else`, found {:?}",
+        function.returns
+    );
+}
+
+#[test]
+fn basedpython_raises_clause_after_a_callable_return_needs_parentheses() {
+    for source in [
+        "def f() -> () -> None raises KeyError: ...\n",
+        "x: (int) -> () -> None raises KeyError\n",
+        "def f() -> None | () -> None raises KeyError: ...\n",
+        "def f(x: object) -> x is () -> None raises KeyError: ...\n",
+    ] {
+        let parsed = parse_basedpython_module_with_errors(source);
+        assert!(
+            parsed.errors().iter().any(|error| error
+                .error
+                .to_string()
+                .contains("a `raises` clause after a callable return type is ambiguous")),
+            "`{source}` should ask for parentheses, found {:?}",
+            parsed.errors()
+        );
+    }
+}
+
+#[test]
+fn basedpython_raises_clause_inside_parentheses_is_not_ambiguous() {
+    for source in [
+        "def f() -> None | (() -> None raises KeyError): ...\n",
+        "def f() -> (None | () -> None) raises KeyError: ...\n",
+        "def f() -> list[() -> None raises KeyError]: ...\n",
+    ] {
+        parse_basedpython_module(source);
+    }
+}
+
+#[test]
+fn basedpython_callable_raises_clause_takes_not() {
+    let parsed = parse_basedpython_module("x: () -> int raises not TypeError\n");
+    let Some(Stmt::AnnAssign(assign)) = parsed.syntax().body.first() else {
+        panic!("expected an annotated assignment");
+    };
+    let Expr::CallableType(callable) = assign.annotation.as_ref() else {
+        panic!("expected a callable type");
+    };
+    assert!(
+        matches!(
+            callable.raises(),
+            Some(Expr::UnaryOp(ast::ExprUnaryOp {
+                op: UnaryOp::Not,
+                ..
+            }))
+        ),
+        "expected `raises not TypeError`, found {:?}",
+        callable.raises()
     );
 }
 

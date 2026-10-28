@@ -3552,14 +3552,14 @@ impl Parameter {
     }
 }
 
-/// basedpython: the extra shape a callable type's parameter list can carry
-/// beyond the parameter types themselves — where the `/` and bare `*` separators
-/// fell, which parameters were declared a borrow, and the type-parameter list of a
-/// generic callable type.
+/// basedpython: the extra shape a callable type can carry beyond its parameter
+/// and return types — where the `/` and bare `*` separators fell, which
+/// parameters were declared a borrow, the type-parameter list of a generic
+/// callable type, and the exceptions it raises.
 ///
 /// Boxed behind an `Option` on [`ExprCallableType`](crate::ExprCallableType): an
-/// ordinary `(int, str) -> bool` has none of it, and paying four words for it on
-/// every callable type would widen `Expr` itself.
+/// ordinary `(int, str) -> bool` has none of it, and paying for it on every
+/// callable type would widen `Expr` itself.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "get-size", derive(get_size2::GetSize))]
 pub struct CallableParameterShape {
@@ -3575,6 +3575,13 @@ pub struct CallableParameterShape {
     /// `[T](x: T) -> T`, which each call of a value of the type picks anew. only a
     /// callable type carries one; a tuple read as a parameter list never does
     pub type_params: Option<Box<crate::TypeParams>>,
+    /// the `raises` clause of `(int) -> str raises ValueError`, read like a
+    /// function's. Only a callable type has one; a tuple read as a parameter list
+    /// never does.
+    ///
+    /// The generated traversals skip this box, so every visitor of a callable
+    /// type visits the clause itself, after `returns`
+    pub raises: Option<Expr>,
 }
 
 impl CallableParameterShape {
@@ -3584,6 +3591,7 @@ impl CallableParameterShape {
             && self.star.is_none()
             && self.borrows.is_empty()
             && self.type_params.is_none()
+            && self.raises.is_none()
     }
 
     /// the shape to store on a node, or `None` when the list carries none of it
@@ -3632,6 +3640,13 @@ impl crate::ExprCallableType {
         self.callable_shape
             .as_ref()
             .and_then(|shape| shape.type_params.as_deref())
+    }
+
+    /// basedpython: the `raises` clause of `(int) -> str raises ValueError`
+    pub fn raises(&self) -> Option<&Expr> {
+        self.callable_shape
+            .as_ref()
+            .and_then(|shape| shape.raises.as_ref())
     }
 
     /// basedpython: whether `typing.Callable` cannot spell this signature, which is then written

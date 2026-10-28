@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from types import TracebackType
 from typing import Generic, ParamSpec, Protocol, TypeAlias, TypeVar, runtime_checkable, type_check_only
 from typing_extensions import Self, deprecated
+from ty_extensions import Yield
 
 __all__ = [
     "aclosing",
@@ -90,15 +91,15 @@ class _GeneratorContextManagerBase[out G: Generator[dynamic, dynamic, dynamic] |
     args: (*: dynamic)
     kwds: dict[str, dynamic]
 
-class _GeneratorContextManager[out Element, in Send = None, out Return = None](_GeneratorContextManagerBase[Generator[Element, Send, Return]], AbstractContextManager[Element, bool | None], ContextDecorator):
+class _GeneratorContextManager[out Element, in Send = None, out Return = None, out Raised: BaseException = dynamic, out MaySuppressed: BaseException = dynamic, in Suppressed: MaySuppressed = dynamic](_GeneratorContextManagerBase[Generator[Element, Send, Return]], AbstractContextManager[Element, bool | None], ContextDecorator):
     """Helper for @contextmanager decorator."""
 
-    override def __enter__(self) -> Element
+    override def __enter__(self) -> Element raises Raised
     override def __exit__(
         self, typ: type[BaseException]?, value: BaseException?, traceback: TracebackType?
-    ) -> bool?
+    ) -> value is MaySuppressed else value is not Suppressed raises Raised
 
-def contextmanager[Parameters: (*: *, **: *), Element](func: (**Parameters) -> Generator[Element, None, object]) -> (**Parameters) -> _GeneratorContextManager[Element]:
+def contextmanager[Parameters: (*: *, **: *), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> Generator[Element, None, object] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _GeneratorContextManager[Element, None, None, Raised, MaySuppressed, Suppressed]:
     """@contextmanager decorator.
 
     Typical usage:
@@ -128,7 +129,7 @@ def contextmanager[Parameters: (*: *, **: *), Element](func: (**Parameters) -> G
 @deprecated(
     "Annotating the return type as `-> Iterator[Foo]` with `@contextmanager` is deprecated. Use `-> Generator[Foo]` instead."
 )
-def contextmanager[Parameters: (*: *, **: *), Element](func: (**Parameters) -> Iterator[Element]) -> (**Parameters) -> _GeneratorContextManager[Element]
+def contextmanager[Parameters: (*: *, **: *), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> Iterator[Element] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _GeneratorContextManager[Element, None, None, Raised, MaySuppressed, Suppressed]
 
 
 class AsyncContextDecorator:
@@ -139,15 +140,15 @@ class AsyncContextDecorator:
 
     def __call__[AF: (...) -> Awaitable[dynamic]](self, func: AF) -> AF
 
-class _AsyncGeneratorContextManager[out Element, in Send = None](_GeneratorContextManagerBase[AsyncGenerator[Element, Send]], AbstractAsyncContextManager[Element, bool | None], AsyncContextDecorator):
+class _AsyncGeneratorContextManager[out Element, in Send = None, out Raised: BaseException = dynamic, out MaySuppressed: BaseException = dynamic, in Suppressed: MaySuppressed = dynamic](_GeneratorContextManagerBase[AsyncGenerator[Element, Send]], AbstractAsyncContextManager[Element, bool | None], AsyncContextDecorator):
     """Helper for @asynccontextmanager decorator."""
 
-    override async def __aenter__(self) -> Element
+    override async def __aenter__(self) -> Element raises Raised
     override async def __aexit__(
         self, typ: type[BaseException]?, value: BaseException?, traceback: TracebackType?
-    ) -> bool?
+    ) -> value is MaySuppressed else value is not Suppressed raises Raised
 
-def asynccontextmanager[Parameters: (*: *, **: *), Element](func: (**Parameters) -> AsyncGenerator[Element]) -> (**Parameters) -> _AsyncGeneratorContextManager[Element]:
+def asynccontextmanager[Parameters: (*: *, **: *), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> AsyncGenerator[Element] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _AsyncGeneratorContextManager[Element, None, Raised, MaySuppressed, Suppressed]:
     """@asynccontextmanager decorator.
 
     Typical usage:
@@ -178,7 +179,7 @@ def asynccontextmanager[Parameters: (*: *, **: *), Element](func: (**Parameters)
     "Annotating the return type as `-> AsyncIterator[Foo]` with `@asynccontextmanager` is deprecated. "
     "Use `-> AsyncGenerator[Foo]` instead."
 )
-def asynccontextmanager[Parameters: (*: *, **: *), Element](func: (**Parameters) -> AsyncIterator[Element]) -> (**Parameters) -> _AsyncGeneratorContextManager[Element]
+def asynccontextmanager[Parameters: (*: *, **: *), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> AsyncIterator[Element] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _AsyncGeneratorContextManager[Element, None, Raised, MaySuppressed, Suppressed]
 
 @type_check_only
 private protocol SupportsClose:
@@ -235,7 +236,7 @@ class aclosing[in out SupportsAcloseT: SupportsAclose](AbstractAsyncContextManag
     override async def __aenter__(self) -> SupportsAcloseT
     override async def __aexit__(self, *exc_info: Unused) -> None
 
-class suppress(AbstractContextManager[None, bool]):
+class suppress[out MaySuppressed: BaseException = dynamic, in Suppressed: MaySuppressed = MaySuppressed](AbstractContextManager[None, bool]):
     """Context manager to suppress specified exceptions
 
     After the exception is suppressed, execution proceeds with the next
@@ -246,11 +247,13 @@ class suppress(AbstractContextManager[None, bool]):
          # Execution still resumes here if the file was already removed
     """
 
+    def __new__[Given: BaseException](cls, *exceptions: type[final Given]) -> suppress[Given, Given]
+    def __new__[Given: BaseException](cls, *exceptions: type[Given]) -> suppress[Given, Never]
     init(self, *exceptions: type[BaseException])
     override def __enter__(self)
     override def __exit__(
         self, exctype: type[BaseException]?, excinst: BaseException?, exctb: TracebackType?
-    ) -> bool
+    ) -> excinst is MaySuppressed else excinst is not Suppressed
 
 # This is trying to describe what is needed for (most?) uses
 # of `redirect_stdout` and `redirect_stderr`.

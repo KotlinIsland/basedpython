@@ -51,7 +51,7 @@ use ty_python_semantic::types::{
     is_valid_annotation_target,
 };
 use ty_python_semantic::{
-    HasType, ParametrizeMark, SemanticModel, parametrize_mark, with_display_for_file,
+    HasDefinition, HasType, ParametrizeMark, SemanticModel, parametrize_mark, with_display_for_file,
 };
 
 #[derive(Debug, Clone)]
@@ -2464,14 +2464,17 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
     /// annotation, before the `:` — so accepting it reads as ordinary source.
     fn add_inferred_raises(&mut self, function: &ast::StmtFunctionDef) {
         let env = &self.model.program_environment();
-        if !self.settings.enabled(InlayHintKind::Raises) || function.raises.is_some() {
+        // a `raises` clause is basedpython syntax, so a python file has nowhere to
+        // write what the hint would say
+        if !self.settings.enabled(InlayHintKind::Raises)
+            || !self.is_basedpython()
+            || function.raises.is_some()
+        {
             return;
         }
 
-        let Some(function_type) = function.inferred_type(&self.model) else {
-            return;
-        };
-        let Some(raised) = inferred_raises(self.db, env, function_type) else {
+        let definition = function.definition(&self.model);
+        let Some(raised) = inferred_raises(self.db, env, definition) else {
             return;
         };
 
@@ -2483,7 +2486,7 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
         let tooltip = raise_sites_tooltip(
             self.source,
             &line_index(self.db, self.model.file()),
-            &inferred_raise_sites(self.db, function_type),
+            &inferred_raise_sites(self.db, definition),
             |ty| ty.display(self.db, env).to_string(),
         );
         let context = self.import_context();
@@ -13887,6 +13890,30 @@ Source with applied edits:
 
             def declared() raises TypeError:
                 raise TypeError
+            ",
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            inferred_raises: true,
+            ..InlayHintSettings::none()
+        }));
+    }
+
+    #[test]
+    fn basedpython_inferred_raises_of_a_decorated_generator() {
+        // the hint is the clause written on the function itself, beneath its
+        // decorator, and says what it does with an exception thrown in
+        let mut test = basedpython_inlay_hint_test(
+            "
+            from collections.abc import Generator
+            from contextlib import contextmanager
+
+            @contextmanager
+            def ignore_type_errors() -> Generator[None]:
+                try:
+                    yield
+                except TypeError:
+                    pass
             ",
         );
 

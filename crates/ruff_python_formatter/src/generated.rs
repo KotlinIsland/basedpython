@@ -2238,6 +2238,42 @@ impl<'ast> IntoFormat<PyFormatContext<'ast>> for ast::ExprProtocolMethod {
     }
 }
 
+impl FormatRule<ast::ExprPredicateElse, PyFormatContext<'_>>
+    for crate::expression::expr_predicate_else::FormatExprPredicateElse
+{
+    #[inline]
+    fn fmt(&self, node: &ast::ExprPredicateElse, f: &mut PyFormatter) -> FormatResult<()> {
+        FormatNodeRule::<ast::ExprPredicateElse>::fmt(self, node, f)
+    }
+}
+impl<'ast> AsFormat<PyFormatContext<'ast>> for ast::ExprPredicateElse {
+    type Format<'a> = FormatRefWithRule<
+        'a,
+        ast::ExprPredicateElse,
+        crate::expression::expr_predicate_else::FormatExprPredicateElse,
+        PyFormatContext<'ast>,
+    >;
+    fn format(&self) -> Self::Format<'_> {
+        FormatRefWithRule::new(
+            self,
+            crate::expression::expr_predicate_else::FormatExprPredicateElse::default(),
+        )
+    }
+}
+impl<'ast> IntoFormat<PyFormatContext<'ast>> for ast::ExprPredicateElse {
+    type Format = FormatOwnedWithRule<
+        ast::ExprPredicateElse,
+        crate::expression::expr_predicate_else::FormatExprPredicateElse,
+        PyFormatContext<'ast>,
+    >;
+    fn into_format(self) -> Self::Format {
+        FormatOwnedWithRule::new(
+            self,
+            crate::expression::expr_predicate_else::FormatExprPredicateElse::default(),
+        )
+    }
+}
+
 impl FormatRule<ast::ExprStatement, PyFormatContext<'_>>
     for crate::expression::expr_statement::FormatExprStatement
 {

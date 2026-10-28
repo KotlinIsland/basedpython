@@ -30,8 +30,8 @@ use ty_python_semantic::types::{
     OptionalWrapperAccess, SpecialFormType, Type, UnpackedKwargs, character,
 };
 use ty_python_semantic::{
-    AnonNamedTupleClass, AnonNamedTupleId, Db, HasType, ImplicitReceiverReference, LoweringModel,
-    ProgramEnvironment, ReferencePaths, SemanticModel,
+    AnonNamedTupleClass, AnonNamedTupleId, Db, HasDefinition, HasType, ImplicitReceiverReference,
+    LoweringModel, ProgramEnvironment, ReferencePaths, SemanticModel,
 };
 
 /// How the postfix `^` / `!` operators test the "absent" arm of an operand's
@@ -1284,7 +1284,7 @@ impl TypeInfo for LoweringModel<'_> {
             self.db(),
             &self.program_environment(),
             self.file(),
-            function.inferred_type(self)?,
+            function.definition(self),
         )
     }
 

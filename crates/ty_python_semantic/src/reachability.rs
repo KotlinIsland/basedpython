@@ -199,6 +199,7 @@ use std::rc::Rc;
 
 use crate::types::context_sensitive::case_name_pattern_type;
 use crate::types::creation;
+use crate::types::exceptions;
 use crate::types::function::KnownFunction;
 use crate::types::narrow::pattern_subject_type;
 use crate::types::normal_completion::{body_recovered_call_returns, nested_call_returns};
@@ -239,8 +240,8 @@ use ty_python_core::{
     place::ScopedPlaceId,
     place_table,
     predicate::{
-        CallableAndCallExpr, PatternPredicate, PatternPredicateKind, Predicate, PredicateNode,
-        ScopedPredicateId,
+        CallableAndCallExpr, CheckpointCause, PatternPredicate, PatternPredicateKind, Predicate,
+        PredicateNode, ScopedPredicateId,
     },
     reachability_constraints::{
         InteriorNode, ReachabilityConstraints, ScopedReachabilityConstraintId,
@@ -2815,20 +2816,49 @@ fn reads_own_expression<'db>(
     creation::reads_own(db, env, || creation::expression_reading(db, expression))
 }
 
-/// whether the context manager `expression` may suppress an exception, as the reading of `env`
-/// reads it
+/// whether the context manager `expression` may swallow what `raised` raises in its `with` body,
+/// so the code after the `with` statement may run, as the reading of `env` reads it
 fn context_manager_suppresses_in<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     expression: Expression<'db>,
     evaluation_mode: EvaluationMode,
+    raised: CheckpointCause<'db>,
 ) -> bool {
-    match (reads_own_expression(db, env, expression), evaluation_mode) {
-        (false, EvaluationMode::Sync) => sync_context_manager_suppresses(db, expression),
-        (false, EvaluationMode::Async) => async_context_manager_suppresses(db, expression),
-        (true, EvaluationMode::Sync) => creation_sync_context_manager_suppresses(db, expression),
-        (true, EvaluationMode::Async) => creation_async_context_manager_suppresses(db, expression),
+    let creation = reads_own_expression(db, env, expression);
+    let swallows = match (creation, evaluation_mode) {
+        (false, EvaluationMode::Sync) => sync_context_manager_swallows(db, expression),
+        (false, EvaluationMode::Async) => async_context_manager_swallows(db, expression),
+        (true, EvaluationMode::Sync) => creation_sync_context_manager_swallows(db, expression),
+        (true, EvaluationMode::Async) => creation_async_context_manager_swallows(db, expression),
+    };
+    let swallowed = match swallows {
+        ManagerSwallows::Anything(swallows) => return swallows,
+        ManagerSwallows::Exceptions(swallowed) => swallowed,
+    };
+    if swallowed.is_never() {
+        return false;
     }
+
+    let raised = match raised {
+        CheckpointCause::Anything => return true,
+        CheckpointCause::NameLookup => exceptions::name_lookup_exceptions(db, env),
+        CheckpointCause::Raise(exception) if reads_own_expression(db, env, exception) => {
+            creation_raise_statement_exception(db, exception)
+        }
+        CheckpointCause::Raise(exception) => raise_statement_exception(db, exception),
+    };
+    !raised.is_disjoint_from(db, env, swallowed)
+}
+
+/// What a context manager may swallow of an exception raised in its `with` body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+enum ManagerSwallows<'db> {
+    /// whether it may swallow anything at all, read off its exit method's return type under the
+    /// typing specification's rule
+    Anything(bool),
+    /// basedpython: the exceptions it may swallow, where exceptions are tracked
+    Exceptions(Type<'db>),
 }
 
 /// Cache the whole predicate so repeated reachability walks can reuse one query result
@@ -2836,60 +2866,118 @@ fn context_manager_suppresses_in<'db>(
 /// Separate sync and async queries use the expression directly as their Salsa key.
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _, _| false,
+    cycle_initial = |_, _, _, _| ManagerSwallows::Anything(false),
     heap_size = get_size2::GetSize::get_heap_size
 )]
-fn sync_context_manager_suppresses<'db>(db: &'db dyn Db, expression: Expression<'db>) -> bool {
-    let env = expression_env(db, expression);
-    context_manager_suppresses(db, &env, expression, EvaluationMode::Sync)
-}
-
-#[salsa::tracked(
-    returns(copy),
-    cycle_initial = |_, _, _, _| false,
-    heap_size = get_size2::GetSize::get_heap_size
-)]
-fn async_context_manager_suppresses<'db>(db: &'db dyn Db, expression: Expression<'db>) -> bool {
-    let env = expression_env(db, expression);
-    context_manager_suppresses(db, &env, expression, EvaluationMode::Async)
-}
-
-/// [`sync_context_manager_suppresses`] in the creation reading of the region `expression` is in
-#[salsa::tracked(
-    returns(copy),
-    cycle_initial = |_, _, _, _| false,
-    heap_size = get_size2::GetSize::get_heap_size
-)]
-fn creation_sync_context_manager_suppresses<'db>(
+fn sync_context_manager_swallows<'db>(
     db: &'db dyn Db,
     expression: Expression<'db>,
-) -> bool {
-    let env = creation_expression_env(db, expression);
-    context_manager_suppresses(db, &env, expression, EvaluationMode::Sync)
+) -> ManagerSwallows<'db> {
+    let env = expression_env(db, expression);
+    context_manager_swallows(db, &env, expression, EvaluationMode::Sync)
 }
 
-/// [`async_context_manager_suppresses`] in the creation reading of the region `expression` is in
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _, _| false,
+    cycle_initial = |_, _, _, _| ManagerSwallows::Anything(false),
     heap_size = get_size2::GetSize::get_heap_size
 )]
-fn creation_async_context_manager_suppresses<'db>(
+fn async_context_manager_swallows<'db>(
     db: &'db dyn Db,
     expression: Expression<'db>,
-) -> bool {
-    let env = creation_expression_env(db, expression);
-    context_manager_suppresses(db, &env, expression, EvaluationMode::Async)
+) -> ManagerSwallows<'db> {
+    let env = expression_env(db, expression);
+    context_manager_swallows(db, &env, expression, EvaluationMode::Async)
 }
 
-fn context_manager_suppresses<'db>(
+/// [`sync_context_manager_swallows`] in the creation reading of the region `expression` is in
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _| ManagerSwallows::Anything(false),
+    heap_size = get_size2::GetSize::get_heap_size
+)]
+fn creation_sync_context_manager_swallows<'db>(
+    db: &'db dyn Db,
+    expression: Expression<'db>,
+) -> ManagerSwallows<'db> {
+    let env = creation_expression_env(db, expression);
+    context_manager_swallows(db, &env, expression, EvaluationMode::Sync)
+}
+
+/// [`async_context_manager_swallows`] in the creation reading of the region `expression` is in
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _| ManagerSwallows::Anything(false),
+    heap_size = get_size2::GetSize::get_heap_size
+)]
+fn creation_async_context_manager_swallows<'db>(
+    db: &'db dyn Db,
+    expression: Expression<'db>,
+) -> ManagerSwallows<'db> {
+    let env = creation_expression_env(db, expression);
+    context_manager_swallows(db, &env, expression, EvaluationMode::Async)
+}
+
+fn context_manager_swallows<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     expression: Expression<'db>,
     evaluation_mode: EvaluationMode,
-) -> bool {
-    infer_same_file_expression_type_in(db, env, expression, TypeContext::default())
-        .can_suppress_exceptions(db, env, evaluation_mode)
+) -> ManagerSwallows<'db> {
+    let manager = infer_same_file_expression_type_in(db, env, expression, TypeContext::default());
+    if exceptions::tracks_exceptions(db, expression.file(db)) {
+        ManagerSwallows::Exceptions(exceptions::manager_may_swallow(
+            db,
+            env,
+            manager,
+            evaluation_mode,
+        ))
+    } else {
+        ManagerSwallows::Anything(manager.can_suppress_exceptions(db, env, evaluation_mode))
+    }
+}
+
+/// What the `raise` statement handed `exception` raises.
+///
+/// A `with` statement asks this of every `raise` in its body each time the reachability of the
+/// code after it is read, and the answer can mean looking into the constructors of the class
+/// raised, so it is worked out once. A cycle starts from an exception nothing is known about,
+/// which every manager may swallow: that keeps the code after the `with` reachable until the
+/// answer settles, rather than treating it as unreachable on a guess.
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _| Type::unknown(),
+    heap_size = ruff_memory_usage::heap_size
+)]
+fn raise_statement_exception<'db>(db: &'db dyn Db, exception: Expression<'db>) -> Type<'db> {
+    let env = expression_env(db, exception);
+    raised_by_statement(db, &env, exception)
+}
+
+/// [`raise_statement_exception`] in the creation reading of the region `exception` is in
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _| Type::unknown(),
+    heap_size = ruff_memory_usage::heap_size
+)]
+fn creation_raise_statement_exception<'db>(
+    db: &'db dyn Db,
+    exception: Expression<'db>,
+) -> Type<'db> {
+    let env = creation_expression_env(db, exception);
+    raised_by_statement(db, &env, exception)
+}
+
+fn raised_by_statement<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    exception: Expression<'db>,
+) -> Type<'db> {
+    exceptions::raised_exception(
+        db,
+        env,
+        infer_same_file_expression_type_in(db, env, exception, TypeContext::default()),
+    )
 }
 
 /// the truthiness of the predicate `expression`, as the reading of `env` reads it
@@ -3147,6 +3235,7 @@ fn analyze_predicate<'db>(
         PredicateNode::ContextManagerSuppresses {
             expression,
             is_async,
+            raised,
         } => {
             let Some(env) = reading.types() else {
                 return Truthiness::Ambiguous;
@@ -3156,8 +3245,10 @@ fn analyze_predicate<'db>(
             } else {
                 EvaluationMode::Sync
             };
-            Truthiness::from(context_manager_suppresses_in(db, env, expression, mode))
-                .negate_if(!predicate.is_positive)
+            Truthiness::from(context_manager_suppresses_in(
+                db, env, expression, mode, raised,
+            ))
+            .negate_if(!predicate.is_positive)
         }
         PredicateNode::FinallyNormalPathImpossible {
             scope,

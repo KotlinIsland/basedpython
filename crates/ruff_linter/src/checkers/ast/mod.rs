@@ -1526,10 +1526,13 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 let annotations: Vec<&Expr> = match (guards, returns.as_deref()) {
                     (Some(guards), _) => guards
                         .into_iter()
-                        .filter_map(|guard| match guard.form {
+                        .flat_map(|guard| match guard.form {
                             ReturnGuardForm::AssertsType { ty, .. }
-                            | ReturnGuardForm::Predicate { ty } => Some(ty),
-                            ReturnGuardForm::Asserts { .. } => None,
+                            | ReturnGuardForm::Predicate { ty } => vec![ty],
+                            ReturnGuardForm::PredicateElse { ty, otherwise } => {
+                                std::iter::once(ty).chain(otherwise).collect()
+                            }
+                            ReturnGuardForm::Asserts { .. } => Vec::new(),
                         })
                         .collect(),
                     // a negated predicate, `-> x is not T`, is refused by the checker, and

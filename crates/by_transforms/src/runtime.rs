@@ -646,6 +646,7 @@ fn bind_target(target: &Expr, names: &mut Bindings) {
         | Expr::CallableType(_)
         | Expr::ProtocolType(_)
         | Expr::ProtocolMethod(_)
+        | Expr::PredicateElse(_)
         | Expr::Statement(_) => {}
     }
 }
@@ -958,7 +959,8 @@ impl Walk {
             | Expr::IpyEscapeCommand(_)
             | Expr::CallableType(_)
             | Expr::ProtocolType(_)
-            | Expr::ProtocolMethod(_) => {}
+            | Expr::ProtocolMethod(_)
+            | Expr::PredicateElse(_) => {}
         }
         // the sub-expressions, without the visitor trait's statement recursion: a
         // nested `def` is reached through `stmt`, which knows to open a scope for it

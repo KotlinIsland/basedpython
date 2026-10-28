@@ -173,6 +173,7 @@ pub(crate) fn bit_count(checker: &Checker, call: &ExprCall) {
         | Expr::CallableType(_)
         | Expr::ProtocolType(_)
         | Expr::ProtocolMethod(_)
+        | Expr::PredicateElse(_)
         | Expr::Statement(_) => false,
     };
 

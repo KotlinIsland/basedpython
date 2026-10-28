@@ -97,7 +97,7 @@ use crate::types::repeated_underscore::{
 };
 use crate::types::signatures::{
     CallableSignature, DeferredAssertions, NarrowingGuard, NarrowingGuardKind, Parameters,
-    ReturnCallableTypeVarScope, Signature,
+    ReturnCallableTypeVarScope, Signature, SignatureRaises,
 };
 use crate::types::stub_implementation::{stub_names_self, stub_return_type, stub_signatures};
 use crate::types::variance::{VarianceInferable, VarianceOrigin, VarianceTerm};
@@ -1747,6 +1747,12 @@ impl<'db> OverloadLiteral<'db> {
 
         raw_signature.name_implicitly_narrowed_parameter(self.has_implicit_receiver(db));
 
+        // basedpython: what a call raises is worked out only where a callable type with a
+        // `raises` clause asks — see [`SignatureRaises`]
+        if crate::types::exceptions::tracks_exceptions(db, self.file(db)) {
+            raw_signature.raises = SignatureRaises::Function(self);
+        }
+
         raw_signature
     }
 
@@ -2956,12 +2962,15 @@ impl<'db> UpdatedFunctionSignatures<'db> {
 /// [`specialization_reaches_exception_set`](crate::types::exceptions::specialization_reaches_exception_set)
 /// rules out. Without that, passing a function through a generic call (`reveal_type(f)`) would
 /// hand back a type that differs from `f` by the call's own solution.
-fn compose_applied_specializations<'db>(
+///
+/// `None` when nothing is to be recorded, so the record stays as it was. `reaches` says whether a
+/// specialization can change the exception set at all.
+pub(crate) fn compose_applied_specializations<'db>(
     db: &'db dyn Db,
-    literal: FunctionLiteral<'db>,
     recorded: &[Specialization<'db>],
     type_mapping: &TypeMapping<'_, 'db>,
-) -> Box<[Specialization<'db>]> {
+    reaches: impl FnOnce(Specialization<'db>) -> bool,
+) -> Option<Box<[Specialization<'db>]>> {
     let (TypeMapping::ApplySpecialization(ApplySpecialization::Specialization {
         specialization,
         ..
@@ -2975,17 +2984,11 @@ fn compose_applied_specializations<'db>(
         ..
     }) = type_mapping
     else {
-        return recorded.into();
+        return None;
     };
     let specialization = *specialization;
-    if specialization.substitutes_nothing(db)
-        || !crate::types::exceptions::specialization_reaches_exception_set(
-            db,
-            literal,
-            specialization,
-        )
-    {
-        return recorded.into();
+    if specialization.substitutes_nothing(db) || !reaches(specialization) {
+        return None;
     }
 
     let mut composed: Vec<Specialization<'db>> = recorded
@@ -2998,7 +3001,7 @@ fn compose_applied_specializations<'db>(
     {
         composed.push(specialization);
     }
-    composed.into_boxed_slice()
+    Some(composed.into_boxed_slice())
 }
 
 /// Represents a function type, which might be a non-generic function, or a specialization of a
@@ -3288,10 +3291,17 @@ impl<'db> FunctionType<'db> {
                     updated_implementation_callables,
                     compose_applied_specializations(
                         db,
-                        literal,
                         self.applied_specializations(db),
                         type_mapping,
-                    ),
+                        |specialization| {
+                            crate::types::exceptions::specialization_reaches_exception_set(
+                                db,
+                                literal,
+                                specialization,
+                            )
+                        },
+                    )
+                    .unwrap_or_else(|| self.applied_specializations(db).into()),
                 ),
                 self.descriptor_kind(db),
             )

@@ -175,3 +175,38 @@ class C(A):
     override def __init__(self):
         raise TypeError
 ```
+
+## a generator's override may not swallow more than its base
+
+What a generator does with an exception thrown in is part of its set, and a caller of the base
+method relies on it — a `contextmanager` built from it swallows what it says — so an override may
+swallow no more, and suppress no less:
+
+`managers.byi`:
+
+```byi
+from collections.abc import Generator
+from ty_extensions import Yield
+
+class Base:
+    def items(self) -> Generator[None] raises Yield[Suppresses=KeyError]: ...
+
+class Same(Base):
+    override def items(self) -> Generator[None] raises Yield[Suppresses=KeyError]: ...  # no diagnostic
+
+class SuppressesMore(Base):
+    # error: [override-raise] "`items` can swallow `IndexError` thrown in, which the method it overrides cannot"
+    override def items(self) -> Generator[None] raises Yield[Suppresses=KeyError | IndexError]: ...
+
+class Swallows(Base):
+    # error: [override-raise] "`items` can swallow `BaseException` thrown in, which the method it overrides cannot"
+    override def items(self) -> Generator[None] raises Yield[Suppresses=KeyError, MaySuppress=BaseException]: ...
+
+class Passes(Base):
+    # error: [override-raise] "`items` can let `KeyError` thrown in escape, which the method it overrides suppresses"
+    override def items(self) -> Generator[None] raises Yield: ...
+```
+
+```by
+import managers
+```

@@ -32,29 +32,34 @@
 //! `try` narrows the set: exceptions raised in the `try` body that an `except`
 //! clause catches do not escape, while the handler, `else` and `finally` bodies
 //! contribute their own raises. `except*` is treated as catching nothing, since
-//! what escapes it is a regrouped `ExceptionGroup`.
+//! what escapes it is a regrouped `ExceptionGroup`. A `with` statement raises what
+//! its context managers' enter and exit methods raise, and stops what their exit
+//! methods always swallow, as a guard on the exception in flight says. A generator
+//! says what it does with an exception thrown in at its `yield` with a `Yield`
+//! member of its set (see `ThrownFates`), which `contextmanager` turns into the
+//! guard of the manager it builds.
 //!
-//! Known gaps, deliberate for now: context-manager `__enter__` / `__exit__`,
-//! constructor calls, operators and other implicit dunder dispatch, and a
-//! `finally` block that swallows an in-flight exception by returning. The
-//! `raises` clause also does not participate in callable assignability.
+//! Known gaps, deliberate for now: constructor calls, operators and other
+//! implicit dunder dispatch, and a `finally` block that swallows an in-flight
+//! exception by returning, which only ever over-reports what escapes.
 //!
 //! See `docs/basedpython/features/exceptions.md`.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 use ruff_db::diagnostic::Annotation;
 use ruff_db::parsed::parsed_module;
-use ruff_python_ast::helpers::is_dunder;
+use ruff_python_ast::helpers::{TypeModifier, is_dunder};
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, PySourceType, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::definition::Definition;
 use ty_python_core::scope::{NodeWithScopeKind, ScopeId};
-use ty_python_core::{ProgramFile, semantic_index};
+use ty_python_core::{EvaluationMode, ProgramFile, semantic_index};
 
 use crate::Db;
+use crate::place::builtins_symbol;
 use crate::reified::{method_receiver, reified_class_reads, reified_type_param_names};
 use crate::types::ProgramEnvironment;
 use crate::types::context::InferContext;
@@ -66,11 +71,13 @@ use crate::types::generics::{
     AliasPolicy, ApplySpecialization, Specialization, enclosing_binding_contexts,
 };
 use crate::types::runtime_spelling::RuntimeSpelling;
+use crate::types::signatures::{NarrowingGuardKind, Signature, SignatureRaises};
 use crate::types::typevar::{BindingContext, BoundTypeVarInstance, TypeVarBoundOrConstraints};
 use crate::types::visitor::any_over_type;
 use crate::types::{
-    ClassType, KnownClass, Type, TypeContext, TypeMapping, UnionType, definition_expression_type,
-    infer_scope_types,
+    CallArguments, ClassType, IntersectionBuilder, IntersectionType, KnownClass,
+    MemberLookupPolicy, RestrictedType, Type, TypeContext, TypeMapping, UnionType,
+    definition_expression_type, infer_definition_types, infer_scope_types,
 };
 
 /// One `raise` in a function body whose exception is not handled there.
@@ -99,17 +106,41 @@ pub(crate) enum CallSolution<'db> {
 /// One call in a function body whose exceptions are not fully handled there.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) struct CallEffect<'db> {
-    /// the called function as the call sees it: its type carries whatever
-    /// specializations it went through on the way, as `f[OSError]`,
-    /// `Reader[KeyError].read` and a bound method all do
-    callee: FunctionType<'db>,
+    callee: Callee<'db>,
     /// what the call itself solved the callee's own type parameters to
     solution: Option<CallSolution<'db>>,
-    /// the exception instance types caught by the `except` clauses around the call
-    caught: Box<[Type<'db>]>,
+    /// the `except` clauses and context managers around the call
+    caught: Box<[CatchLevel<'db>]>,
     /// the call expression
     range: TextRange,
 }
+
+/// What a call calls, read for what it raises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+enum Callee<'db> {
+    /// a function as the call sees it: its type carries whatever specializations
+    /// it went through on the way, as `f[OSError]`, `Reader[KeyError].read` and a
+    /// bound method all do
+    Function(FunctionType<'db>),
+    /// any other callable, by what its signature says it raises: a parameter typed
+    /// `() -> None raises KeyError`, or a lambda
+    Signature(SignatureRaises<'db>),
+}
+
+/// One `except` clause, or a context manager, met by an exception on its way out
+/// of the statement that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+enum Catch<'db> {
+    /// stops what it certainly catches
+    Stops(Type<'db>),
+    /// re-raises what it may catch, which so goes on to the statement around this
+    /// one rather than to a later clause of the same `try`
+    Reraises(Type<'db>),
+}
+
+/// The clauses of one `try` statement, or the context managers of one `with`
+/// statement, in the order an exception meets them.
+type CatchLevel<'db> = Box<[Catch<'db>]>;
 
 /// What a function body does that can raise, with its callees left unresolved.
 ///
@@ -123,13 +154,549 @@ pub(crate) struct ExceptionEffects<'db> {
     direct: Box<[RaiseEffect<'db>]>,
     /// calls whose exceptions are not fully caught in this body
     calls: Box<[CallEffect<'db>]>,
+    /// what a generator body does with an exception thrown in at its `yield`s.
+    /// `None` for a body with no `yield`
+    thrown: Option<ThrownEffect<'db>>,
 }
 
 impl ExceptionEffects<'_> {
     /// Whether this body can raise nothing at all, without resolving any callee.
     pub(crate) fn is_empty(&self) -> bool {
-        self.direct.is_empty() && self.calls.is_empty()
+        self.direct.is_empty() && self.calls.is_empty() && self.thrown.is_none()
     }
+}
+
+/// What a generator body does with an exception thrown in at its `yield`s.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+struct ThrownEffect<'db> {
+    /// the fates over every `yield`
+    fates: ThrownFates<'db>,
+    /// the fates at each `yield`, which is where a mismatch with the declared
+    /// fates is reported
+    yields: Box<[YieldFates<'db>]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+struct YieldFates<'db> {
+    fates: ThrownFates<'db>,
+    range: TextRange,
+}
+
+/// What happens to an exception thrown in at a `yield` — the
+/// `Yield[Suppresses=..., MaySuppress=...]` member of an exception set.
+///
+/// A generator can be handed an exception where it is suspended, which is what
+/// `contextlib.contextmanager` does with whatever the body of a `with` statement
+/// raises. Each exception thrown in either escapes the generator as itself or is
+/// swallowed, and over every way the generator can run, an exception is in one of
+/// three positions:
+///
+/// - it never escapes: in [`Self::suppresses`]
+/// - it may escape, or may be swallowed: in [`Self::may_suppress`] alone
+/// - it always escapes: in neither
+///
+/// `may_suppress` always includes `suppresses`, which is what lets `Yield`'s own
+/// variance order two of them: what is suppressed is a promise, so suppressing
+/// more keeps it, and what may be swallowed is a limit, so swallowing less stays
+/// within it. An exception that never escapes counts as one that may be swallowed
+/// even when the generator raises something else in its place, since the handler
+/// that stops it is still a place the generator can carry on from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub(crate) struct ThrownFates<'db> {
+    suppresses: Type<'db>,
+    may_suppress: Type<'db>,
+}
+
+impl<'db> ThrownFates<'db> {
+    /// Everything thrown in escapes: a bare `yield`.
+    fn pass_through() -> Self {
+        Self {
+            suppresses: Type::Never,
+            may_suppress: Type::Never,
+        }
+    }
+
+    /// Anything thrown in may escape or be swallowed, which is all that can be
+    /// said of a context manager whose exit method may suppress, but does not
+    /// say what.
+    fn unknown(db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Self {
+        Self {
+            suppresses: Type::Never,
+            may_suppress: KnownClass::BaseException.to_instance(db, env),
+        }
+    }
+
+    /// The fates where `suppresses` never escapes and `may_suppress`, with
+    /// `suppresses` itself, may be swallowed.
+    fn new(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        suppresses: Type<'db>,
+        may_suppress: Type<'db>,
+    ) -> Self {
+        Self {
+            suppresses,
+            may_suppress: UnionType::from_two_elements(db, env, suppresses, may_suppress),
+        }
+    }
+
+    /// The fates across two places an exception can be thrown in: one never
+    /// escapes only if it never escapes at either.
+    fn join(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>, other: Self) -> Self {
+        Self::new(
+            db,
+            env,
+            IntersectionType::from_elements(db, env, [self.suppresses, other.suppresses]),
+            UnionType::from_two_elements(db, env, self.may_suppress, other.may_suppress),
+        )
+    }
+
+    /// Whether a body with these fates stays within the ones `declared`: it lets
+    /// escape no more than the declaration does, and swallows no more.
+    fn fits(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>, declared: Self) -> bool {
+        self.to_type(db, env)
+            .is_assignable_to(db, env, declared.to_type(db, env))
+    }
+
+    /// The fates as the context manager or generator reading them can rely on:
+    /// what is not known to be suppressed is not, and what is not known to pass
+    /// through may be swallowed.
+    fn materialized(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Self {
+        Self::from_type(db, env, self.to_type(db, env).top_materialization(db, env))
+            .unwrap_or_else(|| Self::unknown(db, env))
+    }
+
+    /// The `Yield[...]` instance these fates are written as in an exception set.
+    fn to_type(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
+        KnownClass::Yield.to_specialized_instance(db, env, &[self.suppresses, self.may_suppress])
+    }
+
+    /// The fates `ty` writes, when it is a `Yield[...]` instance.
+    fn from_type(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) -> Option<Self> {
+        let specialization = ty.known_specialization(db, env, KnownClass::Yield)?;
+        let [suppresses, may_suppress] = specialization.types(db) else {
+            return None;
+        };
+        Some(Self::new(db, env, *suppresses, *may_suppress))
+    }
+}
+
+/// `set` split into the exceptions that can escape on their own and the fates of
+/// what is thrown in, when it says anything about that.
+///
+/// A dynamic member says nothing known about either, so it stays among the
+/// exceptions, where it is never reported, and makes the fates gradual too.
+fn split_fates<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    set: Type<'db>,
+) -> (Type<'db>, Option<ThrownFates<'db>>) {
+    let mut exceptions = Vec::new();
+    let mut fates: Option<ThrownFates<'db>> = None;
+    for element in union_elements(db, set) {
+        let element_fates = match ThrownFates::from_type(db, env, element) {
+            Some(element_fates) => element_fates,
+            None if element.is_dynamic() => {
+                exceptions.push(element);
+                ThrownFates {
+                    suppresses: element,
+                    may_suppress: element,
+                }
+            }
+            None => {
+                exceptions.push(element);
+                continue;
+            }
+        };
+        fates = Some(match fates {
+            Some(fates) => fates.join(db, env, element_fates),
+            None => element_fates,
+        });
+    }
+    (UnionType::from_elements(db, env, exceptions), fates)
+}
+
+/// `set` as a `raises` clause would write it: without a `Yield` member that passes
+/// everything through, since a clause without one says the same, and naming the
+/// class of an exception known to be exactly that class, as `raise ValueError`
+/// raises.
+pub(crate) fn as_written<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    set: Type<'db>,
+) -> Type<'db> {
+    let pass_through = ThrownFates::pass_through().to_type(db, env);
+    UnionType::from_elements(
+        db,
+        env,
+        union_elements(db, set)
+            .into_iter()
+            .filter(|element| *element != pass_through)
+            .map(|element| element.erase_restriction(db)),
+    )
+}
+
+/// `set` with each exception known to be exactly its class widened to that class.
+pub(crate) fn without_exactness<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    set: Type<'db>,
+) -> Type<'db> {
+    UnionType::from_elements(
+        db,
+        env,
+        union_elements(db, set)
+            .into_iter()
+            .map(|element| element.erase_restriction(db)),
+    )
+}
+
+/// Whether `set` writes a `Yield` member.
+fn has_yield_member<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, set: Type<'db>) -> bool {
+    union_elements(db, set)
+        .into_iter()
+        .any(|element| ThrownFates::from_type(db, env, element).is_some())
+}
+
+/// Whether every exception `raised` can raise is one `allowed` allows, and what it
+/// does with an exception thrown in stays within what `allowed` says.
+///
+/// A set with no `Yield` member lets everything thrown in pass through.
+pub(crate) fn set_is_within<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    raised: Type<'db>,
+    allowed: Type<'db>,
+) -> bool {
+    let (raised, raised_fates) = split_fates(db, env, raised);
+    let (allowed, allowed_fates) = split_fates(db, env, allowed);
+    escaping(db, env, raised, &[allowed]).is_none()
+        && raised_fates.unwrap_or_else(ThrownFates::pass_through).fits(
+            db,
+            env,
+            allowed_fates.unwrap_or_else(ThrownFates::pass_through),
+        )
+}
+
+/// `set` without the fates of what is thrown in.
+///
+/// An ordinary call throws nothing in, so a generator's fates never reach its
+/// caller: they are only read where something is thrown in, by `contextmanager`
+/// through the guard of the manager it builds.
+fn without_fates<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, set: Type<'db>) -> Type<'db> {
+    split_fates(db, env, set).0
+}
+
+/// What `manager` does with an exception raised in the body of a `with`
+/// statement it manages.
+///
+/// That is what its exit method's guard on the exception says, when it has one
+/// (see [`exit_guard_fates`]). Otherwise the exit method's return type decides,
+/// under the typing specification's rule: an exit method that can return `True`
+/// may swallow anything, and one that cannot lets everything through. Each member
+/// of a union of managers is read on its own.
+fn manager_fates<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    manager: Type<'db>,
+    mode: EvaluationMode,
+) -> ThrownFates<'db> {
+    if let Some(union) = manager.as_union_like(db) {
+        return union
+            .elements(db)
+            .iter()
+            .map(|&element| manager_fates(db, env, element, mode))
+            .reduce(|fates, element| fates.join(db, env, element))
+            .unwrap_or_else(ThrownFates::pass_through);
+    }
+
+    // nothing is known of what a manager nothing is known about swallows
+    if manager.is_dynamic() {
+        return ThrownFates::unknown(db, env);
+    }
+
+    let exit = if mode.is_async() {
+        "__aexit__"
+    } else {
+        "__exit__"
+    };
+    if let Some(exit) = manager_method(db, env, manager, exit)
+        && let [signature] = exit.signature(db).overloads.as_slice()
+    {
+        if let Some(fates) = exit_guard_fates(db, env, signature, 1) {
+            // a guard written in terms of a type nothing is known about, as a context
+            // manager built from a generator nothing is known about has, is read at its
+            // safe end
+            return fates.materialized(db, env);
+        }
+        // nor of what an exit method returning something nothing is known about does
+        if signature.return_ty.is_dynamic() {
+            return ThrownFates::unknown(db, env);
+        }
+    }
+
+    if manager.can_suppress_exceptions(db, env, mode) {
+        ThrownFates::unknown(db, env)
+    } else {
+        ThrownFates::pass_through()
+    }
+}
+
+/// What `exit`, a context manager's exit method, swallows by its guard on the
+/// exception it is handed.
+///
+/// An exit method swallows the exception in flight exactly when it returns
+/// something true, so a guard on that exception is the whole of what it does with
+/// it: where the call is true is what may be swallowed, and where it is false is
+/// what escapes. `-> value is KeyError` swallows a `KeyError` and nothing else,
+/// and so does `-> type is type[KeyError]`, a guard on the exception's class. A
+/// `TypeGuard`, true on one side only, may swallow what it names. `None` when the
+/// exit method has no guard on the exception.
+///
+/// `signature` is the exit method's, with `receivers` positional parameters ahead
+/// of the exception's class: one for the method itself, none once it is bound.
+fn exit_guard_fates<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    signature: &Signature<'db>,
+    receivers: usize,
+) -> Option<ThrownFates<'db>> {
+    // `__exit__(self, type, value, traceback)`: after the receiver come the
+    // exception's class and then the exception itself
+    let mut parameters = signature.parameters().positional().skip(receivers);
+    let class = parameters.next()?.name()?;
+    let value = parameters.next()?.name()?;
+    let (guard, of_class) = signature.narrowing_guards.iter().find_map(|guard| {
+        if !guard.members.is_empty() {
+            None
+        } else if guard.name == *value {
+            Some((guard, false))
+        } else if guard.name == *class {
+            Some((guard, true))
+        } else {
+            None
+        }
+    })?;
+    // what the true side narrows to may be swallowed, and what the false side rules
+    // out never escapes
+    let (swallowed, ruled_out) = match guard.kind {
+        NarrowingGuardKind::Predicate => match signature.return_ty {
+            Type::TypeIs(type_is) => {
+                let narrowed = type_is.type_argument(db);
+                (Some(narrowed), Some(narrowed))
+            }
+            Type::TypeGuard(type_guard) => (Some(type_guard.return_type(db)), None),
+            _ => return None,
+        },
+        NarrowingGuardKind::PredicateElse { narrowed, excluded } => (Some(narrowed), excluded),
+        NarrowingGuardKind::InferredPredicate { positive, negative } => {
+            (positive, negative.map(|negative| negative.negate(db, env)))
+        }
+        NarrowingGuardKind::Asserts { .. }
+        | NarrowingGuardKind::AssertsType { .. }
+        | NarrowingGuardKind::InferredAssertion { .. } => return None,
+    };
+
+    let everything = KnownClass::BaseException.to_instance(db, env);
+    // the exceptions among `ty`, read as instances when the guard is on the class
+    let exceptions_in = |ty: Type<'db>| {
+        let instances = if of_class {
+            ty.to_instance_approximation(db, env)?
+        } else {
+            ty
+        };
+        Some(
+            IntersectionBuilder::new(db, env)
+                .add_positive(everything)
+                .add_positive(instances)
+                .build(),
+        )
+    };
+    let suppresses = ruled_out.and_then(exceptions_in).unwrap_or(Type::Never);
+    let may_suppress = swallowed.and_then(exceptions_in).unwrap_or(everything);
+    Some(ThrownFates::new(db, env, suppresses, may_suppress))
+}
+
+/// Whether a bound exit method with `signature` may swallow anything at all by its
+/// guard on the exception it is handed, or `None` when it has no such guard.
+///
+/// This is the typing specification's question, which assumes the best of what is
+/// not known: a guard in terms of a type nothing is known about is read as
+/// swallowing nothing, as a context manager built from a python generator is
+/// taken to by the specification.
+pub(crate) fn exit_guard_may_swallow<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    signature: &Signature<'db>,
+) -> Option<bool> {
+    let fates = exit_guard_fates(db, env, signature, 0)?;
+    Some(
+        !fates
+            .may_suppress
+            .bottom_materialization(db, env)
+            .is_never(),
+    )
+}
+
+/// The exceptions `manager` may swallow when its `with` body raises.
+pub(crate) fn manager_may_swallow<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    manager: Type<'db>,
+    mode: EvaluationMode,
+) -> Type<'db> {
+    manager_fates(db, env, manager, mode).may_suppress
+}
+
+/// What looking up a name that may be unbound raises: exactly `NameError`, or
+/// exactly `UnboundLocalError` for a local.
+pub(crate) fn name_lookup_exceptions<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+) -> Type<'db> {
+    UnionType::from_elements(
+        db,
+        env,
+        ["NameError", "UnboundLocalError"].map(|name| {
+            builtins_symbol(db, env, name)
+                .place
+                .ignore_possibly_undefined()
+                .and_then(|class| exact_instance(db, env, class))
+                .unwrap_or_else(|| KnownClass::BaseException.to_instance(db, env))
+        }),
+    )
+}
+
+/// The exception `raise` raises when handed a value of type `raised`.
+///
+/// Raising a class calls it with no arguments, so `raise ValueError` raises a
+/// `ValueError` and nothing else, which is what lets a context manager that
+/// swallows `TypeError` be known not to swallow it. That holds only when the call
+/// itself cannot raise: it has to bind, and its constructor has to be one whose
+/// body is not visible, which raises nothing as far as this analysis is
+/// concerned. Otherwise the constructor may raise anything in its place. A value
+/// raised as it is keeps its type, and anything not an exception is approximated
+/// by `BaseException`.
+pub(crate) fn raised_exception<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    raised: Type<'db>,
+) -> Type<'db> {
+    let anything = || KnownClass::BaseException.to_instance(db, env);
+    if raised.is_class_literal() {
+        return if constructs_without_raising(db, env, raised)
+            && let Some(exact) = exact_instance(db, env, raised)
+        {
+            exact
+        } else {
+            anything()
+        };
+    }
+    if raised.is_assignable_to(db, env, KnownClass::BaseException.to_subclass_of(db, env)) {
+        raised
+            .to_instance_approximation(db, env)
+            .unwrap_or_else(anything)
+    } else if raised.is_assignable_to(db, env, KnownClass::BaseException.to_instance(db, env)) {
+        raised
+    } else {
+        anything()
+    }
+}
+
+/// Whether calling `class` with no arguments binds, and reaches only code that raises
+/// nothing: a metaclass `__call__`, if the metaclass has one of its own, and the class's
+/// `__new__` and `__init__`.
+///
+/// A metaclass `__call__` comes first, and decides whether the constructors run at all, so
+/// `raise C` with one that raises raises that instead of a `C`.
+fn constructs_without_raising<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Type<'db>,
+) -> bool {
+    if class.try_call(db, env, &CallArguments::none()).is_err() {
+        return false;
+    }
+    // `type.__call__` is left out of this lookup: it only runs `__new__` and `__init__`
+    let metaclass_call = class
+        .member_lookup_with_policy(
+            db,
+            env,
+            "__call__",
+            MemberLookupPolicy::NO_INSTANCE_FALLBACK
+                | MemberLookupPolicy::META_CLASS_NO_TYPE_FALLBACK,
+        )
+        .place
+        .ignore_possibly_undefined();
+    metaclass_call.is_none_or(|call| raises_nothing(db, env, call))
+        && ["__new__", "__init__"].into_iter().all(|name| {
+            class
+                .member_lookup_with_policy(db, env, name, MemberLookupPolicy::default())
+                .place
+                .ignore_possibly_undefined()
+                .is_some_and(|constructor| raises_nothing(db, env, constructor))
+        })
+}
+
+/// Whether a call to `callable`, a function or a method bound to its receiver, raises nothing.
+fn raises_nothing<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callable: Type<'db>,
+) -> bool {
+    let function = match callable {
+        Type::FunctionLiteral(function) => function,
+        Type::BoundMethod(method) => match method.function(db) {
+            Some(function) => function,
+            None => return false,
+        },
+        _ => return false,
+    };
+    without_fates(db, env, function_type_raised_exceptions(db, env, function)).is_never()
+}
+
+/// The exact instance of a class literal of an exception class.
+fn exact_instance<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Type<'db>,
+) -> Option<Type<'db>> {
+    if !class.is_class_literal()
+        || !class.is_assignable_to(db, env, KnownClass::BaseException.to_subclass_of(db, env))
+    {
+        return None;
+    }
+    let instance = class.to_instance_approximation(db, env)?;
+    Some(RestrictedType::from_type_expression(
+        db,
+        env,
+        TypeModifier::Final,
+        instance,
+    ))
+}
+
+/// `manager`'s method `name`, bound to it, when it is a function.
+fn manager_method<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    manager: Type<'db>,
+    name: &str,
+) -> Option<FunctionType<'db>> {
+    match manager
+        .member_lookup_with_policy(db, env, name, MemberLookupPolicy::NO_INSTANCE_FALLBACK)
+        .place
+        .ignore_possibly_undefined()?
+    {
+        Type::BoundMethod(method) => method.function(db),
+        Type::FunctionLiteral(function) => Some(function),
+        _ => None,
+    }
+}
+
+/// Whether the exceptions raised in `file` are tracked: always in basedpython, and in
+/// python when `python-exception-tracking` asks for it.
+pub(crate) fn tracks_exceptions(db: &dyn Db, file: ruff_db::files::File) -> bool {
+    file.source_type(db).is_basedpython() || db.python_exception_tracking(file)
 }
 
 /// The exceptions a call to `overload` can raise: its declared `raises` clause
@@ -179,7 +746,7 @@ fn function_type_raised_exceptions<'db>(
 /// occurrence of its callee's type parameters, so a solution is keyed on that, while the
 /// callee's set is written in the source-level one. `f(KeyError())` inside
 /// `def f[T](e: T)` solves the fresh `T` to `KeyError`, and that is the `T` of `f`'s clause.
-fn substitute_solution<'db>(
+pub(crate) fn substitute_solution<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
@@ -226,10 +793,31 @@ pub(crate) fn specialization_reaches_exception_set<'db>(
             .any(|overload| declares_raises(db, overload)),
         PySourceType::Python | PySourceType::Stub | PySourceType::Ipynb => false,
     };
-    if !has_exception_set {
-        return false;
-    }
+    has_exception_set && substitutes_a_visible_parameter(db, overload, specialization)
+}
 
+/// [`specialization_reaches_exception_set`] for one overload, as a signature carrying that
+/// overload's set is specialized.
+pub(crate) fn specialization_reaches_overload<'db>(
+    db: &'db dyn Db,
+    overload: OverloadLiteral<'db>,
+    specialization: Specialization<'db>,
+) -> bool {
+    let has_exception_set = match overload.file(db).source_type(db) {
+        PySourceType::BasedPython => true,
+        PySourceType::BasedPythonStub => declares_raises(db, overload),
+        PySourceType::Python | PySourceType::Stub | PySourceType::Ipynb => false,
+    };
+    has_exception_set && substitutes_a_visible_parameter(db, overload, specialization)
+}
+
+/// Whether `specialization` substitutes a type parameter that `overload`'s body can see, and so
+/// that its exception set can name.
+fn substitutes_a_visible_parameter<'db>(
+    db: &'db dyn Db,
+    overload: OverloadLiteral<'db>,
+    specialization: Specialization<'db>,
+) -> bool {
     let Some(substituted) = specialization
         .generic_context(db)
         .variables(db)
@@ -280,11 +868,24 @@ pub(crate) fn declared_exceptions<'db>(
         return Some(Type::unknown());
     }
 
-    Some(definition_expression_type(
-        db,
-        overload.definition(db),
-        raises,
-    ))
+    let declared = definition_expression_type(db, overload.definition(db), raises);
+    // a generator whose clause has no `Yield` member lets everything thrown in pass
+    // through, which its set then says outright, so that it compares with another
+    // set's `Yield` member as what it is
+    let env = &ProgramEnvironment::from_file(overload.program_file(db));
+    let is_generator = overload
+        .body_scope(db)
+        .file_scope_id(db)
+        .is_generator_function(semantic_index(db, overload.program_file(db)));
+    if is_generator && split_fates(db, env, declared).1.is_none() {
+        return Some(UnionType::from_two_elements(
+            db,
+            env,
+            declared,
+            ThrownFates::pass_through().to_type(db, env),
+        ));
+    }
+    Some(declared)
 }
 
 /// The exceptions `overload`'s body can raise, ignoring any declared clause.
@@ -312,16 +913,23 @@ pub(crate) fn inferred_exceptions<'db>(
     let env = &ProgramEnvironment::from_file(overload.program_file(db));
     let body_scope = overload.body_scope(db);
     let visible = visible_binding_contexts(db, overload.program_file(db), body_scope);
-    resolve_effects(
+    let effects = body_exception_effects(db, overload);
+    let raised = resolve_effects(
         db,
         env,
-        body_exception_effects(db, overload),
+        effects,
         &CallSite {
             body_scope,
             visible: &visible,
             resolves_recursion: true,
         },
-    )
+    );
+    match &effects.thrown {
+        Some(thrown) => {
+            UnionType::from_two_elements(db, env, raised, thrown.fates.to_type(db, env))
+        }
+        None => raised,
+    }
 }
 
 /// each place in `overload`'s body that something escapes from — a `raise`, an `assert`, or a
@@ -359,7 +967,7 @@ pub(crate) fn body_exception_effects<'db>(
 ) -> ExceptionEffects<'db> {
     let env = &ProgramEnvironment::from_file(overload.program_file(db));
     let file = overload.file(db);
-    if !file.source_type(db).is_basedpython() {
+    if !tracks_exceptions(db, file) {
         return ExceptionEffects::default();
     }
     let module = parsed_module(db, overload.python_file(db)).load(db);
@@ -369,7 +977,7 @@ pub(crate) fn body_exception_effects<'db>(
     collect_exception_effects(
         db,
         env,
-        &node.body,
+        |collector| collector.visit_body(&node.body),
         |expr| inference.expression_type(expr),
         |call| inference.call_solution(call),
     )
@@ -421,7 +1029,28 @@ fn resolve_effects<'db>(
 
 /// Each place in a body that can raise something none of `allowed` covers,
 /// paired with what escapes there.
+///
+/// One place can be several effects — a `with` item both enters and exits its
+/// context manager — so what escapes at the same place is reported once.
 fn escaping_sites<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    effects: &ExceptionEffects<'db>,
+    site: &CallSite<'_, 'db>,
+    allowed: &[Type<'db>],
+) -> Vec<(TextRange, Type<'db>)> {
+    let mut sites: Vec<(TextRange, Type<'db>)> = Vec::new();
+    for (range, escaped) in escaping_effects(db, env, effects, site, allowed) {
+        match sites.iter_mut().find(|(seen, _)| *seen == range) {
+            Some((_, union)) => *union = UnionType::from_two_elements(db, env, *union, escaped),
+            None => sites.push((range, escaped)),
+        }
+    }
+    sites
+}
+
+/// What escapes each effect in a body that none of `allowed` covers.
+fn escaping_effects<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     effects: &ExceptionEffects<'db>,
@@ -438,7 +1067,7 @@ fn escaping_sites<'db>(
         .iter()
         .filter(|call| !skips_recursive_call(db, call, site))
         .filter_map(|call| {
-            let raised = escaping(
+            let raised = escaping_catches(
                 db,
                 env,
                 call_raised_exceptions(db, env, call, site),
@@ -471,7 +1100,10 @@ fn skips_recursive_call<'db>(
     call: &CallEffect<'db>,
     site: &CallSite<'_, 'db>,
 ) -> bool {
-    let callee = call.callee.literal(db);
+    let Callee::Function(function) = call.callee else {
+        return false;
+    };
+    let callee = function.literal(db);
     if !callee
         .iter_overloads_and_implementation(db)
         .any(|overload| overload.body_scope(db) == site.body_scope)
@@ -484,7 +1116,7 @@ fn skips_recursive_call<'db>(
     {
         return false;
     }
-    let changes_nothing = call.callee.applied_specializations(db).is_empty()
+    let changes_nothing = function.applied_specializations(db).is_empty()
         && !matches!(call.solution, Some(CallSolution::Solved(_)));
     changes_nothing || !site.resolves_recursion
 }
@@ -507,7 +1139,11 @@ fn call_raised_exceptions<'db>(
     call: &CallEffect<'db>,
     site: &CallSite<'_, 'db>,
 ) -> Type<'db> {
-    let raised = function_type_raised_exceptions(db, env, call.callee);
+    let raised = match call.callee {
+        Callee::Function(function) => function_type_raised_exceptions(db, env, function),
+        Callee::Signature(raises) => raises.resolve(db, env).unwrap_or_else(Type::unknown),
+    };
+    let raised = without_fates(db, env, raised);
     let raised = match call.solution {
         Some(CallSolution::Solved(solution)) => substitute_solution(db, env, raised, solution),
         Some(CallSolution::Unbound) | None => raised,
@@ -527,17 +1163,122 @@ fn call_raised_exceptions<'db>(
 }
 
 /// `ty` with every type parameter in it widened to its declared ceiling.
+///
+/// A ceiling is everything a parameter may be, which is the safe reading of what
+/// may escape and what may be swallowed, but not of what is always suppressed: a
+/// `Suppresses` naming a parameter promises only what the parameter turns out to
+/// be. So that promise is dropped, and what it named counts as maybe instead.
 fn widen_to_ceilings<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
 ) -> Type<'db> {
-    widen_type_parameters(
+    let widen = |ty| {
+        widen_type_parameters(
+            db,
+            env,
+            ty,
+            |_| true,
+            |bound_typevar| bound_typevar.typevar(db).declared_ceiling(db, env),
+        )
+    };
+    let (exceptions, fates) = split_fates(db, env, ty);
+    let Some(fates) = fates else {
+        return widen(exceptions);
+    };
+    let names_a_parameter = any_over_type(db, env, fates.suppresses, false, |nested| {
+        matches!(nested, Type::TypeVar(_))
+    });
+    let suppresses = if names_a_parameter {
+        Type::Never
+    } else {
+        fates.suppresses
+    };
+    let fates = ThrownFates::new(db, env, suppresses, widen(fates.may_suppress));
+    UnionType::from_two_elements(db, env, widen(exceptions), fates.to_type(db, env))
+}
+
+/// What a call to `overload` can raise, with every type parameter at its ceiling:
+/// what a signature built from it says, once it no longer knows what the function
+/// was specialized to.
+///
+/// `None` for a stub without a clause. Nothing it raises counts against a caller,
+/// but nothing is known either about what it does with an exception thrown in,
+/// so the set is not `Never`.
+///
+/// `None` too for a function that is not a generator function, but may hand one back. It is
+/// where that generator comes from without being it: what the generator raises as it runs,
+/// and what it does with an exception thrown in, are the generator's own, which this body does
+/// not show. `contextmanager(factory)` with `def factory() -> Generator[None]: return inner()`
+/// runs `inner`'s body, not `factory`'s.
+pub(crate) fn overload_raised_ceiling<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    overload: OverloadLiteral<'db>,
+    specializations: &[Specialization<'db>],
+) -> Option<Type<'db>> {
+    if hands_back_an_unseen_generator(db, env, overload) {
+        return None;
+    }
+    let raised = match declared_exceptions(db, overload) {
+        Some(declared) => declared,
+        None if overload.file(db).is_stub(db) => return None,
+        None => inferred_exceptions(db, overload),
+    };
+    let raised = specializations
+        .iter()
+        .fold(raised, |raised, specialization| {
+            substitute_solution(db, env, raised, *specialization)
+        });
+    Some(widen_to_ceilings(db, env, raised))
+}
+
+/// Whether `overload` is not a generator function, yet may return a generator — see
+/// [`may_be_a_generator`].
+fn hands_back_an_unseen_generator<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    overload: OverloadLiteral<'db>,
+) -> bool {
+    let index = semantic_index(db, overload.program_file(db));
+    !overload
+        .body_scope(db)
+        .file_scope_id(db)
+        .is_generator_function(index)
+        && may_be_a_generator(db, env, overload.signature(db).return_ty)
+}
+
+/// The exceptions a lambda can raise.
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _| Type::Never,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(crate) fn lambda_raised_exceptions<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Type<'db> {
+    let program_file = scope.program_file(db);
+    let env = &ProgramEnvironment::from_file(program_file);
+    let module = parsed_module(db, scope.python_file(db)).load(db);
+    let NodeWithScopeKind::Lambda(lambda) = scope.node(db) else {
+        return Type::Never;
+    };
+    let inference = infer_scope_types(db, scope, TypeContext::default());
+    let effects = collect_exception_effects(
         db,
         env,
-        ty,
-        |_| true,
-        |bound_typevar| bound_typevar.typevar(db).declared_ceiling(db, env),
+        |collector| collector.visit_expr(&lambda.node(&module).body),
+        |expr| inference.expression_type(expr),
+        |call| inference.call_solution(call),
+    );
+    let visible = visible_binding_contexts(db, program_file, scope);
+    resolve_effects(
+        db,
+        env,
+        &effects,
+        &CallSite {
+            body_scope: scope,
+            visible: &visible,
+            resolves_recursion: true,
+        },
     )
 }
 
@@ -610,6 +1351,75 @@ fn escaping<'db>(
     (!escaped.is_never()).then_some(escaped)
 }
 
+/// The part of `raised` that gets past every level of `caught`, innermost last,
+/// or `None` when nothing does.
+///
+/// Each member of `raised` meets a level's clauses in order. One that stops it
+/// ends its way out, and one that re-raises it sends it on to the next level out,
+/// so a later clause of the same `try` only sees the part the re-raising one
+/// cannot take: `except TypeError: raise` followed by `except Exception: pass`
+/// lets out only the `TypeError` of an `Exception`.
+fn escaping_catches<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    raised: Type<'db>,
+    caught: &[CatchLevel<'db>],
+) -> Option<Type<'db>> {
+    let mut parts: Vec<Type<'db>> = union_elements(db, raised)
+        .into_iter()
+        .filter(|part| !part.is_dynamic())
+        .collect();
+    for level in caught.iter().rev() {
+        parts = parts
+            .into_iter()
+            .flat_map(|part| through_level(db, env, part, level))
+            .collect();
+    }
+    let escaped = UnionType::from_elements(db, env, parts);
+    (!escaped.is_never()).then_some(escaped)
+}
+
+/// What of `part` gets past the clauses of one level.
+fn through_level<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    part: Type<'db>,
+    level: &[Catch<'db>],
+) -> Vec<Type<'db>> {
+    let mut reraised = Vec::new();
+    let mut remaining = part;
+    for catch in level {
+        match *catch {
+            Catch::Stops(stops) => {
+                if remaining.is_assignable_to(db, env, stops) {
+                    return reraised;
+                }
+            }
+            Catch::Reraises(takes) => {
+                if remaining.is_disjoint_from(db, env, takes) {
+                    continue;
+                }
+                if remaining.is_assignable_to(db, env, takes) {
+                    return vec![part];
+                }
+                reraised.push(
+                    IntersectionBuilder::new(db, env)
+                        .add_positive(remaining)
+                        .add_positive(takes)
+                        .build(),
+                );
+                remaining = IntersectionBuilder::new(db, env)
+                    .add_positive(remaining)
+                    .add_negative(takes)
+                    .build();
+            }
+        }
+    }
+    // nothing stopped what was left, so every piece the clauses split off got
+    // out too, and together they are the whole of it
+    vec![part]
+}
+
 /// The members of `ty` when it is a union, and `ty` itself otherwise.
 fn union_elements<'db>(db: &'db dyn Db, ty: Type<'db>) -> Vec<Type<'db>> {
     match ty {
@@ -618,19 +1428,24 @@ fn union_elements<'db>(db: &'db dyn Db, ty: Type<'db>) -> Vec<Type<'db>> {
     }
 }
 
-/// Collect the [`ExceptionEffects`] of `body`.
+/// Collect the [`ExceptionEffects`] of what `visit` walks: a function's body,
+/// or a lambda's.
 ///
 /// `expression_type` supplies inferred types for expressions in the body, and
 /// `call_solution` what each call solved its callee's type parameters to. They
 /// are callbacks so that the check for the function currently being inferred can
 /// read that in-progress inference rather than re-entering it as a query.
-fn collect_exception_effects<'db>(
+fn collect_exception_effects<'a, 'db, F, G>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
-    body: &[Stmt],
-    expression_type: impl Fn(&Expr) -> Type<'db>,
-    call_solution: impl Fn(&ast::ExprCall) -> Option<CallSolution<'db>>,
-) -> ExceptionEffects<'db> {
+    visit: impl FnOnce(&mut EffectsCollector<'a, 'db, F, G>),
+    expression_type: F,
+    call_solution: G,
+) -> ExceptionEffects<'db>
+where
+    F: Fn(&Expr) -> Type<'db>,
+    G: Fn(&ast::ExprCall) -> Option<CallSolution<'db>>,
+{
     let mut collector = EffectsCollector {
         db,
         env: env.clone(),
@@ -638,137 +1453,408 @@ fn collect_exception_effects<'db>(
         call_solution,
         caught: Vec::new(),
         handling: Vec::new(),
+        throw_frames: Vec::new(),
         direct: Vec::new(),
         calls: Vec::new(),
+        yields: Vec::new(),
     };
-    collector.visit_body(body);
+    visit(&mut collector);
 
+    let thrown = collector
+        .yields
+        .iter()
+        .map(|at| at.fates)
+        .reduce(|fates, other| fates.join(db, env, other))
+        .map(|fates| ThrownEffect {
+            fates,
+            yields: collector.yields.into_boxed_slice(),
+        });
     ExceptionEffects {
         direct: collector.direct.into_boxed_slice(),
         calls: collector.calls.into_boxed_slice(),
+        thrown,
     }
 }
 
-struct EffectsCollector<'db, F, G> {
+/// The `except` handler whose body encloses a bare `raise`, which decides what it
+/// re-raises.
+#[derive(Clone, Copy)]
+enum Handling {
+    /// an `except` handler: what it caught is recorded where it was raised, since
+    /// a handler that re-raises does not count as catching it
+    Except,
+    /// an `except*` handler, which binds a regrouped group this analysis does not
+    /// model, so it may re-raise anything
+    ExceptStar,
+}
+
+/// What an `except` clause catches.
+#[derive(Clone, Copy)]
+struct HandlerCatches<'db> {
+    /// what it catches whenever it is raised
+    definite: Type<'db>,
+    /// what it may catch
+    possible: Type<'db>,
+}
+
+/// One `except` clause around a `yield`, read for what it does with an exception
+/// thrown in there.
+struct ThrowHandler<'a, 'db> {
+    catches: HandlerCatches<'db>,
+    /// whether its body can re-raise what it caught, passing it on
+    reraises: bool,
+    body: &'a [Stmt],
+    /// whether its body can finish without raising, so the generator carries on,
+    /// worked out once a `yield` asks
+    may_resume: OnceCell<bool>,
+}
+
+/// A statement whose body encloses a `yield`, read for what it does with an
+/// exception thrown in there.
+enum ThrowFrame<'a, 'db> {
+    Try {
+        handlers: Vec<ThrowHandler<'a, 'db>>,
+        /// an `except*` clause, which regroups what it catches
+        is_star: bool,
+    },
+    /// a `finally` body that can leave by `return`, `break` or `continue`, which
+    /// discards whatever exception is in flight
+    SwallowingFinally,
+    With(ThrownFates<'db>),
+}
+
+struct EffectsCollector<'a, 'db, F, G> {
     db: &'db dyn Db,
     env: ProgramEnvironment<'db>,
     expression_type: F,
     call_solution: G,
-    /// the exception types caught by the `except` clauses currently enclosing
-    /// the node being visited, innermost last
-    caught: Vec<Type<'db>>,
-    /// the exception types bound by the `except` handlers whose bodies enclose
-    /// the node being visited — what a bare `raise` re-raises
-    handling: Vec<Type<'db>>,
+    /// the `except` clauses and context managers currently enclosing the node
+    /// being visited, innermost last
+    caught: Vec<CatchLevel<'db>>,
+    /// the handlers whose bodies enclose the node being visited, innermost last
+    handling: Vec<Handling>,
+    /// the statements whose bodies enclose the node being visited, innermost last
+    throw_frames: Vec<ThrowFrame<'a, 'db>>,
     direct: Vec<RaiseEffect<'db>>,
     calls: Vec<CallEffect<'db>>,
+    yields: Vec<YieldFates<'db>>,
 }
 
-impl<'db, F, G> EffectsCollector<'db, F, G>
+impl<'a, 'db, F, G> EffectsCollector<'a, 'db, F, G>
 where
     F: Fn(&Expr) -> Type<'db>,
     G: Fn(&ast::ExprCall) -> Option<CallSolution<'db>>,
 {
-    fn visit_try(&mut self, try_stmt: &ast::StmtTry) {
-        let env = self.env.clone();
+    fn visit_try(&mut self, try_stmt: &'a ast::StmtTry) {
+        let handlers: Vec<ThrowHandler<'a, 'db>> = try_stmt
+            .handlers
+            .iter()
+            .map(|handler| {
+                let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                ThrowHandler {
+                    catches: self.handler_catches(handler.type_.as_deref()),
+                    reraises: reraises(&handler.body),
+                    body: &handler.body,
+                    may_resume: OnceCell::new(),
+                }
+            })
+            .collect();
+
         // an `except*` clause does not simply catch what it names — what escapes
         // it is a regrouped `ExceptionGroup` — so it is treated as catching
         // nothing rather than pretending either way
-        let caught: Vec<Type<'db>> = if try_stmt.is_star {
-            Vec::new()
+        let level: CatchLevel<'db> = if try_stmt.is_star {
+            Box::default()
         } else {
-            try_stmt
-                .handlers
+            handlers
                 .iter()
                 .map(|handler| {
-                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
-                    self.caught_type(handler.type_.as_deref())
+                    if handler.reraises {
+                        Catch::Reraises(handler.catches.possible)
+                    } else {
+                        Catch::Stops(handler.catches.definite)
+                    }
                 })
                 .collect()
         };
 
-        let depth = self.caught.len();
-        self.caught.extend(caught.iter().copied());
-        self.visit_body(&try_stmt.body);
-        self.caught.truncate(depth);
+        // the `finally` body is around everything else the statement runs
+        let frames_depth = self.throw_frames.len();
+        if leaves_suite(&try_stmt.finalbody) {
+            self.throw_frames.push(ThrowFrame::SwallowingFinally);
+        }
 
-        for (index, handler) in try_stmt.handlers.iter().enumerate() {
+        self.caught.push(level);
+        self.throw_frames.push(ThrowFrame::Try {
+            handlers,
+            is_star: try_stmt.is_star,
+        });
+        self.visit_body(&try_stmt.body);
+        self.throw_frames.pop();
+        self.caught.pop();
+
+        for handler in &try_stmt.handlers {
             let ast::ExceptHandler::ExceptHandler(handler) = handler;
             if let Some(type_) = handler.type_.as_deref() {
                 self.visit_expr(type_);
             }
 
-            // a bare `raise` in the handler re-raises what it caught; an
-            // `except*` handler binds a group, which this analysis does not model
-            self.handling.push(
-                caught
-                    .get(index)
-                    .copied()
-                    .unwrap_or_else(|| KnownClass::BaseException.to_instance(self.db, &env)),
-            );
+            self.handling.push(if try_stmt.is_star {
+                Handling::ExceptStar
+            } else {
+                Handling::Except
+            });
             self.visit_body(&handler.body);
             self.handling.pop();
         }
 
-        // `else` and `finally` run outside the protection of the handlers above
+        // `else` runs outside the protection of the handlers above
         self.visit_body(&try_stmt.orelse);
+        self.throw_frames.truncate(frames_depth);
         self.visit_body(&try_stmt.finalbody);
     }
 
-    /// The exception instance type an `except` clause catches. A bare `except:`
-    /// catches everything, and so does a clause this analysis cannot read.
-    fn caught_type(&self, type_: Option<&Expr>) -> Type<'db> {
-        let env = self.env.clone();
-        let Some(type_) = type_ else {
-            return KnownClass::BaseException.to_instance(self.db, &env);
+    /// A `with` statement swallows what its context managers always suppress, and
+    /// raises what their enter and exit methods raise themselves.
+    fn visit_with(&mut self, with: &'a ast::StmtWith) {
+        let mode = EvaluationMode::from_is_async(with.is_async);
+        let (enter, exit) = if with.is_async {
+            ("__aenter__", "__aexit__")
+        } else {
+            ("__enter__", "__exit__")
         };
 
-        let caught = (self.expression_type)(type_);
-        if let Some(tuple) = caught.tuple_instance_spec(self.db, &env) {
-            return UnionType::from_elements(
-                self.db,
-                &env,
-                tuple
-                    .iter_element_types(self.db)
-                    .map(|element| self.exception_instance(element))
-                    .collect::<Vec<_>>(),
-            );
+        let caught_depth = self.caught.len();
+        let frames_depth = self.throw_frames.len();
+        for item in &with.items {
+            self.visit_expr(&item.context_expr);
+            if let Some(target) = item.optional_vars.as_deref() {
+                self.visit_expr(target);
+            }
+
+            let manager = (self.expression_type)(&item.context_expr);
+            // an earlier item's manager protects a later item's enter and exit
+            // methods, but not its own
+            for name in [enter, exit] {
+                if let Some(method) = manager_method(self.db, &self.env, manager, name) {
+                    self.record_call(Callee::Function(method), None, item.range());
+                }
+            }
+
+            let fates = manager_fates(self.db, &self.env, manager, mode);
+            self.caught.push(Box::new([Catch::Stops(fates.suppresses)]));
+            self.throw_frames.push(ThrowFrame::With(fates));
         }
 
-        self.exception_instance(caught)
+        self.visit_body(&with.body);
+        self.throw_frames.truncate(frames_depth);
+        self.caught.truncate(caught_depth);
     }
 
-    fn record_raise(&mut self, raise: &ast::StmtRaise) {
-        let env = self.env.clone();
+    /// Record what the generator does with an exception thrown in at a `yield`,
+    /// from the statements around it.
+    ///
+    /// `yield from` hands the exception to the iterator it delegates to, which
+    /// may swallow anything and carry on; what it lets out meets the statements
+    /// around it like anything else.
+    fn record_yield(&mut self, delegates: bool, range: TextRange) {
+        let db = self.db;
+        let env = &self.env;
+        let everything = KnownClass::BaseException.to_instance(db, env);
+
+        let mut suppresses = Vec::new();
+        let mut may_suppress = Vec::new();
+        if delegates {
+            may_suppress.push(everything);
+        }
+        for frame in self.throw_frames.iter().rev() {
+            match frame {
+                ThrowFrame::With(fates) => {
+                    suppresses.push(fates.suppresses);
+                    may_suppress.push(fates.may_suppress);
+                }
+                ThrowFrame::SwallowingFinally => may_suppress.push(everything),
+                ThrowFrame::Try { handlers, is_star } => {
+                    // a clause that re-raises passes on what it takes, so a later
+                    // clause certainly catches only what no earlier re-raising
+                    // one can take
+                    let mut taken = Vec::new();
+                    for handler in handlers {
+                        if handler.reraises {
+                            taken.push(handler.catches.possible);
+                        } else {
+                            suppresses.push(
+                                taken
+                                    .iter()
+                                    .fold(
+                                        IntersectionBuilder::new(db, env)
+                                            .add_positive(handler.catches.definite),
+                                        |builder, taken| builder.add_negative(*taken),
+                                    )
+                                    .build(),
+                            );
+                        }
+                        let may_resume = handler
+                            .may_resume
+                            .get_or_init(|| !self.suite_always_raises(handler.body));
+                        if !handler.reraises || *may_resume {
+                            may_suppress.push(handler.catches.possible);
+                            // an exception group thrown in may be split, and every
+                            // part of it handled
+                            if *is_star {
+                                may_suppress
+                                    .push(KnownClass::BaseExceptionGroup.to_instance(db, env));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let fates = ThrownFates::new(
+            db,
+            env,
+            UnionType::from_elements(db, env, suppresses),
+            UnionType::from_elements(db, env, may_suppress),
+        );
+        self.yields.push(YieldFates { fates, range });
+    }
+
+    /// Whether every way through `body` ends in an exception, so a handler with
+    /// this body never lets the generator carry on.
+    ///
+    /// Only what is certain counts: a `raise`, an `if` whose every branch raises,
+    /// and a call that never returns. Anything that leaves the suite another way
+    /// — `return`, `break`, `continue` — comes first if it comes first.
+    fn suite_always_raises(&self, body: &[Stmt]) -> bool {
+        for stmt in body {
+            match stmt {
+                Stmt::Raise(_) => return true,
+                Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_) => return false,
+                Stmt::If(if_stmt)
+                    if if_stmt
+                        .elif_else_clauses
+                        .last()
+                        .is_some_and(|clause| clause.test.is_none())
+                        && self.suite_always_raises(&if_stmt.body)
+                        && if_stmt
+                            .elif_else_clauses
+                            .iter()
+                            .all(|clause| self.suite_always_raises(&clause.body)) =>
+                {
+                    return true;
+                }
+                Stmt::Expr(expr) if (self.expression_type)(&expr.value).is_never() => {
+                    return true;
+                }
+                _ if leaves_suite(std::slice::from_ref(stmt)) => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// What an `except` clause catches. A bare `except:` catches everything.
+    fn handler_catches(&self, type_: Option<&Expr>) -> HandlerCatches<'db> {
+        match type_ {
+            Some(type_) => self.class_catches((self.expression_type)(type_)),
+            None => {
+                let everything = KnownClass::BaseException.to_instance(self.db, &self.env);
+                HandlerCatches {
+                    definite: everything,
+                    possible: everything,
+                }
+            }
+        }
+    }
+
+    /// What an `except` clause naming a value of type `ty` catches.
+    ///
+    /// A class written out is caught whenever it is raised. A value typed
+    /// `type[OSError]` may hold any subclass, so it may catch an `OSError` but is
+    /// certain to catch nothing, and anything else may be anything at all.
+    fn class_catches(&self, ty: Type<'db>) -> HandlerCatches<'db> {
+        let db = self.db;
+        let env = &self.env;
+        let members: Vec<HandlerCatches<'db>> = if ty.is_dynamic() {
+            return HandlerCatches {
+                definite: ty,
+                possible: ty,
+            };
+        } else if let Type::Union(union) = ty {
+            union
+                .elements(db)
+                .iter()
+                .map(|member| self.class_catches(*member))
+                .collect()
+        } else if let Some(tuple) = ty.tuple_instance_spec(db, env) {
+            tuple
+                .iter_element_types(db)
+                .map(|member| self.class_catches(member))
+                .collect()
+        } else {
+            let everything = KnownClass::BaseException.to_instance(db, env);
+            if !ty.is_assignable_to(db, env, KnownClass::BaseException.to_subclass_of(db, env)) {
+                return HandlerCatches {
+                    definite: Type::Never,
+                    possible: everything,
+                };
+            }
+            let possible = ty.to_instance_approximation(db, env).unwrap_or(everything);
+            let written = ty.is_class_literal() || matches!(ty, Type::GenericAlias(_));
+            return HandlerCatches {
+                definite: if written { possible } else { Type::Never },
+                possible,
+            };
+        };
+        HandlerCatches {
+            definite: UnionType::from_elements(db, env, members.iter().map(|m| m.definite)),
+            possible: UnionType::from_elements(db, env, members.iter().map(|m| m.possible)),
+        }
+    }
+
+    fn record_raise(&mut self, raise: &'a ast::StmtRaise) {
         let range = raise.range();
         let Some(exception) = raise.exc.as_deref() else {
-            // a bare `raise` re-raises what the enclosing handler caught; outside
-            // any handler python raises `RuntimeError`
-            let reraised = self
-                .handling
-                .last()
-                .copied()
-                .unwrap_or_else(|| KnownClass::RuntimeError.to_instance(self.db, &env));
-            self.record_escaping(reraised, range);
+            // a bare `raise` re-raises what the enclosing handler caught. outside any
+            // handler it re-raises whatever the code calling this function is handling,
+            // which this body cannot see, and only raises `RuntimeError` when that is
+            // nothing: `def reraise(): raise` called from `except KeyError:` raises the
+            // `KeyError`
+            let raised = match self.handling.last() {
+                Some(Handling::Except) => return,
+                Some(Handling::ExceptStar) | None => KnownClass::BaseException,
+            };
+            self.record_escaping(raised.to_instance(self.db, &self.env), range);
             return;
         };
 
         self.visit_expr(exception);
-        let raised = self.exception_instance((self.expression_type)(exception));
+        let raised = (self.expression_type)(exception);
+        let raised = if raised.is_class_literal()
+            && constructs_without_raising(self.db, &self.env, raised)
+            && let Some(exact) = exact_instance(self.db, &self.env, raised)
+        {
+            // `raise ValueError` raises exactly a `ValueError`, so a clause naming
+            // an unrelated class cannot catch it
+            exact
+        } else {
+            self.exception_instance(raised)
+        };
         self.record_escaping(raised, range);
     }
 
     /// Read `ty` as the exception instance it produces: `raise TypeError` names
     /// the class, `raise TypeError(...)` and `raise err` name an instance.
     fn exception_instance(&self, ty: Type<'db>) -> Type<'db> {
-        let env = self.env.clone();
+        let env = &self.env;
         if ty.is_assignable_to(
             self.db,
-            &env,
-            KnownClass::BaseException.to_subclass_of(self.db, &env),
+            env,
+            KnownClass::BaseException.to_subclass_of(self.db, env),
         ) {
-            ty.to_instance_approximation(self.db, &env)
-                .unwrap_or_else(|| KnownClass::BaseException.to_instance(self.db, &env))
+            ty.to_instance_approximation(self.db, env)
+                .unwrap_or_else(|| KnownClass::BaseException.to_instance(self.db, env))
         } else {
             ty
         }
@@ -777,8 +1863,7 @@ where
     /// Record `raised` as raised at `range`, minus whatever the enclosing
     /// handlers catch.
     fn record_escaping(&mut self, raised: Type<'db>, range: TextRange) {
-        let env = self.env.clone();
-        if let Some(escaping) = escaping(self.db, &env, raised, &self.caught) {
+        if let Some(escaping) = escaping_catches(self.db, &self.env, raised, &self.caught) {
             self.direct.push(RaiseEffect {
                 raised: escaping,
                 range,
@@ -789,7 +1874,7 @@ where
     /// Record a call to `callee`, minus whatever the enclosing handlers catch.
     fn record_call(
         &mut self,
-        callee: FunctionType<'db>,
+        callee: Callee<'db>,
         solution: Option<CallSolution<'db>>,
         range: TextRange,
     ) {
@@ -802,13 +1887,12 @@ where
     }
 }
 
-impl<'db, F, G> Visitor<'_> for EffectsCollector<'db, F, G>
+impl<'a, 'db, F, G> Visitor<'a> for EffectsCollector<'a, 'db, F, G>
 where
     F: Fn(&Expr) -> Type<'db>,
     G: Fn(&ast::ExprCall) -> Option<CallSolution<'db>>,
 {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        let env = self.env.clone();
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {
             // a nested function does not run where it is defined; its own body is
             // analysed when something calls it. its decorators and defaults do run
@@ -835,18 +1919,20 @@ where
             Stmt::Assert(assert) => {
                 walk_stmt(self, stmt);
                 self.record_escaping(
-                    KnownClass::AssertionError.to_instance(self.db, &env),
+                    KnownClass::AssertionError.to_instance(self.db, &self.env),
                     assert.range(),
                 );
             }
 
             Stmt::Try(try_stmt) => self.visit_try(try_stmt),
 
+            Stmt::With(with) => self.visit_with(with),
+
             _ => walk_stmt(self, stmt),
         }
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
+    fn visit_expr(&mut self, expr: &'a Expr) {
         match expr {
             // a lambda body does not run where it is written, but its parameter
             // defaults are evaluated there
@@ -862,11 +1948,16 @@ where
                 return;
             }
             Expr::Call(call) => {
-                if let Some(callee) = callee_function(self.db, (self.expression_type)(&call.func)) {
+                let callees = callees(self.db, (self.expression_type)(&call.func));
+                if !callees.is_empty() {
                     let solution = (self.call_solution)(call);
-                    self.record_call(callee, solution, call.range());
+                    for callee in callees {
+                        self.record_call(callee, solution, call.range());
+                    }
                 }
             }
+            Expr::Yield(_) => self.record_yield(false, expr.range()),
+            Expr::YieldFrom(_) => self.record_yield(true, expr.range()),
             _ => {}
         }
 
@@ -874,32 +1965,116 @@ where
     }
 }
 
-/// The function a call resolves to, when it is one whose body can be analysed.
+/// Whether `body`, an `except` handler's body, can re-raise what the handler
+/// caught with a bare `raise`.
 ///
-/// The whole function is returned rather than a single overload: which overload a
-/// call matched is not known here, so resolution unions over all of them. It is
-/// the function's type rather than its literal, which is what carries any
-/// specialization it went through on the way to the call.
+/// A bare `raise` in a nested handler re-raises what that handler caught, and one
+/// in a nested function or class runs somewhere else entirely, so neither counts.
+fn reraises(body: &[Stmt]) -> bool {
+    #[derive(Default)]
+    struct Finder {
+        found: bool,
+    }
+
+    impl Visitor<'_> for Finder {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Raise(raise) if raise.exc.is_none() => self.found = true,
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                Stmt::Try(try_stmt) => {
+                    self.visit_body(&try_stmt.body);
+                    self.visit_body(&try_stmt.orelse);
+                    self.visit_body(&try_stmt.finalbody);
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, _expr: &Expr) {}
+    }
+
+    let mut finder = Finder::default();
+    finder.visit_body(body);
+    finder.found
+}
+
+/// Whether control can leave `body` by `return`, `break` or `continue`.
 ///
-/// Callables, unions of callables, overload sets matched by argument, and
-/// constructor calls are all left alone: this analysis reports nothing rather
-/// than guessing at a set it cannot see.
-fn callee_function<'db>(db: &'db dyn Db, callee: Type<'db>) -> Option<FunctionType<'db>> {
+/// This over-approximates: a `break` or `continue` belonging to a loop inside
+/// `body` counts too.
+fn leaves_suite(body: &[Stmt]) -> bool {
+    #[derive(Default)]
+    struct Finder {
+        found: bool,
+    }
+
+    impl Visitor<'_> for Finder {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_) => self.found = true,
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                _ => walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, _expr: &Expr) {}
+    }
+
+    let mut finder = Finder::default();
+    finder.visit_body(body);
+    finder.found
+}
+
+/// What a call to a value of type `callee` calls, read for what it raises.
+///
+/// A function is followed into its body, and is returned whole rather than as a
+/// single overload: which overload a call matched is not known here, so
+/// resolution unions over all of them. It is the function's type rather than its
+/// literal, which is what carries any specialization it went through on the way
+/// to the call. Any other callable says what it raises in its signature, and a
+/// union may call any of its members.
+///
+/// A callable type with overloads is read like an overloaded function: as any of
+/// them, since which one a call matched is not known here. An overload that says
+/// nothing adds nothing, as a callable that says nothing does: what it raises is
+/// unknown, and an unknown exception is never reported, so the set reported for
+/// the call is the one its other overloads name.
+///
+/// Constructor calls and callables that say nothing are left alone: this analysis
+/// reports nothing rather than guessing at a set it cannot see.
+fn callees<'db>(db: &'db dyn Db, callee: Type<'db>) -> Vec<Callee<'db>> {
     let function = match callee {
         Type::FunctionLiteral(function) => function,
-        Type::BoundMethod(method) => method.function(db)?,
-        _ => return None,
+        Type::BoundMethod(method) => match method.function(db) {
+            Some(function) => function,
+            None => return Vec::new(),
+        },
+        Type::Callable(callable) => {
+            return callable
+                .signatures(db)
+                .overloads
+                .iter()
+                .filter(|signature| !matches!(signature.raises, SignatureRaises::Unstated))
+                .map(|signature| Callee::Signature(signature.raises))
+                .collect();
+        }
+        Type::Union(union) => {
+            return union
+                .elements(db)
+                .iter()
+                .flat_map(|member| callees(db, *member))
+                .collect();
+        }
+        _ => return Vec::new(),
     };
 
-    let overload = function.literal(db).last_definition;
     // a dunder is reached through implicit dispatch far more often than through a
     // written call, and this analysis only sees the written ones. reporting the
     // visible half of a set would be worse than reporting none of it
-    if is_dunder(overload.name(db)) {
-        return None;
+    if is_dunder(function.literal(db).last_definition.name(db)) {
+        return Vec::new();
     }
-
-    Some(function)
+    vec![Callee::Function(function)]
 }
 
 /// basedpython: report an override that can raise more than the method it
@@ -919,6 +2094,11 @@ pub(super) fn check_override_raises<'db>(
 ) {
     let env = context.program_environment();
     let db = context.db();
+    // python has no clause to answer the lint with, so only a basedpython override is
+    // held to its base
+    if !context.file().source_type(db).is_basedpython() {
+        return;
+    }
     // resolving both sets walks two call graphs, so do nothing at all unless the
     // strictness option asked for it
     if !context.is_lint_enabled(&OVERRIDE_RAISE) {
@@ -927,11 +2107,16 @@ pub(super) fn check_override_raises<'db>(
 
     // the base method is the one the subclass inherits, specialized by whatever the
     // subclass wrote for the base's type parameters (`class FileReader(Reader[OSError])`)
-    let allowed = function_type_raised_exceptions(db, env, superclass_function);
-    let raised = function_type_raised_exceptions(db, env, subclass_function);
-    let Some(extra) = escaping(db, env, raised, &[allowed]) else {
-        return;
-    };
+    let (allowed, allowed_fates) = split_fates(
+        db,
+        env,
+        function_type_raised_exceptions(db, env, superclass_function),
+    );
+    let (raised, raised_fates) = split_fates(
+        db,
+        env,
+        function_type_raised_exceptions(db, env, subclass_function),
+    );
 
     let overriding = subclass_function.literal(db).last_definition;
     let range = overriding.spans(db).signature.range().unwrap_or_else(|| {
@@ -939,30 +2124,60 @@ pub(super) fn check_override_raises<'db>(
             .node(db, context.file(), context.module())
             .range
     });
-
-    let Some(builder) = context.report_lint(&OVERRIDE_RAISE, range) else {
-        return;
-    };
-    let mut diagnostic = builder.into_diagnostic(format_args!(
-        "`{member}` can raise `{}`, which the method it overrides cannot",
-        extra.display(db, env)
-    ));
     let base = superclass.name(db);
-    let annotation = Annotation::secondary(
+    let base_signature = Annotation::secondary(
         superclass_function
             .literal(db)
             .last_definition
             .spans(db)
             .signature,
     );
-    diagnostic.annotate(if allowed.is_never() {
-        annotation.message(format_args!("`{base}.{member}` cannot raise"))
-    } else {
-        annotation.message(format_args!(
-            "`{base}.{member}` raises only `{}`",
-            allowed.display(db, env)
-        ))
-    });
+
+    if let Some(extra) = escaping(db, env, raised, &[allowed])
+        && let Some(builder) = context.report_lint(&OVERRIDE_RAISE, range)
+    {
+        let mut diagnostic = builder.into_diagnostic(format_args!(
+            "`{member}` can raise `{}`, which the method it overrides cannot",
+            as_written(db, env, extra).display(db, env)
+        ));
+        diagnostic.annotate(if allowed.is_never() {
+            base_signature
+                .clone()
+                .message(format_args!("`{base}.{member}` cannot raise"))
+        } else {
+            base_signature.clone().message(format_args!(
+                "`{base}.{member}` raises only `{}`",
+                as_written(db, env, allowed).display(db, env)
+            ))
+        });
+    }
+
+    // what a generator does with an exception thrown in is what a manager built from
+    // the base method swallows, so an override may swallow no more and suppress no
+    // less
+    let Some(allowed_fates) = allowed_fates else {
+        return;
+    };
+    let raised_fates = raised_fates.unwrap_or_else(ThrownFates::pass_through);
+    for mismatch in fates_mismatches(db, env, raised_fates, allowed_fates) {
+        let Some(builder) = context.report_lint(&OVERRIDE_RAISE, range) else {
+            return;
+        };
+        let mut diagnostic = builder.into_diagnostic(match mismatch {
+            FatesMismatch::Swallows(swallowed) => format!(
+                "`{member}` can swallow `{}` thrown in, which the method it overrides cannot",
+                swallowed.display(db, env)
+            ),
+            FatesMismatch::LetsThrough(escapes) => format!(
+                "`{member}` can let `{}` thrown in escape, which the method it overrides suppresses",
+                escapes.display(db, env)
+            ),
+        });
+        diagnostic.annotate(base_signature.clone().message(format_args!(
+            "`{base}.{member}` raises `{}`",
+            allowed_fates.to_type(db, env).display(db, env)
+        )));
+    }
 }
 
 /// basedpython entry point: check `function`'s body against what it is allowed
@@ -993,22 +2208,40 @@ pub(super) fn check_function_exceptions<'db, 'ast>(
         .as_deref()
         .map(|raises| (raises, declared_clause_type(db, definition, raises)));
 
+    let mut declared_fates = None;
     if let Some((clause, declared)) = declared {
-        check_raises_clause_is_exceptions(context, clause, declared);
+        let (exceptions, fates) = split_fates(db, env, declared);
+        if has_yield_member(db, env, declared) {
+            check_fates_have_a_throw(context, function, body_scope, definition, clause);
+            check_fates_are_ordered(context, clause, declared);
+        }
+        check_raises_clause_is_exceptions(context, clause, exceptions);
+        declared_fates = Some(fates.unwrap_or_else(ThrownFates::pass_through));
     }
 
     let allowed = match declared {
-        Some((_, declared)) => vec![declared],
+        Some((_, declared)) => vec![without_fates(db, env, declared)],
         // an undeclared function propagates to its callers, except for `main`,
         // which has none
         None if is_entry_point(db, function, body_scope) => Vec::new(),
         None => return,
     };
 
-    let effects =
-        collect_exception_effects(db, env, &function.body, expression_type, call_solution);
+    let effects = collect_exception_effects(
+        db,
+        env,
+        |collector| collector.visit_body(&function.body),
+        expression_type,
+        call_solution,
+    );
     if effects.is_empty() {
         return;
+    }
+
+    if let (Some(declared_fates), Some(thrown)) = (declared_fates, &effects.thrown) {
+        for at in &thrown.yields {
+            report_undeclared_fates(context, function, at.fates, declared_fates, at.range);
+        }
     }
 
     let visible = visible_binding_contexts(db, context.program_file(), body_scope);
@@ -1027,7 +2260,7 @@ pub(super) fn check_function_exceptions<'db, 'ast>(
             };
             builder.into_diagnostic(format_args!(
                 "`{name}` can raise `{}`, which its `raises` clause does not include",
-                escaped.display(db, env)
+                as_written(db, env, escaped).display(db, env)
             ));
         } else {
             let Some(builder) = context.report_lint(&UNHANDLED_EXCEPTION, range) else {
@@ -1035,10 +2268,62 @@ pub(super) fn check_function_exceptions<'db, 'ast>(
             };
             builder.into_diagnostic(format_args!(
                 "`{}` can escape `{name}`, the entry point",
-                escaped.display(db, env)
+                as_written(db, env, escaped).display(db, env)
             ));
         }
     }
+}
+
+/// basedpython: check a callable type's `raises` clause, `set`, as a function's is
+/// checked: it has to describe exceptions, and a `Yield` member needs a callable
+/// whose result, `returns`, may be a generator to throw into.
+pub(super) fn check_callable_raises_clause<'db, 'ast>(
+    context: &InferContext<'db, 'ast>,
+    clause: &'ast Expr,
+    set: Type<'db>,
+    returns: Type<'db>,
+) {
+    let env = context.program_environment();
+    let db = context.db();
+    let (exceptions, _) = split_fates(db, env, set);
+    check_raises_clause_is_exceptions(context, clause, exceptions);
+    if !has_yield_member(db, env, set) {
+        return;
+    }
+    check_fates_are_ordered(context, clause, set);
+    if !may_be_a_generator(db, env, returns)
+        && let Some(builder) = context.report_lint(&INVALID_RAISES_CLAUSE, clause)
+    {
+        let mut diagnostic = builder.into_diagnostic(format_args!(
+            "a callable returning `{}` is not a generator, so nothing is thrown in for `Yield` to describe",
+            returns.display(db, env)
+        ));
+        diagnostic.info("`Yield` describes an exception thrown in at a `yield`");
+    }
+}
+
+/// Whether a callable returning `returns` may hand back a generator, and so be thrown into.
+///
+/// It may when what it returns is declared as a generator, or as something a generator is:
+/// `-> Generator[int]`, `-> Iterator[int]`, `-> object`, or a type nothing is known about. A
+/// return type no generator is, such as `-> int` or `-> None`, says the call hands back
+/// something else, and a callable that never returns hands back nothing at all.
+fn may_be_a_generator<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    returns: Type<'db>,
+) -> bool {
+    if returns.is_never() {
+        return false;
+    }
+    let generators = [
+        KnownClass::Generator.to_instance(db, env),
+        KnownClass::AsyncGenerator.to_instance(db, env),
+    ];
+    generators.iter().any(|generator| {
+        generator.is_assignable_to(db, env, returns)
+            || returns.is_assignable_to(db, env, *generator)
+    })
 }
 
 /// The exception set a `raises` clause declares.
@@ -1054,11 +2339,159 @@ fn declared_clause_type<'db>(
     }
 }
 
+/// Report a `Yield` member in the clause of a function that is not a generator,
+/// which has no `yield` for an exception to be thrown in at.
+///
+/// A declaration in a stub has no body to tell, so there it is enough that what
+/// it returns may be a generator, as for a callable type.
+fn check_fates_have_a_throw<'db, 'ast>(
+    context: &InferContext<'db, 'ast>,
+    function: &'ast ast::StmtFunctionDef,
+    body_scope: ScopeId<'db>,
+    definition: Definition<'db>,
+    clause: &'ast Expr,
+) {
+    let db = context.db();
+    let env = context.program_environment();
+    let index = semantic_index(db, context.program_file());
+    if body_scope.file_scope_id(db).is_generator_function(index) {
+        return;
+    }
+    if context.in_stub()
+        && let Some(returns) = function.returns.as_deref()
+        && may_be_a_generator(db, env, definition_expression_type(db, definition, returns))
+    {
+        return;
+    }
+    let Some(builder) = context.report_lint(&INVALID_RAISES_CLAUSE, clause) else {
+        return;
+    };
+    let returns_a_generator = function.returns.as_deref().is_some_and(|returns| {
+        may_be_a_generator(db, env, definition_expression_type(db, definition, returns))
+    });
+    let mut diagnostic = if returns_a_generator {
+        let mut diagnostic = builder.into_diagnostic(format_args!(
+            "`{}` is not a generator function, so its body does not show what the generator it \
+             returns does with an exception thrown in",
+            function.name.id
+        ));
+        diagnostic.info(
+            "what is thrown into a generator is decided by the generator function it came from, \
+             whose own `raises` clause says what it does",
+        );
+        diagnostic
+    } else {
+        builder.into_diagnostic(format_args!(
+            "`{}` is not a generator, so nothing is thrown in for `Yield` to describe",
+            function.name.id
+        ))
+    };
+    diagnostic.info("`Yield` describes an exception thrown in at a `yield`");
+    if matches!(function.name.id.as_str(), "__exit__" | "__aexit__") {
+        diagnostic.help(
+            "an exit method swallows the exception in flight by returning true, which a \
+             guard on that exception says: `-> value is KeyError`",
+        );
+    }
+}
+
+/// Report a `Yield` member whose `MaySuppress` leaves out something its
+/// `Suppresses` always swallows, which no generator can do.
+fn check_fates_are_ordered<'db, 'ast>(
+    context: &InferContext<'db, 'ast>,
+    clause: &'ast Expr,
+    declared: Type<'db>,
+) {
+    let env = context.program_environment();
+    let db = context.db();
+    for element in union_elements(db, declared) {
+        let Some(specialization) = element.known_specialization(db, env, KnownClass::Yield) else {
+            continue;
+        };
+        let [suppresses, may_suppress] = specialization.types(db) else {
+            continue;
+        };
+        // two type parameters are ordered only by what a caller picks for them
+        let names_a_parameter = |ty: Type<'db>| {
+            any_over_type(db, env, ty, false, |nested| {
+                matches!(nested, Type::TypeVar(_))
+            })
+        };
+        if names_a_parameter(*suppresses) || names_a_parameter(*may_suppress) {
+            continue;
+        }
+        if let Some(left_out) = escaping(db, env, *suppresses, &[*may_suppress])
+            && let Some(builder) = context.report_lint(&INVALID_RAISES_CLAUSE, clause)
+        {
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "`MaySuppress` leaves out `{}`, which `Suppresses` always swallows",
+                left_out.display(db, env)
+            ));
+            diagnostic.info("what may be swallowed includes what always is");
+        }
+    }
+}
+
+/// How a body's fates break a declaration's.
+enum FatesMismatch<'db> {
+    /// it can swallow these, which the declaration does not allow
+    Swallows(Type<'db>),
+    /// it can let these escape, which the declaration says it suppresses
+    LetsThrough(Type<'db>),
+}
+
+/// How `fates` breaks `declared`: nothing when it fits.
+fn fates_mismatches<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    fates: ThrownFates<'db>,
+    declared: ThrownFates<'db>,
+) -> Vec<FatesMismatch<'db>> {
+    if fates.fits(db, env, declared) {
+        return Vec::new();
+    }
+    let swallowed = escaping(db, env, fates.may_suppress, &[declared.may_suppress])
+        .map(FatesMismatch::Swallows);
+    let escapes =
+        escaping(db, env, declared.suppresses, &[fates.suppresses]).map(FatesMismatch::LetsThrough);
+    swallowed.into_iter().chain(escapes).collect()
+}
+
+/// Report where a generator handles an exception thrown in at the `yield` at
+/// `range` differently from what its `raises` clause says.
+fn report_undeclared_fates<'db>(
+    context: &InferContext<'db, '_>,
+    function: &ast::StmtFunctionDef,
+    fates: ThrownFates<'db>,
+    declared: ThrownFates<'db>,
+    range: TextRange,
+) {
+    let env = context.program_environment();
+    let db = context.db();
+    let name = &function.name.id;
+    for mismatch in fates_mismatches(db, env, fates, declared) {
+        let Some(builder) = context.report_lint(&UNDECLARED_RAISE, range) else {
+            return;
+        };
+        builder.into_diagnostic(match mismatch {
+            FatesMismatch::Swallows(swallowed) => format!(
+                "`{name}` can swallow `{}` thrown in at a `yield`, which its `raises` clause does not allow",
+                swallowed.display(db, env)
+            ),
+            FatesMismatch::LetsThrough(escapes) => format!(
+                "`{name}` can let `{}` thrown in at a `yield` escape, which its `raises` clause says it suppresses",
+                escapes.display(db, env)
+            ),
+        });
+    }
+}
+
 /// Report a `raises` clause that cannot describe any exception at all.
 ///
 /// The test is overlap rather than assignability, so a negated set such as
 /// `raises not TypeError` — which does contain exceptions, among other things —
-/// is accepted while `raises int` is not.
+/// is accepted while `raises int` is not. `declared` is the clause without its
+/// `Yield` member, so a clause of nothing else is `Never` here and valid.
 fn check_raises_clause_is_exceptions<'db, 'ast>(
     context: &InferContext<'db, 'ast>,
     clause: &'ast Expr,
@@ -1108,8 +2541,9 @@ fn check_raises_clause_type_parameters<'db, 'ast>(
             continue;
         };
         let typevar = bound_typevar.typevar(db);
-        if typevar
-            .declared_ceiling(db, env)
+        // a parameter may also stand for the fates of what is thrown in, which is
+        // how a callable type passes a generator's on
+        if without_fates(db, env, typevar.declared_ceiling(db, env))
             .is_assignable_to(db, env, exception)
         {
             continue;
@@ -1203,15 +2637,33 @@ pub fn declared_raises_runtime_target<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     file: ruff_db::files::File,
-    function: Type<'db>,
+    definition: Definition<'db>,
 ) -> Option<RaisesRuntimeTarget> {
+    // the guard sits directly on the `def`, below any decorator, so it is the
+    // function as written that it guards
+    let inference = infer_definition_types(db, definition);
+    let function = inference
+        .undecorated_type()
+        .unwrap_or_else(|| inference.binding_type(definition));
     let Type::FunctionLiteral(function) = function else {
         return None;
     };
     let overload = function.literal(db).last_definition;
     let declared = declared_exceptions(db, overload)?;
-
     if declared.is_dynamic() {
+        return None;
+    }
+
+    // a generator's guard lets through what is thrown in at its `yield`, so it
+    // tests only what the generator raises itself. anything else is not a
+    // generator, so a `Yield` member in its clause is already an error
+    let (declared, fates) = split_fates(db, env, declared);
+    if fates.is_some()
+        && !overload
+            .body_scope(db)
+            .file_scope_id(db)
+            .is_generator_function(semantic_index(db, overload.program_file(db)))
+    {
         return None;
     }
     if declared.is_never() {

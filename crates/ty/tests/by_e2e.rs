@@ -25718,6 +25718,141 @@ def main():
 }
 
 #[test]
+fn raises_guard_of_a_generator_lets_a_thrown_in_exception_through() {
+    // an exception thrown in at a `yield` and let out again is the caller's, not
+    // one the generator raised, so a guard on the generator's own clause leaves
+    // it alone. what the generator raises itself is still checked
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("main.by"),
+        "\
+from collections.abc import Generator
+from contextlib import contextmanager
+
+def boom(kind: dynamic):
+    raise kind(\"boom\")
+
+@contextmanager
+def passes() -> Generator[None] raises OSError:
+    yield
+
+@contextmanager
+def breaks() -> Generator[None] raises OSError:
+    yield
+    boom(KeyError)
+
+def main():
+    try:
+        with passes():
+            raise TypeError(\"thrown in\")
+    except BaseException as e:
+        print(\"thrown\", type(e).__name__)
+    try:
+        with breaks():
+            pass
+    except BaseException as e:
+        print(\"own\", type(e).__name__)
+",
+    )
+    .unwrap();
+
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["run", "main", "--runtime-raises-checks"])
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+
+    assert!(
+        output.status.success(),
+        "by run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .replace("\r\n", "\n")
+            .trim(),
+        "thrown TypeError\nown AssertionError"
+    );
+}
+
+#[test]
+fn raises_guard_of_an_async_generator_lets_a_thrown_in_exception_through() {
+    // the async generator wrapper drives the generator by hand as the plain one
+    // does, through `athrow` and `asend`
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("main.by"),
+        "\
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from ty_extensions import Yield
+
+def boom(kind: dynamic):
+    raise kind(\"boom\")
+
+@asynccontextmanager
+async def passes() -> AsyncGenerator[None] raises OSError:
+    yield
+
+@asynccontextmanager
+async def breaks() -> AsyncGenerator[None] raises OSError:
+    yield
+    boom(KeyError)
+
+@asynccontextmanager
+async def swallows() -> AsyncGenerator[None] raises (OSError | Yield[Suppresses=TypeError]):
+    try:
+        yield
+    except TypeError:
+        pass
+
+async def go():
+    try:
+        async with passes():
+            raise TypeError(\"thrown in\")
+    except BaseException as e:
+        print(\"thrown\", type(e).__name__)
+    try:
+        async with breaks():
+            pass
+    except BaseException as e:
+        print(\"own\", type(e).__name__)
+    try:
+        async with swallows():
+            raise TypeError(\"swallowed\")
+        print(\"swallowed\")
+    except BaseException as e:
+        print(\"escaped\", type(e).__name__)
+
+def main():
+    asyncio.run(go())
+",
+    )
+    .unwrap();
+
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["run", "main", "--runtime-raises-checks"])
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+
+    assert!(
+        output.status.success(),
+        "by run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .replace("\r\n", "\n")
+            .trim(),
+        "thrown TypeError\nown AssertionError\nswallowed"
+    );
+}
+
+#[test]
 fn raises_guard_of_a_reified_generic_tests_the_type_argument() {
     // a reified type parameter carries the type the caller chose, so the guard
     // tests exactly that rather than the ceiling: `PermissionError` is an

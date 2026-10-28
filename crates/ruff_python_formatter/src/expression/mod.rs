@@ -45,6 +45,7 @@ pub(crate) mod expr_name;
 pub(crate) mod expr_named;
 pub(crate) mod expr_none_literal;
 pub(crate) mod expr_number_literal;
+pub(crate) mod expr_predicate_else;
 pub(crate) mod expr_protocol_method;
 pub(crate) mod expr_protocol_type;
 pub(crate) mod expr_set;
@@ -117,6 +118,7 @@ impl FormatRule<Expr, PyFormatContext<'_>> for FormatExpr {
             Expr::CallableType(expr) => format_verbatim_expr(expr, f),
             Expr::ProtocolType(expr) => format_verbatim_expr(expr, f),
             Expr::ProtocolMethod(expr) => format_verbatim_expr(expr, f),
+            Expr::PredicateElse(expr) => expr.format().fmt(f),
             Expr::Statement(expr) => expr.format().fmt(f),
         });
         let parenthesize = match parentheses {
@@ -323,6 +325,7 @@ fn format_with_parentheses_comments(
         Expr::CallableType(expr) => format_verbatim_expr(expr, f),
         Expr::ProtocolType(expr) => format_verbatim_expr(expr, f),
         Expr::ProtocolMethod(expr) => format_verbatim_expr(expr, f),
+        Expr::PredicateElse(expr) => FormatNodeRule::fmt_fields(expr.format().rule(), expr, f),
         Expr::Statement(expr) => FormatNodeRule::fmt_fields(expr.format().rule(), expr, f),
     });
 
@@ -520,9 +523,10 @@ impl NeedsParentheses for Expr {
             Expr::Tuple(expr) => expr.needs_parentheses(parent, context),
             Expr::Slice(expr) => expr.needs_parentheses(parent, context),
             Expr::IpyEscapeCommand(expr) => expr.needs_parentheses(parent, context),
-            Expr::CallableType(_) | Expr::ProtocolType(_) | Expr::ProtocolMethod(_) => {
-                OptionalParentheses::Never
-            }
+            Expr::CallableType(_)
+            | Expr::ProtocolType(_)
+            | Expr::ProtocolMethod(_)
+            | Expr::PredicateElse(_) => OptionalParentheses::Never,
             Expr::Statement(expr) => expr.needs_parentheses(parent, context),
         }
     }
@@ -830,6 +834,7 @@ impl<'input> CanOmitOptionalParenthesesVisitor<'input> {
             | Expr::CallableType(_)
             | Expr::ProtocolType(_)
             | Expr::ProtocolMethod(_)
+            | Expr::PredicateElse(_)
             | Expr::Statement(_) => {
                 return;
             }
@@ -1356,6 +1361,7 @@ pub(crate) fn is_expression_huggable(expr: &Expr, context: &PyFormatContext) -> 
         | Expr::CallableType(_)
         | Expr::ProtocolType(_)
         | Expr::ProtocolMethod(_)
+        | Expr::PredicateElse(_)
         | Expr::Statement(_) => false,
     }
 }
@@ -1463,7 +1469,10 @@ pub(crate) fn is_splittable_expression(expr: &Expr, context: &PyFormatContext) -
                 || is_splittable_expression(expression.as_ref(), context)
         }
 
-        Expr::CallableType(_) | Expr::ProtocolType(_) | Expr::ProtocolMethod(_) => false,
+        Expr::CallableType(_)
+        | Expr::ProtocolType(_)
+        | Expr::ProtocolMethod(_)
+        | Expr::PredicateElse(_) => false,
 
         // never reformatted, so never split
         Expr::Statement(_) => false,
@@ -1533,6 +1542,7 @@ pub(crate) fn left_most<'expr>(expression: &'expr Expr, trivia: &TriviaRanges) -
             | Expr::CallableType(_)
             | Expr::ProtocolType(_)
             | Expr::ProtocolMethod(_)
+            | Expr::PredicateElse(_)
             | Expr::Statement(_) => None,
         };
 

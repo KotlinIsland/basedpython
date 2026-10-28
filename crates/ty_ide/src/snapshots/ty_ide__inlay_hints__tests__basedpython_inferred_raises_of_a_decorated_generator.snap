@@ -1,0 +1,37 @@
+---
+source: crates/ty_ide/src/inlay_hints.rs
+expression: "test.inlay_hints_with_settings(&InlayHintSettings\n{ inferred_raises: true, ..InlayHintSettings::none() })"
+---
+
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def ignore_type_errors() -> Generator[None][ raises Yield[Suppresses=TypeError]]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+---------------------------------------------
+info[inlay-hint-location]: Inlay Hint Target
+  --> stdlib/ty_extensions/__init__.pyi:LL:7
+   |
+LL | class Yield(Generic[Suppresses, MaySuppress]):
+   |       ^^^^^
+info: Source
+  --> main2.py:LL:53
+   |
+LL | def ignore_type_errors() -> Generator[None][ raises Yield[Suppresses=TypeError]]:
+   |                                                     ^^^^^
+
+info[inlay-hint-location]: Inlay Hint Target
+  --> stdlib/builtins.byi:LL:7
+   |
+LL | class TypeError(Exception):
+   |       ^^^^^^^^^
+info: Source
+  --> main2.py:LL:70
+   |
+LL | def ignore_type_errors() -> Generator[None][ raises Yield[Suppresses=TypeError]]:
+   |                                                                      ^^^^^^^^^

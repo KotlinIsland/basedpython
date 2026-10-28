@@ -332,6 +332,7 @@ fn check_pep695_function_legacy_typevars<'db>(
         definition,
         signature.parameters(),
         signature.return_ty,
+        &signature.narrowing_guards,
     ) else {
         return;
     };

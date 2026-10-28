@@ -10,9 +10,9 @@ uv add ty-extensions
 ```
 """
 
-from typing import Literal, _SpecialForm
+from typing import Generic, Literal, _SpecialForm
 
-from typing_extensions import LiteralString
+from typing_extensions import LiteralString, Never, TypeVar
 
 # basedpython: `Unknown` is part of the language a user reads and writes, not an
 # internal of the checker, so it stays on the public module. upstream moved its
@@ -357,3 +357,38 @@ class Character(str):
     def first(self) -> Character: ...
     @property
     def last(self) -> Character: ...
+
+# `Yield`'s parameters, written as legacy type variables because these stubs are
+# linted for python 3.12, which has no syntax for a parameter's default. a keyword
+# subscript reads a parameter by the name it is bound to, so these are the names
+# `Yield[Suppresses=TypeError]` writes. `Suppresses` is a promise, so a generator
+# that suppresses more keeps it, and `MaySuppress` is a limit, so one that may
+# swallow less stays within it. the names are the keywords, so they carry no
+# private prefix and no variance suffix
+Suppresses = TypeVar(  # ruff: ignore[unprefixed-type-param, type-name-incorrect-variance]
+    "Suppresses", bound=BaseException, default=Never, contravariant=True
+)
+MaySuppress = TypeVar(  # ruff: ignore[unprefixed-type-param, type-name-incorrect-variance]
+    "MaySuppress", bound=BaseException, default=Suppresses, covariant=True
+)
+
+class Yield(Generic[Suppresses, MaySuppress]):
+    """the fate of an exception thrown in at a `yield`, as a member of a `raises` clause
+
+    a generator can be handed an exception where it is suspended — `generator.throw`
+    does it, and so does `contextlib.contextmanager` for whatever the body of a `with`
+    statement raises. what the generator does with it decides whether that `with`
+    statement swallows it:
+
+    - one in `Suppresses` never escapes: the generator always handles it
+    - one in `MaySuppress` may be handled, and may escape unless `Suppresses` has it
+    - anything else passes straight through
+
+    `MaySuppress` defaults to `Suppresses`, so `raises Yield` passes everything through,
+    `raises Yield[Suppresses=BaseException]` swallows everything, and
+    `raises Yield[Suppresses=TypeError, MaySuppress=TypeError | ValueError]` always
+    swallows `TypeError` and sometimes `ValueError`. the generator's own exceptions sit
+    beside it in the clause: `raises OSError | Yield[Suppresses=TypeError]`
+
+    it is a type-only marker: nothing is ever an instance of it
+    """

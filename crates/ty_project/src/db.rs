@@ -836,6 +836,16 @@ impl ty_python_core::Db for ProjectDatabase {
             .analysis(self)
             .block_scoped_declarations
     }
+
+    fn python_exception_tracking(&self, file: File) -> bool {
+        // a dependency's python is read like a stub: a call into it raises nothing as far as
+        // the analysis is concerned. following it would infer every body a project's calls
+        // reach into, for sets that its own clauses never bound
+        self.is_project_source(file)
+            && file_settings(self, file)
+                .analysis(self)
+                .python_exception_tracking
+    }
 }
 
 #[salsa::db]
@@ -1162,6 +1172,13 @@ pub(crate) mod testing {
                 .settings(self)
                 .analysis()
                 .block_scoped_declarations
+        }
+
+        fn python_exception_tracking(&self, _file: ruff_db::files::File) -> bool {
+            self.project()
+                .settings(self)
+                .analysis()
+                .python_exception_tracking
         }
     }
 

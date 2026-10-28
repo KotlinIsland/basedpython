@@ -334,6 +334,13 @@
             "null"
           ]
         },
+        "python-exception-tracking": {
+          "description": "Whether the exceptions raised in the project's python files are tracked, as they are in\nbasedpython files. This is a basedpython feature. A dependency's python is not tracked:\na call into it raises nothing, as a call into a stub does.\n\nPython has no `raises` clause, so a python function's exception set is what its body\nraises. Tracking it means a basedpython caller sees what a call into python code can raise,\nand a `with` statement in a python file knows which exceptions its context manager can\nswallow — so the code after it is reachable only when the manager may swallow what its\nbody raised:\n\n```python\nfrom contextlib import contextmanager\n\n@contextmanager\ndef ignore_type_errors():\n    try:\n        yield\n    except TypeError:\n        pass\n\ndef f():\n    with ignore_type_errors():\n        raise TypeError\n    print(\"reached\")  # reachable, since the manager swallows the `TypeError`\n```\n\nDefaults to `true`, and to `false` under the `ty-compatible` type checking preset, where a\ncontext manager suppresses exceptions only when its exit method returns `bool`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "replace-imports-with-any": {
           "description": "A list of module glob patterns whose imports should be replaced with `typing.Any`.\n\nUnlike `allowed-unresolved-imports`, this setting replaces the module's type information\nwith `typing.Any` even if the module can be resolved. Import diagnostics are\nunconditionally suppressed for matching modules.\n\n- Prefix a pattern with `!` to exclude matching modules\n\nWhen multiple patterns match, later entries take precedence.\n\nGlob patterns can be used in combinations with each other. For example, to suppress errors for\nany module where the first component contains the substring `test`, use `*test*.**`.\n\nWhen multiple patterns match, later entries take precedence.",
           "type": [

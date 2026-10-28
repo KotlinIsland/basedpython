@@ -212,7 +212,8 @@ impl InstanceDictionary {
             | KnownClass::BasedpythonUiDerived
             | KnownClass::BasedpythonUiAmbient
             | KnownClass::SqlModelSqlModel
-            | KnownClass::Character => None,
+            | KnownClass::Character
+            | KnownClass::Yield => None,
         }
     }
 

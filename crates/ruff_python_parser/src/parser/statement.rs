@@ -5695,6 +5695,7 @@ impl<'src> Parser<'src> {
                 // def foo() -> yield x: ...
                 let returns = self
                     .parse_expression_list(ExpressionContext::default().with_in_type_expression());
+                self.reject_ambiguous_raises_clause(&returns);
 
                 if matches!(
                     returns.expr,
@@ -5721,7 +5722,33 @@ impl<'src> Parser<'src> {
                     );
                 }
 
-                Some(Box::new(returns.expr))
+                // basedpython `-> x is T else x is not U`: what a false result means about the
+                // place the predicate names, when it is not simply the predicate negated. a
+                // `.py` file is left to python's own recovery, which expects the `:` here
+                if self.options.is_basedpython && self.at(TokenKind::Else) {
+                    self.bump(TokenKind::Else);
+                    let when_false = if self.at_expr() {
+                        self.parse_conditional_expression_or_higher().expr
+                    } else {
+                        self.add_error(
+                            ParseErrorType::ExpectedExpression,
+                            self.current_token_range(),
+                        );
+                        Expr::EllipsisLiteral(ast::ExprEllipsisLiteral {
+                            range: self.missing_node_range(),
+                            node_index: AtomicNodeIndex::NONE,
+                        })
+                    };
+                    let start = returns.start();
+                    Some(Box::new(Expr::PredicateElse(ast::ExprPredicateElse {
+                        range: self.node_range(start),
+                        node_index: AtomicNodeIndex::NONE,
+                        when_true: Box::new(returns.expr),
+                        when_false: Box::new(when_false),
+                    })))
+                } else {
+                    Some(Box::new(returns.expr))
+                }
             } else {
                 // test_err function_def_missing_return_type
                 // def foo() -> : ...

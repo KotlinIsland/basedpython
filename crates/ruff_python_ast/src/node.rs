@@ -110,6 +110,9 @@ impl ast::ExprCallableType {
             visitor.visit_expr(arg);
         }
         visitor.visit_expr(returns);
+        if let Some(raises) = self.raises() {
+            visitor.visit_expr(raises);
+        }
     }
 }
 

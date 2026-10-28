@@ -747,6 +747,7 @@ impl Format<PyFormatContext<'_>> for FormatEnclosingNode<'_> {
             | AnyNodeRef::ExprCallableType(_)
             | AnyNodeRef::ExprProtocolType(_)
             | AnyNodeRef::ExprProtocolMethod(_)
+            | AnyNodeRef::ExprPredicateElse(_)
             | AnyNodeRef::ExprStatement(_) => {
                 panic!("Range formatting only supports formatting logical lines")
             }

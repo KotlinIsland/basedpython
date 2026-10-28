@@ -355,6 +355,7 @@ const fn is_valid_enclosing_node(node: AnyNodeRef) -> bool {
         | AnyNodeRef::ExprCallableType(_)
         | AnyNodeRef::ExprProtocolType(_)
         | AnyNodeRef::ExprProtocolMethod(_)
+        | AnyNodeRef::ExprPredicateElse(_)
         | AnyNodeRef::ExprStatement(_) => false,
     }
 }

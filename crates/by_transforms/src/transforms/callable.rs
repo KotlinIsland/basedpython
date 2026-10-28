@@ -31,8 +31,9 @@ use std::hash::Hash;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{
     ReturnGuardForm, UseSiteVariance, any_over_expr, callable_parameter_label,
-    is_classvar_marker_id, is_final_marker_id, is_let_marker_id, is_top_parameters_form,
-    is_top_star_marker, predicate_guard, type_modifier_marker, use_site_variance_marker,
+    callable_raises_clause_spans, is_classvar_marker_id, is_final_marker_id, is_let_marker_id,
+    is_top_parameters_form, is_top_star_marker, predicate_guard, type_modifier_marker,
+    use_site_variance_marker,
 };
 use ruff_python_ast::{
     Expr, ExprCallableType, ExprSubscript, ExprTuple, Operator, PythonVersion, Stmt, TypeParam,
@@ -1453,6 +1454,7 @@ impl<'src> CallableSyntax<'src> {
             | Expr::Yield(_)
             | Expr::YieldFrom(_)
             | Expr::Compare(_)
+            | Expr::PredicateElse(_)
             | Expr::Call(_)
             | Expr::Slice(_)
             | Expr::IpyEscapeCommand(_)
@@ -1770,6 +1772,25 @@ impl<'src> CallableSyntaxPass<'src> {
     }
 }
 
+/// The source of every callable type's `raises` clause, keyword and the space
+/// before it included.
+struct RaisesClauses<'src> {
+    source: &'src str,
+    ranges: Vec<TextRange>,
+}
+
+impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for RaisesClauses<'_> {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if let Expr::CallableType(callable) = expr
+            && let Some(spans) = callable_raises_clause_spans(self.source, callable)
+        {
+            self.ranges
+                .push(TextRange::new(callable.returns.end(), spans.clause.end()));
+        }
+        ruff_python_ast::visitor::walk_expr(self, expr);
+    }
+}
+
 impl TypeAwarePass for CallableSyntaxPass<'_> {
     fn lowering(&self) -> Option<Lowering> {
         Some(Lowering::Callable)
@@ -1835,6 +1856,23 @@ impl TypeAwarePass for CallableSyntaxPass<'_> {
         let (imports, helpers) = inner.take_requirements();
         ctx.required_imports.extend(imports);
         ctx.runtime.extend(helpers);
+        // a callable type's `raises` clause has no python spelling, so its lowering leaves the
+        // clause out. saying so with a deletion of its own is what lets another pass's edit
+        // inside the clause — a keyword subscript in `raises Yield[Suppresses=E]` — be dropped
+        // with it rather than reported as lost
+        let mut clauses = RaisesClauses {
+            source: self.source,
+            ranges: Vec::new(),
+        };
+        for stmt in stmts {
+            ruff_python_ast::visitor::Visitor::visit_stmt(&mut clauses, stmt);
+        }
+        ctx.text_edits.extend(
+            clauses
+                .ranges
+                .into_iter()
+                .map(|range| (range, String::new())),
+        );
         let defs = inner.class_defs().to_owned();
         // inside an f-string the python keeps, a type this pass writes is written into a
         // replacement field of it, and the strings it holds are spelled for that field. the
@@ -1909,6 +1947,34 @@ mod tests {
             assert!(out.contains(expected), "expected `{expected}` in:\n{out}");
         }
         assert!(!out.contains("isinstance"), "got:\n{out}");
+    }
+
+    /// a callable type's `raises` clause has no python spelling, and is erased with the
+    /// rest of the arrow, whatever the clause itself names
+    #[test]
+    fn a_callable_types_raises_clause_is_erased() {
+        let out = transpile(
+            indoc! {"
+                from collections.abc import Iterator
+                from ty_extensions import Yield
+                def f(callback: (int) -> str raises ValueError): ...
+                def g(callback: (int) -> str raises (ValueError | KeyError)): ...
+                def h(callback: () -> Iterator[None] raises Yield[Suppresses=TypeError]): ...
+                def i(callback: (a: int) -> str raises ValueError): ...
+                def j() -> ((int) -> str raises ValueError): ...
+            "},
+            &Config::test_default(),
+        )
+        .unwrap();
+        for expected in [
+            "def f(callback: Callable[[int], str]): ...",
+            "def g(callback: Callable[[int], str]): ...",
+            "def h(callback: Callable[[], Iterator[None]]): ...",
+            "def j() -> (Callable[[int], str]): ...",
+        ] {
+            assert!(out.contains(expected), "expected `{expected}` in:\n{out}");
+        }
+        assert!(!out.contains("raises"), "got:\n{out}");
     }
 
     /// a type written where the runtime evaluates it is spelled with `Union` below 3.10,

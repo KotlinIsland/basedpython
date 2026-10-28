@@ -33,8 +33,8 @@ use crate::types::constraints::{
 };
 use crate::types::cyclic::ActiveRecursionDetector;
 use crate::types::function::{
-    FunctionType, OverloadLiteral, deferred_assertion_guards, is_overload_or_abstractmethod,
-    walk_function_type,
+    FunctionType, OverloadLiteral, compose_applied_specializations, deferred_assertion_guards,
+    is_overload_or_abstractmethod, walk_function_type,
 };
 use crate::types::generics::{
     AliasPolicy, ApplySpecialization, GenericContext, Specialization, SpecializationBuilder,
@@ -426,6 +426,13 @@ impl<'db> CallableSignature<'db> {
                         },
                         narrowing_guards: self_signature.narrowing_guards.clone(),
                         deferred_assertions: self_signature.deferred_assertions,
+                        raises: self_signature.raises.apply_type_mapping_impl(
+                            db,
+                            env,
+                            type_mapping,
+                            tcx,
+                            visitor,
+                        ),
                     }))
                 }
                 ParamSpecValue::Callable(callable) => {
@@ -483,6 +490,13 @@ impl<'db> CallableSignature<'db> {
                             },
                             narrowing_guards: signature.narrowing_guards.clone(),
                             deferred_assertions: signature.deferred_assertions,
+                            raises: signature.raises.apply_type_mapping_impl(
+                                db,
+                                env,
+                                type_mapping,
+                                tcx,
+                                visitor,
+                            ),
                         }),
                     ))
                 }
@@ -764,7 +778,113 @@ pub struct Signature<'db> {
     /// basedpython: whose assertions a call to this also makes, when it may make any that are not
     /// in [`Self::narrowing_guards`]. [`Self::all_narrowing_guards`] resolves them.
     pub(crate) deferred_assertions: Option<DeferredAssertions<'db>>,
+
+    /// basedpython: the exceptions a call to this can raise.
+    pub(crate) raises: SignatureRaises<'db>,
 }
+
+/// basedpython: the exceptions a call through a signature can raise.
+///
+/// A function's set is its declared `raises` clause or what its body raises, and working out the
+/// second means inferring the body. A signature is built far more often than anyone compares
+/// exception sets — only a callable type with a `raises` clause of its own asks — so, like
+/// [`DeferredAssertions`], a function's signature records whose set it is and the comparison
+/// resolves it.
+#[derive(
+    Clone, Copy, Debug, Default, get_size2::GetSize, PartialEq, Eq, Hash, salsa::SalsaValue,
+)]
+pub(crate) enum SignatureRaises<'db> {
+    /// nothing is said: a callable type written without a clause
+    #[default]
+    Unstated,
+    /// a callable type's `raises` clause
+    Clause(Type<'db>),
+    /// a function's, whatever its clause or body says
+    Function(OverloadLiteral<'db>),
+    /// a function's, as the signature it came from was specialized: `Reader[KeyError]().read`
+    /// raises what `read` raises with `E` as `KeyError`
+    SpecializedFunction(SpecializedRaises<'db>),
+    /// a lambda's, whatever its body raises
+    Lambda(ScopeId<'db>),
+}
+
+impl<'db> SignatureRaises<'db> {
+    /// The set, when anything is known about it. A function's set is resolved here, with any
+    /// type parameter in it standing for everything it was declared to allow, since the
+    /// signature it came from no longer says what it was specialized to.
+    pub(crate) fn resolve(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<Type<'db>> {
+        match self {
+            Self::Unstated => None,
+            Self::Clause(set) => Some(set),
+            Self::Function(overload) => {
+                crate::types::exceptions::overload_raised_ceiling(db, env, overload, &[])
+            }
+            Self::SpecializedFunction(specialized) => {
+                crate::types::exceptions::overload_raised_ceiling(
+                    db,
+                    env,
+                    specialized.overload(db),
+                    specialized.specializations(db),
+                )
+            }
+            Self::Lambda(scope) => Some(crate::types::exceptions::lambda_raised_exceptions(
+                db, scope,
+            )),
+        }
+    }
+
+    fn apply_type_mapping_impl<'a>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        type_mapping: &TypeMapping<'a, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> Self {
+        let (overload, recorded): (_, &[Specialization<'db>]) = match self {
+            Self::Clause(set) => {
+                return Self::Clause(set.apply_type_mapping_impl(
+                    db,
+                    env,
+                    type_mapping,
+                    tcx,
+                    visitor,
+                ));
+            }
+            Self::Unstated | Self::Lambda(_) => return self,
+            Self::Function(overload) => (overload, &[]),
+            Self::SpecializedFunction(specialized) => {
+                (specialized.overload(db), specialized.specializations(db))
+            }
+        };
+        // anything recorded is part of the signature's identity, so only a specialization that
+        // can change the set is
+        match compose_applied_specializations(db, recorded, type_mapping, |specialization| {
+            crate::types::exceptions::specialization_reaches_overload(db, overload, specialization)
+        }) {
+            Some(composed) => {
+                Self::SpecializedFunction(SpecializedRaises::new(db, overload, composed))
+            }
+            None => self,
+        }
+    }
+}
+
+/// basedpython: a function's exception set together with the specializations applied to the
+/// signature it belongs to — see [`SignatureRaises::SpecializedFunction`].
+#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+pub(crate) struct SpecializedRaises<'db> {
+    #[returns(copy)]
+    pub(crate) overload: OverloadLiteral<'db>,
+    #[returns(deref)]
+    pub(crate) specializations: Box<[Specialization<'db>]>,
+}
+
+impl get_size2::GetSize for SpecializedRaises<'_> {}
 
 /// basedpython: the assertions a signature carries without having worked them out: the ones
 /// recovered from a body that returns nothing, and the ones an override takes on from the method
@@ -810,6 +930,13 @@ pub(crate) struct NarrowingGuard<'db> {
 pub(crate) enum NarrowingGuardKind<'db> {
     /// `-> place is T`: PEP 742 narrowing, applied where the call evaluates truthy.
     Predicate,
+    /// `-> place is T else place is not U`: narrowed to `narrowed` where the call evaluates
+    /// truthy, and away from `excluded` where it evaluates falsy. `excluded` is `None` for
+    /// `else False`, where a falsy result says nothing.
+    PredicateElse {
+        narrowed: Type<'db>,
+        excluded: Option<Type<'db>>,
+    },
     /// `-> asserts place` (`is_positive`) or `-> asserts not place`: the call returns `None`,
     /// and the narrowing applies to everything that follows the call statement.
     Asserts { is_positive: bool },
@@ -873,6 +1000,110 @@ impl<'db> NarrowingGuardKind<'db> {
             .then_some(positive)
     }
 
+    /// This guard with `type_mapping` applied to the types it narrows by, as a signature that
+    /// carries it is specialized: `-> value is S` on a method of `Suppress[S]` narrows by
+    /// whatever `S` is for the instance it is called on.
+    fn apply_type_mapping_impl<'a>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        type_mapping: &TypeMapping<'a, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> Self {
+        let map = |ty: Type<'db>| ty.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor);
+        match self {
+            NarrowingGuardKind::Predicate | NarrowingGuardKind::Asserts { .. } => self,
+            NarrowingGuardKind::PredicateElse { narrowed, excluded } => {
+                NarrowingGuardKind::PredicateElse {
+                    narrowed: map(narrowed),
+                    excluded: excluded.map(map),
+                }
+            }
+            NarrowingGuardKind::AssertsType { is_positive, ty } => {
+                NarrowingGuardKind::AssertsType {
+                    is_positive,
+                    ty: map(ty),
+                }
+            }
+            NarrowingGuardKind::InferredPredicate { positive, negative } => {
+                NarrowingGuardKind::InferredPredicate {
+                    positive: positive.map(map),
+                    negative: negative.map(map),
+                }
+            }
+            NarrowingGuardKind::InferredAssertion { ty, variable_scope } => {
+                NarrowingGuardKind::InferredAssertion {
+                    ty: map(ty),
+                    variable_scope,
+                }
+            }
+        }
+    }
+
+    /// The types this guard narrows by, each with the variance a caller's reliance on it gives.
+    ///
+    /// A type the place is narrowed *to* is covariant: claiming a wider one promises less. A
+    /// type the place is narrowed *away from* is contravariant: claiming a narrower one promises
+    /// less. So `-> v is M else v is not S` is covariant in `M` and contravariant in `S`, and a
+    /// type parameter on both sides is invariant, as it is in `-> v is T`.
+    ///
+    /// [`Self::Predicate`] has none here: its type is the `TypeIs` it returns.
+    pub(crate) fn polarized_types(self) -> impl Iterator<Item = (Type<'db>, TypeVarVariance)> {
+        let (first, second) = match self {
+            NarrowingGuardKind::Predicate | NarrowingGuardKind::Asserts { .. } => (None, None),
+            NarrowingGuardKind::PredicateElse { narrowed, excluded } => (
+                Some((narrowed, TypeVarVariance::Covariant)),
+                excluded.map(|excluded| (excluded, TypeVarVariance::Contravariant)),
+            ),
+            NarrowingGuardKind::AssertsType { is_positive, ty } => (
+                Some((
+                    ty,
+                    if is_positive {
+                        TypeVarVariance::Covariant
+                    } else {
+                        TypeVarVariance::Contravariant
+                    },
+                )),
+                None,
+            ),
+            NarrowingGuardKind::InferredPredicate { positive, negative } => (
+                positive.map(|ty| (ty, TypeVarVariance::Covariant)),
+                negative.map(|ty| (ty, TypeVarVariance::Covariant)),
+            ),
+            NarrowingGuardKind::InferredAssertion { ty, .. } => {
+                (Some((ty, TypeVarVariance::Covariant)), None)
+            }
+        };
+        first.into_iter().chain(second)
+    }
+
+    /// basedpython: what a predicate whose call returns a `bool` narrows its place to where the
+    /// call is truthy and where it is falsy, each `None` where it narrows nothing there.
+    ///
+    /// `-> place is M else place is not S` narrows the place to `M` and to everything but `S`, and
+    /// `-> place is M else False` narrows it to `M` and leaves it alone where the call is falsy.
+    /// a guard that is not such a predicate is `None`
+    pub(crate) fn outcome_narrowing(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<(Option<Type<'db>>, Option<Type<'db>>)> {
+        match self {
+            NarrowingGuardKind::InferredPredicate { positive, negative } => {
+                Some((positive, negative))
+            }
+            NarrowingGuardKind::PredicateElse { narrowed, excluded } => Some((
+                Some(narrowed),
+                excluded.map(|excluded| excluded.negate(db, env)),
+            )),
+            NarrowingGuardKind::Predicate
+            | NarrowingGuardKind::Asserts { .. }
+            | NarrowingGuardKind::AssertsType { .. }
+            | NarrowingGuardKind::InferredAssertion { .. } => None,
+        }
+    }
+
     /// What an assertion guard establishes about its place once the call returns.
     pub(crate) fn asserted_type(
         self,
@@ -890,7 +1121,9 @@ impl<'db> NarrowingGuardKind<'db> {
                 Some(ty.negate_if(db, env, !is_positive))
             }
             NarrowingGuardKind::InferredAssertion { ty, .. } => Some(ty),
-            NarrowingGuardKind::Predicate | NarrowingGuardKind::InferredPredicate { .. } => None,
+            NarrowingGuardKind::Predicate
+            | NarrowingGuardKind::PredicateElse { .. }
+            | NarrowingGuardKind::InferredPredicate { .. } => None,
         }
     }
 
@@ -916,7 +1149,9 @@ impl<'db> NarrowingGuardKind<'db> {
             NarrowingGuardKind::InferredAssertion { ty, .. } => {
                 format!("`{}`", ty.display(db, env))
             }
-            NarrowingGuardKind::Predicate | NarrowingGuardKind::InferredPredicate { .. } => {
+            NarrowingGuardKind::Predicate
+            | NarrowingGuardKind::PredicateElse { .. }
+            | NarrowingGuardKind::InferredPredicate { .. } => {
                 return None;
             }
         })
@@ -979,6 +1214,25 @@ impl<'db> NarrowingGuard<'db> {
                             return None;
                         }
                         NarrowingGuardKind::Predicate
+                    }
+                    ReturnGuardForm::PredicateElse { ty, otherwise } => {
+                        let narrowed = function_signature_expression_type(db, definition, ty);
+                        let excluded = otherwise.map(|excluded| {
+                            function_signature_expression_type(db, definition, excluded)
+                        });
+                        // an `else` side ruling out what the true side leaves out is reported
+                        // where it is written, and narrows nothing: it would make a call that
+                        // is passed such a value neither true nor false
+                        if let Some(excluded) = excluded
+                            && !excluded.is_assignable_to(
+                                db,
+                                &ProgramEnvironment::from_definition(definition),
+                                narrowed,
+                            )
+                        {
+                            return None;
+                        }
+                        NarrowingGuardKind::PredicateElse { narrowed, excluded }
                     }
                 };
                 let (name, members) = guard.place_parts();
@@ -1311,6 +1565,18 @@ pub(super) fn walk_signature<'db, V: super::visitor::TypeVisitor<'db> + ?Sized>(
     if !signature.is_paramspec_value() {
         visitor.visit_type(db, signature.return_ty);
     }
+    // what a call narrows by is part of what the signature says, like its return type: a type
+    // parameter named only in `-> x is int else x is not T` is still one of the function's
+    for guard in &signature.narrowing_guards {
+        for (ty, _) in guard.kind.polarized_types() {
+            visitor.visit_type(db, ty);
+        }
+    }
+    // a function's own set is only worked out where a comparison asks for it, so only a
+    // callable type's written clause is part of what the signature mentions
+    if let SignatureRaises::Clause(raises) = signature.raises {
+        visitor.visit_type(db, raises);
+    }
 }
 
 /// Describes how a `functools.partial(...)` call binds one overload's parameters.
@@ -1401,6 +1667,7 @@ impl<'db> Signature<'db> {
             return_ty,
             narrowing_guards: Box::default(),
             deferred_assertions: None,
+            raises: SignatureRaises::Unstated,
         }
     }
 
@@ -1417,6 +1684,7 @@ impl<'db> Signature<'db> {
             return_ty,
             narrowing_guards: Box::default(),
             deferred_assertions: None,
+            raises: SignatureRaises::Unstated,
         }
     }
 
@@ -1551,8 +1819,13 @@ impl<'db> Signature<'db> {
         };
         let narrowing_guards =
             NarrowingGuard::from_return_annotation(db, definition, function_node, return_ty);
-        let legacy_generic_context =
-            GenericContext::from_function_params(db, definition, &parameters, return_ty);
+        let legacy_generic_context = GenericContext::from_function_params(
+            db,
+            definition,
+            &parameters,
+            return_ty,
+            &narrowing_guards,
+        );
         let full_generic_context = GenericContext::merge_pep695_and_legacy(
             db,
             pep695_generic_context,
@@ -1588,6 +1861,7 @@ impl<'db> Signature<'db> {
             return_ty,
             narrowing_guards,
             deferred_assertions: None,
+            raises: SignatureRaises::Unstated,
         }
     }
 
@@ -1796,6 +2070,7 @@ impl<'db> Signature<'db> {
             return_ty,
             narrowing_guards: self.narrowing_guards.clone(),
             deferred_assertions: self.deferred_assertions,
+            raises: self.raises,
         }
     }
 
@@ -1829,6 +2104,7 @@ impl<'db> Signature<'db> {
             return_ty,
             narrowing_guards: self.narrowing_guards.clone(),
             deferred_assertions: self.deferred_assertions,
+            raises: self.raises,
         })
     }
 
@@ -1863,8 +2139,20 @@ impl<'db> Signature<'db> {
                 self.return_ty
                     .apply_type_mapping_impl(db, env, type_mapping, tcx, visitor)
             },
-            narrowing_guards: self.narrowing_guards.clone(),
+            narrowing_guards: self
+                .narrowing_guards
+                .iter()
+                .map(|guard| NarrowingGuard {
+                    kind: guard
+                        .kind
+                        .apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
+                    ..guard.clone()
+                })
+                .collect(),
             deferred_assertions: self.deferred_assertions,
+            raises: self
+                .raises
+                .apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
         }
     }
 
@@ -2732,6 +3020,7 @@ impl<'db> Signature<'db> {
             return_ty,
             narrowing_guards: self.narrowing_guards.clone(),
             deferred_assertions: self.deferred_assertions,
+            raises: self.raises,
         }
     }
 
@@ -3248,6 +3537,13 @@ impl<'db> Signature<'db> {
             return_ty,
             narrowing_guards: self.narrowing_guards.clone(),
             deferred_assertions: self.deferred_assertions,
+            raises: self.raises.apply_type_mapping_impl(
+                db,
+                env,
+                &self_mapping,
+                TypeContext::default(),
+                &self_visitor,
+            ),
         }
     }
 
@@ -3910,12 +4206,22 @@ impl<'db> VarianceInferable<'db> for &Signature<'db> {
             })
             .map(|bound| bound.build_variance_term(context));
 
+        // what a call narrows by is relied on like what it returns: `-> v is M else v is not S`
+        // on a method makes its class covariant in `M` and contravariant in `S`
+        let guard_variances = self.narrowing_guards.iter().flat_map(|guard| {
+            guard
+                .kind
+                .polarized_types()
+                .map(move |(ty, polarity)| ty.with_polarity(polarity).build_variance_term(context))
+        });
+
         VarianceTerm::join(
             context.db,
             itertools::chain!(
                 parameter_variances,
                 bound_variances,
                 Some(self.return_ty.build_variance_term(context)),
+                guard_variances,
             ),
         )
     }
@@ -4661,13 +4967,13 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         result
     }
 
-    /// basedpython: whether `source` narrows everything `target`'s recovered predicates narrow.
+    /// basedpython: whether `source` narrows everything `target`'s predicates narrow.
     ///
     /// a predicate about any place but the one a `TypeIs` narrows returns a `bool`, so its return
     /// type says nothing about it. a caller calling through `target` narrows each place it names
     /// where the call is truthy, and where it is falsy, so the function actually called has to
-    /// narrow the same argument at least as far on each side: by a recovered predicate of its own,
-    /// or by the `TypeIs` or `TypeGuard` it returns
+    /// narrow the same argument at least as far on each side: by a predicate of its own, recovered
+    /// or written as `-> place is M else ...`, or by the `TypeIs` or `TypeGuard` it returns
     fn check_predicate_pair(
         &self,
         db: &'db dyn Db,
@@ -4685,11 +4991,9 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         let mut target_claims: Vec<_> = target
             .narrowing_guards
             .iter()
-            .filter_map(|guard| match guard.kind {
-                NarrowingGuardKind::InferredPredicate { positive, negative } => {
-                    Some((target.guarded_argument(guard), positive, negative))
-                }
-                _ => None,
+            .filter_map(|guard| {
+                let (positive, negative) = guard.kind.outcome_narrowing(db, env)?;
+                Some((target.guarded_argument(guard), positive, negative))
             })
             .collect();
         if let Some((guard, narrowed)) = place_type_is {
@@ -4706,11 +5010,9 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         let mut source_claims: Vec<_> = source
             .narrowing_guards
             .iter()
-            .filter_map(|guard| match guard.kind {
-                NarrowingGuardKind::InferredPredicate { positive, negative } => {
-                    Some((source.guarded_argument(guard), positive, negative))
-                }
-                _ => None,
+            .filter_map(|guard| {
+                let (positive, negative) = guard.kind.outcome_narrowing(db, env)?;
+                Some((source.guarded_argument(guard), positive, negative))
             })
             .collect();
         match source.return_ty {
@@ -4831,6 +5133,66 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             subject,
             Type::TypeVar(bound),
         )
+    }
+
+    /// basedpython: whether a call through `source` raises no more than `target` allows.
+    ///
+    /// Only a callable type's written clause bounds what may be raised. A function compared
+    /// with another function is not bounded here: an override raising more than its base is
+    /// `override-raise`, a lint of its own that a project can turn off. A source whose set is
+    /// not known — a callable type written without a clause, or a function from a stub
+    /// without one — raises something unknown, which satisfies any clause and solves a type
+    /// parameter in one to `Unknown`. A target whose clause names a type parameter is related
+    /// like any other type, which is how a call solves it from the function it is passed.
+    fn check_raises_pair(
+        &self,
+        db: &'db dyn Db,
+        source: &Signature<'db>,
+        target: &Signature<'db>,
+    ) -> ConstraintSet<'db, 'c> {
+        let env = self.env;
+        let SignatureRaises::Clause(allowed) = target.raises else {
+            return self.always();
+        };
+        if allowed.is_dynamic() {
+            return self.always();
+        }
+        let typevars = std::cell::RefCell::new(Vec::new());
+        any_over_type(db, env, allowed, false, |ty| {
+            if let Type::TypeVar(typevar) = ty
+                && !typevars.borrow().contains(&typevar)
+            {
+                typevars.borrow_mut().push(typevar);
+            }
+            false
+        });
+        let typevars = typevars.into_inner();
+        let Some(raised) = source.raises.resolve(db, env) else {
+            // nothing is known of what the source raises or swallows, so every type parameter
+            // the clause names, its `Yield` member's included, stands for something unknown
+            return typevars
+                .into_iter()
+                .fold(self.always(), |mut result, typevar| {
+                    result.intersect(
+                        db,
+                        self.constraints,
+                        self.check_type_pair(db, Type::unknown(), Type::TypeVar(typevar)),
+                    )
+                });
+        };
+        if !typevars.is_empty() {
+            // `raise ValueError` raises exactly a `ValueError`, which is what lets a handler
+            // naming an unrelated class be known not to catch it. a type parameter solved from
+            // the set is promoted like one solved from an argument, as `f(ValueError())` solves
+            // `T` to `ValueError`
+            let raised = crate::types::exceptions::without_exactness(db, env, raised);
+            return self.check_type_pair(db, raised, allowed);
+        }
+        if crate::types::exceptions::set_is_within(db, env, raised, allowed) {
+            self.always()
+        } else {
+            self.never()
+        }
     }
 
     fn check_signature_return_pair(
@@ -5299,6 +5661,37 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 .intersect(db, self.constraints, predicates)
                 .is_never_satisfied(db, env, self.inferable)
             {
+                return_type_checks = false;
+            }
+        }
+
+        if return_type_checks {
+            let predicates = self.check_predicate_pair(db, source, target);
+            if result
+                .intersect(db, self.constraints, predicates)
+                .is_never_satisfied(db, env, self.inferable)
+            {
+                return_type_checks = false;
+            }
+        }
+
+        if return_type_checks {
+            let raises = self.check_raises_pair(db, source, target);
+            if result
+                .intersect(db, self.constraints, raises)
+                .is_never_satisfied(db, env, self.inferable)
+            {
+                if let Some(context) = self.report_context() {
+                    context.push(ErrorContext::RaisesMore {
+                        source: source
+                            .raises
+                            .resolve(db, env)
+                            .map_or_else(Type::unknown, |set| {
+                                crate::types::exceptions::as_written(db, env, set)
+                            }),
+                        target: target.raises.resolve(db, env).unwrap_or(Type::Never),
+                    });
+                }
                 return_type_checks = false;
             }
         }

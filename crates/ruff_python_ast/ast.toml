@@ -722,12 +722,13 @@ the implicit member scope of a trailing lambda block""" },
   { name = "args", type = "Expr*" },
   { name = "returns", type = "Expr" },
   { name = "callable_shape", type = "Box<crate::CallableParameterShape>?", skip_visit = true, doc = """basedpython: where the `/` and bare `*` separators fell, which
-parameters were declared a `local` / `once` borrow, and the type-parameter
-list of a generic callable type. `None` for an ordinary `(int, str) -> bool`,
-which carries none of it — boxed so that this surface costs one pointer
-rather than widening every `Expr`""" },
+parameters were declared a `local` / `once` borrow, the type-parameter
+list of a generic callable type, and any `raises` clause. `None` for an
+ordinary `(int, str) -> bool`, which carries none of it — boxed so that
+this surface costs one pointer rather than widening every `Expr`""" },
 ]
-# the type-parameter list, which comes first in the source, is held in `callable_shape`
+# the type-parameter list, which comes first in the source, and the `raises` clause,
+# which comes last, are held in `callable_shape`
 custom_source_order = true
 
 [Expr.nodes.ExprProtocolType]
@@ -758,6 +759,20 @@ first parameter to the receiver."""
 fields = [
   { name = "name", type = "Identifier" },
   { name = "signature", type = "Expr" },
+]
+
+[Expr.nodes.ExprPredicateElse]
+doc = """basedpython narrowing predicate whose two outcomes say different things:
+`value is OSError else value is not FileNotFoundError`. valid only as a return
+annotation
+
+`when_true` is what a true result establishes, a predicate `place is T`, and
+`when_false` what a false one does about the same place: `place is not T`, or
+`False` when a false result says nothing. `place is T` alone is the case where
+the two are each other's negation"""
+fields = [
+  { name = "when_true", type = "Expr" },
+  { name = "when_false", type = "Expr" },
 ]
 
 [Expr.nodes.ExprStatement]

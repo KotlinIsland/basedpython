@@ -100,7 +100,8 @@ pub(crate) enum ReplacedGuard {
     Asserts,
     /// `def f() -> a is int` narrows a place rather than an argument, and
     /// `-> self.data is str` narrows a member of one. `TypeIs` can only name a bare
-    /// parameter, so these lower to the `bool` the function returns
+    /// parameter, and narrows both outcomes alike, so these and `-> a is T else False` lower
+    /// to the `bool` the function returns
     Predicate,
 }
 
@@ -115,8 +116,12 @@ pub(crate) fn replaced_guard(function: &StmtFunctionDef) -> Option<ReplacedGuard
     let [guard] = guards.as_slice() else {
         return None;
     };
-    if !matches!(guard.form, ReturnGuardForm::Predicate { .. }) {
-        return None;
+    match guard.form {
+        ReturnGuardForm::Predicate { .. } => {}
+        // `a is T else a is not U` narrows each outcome on its own, which `TypeIs` cannot
+        // spell wherever it narrows
+        ReturnGuardForm::PredicateElse { .. } => return Some(ReplacedGuard::Predicate),
+        ReturnGuardForm::Asserts { .. } | ReturnGuardForm::AssertsType { .. } => return None,
     }
     let (name, members) = guard.place_parts();
     let narrows_a_parameter = members.is_empty()
@@ -312,6 +317,30 @@ mod tests {
             indoc! {"
                 from typing_extensions import TypeIs
                 def f(a) -> TypeIs[int]: ...
+            "},
+        );
+    }
+
+    /// a predicate with `else` narrows each outcome on its own, which neither `TypeIs` nor
+    /// `TypeGuard` says, so it lowers to the `bool` the function returns
+    #[test]
+    fn a_predicate_with_else_lowers_to_bool() {
+        check(
+            indoc! {"
+                def f(a: object) -> a is int | str else a is not int:
+                    return isinstance(a, int)
+                def g(a: object) -> a is int else False:
+                    return isinstance(a, int)
+                def h(a: object) -> a is int else a is not int raises KeyError:
+                    return isinstance(a, int)
+            "},
+            indoc! {"
+                def f(a: object) -> bool:
+                    return isinstance(a, int)
+                def g(a: object) -> bool:
+                    return isinstance(a, int)
+                def h(a: object) -> bool:
+                    return isinstance(a, int)
             "},
         );
     }

@@ -243,6 +243,62 @@ impl<'src> Parser<'src> {
             || (self.options.is_basedpython && self.at(TokenKind::At))
     }
 
+    /// basedpython: whether a `raises` clause starts here — the word `raises`
+    /// with an expression after it. A type that happened to be named `raises`
+    /// could not be followed by another expression, so the two never collide
+    fn at_raises_clause(&mut self) -> bool {
+        self.options.is_basedpython
+            && self.at(TokenKind::Identifier)
+            && self.src_text(self.current_token_range()) == "raises"
+            && (EXPR_SET.contains(self.peek()) || self.peek().is_soft_keyword())
+    }
+
+    /// basedpython: report a `raises` clause that `returns`, the return annotation of a
+    /// `def` or of a callable type, took as its own without parentheses. In
+    /// `def f() -> () -> None raises E` it could as well belong to `f`, so the callable
+    /// type it belongs to has to be parenthesized: `-> (() -> None raises E)`, or
+    /// `-> (() -> None) raises E` for `f`'s own
+    pub(super) fn reject_ambiguous_raises_clause(&mut self, returns: &ParsedExpr) {
+        /// The callable type whose `raises` clause ends `expr`, when one does: the return
+        /// annotation itself, or the last operand of one, as in `None | () -> None raises E`. A
+        /// callable type in parentheses or brackets ends before what closes them
+        fn trailing_callable(expr: &Expr) -> Option<&ast::ExprCallableType> {
+            let end = expr.end();
+            let mut current = expr;
+            loop {
+                let next = match current {
+                    Expr::CallableType(callable) if callable.raises().is_some() => {
+                        return (callable.end() == end).then_some(callable);
+                    }
+                    Expr::CallableType(callable) => callable.returns.as_ref(),
+                    Expr::BinOp(binary) => binary.right.as_ref(),
+                    Expr::BoolOp(bool_op) => bool_op.values.last()?,
+                    Expr::UnaryOp(unary) => unary.operand.as_ref(),
+                    Expr::Compare(compare) => compare.comparators().last()?,
+                    Expr::PredicateElse(predicate) => predicate.when_false.as_ref(),
+                    Expr::If(if_expr) => if_expr.orelse.as_ref(),
+                    _ => return None,
+                };
+                if next.end() != end {
+                    return None;
+                }
+                current = next;
+            }
+        }
+
+        if !returns.is_parenthesized
+            && let Some(callable) = trailing_callable(&returns.expr)
+            && let Some(raises) = callable.raises()
+        {
+            self.add_error(
+                ParseErrorType::OtherError(
+                    "a `raises` clause after a callable return type is ambiguous: parenthesize the callable type it belongs to".to_string(),
+                ),
+                raises.range(),
+            );
+        }
+    }
+
     /// basedpython: consume a use-site variance keyword prefix (`out`, `in`,
     /// or `in out`) in subscript element position and return its variance, or
     /// `None` if no variance keyword was present.
@@ -768,7 +824,9 @@ impl<'src> Parser<'src> {
                     "`?` (optional/result type) syntax is not valid in .py files".to_string(),
                 );
                 self.bump(TokenKind::Question);
-                left.expr = if self.at_expr() {
+                // `-> bool? raises E`: the clause follows an optional type, it is
+                // not the error type of `bool ? E`
+                left.expr = if self.at_expr() && !self.at_raises_clause() {
                     let error =
                         self.parse_binary_expression_or_higher(OperatorPrecedence::Or, context);
                     Expr::BinOp(ast::ExprBinOp {
@@ -4156,8 +4214,33 @@ impl<'src> Parser<'src> {
         self.expect(TokenKind::Rarrow);
         // parse return type stopping before `|` so the union wraps the whole callable
         let returns = self.parse_binary_expression_or_higher(OperatorPrecedence::BitOr, context);
+        self.reject_ambiguous_raises_clause(&returns);
         let (args, mut shape) = Self::callable_parameter_spec(params);
         shape.type_params = type_params;
+
+        // `(int) -> str raises ValueError`: the exception set, read like a
+        // function's. it stops before `|` for the same reason the return type
+        // does, so a union of exceptions is parenthesized. a `def`'s clause may be
+        // `raises not E`, and so may this one: `not` binds looser than `|`, so it
+        // is taken here, applied to what follows up to the `|`
+        if self.at_raises_clause() {
+            self.bump(TokenKind::Identifier);
+            let clause_start = self.node_start();
+            shape.raises = Some(if self.eat(TokenKind::Not) {
+                let operand =
+                    self.parse_binary_expression_or_higher(OperatorPrecedence::BitOr, context);
+                Expr::UnaryOp(ast::ExprUnaryOp {
+                    op: UnaryOp::Not,
+                    operand: Box::new(operand.expr),
+                    range: self.node_range(clause_start),
+                    node_index: AtomicNodeIndex::NONE,
+                })
+            } else {
+                self.parse_binary_expression_or_higher(OperatorPrecedence::BitOr, context)
+                    .expr
+            });
+        }
+
         Expr::CallableType(ast::ExprCallableType {
             receiver: receiver.map(Box::new),
             args,
@@ -5178,6 +5261,7 @@ impl<'src> Parser<'src> {
                 star,
                 borrows: borrows.into_boxed_slice(),
                 type_params: None,
+                raises: None,
             }
             .into_stored(),
         }

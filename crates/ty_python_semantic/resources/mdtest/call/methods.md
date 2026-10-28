@@ -1317,19 +1317,19 @@ class Base:
 
 class Child(Base): ...
 
-reveal_type(Base.create())  # revealed: _GeneratorContextManager[Base, None, None]
+reveal_type(Base.create())  # revealed: _GeneratorContextManager[Base, None, None, Unknown, Unknown, Unknown]
 with Base.create() as base:
     reveal_type(base)  # revealed: Base
 
-reveal_type(Base().create())  # revealed: _GeneratorContextManager[Base, None, None]
+reveal_type(Base().create())  # revealed: _GeneratorContextManager[Base, None, None, Unknown, Unknown, Unknown]
 with Base().create() as base:
     reveal_type(base)  # revealed: Base
 
-reveal_type(Child.create())  # revealed: _GeneratorContextManager[Child, None, None]
+reveal_type(Child.create())  # revealed: _GeneratorContextManager[Child, None, None, Unknown, Unknown, Unknown]
 with Child.create() as child:
     reveal_type(child)  # revealed: Child
 
-reveal_type(Child().create())  # revealed: _GeneratorContextManager[Child, None, None]
+reveal_type(Child().create())  # revealed: _GeneratorContextManager[Child, None, None, Unknown, Unknown, Unknown]
 with Child().create() as child:
     reveal_type(child)  # revealed: Child
 ```
@@ -1864,10 +1864,10 @@ class D:
             reveal_type(x)  # revealed: int
 
 # Accessing via class works
-reveal_type(D.ctx(5))  # revealed: _GeneratorContextManager[int, None, None]
+reveal_type(D.ctx(5))  # revealed: _GeneratorContextManager[int, None, None, Unknown, Unknown, Unknown]
 
 # Accessing via instance should also work (no self-binding)
-reveal_type(D().ctx(5))  # revealed: _GeneratorContextManager[int, None, None]
+reveal_type(D().ctx(5))  # revealed: _GeneratorContextManager[int, None, None, Unknown, Unknown, Unknown]
 ```
 
 ### `__new__`

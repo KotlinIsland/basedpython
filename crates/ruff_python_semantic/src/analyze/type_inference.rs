@@ -363,6 +363,7 @@ impl From<&Expr> for ResolvedPythonType {
             | Expr::CallableType(_)
             | Expr::ProtocolType(_)
             | Expr::ProtocolMethod(_)
+            | Expr::PredicateElse(_)
             | Expr::Statement(_) => ResolvedPythonType::Unknown,
         }
     }

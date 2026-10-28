@@ -40,6 +40,66 @@ fn ty_compatible_disables_basedpython_rules() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The exceptions a python file raises are tracked by default, so a `with` statement knows
+/// what its context manager swallows. Under `ty-compatible` it follows the typing
+/// specification, where `_GeneratorContextManager.__exit__` returning `bool | None` swallows
+/// nothing
+#[test]
+fn ty_compatible_disables_python_exception_tracking() -> anyhow::Result<()> {
+    let case = CliTest::with_file(
+        "test.py",
+        r#"
+            from collections.abc import Generator
+            from contextlib import contextmanager
+            from typing import reveal_type
+
+            @contextmanager
+            def swallows_type_errors() -> Generator[None]:
+                try:
+                    yield
+                except TypeError:
+                    pass
+
+            def f():
+                x = 1
+                with swallows_type_errors():
+                    raise TypeError
+                reveal_type(x)
+            "#,
+    )?;
+
+    assert_cmd_snapshot!(case.command(), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    info[revealed-type]: Revealed type
+      --> test.py:17:17
+       |
+    17 |     reveal_type(x)
+       |                 ^ `Literal[1]`
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+    assert_cmd_snapshot!(case.command().arg("--type-checking-preset").arg("ty-compatible"), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    info[revealed-type]: Revealed type
+      --> test.py:17:17
+       |
+    17 |     reveal_type(x)
+       |                 ^ `Never`
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
 /// A basedpython analysis option is on by default, and off under `ty-compatible`
 #[test]
 fn ty_compatible_disables_basedpython_analysis() -> anyhow::Result<()> {

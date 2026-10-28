@@ -6540,7 +6540,7 @@ def function():
         assert_snapshot!(test.hover(), @"
         function main.opened
         ---------------------------------------------
-        () -> _GeneratorContextManager[int, None, None]
+        () -> _GeneratorContextManager[int, None, None, Never, Never, Never]
         ---------------------------------------------
         @contextmanager
         def opened() -> Iterator[int]
@@ -6551,7 +6551,7 @@ def function():
         function `main.opened`
         ---
         ```python
-        () -> _GeneratorContextManager[int, None, None]
+        () -> _GeneratorContextManager[int, None, None, Never, Never, Never]
         ```
         ---
         ```python

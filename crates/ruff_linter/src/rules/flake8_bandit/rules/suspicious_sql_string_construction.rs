@@ -215,6 +215,7 @@ fn is_explicit_concatenation(expr: &Expr) -> Option<bool> {
         Expr::CallableType(_)
         | Expr::ProtocolType(_)
         | Expr::ProtocolMethod(_)
+        | Expr::PredicateElse(_)
         | Expr::Statement(_) => Some(false),
     }
 }

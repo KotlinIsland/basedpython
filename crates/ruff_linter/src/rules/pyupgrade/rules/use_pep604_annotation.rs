@@ -344,6 +344,7 @@ fn is_allowed_value(expr: &Expr) -> bool {
         | Expr::CallableType(_)
         | Expr::ProtocolType(_)
         | Expr::ProtocolMethod(_)
+        | Expr::PredicateElse(_)
         | Expr::Statement(_) => false,
     }
 }

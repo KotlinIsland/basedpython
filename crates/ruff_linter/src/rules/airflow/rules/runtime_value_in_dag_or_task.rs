@@ -268,6 +268,7 @@ fn find_runtime_varying_call<'a>(
         | Expr::CallableType(_)
         | Expr::ProtocolType(_)
         | Expr::ProtocolMethod(_)
+        | Expr::PredicateElse(_)
         | Expr::Statement(_) => None,
     }
 }

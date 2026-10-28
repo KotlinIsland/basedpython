@@ -26,7 +26,7 @@ use crate::types::infer::original_class_type;
 use crate::types::relation::{
     DisjointnessChecker, TypeRelation, TypeRelationChecker, TypeVarEvaluation, try_constraint,
 };
-use crate::types::signatures::{Parameters, ReturnCallableTypeVarScope};
+use crate::types::signatures::{NarrowingGuard, Parameters, ReturnCallableTypeVarScope};
 use crate::types::tuple::{
     TupleSpec, TupleSpecBuilder, TupleType, VariableSegment, walk_tuple_type,
 };
@@ -845,12 +845,14 @@ impl<'db> GenericContext<'db> {
     }
 
     /// Creates a generic context from the legacy `TypeVar`s that appear in a function parameter
-    /// list.
+    /// list, its return type, and the types its return annotation narrows by
+    /// (`-> x is int else x is not T`, which returns a `bool`).
     pub(crate) fn from_function_params(
         db: &'db dyn Db,
         definition: Definition<'db>,
         parameters: &Parameters<'db>,
         return_type: Type<'db>,
+        narrowing_guards: &[NarrowingGuard<'db>],
     ) -> Option<Self> {
         let env = ProgramEnvironment::from_definition(definition);
         // Find all of the legacy typevars mentioned in the function signature.
@@ -864,6 +866,11 @@ impl<'db> GenericContext<'db> {
             }
         }
         return_type.find_legacy_typevars(db, &env, Some(definition), &mut variables);
+        for guard in narrowing_guards {
+            for (ty, _) in guard.kind.polarized_types() {
+                ty.find_legacy_typevars(db, &env, Some(definition), &mut variables);
+            }
+        }
 
         if variables.is_empty() {
             return None;

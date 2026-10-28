@@ -171,6 +171,182 @@ def f(a: object):
 assert f(1)
 ```
 
+## `else` says what a false result means
+
+`x is T` narrows to `T` where the call is true and away from `T` where it is false. When the two
+outcomes say different things, `else` writes what a false one means: here a true result means `x` is
+an `int` or a `str`, and a false one only that it is not an `int`.
+
+```by
+def check(x: int | str | bytes) -> x is int | str else x is not int:
+    return isinstance(x, int) or (isinstance(x, str) and len(x) > 0)
+
+def f(x: int | str | bytes):
+    if check(x):
+        reveal_type(x)  # revealed: int | str
+    else:
+        reveal_type(x)  # revealed: str | bytes
+
+reveal_type(check)  # revealed: def check(x: int | str | bytes) -> x is int | str else x is not int
+```
+
+## `else False` says a false result means nothing
+
+`TypeGuard` narrows only where the call is true. `else False` writes that for any parameter: a false
+result is only `False`, and says nothing about `x`.
+
+```by
+def maybe(x: int | str) -> x is int else False:
+    return isinstance(x, int) and x > 0
+
+def f(x: int | str):
+    if maybe(x):
+        reveal_type(x)  # revealed: int
+    else:
+        reveal_type(x)  # revealed: int | str
+```
+
+## the `else` side names the same place
+
+```by
+# error: [invalid-type-form] "A narrowing predicate with `else` narrows one place: `place is T else place is not U`, or `place is T else False`"
+def f(x: object, y: object) -> x is int else y is not str:
+    return True
+
+# error: [invalid-type-form]
+def g(x: object) -> x is int else x is str:
+    return True
+
+# error: [invalid-type-form]
+def h(x: object) -> x is int else ...:
+    return True
+```
+
+## the `else` side rules out only what the predicate narrows to
+
+A call is true only where the place is what the predicate narrows to, and false only where it is not
+what the `else` side rules out. A value that is both could make the call neither, so what the `else`
+side rules out has to be among what the predicate narrows to. A guard that breaks this is reported,
+and narrows nothing:
+
+```by
+# error: [invalid-type-form] "The `else` side rules out `str`, which the predicate does not narrow to"
+def odd(x: int | str) -> x is int else x is not str:
+    return isinstance(x, int)
+
+def f(x: str):
+    if odd(x):
+        reveal_type(x)  # revealed: str
+    else:
+        reveal_type(x)  # revealed: str
+```
+
+A type parameter bounded by the one the predicate narrows to is among it:
+
+```by
+class Exits[M: BaseException, S: M]:
+    def check(self, value: object) -> value is M else value is not S:  # no diagnostic
+        return isinstance(value, BaseException)
+```
+
+## a generic `else` predicate narrows by what the call solved
+
+```by
+from typing import TypeVar
+
+def same[T](x: object, t: type[T]) -> x is T else False:
+    return isinstance(x, t)
+
+L = TypeVar("L")
+
+def legacy_same(x: object, t: type[L]) -> x is L else False:
+    return isinstance(x, t)
+
+def f(v: int | str):
+    if same(v, int):
+        reveal_type(v)  # revealed: int
+    if legacy_same(v, str):
+        reveal_type(v)  # revealed: str
+```
+
+## a type parameter named only by an `else` predicate is the function's
+
+```by
+from typing import TypeVar
+
+T = TypeVar("T")
+
+def only_here(x: object) -> x is object else x is not T:
+    return True
+
+reveal_type(only_here)  # revealed: def only_here[T](x: object) -> x is object else x is not T
+```
+
+## a method's `else` predicate decides its class's variance
+
+A caller relying on a true result relies on the place being within what the predicate narrows to, so
+a narrower type promises more there: the class is covariant in it. A caller relying on a false
+result relies on the place being outside what the `else` side rules out, so a wider type promises
+more there: the class is contravariant in it.
+
+```by
+class Narrows[M]:
+    def check(self, value: object) -> value is M else False:
+        return False
+
+class RulesOut[S]:
+    def check(self, value: object) -> value is object else value is not S:
+        return True
+
+def f(narrows: Narrows[KeyError], rules_out: RulesOut[LookupError]):
+    a: Narrows[LookupError] = narrows  # no diagnostic
+    b: RulesOut[KeyError] = rules_out  # no diagnostic
+```
+
+A type parameter on both sides is invariant, as it is in `-> value is S`:
+
+```by
+class Both[S]:
+    def check(self, value: object) -> value is S else value is not S:
+        return False
+
+def g(both: Both[KeyError]):
+    c: Both[LookupError] = both  # error: [invalid-assignment]
+```
+
+## a protocol's `else` predicate is matched outcome by outcome
+
+A method satisfies a protocol's `else` predicate when it narrows a true result at least as far, and
+rules out at least as much on a false one. `-> value is T` narrows to `T` and rules out `T`:
+
+```by
+from typing import Protocol
+
+class Swallows(Protocol):
+    def check(self, value: object) -> value is LookupError else value is not LookupError: ...
+
+class Exactly:
+    def check(self, value: object) -> value is LookupError:
+        return isinstance(value, LookupError)
+
+class RulesOutLess:
+    def check(self, value: object) -> value is KeyError else value is not KeyError:
+        return isinstance(value, KeyError)
+
+class NarrowsLess:
+    def check(self, value: object) -> value is Exception else value is not Exception:
+        return isinstance(value, Exception)
+
+class NarrowsNothing:
+    def check(self, value: object) -> bool:
+        return True
+
+a: Swallows = Exactly()  # no diagnostic
+b: Swallows = RulesOutLess()  # error: [invalid-assignment]
+c: Swallows = NarrowsLess()  # error: [invalid-assignment]
+d: Swallows = NarrowsNothing()  # error: [invalid-assignment]
+```
+
 ## `asserts` narrows once the call returns
 
 ```by

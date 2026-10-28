@@ -21846,9 +21846,10 @@ fn expression_kind(expr: &Expr) -> &'static str {
         Expr::TString(_) => "a template string",
         Expr::Starred(_) => "a starred expression here",
         Expr::IpyEscapeCommand(_) => "an ipython escape",
-        Expr::CallableType(_) | Expr::ProtocolType(_) | Expr::ProtocolMethod(_) => {
-            "a type expression here"
-        }
+        Expr::CallableType(_)
+        | Expr::ProtocolType(_)
+        | Expr::ProtocolMethod(_)
+        | Expr::PredicateElse(_) => "a type expression here",
         Expr::Statement(_) => "a statement expression",
         _ => "this expression",
     }

@@ -242,6 +242,22 @@ impl<'ast> StatementCall<'ast> {
     }
 }
 
+/// basedpython: what can raise at a point where an exception may leave a `with` body.
+///
+/// A context manager that swallows only some exceptions lets the code after its `with` statement
+/// run only when what was raised is one of those. Most points can raise anything, but two say
+/// exactly what: looking up a name that may be unbound raises `NameError`, and `raise` raises
+/// what it names.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub enum CheckpointCause<'db> {
+    /// an operation that can raise anything
+    Anything,
+    /// a name lookup, which raises `NameError` or `UnboundLocalError`
+    NameLookup,
+    /// a `raise` statement, with the expression it raises
+    Raise(Expression<'db>),
+}
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
 pub enum PredicateNode<'db> {
     /// The truthiness of an expression in its evaluation context.
@@ -253,6 +269,9 @@ pub enum PredicateNode<'db> {
     ContextManagerSuppresses {
         expression: Expression<'db>,
         is_async: bool,
+        /// basedpython: what was raised on the way to this exit, for a context manager that
+        /// swallows some exceptions but not others
+        raised: CheckpointCause<'db>,
     },
     /// Whether semantic evaluation rules out every normal entry into a `finally` suite.
     ///

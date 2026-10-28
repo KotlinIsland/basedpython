@@ -1011,6 +1011,7 @@ compare_enum!(ComparableExpr(ExprRef) {
     CallableType => callable_type_fields,
     ProtocolType => protocol_type_fields,
     ProtocolMethod => protocol_method_fields,
+    PredicateElse => predicate_else_fields,
     Statement => statement_fields,
 });
 
@@ -1507,6 +1508,7 @@ struct CallableTypeFields<'a> {
     receiver: Option<ComparableExpr<'a>>,
     args: ComparableExprSlice<'a>,
     returns: ComparableExpr<'a>,
+    raises: Option<ComparableExpr<'a>>,
 }
 
 fn callable_type_fields(node: &ast::ExprCallableType) -> CallableTypeFields<'_> {
@@ -1523,6 +1525,7 @@ fn callable_type_fields(node: &ast::ExprCallableType) -> CallableTypeFields<'_> 
         receiver: receiver.as_ref().map(Into::into),
         args: ComparableSlice::new(args),
         returns: returns.into(),
+        raises: node.raises().map(Into::into),
     }
 }
 
@@ -1551,6 +1554,25 @@ fn protocol_method_fields(node: &ast::ExprProtocolMethod) -> ProtocolMethodField
     ProtocolMethodFields {
         name: name.as_str(),
         signature: signature.into(),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PredicateElseFields<'a> {
+    when_true: ComparableExpr<'a>,
+    when_false: ComparableExpr<'a>,
+}
+
+fn predicate_else_fields(node: &ast::ExprPredicateElse) -> PredicateElseFields<'_> {
+    let ast::ExprPredicateElse {
+        when_true,
+        when_false,
+        range: _,
+        node_index: _,
+    } = node;
+    PredicateElseFields {
+        when_true: when_true.into(),
+        when_false: when_false.into(),
     }
 }
 

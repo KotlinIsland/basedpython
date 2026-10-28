@@ -709,6 +709,12 @@ pub fn walk_expr<V: Transformer + ?Sized>(visitor: &V, expr: &mut Expr) {
                 visitor.visit_expr(arg);
             }
             visitor.visit_expr(returns);
+            if let Some(raises) = callable_shape
+                .as_mut()
+                .and_then(|shape| shape.raises.as_mut())
+            {
+                visitor.visit_expr(raises);
+            }
         }
         Expr::ProtocolType(ast::ExprProtocolType {
             members,
@@ -726,6 +732,15 @@ pub fn walk_expr<V: Transformer + ?Sized>(visitor: &V, expr: &mut Expr) {
             node_index: _,
         }) => {
             visitor.visit_expr(signature);
+        }
+        Expr::PredicateElse(ast::ExprPredicateElse {
+            when_true,
+            when_false,
+            range: _,
+            node_index: _,
+        }) => {
+            visitor.visit_expr(when_true);
+            visitor.visit_expr(when_false);
         }
         Expr::Statement(ast::ExprStatement {
             stmt,

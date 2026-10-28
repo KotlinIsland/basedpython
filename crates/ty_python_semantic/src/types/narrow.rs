@@ -18,8 +18,8 @@ use crate::types::int_range::IntInterval;
 use crate::types::iteration::extract_literal_container_element_types;
 use crate::types::match_pattern::PatternCacheKey;
 use crate::types::narrowing_guards::{
-    GuardRoot, guard_root, narrowed_place, narrowed_receiver_place, narrowed_scope_place,
-    receiver_is_first_parameter,
+    GuardRoot, guard_root, guard_type_at_call, narrowed_place, narrowed_receiver_place,
+    narrowed_scope_place, receiver_is_first_parameter,
 };
 use crate::types::signatures::NarrowingGuardKind;
 use crate::types::special_form::TypeQualifier;
@@ -363,6 +363,8 @@ fn asserts_guard_targets_with<'db>(
     let Some(call) = call else {
         return Box::default();
     };
+    let solution =
+        infer_expression_types_in(db, env, call_expr, TypeContext::default()).call_solution(call);
 
     // the callee runs once every argument is evaluated, so it tests the value an argument read,
     // which is not the binding a walrus later in the call leaves
@@ -373,11 +375,7 @@ fn asserts_guard_targets_with<'db>(
             // a predicate has no asserted type: it narrows where the call evaluates truthy, which
             // is the reach of the call expression itself rather than of the statement it is in
             let narrowed_to = guard.kind.asserted_type(db, env)?;
-            // a guard type that still mentions a type variable isn't resolved against the call's
-            // specialization here, so it says nothing about the argument
-            if narrowed_to.has_typevar(db, env) {
-                return None;
-            }
+            let narrowed_to = guard_type_at_call(db, env, signature, solution, narrowed_to)?;
 
             let target = match guard_root(guard, signature.parameters(), call) {
                 GuardRoot::Parameter(parameter_index) => {
@@ -5737,12 +5735,17 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
 
         let scope = self.scope();
         let assignments = WalrusAssignments::in_call(db, scope, expr_call);
+        let solution = inference.call_solution(expr_call);
         let mut constraints = NarrowingConstraints::default();
         for guard in &signature.narrowing_guards {
-            let NarrowingGuardKind::InferredPredicate { positive, negative } = guard.kind else {
+            let Some((positive, negative)) = guard.kind.outcome_narrowing(db, &self.env) else {
                 continue;
             };
             let Some(narrowed) = (if is_positive { positive } else { negative }) else {
+                continue;
+            };
+            let Some(narrowed) = guard_type_at_call(db, &self.env, signature, solution, narrowed)
+            else {
                 continue;
             };
             let target = match guard_root(guard, signature.parameters(), expr_call) {

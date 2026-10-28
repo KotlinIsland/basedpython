@@ -11,7 +11,9 @@
 //!   constructor reduces it to that type.
 //! - `final T` accepts a value whose runtime class is exactly `T`'s, so a
 //!   proper subtype is rejected: `b: final int = True` is an error because
-//!   `bool` is a *sub*class of `int`.
+//!   `bool` is a *sub*class of `int`. `type[final T]` accepts a class object
+//!   that is exactly `T`: a class written in source, not a `type[T]` value,
+//!   which may be any subclass of `T`.
 //!
 //! The restriction applies in *target* position only. In source position a
 //! restricted type behaves as the type it wraps — a `final A` value is an `A`
@@ -21,6 +23,7 @@
 use ruff_python_ast::helpers::TypeModifier;
 
 use super::class::ClassType;
+use super::subclass_of::{SubclassOfInner, SubclassOfType};
 use super::variance::{VarianceContext, VarianceInferable, VarianceTerm};
 use super::{KnownClass, Type, visitor};
 use crate::Db;
@@ -211,6 +214,25 @@ pub(crate) fn restriction_admits<'db>(
     match modifier {
         TypeModifier::Literal => source.is_literal_type(db, env),
         TypeModifier::Final => {
+            match inner.erase_restriction(db) {
+                Type::SubclassOf(inner) => {
+                    return is_exactly_the_class(db, inner, source.erase_restriction(db));
+                }
+                // `type[final E]` with `E` solved to `A | B` is a class object that is exactly
+                // one of them
+                Type::Union(union)
+                    if union
+                        .elements(db)
+                        .iter()
+                        .all(|element| matches!(element, Type::SubclassOf(_))) =>
+                {
+                    return union.elements(db).iter().any(|element| {
+                        matches!(element, Type::SubclassOf(inner)
+                            if is_exactly_the_class(db, *inner, source.erase_restriction(db)))
+                    });
+                }
+                _ => {}
+            }
             // "the runtime class is exactly `inner`'s": promote a literal to the
             // class it is an instance of (`Literal[1]` → `int`, `True` → `bool`)
             // and require the result to be that very class. `True` therefore
@@ -239,6 +261,39 @@ pub(crate) fn restriction_admits<'db>(
     }
 }
 
+/// Whether `source` is a class object that is exactly the class `type[final C]` names, rather
+/// than possibly a subclass of it.
+///
+/// A class written in source is the class itself. A `type[C]` value may be any subclass of `C`,
+/// unless `C` is `@final` and has none. So `suppress(KeyError)` is given exactly `KeyError`, while
+/// `suppress(cls)` with `cls: type[KeyError]` may be given an exception class that only some
+/// `KeyError`s are instances of.
+fn is_exactly_the_class<'db>(
+    db: &'db dyn Db,
+    inner: SubclassOfType<'db>,
+    source: Type<'db>,
+) -> bool {
+    let source_class = match source {
+        Type::ClassLiteral(class) => class,
+        Type::GenericAlias(alias) => alias.origin(db),
+        Type::SubclassOf(subclass_of) => match subclass_of.subclass_of() {
+            SubclassOfInner::Class(class) if class.class_literal(db).is_final(db) => {
+                class.class_literal(db)
+            }
+            _ => return false,
+        },
+        _ => return false,
+    };
+    match inner.subclass_of() {
+        SubclassOfInner::Class(class) => class.class_literal(db) == source_class,
+        // which class a type parameter or a protocol stands for is the enclosing relation's
+        // question; this one only asks that the class object be an exact one
+        SubclassOfInner::TypeVar(_)
+        | SubclassOfInner::Protocol(_)
+        | SubclassOfInner::Dynamic(_) => true,
+    }
+}
+
 /// Whether every inhabitant of `ty` already satisfies `modifier`, making the
 /// restriction a no-op.
 ///
@@ -262,8 +317,15 @@ fn restriction_holds<'db>(
         TypeModifier::Literal => matches!(ty, Type::LiteralValue(_)),
         // a `@final` class has no subclasses, so every one of its instances is
         // already exactly it
-        TypeModifier::Final => matches!(ty, Type::NominalInstance(nominal)
-            if nominal.class(db, env).class_literal(db).is_final(db)),
+        TypeModifier::Final => match ty {
+            Type::NominalInstance(nominal) => nominal.class(db, env).class_literal(db).is_final(db),
+            // a `type[C]` value is exactly `C` when `C` has no subclasses to be instead
+            Type::SubclassOf(subclass_of) => matches!(
+                subclass_of.subclass_of(),
+                SubclassOfInner::Class(class) if class.class_literal(db).is_final(db)
+            ),
+            _ => false,
+        },
     }
 }
 

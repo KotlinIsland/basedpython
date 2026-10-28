@@ -716,6 +716,7 @@ impl Walk<'_, '_> {
             | Expr::CallableType(_)
             | Expr::ProtocolType(_)
             | Expr::ProtocolMethod(_)
+            | Expr::PredicateElse(_)
             | Expr::Statement(_) => self.opaque(expr, NotOnce::Opaque),
         }
     }

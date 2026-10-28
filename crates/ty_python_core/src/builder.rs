@@ -63,7 +63,7 @@ use crate::place::{
 };
 use crate::platform::PythonPlatform;
 use crate::predicate::{
-    CallableAndCallExpr, CaseNameCapturePredicate, CaseNamePredicateKind,
+    CallableAndCallExpr, CaseNameCapturePredicate, CaseNamePredicateKind, CheckpointCause,
     ClassPatternKeywordPredicateKind, ClassPatternPredicateKind, MappingPatternEntryPredicateKind,
     MappingPatternPredicateKind, PatternPredicate, PatternPredicateKind, PatternSubject, Predicate,
     PredicateNode, PredicateOrLiteral, ScopedPredicateId, SequencePatternPredicateKind,
@@ -389,7 +389,7 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     active_boolean_test_scope: Option<FileScopeId>,
 
     /// Per-scope exception contexts for nested `try` and `with` statements.
-    exception_context_stack_manager: ExceptionContextStackManager,
+    exception_context_stack_manager: ExceptionContextStackManager<'db>,
 
     /// Flags about the file's global scope
     has_future_annotations: bool,
@@ -482,6 +482,11 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     /// basedpython: whether a `let` / `var` declaration inside a block is visible
     /// only within that block. See [`Db::block_scoped_declarations`].
     block_scoped_declarations: bool,
+
+    /// basedpython: whether the exceptions raised in this file are tracked, so that
+    /// a `with` statement asks which one each exceptional exit raises. See
+    /// [`Db::python_exception_tracking`].
+    tracks_exceptions: bool,
 
     /// basedpython: the blocks of the current scope still being visited, outermost
     /// first, each holding the `let` / `var` declarations written directly inside
@@ -607,6 +612,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             visiting_attribute_object: false,
 
             block_scoped_declarations: db.block_scoped_declarations(file.file(db)),
+            tracks_exceptions: file.file(db).source_type(db).is_basedpython()
+                || db.python_exception_tracking(file.file(db)),
             open_blocks: Vec::new(),
             block_declarations_by_scope: FxHashMap::default(),
         };
@@ -3845,6 +3852,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     ///
     /// Skips snapshot construction when no enclosing `try` or `with` context can handle exceptions.
     fn record_exception_checkpoint(&mut self) {
+        self.record_exception_checkpoint_raising(CheckpointCause::Anything);
+    }
+
+    /// basedpython: [`Self::record_exception_checkpoint`] for a point that says what it raises
+    fn record_exception_checkpoint_raising(&mut self, cause: CheckpointCause<'db>) {
         if !self
             .exception_context_stack_manager
             .has_active_exception_handler(self)
@@ -3854,7 +3866,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
         let mut exception_context_stack_manager =
             std::mem::take(&mut self.exception_context_stack_manager);
-        exception_context_stack_manager.record_exception_checkpoint(self);
+        exception_context_stack_manager.record_exception_checkpoint(self, cause);
         self.exception_context_stack_manager = exception_context_stack_manager;
     }
 
@@ -5605,8 +5617,15 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     if !access.is_use() {
                         self.ast_ids.record_expression(expr, self.current_scope());
                     }
-                    let can_raise = self.name_access_can_raise(name, access);
-                    self.record_exception_checkpoint_if(can_raise);
+                    if self.name_access_can_raise(name, access) {
+                        // basedpython: looking up a name that may be unbound raises a known
+                        // exception, where an attribute or a subscript can run any code at all
+                        self.record_exception_checkpoint_raising(if self.tracks_exceptions {
+                            CheckpointCause::NameLookup
+                        } else {
+                            CheckpointCause::Anything
+                        });
+                    }
                     let (symbol, added) = self.current_place_table_mut().add_name(&name.id);
                     let place_id = ScopedPlaceId::from(symbol);
                     if added {
@@ -7165,28 +7184,42 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 self.visit_block_body(body);
 
                 for item in items.iter().rev() {
-                    let exceptional_entries = self
+                    let groups = self
                         .exception_context_stack_manager
                         .finish_context_manager_context();
 
-                    if let Some(normal_exit) = self
-                        .current_use_def_map_mut()
-                        .merge_exception_checkpoints(exceptional_entries)
-                    {
-                        if normal_exit.is_always_unreachable() {
-                            self.exception_context_stack_manager
-                                .record_deferred_terminal_context_manager_exit();
-                        }
-                        let context_expr = &item.context_expr;
-                        let expression = self
-                            .expressions_by_node
+                    let context_expr = &item.context_expr;
+                    let expression = (!groups.is_empty()).then(|| {
+                        self.expressions_by_node
                             .get(&ExpressionNodeKey::from(context_expr))
                             .copied()
-                            .unwrap_or_else(|| self.add_standalone_expression(context_expr));
+                            .unwrap_or_else(|| self.add_standalone_expression(context_expr))
+                    });
+
+                    // basedpython: whether the manager swallows an exception depends on what was
+                    // raised, so each kind of raise is entered from its own checkpoints, under a
+                    // predicate of its own. without exception tracking there is one kind
+                    let mut normal_exit = None;
+                    let mut suppressed_exits = Vec::new();
+                    for (raised, checkpoints) in groups {
+                        if let Some(normal_exit) = &normal_exit {
+                            self.flow_restore(FlowSnapshot::clone(normal_exit));
+                        }
+                        let Some(exit) = self
+                            .current_use_def_map_mut()
+                            .merge_exception_checkpoints(checkpoints)
+                        else {
+                            continue;
+                        };
+                        normal_exit.get_or_insert(exit);
+                        let Some(expression) = expression else {
+                            continue;
+                        };
                         let predicate = PredicateOrLiteral::Predicate(Predicate {
                             node: PredicateNode::ContextManagerSuppresses {
                                 expression,
                                 is_async: *is_async,
+                                raised,
                             },
                             is_positive: true,
                         });
@@ -7195,7 +7228,19 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                         self.record_ambiguous_reachability();
                         self.current_use_def_map_mut()
                             .record_call_gate(predicate_id);
+                        suppressed_exits.push(self.flow_snapshot());
+                    }
 
+                    if let Some(normal_exit) = normal_exit {
+                        if normal_exit.is_always_unreachable() {
+                            self.exception_context_stack_manager
+                                .record_deferred_terminal_context_manager_exit();
+                        }
+                        // the flow is already the last kind's suppressed exit
+                        suppressed_exits.pop();
+                        for suppressed_exit in suppressed_exits {
+                            self.flow_merge(suppressed_exit);
+                        }
                         self.flow_merge(normal_exit);
                     }
 
@@ -7651,10 +7696,27 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 self.in_finally_statement = was_in_finally_statement;
             }
 
-            ast::Stmt::Raise(_) => {
+            ast::Stmt::Raise(raise) => {
                 walk_stmt(self, stmt);
                 self.record_raise_exit(stmt.range());
-                self.record_exception_checkpoint();
+                // basedpython: a context manager that swallows some exceptions but not others
+                // needs to know which this raises. only a `with` body in a file whose
+                // exceptions are tracked asks, so nothing is recorded for the rest
+                let cause = match raise.exc.as_deref() {
+                    Some(exc)
+                        if self.tracks_exceptions
+                            && self.exception_context_stack_manager.in_context_manager() =>
+                    {
+                        let expression = self
+                            .expressions_by_node
+                            .get(&ExpressionNodeKey::from(exc))
+                            .copied()
+                            .unwrap_or_else(|| self.add_standalone_expression(exc));
+                        CheckpointCause::Raise(expression)
+                    }
+                    _ => CheckpointCause::Anything,
+                };
+                self.record_exception_checkpoint_raising(cause);
                 self.record_terminal_finally_entry();
                 // Everything in the current block after a terminal statement is unreachable.
                 self.mark_unreachable();

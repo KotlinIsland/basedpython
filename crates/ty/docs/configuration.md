@@ -985,6 +985,61 @@ Defaults to `true`, and to `false` under the `ty-compatible` type checking prese
 
 ---
 
+### `python-exception-tracking`
+
+Whether the exceptions raised in the project's python files are tracked, as they are in
+basedpython files. This is a basedpython feature. A dependency's python is not tracked:
+a call into it raises nothing, as a call into a stub does.
+
+Python has no `raises` clause, so a python function's exception set is what its body
+raises. Tracking it means a basedpython caller sees what a call into python code can raise,
+and a `with` statement in a python file knows which exceptions its context manager can
+swallow — so the code after it is reachable only when the manager may swallow what its
+body raised:
+
+```python
+from contextlib import contextmanager
+
+@contextmanager
+def ignore_type_errors():
+    try:
+        yield
+    except TypeError:
+        pass
+
+def f():
+    with ignore_type_errors():
+        raise TypeError
+    print("reached")  # reachable, since the manager swallows the `TypeError`
+```
+
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset, where a
+context manager suppresses exceptions only when its exit method returns `bool`.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.analysis]
+    # Track exceptions in basedpython files only
+    python-exception-tracking = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [analysis]
+    # Track exceptions in basedpython files only
+    python-exception-tracking = false
+    ```
+
+---
+
 ### `replace-imports-with-any`
 
 A list of module glob patterns whose imports should be replaced with `typing.Any`.
@@ -3325,6 +3380,67 @@ Defaults to `true`, and to `false` under the `ty-compatible` type checking prese
     [overrides.analysis]
     # Solve an unsolved type variable to `Unknown` rather than `Never`
     precise-unsolved-typevars = false
+    ```
+
+---
+
+#### `python-exception-tracking`
+
+Whether the exceptions raised in the project's python files are tracked, as they are in
+basedpython files. This is a basedpython feature. A dependency's python is not tracked:
+a call into it raises nothing, as a call into a stub does.
+
+Python has no `raises` clause, so a python function's exception set is what its body
+raises. Tracking it means a basedpython caller sees what a call into python code can raise,
+and a `with` statement in a python file knows which exceptions its context manager can
+swallow — so the code after it is reachable only when the manager may swallow what its
+body raised:
+
+```python
+from contextlib import contextmanager
+
+@contextmanager
+def ignore_type_errors():
+    try:
+        yield
+    except TypeError:
+        pass
+
+def f():
+    with ignore_type_errors():
+        raise TypeError
+    print("reached")  # reachable, since the manager swallows the `TypeError`
+```
+
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset, where a
+context manager suppresses exceptions only when its exit method returns `bool`.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    include = ["src"]
+
+    [tool.ty.overrides.analysis]
+    # Track exceptions in basedpython files only
+    python-exception-tracking = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    include = ["src"]
+
+    [overrides.analysis]
+    # Track exceptions in basedpython files only
+    python-exception-tracking = false
     ```
 
 ---

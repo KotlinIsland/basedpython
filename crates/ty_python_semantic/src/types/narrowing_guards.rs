@@ -12,11 +12,12 @@ use ty_python_core::place::{PlaceExpr, ScopedPlaceId};
 use ty_python_core::place_table;
 use ty_python_core::scope::{NodeWithScopeKind, ScopeId};
 
-use crate::Db;
-use crate::types::Type;
+use crate::types::exceptions::{CallSolution, substitute_solution};
 use crate::types::function::FunctionDecorators;
 use crate::types::inferred_narrowing::variable_scope_of;
-use crate::types::signatures::{NarrowingGuard, NarrowingGuardKind, Parameters};
+use crate::types::signatures::{NarrowingGuard, NarrowingGuardKind, Parameters, Signature};
+use crate::types::{Type, any_over_type};
+use crate::{Db, ProgramEnvironment};
 
 /// What a guard's root name refers to at a call site.
 pub(crate) enum GuardRoot<'ast> {
@@ -149,6 +150,39 @@ pub(crate) fn narrowed_scope_place<'db>(
 ) -> Option<ScopedPlaceId> {
     let place = PlaceExpr::from_symbol_with_members(&guard.name, &guard.members)?;
     place_table(db, scope).place_id(&place)
+}
+
+/// A type a guard narrows by, as one call sees it: with the callee's own type parameters
+/// replaced by what the call solved them to.
+///
+/// `def same(x: object, t: type[T]) -> x is T else False` narrows by whatever `T` is at each
+/// call, so `same(v, int)` narrows `v` to `int`. Where the call solved nothing — it did not
+/// bind, or nothing recorded what it solved — a callee's own `T` left in the type names no
+/// type at the call site, and the guard says nothing there. A type parameter of the caller,
+/// such as a `U` the caller passed on, is left as it is: it names a real type there.
+pub(crate) fn guard_type_at_call<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    signature: &Signature<'db>,
+    solution: Option<CallSolution<'db>>,
+    ty: Type<'db>,
+) -> Option<Type<'db>> {
+    let ty = match solution {
+        Some(CallSolution::Solved(solution)) => substitute_solution(db, env, ty, solution),
+        Some(CallSolution::Unbound) | None => ty,
+    };
+    let Some(generic_context) = signature.generic_context else {
+        return Some(ty);
+    };
+    let names_own_parameter = any_over_type(db, env, ty, false, |ty| {
+        let Type::TypeVar(bound_typevar) = ty else {
+            return false;
+        };
+        generic_context
+            .variables(db)
+            .any(|own| own.is_occurrence_of_same_parameter(db, bound_typevar))
+    });
+    (!names_own_parameter).then_some(ty)
 }
 
 /// The names a guard's place is made of, root first, for diagnostics.

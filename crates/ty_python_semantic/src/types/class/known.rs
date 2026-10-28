@@ -218,6 +218,9 @@ pub enum KnownClass {
 
     /// `ty_extensions.Character`
     Character,
+    /// basedpython: `ty_extensions.Yield`, the fate of an exception thrown in at a `yield`, in a
+    /// `raises` clause
+    Yield,
 
     /// `ty_extensions._internal.AsyncIterable`
     TyExtensionsAsyncIterable,
@@ -506,6 +509,7 @@ impl KnownClass {
             | Self::ReMatch
             | Self::RePattern
             | Self::Character
+            | Self::Yield
             | Self::ByStaticProperty
             | Self::DjangoOneToOneField
             | Self::DjangoManyToManyField
@@ -675,6 +679,7 @@ impl KnownClass {
             | Self::AssertionError
             | Self::RuntimeError
             | Self::Character
+            | Self::Yield
             | Self::ByStaticProperty
             | Self::DjangoOneToOneField
             | Self::DjangoManyToManyField
@@ -763,7 +768,7 @@ impl KnownClass {
             Self::Bytearray => Properties::empty(),
             Self::Bytes => Properties::empty(),
             Self::ChainMap => Properties::empty(),
-            Self::Character => Properties::empty(),
+            Self::Character | Self::Yield => Properties::empty(),
             Self::Classmethod => Properties::empty(),
             Self::Complex => Properties::empty(),
             Self::ConstraintSet => Properties::empty(),
@@ -1024,6 +1029,7 @@ impl KnownClass {
             Self::NamedTupleFallback => "NamedTupleFallback",
             Self::NamedTupleLike => "NamedTupleLike",
             Self::Character => "Character",
+            Self::Yield => "Yield",
             Self::ConstraintSet => "ConstraintSet",
             Self::ConstraintSetSolution => "ConstraintSetSolution",
             Self::GenericContext => "GenericContext",
@@ -1504,7 +1510,7 @@ impl KnownClass {
             | Self::OrderedDict => KnownModule::Collections,
             Self::Field | Self::KwOnly => KnownModule::Dataclasses,
             Self::NamedTupleFallback | Self::TypedDictFallback => KnownModule::TypeCheckerInternals,
-            Self::Character => KnownModule::TyExtensions,
+            Self::Character | Self::Yield => KnownModule::TyExtensions,
             Self::NamedTupleLike
             | Self::ConstraintSet
             | Self::ConstraintSetSolution
@@ -1666,6 +1672,7 @@ impl KnownClass {
             "NamedTupleFallback" => &[Self::NamedTupleFallback],
             "NamedTupleLike" => &[Self::NamedTupleLike],
             "Character" => &[Self::Character],
+            "Yield" => &[Self::Yield],
             "ConstraintSet" => &[Self::ConstraintSet],
             "ConstraintSetSolution" => &[Self::ConstraintSetSolution],
             "GenericContext" => &[Self::GenericContext],
@@ -1835,6 +1842,7 @@ impl KnownClass {
             | Self::ReMatch
             | Self::RePattern
             | Self::Character
+            | Self::Yield
             | Self::ByStaticProperty
             | Self::DjangoOneToOneField
             | Self::DjangoManyToManyField

@@ -204,6 +204,23 @@ impl Walk<'_> {
     }
 }
 
+/// walks the children of `expr` that the lowered python still holds. a callable type's
+/// `raises` clause is erased, so `() -> Iterator[None] raises Yield[F]` reads nothing from
+/// `Yield` or `F` when it is evaluated
+fn walk_evaluated<'a, V: Visitor<'a> + ?Sized>(visitor: &mut V, expr: &'a Expr) {
+    if let Expr::CallableType(callable) = expr {
+        if let Some(receiver) = &callable.receiver {
+            visitor.visit_expr(receiver);
+        }
+        for argument in &callable.args {
+            visitor.visit_expr(argument);
+        }
+        visitor.visit_expr(&callable.returns);
+    } else {
+        walk_expr(visitor, expr);
+    }
+}
+
 fn holds_refused_class_subscript(types: &dyn TypeInfo, annotation: &Expr) -> bool {
     struct Finder<'a> {
         types: &'a dyn TypeInfo,
@@ -219,7 +236,7 @@ fn holds_refused_class_subscript(types: &dyn TypeInfo, annotation: &Expr) -> boo
                             && self.types.subscript_calls_the_class(&subscript.value))
             );
             if !self.found {
-                walk_expr(self, expr);
+                walk_evaluated(self, expr);
             }
         }
     }
@@ -291,7 +308,7 @@ impl DeferredReads<'_> {
                 {
                     self.names.insert(name.id.to_string());
                 }
-                walk_expr(self, expr);
+                walk_evaluated(self, expr);
             }
         }
         let mut names = Names {
@@ -388,7 +405,7 @@ impl<'a> Visitor<'a> for DeferredReads<'_> {
         }
         // what a quote left out may hold more: the metadata of an `Annotated`, a call's
         // other arguments
-        walk_expr(self, expr);
+        walk_evaluated(self, expr);
     }
 }
 
@@ -434,7 +451,7 @@ impl Quoter<'_> {
                     self.found = true;
                     return;
                 }
-                walk_expr(self, expr);
+                walk_evaluated(self, expr);
             }
         }
         let mut finder = Finder {

@@ -3334,6 +3334,7 @@ impl_expression_has_type!(ast::ExprIpyEscapeCommand);
 impl_expression_has_type!(ast::ExprCallableType);
 impl_expression_has_type!(ast::ExprProtocolType);
 impl_expression_has_type!(ast::ExprProtocolMethod);
+impl_expression_has_type!(ast::ExprPredicateElse);
 impl_expression_has_type!(ast::ExprStatement);
 
 /// basedpython: the class object a `class` statement binds, or `None` where the

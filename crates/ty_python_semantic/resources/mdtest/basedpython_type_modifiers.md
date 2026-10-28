@@ -245,6 +245,44 @@ def f(x: final A) -> None:
     reveal_type(x)  # revealed: A
 ```
 
+## `type[final T]` is the class `T` itself
+
+A class written in source is the class itself. A `type[T]` value may be any subclass of `T`, so it
+is not `type[final T]`, unless `T` is `@final` and has none:
+
+```by
+from typing import final as final_decorator
+
+@final_decorator
+class Leaf(Exception): ...
+
+def exactly(cls: type[final KeyError]):
+    reveal_type(cls)  # revealed: type[final KeyError]
+
+def f(cls: type[KeyError], leaf: type[Leaf]):
+    exactly(KeyError)  # no diagnostic
+    exactly(cls)  # error: [invalid-argument-type] "Argument to function `exactly` is incorrect: Expected `type[final KeyError]`, found `type[KeyError]`"
+    exactly(IndexError)  # error: [invalid-argument-type]
+    a: type[final Leaf] = leaf  # no diagnostic
+```
+
+A type parameter is solved through it from the class written at the call:
+
+```by
+def instance_of[T](cls: type[final T]) -> T:
+    return cls()
+
+def f(cls: type[KeyError]):
+    reveal_type(instance_of(KeyError))  # revealed: KeyError
+    instance_of(cls)  # error: [invalid-argument-type]
+```
+
+`literal` says nothing about a class:
+
+```by
+def f(cls: type[literal int]): ...  # error: [invalid-type-form] "`literal` cannot be applied to a class in `type[...]`"
+```
+
 ## a modifier binds tighter than a union
 
 `literal str | None` is `(literal str) | None`, so the `None` arm is unrestricted.

@@ -1,5 +1,6 @@
 use std::debug_assert_matches;
 
+use crate::predicate::CheckpointCause;
 use crate::reachability_constraints::ScopedReachabilityConstraintId;
 use crate::use_def::{
     ExceptionCheckpointKey, ExceptionCheckpoints, FlowSnapshot, UseDefMapBuilder,
@@ -9,23 +10,23 @@ use super::SemanticIndexBuilder;
 
 /// Active exception handlers and the flow states from which they can be entered.
 #[derive(Debug, Default)]
-pub(super) enum ExceptionHandlers {
+pub(super) enum ExceptionHandlers<'db> {
     /// No handlers are active, including after their snapshots have been taken.
     #[default]
     None,
     /// Handlers may catch the exception, but it can also propagate to an enclosing handler.
-    Propagating(ExceptionCheckpoints),
+    Propagating(CausedCheckpoints<'db>),
     /// A bare handler catches every exception and stops outward propagation.
-    CatchAll(ExceptionCheckpoints),
+    CatchAll(CausedCheckpoints<'db>),
 }
 
-impl ExceptionHandlers {
+impl ExceptionHandlers<'_> {
     pub(super) fn propagating() -> Self {
-        Self::Propagating(ExceptionCheckpoints::default())
+        Self::Propagating(CausedCheckpoints::default())
     }
 
     pub(super) fn catch_all() -> Self {
-        Self::CatchAll(ExceptionCheckpoints::default())
+        Self::CatchAll(CausedCheckpoints::default())
     }
 
     fn is_active(&self) -> bool {
@@ -37,15 +38,84 @@ impl ExceptionHandlers {
     }
 }
 
+/// basedpython: the checkpoints an exception may leave a suite from, kept apart by what can
+/// raise there.
+///
+/// Only a `with` context keeps causes apart, since whether its manager swallows an exception can
+/// depend on which exception it is. A `try` context records everything as
+/// [`CheckpointCause::Anything`], so it holds at most one group.
+#[derive(Debug, Default)]
+pub(super) struct CausedCheckpoints<'db> {
+    groups: Vec<CheckpointGroup<'db>>,
+}
+
+#[derive(Debug)]
+struct CheckpointGroup<'db> {
+    cause: CheckpointCause<'db>,
+    checkpoints: ExceptionCheckpoints,
+    /// the key of the flow state last recorded in this group, so that a state is recorded once
+    /// for each cause
+    last_key: ExceptionCheckpointKey,
+}
+
+impl<'db> CausedCheckpoints<'db> {
+    fn push(
+        &mut self,
+        use_def_map: &UseDefMapBuilder<'_>,
+        cause: CheckpointCause<'db>,
+        key: ExceptionCheckpointKey,
+    ) {
+        // a state already recorded as raising anything is entered under the predicate that
+        // assumes the least, which a narrower cause at the same state adds nothing to
+        if self.groups.iter().any(|group| {
+            group.last_key == key
+                && (group.cause == cause || group.cause == CheckpointCause::Anything)
+        }) {
+            return;
+        }
+        if let Some(group) = self.groups.iter_mut().find(|group| group.cause == cause) {
+            group.checkpoints.push(use_def_map);
+            group.last_key = key;
+            return;
+        }
+        let mut checkpoints = ExceptionCheckpoints::default();
+        checkpoints.push(use_def_map);
+        self.groups.push(CheckpointGroup {
+            cause,
+            checkpoints,
+            last_key: key,
+        });
+    }
+
+    /// The checkpoints of a `try` context, which records no cause but
+    /// [`CheckpointCause::Anything`].
+    fn into_checkpoints(self) -> ExceptionCheckpoints {
+        debug_assert!(self.groups.len() <= 1);
+        self.groups
+            .into_iter()
+            .next()
+            .map(|group| group.checkpoints)
+            .unwrap_or_default()
+    }
+
+    /// The checkpoints of a `with` context, each kind of raise on its own.
+    fn into_groups(self) -> Vec<(CheckpointCause<'db>, ExceptionCheckpoints)> {
+        self.groups
+            .into_iter()
+            .map(|group| (group.cause, group.checkpoints))
+            .collect()
+    }
+}
+
 /// Maintains a separate [`ExceptionContextStack`] for each scope.
 #[derive(Debug, Default)]
-pub(super) struct ExceptionContextStackManager {
-    stacks: Vec<ExceptionContextStack>,
+pub(super) struct ExceptionContextStackManager<'db> {
+    stacks: Vec<ExceptionContextStack<'db>>,
     /// Number of `try` and `with` contexts still collecting exception checkpoints.
     active_handler_count: usize,
 }
 
-impl ExceptionContextStackManager {
+impl<'db> ExceptionContextStackManager<'db> {
     /// Push a new [`ExceptionContextStack`] onto the stack of stacks.
     ///
     /// Each [`ExceptionContextStack`] is only valid for a single scope.
@@ -71,7 +141,7 @@ impl ExceptionContextStackManager {
     /// exceptions from propagating to enclosing suites.
     pub(super) fn push_try_context(
         &mut self,
-        exception_handlers: ExceptionHandlers,
+        exception_handlers: ExceptionHandlers<'db>,
         has_finally: bool,
     ) {
         self.active_handler_count += usize::from(exception_handlers.is_active());
@@ -90,15 +160,20 @@ impl ExceptionContextStackManager {
     ///
     /// Removing the context before its exit method runs prevents it from suppressing exceptions
     /// raised by its own exit method.
-    pub(super) fn finish_context_manager_context(&mut self) -> ExceptionCheckpoints {
+    ///
+    /// basedpython: the checkpoints come apart by what can raise at them, since the manager may
+    /// swallow one exception and not another.
+    pub(super) fn finish_context_manager_context(
+        &mut self,
+    ) -> Vec<(CheckpointCause<'db>, ExceptionCheckpoints)> {
         let snapshots = self.take_exception_snapshots();
         let context = self.current_exception_context_stack().pop_context();
         debug_assert_matches!(context.kind, ExceptionContextKind::With);
-        snapshots
+        snapshots.into_groups()
     }
 
     /// Removes the current `try` context after its handlers have been deactivated.
-    pub(super) fn pop_try_context(&mut self) -> ExceptionContext {
+    pub(super) fn pop_try_context(&mut self) -> ExceptionContext<'db> {
         let context = self.current_exception_context_stack().pop_context();
         debug_assert_matches!(context.kind, ExceptionContextKind::Try { .. });
         debug_assert!(!context.exception_handlers.is_active());
@@ -110,14 +185,20 @@ impl ExceptionContextStackManager {
     ///
     /// Taking the snapshots deactivates the suite's handlers before their bodies are visited.
     pub(super) fn end_try_suite(&mut self) -> ExceptionCheckpoints {
-        self.take_exception_snapshots()
+        self.take_exception_snapshots().into_checkpoints()
     }
 
     /// Records a checkpoint for every active `try` or `with` context that could handle an
     /// exception raised at the current point in control flow.
     ///
     /// Crosses eager scopes, but stops at lazy scopes, unreachable flow, and bare handlers.
-    pub(super) fn record_exception_checkpoint(&mut self, builder: &mut SemanticIndexBuilder) {
+    ///
+    /// basedpython: `cause` says what can raise here, which only a `with` context keeps.
+    pub(super) fn record_exception_checkpoint(
+        &mut self,
+        builder: &mut SemanticIndexBuilder,
+        cause: CheckpointCause<'db>,
+    ) {
         debug_assert_eq!(self.stacks.len(), builder.scope_stack.len());
 
         let mut has_intervening_finally = false;
@@ -132,9 +213,11 @@ impl ExceptionContextStackManager {
                 break;
             }
 
-            if !exception_context_stack
-                .record_exception_checkpoint(use_def_map, &mut has_intervening_finally)
-            {
+            if !exception_context_stack.record_exception_checkpoint(
+                use_def_map,
+                cause,
+                &mut has_intervening_finally,
+            ) {
                 break;
             }
 
@@ -166,6 +249,16 @@ impl ExceptionContextStackManager {
         }
 
         false
+    }
+
+    /// basedpython: whether a context manager in this scope is still collecting checkpoints.
+    pub(super) fn in_context_manager(&self) -> bool {
+        self.stacks.last().is_some_and(|stack| {
+            stack.0.iter().any(|context| {
+                matches!(context.kind, ExceptionContextKind::With)
+                    && context.exception_handlers.is_active()
+            })
+        })
     }
 
     /// Returns whether an enclosing context manager has already seen an exception checkpoint.
@@ -207,7 +300,7 @@ impl ExceptionContextStackManager {
     }
 
     /// Takes the current context's snapshots and updates the number of active handlers.
-    fn take_exception_snapshots(&mut self) -> ExceptionCheckpoints {
+    fn take_exception_snapshots(&mut self) -> CausedCheckpoints<'db> {
         if let Some(snapshots) = self
             .current_exception_context_stack()
             .take_exception_snapshots()
@@ -215,12 +308,12 @@ impl ExceptionContextStackManager {
             self.active_handler_count -= 1;
             snapshots
         } else {
-            ExceptionCheckpoints::default()
+            CausedCheckpoints::default()
         }
     }
 
     /// Retrieve the [`ExceptionContextStack`] that is relevant for the current scope.
-    fn current_exception_context_stack(&mut self) -> &mut ExceptionContextStack {
+    fn current_exception_context_stack(&mut self) -> &mut ExceptionContextStack<'db> {
         self.stacks
             .last_mut()
             .expect("There should always be at least one `ExceptionContextStack` on the stack")
@@ -229,9 +322,9 @@ impl ExceptionContextStackManager {
 
 /// The contexts of nested `try` and `with` statements for a single scope.
 #[derive(Debug, Default)]
-struct ExceptionContextStack(Vec<ExceptionContext>);
+struct ExceptionContextStack<'db>(Vec<ExceptionContext<'db>>);
 
-impl ExceptionContextStack {
+impl<'db> ExceptionContextStack<'db> {
     /// Returns whether a `try` or `with` context is still collecting exception checkpoints.
     fn has_active_exception_handler(&self) -> bool {
         self.0
@@ -240,7 +333,7 @@ impl ExceptionContextStack {
     }
 
     /// Registers a `try` statement and whether exceptions must first pass through cleanup.
-    fn push_try_context(&mut self, exception_handlers: ExceptionHandlers, has_finally: bool) {
+    fn push_try_context(&mut self, exception_handlers: ExceptionHandlers<'db>, has_finally: bool) {
         self.0.push(ExceptionContext::new(
             ExceptionContextKind::Try { has_finally },
             exception_handlers,
@@ -256,14 +349,14 @@ impl ExceptionContextStack {
     }
 
     /// Pop an [`ExceptionContext`] off the stack.
-    fn pop_context(&mut self) -> ExceptionContext {
+    fn pop_context(&mut self) -> ExceptionContext<'db> {
         self.0
             .pop()
             .expect("Cannot pop an exception context off an empty `ExceptionContextStack`")
     }
 
     /// Takes the innermost context's snapshots if it has active handlers, deactivating them.
-    fn take_exception_snapshots(&mut self) -> Option<ExceptionCheckpoints> {
+    fn take_exception_snapshots(&mut self) -> Option<CausedCheckpoints<'db>> {
         let context = self
             .0
             .last_mut()
@@ -286,6 +379,7 @@ impl ExceptionContextStack {
     fn record_exception_checkpoint(
         &mut self,
         use_def_map: &UseDefMapBuilder<'_>,
+        cause: CheckpointCause<'db>,
         has_intervening_finally: &mut bool,
     ) -> bool {
         let checkpoint_key = use_def_map.exception_checkpoint_key();
@@ -299,10 +393,12 @@ impl ExceptionContextStack {
                 ExceptionHandlers::None => context.has_escaping_exception = true,
                 ExceptionHandlers::Propagating(snapshots)
                 | ExceptionHandlers::CatchAll(snapshots) => {
-                    if context.last_checkpoint_key != Some(checkpoint_key) {
-                        snapshots.push(use_def_map);
-                        context.last_checkpoint_key = Some(checkpoint_key);
-                    }
+                    let cause = match context.kind {
+                        ExceptionContextKind::With => cause,
+                        ExceptionContextKind::Try { .. } => CheckpointCause::Anything,
+                    };
+                    snapshots.push(use_def_map, cause, checkpoint_key);
+                    context.last_checkpoint_key = Some(checkpoint_key);
                     if context.exception_handlers.is_catch_all() {
                         return false;
                     }
@@ -329,7 +425,7 @@ impl ExceptionContextStack {
     }
 
     /// Finds the nearest enclosing `try`, skipping context managers.
-    fn innermost_try(&mut self) -> Option<&mut ExceptionContext> {
+    fn innermost_try(&mut self) -> Option<&mut ExceptionContext<'db>> {
         self.0
             .iter_mut()
             .rev()
@@ -348,8 +444,8 @@ enum ExceptionContextKind {
 ///
 /// Only `try` contexts also collect terminal entries for a `finally` suite.
 #[derive(Debug)]
-pub(super) struct ExceptionContext {
-    exception_handlers: ExceptionHandlers,
+pub(super) struct ExceptionContext<'db> {
+    exception_handlers: ExceptionHandlers<'db>,
     kind: ExceptionContextKind,
     last_checkpoint_key: Option<ExceptionCheckpointKey>,
     /// Whether an exception escaped this suite and must also propagate after its cleanup.
@@ -362,8 +458,8 @@ pub(super) struct ExceptionContext {
     terminal_finally_entry_snapshots: Vec<FlowSnapshot>,
 }
 
-impl ExceptionContext {
-    fn new(kind: ExceptionContextKind, exception_handlers: ExceptionHandlers) -> Self {
+impl<'db> ExceptionContext<'db> {
+    fn new(kind: ExceptionContextKind, exception_handlers: ExceptionHandlers<'db>) -> Self {
         Self {
             exception_handlers,
             kind,

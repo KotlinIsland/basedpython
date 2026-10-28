@@ -67,6 +67,18 @@ pub trait Db: ModuleResolverDb {
         let _ = file;
         true
     }
+
+    /// basedpython: whether the exceptions raised in a python file are tracked, as
+    /// they always are in basedpython.
+    ///
+    /// A `with` statement that tracks them asks which exception each `raise` in its
+    /// body raises, so the semantic index keeps those apart only where something
+    /// will ask. Handed down like [`Db::block_scoped_declarations`]; a database with
+    /// no settings to consult does not track them.
+    fn python_exception_tracking(&self, file: File) -> bool {
+        let _ = file;
+        false
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]

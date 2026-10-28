@@ -197,6 +197,12 @@ pub(crate) enum ErrorContext<'db> {
         source: Option<Type<'db>>,
         target: Type<'db>,
     },
+    /// basedpython: `source` can raise, or do with an exception thrown in, something its
+    /// `raises` set `target` does not allow
+    RaisesMore {
+        source: Type<'db>,
+        target: Type<'db>,
+    },
     IncompatibleParameterTypes {
         source: Type<'db>,
         target: Type<'db>,
@@ -624,6 +630,11 @@ impl<'db> ErrorContext<'db> {
                     ),
                 }
             }
+            Self::RaisesMore { source, target } => format!(
+                "its exception set is `{}`, where `{}` is allowed",
+                source.display(db, env),
+                target.display(db, env)
+            ),
             Self::IncompatibleParameterTypes {
                 source,
                 target,

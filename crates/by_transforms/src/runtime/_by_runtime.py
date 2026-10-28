@@ -536,15 +536,31 @@ def _by_raises(_allowed, _name, _resolve=None, _own=(), _receiver=()):
                 f"{_name} raised {type(_exc).__name__}, which its `raises` clause does not include"
             ) from _exc
 
+    # a generator is driven by hand rather than with `yield from`, so the guard
+    # sees what is thrown in at a `yield`: one that comes back out unchanged is
+    # the caller's exception passing through, not one the generator raised
     def _wrap(_shape, _call, _generic):
         if inspect.isasyncgenfunction(_shape):
             @functools.wraps(_shape)
             async def _wrapper(*_args, **_kwargs):
+                _gen = _call(*_args, **_kwargs)
+                _thrown = None
                 try:
-                    async for _item in _call(*_args, **_kwargs):
-                        yield _item
+                    _value = await _gen.__anext__()
+                    while True:
+                        try:
+                            _sent = yield _value
+                        except BaseException as _exc:
+                            _thrown = _exc
+                            _value = await _gen.athrow(_exc)
+                        else:
+                            _thrown = None
+                            _value = await _gen.asend(_sent)
+                except StopAsyncIteration:
+                    return
                 except BaseException as _exc:
-                    _check(_exc, _generic, _args)
+                    if _exc is not _thrown:
+                        _check(_exc, _generic, _args)
                     raise
         elif inspect.iscoroutinefunction(_shape):
             @functools.wraps(_shape)
@@ -557,10 +573,24 @@ def _by_raises(_allowed, _name, _resolve=None, _own=(), _receiver=()):
         elif inspect.isgeneratorfunction(_shape):
             @functools.wraps(_shape)
             def _wrapper(*_args, **_kwargs):
+                _gen = _call(*_args, **_kwargs)
+                _thrown = None
                 try:
-                    yield from _call(*_args, **_kwargs)
+                    _value = next(_gen)
+                    while True:
+                        try:
+                            _sent = yield _value
+                        except BaseException as _exc:
+                            _thrown = _exc
+                            _value = _gen.throw(_exc)
+                        else:
+                            _thrown = None
+                            _value = _gen.send(_sent)
+                except StopIteration as _stop:
+                    return _stop.value
                 except BaseException as _exc:
-                    _check(_exc, _generic, _args)
+                    if _exc is not _thrown:
+                        _check(_exc, _generic, _args)
                     raise
         else:
             @functools.wraps(_shape)

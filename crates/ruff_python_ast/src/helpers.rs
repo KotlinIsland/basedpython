@@ -124,7 +124,10 @@ impl SideEffect {
             | Expr::Yield(_)
             | Expr::YieldFrom(_)
             | Expr::IpyEscapeCommand(_) => Self::Present,
-            Expr::CallableType(_) | Expr::ProtocolType(_) | Expr::ProtocolMethod(_) => Self::Absent,
+            Expr::CallableType(_)
+            | Expr::ProtocolType(_)
+            | Expr::ProtocolMethod(_)
+            | Expr::PredicateElse(_) => Self::Absent,
             // a statement expression runs arbitrary statements
             Expr::Statement(_) => Self::Present,
 
@@ -190,6 +193,7 @@ const fn is_known_safe_binop_operand(expr: &Expr) -> bool {
         | Expr::CallableType(_)
         | Expr::ProtocolType(_)
         | Expr::ProtocolMethod(_)
+        | Expr::PredicateElse(_)
         | Expr::Statement(_)
         | Expr::TString(_) => false,
     }
@@ -459,6 +463,11 @@ where
             Expr::ProtocolMethod(ast::ExprProtocolMethod { signature, .. }) => {
                 any_over_expr(signature, &mut *func)
             }
+            Expr::PredicateElse(ast::ExprPredicateElse {
+                when_true,
+                when_false,
+                ..
+            }) => any_over_expr(when_true, &mut *func) || any_over_expr(when_false, &mut *func),
             Expr::Statement(ast::ExprStatement { stmt, .. }) => any_over_stmt(stmt, &mut *func),
             Expr::Name(_)
             | Expr::StringLiteral(_)
@@ -1183,6 +1192,13 @@ impl ParameterModifiers {
 pub enum ReturnGuardForm<'a> {
     /// `-> place is T`: narrows where the call evaluates truthy.
     Predicate { ty: &'a Expr },
+    /// `-> place is T else place is not U`: narrows to `T` where the call evaluates truthy and
+    /// away from `U` where it evaluates falsy. `otherwise` is `None` for `else False`, where a
+    /// falsy result says nothing.
+    PredicateElse {
+        ty: &'a Expr,
+        otherwise: Option<&'a Expr>,
+    },
     /// `-> asserts name` (`is_positive`) or `-> asserts not name`: narrows the place by
     /// truthiness once the call returns.
     Asserts { is_positive: bool },
@@ -1269,8 +1285,37 @@ pub fn callable_parameter_label(argument: &Expr) -> Option<&Name> {
 }
 
 /// basedpython: the narrowing predicate a return type spells, `place is T` — a function's
-/// return annotation, or the return of a callable type, `(x: object) -> (x is int)`.
+/// return annotation, or the return of a callable type, `(x: object) -> (x is int)` — or
+/// `place is T else place is not U`, whose two outcomes narrow differently.
 pub fn predicate_guard(returns: &Expr) -> Option<ReturnGuard<'_>> {
+    if let Expr::PredicateElse(predicate) = returns {
+        let ReturnGuard {
+            place,
+            form: ReturnGuardForm::Predicate { ty },
+        } = predicate_guard(&predicate.when_true)?
+        else {
+            return None;
+        };
+        let otherwise = if matches!(
+            predicate.when_false.as_ref(),
+            Expr::BooleanLiteral(ast::ExprBooleanLiteral { value: false, .. })
+        ) {
+            None
+        } else {
+            let negated = negated_narrowing_predicate(&predicate.when_false)?;
+            let (negated_place, _, excluded) = negated.as_single()?;
+            if crate::comparable::ComparableExpr::from(negated_place)
+                != crate::comparable::ComparableExpr::from(place)
+            {
+                return None;
+            }
+            Some(excluded)
+        };
+        return Some(ReturnGuard {
+            place,
+            form: ReturnGuardForm::PredicateElse { ty, otherwise },
+        });
+    }
     let Expr::Compare(compare) = returns else {
         return None;
     };
@@ -1359,12 +1404,34 @@ pub fn raises_clause_spans(
     let raises = function.raises.as_deref()?;
 
     // the clause follows the return annotation, or the parameter list when there
-    // is none. tokenizing the gap finds the keyword without being fooled by the
-    // word appearing in a comment or in the annotation next to it
+    // is none
     let signature_end = function
         .returns
         .as_deref()
         .map_or_else(|| function.parameters.end(), Ranged::end);
+    clause_spans(source, signature_end, raises, function.end())
+}
+
+/// basedpython: locate a callable type's `raises` clause in `source`, as
+/// [`raises_clause_spans`] does for a function's.
+pub fn callable_raises_clause_spans(
+    source: &str,
+    callable: &ast::ExprCallableType,
+) -> Option<RaisesClauseSpans> {
+    let raises = callable.raises()?;
+    clause_spans(source, callable.returns.end(), raises, callable.end())
+}
+
+/// The spans of a `raises` clause written after `signature_end`, declaring
+/// `raises`, in a construct ending at `construct_end`.
+fn clause_spans(
+    source: &str,
+    signature_end: TextSize,
+    raises: &Expr,
+    construct_end: TextSize,
+) -> Option<RaisesClauseSpans> {
+    // tokenizing the gap finds the keyword without being fooled by the word
+    // appearing in a comment or in the annotation next to it
     let gap = TextRange::new(signature_end, raises.start());
 
     let mut tokens = SimpleTokenizer::new(source, gap).skip_trivia();
@@ -1382,7 +1449,7 @@ pub fn raises_clause_spans(
 
     let mut end = raises.end();
     let mut closing =
-        SimpleTokenizer::new(source, TextRange::new(end, function.end())).skip_trivia();
+        SimpleTokenizer::new(source, TextRange::new(end, construct_end)).skip_trivia();
     for _ in 0..depth {
         let token = closing.next()?;
         if token.kind != SimpleTokenKind::RParen {
@@ -3540,6 +3607,7 @@ fn is_non_empty_f_string(expr: &ast::ExprFString) -> bool {
             Expr::CallableType(_) => false,
             Expr::ProtocolType(_) => false,
             Expr::ProtocolMethod(_) => false,
+            Expr::PredicateElse(_) => false,
             Expr::Statement(_) => false,
 
             // These literals may or may not be empty.

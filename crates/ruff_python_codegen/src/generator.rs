@@ -1874,6 +1874,16 @@ impl<'a> Generator<'a> {
                 self.p_id(&method.name);
                 self.unparse_expr(&method.signature, precedence::EXPR);
             }
+            Expr::PredicateElse(predicate) => {
+                assert_eq!(
+                    self.mode,
+                    Mode::BasedPython,
+                    "a narrowing predicate with an `else` should be transpiled before codegen"
+                );
+                self.unparse_expr(&predicate.when_true, precedence::EXPR);
+                self.p(" else ");
+                self.unparse_expr(&predicate.when_false, precedence::EXPR);
+            }
             Expr::Statement(statement) => {
                 assert_eq!(
                     self.mode,

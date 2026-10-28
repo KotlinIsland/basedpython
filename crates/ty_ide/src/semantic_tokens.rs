@@ -32,8 +32,9 @@ use bitflags::bitflags;
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
 use ruff_python_ast::helpers::{
-    consumed_keywords, if_let_keyword_range, parameter_modifiers, raises_clause_spans,
-    return_guards, word_token_ranges,
+    callable_raises_clause_spans, consumed_keywords, if_let_keyword_range,
+    negated_narrowing_predicate, parameter_modifiers, raises_clause_spans, return_guards,
+    word_token_ranges,
 };
 use ruff_python_ast::script::ScriptTag;
 use ruff_python_ast::token::TokenKind;
@@ -1528,10 +1529,20 @@ impl<'db> SemanticTokenVisitor<'db> {
             return Vec::new();
         };
 
+        // `a is T else a is not U` names its place on both sides
+        let negated_place = match func.returns.as_deref() {
+            Some(ast::Expr::PredicateElse(predicate)) => {
+                negated_narrowing_predicate(&predicate.when_false)
+                    .map(ast::ExprCompare::first_operand)
+            }
+            _ => None,
+        };
         guards
             .iter()
-            .filter_map(|guard| {
-                let root = place_root(guard.place)?;
+            .map(|guard| guard.place)
+            .chain(negated_place)
+            .filter_map(|place| {
+                let root = place_root(place)?;
                 let (index, parameter) = func
                     .parameters
                     .iter()
@@ -1871,6 +1882,16 @@ impl<'db> SemanticTokenVisitor<'db> {
             gap_start = arg.end();
         }
         self.visit_expr(&callable.returns);
+        if let Some(raises) = callable.raises() {
+            if let Some(spans) = callable_raises_clause_spans(self.source, callable) {
+                self.add_token(
+                    spans.keyword,
+                    SemanticTokenType::Keyword,
+                    SemanticTokenModifier::empty(),
+                );
+            }
+            self.visit_expr(raises);
+        }
     }
 
     /// basedpython: visits one field of a callable type's parameter list or of an
@@ -7933,6 +7954,48 @@ def h() -> int raises (
         "int" @ 94..97: Class
         "raises" @ 98..104: Keyword
         "TypeError" @ 111..120: Class
+        "#);
+    }
+
+    #[test]
+    fn semantic_tokens_callable_raises_keyword() {
+        let test = SemanticTokenTest::new_by(
+            "
+def f(callback: (int) -> str raises (ValueError | KeyError)): ...
+",
+        );
+
+        let tokens = test.highlight_file();
+
+        assert_snapshot!(test.to_snapshot(&tokens), @r#"
+        "f" @ 5..6: Function [definition]
+        "callback" @ 7..15: Parameter [definition]
+        "int" @ 18..21: Class
+        "str" @ 26..29: Class
+        "raises" @ 30..36: Keyword
+        "ValueError" @ 38..48: Class
+        "KeyError" @ 51..59: Class
+        "#);
+    }
+
+    #[test]
+    fn semantic_tokens_predicate_else_names_the_parameter_on_both_sides() {
+        let test = SemanticTokenTest::new_by(
+            "
+def f(value: object) -> value is OSError else value is not FileNotFoundError: ...
+",
+        );
+
+        let tokens = test.highlight_file();
+
+        assert_snapshot!(test.to_snapshot(&tokens), @r#"
+        "f" @ 5..6: Function [definition]
+        "value" @ 7..12: Parameter [definition]
+        "object" @ 14..20: Class
+        "value" @ 25..30: Parameter
+        "OSError" @ 34..41: Class
+        "value" @ 47..52: Parameter
+        "FileNotFoundError" @ 60..77: Class
         "#);
     }
 

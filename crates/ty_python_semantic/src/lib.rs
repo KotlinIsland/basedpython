@@ -388,6 +388,13 @@ pub struct AnalysisSettings {
     /// enabled as well. On its own it has no effect.
     pub lexical_return_callable_typevars_in_typeshed: bool,
 
+    /// Whether the exceptions raised in a python file are tracked, as they are in a basedpython one.
+    ///
+    /// Python has no `raises` clause, so a python function's set is what its body raises. That
+    /// set is what a basedpython caller sees, and what decides whether a `with` statement in the
+    /// file can swallow what its body raises.
+    pub python_exception_tracking: bool,
+
     /// Classes whose values do not count as a distinct member of an overlapping condition.
     ///
     /// Entries are qualified class names (`decimal.Decimal`); a class in `builtins` may also be
@@ -510,6 +517,7 @@ impl AnalysisSettings {
             precise_raising_literal_operations: basedpython,
             lexical_return_callable_typevars: false,
             lexical_return_callable_typevars_in_typeshed: false,
+            python_exception_tracking: basedpython,
             overlapping_condition_exempt_types: Box::default(),
             overlapping_condition_assume_truthy_instances: false,
             implicit_object_repr_exempt_types: Box::default(),

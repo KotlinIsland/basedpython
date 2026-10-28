@@ -619,6 +619,7 @@ fn is_extractable(expr: &Expr) -> bool {
         | Expr::CallableType(_)
         | Expr::ProtocolType(_)
         | Expr::ProtocolMethod(_)
+        | Expr::PredicateElse(_)
         | Expr::Statement(_) => false,
         _ => true,
     }

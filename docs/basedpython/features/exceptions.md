@@ -126,13 +126,17 @@ everything it was declared to allow — its bound, or its set of constraints
 
 the analysis reports what it can see in the body:
 
-- `raise X` and `raise X(...)`, and a bare `raise` inside a handler
+- `raise X` and `raise X(...)`
+- a bare `raise`: inside a handler it re-raises what that handler caught. outside
+    one it re-raises whatever the code calling the function is handling, which may
+    be any exception, so it raises `BaseException`
 - `assert`, which raises `AssertionError`
 - calls to functions whose body is visible, transitively
 
 everything else contributes nothing. in particular **a call into a stub raises
 nothing** — the standard library, any third-party dependency — until that stub
-carries a `raises` clause of its own. that is the only workable default:
+carries a `raises` clause of its own. a dependency's python is read the same way,
+even where `python-exception-tracking` follows the project's own python. that is the only workable default:
 assuming an unannotated callee raises anything would make every set
 `BaseException` and the feature useless
 
@@ -218,10 +222,193 @@ override-raise = "ignore"
 declare the base as raising (`def foo(self) raises TypeError`), handle the
 exception inside the override, or opt that method out with `raises ...`
 
+an override of a generator is also held to what the base's `Yield` says it does
+with an exception thrown in: it may swallow no more, and suppress no less
+
 only the nearest superclass defining the method is blamed, so a violation
 introduced part-way up a hierarchy is reported once rather than at every
 descendant. a constructor is exempt unless it is written with `override`, matching
 ty's policy for override compatibility
+
+## generators and context managers
+
+a generator can be handed an exception where it is suspended, and
+`contextlib.contextmanager` hands it whatever the body of a `with` statement
+raises. what the generator does with it decides whether that `with` statement
+swallows the exception, so it is part of the generator's set:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def ignore_type_errors() -> Generator[None]:  # raises Yield[Suppresses=TypeError]
+    try:
+        yield
+    except TypeError:
+        pass
+
+def f() raises Never:
+    with ignore_type_errors():
+        raise TypeError  # swallowed, so it does not escape `f`
+    print("reached")
+```
+
+a `Yield` member of the set says what happens to an exception thrown in at a
+`yield`:
+
+| member                        | an exception thrown in                      |
+| ----------------------------- | ------------------------------------------- |
+| `Yield[Suppresses=T]`         | of type `T` never escapes                   |
+| `Yield[MaySuppress=T]`        | of type `T` may escape, or may be swallowed |
+| `Yield`, or no `Yield` at all | always escapes                              |
+
+what may be swallowed includes what always is, so `MaySuppress` defaults to
+`Suppresses`, and a generator that does both names the first in the second too:
+`Yield[Suppresses=KeyError, MaySuppress=KeyError | OSError]`. a `MaySuppress`
+that leaves out part of its `Suppresses` is `invalid-raises-clause`. the member
+sits beside the generator's own exceptions: `raises OSError | Yield[Suppresses=TypeError]`.
+`Yield` is imported from `ty_extensions`
+
+`MaySuppress` is for a handler that can go either way, the usual shape of a
+selective suppressor:
+
+```by
+from collections.abc import Generator
+from ty_extensions import Yield
+
+def ignore_missing(path: str) -> Generator[None] raises Yield[MaySuppress=FileNotFoundError]:
+    try:
+        yield
+    except FileNotFoundError as error:
+        if error.filename != path:
+            raise
+```
+
+a handler that re-raises does not stop what it re-raises, and one that raises
+something else in its place still keeps the original from escaping. `yield from`
+hands the exception to the generator it delegates to, which may swallow
+anything, and a `finally` that can `return` may discard whatever is in flight. a
+declared `Yield` is checked against the body at every `yield`, as
+`undeclared-raise`: the body may swallow nothing the clause does not allow, and
+may let through nothing the clause says it suppresses. `Yield` on anything but
+a generator is `invalid-raises-clause`: nothing else has a `yield` for an
+exception to be thrown in at
+
+a function that returns a generator without being a generator function is where
+that generator comes from, not what it runs, so its body says nothing about what
+the generator raises or swallows. a context manager built from one may raise and
+swallow anything
+
+### `with` statements
+
+a `with` statement raises what its context manager's enter and exit methods
+raise. an exit method swallows the exception in flight by returning `True`, so a
+[guard](type-is.md) on that exception says what it swallows:
+
+```by
+from types import TracebackType
+
+class IgnoreMissing:
+    def __enter__(self): ...
+    def __exit__(self, type: type[BaseException]?, value: BaseException?, traceback: TracebackType?) -> value is FileNotFoundError:
+        return isinstance(value, FileNotFoundError)
+```
+
+`-> value is FileNotFoundError` swallows a `FileNotFoundError` and lets
+everything else through. `else` says what a `False` result means on its own, so
+`-> value is OSError else value is not FileNotFoundError` always swallows a
+`FileNotFoundError` and may swallow any other `OSError`. a guard written in the
+body, `return isinstance(value, FileNotFoundError)` with no return type, is read
+the same way
+
+an exit method without a guard follows the typing specification: one that can
+return `True` may swallow anything, and one that cannot swallows nothing
+
+`contextmanager` and `asynccontextmanager` turn the generator's `Yield` into the
+guard of the manager they build, and `contextlib.suppress` always swallows the
+classes written at the call:
+
+```by
+from contextlib import suppress
+
+def f() raises Never:
+    with suppress(KeyError):
+        raise KeyError
+```
+
+a class handed to `suppress` as a `type[...]` value may be any subclass of its
+class, and a collection unpacked into the call may be empty, so `suppress` only
+may swallow those: `with suppress(cls): raise KeyError` lets the `KeyError` escape
+`raises Never`, and still keeps the code after it reachable. the stub tells the
+two apart with [`type[final T]`](type-modifiers.md#final-t), which a written
+class satisfies and a value does not
+
+a manager whose generator is not known — one annotated `_GeneratorContextManager[None]`
+or `suppress`, or built from a python generator that is not tracked — may raise
+and swallow anything
+
+### reachability
+
+the code after a `with` statement whose body always raises runs only when the
+manager may swallow what was raised. raising a class raises exactly that class,
+so a manager that swallows only `TypeError` cannot swallow a `raise ValueError`,
+and what follows is unreachable:
+
+```by
+def f():
+    with ignore_type_errors():
+        raise ValueError
+    print("never reached")
+```
+
+calling the class first — `raise ValueError("message")` — can itself raise, a
+`TypeError` for the wrong arguments among other things, so what follows that may
+still run. so may what follows raising a class whose constructor has a body that
+can raise, or that needs arguments `raise` does not pass
+
+## callable types
+
+a callable type may carry a clause of its own, and a function is only
+assignable to it when what the function raises stays within it:
+
+```by
+def takes(callback: (int) -> str raises ValueError): ...
+
+def parse(x: int) -> str raises ValueError:
+    return ""
+
+takes(parse)  # fine
+```
+
+the clause stops before `|`, as a callable's return type does, so a union is
+parenthesized: `(int) -> str raises (ValueError | KeyError)`. after a callable
+return type a clause could belong to either callable, so the parentheses have to
+say which: `def f() -> (() -> None raises E)` is the returned callable's, and
+`def f() -> (() -> None) raises E` is `f`'s own. leaving them out is a syntax
+error
+
+calling a value of a callable type raises what its clause says, and a lambda
+raises what its body raises. a callable type written without a clause, or a
+function from a stub without one, raises something unknown, which satisfies any
+clause
+
+a clause naming a type parameter is solved from the function passed, which is
+how `contextmanager` reads the generator's set:
+
+```by
+def call[Raised: BaseException](callback: () -> None raises Raised) raises Raised:
+    callback()
+```
+
+## python files
+
+with the `python-exception-tracking` option, which is on under the default
+[type checking preset](../configuration.md#the-preset), the exceptions raised in
+python files are tracked too. python has no `raises` clause, so a python
+function's set is what its body raises: a basedpython caller sees it, and a
+`with` statement in a python file knows what its context manager swallows. under
+the `ty-compatible` preset python files follow the typing specification alone
 
 ## inlay hints
 
@@ -257,9 +444,12 @@ def f():
 
 the guard is a decorator, not a `try` around the body, so it never disturbs the
 lowering of anything inside the function. it reaches every declared function,
-including one defined inside `if` / `try` / `with` / `for`, and it picks its
-wrapper shape at decoration time so a coroutine, a generator and an async
-generator are each entered before the check rather than after
+including one defined inside `if` / `try` / `with` / `for` and one under other
+decorators, where it sits directly on the `def`. it picks its wrapper shape at
+decoration time so a coroutine, a generator and an async generator are each
+entered before the check rather than after. an exception thrown into a generator
+at a `yield` and let out again is the caller's, so the guard leaves it alone and
+checks only what the generator raises itself
 
 only a clause with a faithful runtime test is guarded: a gradual `raises ...`
 and any set with no runtime spelling are left alone, and `raises Never` becomes
@@ -316,13 +506,22 @@ error rather than a silently missing check
 
 deliberate, for now:
 
-- context-manager `__enter__` / `__exit__`, constructor calls, and operators and
-    other implicit dunder dispatch contribute nothing
+- constructor calls, and operators and other implicit dunder dispatch contribute
+    nothing
 - a `finally` block that swallows an in-flight exception by returning is not
-    modelled
+    modelled for what escapes a function, though it does count as swallowing what
+    is thrown into a generator
 - `except*` is treated as catching nothing, since what escapes it is a regrouped
     `ExceptionGroup`
-- the clause does not participate in callable assignability, so a raising
-    function is still assignable to a `raises Never` callable type
+- a callable type written without a clause says nothing, so any function is
+    assignable to it; one function compared with another — an override with its
+    base — is `override-raise`'s concern rather than assignability's
+- a handler that converts an exception (`except KeyError: raise ConfigError`)
+    counts as suppressing it, since the `KeyError` never escapes as itself; the
+    `ConfigError` is the generator's own
 - an overloaded function's set is the union over its overloads rather than the
     one the call actually matched (see above)
+- a written guard, `-> value is FileNotFoundError`, is taken at its word: no
+    narrowing predicate is checked against its body yet, so an exit method's
+    guard is not either. one the body states, with no return type written, is
+    read off the body itself

@@ -1378,6 +1378,7 @@ pub enum Expr {
     CallableType(crate::ExprCallableType),
     ProtocolType(crate::ExprProtocolType),
     ProtocolMethod(crate::ExprProtocolMethod),
+    PredicateElse(crate::ExprPredicateElse),
     Statement(crate::ExprStatement),
 }
 
@@ -1597,6 +1598,12 @@ impl From<crate::ExprProtocolMethod> for Expr {
     }
 }
 
+impl From<crate::ExprPredicateElse> for Expr {
+    fn from(node: crate::ExprPredicateElse) -> Self {
+        Self::PredicateElse(node)
+    }
+}
+
 impl From<crate::ExprStatement> for Expr {
     fn from(node: crate::ExprStatement) -> Self {
         Self::Statement(node)
@@ -1642,6 +1649,7 @@ impl ruff_text_size::Ranged for Expr {
             Self::CallableType(node) => node.range(),
             Self::ProtocolType(node) => node.range(),
             Self::ProtocolMethod(node) => node.range(),
+            Self::PredicateElse(node) => node.range(),
             Self::Statement(node) => node.range(),
         }
     }
@@ -1686,6 +1694,7 @@ impl crate::HasNodeIndex for Expr {
             Self::CallableType(node) => node.node_index(),
             Self::ProtocolType(node) => node.node_index(),
             Self::ProtocolMethod(node) => node.node_index(),
+            Self::PredicateElse(node) => node.node_index(),
             Self::Statement(node) => node.node_index(),
         }
     }
@@ -3026,6 +3035,43 @@ impl Expr {
     }
 
     #[inline]
+    pub const fn is_predicate_else_expr(&self) -> bool {
+        matches!(self, Self::PredicateElse(_))
+    }
+
+    #[inline]
+    pub fn predicate_else_expr(self) -> Option<crate::ExprPredicateElse> {
+        match self {
+            Self::PredicateElse(val) => Some(val),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn expect_predicate_else_expr(self) -> crate::ExprPredicateElse {
+        match self {
+            Self::PredicateElse(val) => val,
+            _ => panic!("called expect on {self:?}"),
+        }
+    }
+
+    #[inline]
+    pub fn as_predicate_else_expr_mut(&mut self) -> Option<&mut crate::ExprPredicateElse> {
+        match self {
+            Self::PredicateElse(val) => Some(val),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_predicate_else_expr(&self) -> Option<&crate::ExprPredicateElse> {
+        match self {
+            Self::PredicateElse(val) => Some(val),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub const fn is_statement_expr(&self) -> bool {
         matches!(self, Self::Statement(_))
     }
@@ -4218,6 +4264,12 @@ impl ruff_text_size::Ranged for crate::ExprProtocolMethod {
     }
 }
 
+impl ruff_text_size::Ranged for crate::ExprPredicateElse {
+    fn range(&self) -> ruff_text_size::TextRange {
+        self.range
+    }
+}
+
 impl ruff_text_size::Ranged for crate::ExprStatement {
     fn range(&self) -> ruff_text_size::TextRange {
         self.range
@@ -4818,6 +4870,12 @@ impl crate::HasNodeIndex for crate::ExprProtocolMethod {
     }
 }
 
+impl crate::HasNodeIndex for crate::ExprPredicateElse {
+    fn node_index(&self) -> &crate::AtomicNodeIndex {
+        &self.node_index
+    }
+}
+
 impl crate::HasNodeIndex for crate::ExprStatement {
     fn node_index(&self) -> &crate::AtomicNodeIndex {
         &self.node_index
@@ -5127,6 +5185,7 @@ impl Expr {
             Expr::CallableType(node) => node.visit_source_order(visitor),
             Expr::ProtocolType(node) => node.visit_source_order(visitor),
             Expr::ProtocolMethod(node) => node.visit_source_order(visitor),
+            Expr::PredicateElse(node) => node.visit_source_order(visitor),
             Expr::Statement(node) => node.visit_source_order(visitor),
         }
     }
@@ -5627,6 +5686,8 @@ pub enum ExprRef<'a> {
     ProtocolType(&'a crate::ExprProtocolType),
     #[is(name = "protocol_method_expr")]
     ProtocolMethod(&'a crate::ExprProtocolMethod),
+    #[is(name = "predicate_else_expr")]
+    PredicateElse(&'a crate::ExprPredicateElse),
     #[is(name = "statement_expr")]
     Statement(&'a crate::ExprStatement),
 }
@@ -5670,6 +5731,7 @@ impl<'a> From<&'a Expr> for ExprRef<'a> {
             Expr::CallableType(node) => ExprRef::CallableType(node),
             Expr::ProtocolType(node) => ExprRef::ProtocolType(node),
             Expr::ProtocolMethod(node) => ExprRef::ProtocolMethod(node),
+            Expr::PredicateElse(node) => ExprRef::PredicateElse(node),
             Expr::Statement(node) => ExprRef::Statement(node),
         }
     }
@@ -5891,6 +5953,12 @@ impl<'a> From<&'a crate::ExprProtocolMethod> for ExprRef<'a> {
     }
 }
 
+impl<'a> From<&'a crate::ExprPredicateElse> for ExprRef<'a> {
+    fn from(node: &'a crate::ExprPredicateElse) -> Self {
+        Self::PredicateElse(node)
+    }
+}
+
 impl<'a> From<&'a crate::ExprStatement> for ExprRef<'a> {
     fn from(node: &'a crate::ExprStatement) -> Self {
         Self::Statement(node)
@@ -5936,6 +6004,7 @@ impl ruff_text_size::Ranged for ExprRef<'_> {
             Self::CallableType(node) => node.range(),
             Self::ProtocolType(node) => node.range(),
             Self::ProtocolMethod(node) => node.range(),
+            Self::PredicateElse(node) => node.range(),
             Self::Statement(node) => node.range(),
         }
     }
@@ -5980,6 +6049,7 @@ impl crate::HasNodeIndex for ExprRef<'_> {
             Self::CallableType(node) => node.node_index(),
             Self::ProtocolType(node) => node.node_index(),
             Self::ProtocolMethod(node) => node.node_index(),
+            Self::PredicateElse(node) => node.node_index(),
             Self::Statement(node) => node.node_index(),
         }
     }
@@ -6312,6 +6382,7 @@ pub enum AnyNodeRef<'a> {
     ExprCallableType(&'a crate::ExprCallableType),
     ExprProtocolType(&'a crate::ExprProtocolType),
     ExprProtocolMethod(&'a crate::ExprProtocolMethod),
+    ExprPredicateElse(&'a crate::ExprPredicateElse),
     ExprStatement(&'a crate::ExprStatement),
     ExceptHandlerExceptHandler(&'a crate::ExceptHandlerExceptHandler),
     InterpolatedElement(&'a crate::InterpolatedElement),
@@ -6519,6 +6590,7 @@ impl<'a> From<&'a Expr> for AnyNodeRef<'a> {
             Expr::CallableType(node) => AnyNodeRef::ExprCallableType(node),
             Expr::ProtocolType(node) => AnyNodeRef::ExprProtocolType(node),
             Expr::ProtocolMethod(node) => AnyNodeRef::ExprProtocolMethod(node),
+            Expr::PredicateElse(node) => AnyNodeRef::ExprPredicateElse(node),
             Expr::Statement(node) => AnyNodeRef::ExprStatement(node),
         }
     }
@@ -6563,6 +6635,7 @@ impl<'a> From<ExprRef<'a>> for AnyNodeRef<'a> {
             ExprRef::CallableType(node) => AnyNodeRef::ExprCallableType(node),
             ExprRef::ProtocolType(node) => AnyNodeRef::ExprProtocolType(node),
             ExprRef::ProtocolMethod(node) => AnyNodeRef::ExprProtocolMethod(node),
+            ExprRef::PredicateElse(node) => AnyNodeRef::ExprPredicateElse(node),
             ExprRef::Statement(node) => AnyNodeRef::ExprStatement(node),
         }
     }
@@ -6607,6 +6680,7 @@ impl<'a> AnyNodeRef<'a> {
             Self::ExprCallableType(node) => Some(ExprRef::CallableType(node)),
             Self::ExprProtocolType(node) => Some(ExprRef::ProtocolType(node)),
             Self::ExprProtocolMethod(node) => Some(ExprRef::ProtocolMethod(node)),
+            Self::ExprPredicateElse(node) => Some(ExprRef::PredicateElse(node)),
             Self::ExprStatement(node) => Some(ExprRef::Statement(node)),
 
             _ => None,
@@ -7145,6 +7219,12 @@ impl<'a> From<&'a crate::ExprProtocolMethod> for AnyNodeRef<'a> {
     }
 }
 
+impl<'a> From<&'a crate::ExprPredicateElse> for AnyNodeRef<'a> {
+    fn from(node: &'a crate::ExprPredicateElse) -> AnyNodeRef<'a> {
+        AnyNodeRef::ExprPredicateElse(node)
+    }
+}
+
 impl<'a> From<&'a crate::ExprStatement> for AnyNodeRef<'a> {
     fn from(node: &'a crate::ExprStatement) -> AnyNodeRef<'a> {
         AnyNodeRef::ExprStatement(node)
@@ -7428,6 +7508,7 @@ impl ruff_text_size::Ranged for AnyNodeRef<'_> {
             AnyNodeRef::ExprCallableType(node) => node.range(),
             AnyNodeRef::ExprProtocolType(node) => node.range(),
             AnyNodeRef::ExprProtocolMethod(node) => node.range(),
+            AnyNodeRef::ExprPredicateElse(node) => node.range(),
             AnyNodeRef::ExprStatement(node) => node.range(),
             AnyNodeRef::ExceptHandlerExceptHandler(node) => node.range(),
             AnyNodeRef::InterpolatedElement(node) => node.range(),
@@ -7535,6 +7616,7 @@ impl crate::HasNodeIndex for AnyNodeRef<'_> {
             AnyNodeRef::ExprCallableType(node) => node.node_index(),
             AnyNodeRef::ExprProtocolType(node) => node.node_index(),
             AnyNodeRef::ExprProtocolMethod(node) => node.node_index(),
+            AnyNodeRef::ExprPredicateElse(node) => node.node_index(),
             AnyNodeRef::ExprStatement(node) => node.node_index(),
             AnyNodeRef::ExceptHandlerExceptHandler(node) => node.node_index(),
             AnyNodeRef::InterpolatedElement(node) => node.node_index(),
@@ -7642,6 +7724,7 @@ impl AnyNodeRef<'_> {
             AnyNodeRef::ExprCallableType(node) => std::ptr::NonNull::from(*node).cast(),
             AnyNodeRef::ExprProtocolType(node) => std::ptr::NonNull::from(*node).cast(),
             AnyNodeRef::ExprProtocolMethod(node) => std::ptr::NonNull::from(*node).cast(),
+            AnyNodeRef::ExprPredicateElse(node) => std::ptr::NonNull::from(*node).cast(),
             AnyNodeRef::ExprStatement(node) => std::ptr::NonNull::from(*node).cast(),
             AnyNodeRef::ExceptHandlerExceptHandler(node) => std::ptr::NonNull::from(*node).cast(),
             AnyNodeRef::InterpolatedElement(node) => std::ptr::NonNull::from(*node).cast(),
@@ -7755,6 +7838,7 @@ impl<'a> AnyNodeRef<'a> {
             AnyNodeRef::ExprCallableType(node) => node.visit_source_order(visitor),
             AnyNodeRef::ExprProtocolType(node) => node.visit_source_order(visitor),
             AnyNodeRef::ExprProtocolMethod(node) => node.visit_source_order(visitor),
+            AnyNodeRef::ExprPredicateElse(node) => node.visit_source_order(visitor),
             AnyNodeRef::ExprStatement(node) => node.visit_source_order(visitor),
             AnyNodeRef::ExceptHandlerExceptHandler(node) => node.visit_source_order(visitor),
             AnyNodeRef::InterpolatedElement(node) => node.visit_source_order(visitor),
@@ -7878,6 +7962,7 @@ impl AnyNodeRef<'_> {
                 | AnyNodeRef::ExprCallableType(_)
                 | AnyNodeRef::ExprProtocolType(_)
                 | AnyNodeRef::ExprProtocolMethod(_)
+                | AnyNodeRef::ExprPredicateElse(_)
                 | AnyNodeRef::ExprStatement(_)
         )
     }
@@ -8759,6 +8844,16 @@ impl<'a> TryFrom<AnyRootNodeRef<'a>> for &'a crate::ExprProtocolMethod {
     fn try_from(node: AnyRootNodeRef<'a>) -> Result<&'a crate::ExprProtocolMethod, ()> {
         match node {
             AnyRootNodeRef::Expr(Expr::ProtocolMethod(node)) => Ok(node),
+            _ => Err(()),
+        }
+    }
+}
+
+impl<'a> TryFrom<AnyRootNodeRef<'a>> for &'a crate::ExprPredicateElse {
+    type Error = ();
+    fn try_from(node: AnyRootNodeRef<'a>) -> Result<&'a crate::ExprPredicateElse, ()> {
+        match node {
+            AnyRootNodeRef::Expr(Expr::PredicateElse(node)) => Ok(node),
             _ => Err(()),
         }
     }
@@ -9708,6 +9803,7 @@ pub enum NodeKind {
     ExprCallableType,
     ExprProtocolType,
     ExprProtocolMethod,
+    ExprPredicateElse,
     ExprStatement,
     ExceptHandlerExceptHandler,
     InterpolatedElement,
@@ -9813,6 +9909,7 @@ impl AnyNodeRef<'_> {
             AnyNodeRef::ExprCallableType(_) => NodeKind::ExprCallableType,
             AnyNodeRef::ExprProtocolType(_) => NodeKind::ExprProtocolType,
             AnyNodeRef::ExprProtocolMethod(_) => NodeKind::ExprProtocolMethod,
+            AnyNodeRef::ExprPredicateElse(_) => NodeKind::ExprPredicateElse,
             AnyNodeRef::ExprStatement(_) => NodeKind::ExprStatement,
             AnyNodeRef::ExceptHandlerExceptHandler(_) => NodeKind::ExceptHandlerExceptHandler,
             AnyNodeRef::InterpolatedElement(_) => NodeKind::InterpolatedElement,
@@ -10743,10 +10840,10 @@ pub struct ExprCallableType {
     pub args: Vec<Expr>,
     pub returns: Box<Expr>,
     /// basedpython: where the `/` and bare `*` separators fell, which
-    /// parameters were declared a `local` / `once` borrow, and the type-parameter
-    /// list of a generic callable type. `None` for an ordinary `(int, str) -> bool`,
-    /// which carries none of it — boxed so that this surface costs one pointer
-    /// rather than widening every `Expr`
+    /// parameters were declared a `local` / `once` borrow, the type-parameter
+    /// list of a generic callable type, and any `raises` clause. `None` for an
+    /// ordinary `(int, str) -> bool`, which carries none of it — boxed so that
+    /// this surface costs one pointer rather than widening every `Expr`
     pub callable_shape: Option<Box<crate::CallableParameterShape>>,
 }
 
@@ -10784,6 +10881,23 @@ pub struct ExprProtocolMethod {
     pub range: ruff_text_size::TextRange,
     pub name: crate::Identifier,
     pub signature: Box<Expr>,
+}
+
+/// basedpython narrowing predicate whose two outcomes say different things:
+/// `value is OSError else value is not FileNotFoundError`. valid only as a return
+/// annotation
+///
+/// `when_true` is what a true result establishes, a predicate `place is T`, and
+/// `when_false` what a false one does about the same place: `place is not T`, or
+/// `False` when a false result says nothing. `place is T` alone is the case where
+/// the two are each other's negation
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "get-size", derive(get_size2::GetSize))]
+pub struct ExprPredicateElse {
+    pub node_index: crate::AtomicNodeIndex,
+    pub range: ruff_text_size::TextRange,
+    pub when_true: Box<Expr>,
+    pub when_false: Box<Expr>,
 }
 
 /// basedpython statement expression: a compound statement written where an
@@ -12039,6 +12153,22 @@ impl ExprProtocolMethod {
         } = self;
         visitor.visit_identifier(name);
         visitor.visit_expr(signature);
+    }
+}
+
+impl ExprPredicateElse {
+    pub(crate) fn visit_source_order<'a, V>(&'a self, visitor: &mut V)
+    where
+        V: SourceOrderVisitor<'a> + ?Sized,
+    {
+        let ExprPredicateElse {
+            when_true,
+            when_false,
+            range: _,
+            node_index: _,
+        } = self;
+        visitor.visit_expr(when_true);
+        visitor.visit_expr(when_false);
     }
 }
 

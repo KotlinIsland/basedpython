@@ -56,6 +56,38 @@ def k(
 # leading comment
 def l() raises TypeError:
     raise TypeError
+
+
+def m() -> bool? raises TypeError:
+    return None
+
+
+def n(callback: (int) -> str raises ValueError) -> None: ...
+
+
+def o(callback: (int) -> str raises (ValueError | KeyError)) -> None: ...
+
+
+def p() -> ((int) -> str raises ValueError): ...
+
+
+def q() -> ((int) -> str) raises ValueError: ...
+
+
+def r(value: object) -> value is OSError else value is not FileNotFoundError: ...
+
+
+def s(value: object) -> value is   OSError else False :
+    return True
+
+
+def t(value: object) -> value is OSError else value is not FileNotFoundError raises KeyError: ...
+
+
+def u(value: object) -> value  is OSError  else  value is not   FileNotFoundError: ...
+
+
+def v(value: object) -> value is Union[FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError] else value is not FileNotFoundError: ...
 ```
 
 ## Output
@@ -112,4 +144,42 @@ def k(
 # leading comment
 def l() raises TypeError:
     raise TypeError
+
+
+def m() -> bool? raises TypeError:
+    return None
+
+
+def n(callback: (int) -> str raises ValueError) -> None: ...
+
+
+def o(callback: (int) -> str raises (ValueError | KeyError)) -> None: ...
+
+
+def p() -> ((int) -> str raises ValueError): ...
+
+
+def q() -> ((int) -> str) raises ValueError: ...
+
+
+def r(value: object) -> value is OSError else value is not FileNotFoundError: ...
+
+
+def s(value: object) -> value is OSError else False:
+    return True
+
+
+def t(
+    value: object,
+) -> value is OSError else value is not FileNotFoundError raises KeyError: ...
+
+
+def u(value: object) -> value is OSError else value is not FileNotFoundError: ...
+
+
+def v(
+    value: object,
+) -> value is Union[
+    FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError
+] else value is not FileNotFoundError: ...
 ```

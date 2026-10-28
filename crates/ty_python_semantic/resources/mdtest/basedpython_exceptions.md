@@ -482,7 +482,10 @@ def main():
     check(1)
 ```
 
-## a bare `raise` re-raises what the handler caught
+## a handler that re-raises does not catch
+
+A bare `raise` re-raises what its handler caught, so the handler stops nothing. What escapes is
+reported where it was first raised:
 
 ```by
 def f():
@@ -490,10 +493,89 @@ def f():
 
 def main():
     try:
+        # error: [unhandled-exception] "`TypeError` can escape `main`, the entry point"
         f()
     except TypeError:
-        # error: [unhandled-exception] "`TypeError` can escape `main`, the entry point"
         raise
+```
+
+That keeps the exception as precise as it was raised, rather than widening it to everything the
+handler names:
+
+```by
+def g() raises TypeError:
+    try:
+        raise TypeError
+    except Exception:
+        raise  # no diagnostic
+```
+
+A later handler in the same `try` only sees what a re-raising one cannot take. `raise ValueError`
+raises exactly a `ValueError`, which `except TypeError` never takes, so the handler after it catches
+it:
+
+```by
+def h() raises Never:
+    try:
+        raise ValueError  # no diagnostic
+    except TypeError:
+        raise
+    except ValueError:
+        pass
+```
+
+An `Exception` that is not known exactly may be a `TypeError`, and that part is re-raised before
+`except Exception` sees it:
+
+```by
+def i(error: Exception) raises Never:
+    try:
+        # error: [undeclared-raise] "`i` can raise `TypeError`, which its `raises` clause does not include"
+        raise error
+    except TypeError:
+        raise
+    except Exception:
+        pass
+```
+
+## a handler naming a `type[...]` may catch less than it names
+
+A value typed `type[KeyError]` may hold any subclass of `KeyError`, so a handler naming it is not
+known to catch every `KeyError`:
+
+```by
+def f(cls: type[KeyError]) raises Never:
+    try:
+        # error: [undeclared-raise] "`f` can raise `KeyError`, which its `raises` clause does not include"
+        raise KeyError
+    except cls:
+        pass
+```
+
+## a bare `raise` outside a handler re-raises what its caller is handling
+
+A bare `raise` re-raises the exception being handled, and only raises `RuntimeError` when nothing
+is. Outside a handler of its own, that is up to the code calling the function, so it may be any
+exception:
+
+```by
+def main():
+    # error: [unhandled-exception] "`BaseException` can escape `main`, the entry point"
+    raise
+```
+
+A helper that re-raises is how a handler hands the exception it caught back out:
+
+```by
+def reraise():
+    raise
+
+def f() raises Never:
+    try:
+        raise KeyError
+    except KeyError:
+        # error: [undeclared-raise] "`f` can raise `BaseException`, which its `raises` clause does not include"
+        reraise()
 ```
 
 ## a nested function does not raise where it is defined
@@ -588,10 +670,10 @@ def partial() raises Never:
         pass
 ```
 
-## a `with` body is tracked, its context manager is not
+## a `with` statement raises what its context manager raises
 
-Entering and exiting a context manager can raise, and that is not yet modelled — but the body is
-walked like any other.
+Entering and exiting a context manager are calls, and what they raise escapes at the `with` item.
+The body is walked like any other:
 
 ```by
 class CM:
@@ -601,9 +683,952 @@ class CM:
     def __exit__(self, *args: object) -> None: ...
 
 def main():
+    # error: [unhandled-exception] "`OSError` can escape `main`, the entry point"
     with CM() as value:
         # error: [unhandled-exception] "`TypeError` can escape `main`, the entry point"
         raise TypeError
+```
+
+## a generator handles what is thrown in at its `yield`
+
+A generator can be handed an exception where it is suspended, and `contextlib.contextmanager` hands
+it whatever the body of a `with` statement raises. A `Yield` member of the `raises` clause says what
+happens to it: one in `Suppresses` never escapes, one in `MaySuppress` may be swallowed, and
+anything else passes through. A bare `Yield`, or no `Yield` at all, passes everything through:
+
+```by
+from collections.abc import Generator
+from ty_extensions import Yield
+
+def passes() -> Generator[None] raises Yield:
+    yield
+
+def swallows_everything() -> Generator[None] raises Yield[Suppresses=BaseException]:
+    try:
+        yield
+    except:
+        pass
+
+def swallows_type_errors() -> Generator[None] raises Yield[Suppresses=TypeError]:
+    try:
+        yield
+    except TypeError:
+        pass
+```
+
+A handler that can re-raise may let the exception through, and one that can also finish may swallow
+it, which only `MaySuppress` describes:
+
+```by
+from collections.abc import Generator
+from ty_extensions import Yield
+
+def ignore_missing(path: str) -> Generator[None] raises Yield[MaySuppress=FileNotFoundError]:
+    try:
+        yield
+    except FileNotFoundError as error:
+        if error.filename != path:
+            raise
+```
+
+What may be swallowed includes what always is, so `MaySuppress` defaults to `Suppresses`, and a
+generator that does both names the first in the second as well:
+
+```by
+from collections.abc import Generator
+from ty_extensions import Yield
+
+def both(path: str) -> Generator[None] raises Yield[Suppresses=TypeError, MaySuppress=TypeError | FileNotFoundError]:
+    try:
+        yield
+    except TypeError:
+        pass
+    except FileNotFoundError as error:
+        if error.filename != path:
+            raise
+
+# error: [invalid-raises-clause] "`MaySuppress` leaves out `TypeError`, which `Suppresses` always swallows"
+def unordered() -> Generator[None] raises Yield[Suppresses=TypeError, MaySuppress=ValueError]:
+    try:
+        yield
+    except TypeError:
+        pass
+```
+
+## what a generator does with a thrown-in exception, statement by statement
+
+`yield from` hands the exception to the generator it delegates to, which may swallow anything:
+
+```by
+from collections.abc import Generator
+from ty_extensions import Yield
+
+def inner() -> Generator[None]:
+    yield
+
+def delegates() -> Generator[None] raises Yield[MaySuppress=BaseException]:
+    yield from inner()
+```
+
+An `except*` clause handles a thrown-in exception as an `except` clause does, and may handle every
+part of an exception group thrown in:
+
+```by
+from collections.abc import Generator
+from ty_extensions import Yield
+
+def star() -> Generator[None] raises Yield[Suppresses=TypeError, MaySuppress=TypeError | BaseExceptionGroup]:
+    try:
+        yield
+    except* TypeError:
+        pass
+```
+
+A `finally` that can `return` discards the exception in flight, whether the `yield` is in the `try`
+body, a handler or the `else` block:
+
+```by
+from collections.abc import Generator
+from ty_extensions import Yield
+
+def work() -> None: ...
+
+def discards(flag: bool) -> Generator[None] raises Yield[MaySuppress=BaseException]:
+    try:
+        work()
+    except KeyError:
+        yield
+    else:
+        yield
+    finally:
+        if flag:
+            return
+
+def keeps(flag: bool) -> Generator[None] raises Yield:
+    try:
+        work()
+    except KeyError:
+        # error: [undeclared-raise] "`keeps` can swallow `BaseException` thrown in at a `yield`, which its `raises` clause does not allow"
+        yield
+    finally:
+        if flag:
+            return
+```
+
+Each `yield` is checked on its own, so a mismatch is reported where it is:
+
+```by
+from collections.abc import Generator
+from ty_extensions import Yield
+
+def second() -> Generator[None] raises Yield[Suppresses=TypeError]:
+    try:
+        yield
+    except TypeError:
+        pass
+    # error: [undeclared-raise] "`second` can let `TypeError` thrown in at a `yield` escape, which its `raises` clause says it suppresses"
+    yield
+```
+
+## a `Yield` clause is checked against the body
+
+The body may swallow no more than the clause allows, and may let through nothing the clause says it
+suppresses:
+
+```by
+from collections.abc import Generator
+from ty_extensions import Yield
+
+def swallows(path: str) -> Generator[None] raises Yield:
+    try:
+        # error: [undeclared-raise] "`swallows` can swallow `FileNotFoundError` thrown in at a `yield`, which its `raises` clause does not allow"
+        yield
+    except FileNotFoundError as error:
+        if error.filename != path:
+            raise
+
+def lets_through(path: str) -> Generator[None] raises Yield[Suppresses=FileNotFoundError]:
+    try:
+        # error: [undeclared-raise] "`lets_through` can let `FileNotFoundError` thrown in at a `yield` escape, which its `raises` clause says it suppresses"
+        yield
+    except FileNotFoundError as error:
+        if error.filename != path:
+            raise
+```
+
+## `Yield` needs a generator
+
+Nothing is thrown in at a `yield` of a function that is not a generator, a context manager's exit
+method included:
+
+```by
+from ty_extensions import Yield
+
+# error: [invalid-raises-clause] "`f` is not a generator, so nothing is thrown in for `Yield` to describe"
+def f() raises Yield:
+    pass
+
+class Manager:
+    def __enter__(self): ...
+    # error: [invalid-raises-clause] "`__exit__` is not a generator, so nothing is thrown in for `Yield` to describe"
+    def __exit__(self, *args: object) -> bool raises Yield[Suppresses=TypeError]:
+        return True
+```
+
+The same holds for a callable type, which is a generator only if what it returns may be one:
+
+```by
+from collections.abc import Iterator
+from ty_extensions import Yield
+
+def takes(callback: () -> Iterator[None] raises Yield[Suppresses=TypeError]): ...  # no diagnostic
+
+# error: [invalid-raises-clause] "a callable returning `None` is not a generator, so nothing is thrown in for `Yield` to describe"
+def takes_none(callback: () -> None raises Yield[Suppresses=TypeError]): ...
+
+# error: [invalid-raises-clause] "`int` contains no exception, so nothing can satisfy this `raises` clause"
+def takes_int(callback: () -> None raises int): ...
+```
+
+## a `with` statement swallows what its context manager's exit method guards
+
+An exit method swallows the exception in flight by returning true, so a guard on that exception says
+what it swallows. `-> value is TypeError` swallows a `TypeError` and lets everything else through:
+
+```by
+from types import TracebackType
+
+class IgnoreTypeErrors:
+    def __enter__(self): ...
+    def __exit__(self, type: type[BaseException]?, value: BaseException?, traceback: TracebackType?) -> value is TypeError:
+        return isinstance(value, TypeError)
+
+
+def f() raises Never:
+    with IgnoreTypeErrors():
+        raise TypeError  # no diagnostic
+
+def g() raises Never:
+    with IgnoreTypeErrors():
+        # error: [undeclared-raise] "`g` can raise `ValueError`, which its `raises` clause does not include"
+        raise ValueError
+```
+
+`contextlib.suppress` says the same about the exceptions it is given:
+
+`uses_suppress.by`:
+
+```by
+from contextlib import suppress
+
+def h() raises Never:
+    with suppress(KeyError):
+        raise KeyError  # no diagnostic
+```
+
+## `suppress` always swallows only the classes written at the call
+
+`suppress(KeyError)` is given `KeyError` itself, so it always swallows one. A class given as a
+`type[...]` value may be any subclass of its class, and a collection unpacked into the call may be
+empty, so `suppress` only may swallow those:
+
+```by
+from contextlib import suppress
+
+def written() raises Never:
+    with suppress(KeyError, ValueError):
+        raise ValueError  # no diagnostic
+
+def given(cls: type[LookupError]) raises Never:
+    with suppress(cls):
+        # error: [undeclared-raise] "`given` can raise `IndexError`, which its `raises` clause does not include"
+        raise IndexError
+
+def unpacked(classes: list[type[ValueError]]) raises Never:
+    with suppress(*classes):
+        # error: [undeclared-raise] "`unpacked` can raise `ValueError`, which its `raises` clause does not include"
+        raise ValueError
+
+def may(cls: type[LookupError]):
+    x = 1
+    with suppress(cls):
+        raise LookupError
+    reveal_type(x)  # revealed: 1
+
+def classes(cls: type[LookupError]):
+    reveal_type(suppress(KeyError, ValueError))  # revealed: final suppress[KeyError | ValueError, KeyError | ValueError]
+    reveal_type(suppress(cls))  # revealed: final suppress[LookupError, Never]
+```
+
+## an exit method may swallow what its guard is true for
+
+`else` says what a false result means on its own, so an exit method can always swallow one exception
+and only sometimes another. This one always swallows a `FileNotFoundError` and may swallow any other
+`OSError`:
+
+```by
+from types import TracebackType
+
+class IgnoreMissing:
+    def __init__(self, path: str):
+        self.path = path
+
+    def __enter__(self): ...
+    def __exit__(self, type: type[BaseException]?, value: BaseException?, traceback: TracebackType?) -> value is OSError else value is not FileNotFoundError:
+        return isinstance(value, FileNotFoundError) or (isinstance(value, OSError) and value.filename == self.path)
+
+def f() raises Never:
+    with IgnoreMissing("a"):
+        raise FileNotFoundError  # no diagnostic
+
+def g() raises Never:
+    with IgnoreMissing("a"):
+        # error: [undeclared-raise] "`g` can raise `PermissionError`, which its `raises` clause does not include"
+        raise PermissionError
+
+def h():
+    x = 1
+    with IgnoreMissing("a"):
+        raise PermissionError
+    reveal_type(x)  # revealed: 1
+
+def i():
+    x = 1
+    with IgnoreMissing("a"):
+        raise ValueError
+    reveal_type(x)  # revealed: Never
+```
+
+## an exit method without a guard follows the typing specification
+
+With no guard on the exception, the exit method's return type decides: one that can return `True`
+may swallow anything, and one that cannot swallows nothing:
+
+```by
+class MaySwallow:
+    def __enter__(self): ...
+    def __exit__(self, *args: object) -> bool:
+        return True
+
+def f():
+    x = 1
+    with MaySwallow():
+        raise ValueError
+    reveal_type(x)  # revealed: 1
+```
+
+## an exit method's guard can be read off its body
+
+An exit method that writes no return type and returns `isinstance(value, TypeError)` states the
+guard `value is TypeError` in its body, and is read as such:
+
+```toml
+[environment]
+python-version = "3.12"
+
+[analysis]
+return-type-inference = "always"
+```
+
+```by
+from types import TracebackType
+
+class Inferred:
+    def __enter__(self): ...
+    def __exit__(self, type: type[BaseException]?, value: BaseException?, traceback: TracebackType?):
+        return isinstance(value, TypeError)
+
+def f():
+    x = 1
+    with Inferred():
+        raise ValueError
+    reveal_type(x)  # revealed: Never
+```
+
+## `contextmanager` carries what the generator does
+
+`contextlib.contextmanager` takes the generator's set, so the context manager it builds suppresses
+what the generator suppresses:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def passes() -> Generator[None]:
+    yield
+
+@contextmanager
+def swallows_type_errors() -> Generator[None]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+def f() raises Never:
+    with swallows_type_errors():
+        raise TypeError  # no diagnostic
+
+def g() raises Never:
+    with swallows_type_errors():
+        # error: [undeclared-raise] "`g` can raise `ValueError`, which its `raises` clause does not include"
+        raise ValueError
+
+def h() raises Never:
+    with passes():
+        # error: [undeclared-raise] "`h` can raise `TypeError`, which its `raises` clause does not include"
+        raise TypeError
+```
+
+## `asynccontextmanager` carries what the async generator does
+
+`asynccontextmanager` does the same as `contextmanager`, for an async generator:
+
+```by
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+@asynccontextmanager
+async def swallows_type_errors() -> AsyncGenerator[None]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+async def f() raises Never:
+    async with swallows_type_errors():
+        raise TypeError  # no diagnostic
+
+async def g() raises Never:
+    async with swallows_type_errors():
+        # error: [undeclared-raise] "`g` can raise `ValueError`, which its `raises` clause does not include"
+        raise ValueError
+```
+
+## several context managers each stop what they suppress
+
+Each context manager of a `with` statement, written as one item or nested, stops what it suppresses,
+and a manager that is one of several only suppresses what all of them do:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def swallows_type_errors() -> Generator[None]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+@contextmanager
+def swallows_key_errors() -> Generator[None]:
+    try:
+        yield
+    except KeyError:
+        pass
+
+def items(flag: bool) raises Never:
+    with swallows_type_errors(), swallows_key_errors():
+        if flag:
+            raise TypeError  # no diagnostic
+        raise KeyError  # no diagnostic
+
+def nested(flag: bool) raises Never:
+    with swallows_type_errors():
+        with swallows_key_errors():
+            if flag:
+                raise TypeError  # no diagnostic
+            raise KeyError  # no diagnostic
+
+def either(flag: bool) raises Never:
+    manager = swallows_type_errors() if flag else swallows_key_errors()
+    with manager:
+        # error: [undeclared-raise] "`either` can raise `TypeError`, which its `raises` clause does not include"
+        raise TypeError
+```
+
+## a context manager whose generator is not known may swallow anything
+
+A context manager whose generator is not known may raise and swallow anything, and accepts every
+context manager built from a generator:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager, _GeneratorContextManager, suppress
+
+@contextmanager
+def opens() -> Generator[None]:
+    raise OSError
+    yield
+
+def annotated() -> _GeneratorContextManager[None]:
+    return opens()  # no diagnostic
+
+def unknown(manager: _GeneratorContextManager[None]):
+    x = 1
+    with manager:
+        raise TypeError
+    reveal_type(x)  # revealed: 1
+
+def unknown_suppress(manager: suppress):
+    x = 1
+    with manager:
+        raise TypeError
+    reveal_type(x)  # revealed: 1
+```
+
+So may a context manager nothing is known about, and one built from a generator that uses one:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+from typing import Any
+
+def unknown(manager: Any):
+    x = 1
+    with manager:
+        raise TypeError
+    reveal_type(x)  # revealed: 1
+
+@contextmanager
+def wraps(manager: Any) -> Generator[None]:
+    with manager:
+        yield
+
+reveal_type(wraps)  # revealed: (manager: Any) -> _GeneratorContextManager[None, None, None, Never, BaseException, Never]
+```
+
+## a function that hands back a generator does not say what that generator does
+
+A function that returns a generator without being a generator function is where the generator comes
+from, not what it runs: what the generator raises, and what it does with an exception thrown in, are
+the generator's own. So a context manager built from such a function may raise and swallow anything:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+
+def swallows_key_errors() -> Generator[None]:
+    try:
+        yield
+    except KeyError:
+        pass
+
+def factory() -> Generator[None]:
+    return swallows_key_errors()
+
+reveal_type(contextmanager(factory))  # revealed: () -> _GeneratorContextManager[None, None, None, Unknown, Unknown, Unknown]
+
+def f():
+    x = 1
+    with contextmanager(factory)():
+        raise KeyError
+    reveal_type(x)  # revealed: 1
+```
+
+Its body cannot show what the generator it returns does, so it cannot declare that either:
+
+```by
+from collections.abc import Generator
+from ty_extensions import Yield
+
+def swallows_key_errors() -> Generator[None]:
+    try:
+        yield
+    except KeyError:
+        pass
+
+# error: [invalid-raises-clause] "`factory` is not a generator function, so its body does not show what the generator it returns does with an exception thrown in"
+def factory() -> Generator[None] raises Yield[Suppresses=KeyError]:
+    return swallows_key_errors()
+```
+
+## what the generator raises on its own escapes the `with` statement
+
+What a generator wrapped by `contextmanager` raises on its own escapes the `with` statement:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def opens() -> Generator[None]:
+    raise OSError
+    yield
+
+def i() raises Never:
+    # error: [undeclared-raise] "`i` can raise `OSError`, which its `raises` clause does not include"
+    with opens():
+        pass
+```
+
+## the code after a `with` statement runs when the manager may swallow what was raised
+
+A body that always raises leaves the code after its `with` statement unreachable, unless the context
+manager may swallow the exception. What it may swallow is what its exit method's clause says:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def passes() -> Generator[None]:
+    yield
+
+@contextmanager
+def swallows_everything() -> Generator[None]:
+    try:
+        yield
+    except:
+        pass
+
+@contextmanager
+def swallows_type_errors() -> Generator[None]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+def f():
+    x = 1
+    with passes():
+        raise TypeError
+    reveal_type(x)  # revealed: Never
+
+def g():
+    x = 1
+    with swallows_everything():
+        raise TypeError
+    reveal_type(x)  # revealed: 1
+
+def h():
+    x = 1
+    with swallows_type_errors():
+        raise TypeError
+    reveal_type(x)  # revealed: 1
+```
+
+Raising a class raises exactly that class, so a manager that swallows only `TypeError` cannot
+swallow it, and the code after the statement stays unreachable:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def swallows_type_errors() -> Generator[None]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+def f():
+    x = 1
+    with swallows_type_errors():
+        raise ValueError
+    reveal_type(x)  # revealed: Never
+```
+
+Calling the class can raise something else first — a `TypeError` for the wrong arguments — so the
+code after a `raise ValueError(...)` may still run:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def swallows_type_errors() -> Generator[None]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+def f():
+    x = 1
+    with swallows_type_errors():
+        raise ValueError("message")
+    reveal_type(x)  # revealed: 1
+```
+
+The same goes for raising a class whose constructor can raise, here because it is missing an
+argument:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def swallows_type_errors() -> Generator[None]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+class NeedsCode(Exception):
+    def __init__(self, code: int):
+        self.code = code
+
+def f():
+    x = 1
+    with swallows_type_errors():
+        raise NeedsCode
+    reveal_type(x)  # revealed: 1
+```
+
+A constructor whose body raises nothing does not change what is raised:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def swallows_type_errors() -> Generator[None]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+class Quiet(Exception):
+    def __init__(self):
+        self.code = 0
+
+def f():
+    x = 1
+    with swallows_type_errors():
+        raise Quiet
+    reveal_type(x)  # revealed: Never
+```
+
+A metaclass's own `__call__` runs before any constructor, and decides what raising the class does:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def swallows_type_errors() -> Generator[None]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+class Refuses(type):
+    override def __call__(cls, *args: object, **kwargs: object) raises ...:
+        raise TypeError
+
+class Odd(ValueError, metaclass=Refuses): ...
+
+def f():
+    x = 1
+    with swallows_type_errors():
+        raise Odd
+    reveal_type(x)  # revealed: 1
+```
+
+Looking up a name that may be unbound raises exactly a `NameError` or an `UnboundLocalError`:
+
+```by
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def swallows_name_errors() -> Generator[None]:
+    try:
+        yield
+    except NameError:
+        pass
+
+@contextmanager
+def swallows_type_errors() -> Generator[None]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+def f(flag: bool):
+    if flag:
+        y = 1
+    x = 1
+    with swallows_name_errors():
+        y  # error: [possibly-unresolved-reference]
+        raise TypeError
+    reveal_type(x)  # revealed: 1
+
+def g(flag: bool):
+    if flag:
+        y = 1
+    x = 1
+    with swallows_type_errors():
+        y  # error: [possibly-unresolved-reference]
+        raise ValueError
+    reveal_type(x)  # revealed: Never
+```
+
+## a python context manager seen from basedpython may swallow anything
+
+Where python files are not tracked, nothing is known about what a generator defined in one does with
+an exception thrown in, so basedpython code using it takes it to swallow anything:
+
+`py_managers.py`:
+
+```py
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def passes() -> Generator[None]:
+    yield
+```
+
+```by
+from py_managers import passes
+
+def f():
+    x = 1
+    with passes():
+        raise TypeError
+    reveal_type(x)  # revealed: 1
+```
+
+## python files are tracked when asked
+
+`python-exception-tracking` tracks the exceptions raised in python files too, so a `with` statement
+there knows what its context manager swallows:
+
+```toml
+[analysis]
+python-exception-tracking = true
+```
+
+```py
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def swallows_type_errors() -> Generator[None]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+def f():
+    x = 1
+    with swallows_type_errors():
+        raise TypeError
+    reveal_type(x)  # revealed: Literal[1]
+```
+
+## python files follow the typing specification otherwise
+
+Without it, a context manager suppresses only when its exit method can return `True`, as the typing
+specification has it. Nothing is known of what an untracked generator swallows, so the guard on
+`_GeneratorContextManager.__exit__` is read as swallowing nothing, the way the specification reads
+an exit method that returns `bool | None`:
+
+```py
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@contextmanager
+def swallows_type_errors() -> Generator[None]:
+    try:
+        yield
+    except TypeError:
+        pass
+
+def f():
+    x = 1
+    with swallows_type_errors():
+        raise TypeError
+    reveal_type(x)  # revealed: Never
+```
+
+## a method of a specialized class raises what the class was specialized to
+
+```by
+class Reader[E: BaseException]:
+    def read(self) raises E: ...
+
+def takes(callback: () -> None raises KeyError): ...
+
+def f(keys: Reader[KeyError], values: Reader[ValueError]):
+    takes(keys.read)  # no diagnostic
+    takes(Reader[KeyError]().read)  # no diagnostic
+    takes(values.read)  # error: [invalid-argument-type]
+```
+
+## a callable type declares what it raises
+
+A callable type's `raises` clause bounds what a function passed for it may raise:
+
+```by
+def takes(callback: (int) -> str raises ValueError): ...
+
+def parse(x: int) -> str raises ValueError:
+    return ""
+
+def fails(x: int) -> str raises TypeError:
+    return ""
+
+takes(parse)  # no diagnostic
+# snapshot
+takes(fails)
+```
+
+```snapshot
+error[invalid-argument-type]: Argument to function `takes` is incorrect
+  --> src/mdtest_snippet.by:11:7
+   |
+11 | takes(fails)
+   |       ^^^^^ Expected `(int, /) -> str raises ValueError`, found `def fails(x: int) -> str`
+info: its exception set is `TypeError`, where `ValueError` is allowed
+info: Function defined here
+ --> src/mdtest_snippet.by:1:5
+  |
+1 | def takes(callback: (int) -> str raises ValueError): ...
+  |     ^^^^^ ---------------------------------------- Parameter declared here
+```
+
+A lambda raises what its body raises:
+
+```by
+def takes(callback: () -> None raises Never): ...
+
+def boom() -> None raises KeyError:
+    raise KeyError
+
+def quiet() -> None: ...
+
+takes(lambda: quiet())  # no diagnostic
+takes(lambda: boom())  # error: [invalid-argument-type]
+```
+
+A clause naming a type parameter is solved from the function passed, as a return type is:
+
+```by
+def call[Raised: BaseException](callback: () -> None raises Raised) -> None raises Raised:
+    callback()  # no diagnostic
+
+def raises_key_error() raises KeyError:
+    raise KeyError
+
+def main():
+    # error: [unhandled-exception] "`KeyError` can escape `main`, the entry point"
+    call(raises_key_error)
+```
+
+Calling a value of a callable type raises what its clause says:
+
+```by
+def calls(callback: () -> None raises KeyError) raises Never:
+    # error: [undeclared-raise] "`calls` can raise `KeyError`, which its `raises` clause does not include"
+    callback()
+
+def calls_either(first: () -> None raises KeyError, second: () -> None raises IndexError, flag: bool) raises KeyError:
+    callback = first if flag else second
+    # error: [undeclared-raise] "`calls_either` can raise `IndexError`, which its `raises` clause does not include"
+    callback()
 ```
 
 ## an overloaded function contributes every overload

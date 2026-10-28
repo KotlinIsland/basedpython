@@ -176,7 +176,7 @@ use crate::types::repeated_underscore::{
 };
 use crate::types::runtime_reads::{ReifiedGeneric, RuntimeReadSite};
 use crate::types::set_theoretic::RecursivelyDefined;
-use crate::types::signatures::{CallableSignature, ReturnCallableTypeVarScope};
+use crate::types::signatures::{CallableSignature, ReturnCallableTypeVarScope, SignatureRaises};
 use crate::types::soundness::{
     cast_is_redundant, cast_target_is_unverifiable_protocol, erases_type_arguments,
     runtime_check_target,
@@ -7378,7 +7378,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             UnionType::from_two_elements(db, env, can_be_raised, Type::none(db, env));
 
         if let Some(raised) = exc {
-            let raised_type = self.infer_expression(raised, TypeContext::default());
+            // a `raise` in a `with` body is a standalone expression, so the context manager can
+            // be asked whether it swallows what is raised
+            let raised_type =
+                self.infer_maybe_standalone_expression(raised, TypeContext::default());
 
             if !raised_type.is_assignable_to(db, env, can_be_raised) {
                 report_invalid_exception_raised(&self.context, raised, raised_type);
@@ -9376,6 +9379,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 // inline protocol syntax only valid in annotation position; in value context
                 // the type expression inference path is responsible
                 todo_type!("inline protocol type in value context")
+            }
+            ast::Expr::PredicateElse(_) => {
+                // a narrowing predicate is only valid as a return annotation, which the type
+                // expression inference path reads
+                todo_type!("narrowing predicate in value context")
             }
             ast::Expr::Statement(statement) => {
                 self.leaves_inside_expression |= !matches!(
@@ -12768,9 +12776,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .expression_type(lambda_expression.body.as_ref())
                 .forget_generator_items(self.db(), env)
         };
+        let mut signature = Signature::new(parameters, return_ty);
+        if crate::types::exceptions::tracks_exceptions(db, self.file()) {
+            signature.raises = SignatureRaises::Lambda(scope);
+        }
         Type::Callable(CallableType::new(
             self.db(),
-            CallableSignature::single(Signature::new(parameters, return_ty)),
+            CallableSignature::single(signature),
             CallableTypeKind::FunctionLike,
         ))
     }
@@ -15764,31 +15776,36 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     }
 
     /// basedpython: record what `call` solved its callee's own type parameters to, for the
-    /// exception analysis to specialize the callee's `raises` clause by — see
-    /// [`CallSolution`]. `bindings` is `None` for a call that did not bind.
+    /// exception analysis to specialize the callee's `raises` clause by, and for narrowing to
+    /// specialize the types the callee narrows by — see [`CallSolution`]. `bindings` is `None`
+    /// for a call that did not bind.
     fn record_call_solution(
         &mut self,
         call: &ast::ExprCall,
         callable_type: Type<'db>,
         bindings: Option<&Bindings<'db>>,
     ) {
-        // exceptions are only followed through calls to functions and methods, and only
-        // in a `.by` body; nothing else ever reads this
-        if !self.is_basedpython_file()
-            || !matches!(
-                callable_type,
-                Type::FunctionLiteral(_) | Type::BoundMethod(_)
-            )
-        {
+        // exceptions are only followed through calls to functions and methods, and only in a
+        // `.by` body. a call anywhere else is only read for what its callee narrows by, which
+        // a call that did not bind says nothing about
+        if !matches!(
+            callable_type,
+            Type::FunctionLiteral(_) | Type::BoundMethod(_)
+        ) {
             return;
         }
+        let followed_for_exceptions = self.is_basedpython_file();
         let solution = match bindings {
-            None => CallSolution::Unbound,
+            None if followed_for_exceptions => CallSolution::Unbound,
+            None => return,
             Some(bindings) => {
                 let env = self.context.program_environment();
                 let Some(specialization) = bindings
                     .single_element()
                     .and_then(|callable| callable.matching_overloads().exactly_one().ok())
+                    .filter(|(_, binding)| {
+                        followed_for_exceptions || !binding.signature.narrowing_guards.is_empty()
+                    })
                     .and_then(|(_, binding)| binding.merged_specialization(self.db(), env))
                 else {
                     return;

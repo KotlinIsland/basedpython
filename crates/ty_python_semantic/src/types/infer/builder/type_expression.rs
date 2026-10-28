@@ -4,8 +4,8 @@ use ruff_db::diagnostic::{Annotation, Diagnostic, SubDiagnostic, SubDiagnosticSe
 use ruff_db::source::source_text;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{
-    UseSiteVariance, is_dotted_name, is_top_star_marker, top_star_marker_ranges_in_slice,
-    type_modifier_marker, use_site_variance_marker,
+    TypeModifier, UseSiteVariance, is_dotted_name, is_top_star_marker,
+    top_star_marker_ranges_in_slice, type_modifier_marker, use_site_variance_marker,
 };
 use ruff_python_ast::name::{Name, UnqualifiedName};
 use ruff_python_ast::token::parenthesized_range;
@@ -26,6 +26,7 @@ use crate::types::diagnostic::{
     report_invalid_repeated_underscore, report_missing_type_arguments,
     report_unsupported_binary_operation,
 };
+use crate::types::exceptions::check_callable_raises_clause;
 use crate::types::function::{FunctionDecorators, FunctionType};
 use crate::types::generics::callable_type_binding_context;
 use crate::types::infer::builder::TypeParamReification;
@@ -46,6 +47,7 @@ use crate::types::repeated_underscore::{
 };
 use crate::types::signatures::{
     CallableSignature, ConcatenateTail, NarrowingGuard, NarrowingGuardKind, Signature,
+    SignatureRaises,
 };
 use crate::types::special_form::{AliasSpec, LegacyStdlibAlias};
 use crate::types::string_annotation::parse_string_annotation;
@@ -1901,6 +1903,84 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 Type::unknown()
             }
 
+            ast::Expr::PredicateElse(predicate) => {
+                // basedpython: `a is T else a is not U` narrows each outcome on its own, which
+                // no return type spells. the call returns a `bool`, and what it narrows rides
+                // on the signature's guard, built from the types inferred here
+                let ast::ExprPredicateElse {
+                    when_true,
+                    when_false,
+                    ..
+                } = predicate;
+                // each side's place is a label rather than a reference, so only the types it
+                // tests against are inferred; anything else on a side is inferred whole
+                for side in [when_true.as_ref(), when_false.as_ref()] {
+                    match side {
+                        ast::Expr::Compare(compare) => {
+                            for comparator in compare.comparators() {
+                                self.infer_type_expression(comparator);
+                            }
+                            self.store_expression_type(side, Type::unknown());
+                        }
+                        // `...` is no form here, which the diagnostic below says
+                        ast::Expr::BooleanLiteral(_) | ast::Expr::EllipsisLiteral(_) => {
+                            self.store_expression_type(side, Type::unknown());
+                        }
+                        other => {
+                            self.infer_type_expression(other);
+                        }
+                    }
+                }
+
+                if !self.is_basedpython_file()
+                    || ruff_python_ast::helpers::predicate_guard(expression).is_none()
+                {
+                    if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, expression)
+                    {
+                        let mut diagnostic = builder.into_diagnostic(
+                            "A narrowing predicate with `else` narrows one place: \
+                             `place is T else place is not U`, or `place is T else False`",
+                        );
+                        diagnostic.info(
+                            "the `else` side says what a false result means about the place the \
+                             predicate names",
+                        );
+                    }
+                    return Type::unknown();
+                }
+                // what a false result rules out has to be among what a true one allows: a value
+                // of a type the `else` side rules out and the true side leaves out could make the
+                // call neither, and every caller would treat the code after it as unreachable
+                if let Some(ruff_python_ast::helpers::ReturnGuard {
+                    form:
+                        ruff_python_ast::helpers::ReturnGuardForm::PredicateElse {
+                            ty: narrowed,
+                            otherwise: Some(excluded),
+                        },
+                    ..
+                }) = ruff_python_ast::helpers::predicate_guard(expression)
+                {
+                    let narrowed_ty = self.expression_type(narrowed);
+                    let excluded_ty = self.expression_type(excluded);
+                    if !excluded_ty.is_assignable_to(self.db(), env, narrowed_ty)
+                        && let Some(builder) =
+                            self.context.report_lint(&INVALID_TYPE_FORM, &**when_false)
+                    {
+                        let mut diagnostic = builder.into_diagnostic(format_args!(
+                            "The `else` side rules out `{}`, which the predicate does not narrow to",
+                            excluded_ty.display(self.db(), env),
+                        ));
+                        diagnostic.info(format_args!(
+                            "a call is true only where the place is `{}`, and false only where it \
+                             is not `{}`, so a value that is both is neither",
+                            narrowed_ty.display(self.db(), env),
+                            excluded_ty.display(self.db(), env),
+                        ));
+                    }
+                }
+                KnownClass::Bool.to_instance(self.db(), env)
+            }
+
             ast::Expr::Compare(compare) => {
                 // basedpython: `a is T` in return-type position is sugar
                 // for `typing.TypeIs[T]`. Single `is` op with a Name lhs
@@ -2397,8 +2477,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 }
                 None => Parameters::gradual_form(),
             };
-            let signature = self
-                .with_callable_narrowing_guard(callable, Signature::new(parameters, return_type));
+            let signature =
+                self.finish_callable_signature(callable, Signature::new(parameters, return_type));
             return Type::single_callable(db, signature);
         }
 
@@ -2453,10 +2533,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                             .map(|tail| Parameters::concatenate(db, prefix_params, tail))
                             .unwrap_or_else(Parameters::unknown)
                     };
-                let signature = self.with_callable_narrowing_guard(
-                    callable,
-                    Signature::new(parameters, return_type),
-                );
+                let signature = self
+                    .finish_callable_signature(callable, Signature::new(parameters, return_type));
                 return Type::single_callable(db, signature);
             }
         }
@@ -2485,11 +2563,33 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .inference_flags()
             .replace(InferenceFlags::CHECK_UNBOUND_TYPEVARS, false);
         let signature =
-            self.with_callable_narrowing_guard(callable, Signature::new(parameters, return_type));
+            self.finish_callable_signature(callable, Signature::new(parameters, return_type));
         let result = Type::single_callable(db, signature);
         self.inference_flags()
             .set(InferenceFlags::CHECK_UNBOUND_TYPEVARS, previous);
         result
+    }
+
+    /// basedpython: `signature`, the signature of `callable`, with what the callable type writes
+    /// besides its parameters and return type: its `raises` clause and its return predicate
+    fn finish_callable_signature(
+        &mut self,
+        callable: &ast::ExprCallableType,
+        mut signature: Signature<'db>,
+    ) -> Signature<'db> {
+        if let Some(raises) = callable.raises() {
+            // `raises ...` is the gradual set, as on a function
+            let set = if raises.is_ellipsis_literal_expr() {
+                self.store_expression_type(raises, Type::unknown());
+                Type::unknown()
+            } else {
+                let set = self.infer_type_expression(raises);
+                check_callable_raises_clause(&self.context, raises, set, signature.return_ty);
+                set
+            };
+            signature.raises = SignatureRaises::Clause(set);
+        }
+        self.with_callable_narrowing_guard(callable, signature)
     }
 
     /// basedpython: `params`, the parameters of `callable`, under the names and kinds the
@@ -3740,6 +3840,27 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             let slice_ty = builder.infer_type_expression(slice);
             subclass_of_type_argument(builder, slice, slice_ty)
         };
+
+        // basedpython: `type[final C]` is the class object `C` itself, never a subclass of it.
+        // a `literal` class object is no form: a class is not a literal value
+        if let Some((modifier, inner)) = type_modifier_marker(slice) {
+            let ty = match modifier {
+                TypeModifier::Final => {
+                    let subclass_of = self.infer_subclass_of_type_expression(inner);
+                    RestrictedType::from_type_expression(db, env, modifier, subclass_of)
+                }
+                TypeModifier::Literal => {
+                    self.infer_type_expression(inner);
+                    self.report_invalid_type_expression(
+                        slice,
+                        "`literal` cannot be applied to a class in `type[...]`",
+                    );
+                    Type::unknown()
+                }
+            };
+            self.store_expression_type(slice, ty);
+            return ty;
+        }
 
         match slice {
             ast::Expr::Name(_) | ast::Expr::Attribute(_) | ast::Expr::StringLiteral(_) => {

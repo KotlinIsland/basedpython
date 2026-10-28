@@ -241,6 +241,12 @@ impl ty_python_core::Db for Db {
             .analysis(self)
             .block_scoped_declarations
     }
+
+    fn python_exception_tracking(&self, file: File) -> bool {
+        file_settings(self, file)
+            .analysis(self)
+            .python_exception_tracking
+    }
 }
 
 #[salsa::db]
@@ -465,6 +471,9 @@ fn mdtest_defaults(preset: TypeCheckingPreset) -> AnalysisSettings {
         precise_raising_literal_operations: false,
         strict_generic_narrowing: false,
         bivariant_unused_type_parameters: false,
+        // upstream's python tests are about something else, and tracking would move what
+        // they see after every `with` statement. a test asks for it in its own section
+        python_exception_tracking: false,
         ..AnalysisSettings::from_preset(preset)
     }
 }
@@ -498,6 +507,7 @@ fn mdtest_analysis_settings(
         lexical_return_callable_typevars: lexical_return_callable_typevars_default,
         lexical_return_callable_typevars_in_typeshed:
             lexical_return_callable_typevars_in_typeshed_default,
+        python_exception_tracking: python_exception_tracking_default,
         overlapping_condition_exempt_types: overlapping_condition_exempt_types_default,
         overlapping_condition_assume_truthy_instances:
             overlapping_condition_assume_truthy_instances_default,
@@ -593,6 +603,9 @@ fn mdtest_analysis_settings(
         lexical_return_callable_typevars_in_typeshed: options
             .lexical_return_callable_typevars_in_typeshed
             .unwrap_or(lexical_return_callable_typevars_in_typeshed_default),
+        python_exception_tracking: options
+            .python_exception_tracking
+            .unwrap_or(python_exception_tracking_default),
         overlapping_condition_exempt_types: options
             .overlapping_condition_exempt_types
             .as_deref()

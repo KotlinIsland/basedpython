@@ -741,7 +741,7 @@ class Session: ...
 async def connect() -> AsyncGenerator[Session]:
     yield Session()
 
-# revealed: () -> _AsyncGeneratorContextManager[Session, None]
+# revealed: () -> _AsyncGeneratorContextManager[Session, None, Unknown, Unknown, Unknown]
 reveal_type(connect)
 
 async def main():
@@ -759,7 +759,7 @@ from typing import AsyncIterator
 async def connect_iterator() -> AsyncIterator[Session]:
     yield Session()
 
-# revealed: () -> _AsyncGeneratorContextManager[Session, None]
+# revealed: () -> _AsyncGeneratorContextManager[Session, None, Unknown, Unknown, Unknown]
 reveal_type(connect_iterator)
 
 async def main_iterator():
@@ -784,7 +784,7 @@ from contextlib import asynccontextmanager
 async def nullcontext[T](value: T) -> AsyncGenerator[T, None]:
     yield value
 
-# revealed: [T](value: T) -> _AsyncGeneratorContextManager[T, None]
+# revealed: [T](value: T) -> _AsyncGeneratorContextManager[T, None, Unknown, Unknown, Unknown]
 reveal_type(nullcontext)
 
 async def gen() -> AsyncIterator[str]:
@@ -806,7 +806,7 @@ from types import AsyncGeneratorType
 async def connect_async_generator() -> AsyncGeneratorType[Session]:
     yield Session()
 
-# revealed: () -> _AsyncGeneratorContextManager[Session, None]
+# revealed: () -> _AsyncGeneratorContextManager[Session, None, Unknown, Unknown, Unknown]
 reveal_type(connect_async_generator)
 
 async def main_async_generator():
@@ -837,7 +837,8 @@ class Stream[T](Protocol):
 async def open_stream(value: Stream[int]) -> AsyncGenerator[Stream[int], None]:
     yield value
 
-reveal_type(open_stream)  # revealed: (value: Stream[int]) -> _AsyncGeneratorContextManager[Stream[int], None]
+# revealed: (value: Stream[int]) -> _AsyncGeneratorContextManager[Stream[int], None, Unknown, Unknown, Unknown]
+reveal_type(open_stream)
 ```
 
 The yielded protocol can also be nested in an invariant container, with a bound on its type
@@ -851,7 +852,8 @@ class Node[T: object](Protocol):
 async def open_node(value: list[Node[int]]) -> AsyncGenerator[list[Node[int]], None]:
     yield value
 
-reveal_type(open_node)  # revealed: (value: list[Node[int]]) -> _AsyncGeneratorContextManager[list[Node[int]], None]
+# revealed: (value: list[Node[int]]) -> _AsyncGeneratorContextManager[list[Node[int]], None, Unknown, Unknown, Unknown]
+reveal_type(open_node)
 ```
 
 ## `asyncio.timeout`

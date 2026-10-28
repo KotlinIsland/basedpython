@@ -92,6 +92,22 @@ class is `bool`)
 on a class already marked [`@final`](modifiers.md) the modifier adds nothing —
 such a class has no subclasses — so it reduces to the bare type
 
+inside `type[...]` it says the same about a class: `type[final T]` accepts the
+class `T` itself, written in source, and not a `type[T]` value, which may hold
+any subclass of `T`:
+
+```by
+def exactly(cls: type[final KeyError]): ...
+
+def f(cls: type[KeyError]):
+    exactly(KeyError)      # ok
+    exactly(cls)           # error: `cls` may be a subclass of `KeyError`
+```
+
+[`contextlib.suppress`](exceptions.md) uses it to tell a class it is given
+at the call, which it always swallows, from one it is handed as a value, which
+it only may
+
 ### a constructor call is inferred `final`
 
 a call that *names* the class it builds produces a value whose runtime class is

@@ -2713,6 +2713,16 @@ impl<'db> ExpressionInference<'db> {
             .copied()
     }
 
+    /// basedpython: what `call` solved its callee's own type parameters to — see
+    /// [`CallSolution`].
+    pub(crate) fn call_solution(&self, call: &ast::ExprCall) -> Option<CallSolution<'db>> {
+        self.extra
+            .as_deref()?
+            .call_solutions
+            .get(&ExpressionNodeKey::from(call))
+            .copied()
+    }
+
     /// Whether this call expression's type is `Never` only because the call left a type variable
     /// unsolved, rather than because the callee does not return.
     pub(crate) fn is_unsolved_typevar_call(

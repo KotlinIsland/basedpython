@@ -131,6 +131,9 @@ impl Transformer for Relocator {
             Expr::ProtocolMethod(ast::ExprProtocolMethod { range, .. }) => {
                 *range = self.range;
             }
+            Expr::PredicateElse(ast::ExprPredicateElse { range, .. }) => {
+                *range = self.range;
+            }
             Expr::Statement(ast::ExprStatement { range, .. }) => {
                 *range = self.range;
             }

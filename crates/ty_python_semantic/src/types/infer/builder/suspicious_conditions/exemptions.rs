@@ -248,7 +248,8 @@ impl RedundantConditionContext {
             // basedpython: type syntax, whose value is the same whatever the environment
             | ast::Expr::CallableType(_)
             | ast::Expr::ProtocolType(_)
-            | ast::Expr::ProtocolMethod(_) => false,
+            | ast::Expr::ProtocolMethod(_)
+            | ast::Expr::PredicateElse(_) => false,
 
             // These expressions can contain subexpressions that are defined in terms of `sys.version_info`,
             // `sys.platform`, `os.name`, or `typing.TYPE_CHECKING`. We need to recurse into them to check for

@@ -429,6 +429,7 @@ impl<'db> Visitor<'db> for ExportFinder<'db> {
             | ast::Expr::CallableType(_)
             | ast::Expr::ProtocolType(_)
             | ast::Expr::ProtocolMethod(_)
+            | ast::Expr::PredicateElse(_)
             | ast::Expr::Statement(_) => walk_expr(self, expr),
         }
     }
@@ -501,6 +502,7 @@ impl<'db> Visitor<'db> for WalrusFinder<'_, 'db> {
             | ast::Expr::CallableType(_)
             | ast::Expr::ProtocolType(_)
             | ast::Expr::ProtocolMethod(_)
+            | ast::Expr::PredicateElse(_)
             | ast::Expr::Statement(_) => walk_expr(self, expr),
         }
     }

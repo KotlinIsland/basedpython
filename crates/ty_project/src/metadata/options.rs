@@ -3397,6 +3397,45 @@ pub struct AnalysisOptions {
     )]
     pub lexical_return_callable_typevars_in_typeshed: Option<bool>,
 
+    /// Whether the exceptions raised in the project's python files are tracked, as they are in
+    /// basedpython files. This is a basedpython feature. A dependency's python is not tracked:
+    /// a call into it raises nothing, as a call into a stub does.
+    ///
+    /// Python has no `raises` clause, so a python function's exception set is what its body
+    /// raises. Tracking it means a basedpython caller sees what a call into python code can raise,
+    /// and a `with` statement in a python file knows which exceptions its context manager can
+    /// swallow — so the code after it is reachable only when the manager may swallow what its
+    /// body raised:
+    ///
+    /// ```python
+    /// from contextlib import contextmanager
+    ///
+    /// @contextmanager
+    /// def ignore_type_errors():
+    ///     try:
+    ///         yield
+    ///     except TypeError:
+    ///         pass
+    ///
+    /// def f():
+    ///     with ignore_type_errors():
+    ///         raise TypeError
+    ///     print("reached")  # reachable, since the manager swallows the `TypeError`
+    /// ```
+    ///
+    /// Defaults to `true`, and to `false` under the `ty-compatible` type checking preset, where a
+    /// context manager suppresses exceptions only when its exit method returns `bool`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"true"#,
+        value_type = "bool",
+        example = r#"
+        # Track exceptions in basedpython files only
+        python-exception-tracking = false
+        "#
+    )]
+    pub python_exception_tracking: Option<bool>,
+
     /// A list of classes whose values do not count as a distinct member of an
     /// [`overlapping-condition`](rules.md#overlapping-condition).
     ///
@@ -3664,6 +3703,7 @@ impl Combine for AnalysisOptions {
             checked_operator_operands,
             float_literal_types,
             precise_raising_literal_operations,
+            python_exception_tracking,
             lexical_return_callable_typevars,
             lexical_return_callable_typevars_in_typeshed,
             overlapping_condition_exempt_types,
@@ -3707,6 +3747,8 @@ impl Combine for AnalysisOptions {
         self.float_literal_types.combine_with(float_literal_types);
         self.precise_raising_literal_operations
             .combine_with(precise_raising_literal_operations);
+        self.python_exception_tracking
+            .combine_with(python_exception_tracking);
         self.lexical_return_callable_typevars
             .combine_with(lexical_return_callable_typevars);
         self.lexical_return_callable_typevars_in_typeshed
@@ -3796,6 +3838,7 @@ impl AnalysisOptions {
             precise_raising_literal_operations,
             lexical_return_callable_typevars,
             lexical_return_callable_typevars_in_typeshed,
+            python_exception_tracking,
             overlapping_condition_exempt_types,
             overlapping_condition_assume_truthy_instances,
             implicit_object_repr_exempt_types,
@@ -3837,6 +3880,7 @@ impl AnalysisOptions {
             lexical_return_callable_typevars: lexical_return_callable_typevars_default,
             lexical_return_callable_typevars_in_typeshed:
                 lexical_return_callable_typevars_in_typeshed_default,
+            python_exception_tracking: python_exception_tracking_default,
             overlapping_condition_exempt_types: overlapping_condition_exempt_types_default,
             overlapping_condition_assume_truthy_instances:
                 overlapping_condition_assume_truthy_instances_default,
@@ -3916,6 +3960,8 @@ impl AnalysisOptions {
             lexical_return_callable_typevars_in_typeshed:
                 lexical_return_callable_typevars_in_typeshed
                     .unwrap_or(lexical_return_callable_typevars_in_typeshed_default),
+            python_exception_tracking: python_exception_tracking
+                .unwrap_or(python_exception_tracking_default),
             overlapping_condition_exempt_types: overlapping_condition_exempt_types
                 .as_ref()
                 .map(|types| {

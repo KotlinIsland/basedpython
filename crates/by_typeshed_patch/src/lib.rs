@@ -129,6 +129,7 @@ pub fn all_post_patches(root: &Path) -> Vec<Box<dyn Patch>> {
         // `property_to_let` took away, so it runs after both
         Box::new(patches::redundant_none_return::RedundantNoneReturn),
         Box::new(patches::context_manager_abstract::ContextManagerAbstractEnter),
+        Box::new(patches::generator_exceptions::GeneratorExceptions),
         Box::new(patches::arrow_callable::ArrowCallable),
         Box::new(patches::literal_unwrap::UnwrapLiteral),
         Box::new(patches::type_aliases::TypeAliasStatements),

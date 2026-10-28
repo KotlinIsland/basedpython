@@ -34,7 +34,7 @@ use crate::types::recursive::RecursiveType;
 use crate::types::reified_infer::class_subscript_is_refused;
 use crate::types::signatures::{
     ConcatenateTail, NarrowingGuard, NarrowingGuardKind, Parameter, Parameters, ParametersKind,
-    Signature,
+    Signature, SignatureRaises,
 };
 use crate::types::tuple::{RepeatedUnit, TupleSpec, VariableLengthTuple, VariableSegment};
 use crate::types::type_alias::QualifiedTypeAliasName;
@@ -2864,6 +2864,20 @@ impl<'db> FmtDetailed<'db> for DisplayRepresentation<'_, 'db> {
                 }
                 f.write_char(']')
             }
+            // `type[final C]`, the way it is written: `final type[C]` would read as a claim
+            // about the class of the class object
+            Type::Restricted(restricted)
+                if let Type::SubclassOf(subclass_of) = restricted.type_argument(self.db) =>
+            {
+                f.write_str("type[")?;
+                f.write_str(restricted.modifier(self.db).keyword())?;
+                f.write_char(' ')?;
+                subclass_of
+                    .to_instance(self.db, env)
+                    .display_with(self.db, env, self.settings.clone())
+                    .fmt_detailed(f)?;
+                f.write_char(']')
+            }
             Type::Restricted(restricted) => {
                 f.write_str(restricted.modifier(self.db).keyword())?;
                 f.write_char(' ')?;
@@ -3500,6 +3514,40 @@ impl<'db> FmtDetailed<'db> for DisplayGenericAlias<'_, 'db> {
                         None => {}
                     }
                     ty.display_with(self.db, env, self.settings.clone())
+                        .fmt_detailed(f)?;
+                }
+                return f.write_char(']');
+            }
+
+            // basedpython surface syntax: a `Yield` member of an exception set reads back
+            // the way it is written, by keyword and without the arguments that are their
+            // defaults, so which exceptions are always swallowed and which only may be is
+            // spelled out
+            if basedpython_display_enabled()
+                && self.origin.is_known(db, KnownClass::Yield)
+                && let [suppresses, may_suppress] = self.specialization.types(db)
+            {
+                self.origin
+                    .display_with(db, env, self.settings.clone())
+                    .fmt_detailed(f)?;
+                let written: Vec<_> = [
+                    ("Suppresses", *suppresses, !suppresses.is_never()),
+                    ("MaySuppress", *may_suppress, may_suppress != suppresses),
+                ]
+                .into_iter()
+                .filter_map(|(name, ty, written)| written.then_some((name, ty)))
+                .collect();
+                if written.is_empty() {
+                    return Ok(());
+                }
+                f.write_char('[')?;
+                for (i, (name, ty)) in written.into_iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str(name)?;
+                    f.write_char('=')?;
+                    ty.display_with(db, env, self.settings.clone())
                         .fmt_detailed(f)?;
                 }
                 return f.write_char(']');
@@ -4153,6 +4201,13 @@ impl<'db> Signature<'db> {
             parameters: self.parameters(),
             return_ty: self.return_ty,
             narrowing_guards: &self.narrowing_guards,
+            raises: match self.raises {
+                SignatureRaises::Clause(set) => Some(set),
+                SignatureRaises::Unstated
+                | SignatureRaises::Function(_)
+                | SignatureRaises::SpecializedFunction(_)
+                | SignatureRaises::Lambda(_) => None,
+            },
             db,
             env,
             settings,
@@ -4168,6 +4223,9 @@ pub(crate) struct DisplaySignature<'a, 'db> {
     /// basedpython: the guards the return annotation wrote, which name the place a `TypeIs`
     /// narrows and the places an assertion narrows
     narrowing_guards: &'a [NarrowingGuard<'db>],
+    /// basedpython: a callable type's `raises` clause. a function's set is not shown, since
+    /// working it out means inferring its body
+    raises: Option<Type<'db>>,
     db: &'db dyn Db,
     env: &'a ProgramEnvironment<'db>,
     settings: DisplaySettings<'db>,
@@ -4345,6 +4403,34 @@ impl<'db> FmtDetailed<'db> for DisplaySignature<'_, 'db> {
                 }
                 return self.close_top(&mut f);
             }
+            if let Some(guard) = self
+                .narrowing_guards
+                .iter()
+                .find(|guard| matches!(guard.kind, NarrowingGuardKind::PredicateElse { .. }))
+                && let NarrowingGuardKind::PredicateElse { narrowed, excluded } = guard.kind
+            {
+                f.write_str(if is_declaration { " -> " } else { " -> (" })?;
+                fmt_guard_place(guard, &mut f)?;
+                f.write_str(" is ")?;
+                narrowed
+                    .display_with(db, env, settings.singleline())
+                    .fmt_detailed(&mut f)?;
+                f.write_str(" else ")?;
+                match excluded {
+                    Some(excluded) => {
+                        fmt_guard_place(guard, &mut f)?;
+                        f.write_str(" is not ")?;
+                        excluded
+                            .display_with(db, env, settings.singleline())
+                            .fmt_detailed(&mut f)?;
+                    }
+                    None => f.write_str("False")?,
+                }
+                if !is_declaration {
+                    f.write_char(')')?;
+                }
+                return self.close_top(&mut f);
+            }
         }
         if !self.settings.hide_return_type && !omit_none_return {
             f.write_str(" -> ")?;
@@ -4365,6 +4451,23 @@ impl<'db> FmtDetailed<'db> for DisplaySignature<'_, 'db> {
                 )
                 .fmt_detailed(&mut f)?;
             if should_parenthesize_return_type {
+                f.write_char(')')?;
+            }
+        }
+        if let Some(raises) = self.raises
+            && basedpython_display_enabled()
+        {
+            // a callable type's clause stops before `|`, as its return type does
+            let parenthesize = matches!(raises, Type::Union(_));
+            f.write_str(if parenthesize {
+                " raises ("
+            } else {
+                " raises "
+            })?;
+            raises
+                .display_with(self.db, env, settings.singleline())
+                .fmt_detailed(&mut f)?;
+            if parenthesize {
                 f.write_char(')')?;
             }
         }
@@ -4402,6 +4505,7 @@ impl<'db> DisplaySignature<'_, 'db> {
                     .fmt_detailed(f)
             }
             NarrowingGuardKind::Predicate
+            | NarrowingGuardKind::PredicateElse { .. }
             | NarrowingGuardKind::InferredPredicate { .. }
             | NarrowingGuardKind::InferredAssertion { .. } => Ok(()),
         }

@@ -9,7 +9,7 @@ use crate::statement::stmt_class_def::FormatDecorators;
 use crate::statement::suite::SuiteKind;
 use crate::verbatim::{is_printed_verbatim, verbatim_node_range, write_verbatim_node};
 use ruff_formatter::write;
-use ruff_python_ast::{NodeKind, StmtFunctionDef};
+use ruff_python_ast::{Expr, NodeKind, StmtFunctionDef};
 
 #[derive(Default)]
 pub struct FormatStmtFunctionDef;
@@ -173,7 +173,16 @@ fn format_function_header(f: &mut PyFormatter, item: &StmtFunctionDef) -> Format
                 write!(f, [token("asserts"), space()])?;
             }
 
-            if return_annotation.is_tuple_expr() {
+            if let Expr::CallableType(callable) = return_annotation
+                && (callable.raises().is_some() || raises.is_some())
+            {
+                // basedpython: a `raises` clause after a callable return type is the
+                // callable's or the function's only by where the parentheses are
+                return_annotation
+                    .format()
+                    .with_options(Parentheses::Always)
+                    .fmt(f)
+            } else if return_annotation.is_tuple_expr() {
                 let parentheses = if comments.has_leading(return_annotation) {
                     Parentheses::Always
                 } else {

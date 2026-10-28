@@ -54,10 +54,10 @@ use crate::types::signatures::{
 use crate::types::tuple::TupleType;
 use crate::types::type_arguments::next_positional_parameter;
 use crate::types::{
-    BoundTypeVarInstance, CallDunderError, ClassBase, ClassLiteral, ClassType, KnownClass,
-    KnownFunction, KnownInstanceType, KnownUnion, PropertyAccessorRole, SpecialFormType,
-    StaticClassLiteral, SubclassOfType, Type, TypeContext, TypeVarBoundOrConstraints, TypeVarKind,
-    TypeVarVariance, UnionType, binding_type,
+    BoundTypeVarInstance, CallDunderError, ClassBase, ClassLiteral, ClassType, FunctionType,
+    KnownClass, KnownFunction, KnownInstanceType, KnownUnion, PropertyAccessorRole,
+    SpecialFormType, StaticClassLiteral, SubclassOfType, Type, TypeContext,
+    TypeVarBoundOrConstraints, TypeVarKind, TypeVarVariance, binding_type,
 };
 use crate::{Db, HasDefinition, HasType, ProgramEnvironment, SemanticModel};
 use itertools::{Either, Itertools};
@@ -3690,15 +3690,31 @@ pub fn module_value_file(model: &SemanticModel<'_>, expr: &ast::Expr) -> Option<
     }
 }
 
+/// The function `definition` defines as written, beneath any decorator, which is where a
+/// `raises` clause would go.
+fn undecorated_function<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> Option<FunctionType<'db>> {
+    let inference = infer_definition_types(db, definition);
+    match inference
+        .undecorated_type()
+        .unwrap_or_else(|| inference.binding_type(definition))
+    {
+        Type::FunctionLiteral(function) => Some(function),
+        _ => None,
+    }
+}
+
+/// The exception set inferred for the function `definition` defines, when it has no
+/// `raises` clause and can raise something. It is the function as written that is
+/// asked, beneath any decorator, since that is where the clause would go.
 pub fn inferred_raises<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
-    function: Type<'db>,
+    definition: Definition<'db>,
 ) -> Option<Type<'db>> {
-    let Type::FunctionLiteral(function) = function else {
-        return None;
-    };
-    let literal = function.literal(db);
+    let literal = undecorated_function(db, definition)?.literal(db);
     let overloads = || literal.iter_overloads_and_implementation(db);
 
     // the source already says what a declared function raises
@@ -3718,29 +3734,12 @@ pub fn inferred_raises<'db>(
         return None;
     }
 
-    let raised = crate::types::exceptions::function_raised_exceptions(db, env, literal);
-    (!raised.is_never()).then(|| as_raises_clause(db, env, raised))
-}
-
-/// basedpython: an exception set as a `raises` clause names it: the classes raised, whichever
-/// way each instance was made. `raise E()` raises a `final E` — the instance its constructor
-/// call makes — but the clause says what a caller may catch, and no clause writes `final`
-fn as_raises_clause<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    raised: Type<'db>,
-) -> Type<'db> {
-    match raised {
-        Type::Union(union) => UnionType::from_elements(
-            db,
-            env,
-            union
-                .elements(db)
-                .iter()
-                .map(|element| element.erase_restriction(db)),
-        ),
-        raised => raised.erase_restriction(db),
-    }
+    let raised = crate::types::exceptions::as_written(
+        db,
+        env,
+        crate::types::exceptions::function_raised_exceptions(db, env, literal),
+    );
+    (!raised.is_never()).then_some(raised)
 }
 
 /// basedpython-ui: one observable a function reads while composing, as the
@@ -4081,9 +4080,9 @@ pub fn inherited_default_source(
 /// of. empty where it answers nothing
 pub fn inferred_raise_sites<'db>(
     db: &'db dyn Db,
-    function: Type<'db>,
+    definition: Definition<'db>,
 ) -> Vec<(TextRange, Type<'db>)> {
-    let Type::FunctionLiteral(function) = function else {
+    let Some(function) = undecorated_function(db, definition) else {
         return Vec::new();
     };
     let env = ProgramEnvironment::from_file(function.literal(db).last_definition.program_file(db));
@@ -4091,7 +4090,12 @@ pub fn inferred_raise_sites<'db>(
         .literal(db)
         .iter_overloads_and_implementation(db)
         .flat_map(|overload| crate::types::exceptions::inferred_exception_sites(db, overload))
-        .map(|(range, raised)| (range, as_raises_clause(db, &env, raised)))
+        .map(|(range, raised)| {
+            (
+                range,
+                crate::types::exceptions::as_written(db, &env, raised),
+            )
+        })
         .collect();
     sites.sort_by_key(|(range, _)| range.start());
     sites
