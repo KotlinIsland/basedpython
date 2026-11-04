@@ -226,6 +226,42 @@ print("ok")
     );
 }
 
+/// a forward reference in f-strings of both quotes, or holding a string of its own, has no quote
+/// that can delimit it in the field, and is written as the code points of the string python
+/// reads it as
+#[test]
+fn a_forward_reference_no_quote_can_hold_is_written_as_its_code_points() {
+    runs(
+        r#"
+assert f"{f'{list[Later]()}'}" == "[]"
+assert f"{list[Later | 'x']()}" == "[]"
+
+class Later:
+    pass
+
+print("ok")
+"#,
+    );
+}
+
+/// a dedented f-string in a replacement field whose text ends in its own quote writes those
+/// quotes in a replacement field of its own, since no backslash can escape them there
+#[test]
+fn a_dedented_f_string_ending_in_its_quote_holds_it() {
+    runs(
+        r#"
+y = 1
+def doc() -> str:
+    return f"""{f'''
+        x{y}{{''
+        '''}"""
+
+assert doc() == "x1{''", doc()
+print("ok")
+"#,
+    );
+}
+
 /// a string tag in a replacement field writes the strings of the template it is handed there:
 /// each literal part, each field's source text, its conversion and its format spec
 #[test]

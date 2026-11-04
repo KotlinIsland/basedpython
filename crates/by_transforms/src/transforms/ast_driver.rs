@@ -153,7 +153,7 @@ fn code_value(
 }
 
 /// a call of [`crate::runtime::TEXT`] with the code points of `value`, which needs no quote
-fn text_call(value: &str) -> String {
+pub(crate) fn text_call(value: &str) -> String {
     let points = value
         .chars()
         .map(|character| u32::from(character).to_string())
@@ -215,8 +215,11 @@ struct SpliceEnv<'a> {
     /// where the module's f-string replacement fields are, which a forward reference written
     /// in one is spelled for
     fields: &'a FStringFields,
-    /// a forward reference with no spelling where it is written
+    /// a string left with no spelling where it is written
     errors: RefCell<Vec<String>>,
+    /// whether a forward reference was written as a [`text_call`], whose helper the module has
+    /// to be given
+    reads_text: std::cell::Cell<bool>,
 }
 
 impl<'a> SpliceEnv<'a> {
@@ -225,6 +228,7 @@ impl<'a> SpliceEnv<'a> {
             record_quote,
             fields,
             errors: RefCell::new(Vec::new()),
+            reads_text: std::cell::Cell::new(false),
         }
     }
 }
@@ -736,18 +740,17 @@ fn materialize_fragments(
                 );
                 (env.record_quote)(quoted.text());
                 // in an f-string's replacement field, before python 3.12, the string takes the
-                // quote the f-strings around it leave and holds neither quote nor backslash
+                // quote the f-strings around it leave and holds neither quote nor backslash.
+                // where it cannot, it is written as its code points: python reads the string a
+                // forward reference is whatever expression it was written as
                 let delimiter = match env.fields.verbatim_quote(span, quoted.text()) {
                     Ok(Some(Quote::Double)) => "\"",
                     Ok(Some(Quote::Single)) => "'",
                     Ok(None) => quote_delimiter(quoted.text()),
-                    Err(why) => {
-                        env.errors.borrow_mut().push(format!(
-                            "the forward reference `{}` cannot be written as a string in an \
-                            f-string replacement field before python 3.12: {why}",
-                            quoted.text()
-                        ));
-                        quote_delimiter(quoted.text())
+                    Err(_) => {
+                        env.reads_text.set(true);
+                        out.push_generated(&text_call(quoted.text()), anchor);
+                        continue;
                     }
                 };
                 out.push_generated(delimiter, anchor);
@@ -2338,25 +2341,7 @@ pub(crate) fn run_against_source<'a>(
     if tells_here {
         ctx.runtime.insert(crate::runtime::TOLD);
     }
-    if !ctx.runtime.is_empty() {
-        let helpers = ctx.runtime.iter().copied();
-        match config.runtime_module.as_deref() {
-            Some(module) => ctx
-                .required_imports
-                .push(crate::runtime::import_line(module, helpers, written)),
-            None => ctx.required_imports.extend(crate::runtime::inline(
-                helpers,
-                parsed_handle.suite(),
-                written,
-                written,
-            )),
-        }
-    }
-    ctx.required_imports.extend(definitions);
-    if tells_here {
-        ctx.required_imports
-            .push(crate::runtime::told_statement(told_classes.values()));
-    }
+    let told_statement = tells_here.then(|| crate::runtime::told_statement(told_classes.values()));
     if config.class_variance {
         told.borrow_mut().extend(told_classes);
     }
@@ -2367,6 +2352,9 @@ pub(crate) fn run_against_source<'a>(
 
     if ctx.changed.is_empty()
         && ctx.required_imports.is_empty()
+        && ctx.runtime.is_empty()
+        && definitions.is_empty()
+        && told_statement.is_none()
         && ctx.hoisted.is_empty()
         && ctx.text_edits.is_empty()
         && ctx.template_edits.is_empty()
@@ -2560,15 +2548,38 @@ pub(crate) fn run_against_source<'a>(
             )
         }))
         .collect();
+    let record_quote = |quoted: &str| quotes.record(quoted);
+    let splice_env = SpliceEnv::new(&record_quote, &ctx.fstring_fields);
     let (spliced, lost) = splice(
         source_ref,
         sub_edits,
         origins,
         &authorship.authors,
-        &SpliceEnv::new(&|quoted| quotes.record(quoted), &ctx.fstring_fields),
+        &splice_env,
     );
     edits.extend(spliced);
     ctx.errors.extend(lost);
+    // the runtime is written once the splice is, since a forward reference no quote can hold
+    // where it is written is known only as the splice writes it, and reads a helper
+    if splice_env.reads_text.get() {
+        ctx.runtime.insert(crate::runtime::TEXT);
+    }
+    if !ctx.runtime.is_empty() {
+        let helpers = ctx.runtime.iter().copied();
+        match config.runtime_module.as_deref() {
+            Some(module) => ctx
+                .required_imports
+                .push(crate::runtime::import_line(module, helpers, written)),
+            None => ctx.required_imports.extend(crate::runtime::inline(
+                helpers,
+                parsed_handle.suite(),
+                written,
+                written,
+            )),
+        }
+    }
+    ctx.required_imports.extend(definitions);
+    ctx.required_imports.extend(told_statement);
     // line table for the spliced body, built from the ascending edit list
     // before the descending application sort consumes it. generated lines from
     // the import prefix (top) have no source origin, and those of the epilogue

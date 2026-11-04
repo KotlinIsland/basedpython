@@ -464,17 +464,22 @@ mod tests {
     }
 
     /// before 3.12 a forward reference quoted in an f-string's replacement field takes the
-    /// quote its f-string leaves, and one that quote cannot hold is refused
+    /// quote its f-string leaves, and one no quote can hold there is written as the code points
+    /// of the string python reads it as
     #[test]
     fn a_forward_reference_in_an_f_string_value_takes_the_other_quote() {
         let out = transpile("print(f\"{list[Later]()}\")\nclass Later: ...\n", &py311()).unwrap();
         assert!(out.contains("list['Later']"), "{out}");
-        let error = transpile(
+        let out = transpile(
             "print(f\"{f'{list[Later]()}'}\")\nclass Later: ...\n",
             &py311(),
         )
-        .unwrap_err();
-        assert!(error.contains("`Later`"), "{error}");
+        .unwrap();
+        assert!(
+            out.contains("list[_by_text(76, 97, 116, 101, 114)]"),
+            "{out}"
+        );
+        assert!(out.contains("def _by_text("), "{out}");
     }
 
     /// a callable type is basedpython syntax, so a self-reference inside one

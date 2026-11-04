@@ -1,6 +1,7 @@
 //! strips common indentation from triple-quoted multiline strings
 
 use ruff_python_ast::str::{Dedent, dedent};
+use ruff_python_ast::str_prefix::AnyStringPrefix;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{
     AnyStringFlags, Expr, InterpolatedStringElement, InterpolatedStringElements, ModModule, Stmt,
@@ -29,6 +30,7 @@ impl AstPass for DedentString<'_> {
             fields: &ctx.fstring_fields,
             edits: Vec::new(),
             strings: Vec::new(),
+            reads_text: false,
             errors: Vec::new(),
         };
         for stmt in &module.body {
@@ -37,9 +39,13 @@ impl AstPass for DedentString<'_> {
         let State {
             edits,
             strings,
+            reads_text,
             errors,
             ..
         } = state;
+        if reads_text {
+            ctx.runtime.insert(crate::runtime::TEXT);
+        }
         ctx.text_edits.extend(edits);
         ctx.template_edits.extend(
             strings
@@ -58,6 +64,8 @@ struct State<'src> {
     edits: Vec<(TextRange, String)>,
     /// a plain literal written as the string it holds, where it has no literal spelling
     strings: Vec<(TextRange, String)>,
+    /// whether an edit calls [`crate::runtime::TEXT`]
+    reads_text: bool,
     errors: Vec<String>,
 }
 
@@ -87,7 +95,9 @@ impl State<'_> {
     /// be written, so neither a line continuation nor an escape: the text of `runs` follows
     /// the opening quote. what the field holds the author wrote without a backslash too. text
     /// ending in its quote would close the literal early, so a plain literal is then written as
-    /// the string it holds, and any other refused
+    /// the string it holds, and an f-string writes the quotes it ends in in a replacement field
+    /// of its own, as their code points. a t-string can't do that, since the field would be an
+    /// interpolation of its template, but no t-string sits in a field before 3.12
     fn dedent_in_field(
         &mut self,
         string: TextRange,
@@ -97,12 +107,24 @@ impl State<'_> {
     ) {
         let content: String = runs.iter().map(|run| &self.source[*run]).collect();
         let quote_char = flags.quote_style().as_char();
+        let opener = &self.source[TextRange::at(string.start(), flags.opener_len())];
         if !content.ends_with(quote_char) {
-            let opener = &self.source[TextRange::at(string.start(), flags.opener_len())];
             self.edits
                 .push((string, format!("{opener}{content}{}", flags.quote_str())));
         } else if plain {
             self.strings.push((string, content));
+        } else if let AnyStringPrefix::Format(_) = flags.prefix() {
+            let text = content.trim_end_matches(quote_char);
+            let quotes = &content[text.len()..];
+            self.edits.push((
+                string,
+                format!(
+                    "{opener}{text}{{{}}}{}",
+                    super::ast_driver::text_call(quotes),
+                    flags.quote_str()
+                ),
+            ));
+            self.reads_text = true;
         } else {
             self.errors.push(format!(
                 "the dedented string `{}` ends with its own quote, which an f-string replacement \
@@ -244,7 +266,7 @@ mod tests {
 
     /// before 3.12 a replacement field holds no backslash, so a dedented literal in one
     /// follows its opening quote with no line continuation, and one ending in its quote is
-    /// written as the string it holds
+    /// written as the string it holds. an f-string writes the quotes it ends in in a field
     #[test]
     fn a_dedent_in_an_f_string_value_has_no_line_continuation() {
         check_at(
@@ -262,6 +284,18 @@ mod tests {
         .unwrap();
         assert!(
             out.contains("text = f\"\"\"{_by_text(105, 116, 39, 115, 39)}\"\"\""),
+            "{out}"
+        );
+        let out = transpile(
+            "y = 1\ntext = f\"\"\"{f'''\n    it{y}''\n    '''}\"\"\"\n",
+            &Config {
+                min_version: crate::PythonVersion::PY311,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains("text = f\"\"\"{f'''it{y}{_by_text(39, 39)}'''}\"\"\""),
             "{out}"
         );
     }
