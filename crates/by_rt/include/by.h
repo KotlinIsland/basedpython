@@ -4962,6 +4962,53 @@ static inline PyObject *By_BuildClass(PyObject *module_dict, const char *name,
     return cls;
 }
 
+/* whether the class the module body made under `name` answers a subscript through
+ * `Generic`'s `__class_getitem__`, or -1 with an exception set
+ *
+ * that definition is python's own answer: its bases are the module body's, `Generic`
+ * among them, and its mro is the one a `class` statement works out. a class any base
+ * brings ahead of `Generic` that holds a `__class_getitem__` of its own is found first,
+ * and the entry an emitted generic class publishes in `Generic`'s place would stand over
+ * it. something other than a class under the name answers nothing here either */
+static inline int By_ClassGetitemIsGeneric(PyObject *module_dict, const char *name) {
+    static PyObject *key = NULL;
+    PyObject *typing, *generic, *twin;
+    int answer;
+    if (key == NULL) {
+        key = PyUnicode_InternFromString("__class_getitem__");
+        if (key == NULL) return -1;
+    }
+    twin = PyDict_GetItemString(module_dict, name);
+    if (twin == NULL || !PyType_Check(twin)) return 0;
+    typing = PyImport_ImportModule("typing");
+    if (typing == NULL) return -1;
+    generic = PyObject_GetAttrString(typing, "Generic");
+    Py_DECREF(typing);
+    if (generic == NULL) return -1;
+    answer = PyType_Check(generic)
+             && _PyType_Lookup((PyTypeObject *)twin, key)
+                    == _PyType_Lookup((PyTypeObject *)generic, key);
+    Py_DECREF(generic);
+    return answer;
+}
+
+/* [`By_BuildClass`] for a generic class that publishes a `__class_getitem__` in place of
+ * `Generic`'s, which hands back the interpreted definition where a base brings one that
+ * python finds first */
+static inline PyObject *By_BuildGenericClass(PyObject *module_dict, const char *name,
+                                             PyObject *bases, PyObject *kwds,
+                                             PyMethodDef *methods, PyType_Spec *spec,
+                                             int through_metaclass,
+                                             const By_ClassConstants *constants) {
+    int generic = By_ClassGetitemIsGeneric(module_dict, name);
+    if (generic <= 0) {
+        Py_XDECREF(bases);
+        return generic < 0 ? NULL : By_LookupGlobalString(module_dict, name);
+    }
+    return By_BuildClass(module_dict, name, bases, kwds, methods, spec, through_metaclass,
+                         constants);
+}
+
 static inline PyObject *By_CallPython(PyObject *fn, PyObject **args, Py_ssize_t nargs) {
     if (fn == NULL) return NULL;
     return PyObject_Vectorcall(fn, args, (size_t)nargs, NULL);
@@ -10872,6 +10919,25 @@ static PyObject *By_InitSubclass(PyObject *owner, allocfunc alloc, PyObject *con
     result = PyObject_Vectorcall(next, args + 1, nargs - 1, kwnames);
     Py_DECREF(next);
     return result;
+}
+
+/* the body of a published `__init_subclass__` for a class that wrote one: hand `cls` the
+ * allocator of `owner`'s layout, then run the written method, bound to `cls`, with
+ * everything else it was given. python runs that method in place of anything further up
+ * the chain, so it is the written body, not the next class up, that goes on from here */
+static PyObject *By_InitSubclassThen(PyObject *type, PyObject *owner, allocfunc alloc,
+                                     PyObject *(*written)(PyObject *, PyObject *const *,
+                                                          Py_ssize_t, PyObject *),
+                                     PyObject *const *args, Py_ssize_t nargsf,
+                                     PyObject *kwnames) {
+    Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    if (nargs < 1 || !PyType_Check(args[0])) {
+        PyErr_Format(PyExc_TypeError, "%s.__init_subclass__() needs the class it is made for",
+                     ((PyTypeObject *)type)->tp_name);
+        return NULL;
+    }
+    By_AdoptAllocator((PyTypeObject *)args[0], owner, alloc);
+    return written(args[0], args + 1, nargs - 1, kwnames);
 }
 
 /* publish a `@property` as the object python builds out of its halves

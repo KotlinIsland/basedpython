@@ -1529,6 +1529,28 @@ class Below(Quiet):
 object.__new__(Below).count  # python: AttributeError; compiled: 0
 ```
 
+a compiled class that writes an `__init_subclass__` of its own publishes it as the
+`classmethod` python's class holds, but over a builtin rather than the function the class
+body wrote. where the class's allocation is one that marks a field absent, its own or a
+base's, that one entry also hands the allocator on and then runs the written body rather
+than going on up the chain:
+
+```python
+class Made:
+    def __init__(self) -> None:
+        self.count = 1
+
+    def __init_subclass__(cls, n: int = 0) -> None:
+        pass
+
+
+# from another module
+type(vars(mod.Made)["__init_subclass__"].__func__).__name__
+# python: 'function'; compiled: 'builtin_function_or_method'
+mod.Made.__init_subclass__.__qualname__
+# python: 'Made.__init_subclass__'; compiled: '__init_subclass__'
+```
+
 ### a value nothing verified, with its soundness check turned off
 
 the interpreted build checks a value whose type nothing verified where it meets a

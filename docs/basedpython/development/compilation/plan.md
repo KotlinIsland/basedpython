@@ -290,7 +290,9 @@ M0, M1 and M2 are done. what exists:
 - **generics** — a type parameter is erased at runtime, so a generic function or
     method needed nothing but the decline coming off. what is not erased is the
     namespace: `Box[int]` keeps working because the emitted type answers
-    `__class_getitem__` itself
+    `__class_getitem__` itself, in place of `Generic`'s. a base that brings one python
+    finds ahead of `Generic`'s keeps it: one a base of ours wrote is inherited, and
+    anywhere else the class is left to its interpreted definition at import
 
 - **dunder slots** — `__repr__`, `__str__`, `__len__`, `__bool__`, `__hash__`, the
     six comparisons through one `tp_richcompare`, and the arithmetic pairs through

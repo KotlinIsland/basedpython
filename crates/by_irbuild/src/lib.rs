@@ -364,8 +364,11 @@ pub fn build_module(
                     // copied on, so a call may reach it as directly as an undecorated one.
                     // one whose name the body binds again is not what the class holds, for
                     // either kind, and a call has to ask the class
+                    // a class method takes the class rather than the receiver a direct call
+                    // hands over, and python makes these two one however they are written
                     Stmt::FunctionDef(method)
                         if bound_only_by(&class.body, method)
+                            && !python_makes_a_class_method(&method.name)
                             && method
                                 .decorator_list
                                 .iter()
@@ -3385,7 +3388,8 @@ fn slot_zero(parameters: &ast::Parameters) -> Option<&ast::ParameterWithDefault>
 /// the instance methods of a class, each with the name it calls its receiver
 ///
 /// `staticmethod` and `classmethod` are left out because slot zero is not an instance
-/// for either: a `classmethod` writing `cls.x` is giving the *class* an attribute, and
+/// for either, and so are the methods python makes class methods however they are
+/// written: a `classmethod` writing `cls.x` is giving the *class* an attribute, and
 /// recording that as a field would give every instance storage the source never asked
 /// for. only a bare name says which convention, exactly as [`method_binding`] reads it —
 /// `abc.abstractmethod` is not one however its last segment reads
@@ -3401,7 +3405,7 @@ fn instance_methods(class: &ast::StmtClassDef) -> Vec<(&ast::StmtFunctionDef, &s
                 matches!(&decorator.expression, Expr::Name(name)
                     if matches!(name.id.as_str(), "staticmethod" | "classmethod"))
             });
-            if convention {
+            if convention || python_makes_a_class_method(&method.name) {
                 return None;
             }
             Some((
@@ -7414,8 +7418,8 @@ fn method_binding(
         _ => None,
     };
     // python makes `__new__` a static method however it is written, and hands it the
-    // *class* as its first argument rather than as a receiver — so this is the one method
-    // whose convention the source does not choose. writing `@staticmethod` over it says
+    // *class* as its first argument rather than as a receiver — so this is one of the three
+    // methods whose convention the source does not choose. writing `@staticmethod` over it says
     // the same thing a second time, so it comes off the list; anything else would be
     // applied at init to a name that is bound by the assignment publishing the method,
     // and the decorated value would be the one that assignment then overwrote
@@ -7433,23 +7437,38 @@ fn method_binding(
         }
         return Ok(Binding::Static);
     }
+    // python makes a plain function under either of these names a class method as the class
+    // is made, so slot zero holds the class whether the method is asked of the class or
+    // reached by a subscript or a class statement. one `@classmethod` says the same thing a
+    // second time. anything else is applied to the function *before* python wraps it, and
+    // only where the result is still a function — where the runtime would fold it onto the
+    // class method it reads back off the type. a second `@classmethod` is one of those: it
+    // wraps a class method rather than a function, which is no longer callable from 3.13
+    if python_makes_a_class_method(&function.name) {
+        if let Some(at) = decorators
+            .iter()
+            .position(|decorator| decorator.as_name() == Some("classmethod"))
+        {
+            decorators.remove(at);
+        }
+        if !decorators.is_empty() {
+            return Err(Decline::new(
+                "a decorator over a method python makes a class method is applied before python wraps it, and folding it onto the class method would apply it to something else",
+            ));
+        }
+        if generators::is_generator(&function.body) || function.is_async {
+            return Err(Decline::new(
+                "a `classmethod` or `staticmethod` that suspends is not lowered yet",
+            ));
+        }
+        return Ok(Binding::Class);
+    }
     let Some(binding) = decorators.iter().find_map(convention) else {
         return Ok(Binding::Instance);
     };
     if decorators.len() > 1 {
         return Err(Decline::new(
             "a second decorator over `classmethod` or `staticmethod` is folded onto the attribute read back off the type, which is no longer the one it was",
-        ));
-    }
-    // python already makes these implicitly static or class, and the emitted type
-    // publishes its own `__class_getitem__` for a generic class — so a table entry of
-    // our own would either double the convention or collide with that one
-    if matches!(
-        function.name.as_str(),
-        "__init_subclass__" | "__class_getitem__"
-    ) {
-        return Err(Decline::new(
-            "python gives this method a convention of its own, which a method table entry would duplicate",
         ));
     }
     // a generator's state object is namespaced by the receiver's class, and neither of
@@ -7462,6 +7481,12 @@ fn method_binding(
     }
     decorators.clear();
     Ok(binding)
+}
+
+/// whether python makes a plain function bound under this name in a class body a class
+/// method as the class is made
+fn python_makes_a_class_method(name: &str) -> bool {
+    matches!(name, "__init_subclass__" | "__class_getitem__")
 }
 
 /// a method: an ordinary function whose exported name is namespaced by the class

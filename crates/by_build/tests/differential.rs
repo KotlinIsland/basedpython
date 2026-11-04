@@ -28198,6 +28198,406 @@ class Made(Root):
 }
 
 #[test]
+fn written_class_hooks_answer_as_the_class_they_were_called_on() {
+    // python makes a plain function written as `__init_subclass__` or `__class_getitem__`
+    // a class method as the class is made, so slot zero holds the class whether the method
+    // was asked of the class, of an instance or reached by a subscript. a compiled class
+    // published both as plain methods, so `Sealed[int]` and `Sealed.__init_subclass__()`
+    // raised
+    let Some(compiled) = agree_python_built(
+        "writtenhooks",
+        "\
+SEEN: list[str] = []
+
+
+class Sealed:
+    def __init_subclass__(cls) -> None:
+        SEEN.append(cls.__name__)
+
+    def __class_getitem__(cls, item: object) -> str:
+        return cls.__name__ + '[' + str(item) + ']'
+
+    def get(self) -> int:
+        return 1
+
+
+class Explicit:
+    @classmethod
+    def __init_subclass__(cls) -> None:
+        SEEN.append('explicit ' + cls.__name__)
+
+    @classmethod
+    def __class_getitem__(cls, item: object) -> str:
+        return 'explicit ' + cls.__name__
+
+    def get(self) -> int:
+        return 2
+
+
+def subscripted() -> object:
+    return Sealed[int]
+
+
+def through_an_instance() -> str:
+    Sealed().__init_subclass__()
+    return Sealed().__class_getitem__('z')
+",
+        &[
+            "m.Sealed[int]",
+            "m.subscripted()",
+            "(m.through_an_instance(), m.SEEN)",
+            "(m.Sealed.__init_subclass__(), m.SEEN)",
+            "(m.Sealed.__class_getitem__('x'), m.Sealed().__class_getitem__('y'))",
+            "(m.Sealed.__init_subclass__.__self__ is m.Sealed, type(m.Sealed.__init_subclass__).__name__)",
+            "(m.Explicit[int], m.Explicit.__init_subclass__(), m.SEEN)",
+            "[type(vars(c)[name]).__name__ for c in (m.Sealed, m.Explicit) \
+             for name in ('__init_subclass__', '__class_getitem__')]",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_writtenhooks as m\n\
+             print(m.__file__.endswith(('.so', '.pyd')), \
+             *(f'{name}:{type(vars(c)[name]).__name__}:{type(c.get).__name__}' \
+             for c in (m.Sealed, m.Explicit) for name in ('__init_subclass__', '__class_getitem__')))\n",
+        ),
+        "True __init_subclass__:classmethod:method_descriptor \
+         __class_getitem__:classmethod:method_descriptor \
+         __init_subclass__:classmethod:method_descriptor \
+         __class_getitem__:classmethod:method_descriptor"
+    );
+}
+
+#[test]
+fn a_written_init_subclass_on_a_class_extended_in_its_module_runs_for_an_interpreted_subclass() {
+    // `Base` is extended in its module, so it is built as a type python can derive from —
+    // and an interpreted subclass reaches its `__init_subclass__` through `type.__new__`,
+    // with the keyword the class statement passed. published as a plain method, that call
+    // raised for want of the class
+    let derived = format!(
+        "{SUBCLASS_AGAINST}(\"\"\"
+class Sub(m.Base, n=5):
+    pass
+result = (Sub.__name__, m.SEEN)
+\"\"\")"
+    );
+    let Some(compiled) = agree_python_built(
+        "writtenhookbase",
+        "\
+SEEN: list[str] = []
+
+
+class Base:
+    def __init_subclass__(cls, n: int = 0) -> None:
+        SEEN.append(cls.__name__ + str(n))
+
+    def get(self) -> int:
+        return 2
+
+
+class Child(Base):
+    def more(self) -> int:
+        return 3
+
+
+def through_an_instance(b: Base) -> list[str]:
+    b.__init_subclass__(n=7)
+    return SEEN
+",
+        &[
+            &derived,
+            "(m.through_an_instance(m.Base()), m.through_an_instance(m.Child()))",
+            "m.SEEN",
+            "(m.Child().more(), m.Child().get(), m.Base.__init_subclass__(n=2), m.SEEN)",
+            "type(vars(m.Base)['__init_subclass__']).__name__",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_writtenhookbase as m\n\
+             print(m.__file__.endswith(('.so', '.pyd')), m.Child.__bases__ == (m.Base,), \
+             type(m.Base.get).__name__, type(m.Child.more).__name__)\n",
+        ),
+        "True True method_descriptor method_descriptor"
+    );
+}
+
+#[test]
+fn a_written_init_subclass_hands_an_interpreted_subclass_the_allocator_too() {
+    // a class whose allocation writes the values that mark a field absent publishes an
+    // `__init_subclass__` of its own, to hand every interpreted subclass that allocator as
+    // it is made. a written one is what python runs instead, so the two are one entry: the
+    // allocator is handed on and then the written body runs, with what it was passed. so is
+    // a written one on a class that inherits that layout, which python runs in place of the
+    // first and which would otherwise leave its subclasses the generic allocator
+    let derived = format!(
+        "{SUBCLASS_AGAINST}(\"\"\"
+class Sub(m.Made, n=5):
+    pass
+class Below(m.Leaf):
+    pass
+result = (m.SEEN, str(_capture(lambda: object.__new__(Sub).count)), Sub().count,
+          str(_capture(lambda: object.__new__(Below).count)), Below().count)
+\"\"\")"
+    );
+    let Some(compiled) = agree_python_built(
+        "writtenhookalloc",
+        "\
+SEEN: list[str] = []
+
+
+class Made:
+    def __init__(self) -> None:
+        self.count = 1
+
+    def __init_subclass__(cls, n: int = 0) -> None:
+        SEEN.append(cls.__name__ + str(n))
+
+
+class Leaf(Made):
+    def __init_subclass__(cls) -> None:
+        SEEN.append('leaf ' + cls.__name__)
+",
+        &[
+            &derived,
+            "m.SEEN",
+            "str(_capture(lambda: type('Keyword', (m.Made,), {}, flag=1)))",
+            "[type(vars(c)['__init_subclass__']).__name__ for c in (m.Made, m.Leaf)]",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_writtenhookalloc as m\n\
+             print(m.__file__.endswith(('.so', '.pyd')), type(m.Made.__init__).__name__, m.Leaf.__bases__ == (m.Made,))\n",
+        ),
+        "True wrapper_descriptor True"
+    );
+}
+
+#[test]
+fn a_written_class_getitem_on_a_generic_class_is_the_one_a_subscript_reaches() {
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 12))) {
+        return;
+    }
+    // a generic class built in C publishes a `__class_getitem__` of its own, because a
+    // class statement's would come from `Generic`. a written one is found ahead of
+    // `Generic`'s, so it is the one a subscript reaches
+    let Some(compiled) = agree_python_built(
+        "writtengenericgetitem",
+        "\
+class Box[T]:
+    def __init__(self, value: T) -> None:
+        self.value = value
+
+    def __class_getitem__(cls, item: object) -> str:
+        return 'written ' + cls.__name__
+
+    def get(self) -> T:
+        return self.value
+",
+        &[
+            "m.Box[int]",
+            "(m.Box(3).get(), type(vars(m.Box)['__class_getitem__']).__name__)",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_writtengenericgetitem as m\n\
+             print(m.__file__.endswith(('.so', '.pyd')), type(m.Box.get).__name__)\n",
+        ),
+        "True method_descriptor"
+    );
+}
+
+#[test]
+fn a_generic_class_on_a_base_of_ours_answers_a_subscript_through_the_base_s_class_getitem() {
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 12))) {
+        return;
+    }
+    // python finds a `__class_getitem__` a base wrote ahead of the one `Generic` gives the
+    // class, and an emitted generic class published one of its own in `Generic`'s place,
+    // which stood over the base's. one the base assigned is the same entry. a generic base
+    // of ours writing none leaves `Generic`'s, which is the one the entry stands in for
+    let Some(compiled) = agree_python_built(
+        "basegetitem",
+        "\
+class Base:
+    def __class_getitem__(cls, item: object) -> str:
+        return 'base ' + cls.__name__
+
+    def get(self) -> int:
+        return 1
+
+
+class Box[T](Base):
+    def __init__(self, value: T) -> None:
+        self.value = value
+
+    def take(self) -> T:
+        return self.value
+
+
+class Deeper[T](Box):
+    def more(self) -> int:
+        return 2
+
+
+def _assigned(cls: type, item: object) -> str:
+    return 'assigned ' + cls.__name__
+
+
+class Assigns:
+    __class_getitem__ = classmethod(_assigned)
+
+    def get(self) -> int:
+        return 3
+
+
+class Held[T](Assigns):
+    def hold(self) -> int:
+        return 4
+
+
+class Gen[T]:
+    def get(self) -> int:
+        return 5
+
+
+class Sub[T](Gen):
+    def more(self) -> int:
+        return 6
+",
+        &[
+            "(m.Box[int], m.Deeper[str], m.Held[int])",
+            "repr(m.Sub[int])",
+            "['__class_getitem__' in vars(c) for c in (m.Box, m.Deeper, m.Held)]",
+            "(m.Box(3).take(), m.Deeper(1).more(), m.Held().hold(), m.Sub().more())",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_basegetitem as m\n\
+             print(m.__file__.endswith(('.so', '.pyd')), \
+             *(type(getattr(c, name)).__name__ for c, name in \
+             ((m.Box, 'take'), (m.Deeper, 'more'), (m.Held, 'hold'), (m.Sub, 'more'))))\n",
+        ),
+        "True method_descriptor method_descriptor method_descriptor method_descriptor"
+    );
+}
+
+#[test]
+fn a_generic_class_on_a_base_from_outside_with_its_own_class_getitem_is_left_interpreted() {
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 12))) {
+        return;
+    }
+    // a class under an `if` is not one this module emits, so what it holds is only known at
+    // import. one holding a `__class_getitem__` of its own is found ahead of `Generic`'s,
+    // and the entry an emitted generic class publishes in `Generic`'s place stood over it.
+    // the import asks the definition the module body made which one python finds, and
+    // where it is not `Generic`'s hands that definition back
+    let Some(compiled) = agree_python_built(
+        "outsidegetitem",
+        "\
+import sys
+
+if sys.version_info >= (3, 0):
+    class Outside:
+        def __class_getitem__(cls, item: object) -> str:
+            return 'outside ' + cls.__name__
+
+
+class Var[T](Outside):
+    def kind(self) -> int:
+        return 5
+
+
+class Other:
+    def kind(self) -> int:
+        return 6
+",
+        &["m.Var[int]", "(m.Var().kind(), m.Other().kind())"],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_outsidegetitem as m\n\
+             print(m.__file__.endswith(('.so', '.pyd')), type(m.Var.kind).__name__, \
+             type(m.Other.kind).__name__)\n",
+        ),
+        "True function method_descriptor"
+    );
+}
+
+#[test]
+fn a_second_classmethod_over_a_written_class_getitem_is_left_to_python() {
+    // python makes a plain function under this name a class method, and one `@classmethod`
+    // says so again. a second wraps a class method rather than a function, which python
+    // refuses to call, and the compiled class answered the subscript as though there were
+    // one
+    agree_built(
+        "doubleclassmethod",
+        "\
+class Twice:
+    @classmethod
+    @classmethod
+    def __class_getitem__(cls, item: object) -> str:
+        return 'twice'
+
+    def get(self) -> int:
+        return 1
+",
+        &[
+            "type(_capture(lambda: m.Twice[int])).__name__",
+            "m.Twice().get()",
+        ],
+        Left::Exactly(&["Twice"]),
+        by_irbuild::Language::Python,
+        Config::default(),
+    );
+}
+
+#[test]
 fn a_member_the_module_body_rewrites_after_the_class_statement_is_what_the_class_answers() {
     // the module body runs against the interpreted definition, so a property, a method or a
     // class constant replaced after the `class` statement is replaced on that definition

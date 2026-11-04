@@ -6233,24 +6233,69 @@ fn a_second_decorator_over_a_static_method_keeps_the_decline() {
 }
 
 #[test]
-fn a_convention_python_gives_a_method_itself_is_not_carried_twice() {
-    // python already makes each of these implicitly static or class, and an emitted
-    // generic class publishes a `__class_getitem__` of its own — so a table entry here
-    // would either duplicate the convention or collide with that entry.
-    //
-    // `__new__` is not among them: it is published by an assignment onto the finished
-    // type rather than through the table, so a `@staticmethod` over it says only what
-    // python already says and is dropped
+fn a_method_python_makes_a_class_method_is_bound_to_the_class() {
+    // python wraps a plain function under either of these names in a `classmethod` as the
+    // class is made, so slot zero holds the class: `Box[int]` and a class statement both
+    // hand it over. bound to the receiver instead, the method was published as a plain
+    // method and raised for want of one. `@classmethod` says the same thing again and
+    // comes off the list
+    for (name, written) in [
+        (
+            "__init_subclass__",
+            "def __init_subclass__(cls) -> None:\n        return None",
+        ),
+        (
+            "__init_subclass__",
+            "@classmethod\n    def __init_subclass__(cls) -> None:\n        return None",
+        ),
+        (
+            "__class_getitem__",
+            "def __class_getitem__(cls, item: object) -> object:\n        return item",
+        ),
+        (
+            "__class_getitem__",
+            "@classmethod\n    def __class_getitem__(cls, item: object) -> object:\n        return item",
+        ),
+    ] {
+        let source = format!("class Box:\n    {written}\n");
+        with_source(&source, |db, env, model, suite| {
+            let module =
+                crate::build_module(db, env, model, suite, "app", crate::Language::BasedPython);
+            assert!(
+                module.declined.is_empty(),
+                "{source}: {:?}",
+                module.declined
+            );
+            let method = module
+                .all_functions()
+                .find(|function| function.name.ends_with(name))
+                .unwrap_or_else(|| panic!("{source}: {name} is compiled"));
+            assert_eq!(method.binding, by_ir::function::Binding::Class, "{source}");
+            assert!(method.decorators.is_empty(), "{source}");
+            assert_eq!(
+                method.params().first().map(|param| param.ty.clone()),
+                Some(RType::OBJECT),
+                "{source}"
+            );
+        });
+    }
+}
+
+#[test]
+fn a_decorator_over_a_method_python_makes_a_class_method_keeps_the_decline() {
+    // python applies it to the function and then wraps what it got back, where the runtime
+    // would fold it onto the class method it reads back off the finished type
     for source in [
-        "class Box:\n    @classmethod\n    def __init_subclass__(cls) -> None:\n        return None\n",
-        "class Box:\n    @classmethod\n    def __class_getitem__(cls, item: object) -> object:\n        return item\n",
+        "class Box:\n    @final\n    def __init_subclass__(cls) -> None:\n        return None\n",
+        "class Box:\n    @staticmethod\n    def __class_getitem__(item: object) -> object:\n        return item\n",
+        "class Box:\n    @final\n    @classmethod\n    def __class_getitem__(cls, item: object) -> object:\n        return item\n",
+        "class Box:\n    @classmethod\n    @classmethod\n    def __class_getitem__(cls, item: object) -> object:\n        return item\n",
     ] {
         let reasons = declines(source);
         assert!(
             reasons
                 .iter()
-                .any(|(_, reason)| reason.contains("a convention of its own")
-                    || reason.contains("fills a type slot")),
+                .any(|(_, reason)| reason.contains("a method python makes a class method")),
             "{source}: {reasons:?}"
         );
     }

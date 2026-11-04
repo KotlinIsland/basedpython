@@ -1063,22 +1063,64 @@ fn publishes_absent_values_new(module: &ModuleIr, class: &ClassIr) -> bool {
 ///
 /// the `__new__` a class publishes does that for each instance made through it, but
 /// `object.__new__(cls)` on a subclass reaches the subclass's own allocator without passing
-/// that `__new__` — see `By_PublishInitSubclass`. only the class whose allocation writes the
-/// absent values publishes one: a class that inherits that layout reaches its base's through
-/// the mro, which is the allocator it needs
+/// that `__new__` — see `By_PublishInitSubclass`. the class whose allocation writes the
+/// absent values publishes one, and a class that inherits that layout reaches its base's
+/// through the mro, which is the allocator it needs — unless it wrote one of its own, see
+/// [`init_subclass_allocator`]
 fn publishes_init_subclass(module: &ModuleIr, class: &ClassIr) -> bool {
-    heap_type(class) && writes_absent_values(module, class)
+    init_subclass_allocator(module, class).is_some()
+}
+
+/// the class whose allocator the `__init_subclass__` [`publishes_init_subclass`] describes
+/// hands on
+///
+/// besides the class whose allocation writes the absent values, that is any class over
+/// that layout which wrote an `__init_subclass__` of its own: python runs the written one
+/// in place of everything further up the chain, so the one that hands the allocator on is
+/// never reached unless the written one is published as handing it on too
+fn init_subclass_allocator<'a>(module: &'a ModuleIr, class: &'a ClassIr) -> Option<&'a ClassIr> {
+    if !heap_type(class) {
+        return None;
+    }
+    if writes_absent_values(module, class) {
+        return Some(class);
+    }
+    written_init_subclass(class)?;
+    absent_values_owner(module, class)
+}
+
+/// the `__init_subclass__` the class body wrote, which python makes a class method
+fn written_init_subclass(class: &ClassIr) -> Option<&Function> {
+    class
+        .table_methods()
+        .find(|method| method.name == "__init_subclass__")
 }
 
 /// the `__init_subclass__` [`publishes_init_subclass`] describes, and its method definition
+///
+/// where the class wrote one, it is the written body that runs once the allocator is handed
+/// on, rather than the next `__init_subclass__` up the chain
 fn emit_init_subclass(module: &ModuleIr, class: &ClassIr) -> String {
     let type_name = class.type_name(module.name.dotted());
+    let Some(owner) = init_subclass_allocator(module, class) else {
+        return String::new();
+    };
+    let owner_name = owner.type_name(module.name.dotted());
+    let body = match written_init_subclass(class) {
+        Some(written) => format!(
+            "By_InitSubclassThen({type_name}_OBJ, {owner_name}_OBJ, {owner_name}_alloc, {}, args, nargs, kwnames)",
+            written.wrapper_symbol(module.name.dotted())
+        ),
+        None => {
+            format!("By_InitSubclass({owner_name}_OBJ, {owner_name}_alloc, args, nargs, kwnames)")
+        }
+    };
     // a class that recycles its instances defines its allocator further on
     format!(
-        "static PyObject *{type_name}_alloc(PyTypeObject *by_type, Py_ssize_t by_items);\n\
+        "static PyObject *{owner_name}_alloc(PyTypeObject *by_type, Py_ssize_t by_items);\n\
          static PyObject *{type_name}_init_subclass(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {{\n\
          \x20   (void)self;\n\
-         \x20   return By_InitSubclass({type_name}_OBJ, {type_name}_alloc, args, nargs, kwnames);\n}}\n\n\
+         \x20   return {body};\n}}\n\n\
          static PyMethodDef {type_name}_init_subclass_def =\n\
          \x20   {{\"__init_subclass__\", (PyCFunction)(void(*)(void)){type_name}_init_subclass, METH_FASTCALL | METH_KEYWORDS, NULL}};\n\n"
     )
@@ -1863,16 +1905,61 @@ fn emit_written_init(module: &ModuleIr, init: &Function) -> String {
     out
 }
 
+/// whether a class publishes the `__class_getitem__` [`emit_class_getitem`] writes
+///
+/// a class statement's comes from `Generic`, and python finds one the class body wrote
+/// ahead of it — and a method table holding the name twice keeps the first. so does one a
+/// chain of single bases of ours wrote: each of them stands ahead of `Generic` in python's
+/// mro, and in the same order in the emitted type's, so leaving the entry out lets the
+/// inherited one be found. one anywhere else, from outside or beside a base of ours, is
+/// asked about at import — see [`builds_on_a_generic_entry`]
+fn publishes_class_getitem(module: &ModuleIr, class: &ClassIr) -> bool {
+    if !class.generic {
+        return false;
+    }
+    let mut current = Some(class);
+    // bounded by the class count, for the reason [`inherits_layout`] gives
+    for _ in 0..=module.classes.len() {
+        let Some(candidate) = current else {
+            return true;
+        };
+        if defines_class_getitem(candidate) {
+            return false;
+        }
+        current = in_module_base(module, candidate);
+    }
+    true
+}
+
+/// whether the class body wrote a `__class_getitem__`, as a method or by assigning one
+fn defines_class_getitem(class: &ClassIr) -> bool {
+    class
+        .table_methods()
+        .any(|method| method.name == "__class_getitem__")
+        || class
+            .constants
+            .iter()
+            .any(|name| name == "__class_getitem__")
+}
+
+/// whether a class's construction has to ask at import that its `__class_getitem__` is
+/// `Generic`'s before the entry [`publishes_class_getitem`] writes may stand in for it
+///
+/// only the classes its bases bring can be found ahead of `Generic`'s, and a class with
+/// no bases brings none
+fn builds_on_a_generic_entry(module: &ModuleIr, class: &ClassIr) -> bool {
+    class.base.is_some() && publishes_class_getitem(module, class)
+}
+
 /// `Box[int]` on a class this module emits
 ///
 /// a class written in python answers a subscript through the `__class_getitem__`
 /// the `class Box[T]:` syntax gives it. a type built in C has to say so itself,
 /// and the alias it hands back is the same one `list[int]` produces
 fn emit_class_getitem(module: &ModuleIr, class: &ClassIr, type_name: &str) -> String {
-    if !class.generic {
+    if !publishes_class_getitem(module, class) {
         return String::new();
     }
-    let _ = module;
     format!(
         "static PyObject *{type_name}_class_getitem(PyObject *cls, PyObject *item) {{\n\
          \x20   return Py_GenericAlias(cls, item);\n}}\n"
@@ -2699,7 +2786,7 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
         );
     }
     let _ = writeln!(out, "static PyMethodDef {type_name}_methods[] = {{");
-    for entry in synthetic_table_entries(class, &type_name) {
+    for entry in synthetic_table_entries(module, class, &type_name) {
         let _ = writeln!(out, "{entry}");
     }
     for method in class.table_methods() {
@@ -4582,6 +4669,15 @@ fn stands_on_an_emitted_base(module: &ModuleIr, class: &ClassIr) -> bool {
                 .plain_names()
                 .any(|name| class_named(module, name).is_some())
     })
+}
+
+/// the class of this module that `class` names as its one base, where it names one
+fn in_module_base<'a>(module: &'a ModuleIr, class: &ClassIr) -> Option<&'a ClassIr> {
+    let base = class.base.as_ref()?.in_module()?;
+    module
+        .classes
+        .iter()
+        .find(|candidate| candidate.name == base)
 }
 
 /// the written `__new__` this class publishes onto its finished type, where it wrote one
@@ -7288,9 +7384,13 @@ fn published_fields(class: &ClassIr) -> &[by_ir::function::FieldDecl] {
 ///
 /// the table is these followed by [`ClassIr::table_methods`], which drops `__new__`, the
 /// halves of a property and a closure environment's nested functions
-fn synthetic_table_entries(class: &by_ir::function::ClassIr, type_name: &str) -> Vec<String> {
+fn synthetic_table_entries(
+    module: &ModuleIr,
+    class: &by_ir::function::ClassIr,
+    type_name: &str,
+) -> Vec<String> {
     let mut out = Vec::new();
-    if class.generic {
+    if publishes_class_getitem(module, class) {
         out.push(format!(
             "    {{\"__class_getitem__\", (PyCFunction){type_name}_class_getitem, METH_O | METH_CLASS, NULL}},"
         ));
@@ -11637,8 +11737,13 @@ fn external_construction(
             )
         }
     };
+    let builder = if builds_on_a_generic_entry(module, class) {
+        "By_BuildGenericClass"
+    } else {
+        "By_BuildClass"
+    };
     let build = format!(
-        "By_BuildClass(dict, {}, {pack}, {keywords}, {type_name}_methods, {spec}, {}, {constants})",
+        "{builder}(dict, {}, {pack}, {keywords}, {type_name}_methods, {spec}, {}, {constants})",
         c_string(&class.name),
         i32::from(metaclass_construction(class))
     );
@@ -12174,6 +12279,15 @@ fn emit_module_init(module: &ModuleIr) -> String {
                     c_string(&class.name)
                 ),
             };
+            // a refusal here is a NULL with nothing raised, as each construction's own is
+            let construction = if builds_on_a_generic_entry(module, class) {
+                format!(
+                    "(By_ClassGetitemIsGeneric(dict, {}) > 0 ? {construction} : (PyErr_Clear(), (PyObject *)NULL))",
+                    c_string(&class.name)
+                )
+            } else {
+                construction
+            };
             // a class nothing else compiled reaches into is left where it stands: the
             // NULL is carried forward, every step that would have installed it is
             // skipped, and its interpreted definition keeps the name. see
@@ -12623,7 +12737,7 @@ fn emit_module_init(module: &ModuleIr) -> String {
             let _ = writeln!(
                 installed,
                 "    if (By_PublishMethods({type_name}_OBJ, &{type_name}_methods[{}], {written}) < 0) return -1;",
-                synthetic_table_entries(class, &type_name).len()
+                synthetic_table_entries(module, class, &type_name).len()
             );
         }
         // the wrappers python published for the *rest* of a shared slot's group come off
@@ -12813,7 +12927,7 @@ fn emit_module_init(module: &ModuleIr) -> String {
                     "    {{ static const char *const by_decorators[] = {{{names}}};\n\
                      \x20     if (By_MarkedMethod({body}, (PyTypeObject *){type_name}_OBJ, dict, {}, &{type_name}_methods[{}], by_decorators, {}, &by_twins) < 0) return -1; }}",
                     c_string(&class.name),
-                    synthetic_table_entries(class, &type_name).len() + entry,
+                    synthetic_table_entries(module, class, &type_name).len() + entry,
                     method.decorators.len()
                 );
                 continue;
