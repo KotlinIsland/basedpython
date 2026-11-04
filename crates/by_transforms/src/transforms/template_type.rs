@@ -41,9 +41,52 @@ use crate::transforms::type_expr_walker::{
 };
 use crate::type_info::TypeInfo;
 
+/// every template literal type of the module, each with the python spelling it lowers to
+///
+/// they are found before any pass runs, from the parse the checker answered about, because a
+/// lowering that writes a type whole — a callable arrow, a tuple type, a polyfilled alias —
+/// prints the source of what it holds. each spelling is therefore also a
+/// [type substitution](super::ast_driver::PassContext::type_substitutions), which such a
+/// lowering writes in the template's place
+#[derive(Default)]
+pub(crate) struct TemplateTypes {
+    edits: Vec<(TextRange, String)>,
+    errors: Vec<String>,
+    needs_literal_import: bool,
+}
+
+impl TemplateTypes {
+    /// the same rewrites, as the substitutions a lowering that writes a type whole applies
+    pub(crate) fn substitutions(&self) -> impl Iterator<Item = (TextRange, String)> + '_ {
+        self.edits.iter().cloned()
+    }
+}
+
+/// collect every template literal type in `stmts`, which must come from the parse `types`
+/// answers for. `claimed` are the operations a symbolic fold already replaced
+pub(crate) fn collect(
+    stmts: &[Stmt],
+    types: &dyn TypeInfo,
+    claimed: &[TextRange],
+    written: WrittenNames,
+    fields: &FStringFields,
+    min_version: PythonVersion,
+) -> TemplateTypes {
+    let mut collector = Collector {
+        types,
+        literal: written.imported("typing", "Literal"),
+        str_: written.builtin("str"),
+        fields,
+        min_version,
+        found: TemplateTypes::default(),
+    };
+    walk_type_positions_skipping(stmts, Some(types), claimed, &mut collector);
+    collector.found
+}
+
 pub(crate) struct TemplateTypePass<'src> {
+    pub(crate) found: &'src TemplateTypes,
     pub(crate) written: WrittenNames<'src>,
-    pub(crate) min_version: PythonVersion,
 }
 
 impl TypeAwarePass for TemplateTypePass<'_> {
@@ -51,34 +94,17 @@ impl TypeAwarePass for TemplateTypePass<'_> {
         Some(super::ast_driver::Lowering::TemplateType)
     }
 
-    fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
-        let mut inner = TemplateType {
-            types,
-            literal: self.written.imported("typing", "Literal"),
-            str_: self.written.builtin("str"),
-            fields: &ctx.fstring_fields,
-            min_version: self.min_version,
-            edits: Vec::new(),
-            errors: Vec::new(),
-            needs_literal_import: false,
-        };
-        walk_type_positions_skipping(stmts, Some(types), &ctx.claimed_type_op_ranges, &mut inner);
-        let TemplateType {
-            edits,
-            errors,
-            needs_literal_import,
-            ..
-        } = inner;
-        if needs_literal_import {
+    fn run(&self, _stmts: &[Stmt], _types: &dyn TypeInfo, ctx: &mut PassContext) {
+        if self.found.needs_literal_import {
             ctx.required_imports
                 .push(self.written.import_from("typing", &["Literal"]));
         }
-        ctx.text_edits.extend(edits);
-        ctx.errors.extend(errors);
+        ctx.text_edits.extend(self.found.edits.iter().cloned());
+        ctx.errors.extend(self.found.errors.iter().cloned());
     }
 }
 
-struct TemplateType<'src> {
+struct Collector<'src> {
     types: &'src dyn TypeInfo,
     /// the name `typing.Literal` is written under
     literal: String,
@@ -86,12 +112,16 @@ struct TemplateType<'src> {
     str_: String,
     fields: &'src FStringFields,
     min_version: PythonVersion,
-    edits: Vec<(TextRange, String)>,
-    errors: Vec<String>,
-    needs_literal_import: bool,
+    found: TemplateTypes,
 }
 
-impl TypeExprVisitor for TemplateType<'_> {
+impl TypeExprVisitor for Collector<'_> {
+    /// a type one lowering writes whole writes the templates found inside it too:
+    /// `(f"a{int}") -> None`, `(f"a{int}", str)`
+    fn descends_into_wholly_lowered(&self) -> bool {
+        true
+    }
+
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
         let Expr::FString(_) = expr else {
             return Recurse::Descend;
@@ -116,18 +146,18 @@ impl TypeExprVisitor for TemplateType<'_> {
                     .collect::<Result<Vec<_>, _>>();
                 match arms {
                     Ok(arms) => {
-                        self.needs_literal_import = true;
+                        self.found.needs_literal_import = true;
                         format!("{}[{}]", self.literal, arms.join(", "))
                     }
                     Err(error) => {
-                        self.errors.push(error);
+                        self.found.errors.push(error);
                         return Recurse::Stop;
                     }
                 }
             }
             _ => self.str_.clone(),
         };
-        self.edits.push((expr.range(), replacement));
+        self.found.edits.push((expr.range(), replacement));
         // the holes are type expressions of their own, but they are gone from
         // the output — descending would let another pass emit an edit inside a
         // span this one has already replaced

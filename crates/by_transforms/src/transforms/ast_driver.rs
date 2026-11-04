@@ -1588,6 +1588,18 @@ pub(crate) fn run_against_source<'a>(
     ctx.type_substitutions = symbolic_folds.substitutions();
     ctx.type_substitutions
         .extend(literal_string_rewrites.substitutions());
+    // an f-string in a type position is written as the python spelling of the type ty resolved
+    // it to, wherever it stands, a type some lowering writes whole included
+    let template_types = template_type::collect(
+        parsed_handle.suite(),
+        &semantic_model,
+        &ctx.claimed_type_op_ranges,
+        written,
+        &ctx.fstring_fields,
+        config.min_version,
+    );
+    ctx.type_substitutions
+        .extend(template_types.substitutions());
     let symbolic_pass = symbolic_type_op::SymbolicTypeOp::new(symbolic_folds);
 
     // every class a type expression lowers to — a typed dict literal, an anonymous named tuple,
@@ -1774,8 +1786,8 @@ pub(crate) fn run_against_source<'a>(
         config.clone(),
     );
     let template_type_pass = template_type::TemplateTypePass {
+        found: &template_types,
         written,
-        min_version: config.min_version,
     };
     let tuple_types_pass =
         annotation::TupleLiteralTypePass::new(source_ref, written, quotes, config.clone());
@@ -3054,6 +3066,11 @@ mod subsumed_lowerings {
         ),
         (
             "GenericPolyfillPass",
+            Lowering::TemplateType,
+            "a_type_alias_hole_folds",
+        ),
+        (
+            "GenericPolyfillPass",
             Lowering::Modifiers,
             "private_match_type_takes_the_underscore_name",
         ),
@@ -3224,6 +3241,12 @@ mod subsumed_lowerings {
                 Some("literal "),
             ),
             (
+                Lowering::TemplateType,
+                "f\"a{1}\"",
+                "Literal[\"a1\"]",
+                Some("f\""),
+            ),
+            (
                 Lowering::KwSubscript,
                 "Keyworded[T=1]",
                 "Keyworded[Literal[1]]",
@@ -3272,6 +3295,11 @@ mod subsumed_lowerings {
         assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     }
 
+    /// `lowered` as a string annotation writes it
+    fn quoted(lowered: &str) -> String {
+        format!("\"{}\"", lowered.replace('"', "\\\""))
+    }
+
     fn type_expression_cases() -> Vec<Case> {
         let mut cases = Vec::new();
         cases.extend(leaves(
@@ -3302,6 +3330,7 @@ mod subsumed_lowerings {
             Lowering::Typeof,
             Lowering::SymbolicTypeOp,
             Lowering::LiteralString,
+            Lowering::TemplateType,
             Lowering::KwSubscript,
         ];
         // the class is hoisted ahead of the module's own bindings, so a field reading one —
@@ -3319,19 +3348,19 @@ mod subsumed_lowerings {
             "AnonNamedTuplePass",
             &reads_binding,
             |leaf| format!("def f(x: (a: {leaf}, b: str)) -> None: ..."),
-            |lowered| format!("a: \"{lowered}\""),
+            |lowered| format!("a: {}", quoted(lowered)),
         ));
         cases.extend(leaves(
             "ProtocolTypePass",
             &fields,
             |leaf| format!("def f(x: protocol(a: {leaf})) -> None: ..."),
-            |lowered| format!("a: \"{lowered}\""),
+            |lowered| format!("a: {}", quoted(lowered)),
         ));
         cases.extend(leaves(
             "TypedDictLiteralPass",
             &fields,
             |leaf| format!("def f(x: {{\"a\": {leaf}}}) -> None: ..."),
-            |lowered| format!("a: \"{lowered}\""),
+            |lowered| format!("a: {}", quoted(lowered)),
         ));
         // a static cast keeps its target as written, so the target's own lowering passes through
         // it. a checked one writes a check in its place, which stands for the lowered type too

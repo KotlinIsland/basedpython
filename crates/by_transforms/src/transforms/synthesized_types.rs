@@ -50,6 +50,7 @@ pub(crate) const CLASS_BODY: &[Lowering] = &[
     Lowering::FloatConst,
     Lowering::SymbolicTypeOp,
     Lowering::LiteralString,
+    Lowering::TemplateType,
     Lowering::Typeof,
     Lowering::AnonNamedTuple,
     Lowering::ProtocolType,

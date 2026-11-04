@@ -240,7 +240,7 @@ printed through one type-expression lowerer that writes the classes named so far
 and the classes are declared in the order they were named, so each comes after
 every class it reads. the passes lowering each kind write those names, and every
 other pass that prints a type expression whole is handed them alongside the
-symbolic folds, as `type_substitutions`
+symbolic folds and the template literal types, as `type_substitutions`
 
 order matters: passes that target the same offset rely on a fixed sequence
 (e.g. `type_is` before `identity_swap`, `coalesce` before `none_chain`). the

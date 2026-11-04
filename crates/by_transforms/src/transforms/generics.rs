@@ -2166,6 +2166,7 @@ const SUBSUMED: &[super::ast_driver::Lowering] = &[
     super::ast_driver::Lowering::MatchType,
     super::ast_driver::Lowering::SymbolicTypeOp,
     super::ast_driver::Lowering::LiteralString,
+    super::ast_driver::Lowering::TemplateType,
     super::ast_driver::Lowering::Modifiers,
     super::ast_driver::Lowering::VisibilityRename,
     super::ast_driver::Lowering::VarianceStrip,
