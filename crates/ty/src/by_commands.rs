@@ -13,8 +13,10 @@ use ruff_db::diagnostic::{
 };
 use ruff_db::files::system_path_to_file;
 use ruff_db::system::{OsSystem, SystemPath, SystemPathBuf};
+use ruff_ranged_value::RangedValue;
 use ruff_text_size::TextRange;
-use ty_project::metadata::options::OutputFormat;
+use ty_project::metadata::options::{EnvironmentOptions, Options, OutputFormat};
+use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::{Db, ProjectDatabase, ProjectMetadata};
 use walkdir::WalkDir;
 
@@ -58,6 +60,19 @@ fn version_config(min_version: Option<&str>, cwd: &Path) -> anyhow::Result<Confi
             ..Config::default()
         }),
     }
+}
+
+/// the options that have ty analyse a project at `version`, the python a command's output is for
+fn analysed_at(version: PythonVersion) -> anyhow::Result<Options> {
+    let version = SupportedPythonVersion::try_from(version)
+        .map_err(|version| anyhow::anyhow!("ty cannot analyse a project at python {version}"))?;
+    Ok(Options {
+        environment: Some(EnvironmentOptions {
+            python_version: Some(RangedValue::cli(version)),
+            ..EnvironmentOptions::default()
+        }),
+        ..Options::default()
+    })
 }
 
 fn parse_version(s: &str) -> anyhow::Result<Config> {
@@ -1850,8 +1865,11 @@ pub(crate) fn cmd_transpile(
             .with_context(|| format!("non-utf8 path: {}", abs.display()))?;
         let project_root = sys_path.parent().unwrap_or(sys_path);
         let system = OsSystem::new(project_root);
-        let project_metadata = ProjectMetadata::discover(project_root, &system)
+        let mut project_metadata = ProjectMetadata::discover(project_root, &system)
             .with_context(|| format!("failed to discover project at {project_root}"))?;
+        // the check runs at the version the output is for, so it reads the syntax that
+        // python reads
+        project_metadata.set_override_options(analysed_at(config.min_version)?);
         let rebuilder = Rebuilder::for_sources(
             project_metadata.clone(),
             project_root.to_path_buf(),
@@ -2040,7 +2058,8 @@ fn reverse_dir_converting(
 /// build`, but written in place rather than to `build/`).
 #[allow(clippy::print_stderr)]
 fn forward_dir(dir: &Path, config: &Config) -> anyhow::Result<ExitStatus> {
-    let (db, handles, rebuilder, root) = build_project_db(dir, BY_SOURCES, None)?;
+    let (db, handles, rebuilder, root) =
+        build_project_db_for(dir, BY_SOURCES, None, None, Some(config.min_version))?;
     if handles.is_empty() {
         eprintln!("no .by files found");
         return Ok(ExitStatus::Success);

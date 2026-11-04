@@ -8449,6 +8449,58 @@ fn stdin_is_analysed_at_the_version_it_is_transpiled_for() {
     assert!(out.contains("= frozendict()"), "{out}");
 }
 
+/// a file, and a directory, are checked at the version they are transpiled for rather than at
+/// the version the project declares. an f-string that reuses its quote is python from 3.12, so
+/// checked at the project's 3.11 the transpile refused it
+#[test]
+fn a_project_is_checked_at_the_version_it_is_transpiled_for() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"p\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "name = \"world\"\nprint(f\"{\"hello\"} {name}\")\n",
+    )
+    .unwrap();
+
+    let file = Command::new(env!("CARGO_BIN_EXE_by"))
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .current_dir(dir.path())
+        .args(["transpile", "--min-version", "3.12", "main.by"])
+        .output()
+        .expect("failed to spawn by");
+    assert!(
+        file.status.success(),
+        "{}",
+        String::from_utf8_lossy(&file.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&file.stdout).contains("print(f\"{\"hello\"} {name}\")"),
+        "{}",
+        String::from_utf8_lossy(&file.stdout)
+    );
+
+    let tree = Command::new(env!("CARGO_BIN_EXE_by"))
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .current_dir(dir.path())
+        .args(["transpile", "--min-version", "3.12", "."])
+        .output()
+        .expect("failed to spawn by");
+    assert!(
+        tree.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tree.stderr)
+    );
+    let written = fs::read_to_string(dir.path().join("main.py")).unwrap();
+    assert!(
+        written.contains("print(f\"{\"hello\"} {name}\")"),
+        "{written}"
+    );
+}
+
 /// transpile with `--min-version 3.13` — reified generics require native PEP
 /// 695 syntax in the output (the closure mechanism), available from 3.12+.
 fn transpile_at_313(source: &str) -> String {
