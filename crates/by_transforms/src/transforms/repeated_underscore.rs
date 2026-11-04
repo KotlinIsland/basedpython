@@ -885,14 +885,14 @@ impl<'src> WrittenNames<'src> {
         }
     }
 
-    /// how `parameters` is lowered when it repeats `_`. without ty's answer, the list is
-    /// read on its own, as a lambda's is: it takes no name from a method it overrides
     /// whether the python the module targets has the `/` a repeated `_` needs. without ty's
     /// answers it is assumed to
     fn slash(self) -> bool {
         self.lowerings.is_none_or(|lowerings| lowerings.slash)
     }
 
+    /// how `parameters` is lowered when it repeats `_`. without ty's answer, the list is
+    /// read on its own, as a lambda's is: it takes no name from a method it overrides
     fn lowering(self, parameters: &Parameters) -> Option<Decision> {
         match self.lowerings {
             Some(lowerings) => lowerings.decisions.get(&parameters.range).cloned(),
