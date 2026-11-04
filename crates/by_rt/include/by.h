@@ -4795,6 +4795,30 @@ static inline PyObject *By_MethodDescriptor(PyTypeObject *owner, PyMethodDef *de
     return PyDescr_NewMethod(owner, def);
 }
 
+/* whether a class made on `bases` is handed to an `__init_subclass__` other than `object`'s,
+ * or -1 with an exception set
+ *
+ * `type.__new__` hands every class it makes to the first `__init_subclass__` up the new
+ * class's mro, and that mro is made of the bases' own. so a hook is found exactly where one
+ * of the bases finds one that is not `object`'s, whichever class wrote it */
+static inline int By_HandedToInitSubclass(PyObject *bases) {
+    static PyObject *hook_name = NULL;
+    PyObject *object_hook;
+    Py_ssize_t at;
+    if (hook_name == NULL) {
+        hook_name = PyUnicode_InternFromString("__init_subclass__");
+        if (hook_name == NULL) return -1;
+    }
+    object_hook = _PyType_Lookup(&PyBaseObject_Type, hook_name);
+    for (at = 0; at < PyTuple_GET_SIZE(bases); at++) {
+        PyObject *base = PyTuple_GET_ITEM(bases, at);
+        if (PyType_Check(base) && _PyType_Lookup((PyTypeObject *)base, hook_name) != object_hook) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* the class `meta(name, bases, namespace, **kwds)` builds, with `methods` and
  * `constants` in that namespace
  *
@@ -4823,11 +4847,20 @@ static inline PyObject *By_TypeThroughMetaclass(PyObject *module_dict, const cha
     PyMethodDef *def;
     PyObject *module_name, *prepare, *args, *ns, *carried, *cls;
     PyObject *meta;
+    int hooked;
     /* asked before anything is built, because the answer is that nothing should be: a
      * namespace missing a name the body had to supply would leave the method table's own
      * undecorated entry standing under it, and the class would define something the
      * `class` statement never wrote */
     if (!By_BodyCarriesRequired(constants)) return By_LookupGlobalString(module_dict, name);
+    /* the same answer for a class a base's `__init_subclass__` is handed. the module body
+     * made this class once already and the hook ran for it there, so a second construction
+     * runs it a second time, on a second class — `REGISTRY.append(cls)` would hold both.
+     * the one run python makes is the one already made, so the class it was handed is the
+     * one that stands */
+    hooked = By_HandedToInitSubclass(bases);
+    if (hooked < 0) return NULL;
+    if (hooked) return By_LookupGlobalString(module_dict, name);
     meta = By_Metaclass(bases, kwds);
     if (meta == NULL) return NULL;
     args = Py_BuildValue("(sO)", name, bases);

@@ -6302,6 +6302,56 @@ fn a_decorator_over_a_method_python_makes_a_class_method_keeps_the_decline() {
 }
 
 #[test]
+fn a_class_only_its_metaclass_builds_declines_under_a_written_init_subclass() {
+    // the module body already handed the class it made to the hook, and calling the
+    // metaclass at init makes a second class and runs the hook again. the hook is found
+    // anywhere up the chain, and it does not run for the class that writes it
+    let hooked = "class Base:\n    def __init_subclass__(cls, n: int = 0) -> None:\n        return None\n\n    def get(self) -> int:\n        return 2\n\n\n";
+    for source in [
+        format!("{hooked}class Child(Base, n=3):\n    def more(self) -> int:\n        return 3\n"),
+        format!(
+            "{hooked}class Middle(Base):\n    def mid(self) -> int:\n        return 1\n\n\nclass Child(Middle, n=3):\n    def more(self) -> int:\n        return 3\n"
+        ),
+    ] {
+        let reasons = declines(&source);
+        assert!(
+            reasons.iter().any(|(name, reason)| name == "Child"
+                && reason.contains("`Base.__init_subclass__` already ran")),
+            "{source}: {reasons:?}"
+        );
+    }
+    let reasons = declines(
+        "class Base:\n    def get(self) -> int:\n        return 2\n\n\nclass Child(Base, metaclass=type):\n    def __init_subclass__(cls) -> None:\n        return None\n\n    def more(self) -> int:\n        return 3\n",
+    );
+    assert!(
+        !reasons
+            .iter()
+            .any(|(_, reason)| reason.contains("__init_subclass__` already ran")),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn a_class_a_spec_builds_declines_under_a_written_init_subclass() {
+    // a spec runs no hook, so the class the hook's one run was handed is the one the module
+    // body made. the hook is found anywhere up the chain of bases of ours
+    let hooked = "class Base:\n    def __init_subclass__(cls) -> None:\n        return None\n\n    def get(self) -> int:\n        return 2\n\n\n";
+    for source in [
+        format!("{hooked}class Child(Base):\n    def more(self) -> int:\n        return 3\n"),
+        format!(
+            "{hooked}class Other:\n    def other(self) -> int:\n        return 1\n\n\nclass Child(Other, Base):\n    def more(self) -> int:\n        return 3\n"
+        ),
+    ] {
+        let reasons = declines(&source);
+        assert!(
+            reasons.iter().any(|(name, reason)| name == "Child"
+                && reason.contains("`Base.__init_subclass__` already ran")),
+            "{source}: {reasons:?}"
+        );
+    }
+}
+
+#[test]
 fn a_global_a_frame_assigns_is_written_to_the_namespace_and_read_back_from_it() {
     // a `global` declaration says where a name lives, and both halves of it have to
     // agree: the write goes to the module namespace, and every read in the same frame

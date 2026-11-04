@@ -6251,6 +6251,7 @@ fn class_fields(
         spec_built_where_needed(db, env, model, suite, class, base.as_ref(), layouts, fields)?
     };
     metaclass_carries_the_body(db, model, class, base.as_ref(), layouts)?;
+    runs_no_written_init_subclass(suite, class, base.as_ref(), layouts)?;
     finalizer_reaches_a_dealloc_of_ours(class, base.as_ref())?;
     let mut fields =
         presence_where_a_finalizer_reads(db, env, model, suite, layouts, class, fields);
@@ -6493,6 +6494,58 @@ fn metaclass_carries_the_body(
         return Err(Decline::new(
             "a property on a class built through its metaclass is not lowered yet",
         ));
+    }
+    Ok(())
+}
+
+/// whether a class is handed to an `__init_subclass__` this module writes
+///
+/// the module body makes every class once, and `type.__new__` hands it to the first
+/// `__init_subclass__` up its mro as it does. so the class that hook's one run was handed is
+/// the one the body made, and neither construction module init has can stand in for it. a
+/// type spec runs no hook at all, so a hook that kept the class it was handed — in a
+/// registry, a `weakref.WeakSet`, a closure or by its `id` — holds a class the module no
+/// longer publishes. calling the metaclass makes the class a second time and runs that hook
+/// a second time, on a second class — so a hook keeping a registry holds both. either way
+/// this one is turned down and the class the body made stands.
+///
+/// a hook from outside the module is only known at import, where `By_TypeThroughMetaclass`
+/// asks the same question of what the bases turned out to be. this is the half the build
+/// can see, and seeing it here turns the class down alone rather than the whole module at
+/// import
+fn runs_no_written_init_subclass(
+    suite: &[Stmt],
+    class: &ast::StmtClassDef,
+    base: Option<&ClassBase>,
+    layouts: &Layouts,
+) -> Lowered<()> {
+    let mut pending: Vec<&str> = base.into_iter().flat_map(ClassBase::plain_names).collect();
+    let mut seen: Vec<&str> = Vec::new();
+    while let Some(name) = pending.pop() {
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name);
+        let Some(written) = class_written(suite, name) else {
+            continue;
+        };
+        if class_body_binds(&written.body, "__init_subclass__") {
+            return Err(Decline::new(
+                if built_through_a_metaclass(class, base, layouts)? {
+                    format!(
+                        "`{name}.__init_subclass__` already ran for the class the module body made, and the metaclass would run it again on a second one"
+                    )
+                } else {
+                    format!(
+                        "`{name}.__init_subclass__` already ran for the class the module body made, and a class built from a type spec is handed to no hook"
+                    )
+                },
+            ));
+        }
+        pending.extend(written.bases().iter().filter_map(|base| match base {
+            Expr::Name(base) => Some(base.id.as_str()),
+            _ => None,
+        }));
     }
     Ok(())
 }

@@ -7534,8 +7534,11 @@ class Sealed(ab.ABC, metaclass=ab.ABCMeta):
     assert_eq!(out, "method_descriptor");
 }
 
-/// a class keyword naming a `private` symbol, a metaclass or a value `__init_subclass__`
-/// takes, is read by module init under the name the module binds it under
+/// a class keyword naming a `private` symbol, a metaclass or a value the metaclass takes,
+/// is read by module init under the name the module binds it under
+///
+/// the value goes to a metaclass rather than to an `__init_subclass__`: a class handed to a
+/// hook is left to the definition the module body made, which the hook already ran for
 #[test]
 fn a_class_keyword_naming_a_private_symbol_reads_the_name_the_module_binds() {
     let Some(compiled) = agree_leaving(
@@ -7551,9 +7554,11 @@ private Abstract = ABCMeta
 private LIMIT: int = 3
 
 if True:
-    class Counted:
-        def __init_subclass__(cls, n: int = 0) -> None:
-            setattr(cls, 'n', n)
+    class Counted(type):
+        def __new__(mcls, name: str, bases: tuple[type, ...], ns: dict[str, object], n: int = 0) -> type:
+            made = super().__new__(mcls, name, bases, ns)
+            setattr(made, 'n', n)
+            return made
 
 class Made(metaclass=Meta):
     def one(self) -> int:
@@ -7563,7 +7568,7 @@ class Abstracted(metaclass=Abstract):
     def two(self) -> int:
         return 2
 
-class Limited(Counted, n=LIMIT):
+class Limited(metaclass=Counted, n=LIMIT):
     def three(self) -> int:
         return 3
 ",
@@ -28276,11 +28281,13 @@ def through_an_instance() -> str:
 }
 
 #[test]
-fn a_written_init_subclass_on_a_class_extended_in_its_module_runs_for_an_interpreted_subclass() {
-    // `Base` is extended in its module, so it is built as a type python can derive from —
+fn a_written_init_subclass_on_a_class_python_can_derive_from_runs_for_an_interpreted_subclass() {
+    // `Base` stands on a base of ours, so it is built as a type python can derive from —
     // and an interpreted subclass reaches its `__init_subclass__` through `type.__new__`,
     // with the keyword the class statement passed. published as a plain method, that call
-    // raised for want of the class
+    // raised for want of the class. a subclass of `Base` in its own module would be handed
+    // to the hook as the module body made it, so it is left with `Base` to the interpreted
+    // definitions — see `a_class_a_spec_builds_is_left_to_the_definition_a_written_init_subclass_was_handed`
     let derived = format!(
         "{SUBCLASS_AGAINST}(\"\"\"
 class Sub(m.Base, n=5):
@@ -28294,17 +28301,17 @@ result = (Sub.__name__, m.SEEN)
 SEEN: list[str] = []
 
 
-class Base:
+class Root:
+    def first(self) -> int:
+        return 1
+
+
+class Base(Root):
     def __init_subclass__(cls, n: int = 0) -> None:
         SEEN.append(cls.__name__ + str(n))
 
     def get(self) -> int:
         return 2
-
-
-class Child(Base):
-    def more(self) -> int:
-        return 3
 
 
 def through_an_instance(b: Base) -> list[str]:
@@ -28313,9 +28320,9 @@ def through_an_instance(b: Base) -> list[str]:
 ",
         &[
             &derived,
-            "(m.through_an_instance(m.Base()), m.through_an_instance(m.Child()))",
+            "m.through_an_instance(m.Base())",
             "m.SEEN",
-            "(m.Child().more(), m.Child().get(), m.Base.__init_subclass__(n=2), m.SEEN)",
+            "(m.Base().first(), m.Base().get(), m.Base.__init_subclass__(n=2), m.SEEN)",
             "type(vars(m.Base)['__init_subclass__']).__name__",
         ],
     ) else {
@@ -28329,8 +28336,8 @@ def through_an_instance(b: Base) -> list[str]:
             &python,
             &compiled,
             "import by_diff_writtenhookbase as m\n\
-             print(m.__file__.endswith(('.so', '.pyd')), m.Child.__bases__ == (m.Base,), \
-             type(m.Base.get).__name__, type(m.Child.more).__name__)\n",
+             print(m.__file__.endswith(('.so', '.pyd')), m.Base.__bases__ == (m.Root,), \
+             type(m.Base.get).__name__, type(m.Root.first).__name__)\n",
         ),
         "True True method_descriptor method_descriptor"
     );
@@ -28343,7 +28350,9 @@ fn a_written_init_subclass_hands_an_interpreted_subclass_the_allocator_too() {
     // it is made. a written one is what python runs instead, so the two are one entry: the
     // allocator is handed on and then the written body runs, with what it was passed. so is
     // a written one on a class that inherits that layout, which python runs in place of the
-    // first and which would otherwise leave its subclasses the generic allocator
+    // first and which would otherwise leave its subclasses the generic allocator. neither
+    // class writing one is extended in its module, where the subclass would be handed to it
+    // as the module body made it
     let derived = format!(
         "{SUBCLASS_AGAINST}(\"\"\"
 class Sub(m.Made, n=5):
@@ -28360,7 +28369,11 @@ result = (m.SEEN, str(_capture(lambda: object.__new__(Sub).count)), Sub().count,
 SEEN: list[str] = []
 
 
-class Made:
+class Root:
+    pass
+
+
+class Made(Root):
     def __init__(self) -> None:
         self.count = 1
 
@@ -28368,7 +28381,12 @@ class Made:
         SEEN.append(cls.__name__ + str(n))
 
 
-class Leaf(Made):
+class Bare:
+    def __init__(self) -> None:
+        self.count = 1
+
+
+class Leaf(Bare):
     def __init_subclass__(cls) -> None:
         SEEN.append('leaf ' + cls.__name__)
 ",
@@ -28389,7 +28407,7 @@ class Leaf(Made):
             &python,
             &compiled,
             "import by_diff_writtenhookalloc as m\n\
-             print(m.__file__.endswith(('.so', '.pyd')), type(m.Made.__init__).__name__, m.Leaf.__bases__ == (m.Made,))\n",
+             print(m.__file__.endswith(('.so', '.pyd')), type(m.Made.__init__).__name__, m.Leaf.__bases__ == (m.Bare,))\n",
         ),
         "True wrapper_descriptor True"
     );
@@ -28594,6 +28612,243 @@ class Twice:
         Left::Exactly(&["Twice"]),
         by_irbuild::Language::Python,
         Config::default(),
+    );
+}
+
+#[test]
+fn a_written_init_subclass_runs_once_for_a_class_only_its_metaclass_builds() {
+    // the module body makes every class once, and `type.__new__` hands it to the base's
+    // hook as it does. a class with a keyword is only built by calling its metaclass, which
+    // made it a second time and ran the hook again on the second class, so `SEEN` held two
+    // entries and `REG` two classes. the class is left to the definition the body made,
+    // which is the one the single run was handed
+    let Some(compiled) = agree_in(
+        "initsubclassonce",
+        "\
+SEEN: list[str] = []
+REG: list[type] = []
+
+
+class Base:
+    def __init_subclass__(cls, n: int = 0) -> None:
+        SEEN.append(cls.__name__ + str(n))
+        REG.append(cls)
+
+    def get(self) -> int:
+        return 2
+
+
+class Child(Base, n=3):
+    def more(self) -> int:
+        return 3
+
+
+class Other:
+    def get(self) -> int:
+        return 4
+",
+        &[
+            "m.SEEN",
+            "[c is m.Child for c in m.REG]",
+            "(m.Child().more(), m.Child().get(), m.Other().get())",
+        ],
+        true,
+        by_irbuild::Language::Python,
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_initsubclassonce as m\n\
+             print(m.__file__.endswith(('.so', '.pyd')), type(m.Base.get).__name__, \
+             type(m.Child.more).__name__, type(m.Other.get).__name__)\n",
+        ),
+        "True function function method_descriptor"
+    );
+}
+
+#[test]
+fn an_init_subclass_the_build_cannot_see_runs_once_for_a_class_only_its_metaclass_builds() {
+    // a base made by calling `type` is a class the build knows nothing about, so whether a
+    // class is handed to an `__init_subclass__` up its chain is asked at import. calling the
+    // metaclass there made the class a second time and ran the hook again on the second
+    // class. the class is left to the definition the body made, and the one beside it that
+    // a spec builds — which is not handed to the hook at all — is still compiled
+    let Some(compiled) = agree_in(
+        "initsubclassunseen",
+        "\
+def _registry() -> tuple[object, object]:
+    held: list[object] = []
+
+    def hook(cls: type, n: int = 0) -> None:
+        held.append((cls.__name__, n, cls))
+
+    return classmethod(hook), lambda: list(held)
+
+
+_hook, registered = _registry()
+Hook = type('Hook', (), {'__init_subclass__': _hook})
+
+
+class Keyed(Hook, n=4):
+    def get(self) -> int:
+        return 1
+
+
+class Plain(Hook):
+    def get(self) -> int:
+        return 2
+",
+        &[
+            "[entry[:2] for entry in m.registered()]",
+            "m.registered()[0][2] is m.Keyed",
+            "(m.Keyed.__mro__[1] is m.Hook, m.Keyed().get(), m.Plain().get())",
+        ],
+        false,
+        by_irbuild::Language::Python,
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_initsubclassunseen as m\n\
+             print(m.__file__.endswith(('.so', '.pyd')), type(m.Keyed.get).__name__, \
+             type(m.Plain.get).__name__)\n",
+        ),
+        "True function method_descriptor"
+    );
+}
+
+#[test]
+fn a_class_on_a_base_of_ours_handed_back_its_definition_stands_the_module_down() {
+    // `Child` is handed to the hook above `Base`, which only the import can see, so its
+    // construction hands back the definition the module body made. that definition stands
+    // on the body's own `Base` while the name `Base` already means the emitted type, so
+    // leaving it there failed the import on an orphaned base — the module is left as the
+    // interpreted one instead
+    let Some(compiled) = agree_in(
+        "initsubclassorphan",
+        "\
+def _registry() -> tuple[object, object]:
+    held: list[object] = []
+
+    def hook(cls: type, n: int = 0) -> None:
+        held.append((cls.__name__, n, cls))
+
+    return classmethod(hook), lambda: list(held)
+
+
+_hook, registered = _registry()
+Hook = type('Hook', (), {'__init_subclass__': _hook})
+
+
+class Base(Hook):
+    def get(self) -> int:
+        return 1
+
+
+class Child(Base, n=3):
+    def more(self) -> int:
+        return 2
+",
+        &[
+            "[entry[:2] for entry in m.registered()]",
+            "[entry[2] is c for entry, c in zip(m.registered(), (m.Base, m.Child))]",
+            "(m.Child.__mro__[1] is m.Base, m.Child().get(), m.Child().more())",
+        ],
+        false,
+        by_irbuild::Language::Python,
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_initsubclassorphan as m\n\
+             print(m.__file__.endswith(('.so', '.pyd')), type(m.Base.get).__name__, \
+             type(m.Child.more).__name__)\n",
+        ),
+        "True function function"
+    );
+}
+
+#[test]
+fn a_class_a_spec_builds_is_left_to_the_definition_a_written_init_subclass_was_handed() {
+    // a type spec runs no `__init_subclass__`, so the one run python makes of the hook is
+    // the module body's, handed the definition the body made. a hook that kept that class —
+    // in a `weakref.WeakSet` or by its `id` — held a class the module no longer published,
+    // and `m.Child` was not among what it registered. the class is left to that definition,
+    // and so is everything built on it, and the base whose interpreted definition that one
+    // extends
+    let Some(compiled) = agree_built(
+        "initsubclassspec",
+        "\
+import weakref
+
+WS: 'weakref.WeakSet[type]' = weakref.WeakSet()
+IDS: list[int] = []
+
+
+class Base:
+    def __init_subclass__(cls) -> None:
+        WS.add(cls)
+        IDS.append(id(cls))
+
+    def get(self) -> int:
+        return 2
+
+
+class Child(Base):
+    def more(self) -> int:
+        return 3
+
+
+class Grand(Child):
+    def most(self) -> int:
+        return 4
+
+
+class Other:
+    def get(self) -> int:
+        return 5
+",
+        &[
+            "(len(m.WS), set(m.WS) == {m.Child, m.Grand})",
+            "m.IDS == [id(m.Child), id(m.Grand)]",
+            "(m.Base().get(), m.Child().more(), m.Grand().most(), m.Other().get())",
+        ],
+        Left::Exactly(&["Base", "Child", "Grand"]),
+        by_irbuild::Language::Python,
+        Config::default(),
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_initsubclassspec as m\n\
+             print(m.__file__.endswith(('.so', '.pyd')), type(m.Base.get).__name__, \
+             type(m.Child.more).__name__, type(m.Grand.most).__name__, type(m.Other.get).__name__)\n",
+        ),
+        "True function function function method_descriptor"
     );
 }
 

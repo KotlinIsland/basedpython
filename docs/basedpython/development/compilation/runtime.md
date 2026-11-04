@@ -239,6 +239,20 @@ metaclass would build *new* members and every reference the module body already
 took would still name the old ones. so a class with any constant keeps the spec,
 and falls back to the interpreted definition where the bases deny it one
 
+the module body has already made every class once, and `type.__new__` hands each class it
+makes to the first `__init_subclass__` up its mro, so the one run python makes of that hook
+was handed the class the module body made. neither construction of ours can stand in for
+it. calling the metaclass makes the class a **second time** and runs the hook again, so a
+hook that keeps a registry would hold two classes, the first of them not the one the module
+publishes. a spec runs **no** hook, so a hook that kept the class it was handed, in a
+registry, a `weakref.WeakSet` or by its `id`, would hold a class the module no longer
+publishes. so a class a base's `__init_subclass__` is handed, other than `object`'s, is
+left to the definition the module body made, which is the class the hook's one run was
+given. where the hook is written in the same module the build turns the class down,
+whichever construction it would have had; where it comes from anywhere else, a class the
+metaclass builds asks at import what the bases turned out to be and hands the interpreted
+definition back
+
 ### what a method decorator is handed
 
 a class body hands a decorator the **function** it defined, and a python function
