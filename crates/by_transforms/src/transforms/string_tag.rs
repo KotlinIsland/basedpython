@@ -37,7 +37,6 @@ use ruff_text_size::{Ranged, TextRange};
 use crate::Config;
 
 use super::ast_driver::{AstPass, Fragment, PassContext};
-use super::source_util::string_repr;
 use super::template_expression;
 
 pub(crate) struct StringTagPass<'src> {
@@ -154,36 +153,35 @@ impl State<'_> {
                     frags.push(Fragment::Lit(", ".to_owned()));
                 }
                 first = false;
+                // the strings are values the lowering writes, spelled where the edit lands: a
+                // tag in a replacement field writes them into an f-string the python keeps
                 match element {
                     InterpolatedStringElement::Literal(lit) => {
-                        frags.push(Fragment::Lit(string_repr(&lit.value)));
+                        frags.push(Fragment::Str(lit.value.to_string()));
                     }
                     InterpolatedStringElement::Interpolation(interp) => {
                         frags.push(Fragment::Lit("_Interpolation(".to_owned()));
                         // value passes through as source so inner lowerings compose
                         frags.push(Fragment::Src(interp.expression.range()));
-                        frags.push(Fragment::Lit(format!(
-                            ", {}",
-                            string_repr(&template_expression::field_text(
-                                self.source,
-                                self.comments,
-                                interp
-                            ))
+                        frags.push(Fragment::Lit(", ".to_owned()));
+                        frags.push(Fragment::Str(template_expression::field_text(
+                            self.source,
+                            self.comments,
+                            interp,
                         )));
-                        let conversion = conversion_arg(interp.conversion);
                         let format_spec = interp
                             .format_spec
                             .as_ref()
                             .map(|spec| self.format_spec_text(spec.range()));
                         // only emit trailing optional args when needed, keeping
                         // the common no-conversion no-spec form to two args
+                        if format_spec.is_some() || interp.conversion != ConversionFlag::None {
+                            frags.push(Fragment::Lit(", ".to_owned()));
+                            frags.push(conversion_arg(interp.conversion));
+                        }
                         if let Some(spec) = format_spec {
-                            frags.push(Fragment::Lit(format!(
-                                ", {conversion}, {}",
-                                string_repr(&spec)
-                            )));
-                        } else if interp.conversion != ConversionFlag::None {
-                            frags.push(Fragment::Lit(format!(", {conversion}")));
+                            frags.push(Fragment::Lit(", ".to_owned()));
+                            frags.push(Fragment::Str(spec));
                         }
                         frags.push(Fragment::Lit(")".to_owned()));
                     }
@@ -222,12 +220,12 @@ impl<'ast> Visitor<'ast> for State<'_> {
 }
 
 /// the PEP 750 conversion argument: `None`, or the conversion char as a string
-fn conversion_arg(flag: ConversionFlag) -> String {
+fn conversion_arg(flag: ConversionFlag) -> Fragment {
     match flag {
-        ConversionFlag::None => "None".to_owned(),
-        ConversionFlag::Str => "\"s\"".to_owned(),
-        ConversionFlag::Repr => "\"r\"".to_owned(),
-        ConversionFlag::Ascii => "\"a\"".to_owned(),
+        ConversionFlag::None => Fragment::Lit("None".to_owned()),
+        ConversionFlag::Str => Fragment::Str("s".to_owned()),
+        ConversionFlag::Repr => Fragment::Str("r".to_owned()),
+        ConversionFlag::Ascii => Fragment::Str("a".to_owned()),
     }
 }
 

@@ -225,3 +225,22 @@ print("ok")
 "#,
     );
 }
+
+/// a string tag in a replacement field writes the strings of the template it is handed there:
+/// each literal part, each field's source text, its conversion and its format spec
+#[test]
+fn a_string_tag_writes_its_template_in_the_field() {
+    runs(
+        r#"
+def told(template: object) -> str:
+    return repr(getattr(template, "strings", None)) + repr(
+        [(i.expression, i.conversion, i.format_spec) for i in getattr(template, "interpolations", ())]
+    )
+
+who = "w"
+assert f'{told"hi"}' == "('hi',)[]", f'{told"hi"}'
+assert f"{told'a{who!r:>5}b'}" == "('a', 'b')[('who', 'r', '>5')]", f"{told'a{who!r:>5}b'}"
+print("ok")
+"#,
+    );
+}

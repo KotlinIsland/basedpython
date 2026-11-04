@@ -1,0 +1,38 @@
+---
+source: crates/ruff_python_parser/src/lexer.rs
+expression: lex_source(source)
+---
+## Tokens
+```
+[
+    FStringStart 0..2 (flags = F_STRING),
+    Lbrace 2..3,
+    Identifier 3..8,
+    TStringStart 8..9 (flags = DOUBLE_QUOTES | T_STRING),
+    TStringMiddle 9..12 (flags = DOUBLE_QUOTES | T_STRING),
+    Lbrace 12..13,
+    Identifier 13..14,
+    Rbrace 14..15,
+    TStringEnd 15..16 (flags = DOUBLE_QUOTES | T_STRING),
+    Rbrace 16..17,
+    FStringEnd 17..18 (flags = F_STRING),
+    FStringStart 19..21 (flags = DOUBLE_QUOTES | F_STRING),
+    Lbrace 21..22,
+    Identifier 22..25,
+    Dot 25..26,
+    Identifier 26..30,
+    TStringStart 30..31 (flags = T_STRING),
+    TStringMiddle 31..32 (flags = T_STRING),
+    TStringEnd 32..33 (flags = T_STRING),
+    Exclamation 33..34,
+    Identifier 34..35,
+    Colon 35..36,
+    FStringMiddle 36..37 (flags = DOUBLE_QUOTES | F_STRING),
+    Lbrace 37..38,
+    Identifier 38..39,
+    Rbrace 39..40,
+    Rbrace 40..41,
+    FStringEnd 41..42 (flags = DOUBLE_QUOTES | F_STRING),
+    Newline 42..42,
+]
+```

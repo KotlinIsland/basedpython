@@ -42,6 +42,11 @@ class Doc:
 doc = Doc()
 line = doc.text"hello {name}"
 interpolated = doc.text"{name} and {other}"
+
+# a replacement field holds a tagged string like any other expression
+greeting = f'{html"<b>{name}</b>"}'
+shown = f"{doc.text'{name}'!r:>{width}}"
+joined = f'{html"<i>"}' f"{name}"
 ```
 
 ## Output
@@ -84,4 +89,9 @@ class Doc:
 doc          = Doc()
 line         = doc.text"hello {name}"
 interpolated = doc.text"{name} and {other}"
+
+# a replacement field holds a tagged string like any other expression
+greeting = f'{html"<b>{name}</b>"}'
+shown    = f"{doc.text'{name}'!r:>{width}}"
+joined   = f'{html"<i>"}{name}'
 ```

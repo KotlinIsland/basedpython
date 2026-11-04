@@ -405,13 +405,12 @@ impl<'src> Lexer<'src> {
                 // custom string tag (`sql"..."`); the content lexes as a
                 // t-string so interpolations are parsed. builtin prefix
                 // combinations never reach here — `lex_identifier` consumes
-                // them as part of the string token. the rule is suppressed
-                // inside an interpolated string body, where a name abutting a
-                // quote is a nested/closing string in a replacement field or
-                // format spec, not a tag
+                // them as part of the string token. a replacement field holds
+                // an expression like any other, so a tag lexes there too, except
+                // after its conversion
                 if self.current_kind == TokenKind::Identifier
                     && self.current_range.end() == self.token_range().start()
-                    && self.interpolated_strings.current().is_none()
+                    && !self.current_is_conversion()
                 {
                     self.current_flags |= TokenFlags::T_STRING;
                     if let Some(kind) = self.lex_interpolated_string_start(c) {
@@ -1321,6 +1320,15 @@ impl<'src> Lexer<'src> {
         self.state = State::Other;
         self.next_token();
         true
+    }
+
+    /// whether the identifier just lexed is the conversion of a replacement field, the `r` of
+    /// `f"{x!r}"`, glued to the `!` before it. a conversion is never an expression, so a quote
+    /// glued to one is not a string tag: in `f"{x!r"` it is the f-string's own, closing a field
+    /// written without its `}`
+    fn current_is_conversion(&self) -> bool {
+        self.interpolated_strings.current().is_some()
+            && self.source[..self.current_range.start().to_usize()].ends_with('!')
     }
 
     /// Re-lexes an unclosed string token in the context of an interpolated string element.
@@ -2612,6 +2620,21 @@ f"{(lambda x:{x})}"
         // a space between the identifier and the quote is two ordinary tokens
         let source = r#"sql "select""#;
         assert_snapshot!(lex_source(source));
+    }
+
+    #[test]
+    fn test_string_tag_in_replacement_field() {
+        // a replacement field holds an expression, a tagged string included
+        let source = r#"f'{greet"hi {x}"}' f"{doc.text'a'!r:>{w}}""#;
+        assert_snapshot!(lex_source(source));
+    }
+
+    #[test]
+    fn test_string_tag_not_after_conversion() {
+        // a conversion is no expression, so the quote glued to it is no tag's. it lexes as the
+        // unclosed string the parser recovers into the f-string's end
+        let source = r#"f"{x!s""#;
+        assert_snapshot!(lex_invalid(source, Mode::Module));
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::iter::FusedIterator;
 use ruff_formatter::FormatContext;
 use ruff_python_ast::visitor::source_order::SourceOrderVisitor;
 use ruff_python_ast::{
-    AnyStringFlags, BytesLiteral, FString, InterpolatedStringElement, InterpolatedStringElements,
-    StringFlags, StringLikePart, StringLiteral,
+    AnyStringFlags, BytesLiteral, Expr, FString, InterpolatedStringElement,
+    InterpolatedStringElements, StringFlags, StringLikePart, StringLiteral,
 };
 use ruff_text_size::{Ranged, TextRange, TextSlice};
 
@@ -96,7 +96,9 @@ impl<'a, 'src> StringNormalizer<'a, 'src> {
                     // An f-string expression contains a debug text with a quote character
                     // because the formatter will emit the debug expression **exactly** the
                     // same as in the source text.
-                    if is_fstring_with_quoted_debug_expression(fstring, self.context) {
+                    if is_fstring_with_quoted_debug_expression(fstring, self.context)
+                        || is_fstring_with_quoted_string_tag(fstring, self.context)
+                    {
                         return QuoteStyle::Preserve;
                     }
 
@@ -933,6 +935,49 @@ pub(super) fn is_fstring_with_quoted_debug_expression(
             false
         }
     })
+}
+
+/// whether a replacement field of `fstring` holds a basedpython string tag whose
+/// template uses the quote opposite to the f-string's own. a tag's template is printed as it was
+/// written, so before python 3.12 the f-string can't take that quote
+///
+/// ```by
+/// f'{html"<b>"}'
+/// ```
+pub(super) fn is_fstring_with_quoted_string_tag(
+    fstring: &FString,
+    context: &PyFormatContext,
+) -> bool {
+    struct Visitor<'a> {
+        context: &'a PyFormatContext<'a>,
+        flags: AnyStringFlags,
+        found: bool,
+    }
+
+    impl<'a> SourceOrderVisitor<'a> for Visitor<'_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::Call(call) = expr
+                && call.is_string_tag
+                && let [template] = call.arguments.args.as_ref()
+                && contains_opposite_quote(self.context.source().slice(template), self.flags)
+            {
+                self.found = true;
+                return;
+            }
+            ruff_python_ast::visitor::source_order::walk_expr(self, expr);
+        }
+    }
+
+    let mut visitor = Visitor {
+        context,
+        flags: fstring.flags.into(),
+        found: false,
+    };
+    ruff_python_ast::visitor::source_order::walk_f_string(&mut visitor, fstring);
+    visitor.found
 }
 
 /// Tests if the `fstring` contains any triple quoted string, byte, or f-string literal that

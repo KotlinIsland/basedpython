@@ -1,0 +1,31 @@
+---
+source: crates/ruff_python_parser/src/lexer.rs
+expression: "lex_invalid(source, Mode::Module)"
+---
+## Tokens
+```
+[
+    FStringStart 0..2 (flags = DOUBLE_QUOTES | F_STRING),
+    Lbrace 2..3,
+    Identifier 3..4,
+    Exclamation 4..5,
+    Identifier 5..6,
+    String 6..7 (flags = DOUBLE_QUOTES | UNCLOSED_STRING),
+    Newline 7..7,
+]
+```
+## Errors
+```
+[
+    LexicalError {
+        error: UnclosedStringError,
+        location: 6..7,
+    },
+    LexicalError {
+        error: FStringError(
+            UnterminatedString,
+        ),
+        location: 7..7,
+    },
+]
+```

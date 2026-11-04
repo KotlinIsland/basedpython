@@ -2434,6 +2434,44 @@ fn basedpython_errors(source: &str) -> Vec<String> {
 }
 
 #[test]
+fn string_tag_in_replacement_field() {
+    // a replacement field holds an expression, and a tagged string is one. the quotes the tag
+    // takes are any a nested string could take there
+    for (source, conversion) in [
+        (
+            r#"f'{greet"hi {x}"}'"#,
+            ruff_python_ast::ConversionFlag::None,
+        ),
+        (r#"f"{greet"hi"}""#, ruff_python_ast::ConversionFlag::None),
+        (
+            r#"f"{doc.text'a'!r:>{w}}""#,
+            ruff_python_ast::ConversionFlag::Repr,
+        ),
+    ] {
+        let (value, flag) = first_interpolation(source);
+        let Expr::Call(call) = &value else {
+            panic!("expected a tag call in {source:?}, got {value:?}");
+        };
+        assert!(call.is_string_tag, "{source:?}");
+        assert!(
+            matches!(call.arguments.args[0], Expr::TString(_)),
+            "{source:?}"
+        );
+        assert_eq!(flag, conversion, "{source:?}");
+    }
+    // `.py` has no tags, and says so rather than expecting a `}`
+    let parsed = crate::parse_unchecked(r#"f'{greet"hi"}'"#, ParseOptions::from(Mode::Module));
+    assert_eq!(
+        parsed
+            .errors()
+            .iter()
+            .map(|error| error.error.to_string())
+            .collect::<Vec<_>>(),
+        ["custom string tags are not valid in .py files"]
+    );
+}
+
+#[test]
 fn force_unwrap_in_front_of_a_debug_equal_is_refused() {
     // a `!` in front of a replacement field's `=` is the one place the force-unwrap
     // cannot be claimed. the lexer glues `!=`, so `f"{a!=}"` and `f"{a! = }"` would

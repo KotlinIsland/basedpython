@@ -131,6 +131,21 @@ def build(doc: Doc, who: str) -> None:
     reveal_type(doc.text"hello {who}")  # revealed: int
 ```
 
+## a tag in a replacement field
+
+A replacement field holds an expression like any other, and a tagged string is one.
+
+```by
+from string.templatelib import Template
+
+def greet(t: Template) -> int:
+    return 1
+
+def show(who: str) -> None:
+    f'{reveal_type(greet"hi {who}")}'  # revealed: int
+    f"{reveal_type(greet'hi')!r:>5}"  # revealed: int
+```
+
 ## an attribute tag that does not exist is an error
 
 The attribute is looked up like any other name.
