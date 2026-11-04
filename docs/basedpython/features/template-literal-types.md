@@ -187,3 +187,14 @@ f-string *value* can only do from python 3.12:
 ```by
 kind: f"{"get" | "set"}-{int}"   # fine on a python 3.11 target
 ```
+
+that goes for a template literal type written inside an f-string value too, such
+as the type a `cast` names. the f-string value stays, and the template literal
+type in it is written as the `str` or `Literal[...]` it means:
+
+```by
+from typing import cast
+
+def label(value: object) -> str:
+    return f"<{cast(f"{str}", value)}>"   # fine on a python 3.11 target
+```

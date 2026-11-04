@@ -129,6 +129,27 @@ def greet(greeting: f"{"hi" | "hello"} {str}") -> str:
 assert greet("hi there") == "hi there"
 ```
 
+### A template literal type inside an f-string value
+
+A template literal type in a replacement field of an f-string value, such as the type a `cast`
+names, is written as the `str` or `Literal[...]` it means while the f-string around it is kept. It
+may reuse the quote of that f-string before 3.12 all the same, because the lowering leaves none of
+it standing:
+
+```toml
+[environment]
+python-version = "3.11"
+```
+
+```by
+from typing import cast
+
+def label(value: object) -> str:
+    return f"<{cast(f"{str}", value)}>"
+
+assert label("a") == "<a>"
+```
+
 ### An f-string the python keeps
 
 An f-string value is written into the python as it stands, so it reuses its quote only from 3.12:
