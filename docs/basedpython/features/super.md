@@ -91,3 +91,14 @@ class C(A):
     def f(self):
         super[B].f()  # error: `B` is not in the MRO of `C`
 ```
+
+`T` has to be one class, too. a choice between classes, such as
+`super[A if c else B]`, looks up past a different class depending on which one
+it picks, so it is reported. write a separate `super[...]` for each class
+instead:
+
+```by
+class D(A, B):
+    def f(self, c: bool):
+        super[A].f() if c else super[B].f()
+```

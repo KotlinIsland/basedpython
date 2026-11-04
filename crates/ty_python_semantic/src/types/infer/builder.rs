@@ -15562,6 +15562,20 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
                 return None;
             }
+            Type::Union(union) => {
+                if let Some(builder) = self.context.report_lint(&INVALID_SUPER_ARGUMENT, value) {
+                    let choices = union.elements(db).iter().map(|element| match element {
+                        Type::ClassLiteral(literal) => literal.name(db).to_string(),
+                        _ => element.display(db, env).to_string(),
+                    });
+                    let mut diagnostic = builder.into_diagnostic(format_args!(
+                        "`super[...]` takes a single class, not a choice between {}",
+                        format_enumeration(choices.collect::<Vec<_>>()),
+                    ));
+                    diagnostic.help("Write a separate `super[...]` for each class");
+                }
+                return None;
+            }
             _ => {
                 crate::types::bound_super::BoundSuperError::InvalidPivotClassType {
                     pivot_class: target,

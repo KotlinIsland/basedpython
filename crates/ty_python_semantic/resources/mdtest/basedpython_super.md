@@ -134,6 +134,25 @@ class D(Box[int]):
         super[1].x  # error: [invalid-super-argument] "`1` is not a valid class"
 ```
 
+`T` has to be one class, too. A choice between classes looks up past a different class depending on
+which one it picks, and the lookup is resolved against one class, so it is reported:
+
+```by
+class E(B):
+    def g(self, c: bool):
+        # snapshot
+        super[A if c else B].x
+```
+
+```snapshot
+error[invalid-super-argument]: `super[...]` takes a single class, not a choice between `A` and `B`
+  --> src/mdtest_snippet.by:24:9
+   |
+24 |         super[A if c else B].x
+   |         ^^^^^^^^^^^^^^^^^^^^
+help: Write a separate `super[...]` for each class
+```
+
 ## chained calls work the same as the desugared form
 
 ```by
