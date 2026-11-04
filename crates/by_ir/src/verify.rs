@@ -905,6 +905,9 @@ impl Verifier<'_> {
             Op::BuiltinStands { dest, .. } => {
                 self.expect_dest(block, *dest, &RType::BIT, "a builtin test");
             }
+            Op::OnceBound { dest, .. } => {
+                self.expect_dest(block, *dest, &RType::BIT, "a once-bound test");
+            }
             Op::LoopGuardsHold { dest, exact, .. } => {
                 for value in exact {
                     if let Some(actual) = self.operand_type(block, value)

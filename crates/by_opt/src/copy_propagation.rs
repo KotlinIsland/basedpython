@@ -274,6 +274,7 @@ fn retarget(op: &mut Op, new_dest: RegisterId) {
         | Op::IsMissing { dest, .. }
         | Op::MethodStands { dest, .. }
         | Op::BuiltinStands { dest, .. }
+        | Op::OnceBound { dest, .. }
         | Op::LoopGuardsHold { dest, .. }
         | Op::FunctionStands { dest, .. }
         | Op::ResolveFunction { dest, .. }

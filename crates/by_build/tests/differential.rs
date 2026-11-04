@@ -7043,6 +7043,85 @@ def rebinding(xs: list[Box | None]) -> int:
     );
 }
 
+/// a check on a class declared further down is made only once the module holds every name
+/// it reads, and the value passes unchecked before. the module's own `__getattr__` is asked
+/// first, as the interpreted build asks it: a name that answers there as a deferred `from`
+/// import that has run counts as bound, and the class is then read as any global is
+#[test]
+fn a_check_on_a_class_declared_further_down_is_made_once_it_is_bound() {
+    let lazy = |source: &str| {
+        format!(
+            "(lambda: (delattr(m, 'Later'), setattr(m, '__getattr__', type('Lazy', (), \
+             {{'__by_from__': {{'Later': {source}}}, 'get': lambda self, name: None}})().get), \
+             _capture(m.unwrap, 3))[2])()"
+        )
+    };
+    agree(
+        "oncebound",
+        "\
+from typing import Any
+
+
+def unwrap(v: Any) -> Later | None:
+    return v
+
+
+class Later:
+    pass
+",
+        &[
+            "type(m.unwrap(m.Later())).__name__",
+            "_capture(m.unwrap, 3)",
+            "(lambda: (delattr(m, 'Later'), m.unwrap(3))[1])()",
+            &lazy("('x', 'Later')"),
+            &lazy("None"),
+        ],
+    );
+}
+
+/// a `__new__` returning its own class runs before the class statement has bound the name,
+/// so its result is checked the same way, and the class compiles rather than being left to
+/// its interpreted definition over that check
+#[test]
+fn a_new_returning_its_own_class_compiles() {
+    let Some(compiled) = agree_in(
+        "oncebound_new",
+        "\
+from typing import Any
+
+
+class Made:
+    def __new__(cls, v: Any) -> Made:
+        return object.__new__(cls) if v is None else v
+
+    def method(self) -> int:
+        return 1
+",
+        &[
+            "m.Made(None).method()",
+            "_capture(m.Made, 3)",
+            "(lambda made: (delattr(m, 'Made'), made(3))[1])(m.Made)",
+        ],
+        false,
+        by_irbuild::Language::BasedPython,
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_oncebound_new as m\n\
+             assert m.__file__.endswith(('.so', '.pyd')), m.__file__\n\
+             print(type(m.Made.method).__name__, type(vars(m.Made)['__new__'].__func__).__name__)\n",
+        ),
+        "method_descriptor builtin_function_or_method"
+    );
+}
+
 #[test]
 fn loop_else_agrees() {
     agree(

@@ -142,6 +142,7 @@ use ruff_python_ast::{
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use ty_python_semantic::ProgramEnvironment;
+use ty_python_semantic::RuntimeSpelling;
 use ty_python_semantic::types::soundness::{CheckKind, CheckTarget};
 use ty_python_semantic::types::soundness_sites::SiteCheck;
 use ty_python_semantic::types::{KnownClass, SpecialFormType, Type, TypeDefinition, TypeQualifier};
@@ -15726,10 +15727,8 @@ impl Lowering<'_, '_> {
         let lowered = self.expression_here(expr).and_then(|(value, ty)| {
             // the interpreted build checks this value where it is produced, before
             // anything evaluated after it runs
-            if let Some(plan) = sites.value(expr)
-                && let Some(target) = self.sound_target(&ty, plan)?
-            {
-                self.check_sound(&value, &ty, target);
+            if let Some(plan) = sites.value(expr) {
+                self.make_sound_check(&value, &ty, plan)?;
             }
             Ok((value, ty))
         });
@@ -15737,31 +15736,90 @@ impl Lowering<'_, '_> {
         lowered
     }
 
-    /// the classes a soundness check names, read where the check stands, or `None`
-    /// where the representation `ty` already proves the answer
+    /// the class test a soundness check makes, or `None` where the representation `ty`
+    /// already proves the answer
     ///
     /// a representation proves it where holding it took a check `isinstance` agrees
     /// with: an unboxed `int` came through `PyLong_Check`, and an emitted class's
     /// instance through a type test. the narrowing that made the value raised the
     /// check's own `TypeError` if it failed, so nothing is left to ask
-    fn sound_target(&mut self, ty: &RType, check: &SiteCheck) -> Lowered<Option<SoundTarget>> {
+    fn sound_plan<'c>(&self, ty: &RType, check: &'c SiteCheck) -> Lowered<Option<&'c CheckTarget>> {
         let CheckKind::Isinstance(target) = &check.plan else {
             return Err(Decline::new(
                 "a soundness check against a generic class's type arguments is not lowered",
             ));
         };
-        if self.proves(ty, target) {
+        Ok((!self.proves(ty, target)).then_some(target))
+    }
+
+    /// the classes a soundness check on each element a loop draws names, read where the
+    /// loop begins, or `None` where the representation `ty` already proves the answer
+    fn sound_target(&mut self, ty: &RType, check: &SiteCheck) -> Lowered<Option<SoundTarget>> {
+        let Some(target) = self.sound_plan(ty, check)? else {
             return Ok(None);
-        }
-        // the interpreted build looks such a check's names up as it runs, and makes it only
-        // once they are bound
+        };
+        // the interpreted build decides once, where the loop begins, whether every name is
+        // bound, and draws every element unchecked where one is not
         if !check.once_bound.is_empty() {
             return Err(Decline::new(
-                "a soundness check on a class the module may not have bound yet when it runs \
-                 is not lowered",
+                "a soundness check on the elements a loop draws, against a class the module \
+                 may not have bound yet when it runs, is not lowered",
             ));
         }
         self.resolve_sound_target(target).map(Some)
+    }
+
+    /// make the soundness check `check` on `value`, held as `ty`, handing nothing on
+    ///
+    /// a check on a class the module may not have bound yet is made only once every name it
+    /// reads is bound, and the value passes unchecked before, as the interpreted build's
+    /// `_soundness_once_bound` makes it. that is what a function the module calls before it
+    /// reaches a class declared further down meets, and a `__new__` returning its own class
+    /// that a class decorator calls
+    fn make_sound_check(&mut self, value: &Value, ty: &RType, check: &SiteCheck) -> Lowered<()> {
+        let Some(target) = self.sound_plan(ty, check)? else {
+            return Ok(());
+        };
+        if check.once_bound.is_empty() {
+            let target = self.resolve_sound_target(target)?;
+            self.check_sound(value, ty, target);
+            return Ok(());
+        }
+        // the names are looked up as the source declares them, and the module binds a
+        // `private` one under a name of its own: looked up as written it is never bound, and
+        // the check would never be made
+        if check
+            .once_bound
+            .iter()
+            .any(RuntimeSpelling::reads_module_private)
+        {
+            return Err(Decline::new(
+                "a soundness check on a `private` class the module may not have bound yet when \
+                 it runs is not lowered",
+            ));
+        }
+        let bound = self.builder.temp(RType::BIT);
+        self.builder.push(Op::OnceBound {
+            dest: bound,
+            names: check
+                .once_bound
+                .iter()
+                .map(RuntimeSpelling::source)
+                .collect(),
+        });
+        let then_block = self.builder.new_block();
+        let join = self.builder.new_block();
+        self.builder.terminate(Terminator::Branch {
+            cond: Value::Register(bound),
+            then_block,
+            else_block: join,
+        });
+        self.builder.switch_to(then_block);
+        let target = self.resolve_sound_target(target)?;
+        self.check_sound(value, ty, target);
+        self.builder.terminate(Terminator::Goto(join));
+        self.builder.switch_to(join);
+        Ok(())
     }
 
     /// whether a value held as `ty` is always an instance of `target`
@@ -15887,9 +15945,7 @@ impl Lowering<'_, '_> {
                 )));
             };
             let (value, ty) = self.read_place(&place)?;
-            if let Some(target) = self.sound_target(&ty, plan)? {
-                self.check_sound(&value, &ty, target);
-            }
+            self.make_sound_check(&value, &ty, plan)?;
         }
         Ok(())
     }

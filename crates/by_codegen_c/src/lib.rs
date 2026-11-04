@@ -7987,6 +7987,30 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
                 local(*dest),
             )
         }
+        Op::OnceBound { dest, names } => {
+            let label = error_label(error_target);
+            let mut out = format!(
+                "    {{ static PyObject *by_ob[{}] = {{NULL}};\n",
+                names.len()
+            );
+            for (index, name) in names.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "      if (by_ob[{index}] == NULL && (by_ob[{index}] = By_InternedStr({})) \
+                     == NULL) goto {label};",
+                    c_string_sized(name),
+                );
+            }
+            let _ = write!(
+                out,
+                "      char by_t = By_OnceBound(by_module_dict, by_ob, {});\n      \
+                 if (BY_UNLIKELY(by_t == 2)) goto {label};\n      \
+                 {} = by_t; }}\n",
+                names.len(),
+                local(*dest),
+            );
+            out
+        }
         // the type tests first: they cost a load and a compare, where a cold site looks a
         // name up
         Op::LoopGuardsHold {

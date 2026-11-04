@@ -521,6 +521,77 @@ BY_REFUSAL void By_SoundViolationOf(PyObject *o, PyObject *target) {
     Py_DECREF(target);
 }
 
+/* whether a soundness check on a class the module may not have bound yet is made: 1 where
+ * every one of `names` is bound, 0 where one is not and the value passes unchecked, 2 an
+ * error. asked in the order `_soundness_once_bound` asks it, the module's deferred `from`
+ * imports first:
+ *
+ *     _deferred = getattr(getattr(_globals.get("__getattr__"), "__self__", None),
+ *                         "__by_from__", {})
+ *     for _name in _names:
+ *         if _name not in _globals and _deferred.get(_name) is None:
+ *             return _v
+ *
+ * a module with no `__getattr__` has nothing to ask: `getattr(None, ...)` runs no code and
+ * gives the default, whose `get` answers `None` for every name */
+static char By_OnceBound(PyObject *dict, PyObject *const *names, Py_ssize_t count) {
+    static PyObject *dunder_getattr = NULL;
+    static PyObject *dunder_self = NULL;
+    static PyObject *dunder_by_from = NULL;
+    static PyObject *get = NULL;
+    PyObject *deferred = NULL;
+    PyObject *hook;
+    char answer = 1;
+    if (dunder_getattr == NULL &&
+        (dunder_getattr = PyUnicode_InternFromString("__getattr__")) == NULL)
+        return 2;
+    if (dunder_self == NULL && (dunder_self = PyUnicode_InternFromString("__self__")) == NULL)
+        return 2;
+    if (dunder_by_from == NULL &&
+        (dunder_by_from = PyUnicode_InternFromString("__by_from__")) == NULL)
+        return 2;
+    if (get == NULL && (get = PyUnicode_InternFromString("get")) == NULL) return 2;
+    hook = PyDict_GetItemWithError(dict, dunder_getattr);
+    if (hook == NULL && PyErr_Occurred()) return 2;
+    if (hook != NULL) {
+        PyObject *receiver;
+        int found;
+        /* the attribute read can run code that rebinds the module's `__getattr__` */
+        Py_INCREF(hook);
+        found = By_OptionalAttr(hook, dunder_self, &receiver);
+        Py_DECREF(hook);
+        if (found < 0) return 2;
+        if (receiver != NULL) {
+            found = By_OptionalAttr(receiver, dunder_by_from, &deferred);
+            Py_DECREF(receiver);
+            if (found < 0) return 2;
+        }
+    }
+    for (Py_ssize_t i = 0; i < count; i++) {
+        PyObject *source;
+        int bound = PyDict_Contains(dict, names[i]);
+        if (bound < 0) goto error;
+        if (bound) continue;
+        if (deferred == NULL) {
+            answer = 0;
+            break;
+        }
+        source = PyObject_CallMethodOneArg(deferred, get, names[i]);
+        if (source == NULL) goto error;
+        bound = source != Py_None;
+        Py_DECREF(source);
+        if (!bound) {
+            answer = 0;
+            break;
+        }
+    }
+    Py_XDECREF(deferred);
+    return answer;
+error:
+    Py_XDECREF(deferred);
+    return 2;
+}
+
 /* how many digits an `int` has to have before no value of that length is a short
  *
  * python 3.12 onwards keeps the digit count in the object's header, beside the sign.

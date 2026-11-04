@@ -440,6 +440,15 @@ pub enum Op {
     /// raising `TypeError: type soundness violation: expected …, got …` when the
     /// answer is no. `src` is handed on untouched either way
     CheckSound { src: Value, target: SoundTarget },
+    /// whether every one of `names` is bound in the module's namespace, asked as the
+    /// transpiled build's `_soundness_once_bound` asks it before making a soundness check on
+    /// a class the module may not have bound yet: a name is bound where the namespace holds
+    /// it, or where it is a deferred `from` import whose statement has run. what it costs
+    /// and what it may run is in `By_OnceBound`
+    OnceBound {
+        dest: RegisterId,
+        names: Vec<String>,
+    },
     /// the attribute a class pattern names, or the *missing* answer
     ///
     /// a missing attribute is no match rather than an error, so this has a third
@@ -1500,6 +1509,7 @@ impl Op {
             | Self::MatchAttr { .. }
             | Self::MethodStands { .. }
             | Self::BuiltinStands { .. }
+            | Self::OnceBound { .. }
             | Self::LoopGuardsHold { .. }
             | Self::ResolveFunction { .. }
             | Self::FunctionStood { .. }
@@ -1646,6 +1656,7 @@ impl Op {
             | Self::MatchAttr { dest, .. }
             | Self::MethodStands { dest, .. }
             | Self::BuiltinStands { dest, .. }
+            | Self::OnceBound { dest, .. }
             | Self::LoopGuardsHold { dest, .. }
             | Self::ResolveFunction { dest, .. }
             | Self::FunctionStood { dest, .. }
@@ -1777,6 +1788,7 @@ impl Op {
             | Self::MatchAttr { dest, .. }
             | Self::MethodStands { dest, .. }
             | Self::BuiltinStands { dest, .. }
+            | Self::OnceBound { dest, .. }
             | Self::LoopGuardsHold { dest, .. }
             | Self::ResolveFunction { dest, .. }
             | Self::FunctionStood { dest, .. }
@@ -2048,6 +2060,7 @@ impl Op {
             | Self::FetchException { .. }
             | Self::LoadGlobal { .. }
             | Self::BuiltinStands { .. }
+            | Self::OnceBound { .. }
             | Self::ResolveFunction { .. }
             | Self::FunctionStood { .. }
             | Self::LoadEllipsis { .. }
@@ -2299,6 +2312,7 @@ impl Op {
             | Self::FetchException { .. }
             | Self::LoadGlobal { .. }
             | Self::BuiltinStands { .. }
+            | Self::OnceBound { .. }
             | Self::ResolveFunction { .. }
             | Self::FunctionStood { .. }
             | Self::LoadEllipsis { .. }

@@ -951,6 +951,7 @@ fn op_itself_runs_python(function: &Function, op: &Op, held: &Held) -> bool {
         | Op::FloatObjectCompare { .. }
         | Op::IsInstance { .. }
         | Op::CheckSound { .. }
+        | Op::OnceBound { .. }
         | Op::MatchAttr { .. }
         | Op::MatchSlice { .. }
         | Op::MatchKey { .. }

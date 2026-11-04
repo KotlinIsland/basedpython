@@ -145,8 +145,9 @@ class Cut:
 
 the lookup is by the name the class is emitted under, so a `private class Cut`
 is looked up as `"_Cut"`. a check at the module's own level runs in order, so
-it is made only below the class it names. `by compile` leaves a function with
-such a check to its interpreted definition
+it is made only below the class it names. `by compile` makes such a check the
+same way, except on the elements a loop draws or against a `private` class: a
+function with one of those is left to its interpreted definition
 
 ## deep checks for user generics
 

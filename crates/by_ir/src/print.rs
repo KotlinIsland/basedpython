@@ -203,6 +203,9 @@ fn print_op(function: &Function, op: &Op) -> String {
             dest,
             name: builtin,
         } => format!("{} = builtin-stands {builtin}", name(*dest)),
+        Op::OnceBound { dest, names } => {
+            format!("{} = once-bound [{}]", name(*dest), names.join(", "))
+        }
         Op::LoopGuardsHold {
             dest,
             builtins,

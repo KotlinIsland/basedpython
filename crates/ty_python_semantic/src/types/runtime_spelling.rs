@@ -231,6 +231,14 @@ impl RuntimeSpelling {
         })
     }
 
+    /// whether the spelling reads a module-level `private` symbol, which the transpiled module
+    /// binds under the name its own lowering decides rather than the one the source declares
+    pub fn reads_module_private(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|part| matches!(part, SpellingPart::ModulePrivate(_)))
+    }
+
     /// this spelling, with what the runtime is to be told of what it names
     pub(crate) fn telling(mut self, told: ToldClasses) -> Self {
         if !told.is_empty() {

@@ -300,6 +300,9 @@ fn op_can_fail(module: &ModuleIr, function: &by_ir::function::Function, op: &Op)
         Op::IsInstance { .. } => true,
         // …and a soundness check raises when its answer is no
         Op::CheckSound { .. } => true,
+        // a namespace lookup compares keys, and a module's own `__getattr__` is asked what
+        // it was bound off
+        Op::OnceBound { .. } => true,
         // an `int` on the left converts only while it is short, and asks cpython
         // otherwise
         Op::FloatBinary { op, lhs, .. } => {

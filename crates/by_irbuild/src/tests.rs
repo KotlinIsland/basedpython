@@ -452,19 +452,57 @@ def unwrap(v: Any) -> Cell[int]:
 }
 
 #[test]
-fn a_soundness_check_on_a_class_declared_further_down_declines() {
+fn a_soundness_check_on_a_class_declared_further_down_is_made_once_it_is_bound() {
     // the function may run before the module binds `Later`, so the interpreted build looks
-    // it up as the check runs and makes the check only once it is bound, which a compiled
-    // module has no lowering for
-    let reason = decline(
-        "\
+    // it up as the check runs and makes the check only once it is bound, and so does this
+    let ir = ir("\
 from typing import Any
 
 def unwrap(v: Any) -> Later:
     return v
 
 class Later: ...
+");
+    assert!(ir.contains("once-bound [Later]"), "{ir}");
+    assert!(ir.contains("check sound"), "{ir}");
+}
+
+#[test]
+fn a_soundness_check_on_a_private_class_declared_further_down_declines() {
+    // the module binds a `private` class under the name its lowering decides, so looked up
+    // under the name the source declares it is never bound and the check never made
+    let reason = decline_for(
+        "\
+from typing import Any
+
+def unwrap(v: Any) -> Cut:
+    return v
+
+private class Cut:
+    pass
 ",
+        "unwrap",
+    );
+    assert!(reason.contains("`private` class"), "{reason}");
+}
+
+#[test]
+fn a_soundness_check_on_elements_of_a_class_declared_further_down_declines() {
+    // the interpreted build decides once, where the loop begins, whether to check every
+    // element drawn, which a compiled loop has no lowering for
+    let reason = decline_for(
+        "\
+class Holder:
+    later: list[Later | None]
+
+def each(holder: Holder) -> None:
+    for later in holder.later:
+        pass
+
+class Later:
+    pass
+",
+        "each",
     );
     assert!(reason.contains("may not have bound yet"), "{reason}");
 }
