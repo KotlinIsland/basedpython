@@ -92,23 +92,67 @@ class D:
         reveal_type(__class__)  # revealed: <class 'int'>
 ```
 
-## Known limitations
+## Nested function scopes
 
-The implicit cell is currently only modeled in direct method bodies and lazy scopes defined directly
-in a class body. The following valid uses are left unresolved until the cell can be represented at
-the correct lexical scope boundary.
-
-### Nested function scopes
+The cell is bound for every scope nested in a method, through any number of functions, lambdas and
+comprehensions.
 
 ```py
 class C:
     def method(self) -> None:
         def nested() -> None:
-            # TODO: This should reveal `<class 'C'>` without an error.
-            # error: [unresolved-reference]
-            # revealed: Unknown
-            reveal_type(__class__)
+            reveal_type(__class__)  # revealed: <class 'C'>
+
+            def deeper() -> None:
+                reveal_type(__class__)  # revealed: <class 'C'>
+
+        values = [
+            reveal_type(__class__)  # revealed: <class 'C'>
+            for _ in range(1)
+        ]
+        callback = lambda: reveal_type(__class__)  # revealed: <class 'C'>
 ```
+
+A function on the way that binds `__class__` itself is what a nested read finds:
+
+```py
+class D:
+    def method(self) -> None:
+        __class__ = 3
+
+        def nested() -> None:
+            reveal_type(__class__)  # revealed: Literal[3]
+```
+
+## `nonlocal __class__`
+
+A class body binds `__class__` for the scopes nested in it, so a method, or a function nested in
+one, can declare it `nonlocal`.
+
+```py
+class C:
+    def method(self) -> None:
+        nonlocal __class__  # no diagnostic
+        reveal_type(__class__)  # revealed: <class 'C'>
+
+        def nested() -> None:
+            nonlocal __class__  # no diagnostic
+            reveal_type(__class__)  # revealed: <class 'C'>
+```
+
+The class body itself does not bind it for a function it is nested in:
+
+```py
+def outer() -> None:
+    class C:
+        # error: [invalid-syntax] "no binding for nonlocal `__class__` found"
+        nonlocal __class__
+```
+
+## Known limitations
+
+The implicit cell is currently not modeled in annotation scopes. The following valid uses are left
+unresolved until the cell can be represented at the correct lexical scope boundary.
 
 ### Type alias annotation scopes
 

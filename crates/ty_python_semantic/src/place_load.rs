@@ -1082,21 +1082,47 @@ impl<'db> PlaceLoadResolutionContext<'db, '_> {
         !scope.is_global() && self.index.symbol_is_global_in_scope(symbol, scope)
     }
 
+    /// the class whose `__class__` cell a read in this scope names. python's compiler binds
+    /// the cell in a class body for every scope nested in it, through any number of functions,
+    /// so a function nested in a method reads it too:
+    ///
+    /// ```python
+    /// class A:
+    ///     def f(self):
+    ///         def g():
+    ///             return __class__  # `A`
+    /// ```
+    ///
+    /// a function on the way that binds `__class__` itself is what the read finds instead
     fn dunder_class_cell_definition(self) -> Option<Definition<'db>> {
-        let current_scope = self.scope.file_scope_id(self.db);
-        if let Some(definition) = self.index.class_definition_of_method(current_scope) {
-            return Some(definition);
-        }
+        let mut current_scope = self.scope.file_scope_id(self.db);
+        loop {
+            if let Some(definition) = self.index.class_definition_of_method(current_scope) {
+                return Some(definition);
+            }
 
-        let scope = self.index.scope(current_scope);
-        if !matches!(
-            scope.node(),
-            NodeWithScopeKind::Lambda(_) | NodeWithScopeKind::GeneratorExpression(_)
-        ) {
-            return None;
+            let scope = self.index.scope(current_scope);
+            let parent_scope = scope.parent()?;
+            let parent = self.index.scope(parent_scope);
+            if matches!(
+                scope.node(),
+                NodeWithScopeKind::Lambda(_) | NodeWithScopeKind::GeneratorExpression(_)
+            ) && let Some(class) = parent.node().as_class()
+            {
+                return Some(self.index.expect_single_definition(class));
+            }
+
+            if !parent.kind().is_function_like()
+                || self
+                    .index
+                    .place_table(parent_scope)
+                    .symbol_by_name("__class__")
+                    .is_some_and(Symbol::is_local)
+            {
+                return None;
+            }
+            current_scope = parent_scope;
         }
-        let class = self.index.parent_scope(current_scope)?.node().as_class()?;
-        Some(self.index.expect_single_definition(class))
     }
 }
 
