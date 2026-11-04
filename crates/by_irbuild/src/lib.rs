@@ -2019,6 +2019,7 @@ fn verified_class(
     lowered: (by_ir::function::ClassIr, Vec<by_ir::function::ClassIr>),
 ) -> Lowered<(by_ir::function::ClassIr, Vec<by_ir::function::ClassIr>)> {
     let (mut class, mut environments) = lowered;
+    private.verify_class(&class)?;
     for method in class.methods.iter_mut().chain(
         environments
             .iter_mut()
@@ -2844,7 +2845,7 @@ fn lower_class<'a>(
     // in the interpreted build either, so compiling one would invent behaviour
     // `class_fields` below asks what the decorators cost, so only whether there are any
     // matters here
-    let (is_data, class_decorators, _) = class_modifiers(db, model, class)?;
+    let (is_data, applied) = class_modifiers(db, model, class)?;
     let base = base_class(db, env, model, suite, class, layouts)?;
 
     let fields = class_fields(db, env, model, class, layouts, *facts)?;
@@ -3176,6 +3177,37 @@ fn lower_class<'a>(
         )));
     }
     let slots = class_slots(class, &fields, inherited)?;
+    // module init reads every name the header names out of the namespace the interpreted
+    // module bound, which holds a `private` symbol under the name its transpile chose. a
+    // decorator this compiler names for a modifier is not one the source wrote, and is
+    // looked up as named
+    let private = unit.private;
+    let base = base.map(|base| match base {
+        ClassBase::External(paths) => {
+            ClassBase::External(paths.iter().map(|path| private.bound_path(path)).collect())
+        }
+        in_module @ ClassBase::InModule(_) => in_module,
+    });
+    let keywords = keywords
+        .into_iter()
+        .map(|keyword| ClassKeyword {
+            value: match keyword.value {
+                KeywordValue::Path(path) => KeywordValue::Path(private.bound_path(&path)),
+                value => value,
+            },
+            ..keyword
+        })
+        .collect();
+    let class_decorators = applied
+        .into_iter()
+        .map(|(decorator, written)| {
+            if written {
+                private.bound_decorator(decorator)
+            } else {
+                decorator
+            }
+        })
+        .collect();
     Ok((
         by_ir::function::ClassIr {
             resume: None,
@@ -4014,7 +4046,8 @@ fn attribute_of(target: &Expr, receiver: &str, owner: Option<&str>) -> Option<St
     (name.id.as_str() == receiver).then(|| mangled(owner, attribute.attr.as_str()))
 }
 
-/// whether a class carries the `data class` marker, and which decorators it applies
+/// whether a class carries the `data class` marker, and which decorators it applies, each
+/// with whether the source wrote it
 ///
 /// `data_class` and `frozen_data_class` are how the transpiler spells a language
 /// *modifier*: they are read here and never applied, which is right for a marker and
@@ -4024,22 +4057,18 @@ fn class_modifiers(
     db: &dyn ty_python_semantic::Db,
     model: &SemanticModel<'_>,
     class: &ast::StmtClassDef,
-) -> Lowered<(bool, Vec<Decorator>, bool)> {
+) -> Lowered<(bool, Vec<(Decorator, bool)>)> {
     let mut is_data = false;
     let mut applied = Vec::new();
-    let mut written = false;
     for decorator in &class.decorator_list {
         match class_modifier(db, model, decorator)? {
             Modifier::DataClass => is_data = true,
             Modifier::Erased => {}
-            Modifier::Apply(decorator) => applied.push(decorator),
-            Modifier::Written(decorator) => {
-                written = true;
-                applied.push(decorator);
-            }
+            Modifier::Apply(decorator) => applied.push((decorator, false)),
+            Modifier::Written(decorator) => applied.push((decorator, true)),
         }
     }
-    Ok((is_data, applied, written))
+    Ok((is_data, applied))
 }
 
 /// what a modifier keyword means to the native build
@@ -6027,7 +6056,8 @@ fn class_fields(
             "a `setattr` on the receiver names its attribute at runtime",
         ));
     }
-    let (is_data, _, wrote_a_decorator) = class_modifiers(db, model, class)?;
+    let (is_data, applied) = class_modifiers(db, model, class)?;
+    let wrote_a_decorator = applied.iter().any(|(_, written)| *written);
     // an accessor block's storage is the one class-body declaration whose initialiser the
     // twin writes in `__init__` rather than binding to the class, so it is lowered as a
     // field default further down. two shapes have no way to reach that: a `data class`
@@ -7623,9 +7653,11 @@ fn lower_function_with_receiver(
         };
         match function_modifier(db, model, decorator)? {
             Modifier::Apply(name) => decorators.push(marking(name)),
+            // init looks a decorator the source wrote up in the namespace the interpreted
+            // module bound, which holds a `private` symbol under the name its transpile chose
             Modifier::Written(name) => {
                 wrote_a_decorator = true;
-                decorators.push(marking(name));
+                decorators.push(marking(unit.private.bound_decorator(name)));
             }
             Modifier::Erased | Modifier::DataClass => {}
         }

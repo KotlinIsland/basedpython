@@ -232,6 +232,22 @@ impl Decorator {
         }
     }
 
+    /// the same decorator, resolved from `root` rather than from the name it was written as
+    #[must_use]
+    pub fn rooted_at(self, root: impl Into<String>) -> Self {
+        match self {
+            Self::Path {
+                attributes,
+                marks_only,
+                ..
+            } => Self::Path {
+                root: root.into(),
+                attributes,
+                marks_only,
+            },
+        }
+    }
+
     /// the expression as written, which is also how codegen spells it: a python
     /// identifier holds no `.`, so the join is unambiguous to split again
     pub fn dotted(&self) -> String {
@@ -1071,6 +1087,31 @@ pub enum KeywordValue {
 }
 
 impl ClassIr {
+    /// the name module init starts from for each lookup in the module namespace its class
+    /// header makes: each base out of this module, each keyword naming a value, and each
+    /// decorator of the class's own. a dotted one is resolved from its root
+    pub fn header_reads(&self) -> impl Iterator<Item = &str> {
+        fn root(path: &str) -> &str {
+            path.split('.').next().unwrap_or(path)
+        }
+        let bases = self
+            .base
+            .iter()
+            .filter_map(ClassBase::external)
+            .flatten()
+            .map(|path| root(path));
+        let keywords = self
+            .keywords
+            .iter()
+            .filter_map(|keyword| match &keyword.value {
+                KeywordValue::Path(path) => Some(root(path)),
+                _ => None,
+            });
+        bases
+            .chain(keywords)
+            .chain(self.decorators.iter().map(Decorator::root))
+    }
+
     /// whether python may assign to a field of this class
     ///
     /// an immutable one has no setters by definition, and a class nothing can name —

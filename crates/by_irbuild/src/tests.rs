@@ -592,9 +592,10 @@ def measures(xs: list[int]) -> int:
 }
 
 #[test]
-fn a_private_decorator_module_init_applies_declines() {
-    // module init applies a decorator by the name the source wrote it under
-    let reason = decline_for(
+fn a_private_decorator_module_init_applies_is_read_under_the_name_the_module_binds() {
+    // module init looks a decorator up in the namespace the interpreted module bound, which
+    // holds a `private` one under the name its transpile decides
+    with_source(
         "\
 from typing import Callable
 
@@ -605,9 +606,93 @@ private def deco(f: Callable[[], int]) -> Callable[[], int]:
 def decorated() -> int:
     return 5
 ",
-        "decorated",
+        |db, env, model, suite| {
+            let module =
+                crate::build_module(db, env, model, suite, "app", crate::Language::BasedPython);
+            let decorated = module
+                .functions
+                .iter()
+                .find(|function| function.name == "decorated")
+                .expect("`decorated` lowers");
+            assert_eq!(dotted(&decorated.decorators), ["_deco"]);
+        },
     );
-    assert!(reason.contains("as a decorator"), "{reason}");
+}
+
+#[test]
+fn a_class_header_naming_a_private_symbol_is_read_under_the_name_the_module_binds() {
+    // a base, a class keyword and a decorator are each looked up by module init in the
+    // namespace the interpreted module bound
+    with_source(
+        "\
+from typing import Any
+
+private class Base:
+    pass
+
+private class Meta(type):
+    pass
+
+private def tag(c: Any) -> Any:
+    return c
+
+@tag
+class Derived(Base, metaclass=Meta):
+    def twice(self) -> int:
+        return 2
+",
+        |db, env, model, suite| {
+            let module =
+                crate::build_module(db, env, model, suite, "app", crate::Language::BasedPython);
+            let derived = module
+                .classes
+                .iter()
+                .find(|class| class.name == "Derived")
+                .expect("`Derived` lowers");
+            assert_eq!(
+                derived.header_reads().collect::<Vec<_>>(),
+                ["_Base", "_Meta", "_tag"]
+            );
+        },
+    );
+}
+
+#[test]
+fn a_class_header_read_by_the_declared_name_of_a_private_symbol_declines() {
+    // a class whose header module init would look up by the name the source declares a
+    // `private` symbol under finds nothing there, and the import fails, so it declines
+    let source = "\
+private class Base:
+    pass
+
+class Derived(Base):
+    def twice(self) -> int:
+        return 2
+";
+    with_source(source, |db, env, model, suite| {
+        let module =
+            crate::build_module(db, env, model, suite, "app", crate::Language::BasedPython);
+        let private = crate::module_private::ModulePrivate::of(
+            model,
+            source,
+            model.program_file().python_version(model.db()),
+        );
+        let mut derived = module
+            .classes
+            .iter()
+            .find(|class| class.name == "Derived")
+            .expect("`Derived` lowers")
+            .clone();
+        assert!(private.verify_class(&derived).is_ok());
+        derived.base = Some(ClassBase::External(vec!["Base".to_string()]));
+        let error = private
+            .verify_class(&derived)
+            .expect_err("a base read by the declared name must decline");
+        assert!(error.reason.contains("`Base`"), "{error:?}");
+        derived.base = None;
+        derived.decorators = vec![by_ir::function::Decorator::name("Base")];
+        assert!(private.verify_class(&derived).is_err());
+    });
 }
 
 #[test]

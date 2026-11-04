@@ -8,7 +8,7 @@
 
 use std::cell::OnceCell;
 
-use by_ir::function::Function;
+use by_ir::function::{ClassIr, Decorator, Function};
 use by_ir::ops::Op;
 use ruff_python_ast::PythonVersion;
 use ruff_python_ast::name::Name;
@@ -86,6 +86,22 @@ impl<'src> ModulePrivate<'src> {
             .unwrap_or(name)
     }
 
+    /// `path`, a name or a chain of attributes read off one that module init looks up in the
+    /// module namespace, with its root read under the name the module binds it under
+    pub(crate) fn bound_path(&self, path: &str) -> String {
+        match path.split_once('.') {
+            Some((root, attributes)) => format!("{}.{attributes}", self.bound_as(root)),
+            None => self.bound_as(path).to_owned(),
+        }
+    }
+
+    /// `decorator`, written in the source and applied by module init, resolved from the name
+    /// the module binds its root under
+    pub(crate) fn bound_decorator(&self, decorator: Decorator) -> Decorator {
+        let root = self.bound_as(decorator.root()).to_owned();
+        decorator.rooted_at(root)
+    }
+
     /// whether `name` is a `private` symbol the module binds under another name, so the
     /// module namespace never holds it under `name` itself
     fn renamed(&self, name: &str) -> bool {
@@ -97,17 +113,41 @@ impl<'src> ModulePrivate<'src> {
     /// meant to ask [`Self::bound_as`], and a lowering that reaches the namespace some other
     /// way, such as the test a builtin's own lowering makes that the name still holds it,
     /// would otherwise read past the symbol to whatever the name holds without it
+    ///
+    /// module init reaches it too: it looks up each decorator it applies, and a module-level
+    /// function it installs under the function's own name
     pub(crate) fn verify(&self, function: &Function) -> Result<(), Decline> {
         if self.is_empty() {
             return Ok(());
         }
-        let read = function
-            .blocks
-            .iter()
-            .flat_map(|block| &block.ops)
-            .flat_map(namespace_names)
-            .find(|name| self.renamed(name));
-        match read {
+        let installed =
+            (function.exported && function.owner.is_none()).then_some(function.name.as_str());
+        self.refuse_renamed(
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .flat_map(namespace_names)
+                .chain(function.decorators.iter().map(Decorator::root))
+                .chain(installed),
+        )
+    }
+
+    /// refuse `class` where module init, building it, looks up the name the source declares
+    /// a `private` symbol under: a base, a class keyword, a decorator, or the class's own
+    /// name, which it installs the class under. init runs after the interpreted module has
+    /// bound every name, so a lookup by that name fails the whole import with a `NameError`
+    /// where the class could have been left interpreted instead
+    pub(crate) fn verify_class(&self, class: &ClassIr) -> Result<(), Decline> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let installed = class.exported.then_some(class.name.as_str());
+        self.refuse_renamed(class.header_reads().chain(installed))
+    }
+
+    fn refuse_renamed<'a>(&self, mut names: impl Iterator<Item = &'a str>) -> Result<(), Decline> {
+        match names.find(|name| self.renamed(name)) {
             Some(name) => Err(Decline::new(format!(
                 "`{name}` is reached by the name the source declares it under, and the module \
                  binds this `private` symbol under another"

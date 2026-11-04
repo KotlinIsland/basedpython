@@ -85,11 +85,11 @@ pub(crate) fn gate_function(
 /// the transpiler renames a reference ty resolves to the module scope and leaves every other
 /// one as written, and a frame reads a name it does not bind from the module namespace, which
 /// is the same answer wherever ty indexed the name. so a reference ty did not index is
-/// refused, and so are two the lowering would look up by the name the source wrote: one in
-/// the decorators module init applies, and one to a symbol shadowing a builtin, whose own
-/// lowering asks whether the module binds the builtin's name. an annotation is left out,
-/// since one is read through ty rather than looked up, and a soundness check spelling one
-/// asks for the name itself
+/// refused, and so is one the lowering would look up by the name the source wrote: a symbol
+/// shadowing a builtin, whose own lowering asks whether the module binds the builtin's name.
+/// the decorators module init applies are asked the same, since init reads them from the
+/// module namespace too. an annotation is left out, since one is read through ty rather than
+/// looked up, and a soundness check spelling one asks for the name itself
 fn module_private_reference(
     model: &SemanticModel<'_>,
     private: &ModulePrivate<'_>,
@@ -100,8 +100,6 @@ fn module_private_reference(
         model: &'m SemanticModel<'db>,
         private: &'m ModulePrivate<'m>,
         minor: u8,
-        /// whether the name being visited is written in the function's own decorators
-        decorating: bool,
         refused: Option<String>,
     }
     impl References<'_, '_> {
@@ -122,10 +120,6 @@ fn module_private_reference(
                 Some(true) if !self.private.decided() => Some(format!(
                     "`{symbol}` is a module-level `private` symbol, and the module could not be \
                      transpiled to say what name it binds it under"
-                )),
-                Some(true) if self.decorating => Some(format!(
-                    "`{symbol}` is a module-level `private` symbol, which module init would look \
-                     up as a decorator by the name the source declares"
                 )),
                 Some(true) if is_python_builtin(symbol, self.minor, false) => Some(format!(
                     "`{symbol}` is a module-level `private` symbol shadowing the builtin, which \
@@ -155,7 +149,6 @@ fn module_private_reference(
         model,
         private,
         minor: model.program_file().python_version(model.db()).minor,
-        decorating: true,
         refused: None,
     };
     // a nested function's decorators are read by the frame its `def` stands in, which is
@@ -165,7 +158,6 @@ fn module_private_reference(
             references.visit_decorator(decorator);
         }
     }
-    references.decorating = false;
     references.visit_parameters(&function.parameters);
     references.visit_body(&function.body);
     references.refused
