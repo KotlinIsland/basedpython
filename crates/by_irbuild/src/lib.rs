@@ -13,6 +13,7 @@ mod closures;
 mod comprehension_scopes;
 mod generators;
 pub mod mapper;
+mod module_private;
 pub mod shims;
 pub mod single_file;
 mod surface;
@@ -176,6 +177,11 @@ pub fn build_module(
     let underscores = by_transforms::repeated_underscore_lowerings(model, suite);
     let written = by_transforms::WrittenNames::new(source.as_str()).with_lowerings(&underscores);
     let soundness = by_transforms::soundness_sites(model, written, suite, soundness);
+    let private = module_private::ModulePrivate::of(
+        model,
+        source.as_str(),
+        model.program_file().python_version(db),
+    );
 
     // a call is only lowered natively when the callee is a module-level function
     // in this same unit, so the set has to be known before any body is lowered
@@ -644,6 +650,7 @@ pub fn build_module(
         accessors: &accessors,
         language,
         soundness: &soundness,
+        private: &private,
         written: &written,
         recheck_licences,
         bind_functions_early,
@@ -652,9 +659,7 @@ pub fn build_module(
         model,
         native_callees: &native_callees,
         decorated: &decorated,
-        watched: &watched,
-        deleted: &deleted,
-        suite,
+        facts: &module_facts,
         layouts: &layouts,
         methods: &methods,
         signatures: &signatures,
@@ -681,7 +686,7 @@ pub fn build_module(
             continue;
         }
         if let Ok(edition) = lower_direct_edition(unit, function)
-            .and_then(|mut edition| verify_one(&bases, &mut edition).map(|()| edition))
+            .and_then(|mut edition| verify_one(&bases, &private, &mut edition).map(|()| edition))
         {
             directs.insert(function.name.to_string());
             direct_editions.push(edition);
@@ -696,7 +701,9 @@ pub fn build_module(
     // pass two: bodies, with the layouts available
     for stmt in suite {
         if let Stmt::ClassDef(class) = stmt {
-            match lower_class(unit, class).and_then(|lowered| verified_class(&bases, lowered)) {
+            match lower_class(unit, class)
+                .and_then(|lowered| verified_class(&bases, &private, lowered))
+            {
                 Ok((lowered, environments)) => {
                     module.classes.push(lowered);
                     // an environment a method needed is a sibling class, and the layout
@@ -719,7 +726,7 @@ pub fn build_module(
                 .extend(promoted_places(db, env, model, function, &layouts));
             match defined_once(suite, function)
                 .and_then(|()| lower_function(unit, function))
-                .and_then(|lowered| verified(&bases, lowered))
+                .and_then(|lowered| verified(&bases, &private, lowered))
             {
                 Ok((lowered, environments)) => {
                     module.functions.push(lowered);
@@ -730,7 +737,7 @@ pub fn build_module(
                     for positions in arrays.get(function.name.as_str()).into_iter().flatten() {
                         if let Ok(edition) = lower_array_edition(unit, function, positions)
                             .and_then(|mut edition| {
-                                verify_one(&bases, &mut edition).map(|()| edition)
+                                verify_one(&bases, &private, &mut edition).map(|()| edition)
                             })
                         {
                             module.functions.push(edition);
@@ -1824,7 +1831,7 @@ fn lower_resume(
         globals: declared_globals(&function.body),
         native_callees,
         decorated: unit.decorated,
-        suite: unit.suite,
+        suite: unit.facts.suite,
         layouts,
         methods,
         signatures,
@@ -1840,6 +1847,7 @@ fn lower_resume(
         unnarrowed: None,
         language: unit.language,
         soundness: unit.soundness,
+        private: unit.private,
         recheck_licences: unit.recheck_licences,
         bind_functions_early: unit.bind_functions_early,
         environment,
@@ -1991,21 +1999,23 @@ fn lower_resume(
 /// build, because it is not user code that provoked it
 fn verified(
     bases: &HashMap<String, String>,
+    private: &module_private::ModulePrivate<'_>,
     lowered: (Function, Vec<by_ir::function::ClassIr>),
 ) -> Lowered<(Function, Vec<by_ir::function::ClassIr>)> {
     let (mut function, mut environments) = lowered;
-    verify_one(bases, &mut function)?;
+    verify_one(bases, private, &mut function)?;
     for method in environments
         .iter_mut()
         .flat_map(|environment| environment.methods.iter_mut())
     {
-        verify_one(bases, method)?;
+        verify_one(bases, private, method)?;
     }
     Ok((function, environments))
 }
 
 fn verified_class(
     bases: &HashMap<String, String>,
+    private: &module_private::ModulePrivate<'_>,
     lowered: (by_ir::function::ClassIr, Vec<by_ir::function::ClassIr>),
 ) -> Lowered<(by_ir::function::ClassIr, Vec<by_ir::function::ClassIr>)> {
     let (mut class, mut environments) = lowered;
@@ -2014,12 +2024,17 @@ fn verified_class(
             .iter_mut()
             .flat_map(|environment| environment.methods.iter_mut()),
     ) {
-        verify_one(bases, method)?;
+        verify_one(bases, private, method)?;
     }
     Ok((class, environments))
 }
 
-fn verify_one(bases: &HashMap<String, String>, function: &mut Function) -> Lowered<()> {
+fn verify_one(
+    bases: &HashMap<String, String>,
+    private: &module_private::ModulePrivate<'_>,
+    function: &mut Function,
+) -> Lowered<()> {
+    private.verify(function)?;
     // a local some path reads before writing is compiled with a byte saying whether it
     // was written, so the flag has to be set before the verifier objects to the read
     by_ir::unbound_locals::mark(function);
@@ -2812,11 +2827,11 @@ fn lower_class<'a>(
         env,
         db,
         model,
-        suite,
+        facts,
         layouts,
-        deleted,
         ..
     } = unit;
+    let suite = facts.suite;
     // every frame written inside this body mangles a private name against this class,
     // including one nested inside a method
     let unit = Unit {
@@ -2832,18 +2847,7 @@ fn lower_class<'a>(
     let (is_data, class_decorators, _) = class_modifiers(db, model, class)?;
     let base = base_class(db, env, model, suite, class, layouts)?;
 
-    let fields = class_fields(
-        db,
-        env,
-        model,
-        class,
-        layouts,
-        ModuleFacts {
-            suite,
-            watched: unit.watched,
-            deleted,
-        },
-    )?;
+    let fields = class_fields(db, env, model, class, layouts, *facts)?;
     // a class that adds no storage of its own keeps its base's fields in the base's layout
     let inherited = base
         .as_ref()
@@ -7564,7 +7568,17 @@ fn lower_function_with_receiver(
     arrays: &[(usize, RType)],
     frame: Frame,
 ) -> Lowered<(Function, Vec<by_ir::function::ClassIr>)> {
-    surface::gate_function(unit.language.source_type(), unit.model, function)?;
+    // a *nested* function's decorators belong to the frame the `def` stands in, which
+    // applies them to the closure it just made — see `nested_def`. carrying them here
+    // as well would apply them a second time, to the environment class's method
+    let nested = matches!(receiver, Some(Receiver::Implicit(_)));
+    surface::gate_function(
+        unit.language.source_type(),
+        unit.model,
+        unit.private,
+        function,
+        !nested,
+    )?;
     let function = &comprehension_scopes::scoped(function)?;
     let Unit {
         env,
@@ -7588,10 +7602,6 @@ fn lower_function_with_receiver(
     // a *modifier* is not a name at all — it is spelled without an `@` and the
     // transpiler rewrites it — so it is translated to whatever the interpreted twin
     // ended up with, or dropped where the twin has nothing
-    // a *nested* function's decorators belong to the frame the `def` stands in, which
-    // applies them to the closure it just made — see `nested_def`. carrying them here
-    // as well would apply them a second time, to the environment class's method
-    let nested = matches!(receiver, Some(Receiver::Implicit(_)));
     // what python calls this frame: a nested function after the frames it is written
     // in, and anything else after its class and its own name
     let python_name = frame_name(function, captures);
@@ -7637,7 +7647,11 @@ fn lower_function_with_receiver(
     // the emitted type rather than applied to it, and comes off the list here
     let binding = method_binding(function, receiver, &mut decorators)?;
     if receiver.is_none() {
-        decorator_effects_stay_unseen(unit.watched, function.name.as_str(), wrote_a_decorator)?;
+        decorator_effects_stay_unseen(
+            unit.facts.watched,
+            function.name.as_str(),
+            wrote_a_decorator,
+        )?;
     }
     // a class method's slot zero holds the *class*: an ordinary object, and pointedly
     // not an instance of the layout, so nothing reads a field off it. a static method
@@ -8191,7 +8205,7 @@ fn lower_function_with_receiver(
         globals: declared_global,
         native_callees,
         decorated: unit.decorated,
-        suite: unit.suite,
+        suite: unit.facts.suite,
         layouts,
         methods,
         signatures,
@@ -8202,6 +8216,7 @@ fn lower_function_with_receiver(
         zero_super,
         language: unit.language,
         soundness: unit.soundness,
+        private: unit.private,
         recheck_licences: unit.recheck_licences,
         bind_functions_early: unit.bind_functions_early,
         unwound: Vec::new(),
@@ -8393,6 +8408,8 @@ struct Unit<'a> {
     /// the runtime soundness checks the interpreted build makes — see
     /// [`LowerOptions::soundness`]
     soundness: &'a by_transforms::SoundnessSites,
+    /// the module's `private` symbols, and the name the module binds each under
+    private: &'a module_private::ModulePrivate<'a>,
     /// the names the module spells, and how each parameter list in it that repeats `_` is
     /// lowered, which is what every parameter is published under
     written: &'a by_transforms::WrittenNames<'a>,
@@ -8407,14 +8424,11 @@ struct Unit<'a> {
     /// the module-level functions whose name a decorator rebinds, so a call through
     /// that name has to resolve it rather than reach the native entry
     decorated: &'a HashSet<String>,
-    /// every module-level definition the body goes on running below — see
-    /// [`watched_definitions`]
-    watched: &'a BTreeSet<&'a str>,
-    /// every attribute a `del` in the module names — see [`deleted_attributes`]
-    deleted: &'a HashSet<String>,
-    /// the module body, so a class can be asked about a base's base — which is what
-    /// says whether its own fields sit inside a base's instance or past one
-    suite: &'a [Stmt],
+    /// the module body, every module-level definition it goes on running below and every
+    /// attribute a `del` in it names — see [`ModuleFacts`]. the body is what a class is asked
+    /// about a base's base by, which is what says whether its own fields sit inside a base's
+    /// instance or past one
+    facts: &'a ModuleFacts<'a>,
     layouts: &'a Layouts,
     methods: &'a Methods,
     /// the `@property` halves each emitted class lowers a body for — see [`Accessors`]
@@ -10411,6 +10425,8 @@ struct Lowering<'a, 'db> {
     /// the runtime soundness checks the interpreted build makes — see
     /// [`LowerOptions::soundness`]
     soundness: &'a by_transforms::SoundnessSites,
+    /// the module's `private` symbols, and the name the module binds each under
+    private: &'a module_private::ModulePrivate<'a>,
     /// whether each licensed direct call re-asks the lookup it skips — see
     /// [`LowerOptions::recheck_licences`]
     recheck_licences: bool,
@@ -11200,12 +11216,9 @@ impl Lowering<'_, '_> {
                 // a name in the module namespace unbinds by leaving the dict, and an
                 // unbound read there is `NameError` rather than `UnboundLocalError` —
                 // which is why it is its own operation
-                Some(Place::Global { .. }) => {
+                Some(Place::Global { name }) => {
                     let status = self.builder.temp(RType::BIT);
-                    self.builder.push(Op::DeleteGlobal {
-                        dest: status,
-                        name: name.id.to_string(),
-                    });
+                    self.builder.push(Op::DeleteGlobal { dest: status, name });
                     Ok(())
                 }
                 // a local unbinds by clearing the byte that says whether it was
@@ -13599,7 +13612,7 @@ impl Lowering<'_, '_> {
         // this frame's to bind, so nothing else may answer for it
         if self.globals.contains(name) {
             return Some(Place::Global {
-                name: name.to_string(),
+                name: self.private.bound_as(name).to_string(),
             });
         }
         if let Some(&id) = self.locals.get(name) {
@@ -15386,7 +15399,7 @@ impl Lowering<'_, '_> {
             {
                 self.builder.push(Op::CallPython {
                     dest: wrapped,
-                    callee: name.id.to_string(),
+                    callee: self.private.bound_as(name.id.as_str()).to_string(),
                     args: vec![made],
                 });
             } else {
@@ -15793,28 +15806,13 @@ impl Lowering<'_, '_> {
             self.check_sound(value, ty, target);
             return Ok(());
         }
-        // the names are looked up as the source declares them, and the module binds a
-        // `private` one under a name of its own: looked up as written it is never bound, and
-        // the check would never be made
-        if check
+        let names = check
             .once_bound
             .iter()
-            .any(RuntimeSpelling::reads_module_private)
-        {
-            return Err(Decline::new(
-                "a soundness check on a `private` class the module may not have bound yet when \
-                 it runs is not lowered",
-            ));
-        }
+            .map(|name| self.runtime_name(name))
+            .collect::<Lowered<_>>()?;
         let bound = self.builder.temp(RType::BIT);
-        self.builder.push(Op::OnceBound {
-            dest: bound,
-            names: check
-                .once_bound
-                .iter()
-                .map(RuntimeSpelling::source)
-                .collect(),
-        });
+        self.builder.push(Op::OnceBound { dest: bound, names });
         let then_block = self.builder.new_block();
         let join = self.builder.new_block();
         self.builder.terminate(Terminator::Branch {
@@ -15837,6 +15835,10 @@ impl Lowering<'_, '_> {
             CheckTarget::NoneType => *ty == RType::NONE,
             CheckTarget::ClassValue => false,
             CheckTarget::Class(name) => {
+                // a `private` class is never one the lowering emits, nor a builtin
+                if name.reads_module_private() {
+                    return false;
+                }
                 let name = name.source();
                 match ty {
                     RType::Primitive(primitive) => {
@@ -15866,16 +15868,8 @@ impl Lowering<'_, '_> {
     /// name this frame binds, or a global
     fn resolve_sound_target(&mut self, target: &CheckTarget) -> Lowered<SoundTarget> {
         Ok(match target {
-            // looked up as the source declares it, a `private` class is never bound: the
-            // module binds it under a name of the transpiler's choosing
-            CheckTarget::Class(name) if name.reads_module_private() => {
-                return Err(Decline::new(
-                    "a soundness check on a `private` class, which the module binds under a \
-                     name of the transpiler's choosing, is not lowered",
-                ));
-            }
             CheckTarget::Class(name) => {
-                let name = name.source();
+                let name = self.runtime_name(name)?;
                 let class = match self.place(&name) {
                     Some(Place::Global { .. }) | None => {
                         let dest = self.builder.temp(RType::OBJECT);
@@ -15903,6 +15897,25 @@ impl Lowering<'_, '_> {
                     .collect::<Lowered<_>>()?,
             ),
         })
+    }
+
+    /// the name a soundness check's spelling of a class reads, with each module-level `private`
+    /// symbol in it under the name the module binds it under
+    fn runtime_name(&self, spelling: &RuntimeSpelling) -> Lowered<String> {
+        if !spelling.reads_module_private() {
+            return Ok(spelling.source());
+        }
+        if !self.private.decided() {
+            return Err(Decline::new(
+                "a soundness check on a `private` class, where the module could not be \
+                 transpiled to say what name it binds the class under, is not lowered",
+            ));
+        }
+        Ok(spelling.spelled(
+            |symbol| self.private.bound_as(symbol).to_owned(),
+            |_| String::new(),
+            ToOwned::to_owned,
+        ))
     }
 
     /// make a resolved soundness check on `value`, held as `ty`, handing nothing on:
@@ -16046,7 +16059,7 @@ impl Lowering<'_, '_> {
                         let dest = self.builder.temp(RType::OBJECT);
                         self.builder.push(Op::LoadGlobal {
                             dest,
-                            name: name.to_string(),
+                            name: self.private.bound_as(name).to_string(),
                         });
                         self.narrow_global_read(dest, expr)
                     }
@@ -17234,7 +17247,7 @@ impl Lowering<'_, '_> {
             let dest = self.builder.temp(RType::OBJECT);
             self.builder.push(Op::LoadGlobal {
                 dest,
-                name: name.id.to_string(),
+                name: self.private.bound_as(name.id.as_str()).to_string(),
             });
             return Ok(Value::Register(dest));
         }
@@ -19029,7 +19042,7 @@ impl Lowering<'_, '_> {
             let dest = self.builder.temp(RType::OBJECT);
             self.builder.push(Op::CallPython {
                 dest,
-                callee: name.to_string(),
+                callee: self.private.bound_as(name).to_string(),
                 args,
             });
 

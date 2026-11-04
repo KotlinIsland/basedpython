@@ -1450,6 +1450,34 @@ fn agree_with_declines(tag: &str, source: &str, calls: &[&str]) {
     agree_inner(tag, source, calls, true);
 }
 
+/// as [`agree`], with exactly the definitions `left` names left to their interpreted
+/// definitions, handing back the directory the compiled leg was built into
+///
+/// for a program that needs a definition the compiler declines on its own account, so a test
+/// of the definitions around it, which `agree_with_declines` would let decline as well, can
+/// still say each of them compiled
+fn agree_leaving(tag: &str, source: &str, calls: &[&str], left: &[&str]) -> Option<Scratch> {
+    agree_built(
+        tag,
+        source,
+        calls,
+        Left::Exactly(left),
+        by_irbuild::Language::BasedPython,
+        Config::default(),
+    )
+}
+
+/// what a build in a differential test may leave to the interpreted definitions
+#[derive(Clone, Copy)]
+enum Left<'a> {
+    /// nothing
+    Nothing,
+    /// anything
+    Anything,
+    /// exactly these definitions, by name
+    Exactly(&'a [&'a str]),
+}
+
 /// what a build left to the interpreted definition, by name: each function that declined,
 /// and each that compiled and is never installed
 fn left_interpreted(built: &by_build::Built) -> Vec<&str> {
@@ -1501,7 +1529,7 @@ fn agree_with_soundness(
         tag,
         source,
         calls,
-        false,
+        Left::Nothing,
         by_irbuild::Language::BasedPython,
         Config {
             soundness,
@@ -1586,7 +1614,11 @@ fn agree_in(
         tag,
         source,
         calls,
-        allow_declines,
+        if allow_declines {
+            Left::Anything
+        } else {
+            Left::Nothing
+        },
         language,
         Config::default(),
     )
@@ -1598,7 +1630,7 @@ fn agree_built(
     tag: &str,
     source: &str,
     calls: &[&str],
-    allow_declines: bool,
+    left: Left<'_>,
     language: by_irbuild::Language,
     config: Config,
 ) -> Option<Scratch> {
@@ -1656,12 +1688,24 @@ fn agree_built(
             return None;
         }
     };
-    if !allow_declines {
-        assert!(
+    match left {
+        Left::Nothing => assert!(
             built.declined.is_empty(),
             "{tag} declined functions the test expects to be compiled: {:?}",
             built.declined
-        );
+        ),
+        Left::Anything => {}
+        Left::Exactly(expected) => {
+            let mut declined = left_interpreted(&built);
+            declined.sort_unstable();
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            assert_eq!(
+                declined, expected,
+                "{tag} left other definitions to the interpreted build than it expects: {:?}",
+                built.declined
+            );
+        }
     }
 
     for call in calls {
@@ -6996,7 +7040,7 @@ def pick(_: int, _: str) -> int:
             "str(_capture(m.pick, 1, 'a'))",
             "str(_capture(m.pick, 1, 2))",
         ],
-        false,
+        Left::Nothing,
         by_irbuild::Language::BasedPython,
         Config {
             soundness: by_transforms::SoundnessPositions::all(),
@@ -7079,16 +7123,22 @@ class Later:
     );
 }
 
-/// a module binds a `private` symbol under a name of the transpiler's choosing, `_Early` for
-/// `private class Early`, so a function that looks one up by the name the source declares finds
-/// nothing there. each function reading one is left to its interpreted definition, which reads
-/// it as the module binds it
+/// whether each of `functions`, a python tuple of the module's functions, is the compiled
+/// one, as a line of `True`s and `False`s
+fn natively(functions: &str) -> String {
+    format!("print(*(f.__code__.co_filename == '<by native forwarder>' for f in {functions}))\n")
+}
+
+/// a module binds a `private` symbol under the name its transpile decides, `_Early` for
+/// `private class Early`, so a compiled function reads it under that name rather than the one
+/// the source declares. the `private` definitions themselves are left to their interpreted
+/// definitions on their own account
 #[test]
 fn a_function_reading_a_private_symbol_reads_what_the_module_binds() {
-    agree_with_declines(
+    let Some(compiled) = agree_leaving(
         "privateread",
         "\
-from typing import Any
+from typing import Any, Callable
 
 private class Early:
     pass
@@ -7096,7 +7146,8 @@ private class Early:
 private def helper() -> int:
     return 1
 
-private LIMIT: int = 3
+private def deco(f: Callable[[], int]) -> Callable[[], int]:
+    return lambda: f() + 10
 
 def now(v: Any) -> Early:
     return v
@@ -7104,16 +7155,257 @@ def now(v: Any) -> Early:
 def make() -> object:
     return Early()
 
+def checks(v: object) -> bool:
+    return isinstance(v, Early)
+
 def total() -> int:
-    return helper() + LIMIT
+    return helper() + 1
+
+def handle() -> object:
+    return helper
+
+def outer() -> int:
+    @deco
+    def inner() -> int:
+        return 5
+    return inner()
 ",
         &[
             "type(m.now(m._Early())).__name__",
             "_capture(m.now, 3)",
             "type(m.make()).__name__",
+            "(m.checks(m._Early()), m.checks(3))",
             "m.total()",
+            "m.handle().__name__",
+            "m.outer()",
         ],
+        &["Early", "helper", "deco"],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        &format!(
+            "import by_diff_privateread as m\n{}",
+            natively("(m.now, m.make, m.checks, m.total, m.handle, m.outer)")
+        ),
     );
+    assert_eq!(out, "True True True True True True");
+}
+
+/// a `private` constant is read, written and deleted under the name the module binds it
+/// under, from a module-level function, a nested one, a method and a computed default
+#[test]
+fn a_function_reading_a_private_constant_reads_and_writes_what_the_module_binds() {
+    let Some(compiled) = agree_in(
+        "privateconst",
+        "\
+private LIMIT: int = 3
+
+def reads() -> int:
+    return LIMIT + 1
+
+def writes(v: int) -> None:
+    global LIMIT
+    LIMIT = v
+
+def bumps() -> int:
+    global LIMIT
+    LIMIT += 5
+    return LIMIT
+
+def deletes() -> None:
+    global LIMIT
+    del LIMIT
+
+def nested() -> int:
+    def inner() -> int:
+        return LIMIT
+    return inner()
+
+def defaulted(v: int = LIMIT) -> int:
+    return v
+
+class Reader:
+    def read(self) -> int:
+        return LIMIT * 2
+",
+        &[
+            "m.reads()",
+            "(m.writes(9), m.reads(), m._LIMIT)",
+            "(m.bumps(), m.bumps(), m._LIMIT)",
+            "(m.deletes(), _capture(m.reads))",
+            "m.nested()",
+            "(m.defaulted(), m.defaulted(1))",
+            "m.Reader().read()",
+        ],
+        false,
+        by_irbuild::Language::BasedPython,
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        &format!(
+            "import by_diff_privateconst as m\n{}print(type(m.Reader.read).__name__)\n",
+            natively("(m.reads, m.writes, m.bumps, m.deletes, m.nested, m.defaulted)")
+        ),
+    );
+    assert_eq!(out, "True True True True True True\nmethod_descriptor");
+}
+
+/// where the module already has the name a `private` symbol would be bound under, the
+/// transpile binds it under the next one, `_LIMIT2`, and a compiled function reads that
+#[test]
+fn a_private_symbol_the_module_has_a_name_for_is_read_under_the_next_one() {
+    let Some(compiled) = agree_leaving(
+        "privatenext",
+        "\
+from typing import Any
+
+_LIMIT = 10
+private LIMIT: int = 3
+
+_Box = 'taken'
+
+private class Box:
+    pass
+
+def both() -> int:
+    return LIMIT * 100 + _LIMIT
+
+def rebinds(v: int) -> None:
+    global LIMIT
+    LIMIT = v
+
+def boxed(v: Any) -> Box:
+    return v
+",
+        &[
+            "m.both()",
+            "(m.rebinds(4), m.both(), m._LIMIT, m._LIMIT2)",
+            "(type(m.boxed(m._Box2())).__name__, m._Box)",
+            "_capture(m.boxed, 3)",
+        ],
+        &["Box"],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        &format!(
+            "import by_diff_privatenext as m\n{}",
+            natively("(m.both, m.rebinds, m.boxed)")
+        ),
+    );
+    assert_eq!(out, "True True True");
+}
+
+/// a name a frame binds itself shadows the module's `private` symbol of the same name, so it
+/// is read as the frame's own wherever it is, and the symbol is read where nothing shadows it
+#[test]
+fn a_name_shadowing_a_private_symbol_is_read_as_the_frame_s_own() {
+    let Some(compiled) = agree_in(
+        "privateshadow",
+        "\
+private LIMIT: int = 3
+
+def parameter(LIMIT: int) -> int:
+    return LIMIT + 1
+
+def local() -> int:
+    LIMIT = 7
+    return LIMIT
+
+def enclosing() -> int:
+    LIMIT = 5
+    def inner() -> int:
+        return LIMIT
+    return inner()
+
+def comprehension() -> list[int]:
+    return [LIMIT for LIMIT in range(3)]
+
+def nested_local() -> int:
+    def inner() -> int:
+        LIMIT = 40
+        return LIMIT
+    return inner() + LIMIT
+",
+        &[
+            "m.parameter(4)",
+            "m.local()",
+            "m.enclosing()",
+            "m.comprehension()",
+            "m.nested_local()",
+        ],
+        false,
+        by_irbuild::Language::BasedPython,
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        &format!(
+            "import by_diff_privateshadow as m\n{}",
+            natively("(m.parameter, m.local, m.enclosing, m.comprehension, m.nested_local)")
+        ),
+    );
+    assert_eq!(out, "True True True True True");
+}
+
+/// a check on a `private` class declared further down is made once the module has bound the
+/// class under the name its transpile decides, and the value passes unchecked before
+#[test]
+fn a_check_on_a_private_class_declared_further_down_is_made_once_it_is_bound() {
+    let Some(compiled) = agree_leaving(
+        "privateonce",
+        "\
+from typing import Any
+
+def unwrap(v: Any) -> Cut:
+    return v
+
+private class Cut:
+    pass
+",
+        &[
+            "type(m.unwrap(m._Cut())).__name__",
+            "_capture(m.unwrap, 3)",
+            "(lambda: (delattr(m, '_Cut'), m.unwrap(3))[1])()",
+        ],
+        &["Cut"],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        &format!(
+            "import by_diff_privateonce as m\n{}",
+            natively("(m.unwrap,)")
+        ),
+    );
+    assert_eq!(out, "True");
 }
 
 /// an element drawn by a loop is checked against a class declared further down only once the
@@ -38142,7 +38434,7 @@ frozen data class Point:
             "m.Child(1).tag",
             "m.Point(2).describe()",
         ],
-        true,
+        Left::Anything,
         by_irbuild::Language::BasedPython,
         Config::default(),
     ) else {

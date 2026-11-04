@@ -31,6 +31,7 @@
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_parameter, walk_stmt, walk_with_item};
 use ruff_python_ast::{self as ast, Expr, Parameter, PySourceType, Stmt, TypeParam, WithItem};
+use ruff_python_stdlib::builtins::is_python_builtin;
 use ruff_python_stdlib::identifiers::is_identifier;
 use ty_python_semantic::SemanticModel;
 use ty_python_semantic::reified::{reified_class_reads, reified_type_param_names};
@@ -38,12 +39,15 @@ use ty_python_semantic::types::ide_support::repeated_underscore_read_of;
 use ty_python_semantic::types::repeated_underscore::RepeatedUnderscoreRead;
 
 use crate::mapper::{Decline, Lowered};
+use crate::module_private::ModulePrivate;
 
 /// whether this function's body may be lowered at all
 pub(crate) fn gate_function(
     source_type: PySourceType,
     model: &SemanticModel<'_>,
+    private: &ModulePrivate<'_>,
     function: &ast::StmtFunctionDef,
+    decorated_at_init: bool,
 ) -> Lowered<()> {
     // a reified type parameter is a runtime value the *specialization step* supplies,
     // and the step is the `[int]` subscript on the function object. an emitted
@@ -66,64 +70,105 @@ pub(crate) fn gate_function(
             read.message()
         )));
     }
-    if let Some(name) = module_private_reference(model, function) {
-        return Err(Decline::new(format!(
-            "`{name}` is a module-level `private` symbol, which the module binds under a name \
-             of the transpiler's choosing rather than the one written here"
-        )));
+    if let Some(refused) = module_private_reference(model, private, function, decorated_at_init) {
+        return Err(Decline::new(refused));
     }
     let mut scanner = Scanner { found: None };
     scanner.walk_function(function);
     scanner.into_result()
 }
 
-/// the first name in `function` that reads, writes or deletes one of the module's `private`
-/// symbols, as the transpiler renames it: a name ty resolves to the module scope
+/// why `function` cannot reach one of the module's `private` symbols by the name the module
+/// binds it under ([`ModulePrivate::bound_as`]), where some name in it reads, writes or deletes
+/// one
 ///
-/// the lowering reaches a module-level name through the namespace by the name the source
-/// wrote, and the module binds a `private` one under another (`private class Kept` as
-/// `_Kept`), so looked up as written it is never there. an annotation is left out, since one
-/// is read through ty rather than looked up, and a soundness check spelling one says so itself
+/// the transpiler renames a reference ty resolves to the module scope and leaves every other
+/// one as written, and a frame reads a name it does not bind from the module namespace, which
+/// is the same answer wherever ty indexed the name. so a reference ty did not index is
+/// refused, and so are two the lowering would look up by the name the source wrote: one in
+/// the decorators module init applies, and one to a symbol shadowing a builtin, whose own
+/// lowering asks whether the module binds the builtin's name. an annotation is left out,
+/// since one is read through ty rather than looked up, and a soundness check spelling one
+/// asks for the name itself
 fn module_private_reference(
     model: &SemanticModel<'_>,
+    private: &ModulePrivate<'_>,
     function: &ast::StmtFunctionDef,
-) -> Option<ast::name::Name> {
+    decorated_at_init: bool,
+) -> Option<String> {
     struct References<'m, 'db> {
         model: &'m SemanticModel<'db>,
-        private: Vec<ast::name::Name>,
-        found: Option<ast::name::Name>,
+        private: &'m ModulePrivate<'m>,
+        minor: u8,
+        /// whether the name being visited is written in the function's own decorators
+        decorating: bool,
+        refused: Option<String>,
+    }
+    impl References<'_, '_> {
+        fn refusal(&self, name: &ast::ExprName) -> Option<String> {
+            let symbol = name.id.as_str();
+            if name.ctx.is_invalid() || name.range.is_empty() {
+                return Some(format!(
+                    "`{symbol}` names a module-level `private` symbol where the source does not \
+                     spell it, which the transpiler leaves as written"
+                ));
+            }
+            match self.model.resolves_to_module_scope(name) {
+                Some(false) => None,
+                None => Some(format!(
+                    "`{symbol}` names a module-level `private` symbol where ty does not say which \
+                     binding it reads"
+                )),
+                Some(true) if !self.private.decided() => Some(format!(
+                    "`{symbol}` is a module-level `private` symbol, and the module could not be \
+                     transpiled to say what name it binds it under"
+                )),
+                Some(true) if self.decorating => Some(format!(
+                    "`{symbol}` is a module-level `private` symbol, which module init would look \
+                     up as a decorator by the name the source declares"
+                )),
+                Some(true) if is_python_builtin(symbol, self.minor, false) => Some(format!(
+                    "`{symbol}` is a module-level `private` symbol shadowing the builtin, which \
+                     the lowering recognises by the name the source declares"
+                )),
+                Some(true) => None,
+            }
+        }
     }
     impl<'a> Visitor<'a> for References<'_, '_> {
         fn visit_annotation(&mut self, _expr: &'a Expr) {}
 
         fn visit_expr(&mut self, expr: &'a Expr) {
-            if self.found.is_none()
+            if self.refused.is_none()
                 && let Expr::Name(name) = expr
-                && !name.ctx.is_invalid()
-                && !name.range.is_empty()
-                && self.private.contains(&name.id)
-                && self.model.resolves_to_module_scope(name) == Some(true)
+                && self.private.declares(&name.id)
             {
-                self.found = Some(name.id.clone());
+                self.refused = self.refusal(name);
             }
             walk_expr(self, expr);
         }
     }
-    let private = model.private_module_symbols();
     if private.is_empty() {
         return None;
     }
     let mut references = References {
         model,
         private,
-        found: None,
+        minor: model.program_file().python_version(model.db()).minor,
+        decorating: true,
+        refused: None,
     };
-    for decorator in &function.decorator_list {
-        references.visit_decorator(decorator);
+    // a nested function's decorators are read by the frame its `def` stands in, which is
+    // asked about them itself
+    if decorated_at_init {
+        for decorator in &function.decorator_list {
+            references.visit_decorator(decorator);
+        }
     }
+    references.decorating = false;
     references.visit_parameters(&function.parameters);
     references.visit_body(&function.body);
-    references.found
+    references.refused
 }
 
 /// the first read of `_` in `function` that may read one of a parameter list's repeated

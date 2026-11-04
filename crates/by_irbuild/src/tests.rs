@@ -468,11 +468,10 @@ class Later: ...
 }
 
 #[test]
-fn a_soundness_check_on_a_private_class_declared_further_down_declines() {
-    // the module binds a `private` class under the name its lowering decides, so looked up
-    // under the name the source declares it is never bound and the check never made
-    let reason = decline_for(
-        "\
+fn a_soundness_check_on_a_private_class_declared_further_down_asks_for_the_name_the_module_binds() {
+    // the module binds a `private` class under the name its transpile decides, so the check
+    // is made once that name is bound, and against what it holds
+    let ir = ir("\
 from typing import Any
 
 def unwrap(v: Any) -> Cut:
@@ -480,18 +479,17 @@ def unwrap(v: Any) -> Cut:
 
 private class Cut:
     pass
-",
-        "unwrap",
-    );
-    assert!(reason.contains("`private` class"), "{reason}");
+");
+    assert!(ir.contains("once-bound [_Cut]"), "{ir}");
+    assert!(ir.contains("global _Cut"), "{ir}");
+    assert!(ir.contains("check sound"), "{ir}");
 }
 
 #[test]
-fn a_soundness_check_on_a_private_class_the_module_has_bound_declines() {
-    // bound above the function, so no once-bound question is asked, and the class is still
-    // bound under a name of the transpiler's choosing rather than the one the source declares
-    let reason = decline_for(
-        "\
+fn a_soundness_check_on_a_private_class_the_module_has_bound_reads_the_name_it_binds() {
+    // bound above the function, so no once-bound question is asked, and the class is read
+    // under the name the module binds it under rather than the one the source declares
+    let ir = ir("\
 from typing import Any
 
 private class Early:
@@ -499,16 +497,15 @@ private class Early:
 
 def now(v: Any) -> Early:
     return v
-",
-        "now",
-    );
-    assert!(reason.contains("`private` class"), "{reason}");
+");
+    assert!(ir.contains("global _Early"), "{ir}");
+    assert!(!ir.contains("global Early"), "{ir}");
 }
 
 #[test]
-fn a_function_reading_a_private_symbol_declines() {
-    // the lowering reads a module-level name through the namespace by the name the source
-    // wrote, which the module never binds a `private` symbol under
+fn a_function_reading_a_private_symbol_reads_the_name_the_module_binds() {
+    // the lowering reads a module-level name through the namespace, and the module binds a
+    // `private` symbol under the name its transpile decides, never the one the source wrote
     let source = "\
 private def helper() -> int:
     return 1
@@ -535,14 +532,137 @@ def nested() -> int:
 def writes() -> None:
     global LIMIT
     LIMIT = 4
+
+def deletes() -> None:
+    global LIMIT
+    del LIMIT
 ";
-    for name in ["calls", "reads", "builds", "nested", "writes"] {
-        let reason = decline_for(source, name);
+    let reasons = declines(source);
+    for name in ["calls", "reads", "builds", "nested", "writes", "deletes"] {
         assert!(
-            reason.contains("module-level `private` symbol"),
-            "{name}: {reason}"
+            !reasons.iter().any(|(declined, _)| declined == name),
+            "{name}: {reasons:?}"
         );
     }
+    let ir = ir(source);
+    for read in [
+        "pycall _helper(",
+        "pycall _Box(",
+        "= global _LIMIT\n",
+        "= global _LIMIT <- ",
+        "= del global _LIMIT",
+    ] {
+        assert!(ir.contains(read), "{read}: {ir}");
+    }
+    for unbound in ["pycall helper(", "pycall Box(", "global LIMIT"] {
+        assert!(!ir.contains(unbound), "{unbound}: {ir}");
+    }
+}
+
+#[test]
+fn a_private_symbol_the_module_has_a_name_for_reads_the_next_name() {
+    // `_LIMIT` is the module's own, so the transpile binds `private LIMIT` as `_LIMIT2`
+    let ir = ir("\
+_LIMIT = 10
+private LIMIT: int = 3
+
+def both() -> int:
+    return LIMIT * 100 + _LIMIT
+");
+    assert!(ir.contains("= global _LIMIT2\n"), "{ir}");
+    assert!(ir.contains("= global _LIMIT\n"), "{ir}");
+}
+
+#[test]
+fn a_private_symbol_shadowing_a_builtin_declines() {
+    // the lowering of `len` is recognised by the name the source wrote, and tests at runtime
+    // that the module does not bind that name, which it never does for a `private` one
+    let reason = decline_for(
+        "\
+from typing import Callable
+
+private len: Callable[[object], int] = lambda x: 42
+
+def measures(xs: list[int]) -> int:
+    return len(xs)
+",
+        "measures",
+    );
+    assert!(reason.contains("shadowing the builtin"), "{reason}");
+}
+
+#[test]
+fn a_private_decorator_module_init_applies_declines() {
+    // module init applies a decorator by the name the source wrote it under
+    let reason = decline_for(
+        "\
+from typing import Callable
+
+private def deco(f: Callable[[], int]) -> Callable[[], int]:
+    return f
+
+@deco
+def decorated() -> int:
+    return 5
+",
+        "decorated",
+    );
+    assert!(reason.contains("as a decorator"), "{reason}");
+}
+
+#[test]
+fn a_private_decorator_on_a_nested_function_reads_the_name_the_module_binds() {
+    // the frame the nested `def` stands in applies the decorator itself, reading it as any
+    // other name it does not bind
+    let source = "\
+from typing import Callable
+
+private def deco(f: Callable[[], int]) -> Callable[[], int]:
+    return f
+
+def outer() -> int:
+    @deco
+    def inner() -> int:
+        return 5
+    return inner()
+";
+    let reasons = declines(source);
+    assert!(
+        !reasons.iter().any(|(name, _)| name == "outer"),
+        "{reasons:?}"
+    );
+    let ir = ir(source);
+    assert!(ir.contains("pycall _deco("), "{ir}");
+}
+
+#[test]
+fn a_namespace_read_by_the_declared_name_of_a_private_symbol_declines() {
+    // every frame is meant to read a `private` symbol by the name the module binds it under.
+    // one that reaches the namespace by the name the source declares finds nothing there, so
+    // it declines rather than reading whatever the name holds instead
+    let source = "private LIMIT: int = 3\n";
+    with_source(source, |_, _, model, _| {
+        let private = crate::module_private::ModulePrivate::of(
+            model,
+            source,
+            model.program_file().python_version(model.db()),
+        );
+        let reading = |name: &str| {
+            let mut builder = FunctionBuilder::new("reads", RType::OBJECT);
+            let dest = builder.temp(RType::OBJECT);
+            builder.push(Op::LoadGlobal {
+                dest,
+                name: name.to_string(),
+            });
+            builder.terminate(Terminator::Return(Value::Register(dest)));
+            builder.finish()
+        };
+        let error = private
+            .verify(&reading("LIMIT"))
+            .expect_err("a read by the declared name must decline");
+        assert!(error.reason.contains("`LIMIT`"), "{error:?}");
+        assert!(private.verify(&reading("_LIMIT")).is_ok());
+    });
 }
 
 #[test]
