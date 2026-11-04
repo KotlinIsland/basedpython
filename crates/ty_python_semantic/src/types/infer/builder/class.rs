@@ -210,7 +210,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         for decorator in decorator_list {
             let decorator_ty = self.infer_decorator(decorator);
             // basedpython `enum class Foo` / `protocol Foo` / `sealed class Foo`
-            // parse to synthetic `enum_class` / `protocol_class` / `sealed` marker
+            // parse to synthetic `enum_def` / `protocol_class` / `sealed` marker
             // decorators (no `@` in the source). their effect is applied here (the
             // `sealed` flag) or in `explicit_bases` (the injected `Enum` /
             // `Protocol` base); the marker itself is not a runtime decorator, so
@@ -222,8 +222,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             if let ast::Expr::Name(name) = &decorator.expression
                 && matches!(
                     name.id.as_str(),
-                    "enum_class"
-                        | "protocol_class"
+                    "protocol_class"
                         | "sealed"
                         | "enum_def"
                         | "extension_def"

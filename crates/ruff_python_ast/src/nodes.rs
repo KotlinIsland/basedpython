@@ -186,8 +186,8 @@ impl StmtClassDef {
     }
 
     /// True when basedpython gives this class a base its header does not spell:
-    /// a based enum's `Enum`, a variant's enclosing enum, and the classes the
-    /// `enum_class` / `protocol_class` markers stand for.
+    /// a based enum's `Enum`, a variant's enclosing enum, and the `Protocol` the
+    /// `protocol_class` marker stands for.
     ///
     /// Anything keyed on "does this class have bases at all" has to account for
     /// them, or it reads an injected base as no base — which is how a based
@@ -195,7 +195,6 @@ impl StmtClassDef {
     pub fn has_injected_base(&self) -> bool {
         self.is_based_enum()
             || self.is_enum_variant()
-            || self.has_synthetic_marker("enum_class")
             || self.has_synthetic_marker("protocol_class")
     }
 

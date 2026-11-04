@@ -917,14 +917,11 @@ impl<'db> StaticClassLiteral<'db> {
                     })
                     .collect();
 
-            // basedpython `enum class Foo` and `protocol Foo` parse to a class with a
-            // synthetic decorator (`enum_class` / `protocol_class`). inject the matching
-            // base so ty treats the class as an Enum/Protocol subclass without needing the
-            // transpile step. `has_injected_base` lists every form this applies to and is
-            // what keeps `HAS_EXPLICIT_BASES` in step with it
-            if class_stmt.has_synthetic_marker("enum_class") {
-                bases.push(KnownClass::Enum.to_class_literal(db, env));
-            }
+            // basedpython `protocol Foo` parses to a class with a synthetic
+            // `protocol_class` decorator. inject the `Protocol` base so ty treats the class
+            // as a protocol without needing the transpile step. `has_injected_base` lists
+            // every form this applies to and is what keeps `HAS_EXPLICIT_BASES` in step
+            // with it
             if class_stmt.has_synthetic_marker("protocol_class") {
                 bases.push(Type::SpecialForm(crate::types::SpecialFormType::Protocol));
             }

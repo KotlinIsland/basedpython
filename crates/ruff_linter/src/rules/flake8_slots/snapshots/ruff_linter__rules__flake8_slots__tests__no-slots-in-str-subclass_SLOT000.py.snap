@@ -8,3 +8,12 @@ SLOT000 Subclasses of `str` should define `__slots__`
   |       ^^^
 2 |     pass
   |
+
+SLOT000 Subclasses of `str` should define `__slots__`
+  --> SLOT000.py:29:7
+   |
+28 | @enum_class
+29 | class Decorated(str):  # SLOT000
+   |       ^^^^^^^^^
+30 |     pass
+   |

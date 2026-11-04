@@ -19,3 +19,12 @@ class SubEnum(Enum):
 
 class Ok(str, SubEnum):  # Ok
     pass
+
+
+def enum_class(cls):
+    return cls
+
+
+@enum_class
+class Decorated(str):  # SLOT000
+    pass
