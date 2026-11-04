@@ -57,14 +57,13 @@ use ty_python_core::{
 
 use crate::dunder_all::dunder_all_names;
 use crate::place::{place_from_bindings, place_from_declarations};
-use crate::types::ProgramEnvironment;
 use crate::types::enums::is_enum_class;
 use crate::types::function::{FunctionDecorators, FunctionType};
 use crate::types::type_alias::TypeAliasType;
 use crate::types::{
-    ClassLiteral, KnownClass, KnownInstanceType, NominalInstanceType, Parameter, ParameterKind,
-    PropertyInstanceType, Signature, SpecialFormType, Type, TypeQualifiers, TypeVarVariance,
-    UnionType, binding_type,
+    AnonNamedTupleClass, ClassLiteral, KnownClass, KnownInstanceType, Parameter, ParameterKind,
+    ProgramEnvironment, PropertyInstanceType, Signature, SpecialFormType, Type, TypeQualifiers,
+    TypeVarVariance, UnionType, binding_type,
 };
 use crate::{Db, Program};
 
@@ -941,15 +940,13 @@ fn render_type<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db
     }
     match ty {
         Type::NominalInstance(instance) => {
-            let class_name = instance.class_name(db, env).as_str().to_owned();
             // anonymous named-tuple types: render structurally so two
             // identically-shaped anon NTs share a lockfile representation
             // and the synthesized hash-suffixed class name doesn't leak
-            if class_name.starts_with("_AnonNamedTuple_") {
-                if let Some(structural) = render_anon_named_tuple(db, env, instance) {
-                    return structural;
-                }
+            if let Some(anonymous) = AnonNamedTupleClass::of(db, env, ty) {
+                return render_anon_named_tuple(db, env, &anonymous);
             }
+            let class_name = instance.class_name(db, env).as_str().to_owned();
             let module = instance
                 .class_module_name(db, env)
                 .map(|m| format!("{}.", m.as_str()))
@@ -1042,56 +1039,28 @@ fn render_type<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db
 }
 
 /// Render the structural shape of an anonymous named-tuple instance as
-/// `(name: T, name: T, ...)`. Walks the class's body-scope declarations
-/// in source order to recover field names. Falls back to a `tuple[T, …]`
-/// shape if no named fields are visible (synthesised anon NTs from `.by`
-/// source may not expose body declarations to ty).
+/// `(name: T, T, ...)`: its fields in order, a positional one (which ty names
+/// `arg<i>`) without a label, as the type is written
 fn render_anon_named_tuple<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
-    instance: NominalInstanceType<'db>,
-) -> Option<String> {
-    let class_literal = instance.class(db, env).class_literal(db);
-    if let ClassLiteral::Static(static_class) = class_literal {
-        let body_scope = static_class.body_scope(db);
-        let table = place_table(db, body_scope);
-        let use_def = use_def_map(db, body_scope);
-        let mut fields: Vec<(String, String)> = Vec::new();
-        for (symbol_id, declarations, _bindings) in use_def.all_reachable_symbols() {
-            let symbol = table.symbol(symbol_id);
-            let name = symbol.name().as_str().to_owned();
-            if name.starts_with('_') {
-                continue;
-            }
-            let place_and_qualifiers =
-                place_from_declarations(db, env, declarations).ignore_conflicting_declarations();
-            let Some(decl_ty) = place_and_qualifiers.place.ignore_possibly_undefined() else {
-                continue;
-            };
-            fields.push((name, render_type(db, env, decl_ty)));
-        }
-        if !fields.is_empty() {
-            let body = fields
-                .iter()
-                .map(|(n, t)| format!("{n}: {t}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Some(format!("({body})"));
-        }
-    }
-    // fall back to tuple-spec elements when body declarations aren't
-    // available
-    let spec = instance.tuple_spec(db, env)?;
-    let elements: Vec<&Type<'db>> = spec.fixed_elements().collect();
-    if elements.is_empty() {
-        return None;
-    }
-    let body = elements
+    anonymous: &AnonNamedTupleClass<'db>,
+) -> String {
+    let fields = anonymous
+        .fields
         .iter()
-        .map(|t| render_type(db, env, **t))
+        .enumerate()
+        .map(|(i, (name, ty))| {
+            let ty = render_type(db, env, *ty);
+            if name.as_str() == format!("arg{i}") {
+                ty
+            } else {
+                format!("{name}: {ty}")
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
-    Some(format!("({body})"))
+    format!("({fields})")
 }
 
 /// the arguments a specialization of a class is written with, `[<args>]`, and nothing for any

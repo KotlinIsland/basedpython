@@ -654,3 +654,33 @@ fn refuses_a_lockfile_whose_python_it_cannot_read() -> anyhow::Result<()> {
     assert!(stderr.contains("--python-version"), "{stderr}");
     Ok(())
 }
+
+/// an anonymous named tuple is described by its fields, names included, so renaming one is
+/// a change to the api. a class of the module's own is described by its name, whatever it is
+/// called
+#[test]
+fn describes_an_anonymous_named_tuple_by_its_fields() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        (
+            "shapes.by",
+            "def point() -> (x: int, y: str):\n    return (1, \"a\")\n\n\
+             def mixed() -> (int, name: str):\n    return (1, name=\"a\")\n",
+        ),
+        (
+            "named.py",
+            "from typing import NamedTuple\n\n\
+             class _AnonNamedTuple_x(NamedTuple):\n    a: int\n\n\
+             def own() -> _AnonNamedTuple_x: ...\n",
+        ),
+    ])?;
+
+    let lockfile = stdout_of(api_lockfile_command(&case).arg("--stdout"))?;
+    for line in [
+        "shapes.point:d()->(x: builtins.int, y: builtins.str)\n",
+        "shapes.mixed:d()->(builtins.int, name: builtins.str)\n",
+        "named.own:d()->named._AnonNamedTuple_x\n",
+    ] {
+        assert!(lockfile.contains(line), "expected `{line}` in:\n{lockfile}");
+    }
+    Ok(())
+}
