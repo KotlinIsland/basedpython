@@ -122,8 +122,34 @@ is installed in the instance's dict word, which is what lets python's own attrib
 machinery put a stray name straight into it. a field read pays nothing for any of
 this; a field write pays one test of that word.
 
-one difference remains, and it is loud: `type(vars(o))` names the mapping rather than
-`dict`.
+one difference is loud: `type(vars(o))` names the mapping rather than `dict`.
+
+the other is that `o.__dict__ = d` copies `d` rather than installing it, because the
+layout is the storage. the copy is python's replacement in every other respect: the
+object lets go of everything it held, a mapping held from before goes on saying what
+the object held, the names stand in the order `d` holds them, and `d` is read as a dict,
+so none of a subclass's own methods run. what tells the two apart is `d` itself, held
+afterwards:
+
+```python
+d = {"k": 1}
+o.__dict__ = d
+o.__dict__ is d  # python: True; compiled: False
+d["k"] = 2
+o.k  # python: 2; compiled: 1
+o.n = 3
+"n" in d  # python: True; compiled: False
+```
+
+a subclass of `dict` is the same case: `type(o.__dict__)` names the mapping rather than
+the subclass, so its methods do not run for `o.__dict__[k] = v` where python's would.
+python's attribute access asks none of them, so `o.k` and `o.k = v` agree. installing `d`
+would mean the object's fields living in a mapping that anything can write to without
+the object seeing it, which is the cost the layout exists to avoid.
+
+an entry naming a field is a write of that field, so a value the field's declared type
+does not hold is refused with `TypeError`, as any write of the field refuses it, where
+python's replacement takes it. the object is then left as it was.
 
 `del o.__dict__` lets go of the dict as python's does: every attribute is gone, a read
 of a field raises `AttributeError` and a write sets it again.

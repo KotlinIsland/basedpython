@@ -10434,9 +10434,9 @@ failed:
     return NULL;
 }
 
-/* the object letting go of its dict, as `del obj.__dict__` has it do: every attribute is
- * gone, and the mapping the object answered `__dict__` with is handed back, detached, as an
- * ordinary dict saying what the object held
+/* the object letting go of its dict, as `del obj.__dict__` and `obj.__dict__ = d` both
+ * have it do: every attribute is gone, and the mapping the object answered `__dict__` with
+ * is handed back, detached, as an ordinary dict saying what the object held
  *
  * the mapping is detached before any field is deleted, so no delete reaches it, and a
  * holder of it goes on reading the state the object had. it holds every value the object
@@ -10480,46 +10480,86 @@ static PyObject *By_InstanceDictLetGo(PyObject *owner, const By_DictField *field
     return view;
 }
 
-/* `obj.__dict__ = mapping`, which python takes as replacing the whole of an object's
- * state — so every name the object has and the mapping does not is removed first. each is
- * removed from the mapping the object answers `__dict__` with, as `del obj.__dict__[name]`
- * removes it: python replaces the dict and runs no `__delattr__` and no descriptor, so a
- * property's deleter standing under one of the names does not run. python takes a dict and
- * nothing else, a subclass of one included. a NULL `mapping` is `del obj.__dict__` */
+/* put back the dict `By_InstanceDictLetGo` handed back, for a replacement that raised part
+ * way, so the assignment that raised leaves the object as it was rather than half replaced.
+ * python's replacement cannot fail once it holds a dict; this one refuses an entry naming a
+ * field whose declared type the value does not have, as any write of the field refuses it.
+ *
+ * the exception the replacement raised is the one that stands, so a failure here is reported
+ * unraisably rather than in its place */
+static void By_InstanceDictRestore(PyObject *owner, const By_DictField *fields, PyObject *old) {
+    PyObject **slot = By_InstanceDictSlot(owner);
+    PyObject *type, *value, *traceback;
+    PyObject *partial;
+    const By_DictField *field;
+    PyErr_Fetch(&type, &value, &traceback);
+    partial = By_InstanceDictLetGo(owner, fields);
+    if (partial == NULL || slot == NULL) {
+        if (partial == NULL) PyErr_WriteUnraisable(owner);
+        Py_XDECREF(partial);
+        PyErr_Restore(type, value, traceback);
+        return;
+    }
+    ((ByInstanceDictObject *)old)->owner = owner;
+    Py_XSETREF(*slot, By_NewRef(old));
+    for (field = fields; field->name != NULL; field++) {
+        PyObject *key;
+        PyObject *held;
+        if (field->set == NULL) continue;
+        key = PyUnicode_FromString(field->name);
+        held = key == NULL ? NULL : PyDict_GetItemWithError(old, key);
+        Py_XDECREF(key);
+        if (held == NULL) {
+            if (PyErr_Occurred()) PyErr_WriteUnraisable(owner);
+            continue;
+        }
+        Py_INCREF(held);
+        if (field->set(owner, held, NULL) < 0) PyErr_WriteUnraisable(owner);
+        Py_DECREF(held);
+    }
+    Py_DECREF(partial);
+    PyErr_Restore(type, value, traceback);
+}
+
+/* `obj.__dict__ = mapping`, and `del obj.__dict__` for a NULL `mapping`, which python takes
+ * as replacing the object's dict whole. python takes a dict and nothing else, a subclass of
+ * one included, and asks it nothing: it is read as a dict, so none of a subclass's own
+ * methods run, and each entry is written as a write into the object's `__dict__` writes it,
+ * so no `__setattr__` and no descriptor runs.
+ *
+ * the object lets go of its old dict first, and a mapping held from before goes on saying
+ * what the object held, as the dict python replaced does. the names stand in the order
+ * `mapping` holds them. what the object held is let go of only once the new state is
+ * written, because python lets go of the old dict only once the new one is in place, so a
+ * `__del__` that letting go runs finds the new state.
+ *
+ * `mapping` is copied rather than installed, because the layout is the storage: the
+ * object's `__dict__` is not `mapping` afterwards, so a write into `mapping` does not reach
+ * the object, and one through the object does not reach `mapping` */
 static inline int By_InstanceDictReplace(PyObject *owner, const By_DictField *fields,
                                          PyObject *value) {
+    PyObject **slot = By_InstanceDictSlot(owner);
+    PyObject *old;
     PyObject *view;
-    PyObject *keys;
-    Py_ssize_t index;
-    Py_ssize_t count;
-    int failed = 0;
-    if (value == NULL) {
-        PyObject *old = By_InstanceDictLetGo(owner, fields);
-        if (old == NULL) return -1;
-        Py_DECREF(old);
-        return 0;
-    }
-    if (!PyDict_Check(value)) {
+    int failed;
+    if (value != NULL && !PyDict_Check(value)) {
         PyErr_Format(PyExc_TypeError, "__dict__ must be set to a dictionary, not a '%.200s'",
                      Py_TYPE(value)->tp_name);
         return -1;
     }
+    /* `obj.__dict__ = obj.__dict__`, which python leaves as it stands */
+    if (value != NULL && slot != NULL && *slot == value) return 0;
+    old = By_InstanceDictLetGo(owner, fields);
+    if (old == NULL) return -1;
+    if (value == NULL) {
+        Py_DECREF(old);
+        return 0;
+    }
     view = By_InstanceDict(owner, fields);
-    if (view == NULL) return -1;
-    keys = PyDict_Keys(view);
-    if (keys == NULL) {
-        Py_DECREF(view);
-        return -1;
-    }
-    count = PyList_GET_SIZE(keys);
-    for (index = 0; index < count && !failed; index++) {
-        PyObject *key = PyList_GET_ITEM(keys, index);
-        int held = PySequence_Contains(value, key);
-        if (held < 0 || (held == 0 && By_InstanceDict_assign(view, key, NULL) < 0)) failed = 1;
-    }
-    Py_DECREF(keys);
-    if (!failed) failed = By_InstanceDictWriteAll((ByInstanceDictObject *)view, value) < 0;
-    Py_DECREF(view);
+    failed = view == NULL || By_InstanceDictWriteAll((ByInstanceDictObject *)view, value) < 0;
+    Py_XDECREF(view);
+    if (failed) By_InstanceDictRestore(owner, fields, old);
+    Py_DECREF(old);
     return failed ? -1 : 0;
 }
 

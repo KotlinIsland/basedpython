@@ -42409,6 +42409,83 @@ class Box:
     );
 }
 
+/// `obj.__dict__ = d` reads `d` as a dict, as python's installs it without asking it
+/// anything: a subclass's `__contains__`, `keys`, `items`, `__iter__` and `__getitem__` do
+/// not run. the attributes stand in the order `d` holds them, a mapping held from before goes
+/// on saying what the object held, and that is let go of only once the new state is in place.
+/// it used to ask `__contains__` of each name the object had, keep the old names first,
+/// rewrite the held mapping, and let go of each name before writing the next
+#[test]
+fn replacing_an_instance_dict_reads_it_as_a_dict() {
+    agree_python(
+        "dictreplaceread",
+        "\
+class Record:
+    def __init__(self, a: int, b: str) -> None:
+        self.a = a
+        self.b = b
+
+    def both(self) -> str:
+        return str(self.a) + self.b
+",
+        &[
+            "[(setattr(r, '__dict__', s), list(log), vars(r), r.a, r.k) for log in [[]] \
+              for s in [type('Sub', (dict,), { \
+                  '__contains__': lambda d, k: log.append('in') or dict.__contains__(d, k), \
+                  'keys': lambda d: log.append('keys') or dict.keys(d), \
+                  'items': lambda d: log.append('items') or dict.items(d), \
+                  '__iter__': lambda d: log.append('iter') or dict.__iter__(d), \
+                  '__getitem__': lambda d, k: log.append('get') or dict.__getitem__(d, k)})(k=2, a=5)] \
+              for r in [m.Record(1, 'x')]]",
+            "[(setattr(r, 'e', 0), setattr(r, '__dict__', {'k': 2, 'b': 'y', 'a': 7}), vars(r), \
+               r.both()) for r in [m.Record(1, 'x')]]",
+            "[(setattr(r, 'e', type('Fin', (), {'__del__': lambda self: seen.append(sorted(vars(r)))})()), \
+               setattr(r, '__dict__', {'k': 2}), seen) for r in [m.Record(1, 'x')] for seen in [[]]]",
+            "[(setattr(r, 'z', 1), setattr(r, '__dict__', r.__dict__), vars(r), r.both()) \
+              for r in [m.Record(1, 'x')]]",
+            "[(setattr(r, '__dict__', {'k': 1}), d is r.__dict__, dict(d), vars(r)) \
+              for r in [m.Record(1, 'x')] for d in [r.__dict__]]",
+        ],
+    );
+}
+
+/// a replacement that raises part way leaves the object as it was, its `__dict__` the same
+/// mapping saying the same thing. python's cannot raise once it holds a dict; the compiled one
+/// refuses an entry whose value a field's declared type does not hold, as any write of the
+/// field refuses it, so this asserts on the compiled leg alone
+#[test]
+fn a_replacement_of_an_instance_dict_that_raises_changes_nothing() {
+    let Some((_dir, answers)) = compiled_answers(
+        "dictreplacefails",
+        "\
+class Record:
+    def __init__(self, a: int, b: str) -> None:
+        self.a = a
+        self.b = b
+
+    def both(self) -> str:
+        return str(self.a) + self.b
+",
+        Options {
+            language: by_irbuild::Language::Python,
+            ..Options::default()
+        },
+        &[
+            "[(setattr(r, 'z', 1), repr(_capture(setattr, r, '__dict__', {'k': 2, 'b': 'y', 'a': 'no'})), \
+               vars(r), r.both(), d is r.__dict__) for r in [m.Record(1, 'x')] for d in [r.__dict__]]",
+        ],
+    ) else {
+        return;
+    };
+    assert_eq!(
+        answers,
+        [
+            "[(None, \"TypeError('type soundness violation: expected int, got str')\", \
+             {'a': 1, 'b': 'x', 'z': 1}, '1x', True)]"
+        ]
+    );
+}
+
 /// `del obj.__dict__` removes every attribute, as python's lets go of the instance's dict. a
 /// mapping held from before goes on saying what the object held, a read of a field raises
 /// and a write sets it again. it used to refuse with `cannot delete __dict__`
