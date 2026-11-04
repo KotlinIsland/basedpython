@@ -7408,6 +7408,263 @@ private class Cut:
     assert_eq!(out, "True");
 }
 
+/// module init builds a class on its bases out of the namespace the interpreted module
+/// bound, which holds a `private` base under the name its transpile decides. a base read by
+/// the name the source declares failed the whole import with a `NameError`
+#[test]
+fn a_class_on_a_private_base_is_built_on_the_name_the_module_binds() {
+    let Some(compiled) = agree_leaving(
+        "privatebase",
+        "\
+private class Base:
+    def hello(self) -> str:
+        return 'hi'
+
+private class Fault(Exception):
+    pass
+
+class Other:
+    pass
+
+class Derived(Base):
+    def twice(self) -> int:
+        return 2
+
+class Both(Base, Other):
+    def thrice(self) -> int:
+        return 3
+
+Alias = Base
+
+class Aliased(Alias):
+    def once(self) -> int:
+        return 1
+
+class Worse(Fault):
+    def code(self) -> int:
+        return 4
+",
+        &[
+            "(m.Derived().twice(), m.Derived().hello())",
+            "[c.__name__ for c in m.Derived.__mro__]",
+            "(m.Both().thrice(), [c.__name__ for c in m.Both.__mro__])",
+            "(m.Aliased().once(), isinstance(m.Aliased(), m._Base))",
+            "(m.Worse().code(), isinstance(m.Worse(), Exception))",
+        ],
+        &["Base", "Fault"],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        "import by_diff_privatebase as m\n\
+         print(*(type(f).__name__ for f in (m.Derived.twice, m.Both.thrice, m.Aliased.once, m.Worse.code)))\n",
+    );
+    assert_eq!(
+        out,
+        "method_descriptor method_descriptor method_descriptor method_descriptor"
+    );
+}
+
+/// a `private` class shadowing a builtin is bound under another name, and a class on it is
+/// built on that rather than on the builtin its source name still finds
+#[test]
+fn a_class_on_a_private_base_shadowing_a_builtin_is_built_on_the_private_one() {
+    let Some(compiled) = agree_leaving(
+        "privateshadowbase",
+        "\
+private class Exception(BaseException):
+    pass
+
+class Raised(Exception):
+    def code(self) -> int:
+        return 2
+",
+        &["(m.Raised().code(), [c.__name__ for c in m.Raised.__mro__])"],
+        &["Exception"],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        "import by_diff_privateshadowbase as m\nprint(type(m.Raised.code).__name__)\n",
+    );
+    assert_eq!(out, "method_descriptor");
+}
+
+/// a base, a class keyword and a decorator read off a `private` symbol through attributes
+/// are resolved from the name the module binds the symbol under
+#[test]
+fn a_class_header_reading_attributes_of_a_private_symbol_starts_from_the_name_the_module_binds() {
+    let Some(compiled) = agree_leaving(
+        "privatedotted",
+        "\
+import abc
+import typing
+
+private ab = abc
+private tp = typing
+
+@tp.final
+class Sealed(ab.ABC, metaclass=ab.ABCMeta):
+    def twice(self) -> int:
+        return 2
+",
+        &["(m.Sealed().twice(), getattr(m.Sealed, '__final__', None), type(m.Sealed).__name__)"],
+        &[],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        "import by_diff_privatedotted as m\nprint(type(m.Sealed.twice).__name__)\n",
+    );
+    assert_eq!(out, "method_descriptor");
+}
+
+/// a class keyword naming a `private` symbol, a metaclass or a value `__init_subclass__`
+/// takes, is read by module init under the name the module binds it under
+#[test]
+fn a_class_keyword_naming_a_private_symbol_reads_the_name_the_module_binds() {
+    let Some(compiled) = agree_leaving(
+        "privatekeyword",
+        "\
+from abc import ABCMeta
+
+private class Meta(type):
+    pass
+
+private Abstract = ABCMeta
+
+private LIMIT: int = 3
+
+if True:
+    class Counted:
+        def __init_subclass__(cls, n: int = 0) -> None:
+            setattr(cls, 'n', n)
+
+class Made(metaclass=Meta):
+    def one(self) -> int:
+        return 1
+
+class Abstracted(metaclass=Abstract):
+    def two(self) -> int:
+        return 2
+
+class Limited(Counted, n=LIMIT):
+    def three(self) -> int:
+        return 3
+",
+        &[
+            "(m.Made().one(), type(m.Made).__name__)",
+            "(m.Abstracted().two(), type(m.Abstracted).__name__)",
+            "(m.Limited().three(), getattr(m.Limited, 'n'))",
+        ],
+        &["Meta"],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        "import by_diff_privatekeyword as m\n\
+         print(*(type(f).__name__ for f in (m.Made.one, m.Abstracted.two, m.Limited.three)))\n",
+    );
+    assert_eq!(out, "method_descriptor method_descriptor method_descriptor");
+}
+
+/// module init applies a decorator the source wrote by looking it up in the namespace the
+/// interpreted module bound, which holds a `private` one under the name its transpile
+/// decides. the interpreted module's own application is taken out by that same name, so
+/// each runs once
+#[test]
+fn a_private_class_decorator_is_applied_under_the_name_the_module_binds() {
+    let Some(compiled) = agree_leaving(
+        "privateclassdecorator",
+        "\
+from typing import Any
+
+SEEN: list[str] = []
+
+private def tag(c: Any) -> Any:
+    SEEN.append(c.__name__)
+    setattr(c, 'tagged', True)
+    return c
+
+@tag
+class Tagged:
+    def get(self) -> int:
+        return 1
+",
+        &["(m.Tagged().get(), getattr(m.Tagged, 'tagged'), m.SEEN)"],
+        &["tag"],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        "import by_diff_privateclassdecorator as m\nprint(type(m.Tagged.get).__name__)\n",
+    );
+    assert_eq!(out, "method_descriptor");
+}
+
+/// as for a class, a `private` decorator of a module-level function is applied by module
+/// init under the name the module binds it under, and runs once
+#[test]
+fn a_private_function_decorator_is_applied_under_the_name_the_module_binds() {
+    let Some(compiled) = agree_leaving(
+        "privatefunctiondecorator",
+        "\
+from typing import Any
+
+SEEN: list[str] = []
+
+private def enrol(f: Any) -> Any:
+    SEEN.append(f.__name__)
+    return f
+
+@enrol
+def five() -> int:
+    return 5
+",
+        &["(m.five(), m.SEEN)"],
+        &["enrol"],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        &format!(
+            "import by_diff_privatefunctiondecorator as m\n{}",
+            natively("(m.five,)")
+        ),
+    );
+    assert_eq!(out, "True");
+}
+
 /// an element drawn by a loop is checked against a class declared further down only once the
 /// module has bound it, and passes unchecked before, even where the loop would hold it as an
 /// instance of the emitted class
