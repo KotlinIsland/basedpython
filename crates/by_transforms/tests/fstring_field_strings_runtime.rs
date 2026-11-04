@@ -179,7 +179,7 @@ print("ok")
 fn a_type_is_written_with_the_quote_its_f_string_leaves() {
     runs(
         r#"
-from typing import get_args
+from typing import cast, get_args
 
 class Pair[T = "x", R = int]:
     pass
@@ -187,11 +187,15 @@ class Pair[T = "x", R = int]:
 def folded() -> str:
     return f"{get_args(get_args(list['a' + 'b'])[0])}"
 
+def casted(v: str) -> str:
+    return f"{cast('a' + 'b', v)}"
+
 def defaulted() -> str:
     return f"{get_args(get_args(Pair[R=str])[0])}"
 
 assert folded() == "('ab',)", folded()
 assert defaulted() == "('x',)", defaulted()
+assert casted("ab") == "ab", casted("ab")
 assert f"{list[Later]()}" == "[]"
 
 class Later:

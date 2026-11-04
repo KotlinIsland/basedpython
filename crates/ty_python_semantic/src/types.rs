@@ -4343,6 +4343,16 @@ impl<'db> Type<'db> {
         }
     }
 
+    /// basedpython: the type a type expression written where a value is expected denotes. such
+    /// an expression, as `cast`'s first argument is, is inferred as the form of the type
+    #[must_use]
+    pub fn through_type_form(self, db: &'db dyn Db) -> Type<'db> {
+        match self {
+            Type::TypeForm(form) => form.type_argument(db),
+            other => other,
+        }
+    }
+
     /// basedpython: whether this is a `type def` — a type function, applied with
     /// `[]` in a type expression and evaluated by executing its body
     pub fn is_type_fn(self, db: &'db dyn Db) -> bool {

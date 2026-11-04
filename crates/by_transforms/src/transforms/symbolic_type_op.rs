@@ -428,6 +428,21 @@ mod tests {
         );
     }
 
+    /// `cast`'s first argument is a type expression too, which the checker infers as the form
+    /// of the type it names, and folds as one written anywhere else does
+    #[test]
+    fn a_cast_target_folds() {
+        let out = transpile(
+            "from typing import cast\ndef f(v: str):\n    return cast('a' + 'b', v), cast(1 + 1, v)\n",
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("return cast(Literal[\"ab\"], v), cast(Literal[2], v)"),
+            "{out}"
+        );
+    }
+
     #[test]
     fn a_fold_no_replacement_field_can_hold_is_refused() {
         let error = transpile(

@@ -1596,7 +1596,7 @@ impl TypeInfo for LoweringModel<'_> {
         expr: &Expr,
         min_version: ruff_python_ast::PythonVersion,
     ) -> Option<SynthesizedType> {
-        let ty = expr.inferred_type(self)?;
+        let ty = expr.inferred_type(self)?.through_type_form(self.db());
         // fold concrete types and explicit `Any` (e.g. `dynamic + 1`, which ty
         // resolves to `Any`), but not the `Unknown` / Todo dynamics an
         // *unsupported* operation (`A + B` between two classes) resolves to —

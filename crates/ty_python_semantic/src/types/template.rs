@@ -642,12 +642,7 @@ fn contains_from(
 /// folded to literal strings keeps that precision in the emitted python; a
 /// pattern that is still a pattern has no python spelling and widens to `str`
 pub fn finite_string_set<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<Vec<String>> {
-    let ty = match ty {
-        // a type written where a value is expected, as `cast`'s first argument is, is
-        // inferred as the form of that type
-        Type::TypeForm(form) => form.type_argument(db),
-        other => other,
-    };
+    let ty = ty.through_type_form(db);
     let arms: Vec<Type<'db>> = match ty {
         Type::Union(union) => union.elements(db).to_vec(),
         other => vec![other],
