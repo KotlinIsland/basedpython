@@ -12,10 +12,12 @@
 //! carried on the AST node and enforced by ty; python's own type-parameter
 //! grammar has no separators, so the surface bytes are deleted the same way
 //!
-//! use-site variance stripped upstream by [`use_site_variance::strip`]. when
+//! use-site variance stripped upstream by [`use_site_variance::blank`]. when
 //! [`generics`](super::generics) polyfills the type-params header into
 //! `Generic[_T]`, its wider replacement wins via `ast_driver`'s first-wins
 //! dedup and this pass's narrow deletion becomes a no-op for that stmt
+//!
+//! [`use_site_variance::blank`]: super::use_site_variance::blank
 
 use ruff_python_ast::helpers::consumed_keywords;
 use ruff_python_ast::visitor::{Visitor, walk_stmt};

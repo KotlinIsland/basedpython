@@ -209,7 +209,7 @@ impl<'ast> Visitor<'ast> for PackForwarding {
     }
 }
 
-/// The `*` of an unpack, which is what [`Unpack`] replaces.
+/// The `*` of an unpack, which is what `Unpack[…]` replaces.
 ///
 /// Only the star itself: the type after it can be parenthesized, `*((int, str) * n)`, and a
 /// range reaching to the start of that type would take the opening parenthesis with it, and

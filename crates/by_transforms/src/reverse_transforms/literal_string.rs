@@ -15,6 +15,8 @@
 //!
 //! once the last reference is rewritten, `from typing import LiteralString` is
 //! dead and [`prune_imports`](super::prune_imports) drops it.
+//!
+//! [`type_expr_walker`]: crate::transforms::type_expr_walker
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::visitor::Visitor;

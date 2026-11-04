@@ -6,8 +6,7 @@
 //! deletes the keyword and nothing else.
 //!
 //! The parser folds the keywords into `Parameter.range` without an AST field
-//! (mirroring the `let` init prefix), so
-//! [`parameter_modifiers`](ruff_python_ast::helpers::parameter_modifiers)
+//! (mirroring the `let` init prefix), so [`parameter_modifiers`]
 //! recovers them from the source span and yields the ranges to delete. Deleting
 //! is all this pass does; when another AST pass rewrites the `def` itself, the
 //! `def` is printed from the AST, where the keyword never was, and this edit

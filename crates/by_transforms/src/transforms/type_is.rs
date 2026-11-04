@@ -14,6 +14,9 @@
 //! pass claims the guard first, so the two never rewrite the same span. the
 //! walker hands every other pass the `T` in the guard's place, as the type it
 //! is, so `TypeIs[...]` passes it through with everything they lower inside it
+//!
+//! [`parametric_is`]: super::parametric_is
+//! [`type_expr_walker`]: crate::transforms::type_expr_walker
 
 use ruff_python_ast::helpers::{ReturnGuardForm, negated_narrowing_predicate, return_guards};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};

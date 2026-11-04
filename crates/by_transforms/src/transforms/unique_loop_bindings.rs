@@ -25,7 +25,7 @@
 //! ```
 //!
 //! a `def` is a statement and cannot be wrapped that way, so it gets a
-//! decorator instead: [`LOOP_BIND_RUNTIME`] rebuilds the function with fresh
+//! decorator instead: [`LOOP_BIND`](crate::runtime::LOOP_BIND) rebuilds the function with fresh
 //! cells for the captured names, carrying every other cell (outer locals, the
 //! implicit `__class__` of a zero-argument `super()`, a reified type parameter)
 //! across untouched. the decorator is inserted innermost, below any user

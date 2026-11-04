@@ -11,6 +11,8 @@
 //! traversal is delegated to [`type_expr_walker`], so the marker is
 //! recognised in every type position consistently with other type-position
 //! transforms
+//!
+//! [`type_expr_walker`]: crate::transforms::type_expr_walker
 
 use ruff_python_ast::helpers::{is_top_star_marker, top_star_marker_ranges_in_slice};
 use ruff_python_ast::{

@@ -118,6 +118,8 @@ pub(crate) struct CallableSyntax<'src> {
     /// pass's wide replacements require (`JustFloat`, `Literal`, …). the
     /// sibling per-leaf passes' own edits are dropped inside our wide edit, so
     /// we re-request the imports here to keep the lowered names defined
+    ///
+    /// [`lower_leaf`]: CallableSyntax::lower_leaf
     extra_imports: Vec<String>,
     /// source ranges another transform has already resolved to a name — an
     /// inline `protocol(...)` hoisted to a synthesized class. consulted before

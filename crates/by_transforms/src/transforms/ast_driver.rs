@@ -9,8 +9,7 @@
 //!
 //! Capabilities a pass may use:
 //!
-//! - mutate any expression / statement in place via the
-//!   [`Transformer`](ruff_python_ast::visitor::transformer::Transformer)
+//! - mutate any expression / statement in place via the [`Transformer`]
 //!   protocol
 //! - declare hoisted statements (new top-level lines that must precede a
 //!   particular original statement — e.g. anon-NT class synthesis)
@@ -65,6 +64,8 @@ use crate::type_info::TypeInfo;
 /// in-memory db; `Project` borrows the caller's project db (cross-module
 /// imports resolve). Either way the parse + [`SemanticModel`] the passes use
 /// come from this one db, preserving `inferred_type` node-identity lookups.
+///
+/// [`SemanticModel`]: ty_python_semantic::SemanticModel
 enum SemDb<'p> {
     Project(&'p dyn ty_python_semantic::Db, ruff_db::files::File),
     Local(ty_project::TestDb, ruff_db::files::File),
@@ -473,6 +474,8 @@ pub(crate) trait AstPass {
 /// module + [`SemanticModel`]. Operates strictly via [`PassContext`]
 /// `text_edits` / `required_imports`; the input AST is shared & immutable
 /// because `inferred_type` queries bind to its exact node identities
+///
+/// [`SemanticModel`]: ty_python_semantic::SemanticModel
 pub(crate) trait TypeAwarePass {
     fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext);
 

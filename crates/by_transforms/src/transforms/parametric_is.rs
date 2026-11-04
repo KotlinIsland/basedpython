@@ -13,7 +13,7 @@
 //!   `x: T` is `list[int]` → `T == list[int]`; `x: list[T]` is `list[int]`
 //!   → `T == int`
 //! - the value is undecidable statically (a mixed union, a dynamic value) →
-//!   probe at runtime. the probe ([`PARAMETRIC_IS_RUNTIME`]) unwinds the value:
+//!   probe at runtime. the probe ([`PARAMETRIC_IS`]) unwinds the value:
 //!   its reified `__orig_class__` (stamped by `A[int](…)`) and every generic
 //!   base declared across `type(value).__mro__` (`__orig_bases__`). a concrete
 //!   subclass that fixes the arguments is checkable this way even against a
@@ -25,7 +25,7 @@
 //!   runtime element
 //! - the value is undecidable and the target is a *protocol* → its members are
 //!   checked structurally against the value's reified annotations
-//!   ([`PROTOCOL_IS_RUNTIME`]): a data member against the value's class
+//!   ([`PROTOCOL_IS`]): a data member against the value's class
 //!   annotation, a method member against the value method's parameter and
 //!   return annotations. only a protocol with a member whose specialized type
 //!   has no runtime spelling stays an error (`erased-type-check`)
@@ -47,6 +47,9 @@
 //! [`ProbeStrictness`]: an `is`-test must *earn* a `True` (it narrows) while a
 //! cast is an assertion that only holds the value to arguments the runtime can
 //! actually see
+//!
+//! [`PARAMETRIC_IS`]: crate::runtime::PARAMETRIC_IS
+//! [`PROTOCOL_IS`]: crate::runtime::PROTOCOL_IS
 
 use std::collections::BTreeSet;
 

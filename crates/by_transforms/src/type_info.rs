@@ -46,8 +46,7 @@ pub(crate) enum AbsentTest {
 }
 
 /// How a callable arrow's bare `**X` lowers to python. Mirrors ty's
-/// [`UnpackedKwargs`](ty_python_semantic::types::UnpackedKwargs) with the member types
-/// already rendered as source text.
+/// [`UnpackedKwargs`] with the member types already rendered as source text.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum UnpackedKwargsLowering {
     /// `Callable[X, R]` — the pack is the whole parameter list. Also the reading for a name
@@ -353,9 +352,8 @@ pub(crate) trait TypeInfo {
     /// typing constructs that spells a type through a call — `NewType("D", int)`,
     /// `TypeVar("T", bound=int)`, the functional `NamedTuple` and `TypedDict`
     ///
-    /// the type checker decides this, from the same
-    /// [`CallTypeForm`](ty_python_semantic::types::call_type_forms::CallTypeForm) it uses
-    /// to check those arguments as types. a form ty checks as a type and the transpiler
+    /// the type checker decides this, from the same [`CallTypeForm`] it uses to check
+    /// those arguments as types. a form ty checks as a type and the transpiler
     /// leaves alone is a silent miscompilation: the surface syntax survives into the
     /// output as ordinary python, where `A & B` is a runtime `__and__` call and
     /// `A and B or C` evaluates to `C`

@@ -5,8 +5,7 @@
 //!   `@generic_class  # basedpython: reified\nclass A[T]: …` → `class A[T]: …`
 //!
 //! the forward transforms tag the decorator line they synthesize with the
-//! [`REIFIED_MARKER`](crate::transforms::reified_generic::REIFIED_MARKER)
-//! comment — provenance that this decorator came from reification, not from a
+//! [`REIFIED_MARKER`] comment — provenance that this decorator came from reification, not from a
 //! user's own. only a `@generic` / `@generic_class` carrying that marker is
 //! unwrapped; a hand-written one (no marker) is left untouched. a marked class
 //! also drops the `T = _type_argument(self, "T")` bindings the forward

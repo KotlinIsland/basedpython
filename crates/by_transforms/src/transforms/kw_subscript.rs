@@ -75,6 +75,8 @@ fn getitem_call(sub: &ExprSubscript) -> Vec<Piece<'_>> {
 
 /// whether the subscript carries a keyword field (`x[a=1]`) — the parser
 /// spells one as a named expression whose target is [`ExprContext::Invalid`]
+///
+/// [`ExprContext::Invalid`]: ruff_python_ast::ExprContext::Invalid
 fn is_keyword_field(element: &Expr) -> bool {
     matches!(element, Expr::Named(n) if n.label().is_some())
 }

@@ -12,6 +12,8 @@
 //! every recognised type position (annotations, returns, type-alias RHS,
 //! type-param bound/default, class bases, value-position type applications,
 //! `cast` / `Annotated` first arg, `Callable[[P], R]`) is covered
+//!
+//! [`type_expr_walker`]: crate::transforms::type_expr_walker
 
 use ruff_python_ast::{Expr, Stmt};
 

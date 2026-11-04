@@ -27,10 +27,10 @@
 //! *grapheme clusters*, not code points, so they can't just be `len(s)` /
 //! `s[0]`: the US flag `"\U0001F1FA\U0001F1F8"` is one grapheme but two code
 //! points, and a ZWJ emoji like `"🤦🏼‍♂️"` is one grapheme but five. the injected
-//! [`GRAPHEME_HELPER`] splits a string into grapheme clusters via the `regex`
-//! module's `\X`, which is a runtime dependency of the grapheme surface (a
-//! missing `regex` raises an actionable error, never a silently wrong
-//! code-point count).
+//! [`GRAPHEMES`](crate::runtime::GRAPHEMES) helper splits a string into grapheme
+//! clusters via the `regex` module's `\X`, which is a runtime dependency of
+//! the grapheme surface (a missing `regex` raises an actionable error, never a
+//! silently wrong code-point count).
 //!
 //! the rewrites are type-gated: they fire only when the receiver is a string
 //! (`str`, `Character`, `LiteralString`, a literal, or a `str` subclass), so
@@ -67,8 +67,9 @@ struct GraphemeString<'src> {
     /// attribute nodes that are the direct callee of a call — the grapheme
     /// properties are not callable there, so they pass through untouched
     callee_attrs: HashSet<TextRange>,
-    /// set when a grapheme-based lowering fired, so [`GRAPHEME_HELPER`] is
-    /// injected into the preamble
+    /// set when a grapheme-based lowering fired, so the
+    /// [`GRAPHEMES`](crate::runtime::GRAPHEMES) helper is injected into the
+    /// preamble
     needs_grapheme_helper: bool,
     /// set when a `Character`-producing accessor (`first` / `last` /
     /// `character_at` / `characters`) fired, so the concrete `Character` class

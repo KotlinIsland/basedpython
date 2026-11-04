@@ -8,6 +8,8 @@
 //! `Any | None`, `Callable[[Any], Any]`, `Annotated[Any, meta]` first arg) is
 //! delegated to [`type_expr_walker`], so metadata and `Literal[…]` slices are
 //! never touched.
+//!
+//! [`type_expr_walker`]: crate::transforms::type_expr_walker
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::visitor::Visitor;

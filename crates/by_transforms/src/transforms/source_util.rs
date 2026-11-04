@@ -732,7 +732,7 @@ fn is_docstring(stmt: &Stmt) -> bool {
 /// included — that is, whether the source wrote a body at all.
 ///
 /// [`init_method`] hangs the body it generates off this, and it is what
-/// [`is_bodyless_init_shorthand`](super::mutable_defaults::is_bodyless_init_shorthand)
+/// `is_bodyless_init_shorthand` in [`mutable_defaults`](super::mutable_defaults)
 /// means by bodyless. A docstring *is* a body: generating another one around it
 /// would leave two.
 ///

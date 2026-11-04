@@ -17,6 +17,8 @@
 //! bound/default, class bases, value-position type applications, `cast` first
 //! arg, `Annotated` first arg, `Callable[[P], R]` param + return) gets
 //! rewritten consistently with other type-position transforms
+//!
+//! [`type_expr_walker`]: crate::transforms::type_expr_walker
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprName, Stmt};

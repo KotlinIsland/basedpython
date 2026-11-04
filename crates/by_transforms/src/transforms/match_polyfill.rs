@@ -32,7 +32,7 @@
 //! A case's pattern becomes one boolean expression over the subject, with
 //! captures bound by assignment expressions along the way — which is why the
 //! lowering itself needs python 3.8. Structure that python cannot ask for in an
-//! expression is asked of the small helper functions in [`preamble`]: whether a
+//! expression is asked of the small [`runtime`](crate::runtime) helper functions: whether a
 //! value counts as a sequence or a mapping, what a class's `__match_args__`
 //! names, and how a missing attribute or key reports itself. Those helpers
 //! answer "no match" with the `_by_match_miss` sentinel, never with an
@@ -46,9 +46,8 @@
 //!
 //! A temporary is left bound after the statement — python has no expression
 //! that unbinds a name, and a `del` statement would cost a line the line map
-//! cannot spare. The names are dunders (see
-//! [`temporary_name`](super::source_util::temporary_name)) so that a `match` in
-//! a class body leaves nothing `enum` or `dataclass` would read as a member.
+//! cannot spare. The names are dunders (see [`temporary_name`]) so that a
+//! `match` in a class body leaves nothing `enum` or `dataclass` would read as a member.
 //!
 //! A comment written *inside* a multi-line pattern is dropped, since the
 //! pattern's own text is replaced by the test compiled from it. Comments

@@ -9,7 +9,7 @@
 //! annotated parameter is filled either positionally or by `--name`, and the
 //! guard hands the parsed values to `main`. the parsing itself lives in the
 //! `_by_main_args` runtime helper, which is handed a spec derived from the
-//! signature — see [`MAIN_ARGS_RUNTIME`]
+//! signature — see [`MAIN_ARGS`](crate::runtime::MAIN_ARGS)
 //!
 //! the guard is suppressed when the module already invokes `main` itself — an
 //! existing `__main__` guard or a bare top-level `main()` call — so the entry

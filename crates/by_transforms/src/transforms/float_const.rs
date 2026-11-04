@@ -12,6 +12,8 @@
 //! transforms. the walker visits the `float.inf` attribute node and the
 //! `-float.inf` unary node directly (it does not descend into `-`), so both
 //! shapes are matched here
+//!
+//! [`type_expr_walker`]: crate::transforms::type_expr_walker
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, Stmt, UnaryOp};

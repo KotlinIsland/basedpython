@@ -33,7 +33,8 @@
 //! so a basedpython construct written there is not lowered. When the un-lowered
 //! form is invalid python the final syntax check catches it; when it is valid
 //! python meaning something else (`super.a` stays `super.a`) nothing would, so
-//! [`PropertiesPass::reject_discarded_edits`] reports it instead.
+//! the driver reports the edit it left out instead, unless the lowering is one
+//! this pass writes itself ([`TypeAwarePass::subsumes`]).
 //!
 //! A backing field's initialiser is emitted into `__init__` (synthesized when the
 //! class has none) so each instance gets its own storage — a class-body

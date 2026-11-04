@@ -28,6 +28,8 @@
 //! the driver also emits each blanked range as a deletion edit. Those apply
 //! wherever no wider edit claims the region, which is the common case; inside
 //! a wider *plain* text edit the padding survives, harmlessly.
+//!
+//! [`Generator`]: ruff_python_codegen::Generator
 
 use ruff_python_ast::PySourceType;
 use ruff_python_ast::helpers::{type_modifier_marker, use_site_variance_marker};

@@ -3,16 +3,14 @@
 //! A name that ty resolved against its expected type rather than through an
 //! ordinary lookup has no runtime binding, so it is qualified with the enum it
 //! was found on: `Red` → `Color.Red`. ty answers which names those are and what
-//! the qualifier is (see [`context_sensitive`]), so the checker and this pass
-//! never disagree about what a bare name means.
+//! the qualifier is (see `ty_python_semantic`'s `types::context_sensitive`), so
+//! the checker and this pass never disagree about what a bare name means.
 //!
 //! Unlike every other type-aware pass, this one runs *before* the enum lowering
 //! rewrites `enum class` to python. That is what keeps the two halves on one
 //! answer: the source ty resolves here is the same source it checks, and the
 //! qualified form the pass emits is exactly how the enum lowering spells its
 //! members at runtime.
-//!
-//! [`context_sensitive`]: ty_python_semantic::types::context_sensitive
 
 use std::borrow::Cow;
 
