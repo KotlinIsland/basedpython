@@ -11802,9 +11802,11 @@ struct ModuleUnwind<'a> {
 /// metaclass, which hands the definition back where the interpreter cannot lay the bases
 /// out as one — a `dict` beside a class of ours, from 3.12. only the import can know: the
 /// bases are whatever their names hold by then, and whether two of them can be laid out as
-/// one is the interpreter's own rule. nothing has been decorated or adopted yet, so every
-/// name installed so far is given back its interpreted definition and the module is left
-/// as the interpreted one
+/// one is the interpreter's own rule. a class on a base of ours alone is handed it back too,
+/// wherever the construction is — a metaclass that raises, or a base's `__init_subclass__`
+/// the module body already ran for the definition. nothing has been decorated or adopted
+/// yet, so every name installed so far is given back its interpreted definition and the
+/// module is left as the interpreted one
 fn standing_down_over_an_orphaned_base(
     module: &ModuleIr,
     class: &ClassIr,
@@ -12615,18 +12617,7 @@ fn emit_module_init(module: &ModuleIr) -> String {
             String::new()
         } else if !heap_type(class) {
             static_type_ready(class, &type_name)
-        } else if let Some(base) =
-            class
-                .base
-                .as_ref()
-                .and_then(ClassBase::in_module)
-                .and_then(|base| {
-                    module
-                        .classes
-                        .iter()
-                        .find(|candidate| candidate.name == base)
-                })
-        {
+        } else if let Some(base) = in_module_base(module, class) {
             // the base is built first — a class is declared before anything that
             // extends it, and the module keeps that order. what the base *became* is
             // still a runtime answer: one that fell back to its interpreted definition
@@ -12707,7 +12698,10 @@ fn emit_module_init(module: &ModuleIr) -> String {
         // before anything has been decorated or adopted, which is what lets the whole
         // module still stand down
         if let Some(slot) = slot
-            && stands_on_an_emitted_base(module, class)
+            && (stands_on_an_emitted_base(module, class)
+                || (!built_ahead(module, class)
+                    && heap_type(class)
+                    && in_module_base(module, class).is_some()))
         {
             installed.push_str(&standing_down_over_an_orphaned_base(
                 module,
