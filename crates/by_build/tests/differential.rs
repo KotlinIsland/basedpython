@@ -42358,6 +42358,27 @@ class Box:
     );
 }
 
+/// `obj.__dict__ = ...` takes a dict, a subclass of one included, and refuses any other
+/// mapping before it touches the object, as python's does
+#[test]
+fn replacing_an_instance_dict_takes_only_a_dict() {
+    agree_python(
+        "dictreplacekind",
+        "\
+class Record:
+    def __init__(self, a: int) -> None:
+        self.a = a
+",
+        &[
+            "[(repr(_capture(setattr, r, '__dict__', __import__('types').MappingProxyType({'k': 2}))), \
+               vars(r)) for r in [m.Record(1)]]",
+            "[(repr(_capture(setattr, r, '__dict__', 3)), vars(r)) for r in [m.Record(1)]]",
+            "[(setattr(r, '__dict__', type('Sub', (dict,), {})(k=2)), vars(r), hasattr(r, 'a')) \
+              for r in [m.Record(1)]]",
+        ],
+    );
+}
+
 /// `obj.__dict__ = {...}` removes what the new mapping does not hold from the dict alone,
 /// as python's replaces the dict: an entry standing under the name of a property is removed
 /// without the property's deleter running

@@ -10438,7 +10438,8 @@ failed:
  * state — so every name the object has and the mapping does not is removed first. each is
  * removed from the mapping the object answers `__dict__` with, as `del obj.__dict__[name]`
  * removes it: python replaces the dict and runs no `__delattr__` and no descriptor, so a
- * property's deleter standing under one of the names does not run */
+ * property's deleter standing under one of the names does not run. python takes a dict and
+ * nothing else, a subclass of one included */
 static inline int By_InstanceDictReplace(PyObject *owner, const By_DictField *fields,
                                          PyObject *value) {
     PyObject *view;
@@ -10451,8 +10452,8 @@ static inline int By_InstanceDictReplace(PyObject *owner, const By_DictField *fi
                      Py_TYPE(owner)->tp_name);
         return -1;
     }
-    if (!PyMapping_Check(value)) {
-        PyErr_Format(PyExc_TypeError, "__dict__ must be set to a mapping, not '%s'",
+    if (!PyDict_Check(value)) {
+        PyErr_Format(PyExc_TypeError, "__dict__ must be set to a dictionary, not a '%.200s'",
                      Py_TYPE(value)->tp_name);
         return -1;
     }
