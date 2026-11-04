@@ -760,6 +760,19 @@ mod tests {
         assert!(out.contains("def _soundness_check"), "got:\n{out}");
     }
 
+    /// a literal type the source wrote is checked against its class, as an inferred literal
+    /// promoted to it is: the check is shallow, and membership is `cast!`'s
+    #[test]
+    fn a_written_literal_type_is_checked_against_its_class() {
+        let out = check(
+            "from typing import cast\ndef f(v: object):\n    return cast(1 | 2, v), cast(f\"a{1 | 2}\", v)\n",
+        );
+        assert!(
+            out.contains("return _soundness_check(cast(Literal[1, 2], v), int), _soundness_check(cast(Literal[\"a1\", \"a2\"], v), str)"),
+            "got:\n{out}"
+        );
+    }
+
     #[test]
     fn field_specifier_assignment_not_checked() {
         // a field-specifier RHS (`dataclasses.field()`, `pydantic.Field()`) is

@@ -95,12 +95,13 @@ inferred type. the check is deliberately shallow — `list[str]` validates as
 `list`; the element claim is validated at its own projection sites, not by
 walking the whole container:
 
-| inferred type | check target        |
-| ------------- | ------------------- |
-| `str`         | `str`               |
-| `int \| None` | `(int, type(None))` |
-| `list[str]`   | `list`              |
-| a user class  | the class name      |
+| inferred type   | check target        |
+| --------------- | ------------------- |
+| `str`           | `str`               |
+| `int \| None`   | `(int, type(None))` |
+| `list[str]`     | `list`              |
+| `Literal[1, 2]` | `int`               |
+| a user class    | the class name      |
 
 no check is emitted when there is no faithful shallow runtime test —
 protocols, callables, unsolved type parameters, and `object` (which every

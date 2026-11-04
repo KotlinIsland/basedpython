@@ -514,6 +514,11 @@ fn target<'db>(
         Type::GenericAlias(_) | Type::SubclassOf(_) => Some(CheckTarget::ClassValue),
         Type::TypeIs(_) | Type::TypeGuard(_) => builtin_target(db, file, "bool"),
         Type::TypeAlias(alias) => target(db, env, file, alias.value_type(db), depth + 1),
+        // a literal the source declared (`cast(1 | 2, v)`, `-> 1`) is kept exact by promotion,
+        // and is checked against its class as an inferred one is
+        Type::LiteralValue(literal) => {
+            target(db, env, file, literal.fallback_instance(db, env), depth + 1)
+        }
         _ => None,
     }
 }
