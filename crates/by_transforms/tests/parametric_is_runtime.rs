@@ -1386,7 +1386,10 @@ fn a_reified_cell_makes_a_cast_exact() {
 
 #[test]
 fn every_target_kind_checks_correctly_at_runtime() {
-    let Some(python) = common::python(PythonVersion::PY39) else {
+    // an `override` is `typing_extensions`' before 3.12
+    let Some(python) =
+        common::python_with_typing_extensions_below(PythonVersion::PY39, PythonVersion::PY312)
+    else {
         return;
     };
     run_program(&python, TARGETS_PROGRAM);
@@ -1394,7 +1397,10 @@ fn every_target_kind_checks_correctly_at_runtime() {
 
 #[test]
 fn type_param_defaults_resolve_at_runtime() {
-    let Some(python) = common::python(PythonVersion::PY39) else {
+    // the `TypeVar` a default needs is `typing_extensions`' before 3.13
+    let Some(python) =
+        common::python_with_typing_extensions_below(PythonVersion::PY39, PythonVersion::PY313)
+    else {
         return;
     };
     run_program(&python, DEFAULTS_PROGRAM);

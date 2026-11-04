@@ -32,6 +32,10 @@ pub(crate) fn python(at_least: PythonVersion) -> Option<Interpreter> {
 /// a test transpiles for the interpreter it runs on rather than for a fixed version, so a run
 /// pinned to an older python executes the lowerings that python gets. `at_least` is the oldest
 /// version the test's program can be written for at all
+#[expect(
+    clippy::print_stderr,
+    reason = "a test that runs on another interpreter than the pinned one says why"
+)]
 pub(crate) fn python_with(
     at_least: PythonVersion,
     probe_source: &str,
@@ -39,15 +43,39 @@ pub(crate) fn python_with(
 ) -> Option<Interpreter> {
     let ambient = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let interpreter = match probe(ambient) {
-        Some((interpreter, _))
-            if interpreter.version >= at_least && interpreter.runs(probe_source) =>
-        {
-            interpreter
+        Some((interpreter, _)) if interpreter.version >= at_least => {
+            if interpreter.runs(probe_source) {
+                interpreter
+            } else {
+                eprintln!("not running on {interpreter}: the test needs an interpreter {needs}");
+                oldest(at_least, probe_source, needs)?
+            }
         }
         _ => oldest(at_least, probe_source, needs)?,
     };
     interpreters::ran(&interpreter, interpreter.version);
     Some(interpreter)
+}
+
+/// [`python_with`] for a test whose program, transpiled for a python older than `below`,
+/// imports `typing_extensions`
+#[allow(
+    dead_code,
+    reason = "each test binary compiles this module, and most need nothing of their interpreter \
+              but a version"
+)]
+pub(crate) fn python_with_typing_extensions_below(
+    at_least: PythonVersion,
+    below: PythonVersion,
+) -> Option<Interpreter> {
+    python_with(
+        at_least,
+        &format!(
+            "import sys\nif sys.version_info < ({}, {}): import typing_extensions",
+            below.major, below.minor
+        ),
+        &format!("with `typing_extensions` before {below}"),
+    )
 }
 
 /// `command`, an interpreter, run on `source` as `python -c` would run it. windows limits a

@@ -5,9 +5,9 @@
 //! to the same value. Asserting on the lowered *text* cannot see that: a default written in
 //! the wrong place still parses, and a call binding the wrong value still runs.
 //!
-//! No third-party packages are needed, so the program is transpiled for whichever
-//! interpreter runs it; if none is found the test skips, and says so, rather than
-//! fails.
+//! Each program is transpiled for whichever interpreter runs it. An `override` is
+//! `typing_extensions`' before 3.12, so a program declaring one needs the package on an older
+//! interpreter; if none is found the test skips, and says so, rather than fails.
 
 use std::process::Command;
 
@@ -15,7 +15,7 @@ use by_transforms::{Config, PythonVersion, transpile};
 
 mod common;
 mod interpreters;
-use common::python;
+use common::{python, python_with_typing_extensions_below};
 use interpreters::Interpreter;
 
 /// each shape a default can be declared in, taken by an override that declares none
@@ -122,7 +122,9 @@ fn run(python: &Interpreter, program: &str) {
 
 #[test]
 fn an_override_is_callable_without_the_argument_the_base_defaulted() {
-    let Some(python) = python(PythonVersion::PY39) else {
+    let Some(python) =
+        python_with_typing_extensions_below(PythonVersion::PY39, PythonVersion::PY312)
+    else {
         return;
     };
     run(&python, INHERITED);
@@ -130,7 +132,9 @@ fn an_override_is_callable_without_the_argument_the_base_defaulted() {
 
 #[test]
 fn a_default_reaches_every_override_down_the_chain() {
-    let Some(python) = python(PythonVersion::PY39) else {
+    let Some(python) =
+        python_with_typing_extensions_below(PythonVersion::PY39, PythonVersion::PY312)
+    else {
         return;
     };
     run(&python, CHAIN);
@@ -138,7 +142,9 @@ fn a_default_reaches_every_override_down_the_chain() {
 
 #[test]
 fn a_parameter_after_an_inherited_default_still_binds() {
-    let Some(python) = python(PythonVersion::PY39) else {
+    let Some(python) =
+        python_with_typing_extensions_below(PythonVersion::PY39, PythonVersion::PY312)
+    else {
         return;
     };
     run(&python, RELAXED_ORDER);

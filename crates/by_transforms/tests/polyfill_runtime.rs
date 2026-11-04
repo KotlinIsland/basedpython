@@ -519,6 +519,16 @@ fn run_at_its_own_version(program: &str) {
     }
 }
 
+/// [`run_at_its_own_version`] for a program whose output imports `typing_extensions` below
+/// 3.13, which the pinned interpreter runs only when it has the package there
+fn run_at_its_own_version_with_extensions(program: &str) {
+    if let Some(interpreter) =
+        common::python_with_typing_extensions_below(PythonVersion::PY39, PythonVersion::PY313)
+    {
+        run_at(&interpreter, program, interpreter.version);
+    }
+}
+
 /// the target the polyfill lowers for on `interpreter`: 3.10, the one a user gets without
 /// asking, or the interpreter's own version when that is older
 fn polyfill_target(interpreter: &Interpreter) -> PythonVersion {
@@ -646,7 +656,7 @@ fn a_module_binding_the_type_variables_runs() {
 #[test]
 fn defaulted_parameter_specifications_and_variadics_run() {
     run_polyfilled_with_extensions(DEFAULTED_PACKS);
-    run_at_its_own_version(DEFAULTED_PACKS);
+    run_at_its_own_version_with_extensions(DEFAULTED_PACKS);
 }
 
 #[test]
@@ -658,7 +668,7 @@ fn a_hoisted_type_names_its_generics_type_variable() {
 #[test]
 fn a_module_binding_the_typing_names_runs() {
     run_on_oldest(OWN_TYPING_NAMES, PythonVersion::PY39, true);
-    run_at_its_own_version(OWN_TYPING_NAMES);
+    run_at_its_own_version_with_extensions(OWN_TYPING_NAMES);
 }
 
 #[test]
@@ -676,7 +686,7 @@ fn a_type_variable_read_in_a_compound_statement_resolves() {
 #[test]
 fn a_modified_bound_is_the_type_it_means_at_runtime() {
     run_polyfilled_with_extensions(MODIFIED_BOUNDS);
-    run_at_its_own_version(MODIFIED_BOUNDS);
+    run_at_its_own_version_with_extensions(MODIFIED_BOUNDS);
 }
 
 /// 3.10 and 3.11 evaluate annotations when the function is defined, which a nested function

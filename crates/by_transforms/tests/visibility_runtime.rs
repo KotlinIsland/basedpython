@@ -10,15 +10,15 @@
 //! The transform unit tests pin the text of the emitted `__all__`. This test
 //! closes the loop by importing the module the way `__all__` is for.
 //!
-//! No third-party packages are needed, so the program is transpiled for whichever
-//! interpreter runs it; if none is found the test skips, and says so, rather than
-//! fails.
+//! Each program is transpiled for whichever interpreter runs it, and one that needs
+//! `typing_extensions` there runs on an interpreter that has it; if none is found the test
+//! skips, and says so, rather than fails.
 
 use std::process::Command;
 
 use by_transforms::{Config, PythonVersion, transpile};
 
-use common::python;
+use common::{python, python_with_typing_extensions_below};
 
 mod common;
 mod interpreters;
@@ -335,7 +335,10 @@ print("ok")
 
 #[test]
 fn a_renamed_name_is_read_back_wherever_python_looks_it_up() {
-    let Some(python) = python(PythonVersion::PY39) else {
+    // an `override` is `typing_extensions`' before 3.12
+    let Some(python) =
+        python_with_typing_extensions_below(PythonVersion::PY39, PythonVersion::PY312)
+    else {
         return;
     };
 

@@ -21,7 +21,23 @@ mod interpreters;
 /// it was transpiled to
 fn run(program: &str) -> Option<(String, String)> {
     // a reified type parameter needs python's own type parameter syntax
-    let interpreter = common::python(PythonVersion::PY312)?;
+    run_on(common::python(PythonVersion::PY312), program)
+}
+
+/// [`run`] for a program declaring a type parameter with a default, which is
+/// `typing_extensions`' `TypeVar` before 3.13
+fn run_defaulted(program: &str) -> Option<(String, String)> {
+    run_on(
+        common::python_with_typing_extensions_below(PythonVersion::PY312, PythonVersion::PY313),
+        program,
+    )
+}
+
+fn run_on(
+    interpreter: Option<interpreters::Interpreter>,
+    program: &str,
+) -> Option<(String, String)> {
+    let interpreter = interpreter?;
     let config = Config {
         min_version: interpreter.version,
         ..Config::default()
@@ -42,13 +58,24 @@ fn run(program: &str) -> Option<(String, String)> {
 
 /// `program` prints `printed`, one line of it per entry
 fn prints(program: &str, printed: &[&str]) -> Option<String> {
-    let (stdout, transpiled) = run(program)?;
+    Some(printed_by(program, run(program)?, printed))
+}
+
+/// [`prints`] for a program declaring a type parameter with a default, see [`run_defaulted`]
+fn prints_defaulted(program: &str, printed: &[&str]) {
+    if let Some(ran) = run_defaulted(program) {
+        printed_by(program, ran, printed);
+    }
+}
+
+/// `ran`, what `program` printed and was transpiled to, is `printed`, one line of it per entry
+fn printed_by(program: &str, (stdout, transpiled): (String, String), printed: &[&str]) -> String {
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
         lines, printed,
         "{program}\n--- transpiled ---\n{transpiled}"
     );
-    Some(transpiled)
+    transpiled
 }
 
 /// `program` prints `printed`, and each of `kept`, which it writes itself, is in the output
@@ -371,16 +398,16 @@ fn a_class_with_defaults_as_a_type_argument_is_what_they_solve() {
         let program = format!(
             "{DEFAULTED}{setup}print(chk[{argument}](O[str](\"a\")))\nprint(chk[{argument}](O[int](1)))\n"
         );
-        prints(&program, &["False", "True"]);
+        prints_defaulted(&program, &["False", "True"]);
     }
-    prints(
+    prints_defaulted(
         &format!(
             "{DEFAULTED}class Out[out T]: pass\nprint(chk[Out[O]](Out[O[str]]()))\nprint(chk[Out[O]](Out[O[int]]()))\n"
         ),
         &["False", "True"],
     );
     // an in-place test has always read it so
-    prints(
+    prints_defaulted(
         &format!("{DEFAULTED}x = O[str](\"a\")\nprint(x is O)\n"),
         &["False"],
     );
@@ -389,7 +416,7 @@ fn a_class_with_defaults_as_a_type_argument_is_what_they_solve() {
 /// `.v` is what `T` was solved to, in a body behind a test that the bare class would pass
 #[test]
 fn a_body_behind_a_test_of_a_defaulted_class_reads_what_it_was_solved_to() {
-    prints(
+    prints_defaulted(
         indoc::indoc! {"
             class O[T = int]:
                 v: T
@@ -424,17 +451,17 @@ fn a_class_with_defaults_defined_in_a_function_is_what_they_solve() {
         let program = format!(
             "{chk}def g() -> object:\n    {local}{setup}    return (chk[{argument}](O[str](\"a\")), chk[{argument}](O[int](1)))\nprint(g())\n"
         );
-        prints(&program, &["(False, True)"]);
+        prints_defaulted(&program, &["(False, True)"]);
     }
     // the name the class has is another binding where the subscript is, and the one written isn't
-    prints(
+    prints_defaulted(
         &format!(
             "{chk}def g() -> object:\n    {local}    P = O\n    a = O[str](\"a\")\n    b = O[int](1)\n    def inner(O: int) -> object:\n        return (chk[P](a), chk[P](b), O)\n    return inner(1)\nprint(g())\n"
         ),
         &["(False, True, 1)"],
     );
     // through a class, and read from a method
-    prints(
+    prints_defaulted(
         &format!(
             "{chk}class Outer:\n    {local}    def m(self) -> object:\n        return (chk[Outer.O](Outer.O[str](\"a\")), chk[Outer.O](Outer.O[int](1)))\nprint(Outer().m())\nprint(chk[Outer.O](Outer.O[str](\"a\")))\n"
         ),
@@ -445,7 +472,7 @@ fn a_class_with_defaults_defined_in_a_function_is_what_they_solve() {
 /// a class's default that is itself a class of the function
 #[test]
 fn a_default_naming_a_class_of_the_function_is_spelled_in_it() {
-    prints(
+    prints_defaulted(
         indoc::indoc! {"
             def chk[T](x: object) -> bool:
                 return x is T
@@ -587,7 +614,7 @@ fn every_test_of_a_class_with_defaults_reads_what_they_solve() {
         ("B = O | None\n", "B"),
         ("", "O | None"),
     ] {
-        prints(
+        prints_defaulted(
             &format!(
                 "{TEST_FORMS}{class}{setup}def v(n: int) -> object:\n    return O[str](\"a\") if n == 0 else O[int](1) if n == 1 else 3\n{}",
                 every_test_form("", target)
@@ -596,14 +623,14 @@ fn every_test_of_a_class_with_defaults_reads_what_they_solve() {
         );
     }
     // read from a method of the class, which the class statement has not finished binding
-    prints(
+    prints_defaulted(
         &format!(
             "{TEST_FORMS}class O[T = int]:\n    v: T\n    def __init__(self, v: T):\n        self.v = v\n    def m(self, x: object) -> bool:\n        return x is O\nprint(O[int](1).m(O[str](\"a\")), O[int](1).m(O[int](1)))\n"
         ),
         &["False True"],
     );
     // reached through a class
-    prints(
+    prints_defaulted(
         &format!(
             "{TEST_FORMS}class Outer:\n    {}\ndef v(n: int) -> object:\n    return Outer.O[str](\"a\") if n == 0 else Outer.O[int](1) if n == 1 else 3\n{}",
             class.replace('\n', "\n    ").trim_end(),
@@ -618,7 +645,7 @@ fn every_test_of_a_class_with_defaults_reads_what_they_solve() {
         ("    B = O | None\n", "B"),
         ("", "O | None"),
     ] {
-        prints(
+        prints_defaulted(
             &format!(
                 "{TEST_FORMS}def g() -> None:\n    {}\n{setup}    def v(n: int) -> object:\n        return O[str](\"a\") if n == 0 else O[int](1) if n == 1 else 3\n{}g()\n",
                 class.replace('\n', "\n    ").trim_end(),
@@ -632,7 +659,7 @@ fn every_test_of_a_class_with_defaults_reads_what_they_solve() {
 /// a name that is the class itself stays one where nothing reads it as a type argument
 #[test]
 fn a_class_with_defaults_is_itself_where_it_is_not_a_type_argument() {
-    let Some((_, transpiled)) = run(indoc::indoc! {"
+    let Some((_, transpiled)) = run_defaulted(indoc::indoc! {"
         class O[T = int]: ...
         class K(O): ...
         A = O

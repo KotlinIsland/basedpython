@@ -255,13 +255,24 @@ print("ok")
 "#;
 
 fn run(program: &str) {
-    run_with(program, SoundnessPositions::defaults());
+    run_with(program, SoundnessPositions::defaults(), false);
+}
+
+/// [`run`] for a program declaring a `type` alias, which is `typing_extensions`' `TypeAliasType`
+/// before 3.12
+fn run_with_alias(program: &str) {
+    run_with(program, SoundnessPositions::defaults(), true);
 }
 
 /// `program` transpiled for the interpreter that runs it, with the soundness checks at
-/// `soundness`
-fn run_with(program: &str, soundness: SoundnessPositions) {
-    let Some(python) = common::python(PythonVersion::PY39) else {
+/// `soundness`. `alias` says it declares a `type` alias
+fn run_with(program: &str, soundness: SoundnessPositions, alias: bool) {
+    let python = if alias {
+        common::python_with_typing_extensions_below(PythonVersion::PY39, PythonVersion::PY312)
+    } else {
+        common::python(PythonVersion::PY39)
+    };
+    let Some(python) = python else {
         return;
     };
 
@@ -294,7 +305,7 @@ fn anon_named_tuple_field_types_run() {
 
 #[test]
 fn a_plain_tuple_under_an_alias_is_coerced() {
-    run(ALIAS_PROGRAM);
+    run_with_alias(ALIAS_PROGRAM);
 }
 
 #[test]
@@ -304,7 +315,7 @@ fn a_plain_tuple_is_the_named_tuple_wherever_one_is_expected() {
 
 #[test]
 fn both_construction_spellings_build_one_class() {
-    run(SPELLING_PROGRAM);
+    run_with_alias(SPELLING_PROGRAM);
 }
 
 /// a wrapped-optional field lowers to the runtime's `Optional`, which a
@@ -325,7 +336,7 @@ fn a_hoisted_class_sees_the_runtime() {
 
 #[test]
 fn a_plain_tuple_is_built_wherever_one_is_expected() {
-    run(POSITIONS_PROGRAM);
+    run_with_alias(POSITIONS_PROGRAM);
 }
 
 #[test]
@@ -347,12 +358,12 @@ fn a_named_tuple_and_a_plain_tuple_are_left_as_they_are() {
 /// the value against the class the literal was built as
 #[test]
 fn built_values_pass_every_soundness_check() {
-    for program in [
-        POSITIONS_PROGRAM,
-        NESTED_AND_UNION_PROGRAM,
-        UNCHANGED_PROGRAM,
+    for (program, alias) in [
+        (POSITIONS_PROGRAM, true),
+        (NESTED_AND_UNION_PROGRAM, false),
+        (UNCHANGED_PROGRAM, false),
     ] {
-        run_with(program, SoundnessPositions::all());
+        run_with(program, SoundnessPositions::all(), alias);
     }
 }
 
