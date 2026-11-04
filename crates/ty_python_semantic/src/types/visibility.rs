@@ -713,7 +713,16 @@ pub(crate) fn restricted_constructor<'db>(
 /// says which class encloses it — so without a query boundary here, checking
 /// one module would depend on the index of every module it constructs
 /// something from.
-#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+///
+/// finding `__init__` asks whether the class is an enum, and that can need inference
+/// that constructs this same class: a project's own `enum` module whose members read
+/// a `typing` that builds one. that construction asks this again before it has an
+/// answer, and the answer it starts from there is "unrestricted"
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _| None,
+    heap_size = ruff_memory_usage::heap_size
+)]
 fn restricted_constructor_of<'db>(
     db: &'db dyn Db,
     class: super::class::StaticClassLiteral<'db>,

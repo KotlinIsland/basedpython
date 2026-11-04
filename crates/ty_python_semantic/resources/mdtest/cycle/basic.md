@@ -1544,6 +1544,82 @@ reveal_type("a".upper())  # revealed: LiteralString
 reveal_type([1, 2, 3])  # revealed: list[int]
 ```
 
+## a class constructed while the lookup of its own constructor is under way
+
+Every construction asks whether the class's constructor is `private`, by looking `__init__` up
+through the class's MRO, and that lookup asks whether the class is an enum. With the project's own
+`enum` and `typing` standing in for the stdlib's, answering that works out the members of
+`FlagBoundary`, a `str` — which the typeshed declares in terms of `typing.Sequence`, and `Sequence`
+here is made by constructing the very class whose constructor is being looked up. The construction
+starts from an unrestricted constructor until the lookup has settled.
+
+```toml
+[environment]
+python-version = "3.13"
+```
+
+`typing.py`:
+
+```py
+class _SpecialGenericAlias:
+    def __init__(self, origin):
+        pass
+
+_alias = _SpecialGenericAlias
+Sequence = _alias(1)
+MutableSequence = _alias(2)
+```
+
+`enum.py`:
+
+```py
+import builtins as bltns
+from types import MappingProxyType, DynamicClassAttribute
+
+class EnumType(type):
+    _member_map_: dict[str, object]
+    _member_names_: list[str]
+
+    def __iter__(cls):
+        return (cls._member_map_[name] for name in cls._member_names_)
+
+    @bltns.property
+    def __members__(cls):
+        return MappingProxyType(cls._member_map_)
+
+class Enum(metaclass=EnumType):
+    def _add_alias_(self, name):
+        pass
+
+class FlagBoundary(str, Enum):
+    pass
+
+STRICT, CONFORM = FlagBoundary
+
+class Flag(Enum, boundary=STRICT):
+    pass
+```
+
+`_collections_abc.py`:
+
+```py
+from abc import ABCMeta
+
+GenericAlias = type(list[int])
+
+class Sized(metaclass=ABCMeta):
+    pass
+
+class Container(metaclass=ABCMeta):
+    __class_getitem__ = classmethod(GenericAlias)
+
+class Collection(Sized, Container):
+    pass
+
+class Mapping(Collection):
+    pass
+```
+
 ## Known class instances with a shadowed typing module
 
 ```toml
