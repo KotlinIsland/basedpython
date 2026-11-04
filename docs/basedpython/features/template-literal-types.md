@@ -198,3 +198,17 @@ from typing import cast
 def label(value: object) -> str:
     return f"<{cast(f"{str}", value)}>"   # fine on a python 3.11 target
 ```
+
+before python 3.12 a replacement field can hold neither a backslash nor the
+quote of the f-string around it, so the strings of a `Literal[...]` written there
+take the other quote. a string that neither quote can hold there has no spelling
+the python reads, and `by check` reports it:
+
+```by
+from typing import cast
+
+type Word = "it's" | "fine"
+
+def show(value: object) -> str:
+    return f"{cast(f"{Word}!", value)}"   # error on a python 3.11 target: `it's!` holds `'`
+```

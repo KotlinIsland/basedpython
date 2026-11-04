@@ -35,6 +35,7 @@ use crate::types::string_annotation::{
     ESCAPE_CHARACTER_IN_FORWARD_ANNOTATION, IMPLICIT_CONCATENATED_STRING_TYPE_ANNOTATION,
     INVALID_SYNTAX_IN_FORWARD_ANNOTATION, RAW_STRING_TYPE_ANNOTATION,
 };
+use crate::types::template::WrittenTemplateLiteral;
 use crate::types::tuple::TupleSpec;
 use crate::types::typed_dict::TypedDictSchema;
 use crate::types::typevar::TypeVarInstance;
@@ -4605,7 +4606,7 @@ struct InferenceUses {
     /// every f-string inferred as a template literal type. the transpiler writes each as the
     /// `str` or `Literal[...]` it means, so none of the f-string's own syntax reaches the
     /// python, whatever version that python is for
-    template_literal_types: Vec<TextRange>,
+    template_literal_types: Vec<WrittenTemplateLiteral>,
 }
 
 /// reports a bare call of the reified generic function `name` whose specialization cannot be
@@ -4992,12 +4993,12 @@ impl TypeCheckDiagnostics {
         }
     }
 
-    /// basedpython: records that `range` is an f-string inferred as a template literal type
-    pub(super) fn record_template_literal_type(&mut self, range: TextRange) {
-        self.uses_mut().template_literal_types.push(range);
+    /// basedpython: records an f-string inferred as a template literal type
+    pub(super) fn record_template_literal_type(&mut self, written: WrittenTemplateLiteral) {
+        self.uses_mut().template_literal_types.push(written);
     }
 
-    pub(crate) fn template_literal_types(&self) -> &[TextRange] {
+    pub(crate) fn template_literal_types(&self) -> &[WrittenTemplateLiteral] {
         self.uses
             .as_ref()
             .map_or(&[], |uses| &uses.template_literal_types)

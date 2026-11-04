@@ -20,7 +20,7 @@ use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
 use ruff_python_ast::helpers::{MemberVisibility, TypeModifier};
 use ruff_python_ast::name::Name;
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::Ranged;
 use smallvec::smallvec_inline;
 use ty_module_resolver::{
     ImportingFile, KnownModule, Module, ModuleName, file_to_module, resolve_module,
@@ -313,8 +313,8 @@ pub fn unread_import_removals(
     unused_imports::unread_import_removals(db, file, imports)
 }
 
-/// [`check_types`], with lint diagnostics worked out elsewhere folded in, and the range of
-/// every f-string inferred as a template literal type.
+/// [`check_types`], with lint diagnostics worked out elsewhere folded in, and every f-string
+/// inferred as a template literal type.
 ///
 /// See [`crate::check_file_with`] for what `external` is and why its suppressions
 /// are applied here rather than where it was computed.
@@ -322,7 +322,7 @@ pub(crate) fn check_types_with(
     db: &dyn Db,
     file: ProgramFile<'_>,
     external: Vec<Diagnostic>,
-) -> (Vec<Diagnostic>, Vec<TextRange>) {
+) -> (Vec<Diagnostic>, Vec<template::WrittenTemplateLiteral>) {
     let source_file = file.file(db);
     let _span = tracing::trace_span!("check_types", ?source_file).entered();
     tracing::debug!("Checking file '{path}'", path = source_file.path(db));

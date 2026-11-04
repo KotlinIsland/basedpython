@@ -34,6 +34,7 @@
 //! rather than guessed at.
 
 use compact_str::CompactString;
+use ruff_text_size::TextRange;
 use rustc_hash::FxHashSet;
 
 use crate::Db;
@@ -650,6 +651,14 @@ pub fn finite_string_set<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<Vec<Stri
                 .map(|literal| literal.value(db).to_string())
         })
         .collect()
+}
+
+/// basedpython: an f-string inferred as a template literal type, with the strings the
+/// transpiler writes it as the `Literal[...]` of, when it folded to a finite set of them
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub(crate) struct WrittenTemplateLiteral {
+    pub(crate) range: TextRange,
+    pub(crate) strings: Option<Box<[String]>>,
 }
 
 #[cfg(test)]

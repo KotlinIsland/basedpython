@@ -150,6 +150,38 @@ def label(value: object) -> str:
 assert label("a") == "<a>"
 ```
 
+A template literal type that folds to a finite set of strings is written as the `Literal[...]` of
+them, in the replacement field. Before 3.12 that field can hold neither a backslash nor the quote of
+the f-string around it, so each string takes the other quote:
+
+```by
+from typing import cast
+
+def tag(value: object) -> str:
+    return f"<{cast(f"v{1 | 2}", value)}>"
+
+assert tag("v1") == "<v1>"
+```
+
+### A template literal type no replacement field can hold
+
+Before 3.12, a string of a template literal type that neither quote can hold in the replacement
+field it is written in has no spelling the python reads, and we reject it:
+
+```toml
+[environment]
+python-version = "3.11"
+```
+
+```by
+from typing import cast
+
+type Word = "it's" | "fine"
+
+def show(value: object) -> str:
+    return f"{cast(f"{Word}!", value)}"  # error: [invalid-syntax] "Cannot write the string `it's!` of a template literal type in an f-string replacement field on Python 3.11 (syntax was added in Python 3.12)"
+```
+
 ### An f-string the python keeps
 
 An f-string value is written into the python as it stands, so it reuses its quote only from 3.12:

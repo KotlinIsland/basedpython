@@ -263,6 +263,10 @@ pub(crate) struct PassContext {
     /// where python refuses an assignment expression in the module the type-aware
     /// passes walk, which every pass binding a temporary asks
     pub(crate) walrus_regions: super::walrus_scope::WalrusRegions,
+    /// the replacement fields of the module's f-strings, which a pass writing a string of its
+    /// own asks how it is spelled where it lands
+    /// ([`str_literal_in_fields`](ty_python_semantic::fstring_fields::str_literal_in_fields))
+    pub(crate) fstring_fields: ty_python_semantic::fstring_fields::FStringFields,
 }
 
 /// a lowering whose edits another pass may leave out of its own, because that pass writes
@@ -1613,7 +1617,10 @@ pub(crate) fn run_against_source<'a>(
         written,
         config.clone(),
     );
-    let template_type_pass = template_type::TemplateTypePass { written };
+    let template_type_pass = template_type::TemplateTypePass {
+        written,
+        min_version: config.min_version,
+    };
     let tuple_types_pass =
         annotation::TupleLiteralTypePass::new(source_ref, written, quotes, config.clone());
     let literal_types_pass = literal_types::LiteralTypePass::new(source_ref, written, config);
@@ -1954,6 +1961,8 @@ pub(crate) fn run_against_source<'a>(
         &anon_named_tuple_pass,
     ];
     ctx.walrus_regions = super::walrus_scope::WalrusRegions::collect(parsed_handle.suite());
+    ctx.fstring_fields =
+        ty_python_semantic::fstring_fields::FStringFields::collect(parsed_handle.suite());
     for pass in type_aware {
         if config.is_stub && pass.runtime_only() {
             continue;

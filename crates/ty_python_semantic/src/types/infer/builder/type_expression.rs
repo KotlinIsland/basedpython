@@ -40,7 +40,9 @@ use crate::types::repeated_underscore::{
 use crate::types::signatures::{ConcatenateTail, NarrowingGuard, NarrowingGuardKind, Signature};
 use crate::types::special_form::{AliasSpec, LegacyStdlibAlias};
 use crate::types::string_annotation::parse_string_annotation;
-use crate::types::template::{Promotable, TemplateLiteralType, TemplatePart};
+use crate::types::template::{
+    Promotable, TemplateLiteralType, TemplatePart, WrittenTemplateLiteral, finite_string_set,
+};
 use crate::types::tuple::{TupleSpec, TupleSpecBuilder, TupleType};
 use crate::types::type_fn::{
     TypeFnArguments, TypeFnOutcome, arity_mismatch, declared_return_type, evaluate_type_fn,
@@ -2980,7 +2982,6 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     /// that `str()` fills. a conversion or a format spec would change what fills
     /// it, so both are rejected rather than quietly ignored.
     fn infer_template_literal_type_expression(&mut self, fstring: &ast::ExprFString) -> Type<'db> {
-        self.context.record_template_literal_type(fstring.range());
         let mut parts: Vec<TemplatePart<'db>> = Vec::new();
         for part in &fstring.value {
             match part {
@@ -3016,12 +3017,18 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 }
             }
         }
-        TemplateLiteralType::from_parts(
+        let ty = TemplateLiteralType::from_parts(
             self.db(),
             self.program_environment(),
             parts,
             Promotable::No,
-        )
+        );
+        self.context
+            .record_template_literal_type(WrittenTemplateLiteral {
+                range: fstring.range(),
+                strings: finite_string_set(self.db(), ty).map(Vec::into_boxed_slice),
+            });
+        ty
     }
 
     pub(super) fn infer_string_type_expression(

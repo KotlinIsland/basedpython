@@ -30,8 +30,9 @@
 //! no reason to prefer one. reading a pattern back out would be a guess, so the
 //! python → basedpython direction leaves both spellings alone.
 
-use ruff_python_ast::{Expr, Stmt};
+use ruff_python_ast::{Expr, PythonVersion, Stmt};
 use ruff_text_size::{Ranged, TextRange};
+use ty_python_semantic::fstring_fields::{FStringFields, str_literal_in_fields};
 
 use crate::transforms::ast_driver::{PassContext, TypeAwarePass};
 use crate::transforms::repeated_underscore::WrittenNames;
@@ -42,6 +43,7 @@ use crate::type_info::TypeInfo;
 
 pub(crate) struct TemplateTypePass<'src> {
     pub(crate) written: WrittenNames<'src>,
+    pub(crate) min_version: PythonVersion,
 }
 
 impl TypeAwarePass for TemplateTypePass<'_> {
@@ -54,15 +56,25 @@ impl TypeAwarePass for TemplateTypePass<'_> {
             types,
             literal: self.written.imported("typing", "Literal"),
             str_: self.written.builtin("str"),
+            fields: &ctx.fstring_fields,
+            min_version: self.min_version,
             edits: Vec::new(),
+            errors: Vec::new(),
             needs_literal_import: false,
         };
         walk_type_positions_skipping(stmts, Some(types), &ctx.claimed_type_op_ranges, &mut inner);
-        if inner.needs_literal_import {
+        let TemplateType {
+            edits,
+            errors,
+            needs_literal_import,
+            ..
+        } = inner;
+        if needs_literal_import {
             ctx.required_imports
                 .push(self.written.import_from("typing", &["Literal"]));
         }
-        ctx.text_edits.extend(inner.edits);
+        ctx.text_edits.extend(edits);
+        ctx.errors.extend(errors);
     }
 }
 
@@ -72,7 +84,10 @@ struct TemplateType<'src> {
     literal: String,
     /// the name the builtin `str` is written under
     str_: String,
+    fields: &'src FStringFields,
+    min_version: PythonVersion,
     edits: Vec<(TextRange, String)>,
+    errors: Vec<String>,
     needs_literal_import: bool,
 }
 
@@ -83,13 +98,32 @@ impl TypeExprVisitor for TemplateType<'_> {
         };
         let replacement = match self.types.template_literal_strings(expr) {
             Some(strings) if !strings.is_empty() => {
-                self.needs_literal_import = true;
+                // inside an f-string the python keeps, each string is written into a
+                // replacement field of it. the checker refuses one no spelling there can hold
+                // by the same rule, so a refusal here is one it has already reported
+                let around = self.fields.quotes_around(expr.range());
                 let arms = strings
                     .iter()
-                    .map(|value| render_string_literal(value))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{}[{arms}]", self.literal)
+                    .map(|value| {
+                        str_literal_in_fields(value, &around, self.min_version).map_err(|why| {
+                            format!(
+                                "the string {value:?} of the template literal type cannot be \
+                                written in an f-string replacement field on python {}: {why}",
+                                self.min_version
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>();
+                match arms {
+                    Ok(arms) => {
+                        self.needs_literal_import = true;
+                        format!("{}[{}]", self.literal, arms.join(", "))
+                    }
+                    Err(error) => {
+                        self.errors.push(error);
+                        return Recurse::Stop;
+                    }
+                }
             }
             _ => self.str_.clone(),
         };
@@ -101,27 +135,9 @@ impl TypeExprVisitor for TemplateType<'_> {
     }
 }
 
-/// spell `value` as a python string literal, preferring double quotes
-fn render_string_literal(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(character),
-        }
-    }
-    out.push('"');
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::{Config, transpile};
+    use crate::{Config, PythonVersion, transpile};
     use indoc::indoc;
 
     fn check(input: &str, expected: &str) {
@@ -129,6 +145,64 @@ mod tests {
             transpile(input, &Config::test_default()).unwrap(),
             crate::python_passthrough::lazify_expected(expected)
         );
+    }
+
+    fn at(min_version: PythonVersion) -> Config {
+        Config {
+            min_version,
+            ..Config::test_default()
+        }
+    }
+
+    fn check_at(min_version: PythonVersion, input: &str, expected: &str) {
+        assert_eq!(
+            transpile(input, &at(min_version)).unwrap(),
+            crate::python_passthrough::lazify_expected(expected)
+        );
+    }
+
+    /// before 3.12 a replacement field can't hold its f-string's own quote, so the strings
+    /// take the other one
+    #[test]
+    fn in_an_f_string_value_the_strings_take_the_other_quote() {
+        check_at(
+            PythonVersion::PY311,
+            "print(f\"{list[f'a{1 | 2}b']()}\")\n",
+            indoc! {"
+                from typing import Literal
+                print(f\"{list[Literal['a1b', 'a2b']]()}\")
+            "},
+        );
+        check_at(
+            PythonVersion::PY311,
+            "print(f'{list[f\"a{1 | 2}b\"]()}')\n",
+            indoc! {"
+                from typing import Literal
+                print(f'{list[Literal[\"a1b\", \"a2b\"]]()}')
+            "},
+        );
+    }
+
+    #[test]
+    fn from_312_a_replacement_field_takes_the_usual_quote() {
+        check_at(
+            PythonVersion::PY312,
+            "print(f\"{list[f'a{1 | 2}b']()}\")\n",
+            indoc! {"
+                from typing import Literal
+                print(f\"{list[Literal[\"a1b\", \"a2b\"]]()}\")
+            "},
+        );
+    }
+
+    #[test]
+    fn a_string_no_replacement_field_can_hold_is_refused() {
+        let error = transpile(
+            "print(f\"{list[f'{\"it's\" | \"a\"}b']()}\")\n",
+            &at(PythonVersion::PY311),
+        )
+        .unwrap_err();
+        assert!(error.contains("\"it'sb\""), "{error}");
     }
 
     #[test]
