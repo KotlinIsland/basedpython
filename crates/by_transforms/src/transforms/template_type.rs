@@ -205,6 +205,19 @@ mod tests {
         assert!(error.contains("\"it'sb\""), "{error}");
     }
 
+    /// the type a `cast` names is inferred as the form of that type, which is the same set
+    /// of strings an annotation holds
+    #[test]
+    fn a_cast_keeps_its_strings() {
+        check(
+            "from typing import cast\ncast(f\"a{1 | 2}b\", 0)\n",
+            indoc! {"
+                from typing import cast, Literal
+                cast(Literal[\"a1b\", \"a2b\"], 0)
+            "},
+        );
+    }
+
     #[test]
     fn pattern_widens_to_str() {
         check("a: f\"asdf{int}fdsa\"\n", "a: str\n");
