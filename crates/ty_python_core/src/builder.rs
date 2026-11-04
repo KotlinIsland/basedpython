@@ -339,7 +339,7 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     // A map from a lambda expression to its enclosing statement.
     enclosing_lambda_statements: FxHashMap<ExpressionNodeKey, Statement<'db>>,
     // A map from a use of a fluid specialization candidate to its definition.
-    fluid_candidates_by_use: FxHashMap<ExpressionNodeKey, Definition<'db>>,
+    fluid_candidates_by_use: FxHashMap<ExpressionNodeKey, (Definition<'db>, usize)>,
     // A map from a fluid specialization candidate definition to its classified uses.
     fluid_uses_by_candidate: FxHashMap<Definition<'db>, Vec<FluidUse<'db>>>,
     /// Ranges of the loop statements enclosing the current traversal position, outermost first.
@@ -7544,6 +7544,17 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             }
         }
     }
+
+    /// record `fluid_use` among the uses of `candidate_def`, and where among them it is
+    fn record_fluid_use(&mut self, candidate_def: Definition<'db>, fluid_use: FluidUse<'db>) {
+        let uses = self
+            .fluid_uses_by_candidate
+            .entry(candidate_def)
+            .or_default();
+        self.fluid_candidates_by_use
+            .insert(fluid_use.use_expression, (candidate_def, uses.len()));
+        uses.push(fluid_use);
+    }
 }
 
 impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
@@ -7634,12 +7645,7 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
 
         if !needs_standalone_statement {
             for (candidate_def, fluid_use) in classified {
-                self.fluid_candidates_by_use
-                    .insert(fluid_use.use_expression, candidate_def);
-                self.fluid_uses_by_candidate
-                    .entry(candidate_def)
-                    .or_default()
-                    .push(fluid_use);
+                self.record_fluid_use(candidate_def, fluid_use);
             }
             return;
         }
@@ -7665,12 +7671,7 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
                 fluid_use.statement = Some(standalone_statement);
             }
 
-            self.fluid_candidates_by_use
-                .insert(fluid_use.use_expression, candidate_def);
-            self.fluid_uses_by_candidate
-                .entry(candidate_def)
-                .or_default()
-                .push(fluid_use);
+            self.record_fluid_use(candidate_def, fluid_use);
         }
     }
 

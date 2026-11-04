@@ -322,8 +322,9 @@ pub struct SemanticIndex<'db> {
     /// Map from a lambda expression to its containing statement.
     enclosing_lambda_statements: FrozenMap<ExpressionNodeKey, Statement<'db>>,
 
-    // Map from a use of a fluid specialization candidate to its definition.
-    fluid_candidates_by_use: FrozenMap<ExpressionNodeKey, Definition<'db>>,
+    // Map from a use of a fluid specialization candidate to its definition, and the use's
+    // position among that definition's uses in `fluid_uses_by_candidate`.
+    fluid_candidates_by_use: FrozenMap<ExpressionNodeKey, (Definition<'db>, usize)>,
 
     // Map from a fluid specialization candidate definition to its classified uses, in source order.
     fluid_uses_by_candidate: FrozenMap<Definition<'db>, Box<[fluid::FluidUse<'db>]>>,
@@ -689,7 +690,18 @@ impl<'db> SemanticIndex<'db> {
     ) -> Option<Definition<'db>> {
         self.fluid_candidates_by_use
             .get(&candidate_use.into())
-            .copied()
+            .map(|(candidate_def, _)| *candidate_def)
+    }
+
+    /// If this is a use of a fluid specialization candidate binding, returns its definition and
+    /// how the use is classified.
+    pub fn fluid_use(
+        &self,
+        candidate_use: impl Into<ExpressionNodeKey>,
+    ) -> Option<(Definition<'db>, &fluid::FluidUse<'db>)> {
+        let (candidate_def, position) = self.fluid_candidates_by_use.get(&candidate_use.into())?;
+        let fluid_use = self.fluid_uses(*candidate_def).get(*position)?;
+        Some((*candidate_def, fluid_use))
     }
 
     /// Returns the classified uses of the given fluid specialization candidate, in source order.

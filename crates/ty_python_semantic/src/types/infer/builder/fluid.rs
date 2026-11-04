@@ -396,6 +396,24 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .class_specialization(self.db(), self.program_environment())
     }
 
+    /// basedpython: whether the constraints this use of `candidate_def` forms are ever read
+    ///
+    /// they are read back only from a use the semantic index classified as contributing
+    /// them, so a use it classified as an escape or a read has none worth solving. an
+    /// augmented subscript store (`a[k] += v`) is such an escape, and solving one would
+    /// infer the target's slice a second time, as an argument and again inside the target
+    pub(super) fn fluid_use_contributes_constraints(
+        &self,
+        candidate_def: Definition<'db>,
+        use_expression: &ast::Expr,
+    ) -> bool {
+        self.index
+            .fluid_use(use_expression)
+            .is_some_and(|(use_def, use_)| {
+                use_def == candidate_def && use_.role.contributes_constraints()
+            })
+    }
+
     /// put back the modifier [`Self::split_fluid_restriction`] took off, replacing
     /// any modifier `ty` still carries rather than stacking a second one on it
     fn restore_fluid_restriction(
@@ -482,22 +500,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 ast::ArgOrKeyword::Keyword(keyword) => &keyword.value,
             };
 
-            let Some(candidate_def) = self
-                .index
-                .fluid_candidate_binding(ExpressionNodeKey::from(argument_value))
-            else {
+            let Some((candidate_def, fluid_use)) = self.index.fluid_use(argument_value) else {
                 continue;
             };
 
             // If the statement discards the call's result, the returned observer does
             // not survive the call.
-            if self
-                .index
-                .fluid_uses(candidate_def)
-                .iter()
-                .find(|use_| use_.use_expression == ExpressionNodeKey::from(argument_value))
-                .is_some_and(|use_| use_.discarded_call_result)
-            {
+            if fluid_use.discarded_call_result {
                 continue;
             }
 

@@ -2466,6 +2466,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         if is_valid_assignment
             && self.fluid_specializations_enabled()
             && let Some(collection_def) = self.index.fluid_candidate_binding(object)
+            && self.fluid_use_contributes_constraints(collection_def, object)
             && let Some((class_literal, _)) = self.fluid_class_specialization(object_ty)
         {
             let identity_instance =

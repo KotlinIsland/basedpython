@@ -247,6 +247,36 @@ a[0] = "x"
 reveal_type(a)  # revealed: list[int | str]
 ```
 
+## augmented subscript stores lock
+
+an augmented subscript store reads the element and writes it back, so it doesn't widen: it locks the
+specialization
+
+```py
+a = [1]
+a[-1] += 1
+reveal_type(a)  # revealed: list[int]
+
+a.append("x")  # error: [invalid-argument-type]
+```
+
+that holds for a `__setitem__` that doesn't mention the class's type parameters too
+
+```py
+class A[T]:
+    def __init__(self, t: T):
+        self.t = t
+
+    def __getitem__(self, k: int) -> int:
+        return 0
+
+    def __setitem__(self, k: int, v: int): ...
+
+b = A(1)
+b[-1] += 1  # no diagnostic
+reveal_type(b)  # revealed: A[int]
+```
+
 ## widening in branches
 
 a widening that may have executed is visible at later uses
