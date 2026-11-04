@@ -182,6 +182,13 @@ pub(crate) struct PassContext {
     /// whose order is how the driver knows which pass wrote each edit, and are left out
     /// of the output
     pub(crate) withdrawn_text_edits: Vec<usize>,
+    /// the same for [`template_edits`](Self::template_edits): indices of the templates a later
+    /// pass withdrew, because a replacement of its own writes each out, passthroughs and all
+    pub(crate) withdrawn_template_edits: Vec<usize>,
+    /// the lowering of the pass that made each of [`template_edits`](Self::template_edits), by
+    /// index, which the driver records as each pass finishes. a pass writing a template out
+    /// leaves one alone whose lowering it writes itself — see [`TypeAwarePass::subsumes`]
+    pub(crate) template_lowerings: Vec<Option<Lowering>>,
     /// Structured sub-statement edits whose replacement is a [`Fragment`] list.
     /// Unlike `text_edits` (whose plain string wins over anything nested inside
     /// it — which is a transpile error unless the pass writes that lowering itself,
@@ -1046,10 +1053,12 @@ thread_local! {
 }
 
 impl Authorship {
-    fn finished(&mut self, author: Author, ctx: &PassContext) {
+    fn finished(&mut self, author: Author, ctx: &mut PassContext) {
         #[cfg(test)]
         DECLARED_SUBSUMPTIONS
             .with(|declared| declared.borrow_mut().push((author.name, author.subsumes)));
+        ctx.template_lowerings
+            .resize(ctx.template_edits.len(), author.lowering);
         self.authors.push(author);
         self.marks.push([
             ctx.text_edits.len(),
@@ -1745,7 +1754,7 @@ pub(crate) fn run_against_source<'a>(
                 lowering: pass.lowering(),
                 subsumes: pass.subsumes(),
             },
-            &ctx,
+            &mut ctx,
         );
     }
 
@@ -1956,7 +1965,7 @@ pub(crate) fn run_against_source<'a>(
                 lowering: pass.lowering(),
                 subsumes: pass.subsumes(),
             },
-            &ctx,
+            &mut ctx,
         );
     }
 
@@ -1970,7 +1979,7 @@ pub(crate) fn run_against_source<'a>(
     // typed lambdas are removed as source deletions so the statement around
     // them is never re-rendered (see `typed_lambda`); collect them here
     ctx.text_edits.extend(typed_lambda_inner.take_edits());
-    authorship.finished(Author::driver(typed_lambda_pass.name(), None), &ctx);
+    authorship.finished(Author::driver(typed_lambda_pass.name(), None), &mut ctx);
     if sentinel_inner.ever_changed() {
         ctx.required_imports
             .push(written.import_from("typing_extensions", &["Sentinel"]));
@@ -1993,14 +2002,14 @@ pub(crate) fn run_against_source<'a>(
     }
     authorship.finished(
         Author::driver("keyword blanking", Some(Lowering::KeywordPadding)),
-        &ctx,
+        &mut ctx,
     );
     for (range, replacement) in literal_string_rewrites.edits() {
         ctx.text_edits.push((range, replacement));
     }
     authorship.finished(
         Author::driver("literal string", Some(Lowering::LiteralString)),
-        &ctx,
+        &mut ctx,
     );
     if literal_string_rewrites.needs_import {
         ctx.required_imports
@@ -2222,7 +2231,7 @@ pub(crate) fn run_against_source<'a>(
     ctx.errors.extend(debug_field_errors);
     edited.extend(debug_field_edits.iter().map(|(range, _)| *range));
     ctx.template_edits.extend(debug_field_edits);
-    authorship.finished(Author::driver("`=` field rewrite", None), &ctx);
+    authorship.finished(Author::driver("`=` field rewrite", None), &mut ctx);
 
     if !template_wraps.is_empty() {
         // a template in a statement the driver re-renders is rebuilt in the tree, which is
@@ -2253,7 +2262,7 @@ pub(crate) fn run_against_source<'a>(
             ctx.template_edits.push((wrap.range, fragments));
         }
     }
-    authorship.finished(Author::driver("t-string field rewrite", None), &ctx);
+    authorship.finished(Author::driver("t-string field rewrite", None), &mut ctx);
 
     let rerendering =
         super::rerender::Rerendering::new(source_ref, &comments, &edited, &indentation);
@@ -2302,6 +2311,8 @@ pub(crate) fn run_against_source<'a>(
     // who wrote each edit, in the order they are chained below
     let withdrawn: std::collections::HashSet<usize> =
         ctx.withdrawn_text_edits.iter().copied().collect();
+    let withdrawn_templates: std::collections::HashSet<usize> =
+        ctx.withdrawn_template_edits.iter().copied().collect();
     let origins: Vec<Vec<usize>> = [
         (EditList::Text, ctx.text_edits.len()),
         (EditList::Template, ctx.template_edits.len()),
@@ -2310,7 +2321,11 @@ pub(crate) fn run_against_source<'a>(
     ]
     .into_iter()
     .flat_map(|(list, len)| (0..len).map(move |index| (list, index)))
-    .filter(|&(list, index)| !(matches!(list, EditList::Text) && withdrawn.contains(&index)))
+    .filter(|&(list, index)| match list {
+        EditList::Text => !withdrawn.contains(&index),
+        EditList::Template => !withdrawn_templates.contains(&index),
+        _ => true,
+    })
     .map(|(list, index)| authorship.author_of(list, index).into_iter().collect())
     .chain(rerendered_by)
     .collect();
@@ -2326,13 +2341,19 @@ pub(crate) fn run_against_source<'a>(
                 SubPatch::Text(s),
             )
         })
-        .chain(ctx.template_edits.into_iter().map(|(r, frags)| {
-            (
-                usize::from(r.start()),
-                usize::from(r.end()),
-                SubPatch::Template(frags),
-            )
-        }))
+        .chain(
+            ctx.template_edits
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| !withdrawn_templates.contains(index))
+                .map(|(_, (r, frags))| {
+                    (
+                        usize::from(r.start()),
+                        usize::from(r.end()),
+                        SubPatch::Template(frags),
+                    )
+                }),
+        )
         .chain(ctx.statement_inserts.into_iter().map(|(at, frags)| {
             let at = usize::from(at);
             (at, at, SubPatch::Statement(frags))

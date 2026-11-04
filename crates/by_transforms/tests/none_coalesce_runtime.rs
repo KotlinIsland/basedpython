@@ -12,8 +12,9 @@
 //! - where python refuses `:=`: a comprehension's iterable, and any part of a
 //!   comprehension in a class body
 //!
-//! no third-party packages are needed, so the program is transpiled for whichever interpreter
-//! runs it; if none is found the test skips, and says so, rather than fails
+//! each program is transpiled for whichever interpreter runs it. only a `type` statement needs a
+//! third-party package, `typing_extensions` before 3.12; if no interpreter has what a program
+//! needs the test skips, and says so, rather than fails
 
 use std::process::Command;
 
@@ -21,7 +22,7 @@ use by_transforms::{Config, PythonVersion, transpile};
 
 mod common;
 mod interpreters;
-use common::python;
+use common::{python, python_with};
 use interpreters::Interpreter;
 
 /// a `??` inside an operand of another one
@@ -211,6 +212,9 @@ def parameter(y: Annotated[int, table.get("c") ?? 2]):
 
 type Alias = Annotated[int, table.get("d") ?? 3]
 
+class Bounded[T: Annotated[int, table.get("e") ?? 4]]:
+    pass
+
 assert issubclass(Generic, Base) and annotated == 1
 
 print("ok")
@@ -263,10 +267,12 @@ fn a_coalesce_binds_its_value_where_python_refuses_an_assignment_expression() {
 
 #[test]
 fn a_coalesce_binds_its_value_in_an_annotation_and_a_type_parameter_scope() {
-    // below 3.12 the `type` statement is written by the generics polyfill, which does not yet
-    // carry a `??` lowered inside the alias's value: the transpile is refused as a transform
-    // conflict
-    let Some(python) = python(PythonVersion::PY312) else {
+    // below 3.12 the `type` statement is written as `typing_extensions.TypeAliasType`
+    let Some(python) = python_with(
+        PythonVersion::PY39,
+        "import sys\nif sys.version_info < (3, 12): import typing_extensions",
+        "with `typing_extensions` before 3.12",
+    ) else {
         return;
     };
     run(&python, ANNOTATION_SCOPES);

@@ -302,7 +302,11 @@ after the passes run, the driver assembles the output in one pass:
     (`TypeAwarePass::subsumes`, a list of `Lowering`s). a changed node accounts
     for nothing, and a lowering no pass declares is refused wherever another
     edit covers it, so a new lowering that lands inside a construct some pass
-    writes itself fails the transpile until that pass takes it on
+    writes itself fails the transpile until that pass takes it on. an edit a
+    later pass withdrew is not spliced at all: that pass writes it out in a
+    replacement of its own, as the generics polyfill does with the edits inside
+    an alias value, bound or default it writes as a `TypeAliasType` or `TypeVar`
+    call
 1. `required_imports` prepended (deduped, `from`-imports merged)
 1. `__all__` epilogue appended for `export`/`public` modifiers
 

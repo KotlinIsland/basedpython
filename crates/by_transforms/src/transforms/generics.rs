@@ -8,7 +8,8 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use ty_python_semantic::types::NameResolution;
 
 use crate::config::Config;
-use crate::transforms::callable::lower_type_expr_full;
+use crate::transforms::ast_driver::Fragment;
+use crate::transforms::callable::{lower_type_expr_full, sweep_substitutions};
 use crate::transforms::quotes::WrittenQuotes;
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::type_expr_walker::RootKind;
@@ -79,6 +80,14 @@ pub(crate) struct GenericPolyfill<'src> {
     /// ranges of `pending_edits` this pass re-rendered; the driver drops them so
     /// the stale un-renamed text cannot win the overlap race
     superseded: Vec<TextRange>,
+    /// template edits earlier passes already emitted, which a replacement of ours covering
+    /// one writes out itself — see [`Self::carry_templates`]
+    pending_templates: Vec<(TextRange, Vec<Fragment>)>,
+    /// the lowering each of `pending_templates` makes
+    pending_template_lowerings: Vec<Option<super::ast_driver::Lowering>>,
+    /// indices into `pending_templates` of the templates this pass wrote out; the driver
+    /// leaves them out of the output, as it does the superseded text edits
+    carried_templates: Vec<usize>,
     /// the `TypeVar` definitions a polyfilled `class` / `def` needs, keyed on the
     /// start of the line its definition begins on
     ///
@@ -252,8 +261,67 @@ impl<'src> GenericPolyfill<'src> {
                 .collect(),
             pending_edits: ctx.text_edits.clone(),
             superseded: Vec::new(),
+            pending_templates: ctx.template_edits.clone(),
+            pending_template_lowerings: ctx.template_lowerings.clone(),
+            carried_templates: Vec::new(),
             statement_prefixes: Vec::new(),
         }
+    }
+
+    /// `substitutions`, the rewrites a replacement covering `range` carries, with every
+    /// template edit an earlier pass made inside `range` added to them, written out: the `??`
+    /// lowering's, in a polyfilled alias value, bound or default
+    /// (`type A = Annotated[int, d.get(k) ?? 0]`). a template passes source through, which is
+    /// written with the rewrites inside it, so the written template stands for those
+    ///
+    /// a template whose lowering this pass writes itself where it re-renders a type, one of
+    /// [`SUBSUMED`], is left to that
+    ///
+    /// **this commits** as [`Self::subsume_within`] does: every template written here is
+    /// withdrawn from the output. one quoting a span is not written, and the transpile is
+    /// refused as having lost it
+    fn carry_templates(
+        &mut self,
+        range: TextRange,
+        mut substitutions: Vec<(TextRange, String)>,
+    ) -> Vec<(TextRange, String)> {
+        let mut templates: Vec<(usize, &(TextRange, Vec<Fragment>))> = self
+            .pending_templates
+            .iter()
+            .enumerate()
+            .filter(|(index, (template, _))| {
+                range.contains_range(*template)
+                    && !self
+                        .pending_template_lowerings
+                        .get(*index)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|lowering| SUBSUMED.contains(&lowering))
+            })
+            .collect();
+        // one inside another is written first, so the outer one carries it
+        templates.sort_by_key(|(_, (template, _))| template.len());
+        for (index, (template, fragments)) in templates {
+            let mut written = String::new();
+            let quotes = fragments.iter().any(|fragment| match fragment {
+                Fragment::Lit(text) => {
+                    written.push_str(text);
+                    false
+                }
+                Fragment::Src(span) => {
+                    written.push_str(&sweep_substitutions(self.source, *span, &substitutions));
+                    false
+                }
+                Fragment::Quote(_) => true,
+            });
+            if quotes {
+                continue;
+            }
+            substitutions.retain(|(inner, _)| !template.contains_range(*inner));
+            substitutions.push((*template, written));
+            self.carried_templates.push(index);
+        }
+        substitutions
     }
 
     /// take over every rewrite that already exists inside `range`, so that a
@@ -477,13 +545,14 @@ impl<'src> GenericPolyfill<'src> {
     /// this commits as [`Self::subsume_within`] does: the caller writes the result over the
     /// span of `expr`
     fn lowered_type(&mut self, expr: &Expr) -> String {
+        let substitutions = self.subsume_within(expr.range());
         lower_type_expr_full(
             self.source,
             self.written,
             self.quotes,
             self.types,
             expr,
-            &self.subsume_within(expr.range()),
+            &self.carry_templates(expr.range(), substitutions),
             &self.config,
             RootKind::Evaluated,
         )
@@ -630,13 +699,14 @@ impl<'src> GenericPolyfill<'src> {
                                     format!("{}[{inner}]", self.written.builtin("tuple"))
                                 }
                             } else {
+                                let substitutions = self.subsume_within(bound.range());
                                 lower_type_expr_full(
                                     self.source,
                                     self.written,
                                     self.quotes,
                                     self.types,
                                     bound,
-                                    &self.subsume_within(bound.range()),
+                                    &self.carry_templates(bound.range(), substitutions),
                                     &self.config,
                                     RootKind::Evaluated,
                                 )
@@ -1140,8 +1210,10 @@ impl<'src> GenericPolyfill<'src> {
             .iter()
             .flat_map(ruff_diagnostics::Fix::edits)
             .map(|edit| (edit.range(), edit.content().unwrap_or_default().to_owned()));
-        let substitutions: Vec<(TextRange, String)> =
-            folded.iter().cloned().chain(renames).collect();
+        let substitutions = self.carry_templates(
+            alias.value.range(),
+            folded.iter().cloned().chain(renames).collect(),
+        );
 
         let value_src = lower_type_expr_full(
             self.source,
@@ -2081,6 +2153,22 @@ impl<'src> GenericPolyfillPass<'src> {
     }
 }
 
+/// the lowerings [`GenericPolyfillPass`] writes itself, see
+/// [`TypeAwarePass::subsumes`](super::ast_driver::TypeAwarePass::subsumes)
+const SUBSUMED: &[super::ast_driver::Lowering] = &[
+    super::ast_driver::Lowering::TupleLiteralType,
+    super::ast_driver::Lowering::AnonNamedTuple,
+    super::ast_driver::Lowering::MatchType,
+    super::ast_driver::Lowering::SymbolicTypeOp,
+    super::ast_driver::Lowering::LiteralString,
+    super::ast_driver::Lowering::Modifiers,
+    super::ast_driver::Lowering::VisibilityRename,
+    super::ast_driver::Lowering::VarianceStrip,
+    super::ast_driver::Lowering::RuntimeVariance,
+    super::ast_driver::Lowering::ClassSubscript,
+    super::ast_driver::Lowering::KwSubscript,
+];
+
 impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
     fn lowering(&self) -> Option<super::ast_driver::Lowering> {
         Some(super::ast_driver::Lowering::GenericPolyfill)
@@ -2091,19 +2179,7 @@ impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
     /// folds, the `LiteralString` a `literal str` is written as, the private alias names, the
     /// tuple, named tuple and match types, and the variance keywords as `TypeVar` arguments
     fn subsumes(&self) -> &'static [super::ast_driver::Lowering] {
-        &[
-            super::ast_driver::Lowering::TupleLiteralType,
-            super::ast_driver::Lowering::AnonNamedTuple,
-            super::ast_driver::Lowering::MatchType,
-            super::ast_driver::Lowering::SymbolicTypeOp,
-            super::ast_driver::Lowering::LiteralString,
-            super::ast_driver::Lowering::Modifiers,
-            super::ast_driver::Lowering::VisibilityRename,
-            super::ast_driver::Lowering::VarianceStrip,
-            super::ast_driver::Lowering::RuntimeVariance,
-            super::ast_driver::Lowering::ClassSubscript,
-            super::ast_driver::Lowering::KwSubscript,
-        ]
+        SUBSUMED
     }
 
     fn run(
@@ -2136,6 +2212,8 @@ impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
             .map(|(index, _)| index)
             .collect();
         ctx.withdrawn_text_edits.extend(withdrawn);
+        ctx.withdrawn_template_edits
+            .extend(std::mem::take(&mut inner.carried_templates));
         let emits_any = inner.needed_imports_any;
         for line in
             std::mem::take(&mut inner.needed_imports).into_lines(&inner.constructors, self.written)
@@ -2639,6 +2717,30 @@ mod tests {
                 from ty_extensions import JustFloat
                 from typing_extensions import TypeAliasType
                 Point = TypeAliasType(\"Point\", tuple[JustFloat, JustFloat])
+            "},
+        );
+    }
+
+    /// a `??` the alias value, bound or default holds is lowered by an edit of its own, which
+    /// the polyfill writes into the call it replaces the declaration with, a type parameter
+    /// the `??` reads renamed with the others
+    #[test]
+    fn a_coalesce_in_a_polyfilled_declaration_is_lowered() {
+        check(
+            indoc! {"
+                from typing import Annotated
+                d: dict[object, int] = {}
+                type A[T] = Annotated[T, d.get(T) ?? 0]
+                class B[T: Annotated[int, d.get(1) ?? 1] = Annotated[int, d.get(2) ?? 2]]: ...
+            "},
+            indoc! {"
+                from typing_extensions import TypeVar, TypeAliasType
+                from typing import Annotated, Generic
+                d: dict[object, int] = {}
+                _T = TypeVar(\"_T\")
+                A = TypeAliasType(\"A\", Annotated[_T, ([__by_t_0__ for __by_t_0__ in (d.get(_T),) if __by_t_0__ is not None] or [0])[0]], type_params=(_T,))
+                _T_1 = TypeVar(\"_T_1\", bound=Annotated[int, ([__by_t_0__ for __by_t_0__ in (d.get(1),) if __by_t_0__ is not None] or [1])[0]], default=Annotated[int, ([__by_t_0__ for __by_t_0__ in (d.get(2),) if __by_t_0__ is not None] or [2])[0]])
+                class B(Generic[_T_1]): ...
             "},
         );
     }

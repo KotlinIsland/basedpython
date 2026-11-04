@@ -377,29 +377,7 @@ impl<'src> CallableSyntax<'src> {
 
     /// Render `range`'s source with every substitution inside it applied.
     fn sweep_substitutions(&self, range: TextRange) -> String {
-        let mut subs: Vec<(TextRange, &str)> = self
-            .substitutions
-            .iter()
-            .filter(|(candidate, _)| range.contains_range(*candidate))
-            .map(|(candidate, name)| (*candidate, name.as_str()))
-            .collect();
-        // an insertion at an offset goes ahead of a replacement starting there
-        subs.sort_by_key(|(candidate, _)| (candidate.start(), candidate.end()));
-
-        let mut out = String::new();
-        let mut cursor = range.start();
-        for (sub_range, name) in subs {
-            // an outer substitution swallows any nested one; the cursor has
-            // already passed those
-            if sub_range.start() < cursor {
-                continue;
-            }
-            out.push_str(&self.source[usize::from(cursor)..usize::from(sub_range.start())]);
-            out.push_str(name);
-            cursor = sub_range.end();
-        }
-        out.push_str(&self.source[usize::from(cursor)..usize::from(range.end())]);
-        out
+        sweep_substitutions(self.source, range, &self.substitutions)
     }
 
     /// the return type of `ct` as python spells it. a narrowing predicate,
@@ -944,7 +922,8 @@ impl<'src> CallableSyntax<'src> {
             Expr::Subscript(s) => {
                 // `Annotated[T, meta…]` — only the first slice element is a type
                 // position; the rest is arbitrary metadata and must stay verbatim
-                // (lowering a string there would wrongly wrap it in `Literal[…]`)
+                // (lowering a string there would wrongly wrap it in `Literal[…]`),
+                // apart from what the value lowerings handed in as substitutions wrote
                 let annotated = is_named(&s.value, "Annotated");
                 let slice_rewrite = match s.slice.as_ref() {
                     Expr::Tuple(t) if !t.parenthesized => {
@@ -957,7 +936,7 @@ impl<'src> CallableSyntax<'src> {
                                 .enumerate()
                                 .map(|(i, (r, e))| {
                                     if annotated && i > 0 {
-                                        self.src(e.range()).to_owned()
+                                        self.sweep_substitutions(e.range())
                                     } else if let Some(text) = r {
                                         text
                                     } else {
@@ -1147,6 +1126,36 @@ pub(crate) fn lower_type_expr_full(
     // (`float` → `JustFloat`, a literal → `Literal[…]`, `dynamic` → `Any`)
     rewrite_type_expr_with_imports(source, written, types, expr, config.float_literals)
         .map(|(text, _)| text)
+}
+
+/// `range`'s source with every one of `substitutions` inside it applied
+pub(crate) fn sweep_substitutions(
+    source: &str,
+    range: TextRange,
+    substitutions: &[(TextRange, String)],
+) -> String {
+    let mut subs: Vec<(TextRange, &str)> = substitutions
+        .iter()
+        .filter(|(candidate, _)| range.contains_range(*candidate))
+        .map(|(candidate, name)| (*candidate, name.as_str()))
+        .collect();
+    // an insertion at an offset goes ahead of a replacement starting there
+    subs.sort_by_key(|(candidate, _)| (candidate.start(), candidate.end()));
+
+    let mut out = String::new();
+    let mut cursor = range.start();
+    for (sub_range, name) in subs {
+        // an outer substitution swallows any nested one; the cursor has
+        // already passed those
+        if sub_range.start() < cursor {
+            continue;
+        }
+        out.push_str(&source[usize::from(cursor)..usize::from(sub_range.start())]);
+        out.push_str(name);
+        cursor = sub_range.end();
+    }
+    out.push_str(&source[usize::from(cursor)..usize::from(range.end())]);
+    out
 }
 
 /// the type a use-site variance keyword or a type modifier marks, when `expr` is one
