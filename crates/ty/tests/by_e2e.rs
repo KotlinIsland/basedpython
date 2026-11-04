@@ -5846,6 +5846,73 @@ def main():
     );
 }
 
+/// `run --compiled` analyses an imported module at the version of the interpreter it runs
+/// on, as the fallback it embeds is transpiled for. analysed at ty's newest python, the version test below took its
+/// first branch, laid `LIMIT` out as a `float`, and refused the `int` the interpreter's own
+/// branch bound
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_compiled_analyses_a_module_at_the_interpreter_s_version() {
+    let Some(python) = native_interpreter() else {
+        eprintln!("skipping: no interpreter new enough for a native build");
+        return;
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("limits.by"),
+        "import sys
+
+if sys.version_info >= (3, 15):
+    LIMIT = 1.5
+else:
+    LIMIT = 2
+
+def doubled() -> object:
+    return LIMIT * 2
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import limits
+
+def main():
+    print(limits.doubled(), limits.doubled.__code__.co_filename)
+",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["run", "--compiled", "--python"])
+        .arg(&python)
+        .arg("main")
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
+        eprintln!("skipping: no working C toolchain");
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "by run --compiled failed:\n{stderr}"
+    );
+    // a compiled function is installed behind a forwarder, so the answer came from the
+    // extension rather than from the source it embeds
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "4 <by native forwarder>",
+        "stderr:\n{stderr}"
+    );
+}
+
 #[test]
 fn a_stamp_that_is_not_a_pair_is_refused() {
     let (_, stderr, code) = run_main_stamped("def main(): ...\n", &["GIT_SHA"]);

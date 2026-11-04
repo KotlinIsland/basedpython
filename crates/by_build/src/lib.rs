@@ -315,6 +315,23 @@ fn render_declines<'a>(declines: impl Iterator<Item = &'a by_ir::function::Decli
         .join("\n")
 }
 
+/// lower `.by` source on its own, analysed at the version of the interpreter `toolchain`
+/// builds for, which is the version its interpreted fallback is transpiled for. for a caller
+/// that adjusts the module before handing it to [`build_lowered`]
+pub fn lower_source(
+    source: &str,
+    module_name: impl Into<by_ir::ModuleName>,
+    options: &Options,
+    toolchain: Option<&Toolchain>,
+) -> by_ir::function::ModuleIr {
+    by_irbuild::module_from_source_at(
+        source,
+        module_name,
+        options.lowering(),
+        fallback_config(options, toolchain).min_version,
+    )
+}
+
 /// lower `.by` source, attaching the transpiled python that supplies the
 /// module's interpreted definitions
 fn lower(
@@ -324,12 +341,7 @@ fn lower(
     toolchain: Option<&Toolchain>,
 ) -> Result<by_ir::function::ModuleIr> {
     finish(
-        by_irbuild::module_from_source_at(
-            source,
-            module_name,
-            options.lowering(),
-            fallback_config(options, toolchain).min_version,
-        ),
+        lower_source(source, module_name, options, toolchain),
         source,
         options,
         toolchain,

@@ -484,7 +484,7 @@ pub(crate) fn cmd_run(
             if is_entry {
                 continue;
             }
-            let mut lowered = by_irbuild::module_from_source(source, name, options.lowering());
+            let mut lowered = by_build::lower_source(source, name, &options, Some(&toolchain));
             lowered.lines = Some(by_ir::function::LineTable::new(
                 entry.by_path.display().to_string(),
                 source,
