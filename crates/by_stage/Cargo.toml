@@ -19,6 +19,7 @@ ruff_db = { workspace = true, features = ["os"] }
 ruff_python_ast = { workspace = true }
 ruff_python_literal = { workspace = true }
 ruff_python_parser = { workspace = true }
+ruff_ranged_value = { workspace = true }
 ruff_text_size = { workspace = true }
 ty_module_resolver = { workspace = true }
 ty_project = { workspace = true }

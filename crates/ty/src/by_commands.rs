@@ -29,8 +29,8 @@ use by_stage::emit::{
 use by_stage::interpreter::{Interpreter, discover_interpreter};
 use by_stage::packages::{directory_packages, stage_package_initializers};
 use by_stage::project::{
-    BY_SOURCES, COMPILABLE_SOURCES, Rebuilder, build_project_db, build_run_project_db,
-    may_contain_sources, module_roots, source_files,
+    BY_SOURCES, COMPILABLE_SOURCES, Rebuilder, build_project_db, build_project_db_for,
+    build_run_project_db, may_contain_sources, module_roots, source_files,
 };
 use by_stage::record::{BuildRecord, parse_soundness, stage_build_record};
 use by_stage::run_module::Entry;
@@ -1436,6 +1436,21 @@ pub(crate) fn cmd_compile(
     // gradual, and `--no-any` would then fail on noise
     let (db, project, rebuilder, root) =
         build_project_db(&cwd, COMPILABLE_SOURCES, Some(&out_dir))?;
+    // and a second one the native modules are lowered against, at the version of the
+    // interpreter they are built for. the first is at the project's version, which is what the
+    // tree's python is written for and checked at; a `sys.version_info` test analysed there
+    // settles which branch binds a name as the interpreter importing the extension never does,
+    // and the module then lays the value out as that branch binds it
+    let analysed_at = by_build::analysis_version(&options, Some(&toolchain));
+    let (lowering_db, lowering_files, _, _) = build_project_db_for(
+        &cwd,
+        COMPILABLE_SOURCES,
+        Some(&out_dir),
+        None,
+        Some(analysed_at),
+    )?;
+    let lowering_files: HashMap<PathBuf, ruff_db::files::File> =
+        lowering_files.into_iter().collect();
 
     // the database holds the whole project so a type imported from a sibling
     // resolves, but only the files that were *asked for* are checked and emitted.
@@ -1590,10 +1605,19 @@ pub(crate) fn cmd_compile(
                 Err(error) => break 'compiling Err(error),
             };
 
-            let program_file = ty_python_semantic::Db::program_file(&*db, *file);
-            let parsed =
-                ruff_db::parsed::parsed_module(&*db, program_file.python_file(&*db)).load(&*db);
-            let model = ty_python_semantic::LoweringModel::new(&*db, program_file);
+            let Some(&lowered_file) = lowering_files.get(path) else {
+                break 'compiling Err(anyhow::anyhow!(
+                    "{} is not in the project analysed at python {analysed_at}",
+                    path.display()
+                ));
+            };
+            let program_file = ty_python_semantic::Db::program_file(&*lowering_db, lowered_file);
+            let parsed = ruff_db::parsed::parsed_module(
+                &*lowering_db,
+                program_file.python_file(&*lowering_db),
+            )
+            .load(&*lowering_db);
+            let model = ty_python_semantic::LoweringModel::new(&*lowering_db, program_file);
             // a `.py` source needs no transpiling to be its own interpreted fallback
             let mut options = options.clone();
             if path.extension().is_some_and(|x| x == "py") {
@@ -1606,7 +1630,7 @@ pub(crate) fn cmd_compile(
                     ty_python_semantic::Db::analysis_settings(&*db, *file).compatibility;
             }
             let mut lowered = by_irbuild::build_module(
-                &*db,
+                &*lowering_db,
                 &model.program_environment(),
                 &model,
                 parsed.suite(),

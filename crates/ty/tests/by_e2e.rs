@@ -5913,6 +5913,75 @@ def main():
     );
 }
 
+/// a whole-project `compile` analyses each module at the version of the interpreter it builds
+/// for, as the fallback the module embeds is transpiled for, rather than at the project's. the
+/// project declares no version, so it is checked at ty's newest python: analysed there, the
+/// version test below took its first branch, laid `LIMIT` out as a `float`, and refused the
+/// `int` the interpreter's own branch bound
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn compile_analyses_a_module_at_the_interpreter_s_version() {
+    let Some(python) = native_interpreter() else {
+        eprintln!("skipping: no interpreter new enough for a native build");
+        return;
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"limits\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("limits.by"),
+        "import sys
+
+if sys.version_info >= (3, 15):
+    LIMIT = 1.5
+else:
+    LIMIT = 2
+
+def doubled() -> object:
+    return LIMIT * 2
+",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .env(EnvVars::PYTHON, &python)
+        .args(["compile", "limits.by"])
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
+        eprintln!("skipping: no working C toolchain");
+        return;
+    }
+    assert!(output.status.success(), "by compile failed:\n{stderr}");
+
+    let imported = Command::new(&python)
+        .args([
+            "-c",
+            "import limits; print(limits.doubled(), limits.doubled.__code__.co_filename)",
+        ])
+        .current_dir(dir.path().join("build"))
+        .output()
+        .expect("failed to spawn python");
+    // a compiled function is installed behind a forwarder, so the answer came from the
+    // extension rather than from the source it embeds
+    assert_eq!(
+        String::from_utf8_lossy(&imported.stdout).trim(),
+        "4 <by native forwarder>",
+        "stderr:\n{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+}
+
 #[test]
 fn a_stamp_that_is_not_a_pair_is_refused() {
     let (_, stderr, code) = run_main_stamped("def main(): ...\n", &["GIT_SHA"]);

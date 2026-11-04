@@ -22,7 +22,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use ruff_db::system::{OsSystem, SystemPath, SystemPathBuf};
+use ruff_python_ast::PythonVersion;
+use ruff_ranged_value::RangedValue;
 use ty_project::metadata::options::{EnvironmentOptions, Options};
+use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::value::RelativePathBuf;
 use ty_project::{Db, ProjectDatabase, ProjectMetadata};
 
@@ -309,22 +312,28 @@ pub fn build_project_db(
     extensions: &[&str],
     output: Option<&Path>,
 ) -> anyhow::Result<ProjectBuild> {
-    build_project_db_for(cwd, extensions, output, None)
+    build_project_db_for(cwd, extensions, output, None, None)
 }
 
 /// [`build_project_db`], checking the project against the python environment `python` — an
 /// interpreter or the environment holding it, as `by check --python` takes — rather than the
-/// one the project's configuration and discovery would find
+/// one the project's configuration and discovery would find, and analysing it at
+/// `python_version` rather than at the version the project declares
 ///
 /// what runs a program decides which packages it imports, so a command that runs the program on
 /// an interpreter it was told about has to check it against that interpreter's packages: checked
 /// against another environment, an import the program will find is reported as unresolved, and
 /// one it will not find passes
-fn build_project_db_for(
+///
+/// and it decides which branch of a `sys.version_info` test binds a name, so code compiled for
+/// one interpreter has to be analysed at that interpreter's version: analysed at another, a
+/// value is laid out as the branch the interpreter never takes binds it
+pub fn build_project_db_for(
     cwd: &Path,
     extensions: &[&str],
     output: Option<&Path>,
     python: Option<&SystemPath>,
+    python_version: Option<PythonVersion>,
 ) -> anyhow::Result<ProjectBuild> {
     // the project root must be canonicalized the same way the included files
     // are (below) so it stays a path *prefix* of them: otherwise a file's
@@ -343,10 +352,18 @@ fn build_project_db_for(
     let system = OsSystem::new(sys_cwd);
     let mut project_metadata = ProjectMetadata::discover(sys_cwd, &system)
         .with_context(|| format!("failed to discover project at {sys_cwd}"))?;
-    if let Some(python) = python {
+    let python_version = python_version
+        .map(|version| {
+            SupportedPythonVersion::try_from(version).map_err(|version| {
+                anyhow::anyhow!("ty cannot analyse a project at python {version}")
+            })
+        })
+        .transpose()?;
+    if python.is_some() || python_version.is_some() {
         project_metadata.set_override_options(Options {
             environment: Some(EnvironmentOptions {
-                python: Some(RelativePathBuf::cli(python)),
+                python: python.map(RelativePathBuf::cli),
+                python_version: python_version.map(RangedValue::cli),
                 ..EnvironmentOptions::default()
             }),
             ..Options::default()
@@ -448,7 +465,7 @@ pub fn build_run_project_db(
     cwd: &Path,
     python: Option<&SystemPath>,
 ) -> anyhow::Result<ProjectBuild> {
-    build_project_db_for(cwd, BY_SOURCES, None, python)
+    build_project_db_for(cwd, BY_SOURCES, None, python, None)
 }
 
 /// whether the project `db` holds has a source `by run` would stage, which the language server

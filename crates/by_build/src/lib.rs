@@ -328,8 +328,18 @@ pub fn lower_source(
         source,
         module_name,
         options.lowering(),
-        fallback_config(options, toolchain).min_version,
+        analysis_version(options, toolchain),
     )
+}
+
+/// the version a module built for the interpreter `toolchain` builds for is analysed at, the
+/// version its interpreted fallback is transpiled for — see `fallback_config`. a caller that
+/// lowers against a database of its own builds that database at this version
+pub fn analysis_version(
+    options: &Options,
+    toolchain: Option<&Toolchain>,
+) -> by_transforms::PythonVersion {
+    fallback_config(options, toolchain).min_version
 }
 
 /// lower `.by` source, attaching the transpiled python that supplies the
