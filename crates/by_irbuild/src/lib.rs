@@ -6892,6 +6892,12 @@ fn presence_where_a_finalizer_reads(
 /// ran on is in — see the emitter's `delete_field` — which is how a delete from another
 /// module reaches a field this one never deletes.
 ///
+/// the byte is still what a delete written here needs, because of what the module body
+/// builds: an instance it built is moved onto the emitted type once it has run, and a move
+/// carries a field over absent only where the layout has a byte for it — see
+/// `By_MovedInstance`. without one, `c = C(); del c.x` at module level left `c` an instance
+/// of the interpreted class, which `C` no longer names.
+///
 /// the names are collected module-wide rather than per class, for two reasons. a
 /// delete need not be written in a method at all — `del handle.buffer` in a plain
 /// function reaches the same field — and a subclass's layout begins with its base's,

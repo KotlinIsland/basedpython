@@ -42052,6 +42052,108 @@ fn an_instance_moved_between_compiled_classes_laid_out_apart_is_refused() {
     );
 }
 
+/// a read straight after a write and a `del` in the same function finds the field gone: the
+/// write proved the field there, and the `del` takes that proof away again
+#[test]
+fn a_field_deleted_where_it_was_written_is_gone() {
+    agree_python(
+        "deletewritten",
+        "\
+class Held:
+    def __init__(self) -> None:
+        self.count = 1
+        self.tag: object = 'first'
+
+    def written_then_deleted(self) -> int:
+        self.count = 5
+        del self.count
+        return self.count
+
+    def tag_written_then_deleted(self) -> object:
+        self.tag = 'second'
+        del self.tag
+        return self.tag
+
+    def deleted_then_written(self) -> int:
+        del self.count
+        self.count = 7
+        return self.count
+
+    def deleted_twice(self) -> None:
+        del self.tag
+        del self.tag
+
+
+def matched(h: Held) -> str:
+    match h:
+        case Held(count=c):
+            return 'count ' + str(c)
+        case _:
+            return 'no count'
+",
+        &[
+            "[(repr(_capture(h.written_then_deleted)), hasattr(h, 'count'), vars(h)) \
+              for h in [m.Held()]]",
+            "[(repr(_capture(h.tag_written_then_deleted)), hasattr(h, 'tag'), vars(h)) \
+              for h in [m.Held()]]",
+            "[(h.deleted_then_written(), sorted(vars(h).items())) for h in [m.Held()]]",
+            "[(repr(_capture(h.deleted_twice)), vars(h)) for h in [m.Held()]]",
+            "[(m.matched(h), delattr(h, 'count'), m.matched(h)) for h in [m.Held()]]",
+            "[(delattr(h, 'tag'), setattr(h, 'tag', 'back'), h.tag) for h in [m.Held()]]",
+        ],
+    );
+}
+
+/// an instance the module body built and deleted a field of is still an instance of the
+/// emitted class once the module has run
+///
+/// what the body built is moved onto the emitted type when it finishes, and only a field with
+/// a presence byte can be moved over absent. a field the module deletes takes one for that
+/// reason: without it, the instance was left an instance of the interpreted class, which the
+/// name no longer stands for
+#[test]
+fn an_instance_the_module_body_deleted_a_field_of_is_moved_onto_the_class() {
+    let Some(compiled) = agree_python_built(
+        "deletemoved",
+        "\
+class C:
+    def __init__(self) -> None:
+        self.x = 1
+        self.tag: object = 't'
+
+    def read(self) -> int:
+        return self.x
+
+
+c = C()
+del c.x
+d = C()
+del d.tag
+",
+        &[
+            "(type(m.c) is m.C, type(m.d) is m.C)",
+            "(hasattr(m.c, 'x'), hasattr(m.d, 'tag'))",
+            "_capture(m.c.read)",
+            "[(setattr(m.c, 'x', 5), m.c.read())]",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_deletemoved as m\n\
+             assert m.__file__.endswith(('.so', '.pyd')), m.__file__\n\
+             print(type(m.C.read).__name__)\n",
+        ),
+        "method_descriptor"
+    );
+}
+
 /// a field the module never deletes is deleted from outside it as python deletes one
 ///
 /// every field python can name has an absent state, the one an instance `__init__` never
