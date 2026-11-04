@@ -7116,6 +7116,44 @@ def total() -> int:
     );
 }
 
+/// an element drawn by a loop is checked against a class declared further down only once the
+/// module has bound it, and passes unchecked before, even where the loop would hold it as an
+/// instance of the emitted class
+#[test]
+fn an_element_narrowed_to_a_class_declared_further_down_passes_until_it_is_bound() {
+    agree_with_declines(
+        "oncebound_element",
+        "\
+class Holder:
+    later: list[Later]
+
+    def __init__(self, later: list[Later]) -> None:
+        self.later = later
+
+
+def total(holder: Holder) -> int:
+    n = 0
+    for later in holder.later:
+        n += later.size
+    return n
+
+
+class Later:
+    size: int
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+",
+        &[
+            "m.total(m.Holder([m.Later(2), m.Later(3)]))",
+            "_capture(m.total, m.Holder([__import__('types').SimpleNamespace(size=5)]))",
+            "(lambda holder: (delattr(m, 'Later'), \
+               setattr(holder, 'later', [__import__('types').SimpleNamespace(size=5)]), \
+               m.total(holder))[2])(m.Holder([m.Later(1)]))",
+        ],
+    );
+}
+
 /// a `__new__` returning its own class runs before the class statement has bound the name,
 /// so its result is checked the same way, and the class compiles rather than being left to
 /// its interpreted definition over that check

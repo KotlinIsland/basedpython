@@ -15761,17 +15761,19 @@ impl Lowering<'_, '_> {
     /// the classes a soundness check on each element a loop draws names, read where the
     /// loop begins, or `None` where the representation `ty` already proves the answer
     fn sound_target(&mut self, ty: &RType, check: &SiteCheck) -> Lowered<Option<SoundTarget>> {
-        let Some(target) = self.sound_plan(ty, check)? else {
-            return Ok(None);
-        };
         // the interpreted build decides once, where the loop begins, whether every name is
-        // bound, and draws every element unchecked where one is not
+        // bound, and draws every element unchecked where one is not. asked before whether the
+        // representation proves the check: an element narrowed to an emitted class was tested
+        // against it as it was drawn, which raises where the unchecked element passes
         if !check.once_bound.is_empty() {
             return Err(Decline::new(
                 "a soundness check on the elements a loop draws, against a class the module \
                  may not have bound yet when it runs, is not lowered",
             ));
         }
+        let Some(target) = self.sound_plan(ty, check)? else {
+            return Ok(None);
+        };
         self.resolve_sound_target(target).map(Some)
     }
 

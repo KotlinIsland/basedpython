@@ -602,6 +602,33 @@ class A:
 }
 
 #[test]
+fn a_soundness_check_on_elements_narrowed_to_a_class_declared_further_down_declines() {
+    // each element is narrowed to the emitted class as it is drawn, which tests it against
+    // the class whether or not the module has bound the name yet, and so proves the check
+    // only where the interpreted build makes it
+    let reason = decline_for(
+        "\
+class Holder:
+    later: list[Later]
+
+def total(holder: Holder) -> int:
+    n = 0
+    for later in holder.later:
+        n += later.size
+    return n
+
+class Later:
+    size: int
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+",
+        "total",
+    );
+    assert!(reason.contains("may not have bound yet"), "{reason}");
+}
+
+#[test]
 fn a_gradual_parameter_is_an_object() {
     // `object` assumes nothing, so no check is needed and nothing declines
     let ir = ir("def f(a) -> None:\n    pass\n");
