@@ -42409,6 +42409,44 @@ class Box:
     );
 }
 
+/// `del obj.__dict__` removes every attribute, as python's lets go of the instance's dict. a
+/// mapping held from before goes on saying what the object held, a read of a field raises
+/// and a write sets it again. it used to refuse with `cannot delete __dict__`
+#[test]
+fn deleting_an_instance_dict_removes_every_attribute() {
+    agree_python(
+        "dictdelete",
+        "\
+class Record:
+    def __init__(self, a: int, b: str) -> None:
+        self.a = a
+        self.b = b
+
+    def both(self) -> str:
+        return str(self.a) + self.b
+
+
+class Box:
+    def __init__(self, held: object, tag: str) -> None:
+        self.held = held
+        self.tag = tag
+",
+        &[
+            "[(setattr(r, 'extra', 3), delattr(r, '__dict__'), vars(r), dict(d), d is r.__dict__, \
+               [hasattr(r, n) for n in ('a', 'b', 'extra')], repr(_capture(r.both))) \
+              for r in [m.Record(1, 'x')] for d in [r.__dict__]]",
+            "[(delattr(r, '__dict__'), setattr(r, 'a', 2), vars(r), r.a, repr(_capture(r.both)), \
+               setattr(r, 'b', 'y'), r.both(), vars(r)) for r in [m.Record(1, 'x')]]",
+            "[(delattr(r, '__dict__'), delattr(r, '__dict__'), repr(_capture(delattr, r, 'a')), \
+               setattr(r, 'z', 5), vars(r)) for r in [m.Record(1, 'x')]]",
+            "[(delattr(r, '__dict__'), setattr(r, '__dict__', {'a': 4}), r.a, vars(r)) \
+              for r in [m.Record(1, 'x')]]",
+            "[(setattr(b, 'held', type('Fin', (), {'__del__': lambda self: setattr(b, 'seen', sorted(vars(b)))})()), \
+               delattr(b, '__dict__'), vars(b)) for b in [m.Box(None, 'x')]][0][2]",
+        ],
+    );
+}
+
 /// and it releases what the field held exactly once
 ///
 /// a delete that forgot to release leaks the value; one that cleared the byte without

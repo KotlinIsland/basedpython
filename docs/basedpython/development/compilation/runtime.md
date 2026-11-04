@@ -125,6 +125,9 @@ this; a field write pays one test of that word.
 one difference remains, and it is loud: `type(vars(o))` names the mapping rather than
 `dict`.
 
+`del o.__dict__` lets go of the dict as python's does: every attribute is gone, a read
+of a field raises `AttributeError` and a write sets it again.
+
 a field is deleted as python deletes an attribute — `del o.f` from this module or from any
 other, `del o.__dict__[f]` or `o.__dict__.clear()` — because every field has the state an
 instance `__init__` never ran on is in, and a delete puts it back there. a read then
