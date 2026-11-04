@@ -560,6 +560,69 @@ fn compile_emits_only_the_files_it_was_given_and_still_resolves_the_others() {
     );
 }
 
+#[test]
+fn compile_checks_the_files_it_was_given_as_check_does() {
+    // a sibling of a named file is resolved, not checked. the checker runs its lints in
+    // every file the project claims, and a lint reads further code of its own — the
+    // override check reads each base class's methods — so a compile whose project claimed
+    // every module did that for every module the named file's inference reached. on a
+    // copy of the stdlib that was most of it, and `by compile configparser.py` ran for
+    // minutes after `by check configparser.py` had finished
+    //
+    // what tells the two apart from outside is a note the checker adds only where the
+    // project claims the code it points at: `P.m` is in `lib.py`, which `by check
+    // main.py` does not claim, so its diagnostic goes without the advice to change
+    // `m`'s body
+    let dir = Scratch::new("by_cli_compile_checks_as_check");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("lib.py"),
+        "from typing import Protocol\n\n\nclass P(Protocol):\n    def m(self) -> None: ...\n\n\nclass C(P):\n    pass\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.py"), "from lib import C\n\nC()\n").unwrap();
+
+    let checked = Command::new(env!("CARGO_BIN_EXE_by"))
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["check", "main.py"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to spawn by");
+    let checked = String::from_utf8_lossy(&checked.stdout).into_owned();
+    assert!(
+        checked.contains("Cannot instantiate abstract class `C`"),
+        "the check reports the instantiation:\n{checked}"
+    );
+
+    let out = dir.join("build");
+    let compiled = Command::new(env!("CARGO_BIN_EXE_by"))
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["compile", "main.py", "-o"])
+        .arg(&out)
+        .arg("--emit-c-only")
+        .current_dir(&dir)
+        .output()
+        .expect("failed to spawn by");
+    if refused_for_python_version(&compiled) {
+        return;
+    }
+    let reported = String::from_utf8_lossy(&compiled.stderr);
+    assert!(
+        compiled.status.success(),
+        "by exited with error:\n{reported}"
+    );
+    assert!(
+        reported.contains(&checked),
+        "`by compile main.py` reports what `by check main.py` reports\n\
+         check:\n{checked}\ncompile:\n{reported}"
+    );
+}
+
 /// write a project of package members under `dir`, each answering with its own
 /// dotted name
 fn write_package_project(dir: &std::path::Path) {

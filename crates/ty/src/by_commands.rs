@@ -1445,35 +1445,17 @@ pub(crate) fn cmd_compile(
     // manifest as everything else, or nothing ever takes a stale one back
     let mut staging = Staging::new(&out_dir);
 
-    // one database for the whole project, so a type imported from a sibling module
-    // resolves. lowering each file on its own is sound — an unresolved class
-    // degrades to the object protocol — but it makes every imported type look
-    // gradual, and `--no-any` would then fail on noise
+    // one database for the whole project, which is what the output tree is written from: every
+    // module of it reaches the tree, as `by build` would write it
     let (db, project, rebuilder, root) =
         build_project_db(&cwd, COMPILABLE_SOURCES, Some(&out_dir))?;
-    // and a second one the native modules are lowered against, at the version of the
-    // interpreter they are built for. the first is at the project's version, which is what the
-    // tree's python is written for and checked at; a `sys.version_info` test analysed there
-    // settles which branch binds a name as the interpreter importing the extension never does,
-    // and the module then lays the value out as that branch binds it
-    let analysed_at = by_build::analysis_version(&options, Some(&toolchain));
-    let (lowering_db, lowering_files, _, _) = build_project_db_for(
-        &cwd,
-        COMPILABLE_SOURCES,
-        Some(&out_dir),
-        None,
-        Some(analysed_at),
-    )?;
-    let lowering_files: HashMap<PathBuf, ruff_db::files::File> =
-        lowering_files.into_iter().collect();
 
-    // the database holds the whole project so a type imported from a sibling
-    // resolves, but only the files that were *asked for* are checked and emitted.
-    // compiling the project regardless of the arguments is not a harmless
-    // superset: it costs every other module's build time, it fails the command
-    // for a diagnostic in a file nobody named, and — because the argument is
-    // ignored rather than rejected — it silently compiles a file beside the one
-    // under test, which has already invalidated one delta-debugging run here
+    // only the files that were *asked for* are checked and emitted. compiling the
+    // project regardless of the arguments is not a harmless superset: it costs every
+    // other module's build time, it fails the command for a diagnostic in a file nobody
+    // named, and — because the argument is ignored rather than rejected — it silently
+    // compiles a file beside the one under test, which has already invalidated one
+    // delta-debugging run here
     let requested: Vec<PathBuf> = sources
         .iter()
         .map(|source| {
@@ -1500,6 +1482,49 @@ pub(crate) fn cmd_compile(
         return Ok(ExitStatus::Success);
     }
 
+    // the named files are checked and lowered against databases that claim them and nothing
+    // else, as `by check <files>` claims its arguments. the rest of the project still resolves,
+    // so a type imported from a sibling is that type rather than a gradual one (`--no-any`
+    // would fail on that noise), but the checker runs a sibling's lints only in a file the
+    // project claims, and those read further code of their own: through the whole-project
+    // database, compiling one module of a large unannotated project checked most of it
+    let named: Option<Vec<PathBuf>> =
+        (!files.is_empty()).then(|| handles.iter().map(|(path, _)| path.clone()).collect());
+    let checking = named
+        .as_deref()
+        .map(|named| {
+            build_project_db_for(
+                &cwd,
+                COMPILABLE_SOURCES,
+                Some(&out_dir),
+                None,
+                None,
+                Some(named),
+            )
+        })
+        .transpose()?;
+    let (check_db, checked): (&ProjectDatabase, &[(PathBuf, ruff_db::files::File)]) =
+        match &checking {
+            Some((check_db, checked, _, _)) => (check_db, checked),
+            None => (&db, &handles),
+        };
+    // the native modules are lowered at the version of the interpreter they are built for. the
+    // check is at the project's version, which is what the tree's python is written for; a
+    // `sys.version_info` test analysed there settles which branch binds a name as the
+    // interpreter importing the extension never does, and the module then lays the value out as
+    // that branch binds it
+    let analysed_at = by_build::analysis_version(&options, Some(&toolchain));
+    let (lowering_db, lowering_files, _, _) = build_project_db_for(
+        &cwd,
+        COMPILABLE_SOURCES,
+        Some(&out_dir),
+        None,
+        Some(analysed_at),
+        named.as_deref(),
+    )?;
+    let lowering_files: HashMap<PathBuf, ruff_db::files::File> =
+        lowering_files.into_iter().collect();
+
     // a source with nothing to lower blocks, the way it does for `build` and
     // `transpile` — it could not be parsed, or could not be read at all. a *type*
     // diagnostic is advisory: many valid basedpython type forms still read as errors
@@ -1507,19 +1532,19 @@ pub(crate) fn cmd_compile(
     // wrong about them
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut blocked = false;
-    for (_, file) in &handles {
-        let found = db.check_file(*file);
+    for (_, file) in checked {
+        let found = check_db.check_file(*file);
         if found.iter().any(is_unusable_source) {
             blocked = true;
         }
         diagnostics.extend(found);
     }
     if blocked {
-        render_diagnostics(&db, &diagnostics)?;
+        render_diagnostics(check_db, &diagnostics)?;
         return Ok(ExitStatus::Failure);
     }
     if !diagnostics.is_empty() {
-        render_diagnostics(&db, &diagnostics)?;
+        render_diagnostics(check_db, &diagnostics)?;
     }
 
     // `compile` writes a superset of what `build` writes: the whole project as
@@ -2059,7 +2084,7 @@ fn reverse_dir_converting(
 #[allow(clippy::print_stderr)]
 fn forward_dir(dir: &Path, config: &Config) -> anyhow::Result<ExitStatus> {
     let (db, handles, rebuilder, root) =
-        build_project_db_for(dir, BY_SOURCES, None, None, Some(config.min_version))?;
+        build_project_db_for(dir, BY_SOURCES, None, None, Some(config.min_version), None)?;
     if handles.is_empty() {
         eprintln!("no .by files found");
         return Ok(ExitStatus::Success);

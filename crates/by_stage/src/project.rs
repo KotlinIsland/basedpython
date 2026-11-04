@@ -312,7 +312,7 @@ pub fn build_project_db(
     extensions: &[&str],
     output: Option<&Path>,
 ) -> anyhow::Result<ProjectBuild> {
-    build_project_db_for(cwd, extensions, output, None, None)
+    build_project_db_for(cwd, extensions, output, None, None, None)
 }
 
 /// [`build_project_db`], checking the project against the python environment `python` — an
@@ -328,12 +328,19 @@ pub fn build_project_db(
 /// and it decides which branch of a `sys.version_info` test binds a name, so code compiled for
 /// one interpreter has to be analysed at that interpreter's version: analysed at another, a
 /// value is laid out as the branch the interpreter never takes binds it
+///
+/// given `only`, the project claims those of its files and no others, as `by check <files>`
+/// claims the files it is given. the rest of the project still resolves, so an import of a
+/// sibling reads the sibling, but the sibling is not the project's to check: the checker runs
+/// its lints in a file the project claims, and a lint in a sibling reads further code of its
+/// own, which a command about the named files has no use for
 pub fn build_project_db_for(
     cwd: &Path,
     extensions: &[&str],
     output: Option<&Path>,
     python: Option<&SystemPath>,
     python_version: Option<PythonVersion>,
+    only: Option<&[PathBuf]>,
 ) -> anyhow::Result<ProjectBuild> {
     // the project root must be canonicalized the same way the included files
     // are (below) so it stays a path *prefix* of them: otherwise a file's
@@ -380,8 +387,24 @@ pub fn build_project_db_for(
     let sys_root = SystemPath::from_std_path(&canonical_root)
         .with_context(|| format!("non-utf8 path: {}", canonical_root.display()))?;
 
+    let only: Option<Vec<SystemPathBuf>> = only
+        .map(|only| {
+            only.iter()
+                .map(|path| {
+                    SystemPath::from_std_path(path)
+                        .map(SystemPath::to_path_buf)
+                        .with_context(|| format!("non-utf8 path: {}", path.display()))
+                })
+                .collect()
+        })
+        .transpose()?;
+
     let metadata = project_metadata.clone();
     let mut db = ProjectDatabase::use_defaults(project_metadata, system);
+    // an input like any other, so it is set before the freeze below
+    if let Some(only) = only {
+        db.project().set_included_paths(&mut db, only);
+    }
     // what `by check` does to its db, for the same reasons: the command runs once and changes
     // no input, so salsa need not record a dependency on each one, and every parsed syntax
     // tree is kept until it exits rather than evicted, a trade only a short-lived db should
@@ -465,7 +488,7 @@ pub fn build_run_project_db(
     cwd: &Path,
     python: Option<&SystemPath>,
 ) -> anyhow::Result<ProjectBuild> {
-    build_project_db_for(cwd, BY_SOURCES, None, python, None)
+    build_project_db_for(cwd, BY_SOURCES, None, python, None, None)
 }
 
 /// whether the project `db` holds has a source `by run` would stage, which the language server
