@@ -722,6 +722,33 @@ report(Fahrenheit.__from__(Celsius()))
         );
     }
 
+    /// a `let` or `final` declaration closes the `Final[` it is written as just past its
+    /// annotation, so the conversion of its value, which writes from there on, keeps it
+    #[test]
+    fn a_set_display_lowers_to_a_frozenset_in_a_read_only_declaration() {
+        let out = check(indoc! {"
+            let a: frozenset[int] = {1, 2}
+            final b: frozenset[int]={3}
+            let c: (frozenset[int]) = {4}
+            class K:
+                let d: frozenset[int] = {5}
+                final e: frozenset[int] = {6}
+            def f() -> frozenset[int]:
+                let g: frozenset[int] = {7}
+                return g
+        "});
+        for line in [
+            "a: Final[frozenset[int]] = frozenset({1, 2})",
+            "b: Final[frozenset[int]]=frozenset({3})",
+            "c: Final[frozenset[int]] = frozenset({4})",
+            "    d: frozenset[int] = frozenset({5})",
+            "    e: Final[frozenset[int]] = frozenset({6})",
+            "    g: Final[frozenset[int]] = frozenset({7})",
+        ] {
+            assert!(out.contains(line), "expected `{line}`, got:\n{out}");
+        }
+    }
+
     #[test]
     fn an_empty_display_lowers_to_an_empty_set() {
         // no argument at all: construction *is* the conversion here, so the

@@ -37,6 +37,7 @@ use ruff_python_ast::{
     self as ast, Expr, Stmt, StmtAnnAssign, StmtClassDef, StmtFunctionDef, StmtTypeAlias,
 };
 use ruff_python_stdlib::basedpython::visibility_rename;
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 use std::collections::HashMap;
 use ty_python_semantic::types::ide_support::SealedListing;
@@ -200,6 +201,39 @@ impl<'src> Modifiers<'src> {
             .max(stmt.target.range().end())
             .max(stmt.range().start());
         super::source_util::parenthesized_value_range(self.source, value.range(), written_before)
+    }
+
+    /// the edit that ends a typed declaration's annotation with `close` — `]` for the
+    /// `Final[` or `ClassVar[` written around it, nothing in a class body. it reaches only
+    /// as far as the `=`, so the `=` and the value stay the source's own: a lowering of the
+    /// value (`frozenset[int] = {1}` converting its display) writes from just past the
+    /// annotation, and an edit reaching the value would land inside what that one writes.
+    /// whitespace before the `=` is kept; parentheses or a comment around the annotation
+    /// go, with one space in their place
+    fn close_annotation(
+        &self,
+        annotation_end: TextSize,
+        value: TextRange,
+        close: &str,
+    ) -> Option<Edit> {
+        let equals =
+            SimpleTokenizer::new(self.source, TextRange::new(annotation_end, value.start()))
+                .skip_trivia()
+                .find(|token| token.kind() == SimpleTokenKind::Equals);
+        let Some(equals) = equals else {
+            return Some(Edit::range_replacement(
+                format!("{close} = "),
+                TextRange::new(annotation_end, value.start()),
+            ));
+        };
+        let between = TextRange::new(annotation_end, equals.start());
+        if !self.src(between).chars().all(char::is_whitespace) {
+            Some(Edit::range_replacement(format!("{close} "), between))
+        } else if close.is_empty() {
+            None
+        } else {
+            Some(Edit::insertion(close.to_owned(), annotation_end))
+        }
     }
 
     fn is_synthetic(&self, dec: &ruff_python_ast::Decorator) -> bool {
@@ -696,17 +730,14 @@ impl<'src> Modifiers<'src> {
                 // `class var a: T [= v]` → `a: ClassVar[T] [= v]`
                 let slice = s.slice.as_ref();
                 let pre_range = TextRange::new(stmt_start, slice.range().start());
-                let post_range =
-                    TextRange::new(slice.range().end(), self.value_range(node, value).start());
+                let close =
+                    self.close_annotation(slice.range().end(), self.value_range(node, value), "]");
                 self.needs_classvar = true;
                 self.edits.push(Fix::safe_edit(Edit::range_replacement(
                     format!("{name}: {}[", self.written.imported("typing", "ClassVar")),
                     pre_range,
                 )));
-                self.edits.push(Fix::safe_edit(Edit::range_replacement(
-                    "] = ".to_owned(),
-                    post_range,
-                )));
+                self.edits.extend(close.map(Fix::safe_edit));
             }
             Expr::Subscript(s) if matches!(s.value.as_ref(), Expr::Name(n) if is_let_marker_id(n.id.as_str()) || is_final_marker_id(n.id.as_str())) =>
             {
@@ -720,29 +751,23 @@ impl<'src> Modifiers<'src> {
                 // start at the statement, not the marker, so any modifier prefix
                 // ahead of `let` (e.g. `override let a: T = v`) is erased too
                 let pre_range = TextRange::new(stmt_start, slice.range().start());
-                let post_range =
-                    TextRange::new(slice.range().end(), self.value_range(node, value).start());
+                let value_range = self.value_range(node, value);
                 if self.class_depth > 0 && !is_final {
                     // inside class: `a: T = v` (no Final wrapper; keep the type)
                     self.edits.push(Fix::safe_edit(Edit::range_replacement(
                         format!("{name}: "),
                         pre_range,
                     )));
-                    // post_range covers ` = ` which matches source; emit as-is
-                    self.edits.push(Fix::safe_edit(Edit::range_replacement(
-                        " = ".to_owned(),
-                        post_range,
-                    )));
+                    let close = self.close_annotation(slice.range().end(), value_range, "");
+                    self.edits.extend(close.map(Fix::safe_edit));
                 } else {
                     self.needs_final_annotation = true;
                     self.edits.push(Fix::safe_edit(Edit::range_replacement(
                         format!("{name}: {}[", self.written.imported("typing", "Final")),
                         pre_range,
                     )));
-                    self.edits.push(Fix::safe_edit(Edit::range_replacement(
-                        "] = ".to_owned(),
-                        post_range,
-                    )));
+                    let close = self.close_annotation(slice.range().end(), value_range, "]");
+                    self.edits.extend(close.map(Fix::safe_edit));
                 }
             }
             _ => {}
