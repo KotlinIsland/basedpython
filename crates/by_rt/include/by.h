@@ -10435,10 +10435,13 @@ failed:
 }
 
 /* `obj.__dict__ = mapping`, which python takes as replacing the whole of an object's
- * state — so every name the object has and the mapping does not is removed first */
+ * state — so every name the object has and the mapping does not is removed first. each is
+ * removed from the mapping the object answers `__dict__` with, as `del obj.__dict__[name]`
+ * removes it: python replaces the dict and runs no `__delattr__` and no descriptor, so a
+ * property's deleter standing under one of the names does not run */
 static inline int By_InstanceDictReplace(PyObject *owner, const By_DictField *fields,
                                          PyObject *value) {
-    PyObject *standing;
+    PyObject *view;
     PyObject *keys;
     Py_ssize_t index;
     Py_ssize_t count;
@@ -10453,24 +10456,22 @@ static inline int By_InstanceDictReplace(PyObject *owner, const By_DictField *fi
                      Py_TYPE(value)->tp_name);
         return -1;
     }
-    standing = By_InstanceMapping(owner, fields);
-    if (standing == NULL) return -1;
-    keys = PyDict_Keys(standing);
-    Py_DECREF(standing);
-    if (keys == NULL) return -1;
+    view = By_InstanceDict(owner, fields);
+    if (view == NULL) return -1;
+    keys = PyDict_Keys(view);
+    if (keys == NULL) {
+        Py_DECREF(view);
+        return -1;
+    }
     count = PyList_GET_SIZE(keys);
     for (index = 0; index < count && !failed; index++) {
         PyObject *key = PyList_GET_ITEM(keys, index);
         int held = PySequence_Contains(value, key);
-        if (held < 0 || (held == 0 && PyObject_DelAttr(owner, key) < 0)) failed = 1;
+        if (held < 0 || (held == 0 && By_InstanceDict_assign(view, key, NULL) < 0)) failed = 1;
     }
     Py_DECREF(keys);
-    if (!failed) {
-        PyObject *view = By_InstanceDict(owner, fields);
-        if (view == NULL) return -1;
-        failed = By_InstanceDictWriteAll((ByInstanceDictObject *)view, value) < 0;
-        Py_DECREF(view);
-    }
+    if (!failed) failed = By_InstanceDictWriteAll((ByInstanceDictObject *)view, value) < 0;
+    Py_DECREF(view);
     return failed ? -1 : 0;
 }
 

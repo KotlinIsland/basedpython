@@ -42181,6 +42181,36 @@ class Box:
     );
 }
 
+/// `obj.__dict__ = {...}` removes what the new mapping does not hold from the dict alone,
+/// as python's replaces the dict: an entry standing under the name of a property is removed
+/// without the property's deleter running
+#[test]
+fn replacing_an_instance_dict_runs_no_deleter() {
+    agree_python(
+        "dictreplacedeleter",
+        "\
+log: list[str] = []
+
+
+class Box:
+    def __init__(self) -> None:
+        self.seen = 0
+
+    @property
+    def z(self) -> int:
+        return -1
+
+    @z.deleter
+    def z(self) -> None:
+        log.append('deleted')
+",
+        &[
+            "[(r.__dict__.__setitem__('z', 1), setattr(r, '__dict__', {'k': 2}), vars(r), r.z, \
+               list(m.log)) for r in [m.Box()]]",
+        ],
+    );
+}
+
 /// and it releases what the field held exactly once
 ///
 /// a delete that forgot to release leaks the value; one that cleared the byte without
