@@ -27,11 +27,11 @@
 //! `private type X = V`    → `type _X = V` (the modifier is a node flag, not a synthetic decorator)
 
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::helpers::is_immutable_scalar_default;
 use ruff_python_ast::helpers::{
     DeclarationMarker, DeclarationMarkerKind, MemberVisibility, declaration_marker_visibility,
     is_classvar_annot_marker_id, is_classvar_marker_id, is_final_marker_id, is_let_marker_id,
 };
+use ruff_python_ast::helpers::{PROTOCOL_CLASS_MARKER, is_immutable_scalar_default};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{
     self as ast, Expr, Stmt, StmtAnnAssign, StmtClassDef, StmtFunctionDef, StmtTypeAlias,
@@ -345,7 +345,7 @@ impl<'src> Modifiers<'src> {
                     )));
                     self.wrap_mutable_field_defaults(class);
                 }
-                "protocol_class" => {
+                PROTOCOL_CLASS_MARKER => {
                     self.needs_protocol = true;
                     // Replace "protocol " with "class "; Protocol base is inserted separately.
                     self.edits.push(Fix::safe_edit(Edit::range_replacement(

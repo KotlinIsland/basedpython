@@ -19,6 +19,10 @@ use thin_vec::ThinVec;
 
 use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 
+use crate::helpers::{
+    BUILD_DEF_MARKER, ENUM_DEF_MARKER, EXTENSION_DEF_MARKER, PROTOCOL_CLASS_MARKER,
+    VARIANT_TUPLE_MARKER, VARIANT_UNIT_MARKER,
+};
 use crate::str_prefix::{
     AnyStringPrefix, ByteStringPrefix, FStringPrefix, StringLiteralPrefix, TStringPrefix,
 };
@@ -182,7 +186,7 @@ impl StmtClassDef {
 
     /// True for a based-enum declaration (`enum class Shape:`).
     pub fn is_based_enum(&self) -> bool {
-        self.has_synthetic_marker("enum_def")
+        self.has_synthetic_marker(ENUM_DEF_MARKER)
     }
 
     /// True when basedpython gives this class a base its header does not spell:
@@ -193,9 +197,13 @@ impl StmtClassDef {
     /// them, or it reads an injected base as no base — which is how a based
     /// enum came to have `type` for its metaclass rather than `EnumMeta`.
     pub fn has_injected_base(&self) -> bool {
-        self.is_based_enum()
-            || self.is_enum_variant()
-            || self.has_synthetic_marker("protocol_class")
+        self.is_based_enum() || self.is_enum_variant() || self.is_protocol_def()
+    }
+
+    /// true for a protocol declaration (`protocol Shape:`), which basedpython
+    /// gives a `Protocol` base its header does not spell
+    pub fn is_protocol_def(&self) -> bool {
+        self.has_synthetic_marker(PROTOCOL_CLASS_MARKER)
     }
 
     /// True for an extension declaration (`extension list:`) — methods and
@@ -203,7 +211,7 @@ impl StmtClassDef {
     /// *extended* type, a reference to an existing declaration, so an
     /// extension def never introduces a binding for it.
     pub fn is_extension(&self) -> bool {
-        self.has_synthetic_marker("extension_def")
+        self.has_synthetic_marker(EXTENSION_DEF_MARKER)
     }
 
     /// True for a build-stamp declaration (`build:`) — the values the build
@@ -211,20 +219,21 @@ impl StmtClassDef {
     /// `build.GIT_SHA` is ordinary attribute access; the members are
     /// annotation-only until lowering fills each one in.
     pub fn is_build_stamps(&self) -> bool {
-        self.has_synthetic_marker("build_def")
+        self.has_synthetic_marker(BUILD_DEF_MARKER)
     }
 
     /// The range of the `build` keyword this block was written as, for a
     /// diagnostic that has to point at the construct rather than at the class it
     /// desugars to.
     pub fn build_stamps_range(&self) -> Option<TextRange> {
-        self.synthetic_marker_range("build_def")
+        self.synthetic_marker_range(BUILD_DEF_MARKER)
     }
 
     /// True for a based-enum variant (`Circle(radius: float)`, `Empty`) — the
     /// nested class defs inside a based enum.
     pub fn is_enum_variant(&self) -> bool {
-        self.has_synthetic_marker("variant_unit") || self.has_synthetic_marker("variant_tuple")
+        self.has_synthetic_marker(VARIANT_UNIT_MARKER)
+            || self.has_synthetic_marker(VARIANT_TUPLE_MARKER)
     }
 
     /// True for a based enum whose variants are *all* payload-less unit
@@ -247,7 +256,7 @@ impl StmtClassDef {
             match stmt {
                 Stmt::ClassDef(variant) if variant.is_enum_variant() => {
                     saw_variant = true;
-                    if !variant.has_synthetic_marker("variant_unit") {
+                    if !variant.has_synthetic_marker(VARIANT_UNIT_MARKER) {
                         return false;
                     }
                 }

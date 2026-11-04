@@ -28,6 +28,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use ruff_python_ast::helpers::{ENUM_DEF_MARKER, VARIANT_TUPLE_MARKER, VARIANT_UNIT_MARKER};
 use ruff_python_ast::{Expr, PySourceType, PythonVersion, Stmt, StmtClassDef};
 use ruff_python_parser::parse_unchecked_source;
 use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
@@ -210,9 +211,9 @@ fn leading_future_skip(suite: &[Stmt], source: &str) -> Option<TextSize> {
     TextSize::try_from(skip).ok()
 }
 
-/// True when `class` carries the synthetic `enum_def` marker decorator.
+/// True when `class` carries the synthetic [`ENUM_DEF_MARKER`] decorator.
 fn is_enum_def(class: &StmtClassDef, source: &str) -> bool {
-    has_marker(class, source, "enum_def")
+    has_marker(class, source, ENUM_DEF_MARKER)
 }
 
 fn has_marker(class: &StmtClassDef, source: &str, marker: &str) -> bool {
@@ -295,9 +296,9 @@ fn partition<'a>(class: &'a StmtClassDef, source: &str) -> (Vec<Variant>, Vec<&'
 }
 
 fn variant_kind(class: &StmtClassDef, source: &str) -> Option<VariantKind> {
-    if has_marker(class, source, "variant_unit") {
+    if has_marker(class, source, VARIANT_UNIT_MARKER) {
         Some(VariantKind::Unit)
-    } else if has_marker(class, source, "variant_tuple") {
+    } else if has_marker(class, source, VARIANT_TUPLE_MARKER) {
         Some(VariantKind::Tuple)
     } else {
         None

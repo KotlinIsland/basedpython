@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use ruff_python_ast::helpers::PROTOCOL_CLASS_MARKER;
 use ruff_python_ast::{Decorator, Expr, ModModule, PySourceType, Stmt, StmtClassDef};
 use ruff_python_parser::{Parsed, parse_unchecked_source};
 use ruff_text_size::Ranged;
@@ -158,7 +159,7 @@ pub(crate) fn each_private_protocol<'a>(
             Stmt::ClassDef(class) => {
                 if is_underscore_private(&class.name)
                     && !has_marker(class, source, "private")
-                    && let Some(marker) = marker(class, source, "protocol_class")
+                    && let Some(marker) = marker(class, source, PROTOCOL_CLASS_MARKER)
                 {
                     f(class, marker.range().start().to_usize());
                 }

@@ -17,6 +17,12 @@ build:
 
 def describe() -> str:
     return f"{build.GIT_SHA_SHORT}{'-dirty' if build.GIT_DIRTY else ''}"
+
+
+# a decorator the program defines is not the `build` keyword, whatever it is called
+@build_def
+class Stamped:
+    x: int = 1
 ```
 
 ## Output
@@ -34,4 +40,10 @@ build:
 
 def describe() -> str:
     return f"{build.GIT_SHA_SHORT}{'-dirty' if build.GIT_DIRTY else ''}"
+
+
+# a decorator the program defines is not the `build` keyword, whatever it is called
+@build_def
+class Stamped:
+    x: int = 1
 ```

@@ -15,7 +15,10 @@ use crate::types::{
     },
     special_form::TypeQualifier,
 };
-use ruff_python_ast::{self as ast, helpers::any_over_expr};
+use ruff_python_ast as ast;
+use ruff_python_ast::helpers::{
+    VARIANT_TUPLE_MARKER, any_over_expr, synthetic_class_marker_keyword,
+};
 use ty_module_resolver::{ImportingFile, KnownModule, file_to_module};
 use ty_python_core::{definition::Definition, scope::NodeWithScopeRef};
 
@@ -209,8 +212,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         let source = ruff_db::source::source_text(db, self.file());
         for decorator in decorator_list {
             let decorator_ty = self.infer_decorator(decorator);
-            // basedpython `enum class Foo` / `protocol Foo` / `sealed class Foo`
-            // parse to synthetic `enum_def` / `protocol_class` / `sealed` marker
+            // basedpython constructs written as a keyword (`enum class Foo`,
+            // `protocol Foo`, `sealed class Foo`, ...) parse to synthetic marker
             // decorators (no `@` in the source). their effect is applied here (the
             // `sealed` flag) or in `explicit_bases` (the injected `Enum` /
             // `Protocol` base); the marker itself is not a runtime decorator, so
@@ -220,19 +223,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             // are skipped here for the same reason. (`final`/`abstract`/`data` carry
             // real type semantics and are recognized further down instead.)
             if let ast::Expr::Name(name) = &decorator.expression
-                && matches!(
-                    name.id.as_str(),
-                    "protocol_class"
-                        | "sealed"
-                        | "enum_def"
-                        | "extension_def"
-                        | "build_def"
-                        | "variant_unit"
-                        | "variant_tuple"
-                        | "private"
-                        | "export"
-                        | "open"
-                )
+                && (synthetic_class_marker_keyword(name.id.as_str()).is_some()
+                    || matches!(name.id.as_str(), "sealed" | "private" | "export" | "open"))
                 && source
                     .as_bytes()
                     .get(usize::from(decorator.range.start()))
@@ -275,7 +267,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         // synthesizes a positional `__init__` from their annotated fields. unit
         // variants are payload-less *values* and are modelled as enum-literal
         // members (see `enum_metadata`), so they need no dataclass synthesis
-        if class_node.has_synthetic_marker("variant_tuple") {
+        if class_node.has_synthetic_marker(VARIANT_TUPLE_MARKER) {
             dataclass_params = Some(DataclassParams::from_flags(
                 db,
                 env,
@@ -319,7 +311,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         );
         class_flags.set(
             ClassLiteralFlags::RUNTIME_PROTOCOL_BASE,
-            class_node.has_synthetic_marker("protocol_class")
+            class_node.is_protocol_def()
                 && ClassLiteral::protocols_lower_onto_the_runtime_base(db, self.program_file()),
         );
         let class_name = name.id.clone();

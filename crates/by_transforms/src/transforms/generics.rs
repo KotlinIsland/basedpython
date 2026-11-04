@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::helpers::PROTOCOL_CLASS_MARKER;
 use ruff_python_ast::visitor::{Visitor, walk_body, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Stmt, StmtClassDef, StmtFunctionDef, StmtTypeAlias, TypeParam};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -490,12 +491,15 @@ impl<'src> GenericPolyfill<'src> {
         &self.source[usize::from(range.start())..usize::from(range.end())]
     }
 
-    /// whether `class` carries the synthetic `protocol_class` marker the parser
+    /// whether `class` carries the synthetic [`PROTOCOL_CLASS_MARKER`] the parser
     /// emits for a `protocol P:` declaration
     fn has_protocol_marker(&self, class: &StmtClassDef) -> bool {
         class.decorator_list.iter().any(|dec| {
             super::source_util::is_synthetic_decorator(self.source, dec)
-                && matches!(&dec.expression, Expr::Name(name) if name.id.as_str() == "protocol_class")
+                && matches!(
+                    &dec.expression,
+                    Expr::Name(name) if name.id.as_str() == PROTOCOL_CLASS_MARKER
+                )
         })
     }
 

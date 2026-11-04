@@ -1974,7 +1974,7 @@ impl<'src> Parser<'src> {
 
     /// Parses `protocol Foo:` — a class that uses `Protocol` as its base — without
     /// requiring an explicit `class` keyword. Produces a `ClassDef` with a synthetic
-    /// `Decorator` (name `"protocol_class"`) that the `modifiers` transform rewrites
+    /// `Decorator` (`PROTOCOL_CLASS_MARKER`) that the `modifiers` transform rewrites
     /// to `class Foo(Protocol):`.
     fn parse_protocol_def(&mut self, start: TextSize, mut decorators: DecoratorList) -> Stmt {
         let protocol_start = self.current_token_range().start();
@@ -1987,7 +1987,7 @@ impl<'src> Parser<'src> {
         // disjoint range edit, so order between them does not matter
         decorators.push(ast::Decorator {
             expression: Expr::Name(ast::ExprName {
-                id: Name::new_static("protocol_class"),
+                id: Name::new_static(ruff_python_ast::helpers::PROTOCOL_CLASS_MARKER),
                 ctx: ExprContext::Invalid,
                 range: decorator_range,
                 node_index: AtomicNodeIndex::NONE,
@@ -2045,7 +2045,7 @@ impl<'src> Parser<'src> {
         let mut decorators = DecoratorList::new();
         decorators.push(ast::Decorator {
             expression: Expr::Name(ast::ExprName {
-                id: Name::new_static("extension_def"),
+                id: Name::new_static(ruff_python_ast::helpers::EXTENSION_DEF_MARKER),
                 ctx: ExprContext::Invalid,
                 range: decorator_range,
                 node_index: AtomicNodeIndex::NONE,
@@ -2139,7 +2139,7 @@ impl<'src> Parser<'src> {
         let mut decorators = DecoratorList::new();
         decorators.push(ast::Decorator {
             expression: Expr::Name(ast::ExprName {
-                id: Name::new_static("build_def"),
+                id: Name::new_static(ruff_python_ast::helpers::BUILD_DEF_MARKER),
                 ctx: ExprContext::Invalid,
                 range: keyword_range,
                 node_index: AtomicNodeIndex::NONE,
@@ -2438,7 +2438,7 @@ impl<'src> Parser<'src> {
         // `class` line, so the standard `private`/`export` class path applies
         decorators.push(ast::Decorator {
             expression: Expr::Name(ast::ExprName {
-                id: Name::new_static("enum_def"),
+                id: Name::new_static(ruff_python_ast::helpers::ENUM_DEF_MARKER),
                 ctx: ExprContext::Invalid,
                 range: decorator_range,
                 node_index: AtomicNodeIndex::NONE,
@@ -2585,7 +2585,10 @@ impl<'src> Parser<'src> {
                         );
                         self.skip_brace_group();
                     }
-                    let decorator = synthetic_variant_decorator("variant_unit", marker_range);
+                    let decorator = synthetic_variant_decorator(
+                        ruff_python_ast::helpers::VARIANT_UNIT_MARKER,
+                        marker_range,
+                    );
                     Stmt::ClassDef(ast::StmtClassDef {
                         range: self.node_range(start),
                         decorator_list: vec![decorator].into(),
@@ -2670,7 +2673,10 @@ impl<'src> Parser<'src> {
             }
         }
         self.expect(TokenKind::Rpar);
-        let decorator = synthetic_variant_decorator("variant_tuple", marker_range);
+        let decorator = synthetic_variant_decorator(
+            ruff_python_ast::helpers::VARIANT_TUPLE_MARKER,
+            marker_range,
+        );
         Stmt::ClassDef(ast::StmtClassDef {
             range: self.node_range(start),
             decorator_list: vec![decorator].into(),

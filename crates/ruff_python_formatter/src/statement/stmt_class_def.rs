@@ -1,5 +1,5 @@
 use ruff_formatter::write;
-use ruff_python_ast::{Decorator, Expr, ExprContext, NodeKind, StmtClassDef};
+use ruff_python_ast::{Decorator, NodeKind, StmtClassDef};
 use ruff_python_trivia::lines_after_ignoring_end_of_line_trivia;
 use ruff_text_size::Ranged;
 
@@ -12,22 +12,6 @@ use crate::statement::clause::{ClauseHeader, clause};
 use crate::statement::suite::SuiteKind;
 use crate::verbatim::{verbatim_node_range, write_verbatim_node};
 
-/// True when this class is a basedpython `enum class` declaration: the parser
-/// tags it with a synthetic `enum_def` marker decorator (a zero-binding `Name`
-/// with `ExprContext::Invalid`). The formatter has no printer for the based-enum
-/// surface (`enum class Name:` + bare variants), so reformatting from the AST
-/// would mangle it into plain `class Name:` / `class Variant`. Render it
-/// verbatim instead.
-fn is_based_enum(item: &StmtClassDef) -> bool {
-    item.decorator_list.iter().any(|decorator| {
-        matches!(
-            &decorator.expression,
-            Expr::Name(name)
-                if name.id.as_str() == "enum_def" && name.ctx == ExprContext::Invalid
-        )
-    })
-}
-
 #[derive(Default)]
 pub struct FormatStmtClassDef;
 
@@ -36,7 +20,7 @@ impl FormatNodeRule<StmtClassDef> for FormatStmtClassDef {
         // basedpython `enum` blocks have no AST-faithful surface printer; emit
         // them verbatim so formatting doesn't rewrite `enum Name:` / bare
         // variants into `enum class Name:` / `class Variant`
-        if is_based_enum(item) {
+        if item.is_based_enum() {
             let comments = f.context().comments().clone();
             let range = verbatim_node_range(item.into(), &comments);
             return write_verbatim_node(item, range, f);
@@ -94,17 +78,11 @@ impl FormatNodeRule<StmtClassDef> for FormatStmtClassDef {
         // it formats normally (unlike `enum`, whose `case` variants have no
         // printer and force verbatim)
         let suppress_class_keyword = f.options().is_basedpython()
-            && decorator_list.iter().any(|d| {
-                matches!(&d.expression, Expr::Name(n)
-                    if matches!(n.id.as_str(), "protocol_class" | "extension_def" | "build_def"))
-            });
+            && (item.is_protocol_def() || item.is_extension() || item.is_build_stamps());
         // `build` has no name after its keyword — the marker *is* the whole
         // header. the synthesized `build` identifier spans nothing, so printing
         // it would emit the name a second time right after the keyword
-        let suppress_name = f.options().is_basedpython()
-            && decorator_list
-                .iter()
-                .any(|d| matches!(&d.expression, Expr::Name(n) if n.id.as_str() == "build_def"));
+        let suppress_name = f.options().is_basedpython() && item.is_build_stamps();
 
         let format_header = format_with(|f| {
             if !suppress_class_keyword {

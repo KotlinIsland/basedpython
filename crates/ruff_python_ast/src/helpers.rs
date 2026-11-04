@@ -3256,9 +3256,25 @@ pub const INVALID_MODIFIER_MARKER: &str = "invalid_modifier";
 /// The synthetic marker decorator the parser attaches to an `enum class`.
 ///
 /// Spelled the same way as [`TYPE_FN_MARKER`] — a zero-binding `Name` with
-/// [`crate::ExprContext::Invalid`] — so that every consumer agrees on it rather
-/// than matching the string itself.
-const ENUM_DEF_MARKER: &str = "enum_def";
+/// [`crate::ExprContext::Invalid`] — as is every class marker below. every
+/// consumer names these constants rather than matching the strings themselves
+pub const ENUM_DEF_MARKER: &str = "enum_def";
+
+/// the synthetic marker decorator of a payload-less `case` of an `enum class`
+pub const VARIANT_UNIT_MARKER: &str = "variant_unit";
+
+/// the synthetic marker decorator of a `case` of an `enum class` that carries a
+/// payload, `case Circle(radius: float)`
+pub const VARIANT_TUPLE_MARKER: &str = "variant_tuple";
+
+/// the synthetic marker decorator of an `extension` declaration
+pub const EXTENSION_DEF_MARKER: &str = "extension_def";
+
+/// the synthetic marker decorator of a `build:` block
+pub const BUILD_DEF_MARKER: &str = "build_def";
+
+/// the synthetic marker decorator of a `protocol` declaration
+pub const PROTOCOL_CLASS_MARKER: &str = "protocol_class";
 
 /// The keyword a synthetic class marker was written as, or `None` for a name
 /// that is not one of these markers at all.
@@ -3276,10 +3292,10 @@ const ENUM_DEF_MARKER: &str = "enum_def";
 pub fn synthetic_class_marker_keyword(marker: &str) -> Option<&'static str> {
     Some(match marker {
         ENUM_DEF_MARKER => "enum class",
-        "variant_unit" | "variant_tuple" => "case",
-        "extension_def" => "extension",
-        "build_def" => "build",
-        "protocol_class" => "protocol",
+        VARIANT_UNIT_MARKER | VARIANT_TUPLE_MARKER => "case",
+        EXTENSION_DEF_MARKER => "extension",
+        BUILD_DEF_MARKER => "build",
+        PROTOCOL_CLASS_MARKER => "protocol",
         _ => return None,
     })
 }

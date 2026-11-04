@@ -7,6 +7,7 @@ use ruff_db::{
     parsed::{ParsedModuleRef, parsed_module},
 };
 use ruff_python_ast as ast;
+use ruff_python_ast::helpers::{VARIANT_TUPLE_MARKER, VARIANT_UNIT_MARKER};
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::{PythonVersion, name::Name};
 use ruff_text_size::{Ranged, TextRange};
@@ -922,7 +923,7 @@ impl<'db> StaticClassLiteral<'db> {
             // as a protocol without needing the transpile step. `has_injected_base` lists
             // every form this applies to and is what keeps `HAS_EXPLICIT_BASES` in step
             // with it
-            if class_stmt.has_synthetic_marker("protocol_class") {
+            if class_stmt.is_protocol_def() {
                 bases.push(Type::SpecialForm(crate::types::SpecialFormType::Protocol));
             }
 
@@ -4540,7 +4541,7 @@ pub(crate) fn based_enum_variant_union<'db>(
         if let ast::Stmt::ClassDef(variant) = stmt
             && variant.is_enum_variant()
         {
-            if variant.has_synthetic_marker("variant_unit") {
+            if variant.has_synthetic_marker(VARIANT_UNIT_MARKER) {
                 // a payload-less variant is a *value* — model it as an
                 // enum-literal member (single-valued), so `A.Baz` is a value and
                 // `match` over it stays exhaustive
@@ -4614,7 +4615,7 @@ pub(crate) fn based_enum_unit_member_names<'db>(
         .body
         .iter()
         .filter_map(|stmt| match stmt {
-            ast::Stmt::ClassDef(variant) if variant.has_synthetic_marker("variant_unit") => {
+            ast::Stmt::ClassDef(variant) if variant.has_synthetic_marker(VARIANT_UNIT_MARKER) => {
                 Some(variant.name.id.clone())
             }
             _ => None,
@@ -4737,7 +4738,7 @@ pub(crate) fn based_enum_unit_variant_class<'db>(
         let ast::Stmt::ClassDef(variant) = stmt else {
             return None;
         };
-        if !variant.has_synthetic_marker("variant_unit") || variant.name.id != name {
+        if !variant.has_synthetic_marker(VARIANT_UNIT_MARKER) || variant.name.id != name {
             return None;
         }
         binding_type(db, index.expect_single_definition(variant)).as_class_literal()
@@ -4762,7 +4763,7 @@ pub(crate) fn based_enum_has_payload_variants<'db>(
     let class_stmt = class.node(db, &module);
     class_stmt.is_based_enum()
         && class_stmt.body.iter().any(|stmt| {
-            matches!(stmt, ast::Stmt::ClassDef(variant) if variant.has_synthetic_marker("variant_tuple"))
+            matches!(stmt, ast::Stmt::ClassDef(variant) if variant.has_synthetic_marker(VARIANT_TUPLE_MARKER))
         })
 }
 

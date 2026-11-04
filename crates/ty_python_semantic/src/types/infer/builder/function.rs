@@ -1230,7 +1230,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // `[]` in a type expression evaluates it
             if let ast::Expr::Name(n) = &decorator.expression
                 && matches!(n.ctx, ast::ExprContext::Invalid)
-                && n.id.as_str() == "type_fn"
+                && n.id.as_str() == ast::helpers::TYPE_FN_MARKER
             {
                 // proof of concept: the body's parameters are types, not the
                 // `TypeInfo` values it actually receives, so checking it as

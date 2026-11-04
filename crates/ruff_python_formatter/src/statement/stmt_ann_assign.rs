@@ -1,8 +1,5 @@
 use ruff_formatter::write;
-use ruff_python_ast::helpers::{
-    DeclarationMarker, DeclarationMarkerKind, is_classvar_marker_id, is_final_marker_id,
-    is_let_marker_id,
-};
+use ruff_python_ast::helpers::{DeclarationMarker, DeclarationMarkerKind};
 use ruff_python_ast::{Expr, StmtAnnAssign};
 use ruff_text_size::Ranged;
 
@@ -44,29 +41,34 @@ impl Format<PyFormatContext<'_>> for AssignedValue<'_> {
     }
 }
 
+/// the declaration marker the parser wrote as `ann`, of `kind`, with the type it carries.
+/// [`DeclarationMarker::of`] tells it from an annotation the author spelled the same way
+#[expect(
+    clippy::option_option,
+    reason = "no marker of `kind`, then a marker with or without the type it declares"
+)]
+fn declaration_marker(ann: &Expr, kind: DeclarationMarkerKind) -> Option<Option<&Expr>> {
+    DeclarationMarker::of(ann)
+        .and_then(|(marker, declared)| (marker.kind == kind).then_some(declared))
+}
+
 /// detect a synthetic basedpython `let` annotation: returns `None` for bare `__let__`,
 /// or `Some(type_expr)` for the typed form `__let__[T]`
 #[allow(clippy::option_option)]
 fn synthetic_let(ann: &Expr) -> Option<Option<&Expr>> {
-    match ann {
-        Expr::Name(n) if is_let_marker_id(n.id.as_str()) => Some(None),
-        Expr::Subscript(s) if matches!(s.value.as_ref(), Expr::Name(n) if is_let_marker_id(n.id.as_str())) => {
-            Some(Some(s.slice.as_ref()))
-        }
-        _ => None,
-    }
+    declaration_marker(ann, DeclarationMarkerKind::Let)
 }
 
 /// detect a synthetic basedpython `final` annotation (`__final__[T]`), produced
 /// by the parser for `final x: T` and modifier chains like `final override x: T`
 fn synthetic_final(ann: &Expr) -> Option<&Expr> {
-    let Expr::Subscript(s) = ann else {
-        return None;
-    };
-    if !matches!(s.value.as_ref(), Expr::Name(n) if is_final_marker_id(n.id.as_str())) {
-        return None;
-    }
-    Some(s.slice.as_ref())
+    declaration_marker(ann, DeclarationMarkerKind::Final).flatten()
+}
+
+/// whether `ann` is the synthetic class variable marker of `[visibility] class NAME = value`
+fn synthetic_classvar(ann: &Expr) -> bool {
+    declaration_marker(ann, DeclarationMarkerKind::ClassVar)
+        .is_some_and(|declared| declared.is_none())
 }
 
 /// the keyword prefix a declaration was written with, read straight from the source
@@ -99,17 +101,23 @@ fn declaration_prefix<'src>(
     (!prefix.is_empty()).then_some(prefix)
 }
 
-/// detect a synthetic basedpython annotation marker name (classvar / newtype / sentinel)
+/// detect a synthetic basedpython annotation marker name (classvar / newtype / sentinel). the
+/// parser writes each with an `Invalid` context, which an annotation the author wrote never has
 fn synthetic_marker(ann: &Expr) -> Option<&'static str> {
-    if let Expr::Name(n) = ann {
-        match n.id.as_str() {
-            id if is_classvar_marker_id(id) => return Some("class"),
-            "__newtype__" => return Some("newtype"),
-            "__sentinel__" => return Some("sentinel"),
-            _ => {}
-        }
+    if synthetic_classvar(ann) {
+        return Some("class");
     }
-    None
+    let Expr::Name(n) = ann else {
+        return None;
+    };
+    if !n.is_invalid() {
+        return None;
+    }
+    match n.id.as_str() {
+        "__newtype__" => Some("newtype"),
+        "__sentinel__" => Some("sentinel"),
+        _ => None,
+    }
 }
 
 /// detect a synthetic basedpython no-op modifier annotation — produced by the
@@ -121,23 +129,21 @@ fn synthetic_modifier_annot<'ast, 'src>(
     ann: &'ast Expr,
     src: &'src str,
 ) -> Option<(&'src str, &'ast Expr)> {
+    let (marker, Some(declared)) = DeclarationMarker::of(ann)? else {
+        return None;
+    };
+    if !matches!(
+        marker.kind,
+        DeclarationMarkerKind::Annot | DeclarationMarkerKind::ClassVarAnnot
+    ) {
+        return None;
+    }
     let Expr::Subscript(s) = ann else {
         return None;
     };
-    let Expr::Name(name) = s.value.as_ref() else {
-        return None;
-    };
-    if !DeclarationMarker::from_id(name.id.as_str()).is_some_and(|marker| {
-        matches!(
-            marker.kind,
-            DeclarationMarkerKind::Annot | DeclarationMarkerKind::ClassVarAnnot
-        )
-    }) {
-        return None;
-    }
-    let start = u32::from(name.range.start()) as usize;
-    let end = u32::from(name.range.end()) as usize;
-    Some((src.get(start..end)?.trim(), s.slice.as_ref()))
+    let start = u32::from(s.value.start()) as usize;
+    let end = u32::from(s.value.end()) as usize;
+    Some((src.get(start..end)?.trim(), declared))
 }
 
 /// detect the synthetic marker the parser emits for a declaration keyword on an
@@ -149,11 +155,7 @@ fn synthetic_modifier_assign<'src>(ann: &Expr, src: &'src str) -> Option<&'src s
     let Expr::Name(name) = ann else {
         return None;
     };
-    if !DeclarationMarker::from_id(name.id.as_str())
-        .is_some_and(|marker| marker.kind == DeclarationMarkerKind::Assign)
-    {
-        return None;
-    }
+    declaration_marker(ann, DeclarationMarkerKind::Assign)?;
     let start = u32::from(name.range.start()) as usize;
     let end = u32::from(name.range.end()) as usize;
     Some(src.get(start..end)?.trim())
@@ -233,8 +235,7 @@ impl FormatNodeRule<StmtAnnAssign> for FormatStmtAnnAssign {
             return Ok(());
         }
         if f.options().is_basedpython()
-            && let Expr::Name(marker) = annotation.as_ref()
-            && is_classvar_marker_id(marker.id.as_str())
+            && synthetic_classvar(annotation)
             && let Some(prefix) = declaration_prefix(item, target, f.context().source())
         {
             // `[visibility] class NAME = value` — the keyword prefix is rendered

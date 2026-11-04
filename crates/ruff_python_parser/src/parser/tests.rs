@@ -1,5 +1,7 @@
 use ruff_python_ast::comparable::ComparableStmt;
-use ruff_python_ast::helpers::{UseSiteVariance, use_site_variance_marker};
+use ruff_python_ast::helpers::{
+    EXTENSION_DEF_MARKER, PROTOCOL_CLASS_MARKER, UseSiteVariance, use_site_variance_marker,
+};
 use ruff_python_ast::{
     CastKind, Expr, InterpolatedStringElement, IpyEscapeKind, ModModule, Number, Operator, Pattern,
     Stmt, TypeParam, UnaryOp, is_destructure_binder,
@@ -1059,7 +1061,7 @@ fn basedpython_decorated_protocol_keyword() {
         .iter()
         .filter_map(|d| d.expression.as_name_expr().map(|n| n.id.as_str()))
         .collect();
-    assert_eq!(names, ["runtime_checkable", "protocol_class"]);
+    assert_eq!(names, ["runtime_checkable", PROTOCOL_CLASS_MARKER]);
 }
 
 /// in a `.py` file a decorator over a modifier word that starts no definition gets python's
@@ -1216,7 +1218,7 @@ fn basedpython_extension_parses_to_marked_class() {
         .iter()
         .filter_map(|d| d.expression.as_name_expr().map(|n| n.id.as_str()))
         .collect();
-    assert_eq!(names, ["extension_def"]);
+    assert_eq!(names, [EXTENSION_DEF_MARKER]);
     assert!(matches!(class.body.as_slice(), [Stmt::FunctionDef(f)] if f.name.as_str() == "second"));
 }
 
