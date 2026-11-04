@@ -66,9 +66,64 @@ pub(crate) fn gate_function(
             read.message()
         )));
     }
+    if let Some(name) = module_private_reference(model, function) {
+        return Err(Decline::new(format!(
+            "`{name}` is a module-level `private` symbol, which the module binds under a name \
+             of the transpiler's choosing rather than the one written here"
+        )));
+    }
     let mut scanner = Scanner { found: None };
     scanner.walk_function(function);
     scanner.into_result()
+}
+
+/// the first name in `function` that reads, writes or deletes one of the module's `private`
+/// symbols, as the transpiler renames it: a name ty resolves to the module scope
+///
+/// the lowering reaches a module-level name through the namespace by the name the source
+/// wrote, and the module binds a `private` one under another (`private class Kept` as
+/// `_Kept`), so looked up as written it is never there. an annotation is left out, since one
+/// is read through ty rather than looked up, and a soundness check spelling one says so itself
+fn module_private_reference(
+    model: &SemanticModel<'_>,
+    function: &ast::StmtFunctionDef,
+) -> Option<ast::name::Name> {
+    struct References<'m, 'db> {
+        model: &'m SemanticModel<'db>,
+        private: Vec<ast::name::Name>,
+        found: Option<ast::name::Name>,
+    }
+    impl<'a> Visitor<'a> for References<'_, '_> {
+        fn visit_annotation(&mut self, _expr: &'a Expr) {}
+
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found.is_none()
+                && let Expr::Name(name) = expr
+                && !name.ctx.is_invalid()
+                && !name.range.is_empty()
+                && self.private.contains(&name.id)
+                && self.model.resolves_to_module_scope(name) == Some(true)
+            {
+                self.found = Some(name.id.clone());
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let private = model.private_module_symbols();
+    if private.is_empty() {
+        return None;
+    }
+    let mut references = References {
+        model,
+        private,
+        found: None,
+    };
+    for decorator in &function.decorator_list {
+        references.visit_decorator(decorator);
+    }
+    references.visit_parameters(&function.parameters);
+    references.visit_body(&function.body);
+    references.found
 }
 
 /// the first read of `_` in `function` that may read one of a parameter list's repeated

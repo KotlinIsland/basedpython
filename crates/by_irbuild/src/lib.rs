@@ -15864,6 +15864,14 @@ impl Lowering<'_, '_> {
     /// name this frame binds, or a global
     fn resolve_sound_target(&mut self, target: &CheckTarget) -> Lowered<SoundTarget> {
         Ok(match target {
+            // looked up as the source declares it, a `private` class is never bound: the
+            // module binds it under a name of the transpiler's choosing
+            CheckTarget::Class(name) if name.reads_module_private() => {
+                return Err(Decline::new(
+                    "a soundness check on a `private` class, which the module binds under a \
+                     name of the transpiler's choosing, is not lowered",
+                ));
+            }
             CheckTarget::Class(name) => {
                 let name = name.source();
                 let class = match self.place(&name) {

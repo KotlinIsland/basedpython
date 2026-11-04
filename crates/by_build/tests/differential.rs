@@ -7079,6 +7079,43 @@ class Later:
     );
 }
 
+/// a module binds a `private` symbol under a name of the transpiler's choosing, `_Early` for
+/// `private class Early`, so a function that looks one up by the name the source declares finds
+/// nothing there. each function reading one is left to its interpreted definition, which reads
+/// it as the module binds it
+#[test]
+fn a_function_reading_a_private_symbol_reads_what_the_module_binds() {
+    agree_with_declines(
+        "privateread",
+        "\
+from typing import Any
+
+private class Early:
+    pass
+
+private def helper() -> int:
+    return 1
+
+private LIMIT: int = 3
+
+def now(v: Any) -> Early:
+    return v
+
+def make() -> object:
+    return Early()
+
+def total() -> int:
+    return helper() + LIMIT
+",
+        &[
+            "type(m.now(m._Early())).__name__",
+            "_capture(m.now, 3)",
+            "type(m.make()).__name__",
+            "m.total()",
+        ],
+    );
+}
+
 /// a `__new__` returning its own class runs before the class statement has bound the name,
 /// so its result is checked the same way, and the class compiles rather than being left to
 /// its interpreted definition over that check

@@ -487,6 +487,83 @@ private class Cut:
 }
 
 #[test]
+fn a_soundness_check_on_a_private_class_the_module_has_bound_declines() {
+    // bound above the function, so no once-bound question is asked, and the class is still
+    // bound under a name of the transpiler's choosing rather than the one the source declares
+    let reason = decline_for(
+        "\
+from typing import Any
+
+private class Early:
+    pass
+
+def now(v: Any) -> Early:
+    return v
+",
+        "now",
+    );
+    assert!(reason.contains("`private` class"), "{reason}");
+}
+
+#[test]
+fn a_function_reading_a_private_symbol_declines() {
+    // the lowering reads a module-level name through the namespace by the name the source
+    // wrote, which the module never binds a `private` symbol under
+    let source = "\
+private def helper() -> int:
+    return 1
+
+private LIMIT: int = 3
+
+private class Box:
+    pass
+
+def calls() -> int:
+    return helper()
+
+def reads() -> int:
+    return LIMIT
+
+def builds() -> object:
+    return Box()
+
+def nested() -> int:
+    def inner() -> int:
+        return LIMIT
+    return inner()
+
+def writes() -> None:
+    global LIMIT
+    LIMIT = 4
+";
+    for name in ["calls", "reads", "builds", "nested", "writes"] {
+        let reason = decline_for(source, name);
+        assert!(
+            reason.contains("module-level `private` symbol"),
+            "{name}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn a_local_shadowing_a_private_symbol_still_lowers() {
+    // only a name that reads the module's binding is renamed, so a local of the same name is
+    // looked up as written, and an annotation is read through ty rather than looked up
+    let reasons = declines(
+        "\
+private LIMIT: int = 3
+
+def shadows(LIMIT: int) -> int:
+    return LIMIT + 1
+",
+    );
+    assert!(
+        !reasons.iter().any(|(name, _)| name == "shadows"),
+        "{reasons:?}"
+    );
+}
+
+#[test]
 fn a_soundness_check_on_elements_of_a_class_declared_further_down_declines() {
     // the interpreted build decides once, where the loop begins, whether to check every
     // element drawn, which a compiled loop has no lowering for
