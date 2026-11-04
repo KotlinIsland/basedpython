@@ -144,4 +144,19 @@ there is no runtime construct: the operation is resolved at transpile time and
 the result type is written directly into the output. `Literal` is imported from
 `typing` when a folded result needs it
 
+an operation written inside an f-string value, such as the type a `cast` names,
+is written there as the type it folds to. before python 3.12 a replacement field
+can hold neither a backslash nor the quote of the f-string around it, so a string
+of the folded type takes the other quote, and one that neither quote can hold is
+reported by `by check`:
+
+```by
+type Word = "it's"
+
+def shown() -> str:
+    return f"{list['a' + 'b']()}"        # written `Literal['ab']`
+def quoted() -> str:
+    return f"{list[Word + 'x']()}"       # error on a python 3.11 target: `it'sx` holds `'`
+```
+
 [pep604]: https://peps.python.org/pep-0604/

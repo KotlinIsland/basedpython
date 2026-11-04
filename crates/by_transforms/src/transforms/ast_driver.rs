@@ -27,12 +27,14 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use ruff_python_ast::str::Quote;
 use ruff_python_ast::visitor::transformer::Transformer;
 use ruff_python_ast::{Expr, ModModule, PySourceType, Stmt};
 use ruff_python_codegen::{Generator, Indentation, Mode};
 use ruff_python_parser::parse_unchecked_source;
 use ruff_source_file::LineEnding;
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use ty_python_semantic::fstring_fields::{FStringFields, LiteralValue};
 
 use super::quotes::WrittenQuotes;
 use super::source_util::preamble_offset;
@@ -91,15 +93,138 @@ pub(crate) enum Fragment {
     /// recorded, so the names it reads are bound where they are imported. only
     /// [`WrittenQuotes::quote_span`](super::quotes::WrittenQuotes::quote_span) makes one
     Quote(super::quotes::QuotedSpan),
+    /// a string the lowering writes as a value, spelled where its edit lands: a string literal
+    /// as [`FStringFields::str_literal`] spells it, or, where no literal can be written, as
+    /// its code points ([`spell_strings`])
+    Str(String),
+    /// python text the lowering writes, each string literal in which is a value of its own,
+    /// spelled as a [`Fragment::Str`] is
+    Code(String),
 }
 
 impl Fragment {
+    /// the text of the fragments that pass no source through, written where no f-string is:
+    /// a statement of its own, or a node printed from the syntax tree, which spells its
+    /// strings itself
+    pub(crate) fn text_outside_fields(fragments: &[Fragment]) -> String {
+        fragments
+            .iter()
+            .map(|fragment| match fragment {
+                Fragment::Lit(text) | Fragment::Code(text) => text.clone(),
+                Fragment::Str(value) => ty_python_semantic::python_str_literal(value),
+                Fragment::Src(_) | Fragment::Quote(_) => String::new(),
+            })
+            .collect()
+    }
+
     /// the source span this fragment passes through, quoted or not
     fn passthrough(&self) -> Option<TextRange> {
         match self {
-            Fragment::Lit(_) => None,
+            Fragment::Lit(_) | Fragment::Str(_) | Fragment::Code(_) => None,
             Fragment::Src(span) => Some(*span),
             Fragment::Quote(quoted) => Some(quoted.range()),
+        }
+    }
+}
+
+/// `value` as a python expression that evaluates to it, written at `range`: the string literal
+/// [`FStringFields::str_literal`] spells there, or, where none can be written, [`text_call`].
+/// `Err` is that call, whose helper the module has to be given
+fn str_value(fields: &FStringFields, range: TextRange, value: &str) -> Result<String, String> {
+    fields
+        .str_literal(range, value)
+        .map_err(|_| text_call(value))
+}
+
+/// `text`, python written at `range`, with each string and bytes literal in it spelled as
+/// [`str_value`] spells a string, and the helpers the [`literal_call`]s among them read
+fn code_value(
+    fields: &FStringFields,
+    range: TextRange,
+    text: &str,
+) -> (String, BTreeSet<crate::runtime::Helper>) {
+    let mut helpers = BTreeSet::new();
+    let spelled = fields.respell(range, text, |value, _| {
+        let (call, helper) = literal_call(value);
+        helpers.insert(helper);
+        Ok::<_, std::convert::Infallible>(call)
+    });
+    (spelled.unwrap_or_else(|never| match never {}), helpers)
+}
+
+/// a call of [`crate::runtime::TEXT`] with the code points of `value`, which needs no quote
+fn text_call(value: &str) -> String {
+    let points = value
+        .chars()
+        .map(|character| u32::from(character).to_string())
+        .collect::<Vec<_>>();
+    format!("{}({})", crate::runtime::TEXT.name(), points.join(", "))
+}
+
+/// `value` as a call that needs no quote: [`text_call`] for a string, and a call of
+/// [`crate::runtime::DATA`] with each byte for bytes. with the helper it reads
+fn literal_call(value: &LiteralValue) -> (String, crate::runtime::Helper) {
+    match value {
+        LiteralValue::Str(value) => (text_call(value), crate::runtime::TEXT),
+        LiteralValue::Bytes(value) => {
+            let bytes = value.iter().map(u8::to_string).collect::<Vec<_>>();
+            (
+                format!("{}({})", crate::runtime::DATA.name(), bytes.join(", ")),
+                crate::runtime::DATA,
+            )
+        }
+    }
+}
+
+/// writes each [`Fragment::Str`] and [`Fragment::Code`] of `templates` as the text
+/// [`str_value`] and [`code_value`] spell, and the helpers they read
+fn spell_strings<'t>(
+    fields: &FStringFields,
+    templates: impl Iterator<Item = (TextRange, &'t mut Vec<Fragment>)>,
+) -> BTreeSet<crate::runtime::Helper> {
+    let mut helpers = BTreeSet::new();
+    for (range, fragments) in templates {
+        for fragment in fragments.iter_mut() {
+            let spelled = match fragment {
+                Fragment::Str(value) => str_value(fields, range, value).unwrap_or_else(|call| {
+                    helpers.insert(crate::runtime::TEXT);
+                    call
+                }),
+                Fragment::Code(text) => {
+                    let (spelled, read) = code_value(fields, range, text);
+                    helpers.extend(read);
+                    spelled
+                }
+                Fragment::Lit(_) | Fragment::Src(_) | Fragment::Quote(_) => continue,
+            };
+            *fragment = Fragment::Lit(spelled);
+        }
+    }
+    helpers
+}
+
+/// the empty range at `offset`
+fn offset_range(offset: usize) -> TextRange {
+    TextRange::empty(TextSize::try_from(offset).unwrap_or_default())
+}
+
+/// what the splice asks of the module besides its edits
+struct SpliceEnv<'a> {
+    /// told the text of each forward reference the splice writes as a string
+    record_quote: &'a dyn Fn(&str),
+    /// where the module's f-string replacement fields are, which a forward reference written
+    /// in one is spelled for
+    fields: &'a FStringFields,
+    /// a forward reference with no spelling where it is written
+    errors: RefCell<Vec<String>>,
+}
+
+impl<'a> SpliceEnv<'a> {
+    fn new(record_quote: &'a dyn Fn(&str), fields: &'a FStringFields) -> Self {
+        Self {
+            record_quote,
+            fields,
+            errors: RefCell::new(Vec::new()),
         }
     }
 }
@@ -264,9 +389,8 @@ pub(crate) struct PassContext {
     /// passes walk, which every pass binding a temporary asks
     pub(crate) walrus_regions: super::walrus_scope::WalrusRegions,
     /// the replacement fields of the module's f-strings, which a pass writing a string of its
-    /// own asks how it is spelled where it lands
-    /// ([`str_literal_in_fields`](ty_python_semantic::fstring_fields::str_literal_in_fields))
-    pub(crate) fstring_fields: ty_python_semantic::fstring_fields::FStringFields,
+    /// own asks how it is spelled where it lands ([`FStringFields::str_literal`])
+    pub(crate) fstring_fields: FStringFields,
 }
 
 /// a lowering whose edits another pass may leave out of its own, because that pass writes
@@ -543,8 +667,8 @@ fn rewrites_covered_source(range: TextRange, frags: &[Fragment], source: &str) -
     for frag in frags {
         let piece = match frag {
             Fragment::Lit(text) => text.as_str(),
-            // a quote writes delimiters no source has there
-            Fragment::Quote(_) => return true,
+            // a quote writes delimiters no source has there, and a string is the lowering's
+            Fragment::Quote(_) | Fragment::Str(_) | Fragment::Code(_) => return true,
             Fragment::Src(span) => {
                 match source.get(usize::from(span.start())..usize::from(span.end())) {
                     Some(text) => text,
@@ -577,11 +701,25 @@ fn materialize_fragments(
     contained: &[usize],
     anchor: usize,
     emitted: &mut [bool],
-    record_quote: &dyn Fn(&str),
+    env: &SpliceEnv,
 ) {
     for (i, frag) in frags.iter().enumerate() {
         match frag {
             Fragment::Lit(s) => out.push_generated(s, anchor),
+            // every one is spelled before the splice ([`spell_strings`]), where the helper a
+            // spelling may read can still be given
+            Fragment::Str(value) => match str_value(env.fields, offset_range(anchor), value) {
+                Ok(spelled) => out.push_generated(&spelled, anchor),
+                Err(_) => env.errors.borrow_mut().push(format!(
+                    "the string {value:?} was left unspelled where no quote can hold it"
+                )),
+            },
+            Fragment::Code(text) => match code_value(env.fields, offset_range(anchor), text) {
+                (spelled, helpers) if helpers.is_empty() => out.push_generated(&spelled, anchor),
+                _ => env.errors.borrow_mut().push(format!(
+                    "`{text}` was left unspelled where no quote can hold a string in it"
+                )),
+            },
             Fragment::Quote(quoted_span) => {
                 let span = quoted_span.range();
                 let mut quoted = Replacement::default();
@@ -594,10 +732,24 @@ fn materialize_fragments(
                     contained,
                     true,
                     emitted,
-                    record_quote,
+                    env,
                 );
-                record_quote(quoted.text());
-                let delimiter = quote_delimiter(quoted.text());
+                (env.record_quote)(quoted.text());
+                // in an f-string's replacement field, before python 3.12, the string takes the
+                // quote the f-strings around it leave and holds neither quote nor backslash
+                let delimiter = match env.fields.verbatim_quote(span, quoted.text()) {
+                    Ok(Some(Quote::Double)) => "\"",
+                    Ok(Some(Quote::Single)) => "'",
+                    Ok(None) => quote_delimiter(quoted.text()),
+                    Err(why) => {
+                        env.errors.borrow_mut().push(format!(
+                            "the forward reference `{}` cannot be written as a string in an \
+                            f-string replacement field before python 3.12: {why}",
+                            quoted.text()
+                        ));
+                        quote_delimiter(quoted.text())
+                    }
+                };
                 out.push_generated(delimiter, anchor);
                 out.append(&quoted);
                 out.push_generated(delimiter, anchor);
@@ -624,7 +776,7 @@ fn materialize_fragments(
                     contained,
                     include_end,
                     emitted,
-                    record_quote,
+                    env,
                 );
             }
         }
@@ -650,7 +802,7 @@ fn apply_within(
     contained: &[usize],
     include_end: bool,
     emitted: &mut [bool],
-    record_quote: &dyn Fn(&str),
+    env: &SpliceEnv,
 ) {
     let mut cursor = s0;
     let mut k = 0;
@@ -676,7 +828,7 @@ fn apply_within(
                     .copied()
                     .filter(|&m| all[m].0 >= s && all[m].1 <= e && all[m].0 != e)
                     .collect();
-                materialize_fragments(out, frags, source, all, &inner, s, emitted, record_quote);
+                materialize_fragments(out, frags, source, all, &inner, s, emitted, env);
             }
         }
         cursor = cursor.max(e);
@@ -700,7 +852,7 @@ fn splice(
     sub_edits: Vec<(usize, usize, SubPatch)>,
     origins: Vec<Vec<usize>>,
     authors: &[Author],
-    record_quote: &dyn Fn(&str),
+    env: &SpliceEnv,
 ) -> (Vec<(usize, usize, Replacement)>, Vec<String>) {
     let mut edits: Vec<(usize, usize, Replacement)> = Vec::new();
     let mut emitted = vec![false; sub_edits.len()];
@@ -838,7 +990,7 @@ fn splice(
                                 &contained,
                                 start,
                                 &mut emitted,
-                                record_quote,
+                                env,
                             );
                         }
                     }
@@ -870,7 +1022,7 @@ fn splice(
                     &contained,
                     start,
                     &mut emitted,
-                    record_quote,
+                    env,
                 );
                 out
             }
@@ -880,7 +1032,8 @@ fn splice(
         i += 1;
     }
 
-    let lost = lost_edits(source, &sub_edits, &origins, authors, &emitted);
+    let mut lost = lost_edits(source, &sub_edits, &origins, authors, &emitted);
+    lost.extend(env.errors.take());
     (edits, lost)
 }
 
@@ -1384,6 +1537,7 @@ pub(crate) fn run_against_source<'a>(
         .collect();
     let mut ctx = PassContext {
         annotations_evaluated: crate::annotations_evaluated(&module.body, config),
+        fstring_fields: FStringFields::collect(parsed_handle.suite(), config.min_version),
         ..PassContext::default()
     };
 
@@ -1426,8 +1580,10 @@ pub(crate) fn run_against_source<'a>(
         written,
         config.float_literals,
         config.min_version,
+        &ctx.fstring_fields,
     );
     let symbolic_imports = std::mem::take(&mut symbolic_folds.imports);
+    ctx.errors.append(&mut symbolic_folds.errors);
     ctx.claimed_type_op_ranges = symbolic_folds.claimed_ranges();
     ctx.type_substitutions = symbolic_folds.substitutions();
     ctx.type_substitutions
@@ -1961,8 +2117,6 @@ pub(crate) fn run_against_source<'a>(
         &anon_named_tuple_pass,
     ];
     ctx.walrus_regions = super::walrus_scope::WalrusRegions::collect(parsed_handle.suite());
-    ctx.fstring_fields =
-        ty_python_semantic::fstring_fields::FStringFields::collect(parsed_handle.suite());
     for pass in type_aware {
         if config.is_stub && pass.runtime_only() {
             continue;
@@ -2142,6 +2296,18 @@ pub(crate) fn run_against_source<'a>(
     {
         ctx.runtime.insert(crate::runtime::TEMPLATE_TEXT);
     }
+    let templates = ctx
+        .template_edits
+        .iter_mut()
+        .chain(ctx.relocating_edits.iter_mut())
+        .map(|(range, fragments)| (*range, fragments))
+        .chain(
+            ctx.statement_inserts
+                .iter_mut()
+                .map(|(at, fragments)| (TextRange::empty(*at), fragments)),
+        );
+    let spelling_reads = spell_strings(&ctx.fstring_fields, templates);
+    ctx.runtime.extend(spelling_reads);
     ctx.runtime.extend(spelling_helpers.take());
     ctx.required_imports.extend(
         spelling_modules
@@ -2387,7 +2553,7 @@ pub(crate) fn run_against_source<'a>(
         sub_edits,
         origins,
         &authorship.authors,
-        &|quoted| quotes.record(quoted),
+        &SpliceEnv::new(&|quoted| quotes.record(quoted), &ctx.fstring_fields),
     );
     edits.extend(spliced);
     ctx.errors.extend(lost);
@@ -2578,7 +2744,14 @@ mod driver_tests {
             SubPatch::Text(edit.1.to_owned()),
         ));
         let origins = vec![Vec::new(); sub_edits.len()];
-        splice(source, sub_edits, origins, &[], &|_| {}).1
+        splice(
+            source,
+            sub_edits,
+            origins,
+            &[],
+            &SpliceEnv::new(&|_| {}, &FStringFields::default()),
+        )
+        .1
     }
 
     /// the call of `stmt`, an assignment of one
@@ -2681,7 +2854,7 @@ mod driver_tests {
             sub_edits,
             vec![vec![0], vec![1]],
             &[writer, inserter],
-            &|_| {},
+            &SpliceEnv::new(&|_| {}, &FStringFields::default()),
         )
         .1
     }
@@ -2731,7 +2904,14 @@ mod driver_tests {
             (6, 7, SubPatch::Text(" | None".to_owned())),
         ];
         let authors = [author(None, &[]), author(Some(Lowering::OptionalType), &[])];
-        let errors = splice(source, sub_edits, vec![vec![0], vec![1]], &authors, &|_| {}).1;
+        let errors = splice(
+            source,
+            sub_edits,
+            vec![vec![0], vec![1]],
+            &authors,
+            &SpliceEnv::new(&|_| {}, &FStringFields::default()),
+        )
+        .1;
         assert_eq!(errors, Vec::<String>::new());
     }
 
@@ -2793,7 +2973,7 @@ mod driver_tests {
             &[0],
             0,
             &mut [false],
-            &|_| {},
+            &SpliceEnv::new(&|_| {}, &FStringFields::default()),
         );
         assert_eq!(out.text(), "[1])Y");
     }
@@ -2818,7 +2998,7 @@ mod driver_tests {
             &[0],
             0,
             &mut [false],
-            &|_| {},
+            &SpliceEnv::new(&|_| {}, &FStringFields::default()),
         );
         assert_eq!(out.text(), "[1])W");
     }

@@ -41,7 +41,8 @@ use crate::types::signatures::{ConcatenateTail, NarrowingGuard, NarrowingGuardKi
 use crate::types::special_form::{AliasSpec, LegacyStdlibAlias};
 use crate::types::string_annotation::parse_string_annotation;
 use crate::types::template::{
-    Promotable, TemplateLiteralType, TemplatePart, WrittenTemplateLiteral, finite_string_set,
+    Promotable, TemplateLiteralType, TemplatePart, Written, WrittenType, finite_string_set,
+    is_symbolic_type_operation,
 };
 use crate::types::tuple::{TupleSpec, TupleSpecBuilder, TupleType};
 use crate::types::type_fn::{
@@ -62,7 +63,9 @@ use crate::types::{
     TypeGuardType, TypeIsType, TypeMapping, TypeVarKind, UnionBuilder, UnionType, UnsafeUnionType,
     any_over_type, binding_type, todo_type,
 };
-use crate::{FxOrderSet, SemanticModel, add_inferred_python_version_hint_to_diagnostic};
+use crate::{
+    DisplaySettings, FxOrderSet, SemanticModel, add_inferred_python_version_hint_to_diagnostic,
+};
 
 /// Type expressions
 impl<'db> TypeInferenceBuilder<'db, '_> {
@@ -668,6 +671,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     #[inline(always)]
     pub(super) fn infer_type_expression_no_store(&mut self, expression: &ast::Expr) -> Type<'db> {
         let ty = self.infer_type_expression_spelling(expression);
+        if self.is_basedpython_file() {
+            self.record_symbolic_type_operation(expression, ty);
+        }
         // an expression that spells a literal wrote it as a type: `1` is `Literal[1]`. a form that
         // reads a value's type, `typeof x` where `x = 1`, says what the value's inference says
         if let Type::LiteralValue(literal) = ty
@@ -686,6 +692,38 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             return Type::LiteralValue(literal.to_unpromotable());
         }
         ty
+    }
+
+    /// basedpython: records `expression`, of type `ty`, when the transpiler writes it as the
+    /// type it folds to ([`is_symbolic_type_operation`]), with that type's spelling. it folds
+    /// none the checker resolved no type for, which leaves the operation to ty's own diagnostic
+    fn record_symbolic_type_operation(&self, expression: &ast::Expr, ty: Type<'db>) {
+        let db = self.db();
+        if ty.is_dynamic() && !matches!(ty, Type::Dynamic(DynamicType::Any)) {
+            return;
+        }
+        let is_operation = is_symbolic_type_operation(db, expression, |inner| {
+            if std::ptr::eq(inner, expression) {
+                Some(ty)
+            } else {
+                self.try_expression_type(inner)
+            }
+        });
+        if !is_operation {
+            return;
+        }
+        let Some(spelling) = ty.source_spelling_in(
+            db,
+            self.program_environment(),
+            self.program_file(),
+            DisplaySettings::default().with_reduced_symbolic_operations(),
+        ) else {
+            return;
+        };
+        self.context.record_written_type(WrittenType {
+            range: expression.range(),
+            written: Written::Fold(spelling.text.into_boxed_str()),
+        });
     }
 
     fn infer_type_expression_spelling(&mut self, expression: &ast::Expr) -> Type<'db> {
@@ -3023,11 +3061,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             parts,
             Promotable::No,
         );
-        self.context
-            .record_template_literal_type(WrittenTemplateLiteral {
-                range: fstring.range(),
-                strings: finite_string_set(self.db(), ty).map(Vec::into_boxed_slice),
-            });
+        self.context.record_written_type(WrittenType {
+            range: fstring.range(),
+            written: Written::TemplateLiteral(
+                finite_string_set(self.db(), ty).map(Vec::into_boxed_slice),
+            ),
+        });
         ty
     }
 

@@ -132,13 +132,7 @@ impl PrologueStatement for SelfAssignment {
 /// absorb the zero-width insertions a sibling lowering left at the same offset,
 /// and those belong to the statement the assignments precede
 fn literal_text(frags: &[Fragment]) -> String {
-    frags
-        .iter()
-        .map(|frag| match frag {
-            Fragment::Lit(lit) => lit.as_str(),
-            Fragment::Src(_) | Fragment::Quote(_) => "",
-        })
-        .collect()
+    Fragment::text_outside_fields(frags)
 }
 
 struct State<'src> {

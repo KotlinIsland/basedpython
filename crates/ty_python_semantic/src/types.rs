@@ -313,8 +313,8 @@ pub fn unread_import_removals(
     unused_imports::unread_import_removals(db, file, imports)
 }
 
-/// [`check_types`], with lint diagnostics worked out elsewhere folded in, and every f-string
-/// inferred as a template literal type.
+/// [`check_types`], with lint diagnostics worked out elsewhere folded in, and every type
+/// expression the transpiler writes as the type it means.
 ///
 /// See [`crate::check_file_with`] for what `external` is and why its suppressions
 /// are applied here rather than where it was computed.
@@ -322,7 +322,7 @@ pub(crate) fn check_types_with(
     db: &dyn Db,
     file: ProgramFile<'_>,
     external: Vec<Diagnostic>,
-) -> (Vec<Diagnostic>, Vec<template::WrittenTemplateLiteral>) {
+) -> (Vec<Diagnostic>, Vec<template::WrittenType>) {
     let source_file = file.file(db);
     let _span = tracing::trace_span!("check_types", ?source_file).entered();
     tracing::debug!("Checking file '{path}'", path = source_file.path(db));
@@ -353,7 +353,7 @@ pub(crate) fn check_types_with(
 
     report_external(db, source_file, external, &mut diagnostics);
 
-    let template_literal_types = diagnostics.template_literal_types().to_vec();
+    let written_types = diagnostics.written_types().to_vec();
     let diagnostics = check_suppressions(db, file.python_file(db), diagnostics);
 
     let elapsed = start.elapsed();
@@ -364,7 +364,7 @@ pub(crate) fn check_types_with(
         );
     }
 
-    (diagnostics, template_literal_types)
+    (diagnostics, written_types)
 }
 
 /// the diagnostics of `file`'s inference, every scope's and every implicit alias's, before

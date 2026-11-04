@@ -34,6 +34,7 @@
 //! rather than guessed at.
 
 use compact_str::CompactString;
+use ruff_python_ast::{self as ast, helpers::is_dotted_name};
 use ruff_text_size::TextRange;
 use rustc_hash::FxHashSet;
 
@@ -659,12 +660,82 @@ pub fn finite_string_set<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<Vec<Stri
         .collect()
 }
 
-/// basedpython: an f-string inferred as a template literal type, with the strings the
-/// transpiler writes it as the `Literal[...]` of, when it folded to a finite set of them
+/// basedpython: whether the transpiler writes the type expression `expr` as the type it folds to
+/// rather than as its source: an arithmetic operation (`1 + 1`, `~F`), a single rich comparison
+/// (`I < 10`), a positional method call (`S.upper()`), a type function application (`F[bool]`)
+/// or an attribute type (`T.a`). `|` and `&` have lowerings of their own, a signed number is a
+/// literal rather than an operation, and `not` and the wrapped-optional operators are not
+/// arithmetic. `type_of` answers for the type of an expression `expr` holds, or of `expr` itself
+pub fn is_symbolic_type_operation<'db>(
+    db: &'db dyn Db,
+    expr: &ast::Expr,
+    type_of: impl Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> bool {
+    match expr {
+        ast::Expr::BinOp(binary) => {
+            !matches!(binary.op, ast::Operator::BitOr | ast::Operator::BitAnd)
+        }
+        ast::Expr::UnaryOp(unary) => {
+            matches!(
+                unary.op,
+                ast::UnaryOp::Invert | ast::UnaryOp::USub | ast::UnaryOp::UAdd
+            ) && !matches!(
+                (unary.op, unary.operand.as_ref()),
+                (
+                    ast::UnaryOp::USub | ast::UnaryOp::UAdd,
+                    ast::Expr::NumberLiteral(_)
+                )
+            )
+        }
+        ast::Expr::Compare(compare) => {
+            compare.ops.len() == 1
+                && matches!(
+                    compare.ops[0],
+                    ast::CmpOp::Eq
+                        | ast::CmpOp::NotEq
+                        | ast::CmpOp::Lt
+                        | ast::CmpOp::LtE
+                        | ast::CmpOp::Gt
+                        | ast::CmpOp::GtE
+                )
+        }
+        ast::Expr::Call(call) => {
+            matches!(call.func.as_ref(), ast::Expr::Attribute(_))
+                && call.arguments.keywords.is_empty()
+                && !call.arguments.args.iter().any(ast::Expr::is_starred_expr)
+        }
+        ast::Expr::Subscript(subscript) => {
+            type_of(&subscript.value).is_some_and(|ty| ty.is_type_fn(db))
+        }
+        // in a type position, an attribute on a receiver that is not a plain dotted name is an
+        // attribute type — `X[A].x` — because nothing else can be written that way. a bare
+        // type parameter's (`T.a`) is told by its type, which stays symbolic
+        ast::Expr::Attribute(attribute) => {
+            !is_dotted_name(&attribute.value)
+                || type_of(expr).is_some_and(|ty| ty.is_attribute_type(db))
+        }
+        _ => false,
+    }
+}
+
+/// basedpython: a type expression the transpiler writes as the type it means rather than as its
+/// source, with what it writes
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-pub(crate) struct WrittenTemplateLiteral {
+pub(crate) struct WrittenType {
     pub(crate) range: TextRange,
-    pub(crate) strings: Option<Box<[String]>>,
+    pub(crate) written: Written,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub(crate) enum Written {
+    /// an f-string inferred as a template literal type, written as the `Literal[...]` of its
+    /// strings when it folded to a finite set of them, and as `str` otherwise
+    TemplateLiteral(Option<Box<[String]>>),
+    /// a symbolic operation (`'a' + 'b'`), written as the spelling of the type it folded to
+    Fold(Box<str>),
+    /// a keyword subscript (`A[R=str]`), written with the type parameters it leaves out as
+    /// their defaults, spelled here as a tuple of them
+    Defaults(Box<str>),
 }
 
 #[cfg(test)]

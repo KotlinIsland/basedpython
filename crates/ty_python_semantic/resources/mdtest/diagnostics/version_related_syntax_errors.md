@@ -182,6 +182,75 @@ def show(value: object) -> str:
     return f"{cast(f"{Word}!", value)}"  # error: [invalid-syntax] "Cannot write the string `it's!` of a template literal type in an f-string replacement field on Python 3.11 (syntax was added in Python 3.12)"
 ```
 
+### A folded type in an f-string value
+
+A symbolic operation in a type expression is written as the type it folds to, so the strings of a
+folded type in a replacement field are written into that field, taking the quote the f-string around
+it leaves:
+
+```toml
+[environment]
+python-version = "3.11"
+```
+
+```by
+def shown() -> str:
+    return f"{list['a' + 'b']()}"  # no diagnostic
+
+assert shown() == "[]"
+```
+
+Before 3.12, a string no quote there can hold has no spelling the python reads, and we reject it:
+
+```by
+type Word = "it's"
+type Letter = "a"
+
+def quoted() -> str:
+    return f"{list[Word + 'x']()}"  # error: [invalid-syntax] "Cannot write the string `it'sx` of a folded type in an f-string replacement field on Python 3.11 (syntax was added in Python 3.12)"
+
+def nested() -> str:
+    return f"{f'{list[Letter + Letter]()}'}"  # error: [invalid-syntax] "Cannot write the string `aa` of a folded type in an f-string replacement field on Python 3.11 (syntax was added in Python 3.12)"
+```
+
+### A type parameter default in an f-string value
+
+A keyword subscript is written with each type parameter it leaves out as its default, so a default
+holding a string no quote in the replacement field can hold is rejected before 3.12:
+
+```toml
+[environment]
+python-version = "3.11"
+```
+
+```by
+from typing import get_args
+
+class Pair[T = "it's", R = int]:
+    pass
+
+class Plain[T = "x", R = int]:
+    pass
+
+def plain() -> str:
+    return f"{get_args(Plain[R=str])}"  # no diagnostic
+
+def quoted() -> str:
+    return f"{get_args(Pair[R=str])}"  # error: [invalid-syntax] "Cannot write the string `it's` of a type parameter default in an f-string replacement field on Python 3.11 (syntax was added in Python 3.12)"
+```
+
+A bytes default is held to the same rule, and is named as the bytes it holds:
+
+```by
+from typing import get_args
+
+class Raw[T = b"\xff", R = int]:
+    pass
+
+def raw() -> str:
+    return f"{get_args(Raw[R=str])}"  # error: [invalid-syntax] "Cannot write the bytes `b'\xff'` of a type parameter default in an f-string replacement field on Python 3.11 (syntax was added in Python 3.12)"
+```
+
 ### An f-string the python keeps
 
 An f-string value is written into the python as it stands, so it reuses its quote only from 3.12:

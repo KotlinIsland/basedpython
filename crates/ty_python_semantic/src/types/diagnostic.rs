@@ -35,7 +35,7 @@ use crate::types::string_annotation::{
     ESCAPE_CHARACTER_IN_FORWARD_ANNOTATION, IMPLICIT_CONCATENATED_STRING_TYPE_ANNOTATION,
     INVALID_SYNTAX_IN_FORWARD_ANNOTATION, RAW_STRING_TYPE_ANNOTATION,
 };
-use crate::types::template::WrittenTemplateLiteral;
+use crate::types::template::WrittenType;
 use crate::types::tuple::TupleSpec;
 use crate::types::typed_dict::TypedDictSchema;
 use crate::types::typevar::TypeVarInstance;
@@ -4603,10 +4603,11 @@ struct InferenceUses {
     /// the sites that write module-level names into code that runs, whose names are checked
     /// once the file is inferred ([`crate::types::runtime_reads`])
     runtime_read_checks: Vec<RuntimeReadCheck>,
-    /// every f-string inferred as a template literal type. the transpiler writes each as the
-    /// `str` or `Literal[...]` it means, so none of the f-string's own syntax reaches the
-    /// python, whatever version that python is for
-    template_literal_types: Vec<WrittenTemplateLiteral>,
+    /// every type expression the transpiler writes as the type it means: an f-string inferred
+    /// as a template literal type, written as the `str` or `Literal[...]` it means, so none of
+    /// the f-string's own syntax reaches the python, whatever version that python is for, and
+    /// a symbolic operation, written as the type it folds to
+    written_types: Vec<WrittenType>,
 }
 
 /// reports a bare call of the reified generic function `name` whose specialization cannot be
@@ -4988,20 +4989,18 @@ impl TypeCheckDiagnostics {
             uses.scope_reads.extend(&other_uses.scope_reads);
             uses.runtime_read_checks
                 .extend_from_slice(&other_uses.runtime_read_checks);
-            uses.template_literal_types
-                .extend_from_slice(&other_uses.template_literal_types);
+            uses.written_types
+                .extend_from_slice(&other_uses.written_types);
         }
     }
 
-    /// basedpython: records an f-string inferred as a template literal type
-    pub(super) fn record_template_literal_type(&mut self, written: WrittenTemplateLiteral) {
-        self.uses_mut().template_literal_types.push(written);
+    /// basedpython: records a type expression the transpiler writes as the type it means
+    pub(super) fn record_written_type(&mut self, written: WrittenType) {
+        self.uses_mut().written_types.push(written);
     }
 
-    pub(crate) fn template_literal_types(&self) -> &[WrittenTemplateLiteral] {
-        self.uses
-            .as_ref()
-            .map_or(&[], |uses| &uses.template_literal_types)
+    pub(crate) fn written_types(&self) -> &[WrittenType] {
+        self.uses.as_ref().map_or(&[], |uses| &uses.written_types)
     }
 
     /// Extend with selected diagnostics while retaining all used suppressions.
@@ -5080,7 +5079,7 @@ impl TypeCheckDiagnostics {
             uses.extension_modules.shrink_to_fit();
             uses.scope_reads.shrink_to_fit();
             uses.runtime_read_checks.shrink_to_fit();
-            uses.template_literal_types.shrink_to_fit();
+            uses.written_types.shrink_to_fit();
         }
         self.diagnostics.shrink_to_fit();
     }

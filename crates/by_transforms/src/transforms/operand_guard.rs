@@ -189,15 +189,13 @@ impl TypeAwarePass for OperandGuardPass<'_> {
     }
 }
 
-/// `fragments` as the text they write, where none passes the source through
+/// `fragments` as the text they write into a statement printed from its syntax tree, where none
+/// passes the source through
 fn written_out(fragments: &[Fragment]) -> Option<String> {
     fragments
         .iter()
-        .map(|fragment| match fragment {
-            Fragment::Lit(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
+        .all(|fragment| !matches!(fragment, Fragment::Src(_) | Fragment::Quote(_)))
+        .then(|| Fragment::text_outside_fields(fragments))
 }
 
 #[cfg(test)]

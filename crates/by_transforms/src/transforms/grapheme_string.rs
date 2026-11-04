@@ -165,7 +165,8 @@ impl<'ast> Visitor<'ast> for GraphemeString<'_> {
                 self.template(
                     expr,
                     vec![
-                        Fragment::Lit("\"\".join(_by_graphemes(".to_owned()),
+                        Fragment::Str(String::new()),
+                        Fragment::Lit(".join(_by_graphemes(".to_owned()),
                         Fragment::Src(receiver),
                         Fragment::Lit(")[::-1])".to_owned()),
                     ],
@@ -281,12 +282,14 @@ impl GraphemeString<'_> {
                 ]
             }
             ("drop_first", 0) => vec![
-                Fragment::Lit("\"\".join(_by_graphemes(".to_owned()),
+                Fragment::Str(String::new()),
+                Fragment::Lit(".join(_by_graphemes(".to_owned()),
                 Fragment::Src(recv),
                 Fragment::Lit(")[1:])".to_owned()),
             ],
             ("drop_last", 0) => vec![
-                Fragment::Lit("\"\".join(_by_graphemes(".to_owned()),
+                Fragment::Str(String::new()),
+                Fragment::Lit(".join(_by_graphemes(".to_owned()),
                 Fragment::Src(recv),
                 Fragment::Lit(")[:-1])".to_owned()),
             ],
@@ -540,6 +543,26 @@ def _by_suffix(_text, _n):
                 "{HELPER}def f(s: str) -> str:\n    return \"\".join(_by_graphemes(s)[::-1])\n"
             ),
         );
+    }
+
+    /// before 3.12 the empty string the join is made on takes the quote an f-string around it
+    /// leaves, and in f-strings of both quotes, none: it is written by its code points
+    #[test]
+    fn reversed_in_an_f_string_value_joins_on_a_string_the_field_can_hold() {
+        let config = Config {
+            min_version: crate::PythonVersion::PY311,
+            ..Config::test_default()
+        };
+        let out = transpile(
+            "def f(s: str) -> str:\n    return f\"{s.reversed}{f'{s.reversed}'}\"\n",
+            &config,
+        )
+        .unwrap();
+        assert!(
+            out.contains("return f\"{''.join(_by_graphemes(s)[::-1])}{f'{_by_text().join(_by_graphemes(s)[::-1])}'}\""),
+            "{out}"
+        );
+        assert!(out.contains("def _by_text("), "{out}");
     }
 
     #[test]

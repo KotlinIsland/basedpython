@@ -23,7 +23,7 @@ use crate::types::function::FunctionDecorators;
 use crate::types::infer::InferenceFlags;
 use crate::types::runtime_reads::{RuntimeReadCheck, RuntimeReadSite};
 use crate::types::runtime_spelling::RuntimeSpelling;
-use crate::types::template::WrittenTemplateLiteral;
+use crate::types::template::WrittenType;
 use crate::{
     Db, Program,
     lint::{LintId, LintMetadata},
@@ -306,11 +306,9 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
             .mark_extension_module_used(module);
     }
 
-    /// basedpython: record an f-string inferred as a template literal type
-    pub(super) fn record_template_literal_type(&self, written: WrittenTemplateLiteral) {
-        self.diagnostics
-            .borrow_mut()
-            .record_template_literal_type(written);
+    /// basedpython: record a type expression the transpiler writes as the type it means
+    pub(super) fn record_written_type(&self, written: WrittenType) {
+        self.diagnostics.borrow_mut().record_written_type(written);
     }
 
     /// Prevents diagnostic construction for this inference context.

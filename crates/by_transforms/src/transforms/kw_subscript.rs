@@ -26,6 +26,8 @@ pub(crate) enum Piece<'a> {
     Value(&'a Expr),
     /// the name of a runtime helper, which the module has to be given
     Helper(Helper),
+    /// the default of a type parameter left out, as the checker displays it
+    Type(String),
 }
 
 /// `arguments` with `separator` between them
@@ -221,7 +223,7 @@ fn class_specialization<'a>(slots: Vec<(&SubscriptTypeParam, Slot<'a>)>) -> Opti
     for (param, slot) in slots {
         arguments.extend(arguments_of(
             slot,
-            param.spelled_default.clone().map(Piece::Text),
+            param.spelled_default.clone().map(Piece::Type),
         )?);
     }
     Some(subscript_of(arguments))
@@ -372,17 +374,41 @@ impl<'ast> Visitor<'ast> for KwSubscript<'_> {
         if let Expr::Subscript(sub) = expr
             && let Some(pieces) = lowered(sub, self.types, self.min_version)
         {
+            // inside an f-string the python keeps, a default is written into a replacement
+            // field of it. the checker refuses a string no spelling there can hold by the same
+            // rule, so a refusal here is one it has already reported
             let fragments = pieces
                 .into_iter()
                 .map(|piece| match piece {
-                    Piece::Text(text) => Fragment::Lit(text),
-                    Piece::Value(value) => Fragment::Src(value.range()),
+                    Piece::Text(text) => Ok(Fragment::Lit(text)),
+                    Piece::Value(value) => Ok(Fragment::Src(value.range())),
                     Piece::Helper(helper) => {
                         self.ctx.runtime.insert(helper);
-                        Fragment::Lit(helper.name().to_owned())
+                        Ok(Fragment::Lit(helper.name().to_owned()))
                     }
+                    Piece::Type(text) => self
+                        .ctx
+                        .fstring_fields
+                        .respell(sub.range(), &text, |value, why| {
+                            Err(format!(
+                                "the {} `{value}` of the type parameter default `{text}` \
+                                cannot be written in an f-string replacement field on python \
+                                {}: {why}",
+                                value.kind(),
+                                self.min_version
+                            ))
+                        })
+                        .map(Fragment::Lit),
                 })
-                .collect();
+                .collect::<Result<Vec<_>, _>>();
+            let fragments = match fragments {
+                Ok(fragments) => fragments,
+                Err(error) => {
+                    self.ctx.errors.push(error);
+                    walk_expr(self, expr);
+                    return;
+                }
+            };
             // what follows the value opens at its `[`, past the `)` of a value written in
             // parentheses
             let open = SimpleTokenizer::starts_at(sub.value.end(), self.source)
@@ -428,6 +454,31 @@ mod tests {
             transpile(input, &Config::test_default()).unwrap(),
             crate::python_passthrough::lazify_expected(expected)
         );
+    }
+
+    fn py311() -> Config {
+        Config {
+            min_version: crate::PythonVersion::PY311,
+            ..Config::test_default()
+        }
+    }
+
+    /// a default written into an f-string's replacement field before 3.12 takes the quote its
+    /// f-string leaves, and one no quote there can hold is refused
+    #[test]
+    fn a_default_in_an_f_string_value_takes_the_other_quote() {
+        let out = transpile(
+            "class A[T = \"x\", R = int]: ...\nprint(f\"{A[R=str]}\")\n",
+            &py311(),
+        )
+        .unwrap();
+        assert!(out.contains("print(f\"{A[Literal['x'], str]}\")"), "{out}");
+        let error = transpile(
+            "class A[T = \"it's\", R = int]: ...\nprint(f\"{A[R=str]}\")\n",
+            &py311(),
+        )
+        .unwrap_err();
+        assert!(error.contains("\"it's\""), "{error}");
     }
 
     // multi-arg kw reorder lives under transpile_typed (needs ty type info).

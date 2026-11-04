@@ -269,9 +269,9 @@ struct Rendered<'src> {
     /// the module the checks are written into, whose `private` symbols a check
     /// names as the module is emitted
     written: WrittenNames<'src>,
-    /// each value passed through a call: the span it is at, the text opening the call
-    /// and the text closing it
-    wraps: Vec<(TextRange, String, String)>,
+    /// each value passed through a call: the span it is at, what opens the call and the
+    /// text closing it
+    wraps: Vec<(TextRange, Vec<Fragment>, String)>,
     /// the entry-guard suites, anchored at the body statement they precede
     guards: Vec<(TextSize, Vec<Fragment>)>,
     /// functions whose body holds nothing the source wrote, so a guard has no
@@ -312,17 +312,17 @@ impl<'src> Rendered<'src> {
 
     /// wrap `expr` in `helper(<leading><expr><trailing>)`. `leading` carries its own
     /// trailing `, `, and `trailing` its own leading `, ` (e.g. `", str"`)
-    fn wrap_call(&mut self, expr: &Expr, helper: &str, leading: &str, trailing: &str) {
+    fn wrap_call(&mut self, expr: &Expr, helper: &str, leading: Vec<Fragment>, trailing: &str) {
         let (open, close) = if needs_parentheses_as_argument(expr) {
             ("(", ")")
         } else {
             ("", "")
         };
-        self.wraps.push((
-            expr.range(),
-            format!("{helper}({leading}{open}"),
-            format!("{close}{trailing})"),
-        ));
+        let mut before = vec![Fragment::Lit(format!("{helper}("))];
+        before.extend(leading);
+        before.push(Fragment::Lit(open.to_owned()));
+        self.wraps
+            .push((expr.range(), before, format!("{close}{trailing})")));
     }
 
     /// the helper a check against `check`'s target is made with, and the text its value
@@ -332,7 +332,7 @@ impl<'src> Rendered<'src> {
         &mut self,
         check: &SiteCheck,
         helpers: [&'static str; 2],
-    ) -> (String, String, String) {
+    ) -> (String, Vec<Fragment>, String) {
         let (helper, target, rest) = match &check.plan {
             SoundnessCheck::Isinstance(target) => (helpers[0], self.target(target), String::new()),
             SoundnessCheck::Parametric { alias, variances } => {
@@ -345,22 +345,20 @@ impl<'src> Rendered<'src> {
             }
         };
         if check.once_bound.is_empty() {
-            return (
-                helper.to_owned(),
-                String::new(),
-                format!(", {target}{rest}"),
-            );
+            return (helper.to_owned(), Vec::new(), format!(", {target}{rest}"));
         }
         // the target is read through a lambda, once every name it reads is bound
         self.used_once_bound = true;
-        let names: Vec<String> = check
-            .once_bound
-            .iter()
-            .map(|read| format!("\"{}\"", self.written.spelled(read)))
-            .collect();
+        let mut names = vec![Fragment::Lit("(".to_owned())];
+        for read in &check.once_bound {
+            names.push(Fragment::Str(self.written.spelled(read)));
+            names.push(Fragment::Lit(", ".to_owned()));
+        }
+        names.pop();
+        names.push(Fragment::Lit(",), ".to_owned()));
         (
             ONCE_BOUND.to_owned(),
-            format!("({},), ", names.join(", ")),
+            names,
             format!(", {helper}, lambda: {target}{rest}"),
         )
     }
@@ -370,7 +368,7 @@ impl<'src> Rendered<'src> {
     fn wrap_check(&mut self, expr: &Expr, check: &SiteCheck) {
         let (helper, leading, trailing) =
             self.checking(check, ["_soundness_check", "_soundness_parametric"]);
-        self.wrap_call(expr, &helper, &leading, &trailing);
+        self.wrap_call(expr, &helper, leading, &trailing);
     }
 
     /// wrap an iterable in a validating generator whose form (shallow vs
@@ -388,7 +386,7 @@ impl<'src> Rendered<'src> {
             (SoundnessCheck::Parametric { .. }, true) => self.used_aiter_p = true,
         }
         let (helper, leading, trailing) = self.checking(check, helpers);
-        self.wrap_call(iterable, &helper, &leading, &trailing);
+        self.wrap_call(iterable, &helper, leading, &trailing);
     }
 
     /// the guard statements that validate each of `checks`, in order
@@ -403,7 +401,10 @@ impl<'src> Rendered<'src> {
     fn guard_stmt(&mut self, name: &str, check: &SiteCheck) -> String {
         let (helper, leading, trailing) =
             self.checking(check, ["_soundness_check", "_soundness_parametric"]);
-        format!("{helper}({leading}{name}{trailing})")
+        format!(
+            "{helper}({}{name}{trailing})",
+            Fragment::text_outside_fields(&leading)
+        )
     }
 
     /// insert the entry guards at the top of `func`'s body, after any docstring
@@ -490,7 +491,7 @@ impl TypeAwarePass for SoundnessPass<'_> {
                 checks.extend(rendered.wraps.drain(..).map(|(range, before, after)| {
                     RerenderedCheck::Wrap {
                         range,
-                        before,
+                        before: Fragment::text_outside_fields(&before),
                         after,
                     }
                 }));
@@ -551,15 +552,10 @@ impl TypeAwarePass for SoundnessPass<'_> {
             ctx.runtime.insert(crate::runtime::SOUNDNESS_ONCE_BOUND);
         }
         ctx.template_edits
-            .extend(inner.wraps.into_iter().map(|(range, before, after)| {
-                (
-                    range,
-                    vec![
-                        Fragment::Lit(before),
-                        Fragment::Src(range),
-                        Fragment::Lit(after),
-                    ],
-                )
+            .extend(inner.wraps.into_iter().map(|(range, mut before, after)| {
+                before.push(Fragment::Src(range));
+                before.push(Fragment::Lit(after));
+                (range, before)
             }));
         ctx.statement_inserts.extend(inner.guards);
         ctx.rerendered_checks.extend(rerendered);

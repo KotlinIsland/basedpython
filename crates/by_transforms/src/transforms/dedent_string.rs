@@ -8,7 +8,9 @@ use ruff_python_ast::{
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use super::ast_driver::{AstPass, PassContext};
+use ty_python_semantic::fstring_fields::FStringFields;
+
+use super::ast_driver::{AstPass, Fragment, PassContext};
 
 pub(crate) struct DedentString<'src> {
     source: &'src str,
@@ -24,20 +26,38 @@ impl AstPass for DedentString<'_> {
     fn run(&self, module: &mut ModModule, ctx: &mut PassContext) {
         let mut state = State {
             source: self.source,
+            fields: &ctx.fstring_fields,
             edits: Vec::new(),
+            strings: Vec::new(),
             errors: Vec::new(),
         };
         for stmt in &module.body {
             state.visit_stmt(stmt);
         }
-        ctx.text_edits.extend(state.edits);
-        ctx.errors.extend(state.errors);
+        let State {
+            edits,
+            strings,
+            errors,
+            ..
+        } = state;
+        ctx.text_edits.extend(edits);
+        ctx.template_edits.extend(
+            strings
+                .into_iter()
+                .map(|(range, value)| (range, vec![Fragment::Str(value)])),
+        );
+        ctx.errors.extend(errors);
     }
 }
 
 struct State<'src> {
     source: &'src str,
+    /// where a literal sits in an f-string's replacement field, which before python 3.12
+    /// holds no line continuation
+    fields: &'src FStringFields,
     edits: Vec<(TextRange, String)>,
+    /// a plain literal written as the string it holds, where it has no literal spelling
+    strings: Vec<(TextRange, String)>,
     errors: Vec<String>,
 }
 
@@ -53,10 +73,42 @@ impl State<'_> {
         match dedent(self.source, string, flags) {
             Dedent::Unchanged => {}
             Dedent::Invalid(error) => self.errors.push(error.to_string()),
+            Dedent::Runs { runs, .. } if !self.fields.holds_escapes(string) => {
+                self.dedent_in_field(string, flags, &runs, literals.is_none());
+            }
             Dedent::Runs { runs, .. } => {
                 let written = dedented_literal(self.source, string, flags, &runs, literals);
                 self.edits.push((string, written));
             }
+        }
+    }
+
+    /// dedent `string`, which sits in an f-string's replacement field where no backslash can
+    /// be written, so neither a line continuation nor an escape: the text of `runs` follows
+    /// the opening quote. what the field holds the author wrote without a backslash too. text
+    /// ending in its quote would close the literal early, so a plain literal is then written as
+    /// the string it holds, and any other refused
+    fn dedent_in_field(
+        &mut self,
+        string: TextRange,
+        flags: AnyStringFlags,
+        runs: &[TextRange],
+        plain: bool,
+    ) {
+        let content: String = runs.iter().map(|run| &self.source[*run]).collect();
+        let quote_char = flags.quote_style().as_char();
+        if !content.ends_with(quote_char) {
+            let opener = &self.source[TextRange::at(string.start(), flags.opener_len())];
+            self.edits
+                .push((string, format!("{opener}{content}{}", flags.quote_str())));
+        } else if plain {
+            self.strings.push((string, content));
+        } else {
+            self.errors.push(format!(
+                "the dedented string `{}` ends with its own quote, which an f-string replacement \
+                field before python 3.12 cannot hold",
+                content.escape_debug()
+            ));
         }
     }
 }
@@ -187,6 +239,30 @@ mod tests {
         assert_eq!(
             transpile(input, &config).unwrap(),
             crate::python_passthrough::lazify_expected(expected)
+        );
+    }
+
+    /// before 3.12 a replacement field holds no backslash, so a dedented literal in one
+    /// follows its opening quote with no line continuation, and one ending in its quote is
+    /// written as the string it holds
+    #[test]
+    fn a_dedent_in_an_f_string_value_has_no_line_continuation() {
+        check_at(
+            crate::PythonVersion::PY311,
+            "text = f\"\"\"{'''\n    a\n      b\n    '''}\"\"\"\n",
+            "text = f\"\"\"{'''a\n  b'''}\"\"\"\n",
+        );
+        let out = transpile(
+            "text = f\"\"\"{'''\n    it's'\n    '''}\"\"\"\n",
+            &Config {
+                min_version: crate::PythonVersion::PY311,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains("text = f\"\"\"{_by_text(105, 116, 39, 115, 39)}\"\"\""),
+            "{out}"
         );
     }
 

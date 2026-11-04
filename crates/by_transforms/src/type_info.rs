@@ -739,6 +739,10 @@ pub(crate) trait TypeInfo {
     /// [`symbolic_type_fold`](TypeInfo::symbolic_type_fold)
     fn is_type_fn_application(&self, expr: &Expr) -> bool;
 
+    /// whether `expr` is a type expression written as the type it folds to rather than as its
+    /// source — see [`ty_python_semantic::is_symbolic_type_operation`]
+    fn is_symbolic_type_operation(&self, expr: &Expr) -> bool;
+
     /// whether `expr` is an attribute type — `T.a`, the type of member `a` on a type
     /// parameter. python cannot express the dependency on `T`, so such an annotation
     /// lowers to the member's type on the parameter's bound, read back through
@@ -1012,6 +1016,12 @@ pub(crate) use ty_python_semantic::types::soundness::CastCheck;
 pub(crate) use ty_python_semantic::types::FrameworkRole;
 
 impl TypeInfo for LoweringModel<'_> {
+    fn is_symbolic_type_operation(&self, expr: &Expr) -> bool {
+        ty_python_semantic::is_symbolic_type_operation(self.db(), expr, |inner| {
+            inner.inferred_type(self)
+        })
+    }
+
     fn is_type_fn_application(&self, expr: &Expr) -> bool {
         let Expr::Subscript(subscript) = expr else {
             return false;

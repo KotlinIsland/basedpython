@@ -24,35 +24,13 @@
 //! `f(a=1, *args)`, and the re-emitted call evaluates its arguments in exactly
 //! the same order.
 
-use ruff_python_ast::str::Quote;
-use ruff_python_ast::visitor::{Visitor, walk_expr, walk_f_string, walk_stmt};
-use ruff_python_ast::{
-    Arguments, AtomicNodeIndex, Expr, ExprStringLiteral, FString, Keyword, Stmt, StringFlags,
-    StringLiteral, StringLiteralFlags, StringLiteralValue,
-};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::{Arguments, Expr, Keyword, Stmt};
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_text_size::{Ranged, TextRange};
 
-use super::ast_driver::{Fragment, PassContext, TypeAwarePass, render_expr};
+use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use crate::type_info::TypeInfo;
-
-/// Renders `key` as a python string literal, quoted with `quote`.
-///
-/// The key came from a name, not from source text, so it can hold anything at
-/// all — quotes, newlines, control characters. Rendering it through the code
-/// generator escapes it the way python spells any other string
-fn quote_key(key: &str, quote: Quote) -> String {
-    render_expr(&Expr::StringLiteral(ExprStringLiteral {
-        node_index: AtomicNodeIndex::NONE,
-        range: TextRange::default(),
-        value: StringLiteralValue::single(StringLiteral {
-            node_index: AtomicNodeIndex::NONE,
-            range: TextRange::default(),
-            value: key.into(),
-            flags: StringLiteralFlags::empty().with_quote_style(quote),
-        }),
-    }))
-}
 
 /// Whether this keyword argument survives into python as it is written.
 ///
@@ -80,10 +58,6 @@ enum Rewrite {
 struct FlexibleKeyword {
     text_edits: Vec<(TextRange, String)>,
     template_edits: Vec<(TextRange, Vec<Fragment>)>,
-    /// the quote characters of the f-strings currently being walked into.
-    /// before python 3.12 an interpolation may not reuse its own f-string's
-    /// quote, so a key written inside one has to be quoted the other way
-    enclosing_quotes: Vec<Quote>,
 }
 
 impl FlexibleKeyword {
@@ -91,27 +65,10 @@ impl FlexibleKeyword {
         Self {
             text_edits: Vec::new(),
             template_edits: Vec::new(),
-            enclosing_quotes: Vec::new(),
-        }
-    }
-
-    /// A quote no enclosing f-string is delimited with, preferring the double
-    /// quote every other emitted string uses.
-    ///
-    /// Only nested f-strings can take both, and nesting them is itself 3.12 or
-    /// later, so there the reuse this avoids is allowed anyway
-    fn quote(&self) -> Quote {
-        if self.enclosing_quotes.contains(&Quote::Double)
-            && !self.enclosing_quotes.contains(&Quote::Single)
-        {
-            Quote::Single
-        } else {
-            Quote::Double
         }
     }
 
     fn lower(&mut self, arguments: &Arguments) {
-        let quote = self.quote();
         // a name written as a string that python can spell bare keeps its
         // position and only sheds its quotes
         for keyword in &arguments.keywords {
@@ -141,14 +98,14 @@ impl FlexibleKeyword {
 
         if starred_follows {
             self.template_edits
-                .push((arguments.range(), reordered(arguments, quote)));
+                .push((arguments.range(), reordered(arguments)));
             return;
         }
 
         for keyword in &arguments.keywords {
             if rewrite_kind(keyword) == Some(Rewrite::Mapping) {
                 self.template_edits
-                    .push((keyword.range(), mapping(keyword, quote)));
+                    .push((keyword.range(), mapping(keyword)));
             }
         }
     }
@@ -159,12 +116,17 @@ impl FlexibleKeyword {
 ///
 /// A keyword with no name is a `**kwargs` unpacking, which is never lowered, so
 /// its own source is passed straight through.
-fn mapping(keyword: &Keyword, quote: Quote) -> Vec<Fragment> {
+///
+/// The key came from a name, not from source text, so it can hold anything at
+/// all — quotes, newlines, control characters — and is spelled where it lands
+fn mapping(keyword: &Keyword) -> Vec<Fragment> {
     let Some(name) = &keyword.arg else {
         return vec![Fragment::Src(keyword.range())];
     };
     vec![
-        Fragment::Lit(format!("**{{{}: ", quote_key(name.as_str(), quote))),
+        Fragment::Lit("**{".to_owned()),
+        Fragment::Str(name.to_string()),
+        Fragment::Lit(": ".to_owned()),
         Fragment::Src(keyword.value.range()),
         Fragment::Lit("}".to_owned()),
     ]
@@ -172,7 +134,7 @@ fn mapping(keyword: &Keyword, quote: Quote) -> Vec<Fragment> {
 
 /// The whole argument list re-emitted with every positional argument ahead of
 /// every keyword argument — the order python evaluates them in anyway.
-fn reordered(arguments: &Arguments, quote: Quote) -> Vec<Fragment> {
+fn reordered(arguments: &Arguments) -> Vec<Fragment> {
     let mut fragments = vec![Fragment::Lit("(".to_owned())];
     for (index, arg) in arguments.args.iter().enumerate() {
         if index > 0 {
@@ -185,7 +147,7 @@ fn reordered(arguments: &Arguments, quote: Quote) -> Vec<Fragment> {
             fragments.push(Fragment::Lit(", ".to_owned()));
         }
         if rewrite_kind(keyword) == Some(Rewrite::Mapping) {
-            fragments.extend(mapping(keyword, quote));
+            fragments.extend(mapping(keyword));
         } else {
             // an unquoted key's own edit is nested in this passthrough span,
             // which a template materializes rather than clobbers
@@ -211,12 +173,6 @@ impl<'ast> Visitor<'ast> for FlexibleKeyword {
             self.lower(&call.arguments);
         }
         walk_expr(self, expr);
-    }
-
-    fn visit_f_string(&mut self, f_string: &'ast FString) {
-        self.enclosing_quotes.push(f_string.flags.quote_style());
-        walk_f_string(self, f_string);
-        self.enclosing_quotes.pop();
     }
 }
 
@@ -276,7 +232,7 @@ mod tests {
     fn key_text_is_escaped() {
         check(
             "f(\"a\\\"b\"=1, \"c\\nd\"=2)\n",
-            "f(**{'a\"b': 1}, **{\"c\\nd\": 2})\n",
+            "f(**{\"a\\\"b\": 1}, **{\"c\\nd\": 2})\n",
         );
     }
 

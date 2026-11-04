@@ -49,7 +49,6 @@
 //! actually see
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 
 use ruff_python_ast::helpers::{negated_narrowing_predicate, predicate_guard};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
@@ -88,9 +87,12 @@ fn variance_code(variance: ArgVariance) -> u8 {
 /// render a protocol member list as the python list literal `_by_protocol_is`
 /// takes as its `members` argument. shared with the checked cast, which
 /// validates the same structural claim. each entry is a kind-tagged tuple:
-/// `(\"attr\", name, type, variance)` or `(\"method\", name, [(type, variance),
+/// `("attr", name, type, variance)` or `("method", name, [(type, variance),
 /// …], return_or_None)`
-fn protocol_members_literal(written: WrittenNames, checks: &[ProtocolMemberCheck]) -> String {
+fn protocol_members_literal(
+    written: WrittenNames,
+    checks: &[ProtocolMemberCheck],
+) -> Vec<Fragment> {
     let type_variance = |(expected, variance): &(RuntimeSpelling, ArgVariance)| {
         format!(
             "({}, {})",
@@ -98,17 +100,24 @@ fn protocol_members_literal(written: WrittenNames, checks: &[ProtocolMemberCheck
             variance_code(*variance)
         )
     };
-    let entries = checks
-        .iter()
-        .map(|check| match check {
+    let mut fragments = vec![Fragment::Lit("[".to_owned())];
+    for (index, check) in checks.iter().enumerate() {
+        if index > 0 {
+            fragments.push(Fragment::Lit(", ".to_owned()));
+        }
+        let (kind, name, rest) = match check {
             ProtocolMemberCheck::Attribute {
                 name,
                 expected,
                 variance,
-            } => format!(
-                "(\"attr\", {name:?}, {}, {})",
-                written.spelled(expected),
-                variance_code(*variance)
+            } => (
+                "attr",
+                name,
+                format!(
+                    "{}, {}",
+                    written.spelled(expected),
+                    variance_code(*variance)
+                ),
             ),
             ProtocolMemberCheck::Method { name, params, ret } => {
                 let params = params
@@ -117,12 +126,19 @@ fn protocol_members_literal(written: WrittenNames, checks: &[ProtocolMemberCheck
                     .collect::<Vec<_>>()
                     .join(", ");
                 let ret = ret.as_ref().map_or("None".to_owned(), type_variance);
-                format!("(\"method\", {name:?}, [{params}], {ret})")
+                ("method", name, format!("[{params}], {ret}"))
             }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[{entries}]")
+        };
+        fragments.extend([
+            Fragment::Lit("(".to_owned()),
+            Fragment::Str(kind.to_owned()),
+            Fragment::Lit(", ".to_owned()),
+            Fragment::Str(name.clone()),
+            Fragment::Lit(format!(", {rest})")),
+        ]);
+    }
+    fragments.push(Fragment::Lit("]".to_owned()));
+    fragments
 }
 
 /// how a runtime probe treats a value that carries no reification
@@ -273,12 +289,14 @@ pub(crate) fn fragments_for_plan(
         ParametricIsPlan::ProtocolStructural(checks) => {
             needs.protocol_runtime = true;
             needs.references_value = true;
-            let members = protocol_members_literal(written, &checks);
-            vec![
+            let mut frags = vec![
                 Fragment::Lit("_by_protocol_is(".to_owned()),
                 value_ref(),
-                Fragment::Lit(format!(", {members})")),
-            ]
+                Fragment::Lit(", ".to_owned()),
+            ];
+            frags.extend(protocol_members_literal(written, &checks));
+            frags.push(Fragment::Lit(")".to_owned()));
+            frags
         }
         // nothing is known about the target, so the source's own spelling is
         // the only thing to test against — and the error that left it unknown
@@ -292,18 +310,19 @@ pub(crate) fn fragments_for_plan(
         } => {
             needs.references_value = true;
             needs.conformance_runtime = true;
-            let mut spelled = String::from(", (");
-            for name in &members {
-                let _ = write!(spelled, "\"{name}\", ");
-            }
-            spelled.push(')');
-            vec![
+            let mut frags = vec![
                 Fragment::Lit("_by_conforms(".to_owned()),
                 value_ref(),
                 Fragment::Lit(", ".to_owned()),
                 target_fragment(written, &target, arm),
-                Fragment::Lit(format!("{spelled})")),
-            ]
+                Fragment::Lit(", (".to_owned()),
+            ];
+            for name in &members {
+                frags.push(Fragment::Str(name.clone()));
+                frags.push(Fragment::Lit(", ".to_owned()));
+            }
+            frags.push(Fragment::Lit("))".to_owned()));
+            frags
         }
         // the checker could not read the target as a type. that is how a unit
         // enum variant arrives: the enum lowering has already rewritten it into
@@ -410,7 +429,9 @@ pub(crate) fn fragments_for_plan(
             vec![
                 Fragment::Lit("_by_pattern_is(".to_owned()),
                 value_ref(),
-                Fragment::Lit(format!(", {})", python_string_literal(&pattern))),
+                Fragment::Lit(", ".to_owned()),
+                Fragment::Str(pattern),
+                Fragment::Lit(")".to_owned()),
             ]
         }
         // a value satisfies a union as soon as one arm holds
@@ -446,28 +467,10 @@ pub(crate) fn fragments_for_plan(
 fn target_fragment(written: WrittenNames, target: &TargetSpelling, arm: &Expr) -> Fragment {
     match target {
         TargetSpelling::Written => Fragment::Src(arm.range()),
-        TargetSpelling::Rebuilt(spelling) => Fragment::Lit(written.spelled(spelling)),
+        // a rebuilt target may hold a value of its own, such as the string a literal type
+        // stands for
+        TargetSpelling::Rebuilt(spelling) => Fragment::Code(written.spelled(spelling)),
     }
-}
-
-/// a python string literal for `text`, escaped so the emitted source reads it
-/// back byte for byte. only the characters that end or reinterpret a
-/// single-quoted literal need escaping
-fn python_string_literal(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(ch),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// the full runtime predicate for a target expression. shared by `is` and

@@ -304,12 +304,17 @@ impl<'src> GenericPolyfill<'src> {
         for (index, (template, fragments)) in templates {
             let mut written = String::new();
             let quotes = fragments.iter().any(|fragment| match fragment {
-                Fragment::Lit(text) => {
+                Fragment::Lit(text) | Fragment::Code(text) => {
                     written.push_str(text);
                     false
                 }
                 Fragment::Src(span) => {
                     written.push_str(&sweep_substitutions(self.source, *span, &substitutions));
+                    false
+                }
+                // a type parameter list sits in no f-string
+                Fragment::Str(value) => {
+                    written.push_str(&ty_python_semantic::python_str_literal(value));
                     false
                 }
                 Fragment::Quote(_) => true,

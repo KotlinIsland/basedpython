@@ -87,6 +87,8 @@ helpers! {
     CELL_IS = "_by_cell_is",
     PROTOCOL_IS = "_by_protocol_is",
     LITERAL = "_by_lit",
+    TEXT = "_by_text",
+    DATA = "_by_data",
     VARIANCE = "_by_variance",
     TOLD = "_by_told",
     FORWARD = "_by_forward",

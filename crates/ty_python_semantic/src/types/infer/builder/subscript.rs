@@ -32,6 +32,7 @@ use crate::types::special_form::AliasSpec;
 use crate::types::subscript::{
     DunderMethod, LegacyGenericOrigin, SubscriptError, SubscriptErrorKind,
 };
+use crate::types::template::{Written, WrittenType};
 use crate::types::tuple::{Tuple, TupleSpecBuilder, TupleType, VariableSegment};
 use crate::types::typed_dict::{
     TypedDictAssignmentKind, TypedDictExtraItems, TypedDictKeyAssignment,
@@ -1355,6 +1356,31 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // basedpython kw-form: bypass the source-order pipeline and bind by
         // typevar name directly. unbound typevars use their declared default
         if let Some(slots) = bp_kw_slots {
+            // the transpiler writes a keyword subscript positionally, each type parameter left
+            // out as the default it takes
+            if has_keyword_argument {
+                let defaults: Vec<String> = typevars
+                    .iter()
+                    .zip(slots.iter())
+                    .filter(|(_, slot)| matches!(slot, KeywordSlot::Default))
+                    .filter_map(|(typevar, _)| typevar.default_type(db))
+                    .map(|default| {
+                        default
+                            .display_with(
+                                db,
+                                env,
+                                DisplaySettings::default().with_reduced_symbolic_operations(),
+                            )
+                            .to_string()
+                    })
+                    .collect();
+                if !defaults.is_empty() {
+                    self.context.record_written_type(WrittenType {
+                        range: subscript.range(),
+                        written: Written::Defaults(format!("({},)", defaults.join(", ")).into()),
+                    });
+                }
+            }
             let mut specialization_types: Vec<Option<Type<'db>>> = Vec::with_capacity(typevars_len);
             let mut missing_typevars: Vec<_> = Vec::new();
             for (typevar, slot) in typevars.iter().zip(slots.iter()) {

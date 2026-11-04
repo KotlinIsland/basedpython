@@ -2,14 +2,14 @@
     clippy::disallowed_methods,
     reason = "Prefer System trait methods over std methods in ty crates"
 )]
-use crate::fstring_fields::{FStringFields, str_literal_in_fields};
+use crate::fstring_fields::{FStringFields, LiteralValue};
 use crate::lint::{LintRegistry, LintRegistryBuilder};
 use crate::suppression::{
     BLANKET_IGNORE_COMMENT, IGNORE_COMMENT_UNKNOWN_RULE, INVALID_IGNORE_COMMENT,
     UNUSED_TYPE_IGNORE_COMMENT,
 };
 use crate::types::check_types_with;
-use crate::types::template::WrittenTemplateLiteral;
+use crate::types::template::{Written, WrittenType};
 pub use db::Db;
 pub(crate) use diagnostic::add_inferred_python_version_hint_to_diagnostic;
 pub use diagnostic::inferred_python_version_source_annotation;
@@ -77,7 +77,7 @@ pub use types::reified_infer::{
 };
 pub use types::runtime_spelling::{RuntimeSpelling, SpellingHelper};
 pub use types::static_resource::{ResourceError, render_as, resolve_static_resource};
-pub use types::template::finite_string_set;
+pub use types::template::{finite_string_set, is_symbolic_type_operation};
 pub use types::unused_imports::UnreadImport;
 pub use types::visibility::private_symbols;
 pub use types::{
@@ -606,13 +606,13 @@ fn check_file_inner(
             .map(|error| Diagnostic::invalid_syntax(source_file, &error.error, error)),
     );
 
-    let (type_diagnostics, template_literal_types) = check_types_with(db, file, external);
+    let (type_diagnostics, written_types) = check_types_with(db, file, external);
 
     diagnostics.extend(
         parsed_ref
             .unsupported_syntax_errors()
             .iter()
-            .filter(|error| !is_lowered_template_literal_type(error, &template_literal_types))
+            .filter(|error| !is_lowered_template_literal_type(error, &written_types))
             .map(|error| {
                 let mut error = Diagnostic::invalid_syntax(source_file, error, error);
                 add_inferred_python_version_hint_to_diagnostic(
@@ -625,11 +625,11 @@ fn check_file_inner(
             }),
     );
 
-    diagnostics.extend(unwritable_template_literal_types(
+    diagnostics.extend(unwritable_written_types(
         db,
         source_file,
         &parsed_ref,
-        &template_literal_types,
+        &written_types,
     ));
 
     diagnostics.extend(type_diagnostics);
@@ -639,8 +639,8 @@ fn check_file_inner(
     Ok(diagnostics.into_boxed_slice())
 }
 
-/// basedpython: whether `error` is a pep 701 f-string error written in one of
-/// `template_literal_types`, the f-strings ty inferred as template literal types
+/// basedpython: whether `error` is a pep 701 f-string error written in one of the f-strings ty
+/// inferred as template literal types
 ///
 /// which syntax the lowering rewrites is the parser's to say, in
 /// `UnsupportedSyntaxErrorKind::is_lowered_by_basedpython`, and it holds a pep 701 f-string to
@@ -650,81 +650,95 @@ fn check_file_inner(
 /// replacement field of an f-string value too (`f"{cast(f"{int}", n)}"`)
 fn is_lowered_template_literal_type(
     error: &UnsupportedSyntaxError,
-    template_literal_types: &[WrittenTemplateLiteral],
+    written_types: &[WrittenType],
 ) -> bool {
     matches!(error.kind, UnsupportedSyntaxErrorKind::Pep701FString(_))
-        && template_literal_types
-            .iter()
-            .any(|fstring| fstring.range.contains_range(error.range))
+        && written_types.iter().any(|written| {
+            matches!(written.written, Written::TemplateLiteral(_))
+                && written.range.contains_range(error.range)
+        })
 }
 
-/// basedpython: an error for each template literal type whose `Literal[...]` the transpiler
-/// cannot write where it stands
+/// basedpython: an error for each type expression written as the type it means whose spelling
+/// the transpiler cannot write where it stands
 ///
-/// one in a replacement field of an f-string the python keeps (`f"{cast(f"a{1 | 2}", n)}"`) is
-/// written into that field, which before python 3.12 holds only what [`str_literal_in_fields`]
-/// can spell. the lowering spells it with the same function, so where this reports nothing the
-/// transpiler writes it. a template literal type inside another goes with the outer one
-fn unwritable_template_literal_types(
+/// one in a replacement field of an f-string the python keeps (`f"{cast(f"a{1 | 2}", n)}"`,
+/// `f"{list['a' + 'b']()}"`) is written into that field, which before python 3.12 holds only the
+/// strings [`FStringFields::str_literal`] can spell. the lowering spells them with the same
+/// function, so where this reports nothing the transpiler writes them. a type written inside
+/// another goes with the outer one
+fn unwritable_written_types(
     db: &dyn Db,
     file: File,
     parsed: &ParsedModuleRef,
-    template_literal_types: &[WrittenTemplateLiteral],
+    written_types: &[WrittenType],
 ) -> Vec<Diagnostic> {
     let version = parsed.module().python_version();
-    if version >= PythonVersion::PY312
-        || template_literal_types
-            .iter()
-            .all(|template| template.strings.is_none())
-    {
+    if version >= PythonVersion::PY312 || written_types.is_empty() {
         return Vec::new();
     }
-    let fields = FStringFields::collect(parsed.suite());
+    let fields = FStringFields::collect(parsed.suite(), version);
     let mut seen: Vec<TextRange> = Vec::new();
     let mut diagnostics = Vec::new();
-    for template in template_literal_types {
-        let Some(strings) = template.strings.as_deref() else {
-            continue;
-        };
-        if seen.contains(&template.range)
-            || template_literal_types.iter().any(|outer| {
-                outer.range != template.range && outer.range.contains_range(template.range)
+    for written in written_types {
+        if seen.contains(&written.range)
+            || written_types.iter().any(|outer| {
+                outer.range != written.range && outer.range.contains_range(written.range)
             })
         {
             continue;
         }
-        seen.push(template.range);
-        let around = fields.quotes_around(template.range);
-        let Some((string, why)) = strings.iter().find_map(|string| {
-            str_literal_in_fields(string, &around, version)
-                .err()
-                .map(|why| (string, why))
-        }) else {
+        seen.push(written.range);
+        let (unwritable, kind, spelling) = match &written.written {
+            Written::TemplateLiteral(None) => continue,
+            Written::TemplateLiteral(Some(strings)) => (
+                strings.iter().find_map(|string| {
+                    fields
+                        .str_literal(written.range, string)
+                        .err()
+                        .map(|why| (LiteralValue::Str(string.clone()), why))
+                }),
+                "a template literal type",
+                "the template literal type is written as the `Literal[...]` it means",
+            ),
+            Written::Fold(text) => (
+                fields
+                    .respell(written.range, text, |literal, why| {
+                        Err((literal.clone(), why))
+                    })
+                    .err(),
+                "a folded type",
+                "the operation is written as the type it folds to",
+            ),
+            Written::Defaults(text) => (
+                fields
+                    .respell(written.range, text, |literal, why| {
+                        Err((literal.clone(), why))
+                    })
+                    .err(),
+                "a type parameter default",
+                "a keyword subscript is written with each type parameter it leaves out as its \
+                default",
+            ),
+        };
+        let Some((literal, why)) = unwritable else {
             continue;
         };
         let mut diagnostic = Diagnostic::new(
             DiagnosticId::InvalidSyntax,
             Severity::Error,
             format_args!(
-                "Cannot write the string `{}` of a template literal type in an f-string \
-                replacement field on Python {version} (syntax was added in Python 3.12)",
-                string
-                    .chars()
-                    .map(|character| if character.is_control() {
-                        character.escape_debug().to_string()
-                    } else {
-                        character.to_string()
-                    })
-                    .collect::<String>()
+                "Cannot write the {} `{literal}` of {kind} in an f-string replacement field on \
+                Python {version} (syntax was added in Python 3.12)",
+                literal.kind(),
             ),
         );
         diagnostic.annotate(Annotation::primary(
-            Span::from(file).with_range(template.range),
+            Span::from(file).with_range(written.range),
         ));
         diagnostic.info(format_args!(
-            "the template literal type is written as the `Literal[...]` it means, in a \
-            replacement field that holds neither a backslash nor the quote of an f-string \
-            around it, and {why}"
+            "{spelling}, in a replacement field that holds neither a backslash nor the quote of \
+            an f-string around it, and {why}"
         ));
         add_inferred_python_version_hint_to_diagnostic(db, file, &mut diagnostic, "parsing syntax");
         diagnostics.push(diagnostic);

@@ -25,9 +25,11 @@ use std::collections::{BTreeSet, HashMap};
 
 use ruff_python_ast::visitor::transformer::{Transformer, walk_expr};
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{CmpOp, Expr, ModModule, Operator, Stmt, UnaryOp};
+use ruff_python_ast::{Expr, ModModule, Operator, Stmt};
 use ruff_python_parser::parse_expression;
 use ruff_text_size::{Ranged, TextRange, TextSize};
+
+use ty_python_semantic::fstring_fields::FStringFields;
 
 use super::ast_driver::{AstPass, PassContext};
 use super::literal_types::float_literal_spelling;
@@ -51,6 +53,8 @@ pub(crate) struct SymbolicFolds {
     /// the imports the replacements read: a `typing` name (`Literal`, the `Any` of
     /// `dynamic + 1`), or the module a class is qualified with
     pub(crate) imports: BTreeSet<String>,
+    /// each operation whose type holds a string no spelling can write where it stands
+    pub(crate) errors: Vec<String>,
 }
 
 impl SymbolicFolds {
@@ -82,6 +86,7 @@ pub(crate) fn collect_symbolic_folds(
     written: WrittenNames,
     float_literals: FloatLiteralLowering,
     min_version: PythonVersion,
+    fields: &FStringFields,
 ) -> SymbolicFolds {
     let mut collector = FoldCollector {
         types,
@@ -90,13 +95,16 @@ pub(crate) fn collect_symbolic_folds(
         any: written.imported("typing", "Any"),
         float_literals,
         min_version,
+        fields,
         folds: HashMap::new(),
         imports: BTreeSet::new(),
+        errors: Vec::new(),
     };
     walk_type_positions(stmts, Some(types), &mut collector);
     SymbolicFolds {
         folds: collector.folds,
         imports: collector.imports,
+        errors: collector.errors,
     }
 }
 
@@ -108,8 +116,11 @@ struct FoldCollector<'a> {
     any: String,
     float_literals: FloatLiteralLowering,
     min_version: PythonVersion,
+    /// where a fold written into an f-string's replacement field spells its strings for it
+    fields: &'a FStringFields,
     folds: HashMap<TextRange, Fold>,
     imports: BTreeSet<String>,
+    errors: Vec<String>,
 }
 
 impl TypeExprVisitor for FoldCollector<'_> {
@@ -120,50 +131,9 @@ impl TypeExprVisitor for FoldCollector<'_> {
     }
 
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
-        // which nodes are symbolic operations to fold:
-        // - binary ops other than `|` (union) and `&` (intersection), which
-        //   have dedicated lowerings
-        // - *arithmetic* unary ops (`~`, and a multiply-negated literal like
-        //   `- -3`). `not` is the `Not[]` feature and `?` / `^` / `!` are the
-        //   wrapped-optional operators — none are arithmetic, so they keep their
-        //   own lowerings. a bare signed numeric literal (`-3`, `-3.0j`) is a
-        //   literal value owned by `literal_types`, not an operation.
-        let foldable = match expr {
-            Expr::BinOp(b) => !matches!(b.op, Operator::BitOr | Operator::BitAnd),
-            Expr::UnaryOp(u) => {
-                matches!(u.op, UnaryOp::Invert | UnaryOp::USub | UnaryOp::UAdd)
-                    && !matches!(
-                        (u.op, u.operand.as_ref()),
-                        (UnaryOp::USub | UnaryOp::UAdd, Expr::NumberLiteral(_))
-                    )
-            }
-            // a single rich comparison in a type position (`I < 10`) folds to the
-            // type ty gives it; identity/membership operators keep their own
-            // lowerings (`a is T` → `TypeIs[T]`)
-            Expr::Compare(c) => {
-                c.ops.len() == 1
-                    && matches!(
-                        c.ops[0],
-                        CmpOp::Eq | CmpOp::NotEq | CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE
-                    )
-            }
-            // a positional method call in a type position (`S.startswith("foo")`)
-            // folds to the type ty gives it, so the annotation is runtime-safe
-            Expr::Call(call) => {
-                matches!(call.func.as_ref(), Expr::Attribute(_))
-                    && call.arguments.keywords.is_empty()
-                    && !call.arguments.args.iter().any(Expr::is_starred_expr)
-            }
-            // basedpython: `F[bool]` where `F` is a `type def` folds to the type
-            // the type function returned, so the emitted python names a real type
-            // and carries no trace of the type function
-            Expr::Subscript(_) => self.types.is_type_fn_application(expr),
-            // basedpython: an attribute type (`T.a`) folds to the member's type on the
-            // type parameter's bound — python cannot express the dependency on `T`, and
-            // the bound's member type is the guarantee every specialization satisfies
-            Expr::Attribute(_) => self.types.is_attribute_type(expr),
-            _ => false,
-        };
+        // which nodes are symbolic operations to fold is the checker's to say, which reports a
+        // folded type whose strings the output cannot hold where it is written
+        let foldable = self.types.is_symbolic_type_operation(expr);
         if !foldable {
             return Recurse::Descend;
         }
@@ -212,6 +182,23 @@ impl TypeExprVisitor for FoldCollector<'_> {
             }
             None if must_replace => self.any.clone(),
             None => return Recurse::Descend,
+        };
+        // inside an f-string the python keeps, the type is written into a replacement field
+        // of it. the checker refuses a string no spelling there can hold by the same rule, so
+        // a refusal here is one it has already reported
+        let rendered = match self.fields.respell(expr.range(), &rendered, |value, why| {
+            Err(format!(
+                "the {} `{value}` of the type `{rendered}` cannot be written in an f-string \
+                replacement field on python {}: {why}",
+                value.kind(),
+                self.min_version
+            ))
+        }) {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                self.errors.push(error);
+                return Recurse::Stop;
+            }
         };
         let Ok(parsed) = parse_expression(&rendered) else {
             return Recurse::Descend;
@@ -419,6 +406,36 @@ mod tests {
             transpile(input, &config).unwrap(),
             crate::python_passthrough::lazify_expected(expected)
         );
+    }
+
+    fn py311() -> Config {
+        Config {
+            min_version: PythonVersion::PY311,
+            ..Config::test_default()
+        }
+    }
+
+    /// before 3.12 a replacement field can't hold its f-string's own quote, so the strings of
+    /// a fold written into one take the other quote
+    #[test]
+    fn a_fold_in_an_f_string_value_takes_the_other_quote() {
+        assert_eq!(
+            transpile("print(f\"{list['a' + 'b']()}\")\n", &py311()).unwrap(),
+            crate::python_passthrough::lazify_expected(indoc! {"
+                from typing import Literal
+                print(f\"{list[Literal['ab']]()}\")
+            "})
+        );
+    }
+
+    #[test]
+    fn a_fold_no_replacement_field_can_hold_is_refused() {
+        let error = transpile(
+            "type S = \"it's\"\nprint(f\"{list[S + 'x']()}\")\n",
+            &py311(),
+        )
+        .unwrap_err();
+        assert!(error.contains("\"it'sx\""), "{error}");
     }
 
     #[test]

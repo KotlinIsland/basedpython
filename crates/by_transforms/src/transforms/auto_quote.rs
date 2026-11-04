@@ -456,6 +456,27 @@ mod tests {
         );
     }
 
+    fn py311() -> Config {
+        Config {
+            min_version: PythonVersion::PY311,
+            ..Config::test_default()
+        }
+    }
+
+    /// before 3.12 a forward reference quoted in an f-string's replacement field takes the
+    /// quote its f-string leaves, and one that quote cannot hold is refused
+    #[test]
+    fn a_forward_reference_in_an_f_string_value_takes_the_other_quote() {
+        let out = transpile("print(f\"{list[Later]()}\")\nclass Later: ...\n", &py311()).unwrap();
+        assert!(out.contains("list['Later']"), "{out}");
+        let error = transpile(
+            "print(f\"{f'{list[Later]()}'}\")\nclass Later: ...\n",
+            &py311(),
+        )
+        .unwrap_err();
+        assert!(error.contains("`Later`"), "{error}");
+    }
+
     /// a callable type is basedpython syntax, so a self-reference inside one
     /// cannot be quoted where it is written. the quote wraps the arrow, and the
     /// callable lowering's `Callable[…]` lands inside it — without it the

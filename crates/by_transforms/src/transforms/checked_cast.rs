@@ -184,11 +184,14 @@ impl<'a> CastLower<'a> {
             // value of it. the check is membership
             Some(CastCheck::Members(members)) => (
                 helper.as_predicate(),
-                vec![Fragment::Lit(format!(
-                    "lambda {CAST_VALUE_PARAM}: {CAST_VALUE_PARAM} in ({}{})",
-                    members.join(", "),
-                    if members.len() == 1 { "," } else { "" },
-                ))],
+                vec![
+                    Fragment::Lit(format!("lambda {CAST_VALUE_PARAM}: {CAST_VALUE_PARAM} in ")),
+                    Fragment::Code(format!(
+                        "({}{})",
+                        members.join(", "),
+                        if members.len() == 1 { "," } else { "" },
+                    )),
+                ],
             ),
             _ => (helper, vec![Fragment::Src(type_arg.range())]),
         }

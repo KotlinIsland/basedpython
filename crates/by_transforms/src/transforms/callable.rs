@@ -906,7 +906,9 @@ impl<'src> CallableSyntax<'src> {
                 let mut text = self.rewrite_or_leaf(&s.value);
                 for piece in pieces {
                     match piece {
-                        kw_subscript::Piece::Text(written) => text.push_str(&written),
+                        kw_subscript::Piece::Text(written) | kw_subscript::Piece::Type(written) => {
+                            text.push_str(&written);
+                        }
                         kw_subscript::Piece::Value(value) => {
                             text.push_str(&self.rewrite_or_leaf(value));
                         }
@@ -1401,11 +1403,25 @@ impl TypeAwarePass for CallableSyntaxPass<'_> {
         ctx.required_imports.extend(imports);
         ctx.runtime.extend(helpers);
         let defs = inner.class_defs().to_owned();
+        // inside an f-string the python keeps, a type this pass writes is written into a
+        // replacement field of it, and the strings it holds are spelled for that field. the
+        // checker refuses one no spelling there can hold, where it knows the type is written
         for fix in inner.edits {
             for edit in fix.edits() {
                 let range = edit.range();
-                let repl = edit.content().unwrap_or_default().to_owned();
-                ctx.text_edits.push((range, repl));
+                let repl = edit.content().unwrap_or_default();
+                let spelled = ctx.fstring_fields.respell(range, repl, |value, why| {
+                    Err(format!(
+                        "the {} `{value}` of the type `{repl}` cannot be written in an \
+                        f-string replacement field on python {}: {why}",
+                        value.kind(),
+                        self.config.min_version
+                    ))
+                });
+                match spelled {
+                    Ok(spelled) => ctx.text_edits.push((range, spelled)),
+                    Err(error) => ctx.errors.push(error),
+                }
             }
         }
         if !defs.is_empty() {

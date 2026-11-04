@@ -1531,6 +1531,16 @@ def _by_member_annotation(klass, name):
 def _by_literal_members(values):
     return {(type(value), value) for value in values}
 
+# a string a lowering writes into an f-string's replacement field below python 3.12 where no
+# quote can hold it, as its code points: such a field holds neither a backslash nor the quote of
+# an f-string around it, and one nested in f-strings of both quotes holds no quote at all
+def _by_text(*points):
+    return "".join(map(chr, points))
+
+# a bytes literal, where `_by_text` writes a string: the same field holds no quote for it either
+def _by_data(*values):
+    return bytes(values)
+
 # a literal type argument (`A[True]` specializes `T` to `Literal[True]`), spelled as a call so that
 # it needs no import of its own. a string written below python 3.12 comes as its code points: it
 # may be going into an f-string's replacement field, which can hold neither a backslash nor the
