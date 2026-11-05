@@ -679,6 +679,183 @@ fn compile_reports_each_diagnostic_once() {
     );
 }
 
+/// the variable naming the directory a user-level configuration is read from
+fn user_config_directory_env_var() -> &'static str {
+    if cfg!(windows) {
+        "APPDATA"
+    } else {
+        "XDG_CONFIG_HOME"
+    }
+}
+
+#[test]
+fn build_and_compile_read_the_user_configuration_as_check_does() {
+    let dir = Scratch::new("by_cli_build_reads_user_configuration");
+    let project = dir.join("project");
+    let config = dir.join("config");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(config.join("ty")).unwrap();
+    std::fs::write(
+        project.join("pyproject.toml"),
+        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("main.by"), "x: int = \"a\"\n").unwrap();
+    std::fs::write(
+        config.join("ty").join("ty.toml"),
+        "[rules]\ninvalid-assignment = \"ignore\"\n",
+    )
+    .unwrap();
+
+    let by = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_by"))
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env(user_config_directory_env_var(), &config)
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .expect("failed to spawn by")
+    };
+    let checked = by(&["check"]);
+    assert!(
+        checked.status.success(),
+        "the user's configuration ignores the rule\n{}",
+        String::from_utf8_lossy(&checked.stdout)
+    );
+
+    let built = by(&["build"]);
+    let reported = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        built.status.success() && !reported.contains("invalid-assignment"),
+        "`by build` reads the user's configuration as `by check` does\n{reported}"
+    );
+
+    let compiled = by(&["compile", "main.by", "--emit-c-only"]);
+    if refused_for_python_version(&compiled) {
+        return;
+    }
+    let reported = String::from_utf8_lossy(&compiled.stderr);
+    assert!(
+        compiled.status.success() && !reported.contains("invalid-assignment"),
+        "`by compile` reads the user's configuration as `by check` does\n{reported}"
+    );
+}
+
+#[test]
+fn build_reads_a_django_setting_as_check_does() {
+    // a setting takes its type from the project's settings module, which `manage.py` names
+    // and the checker `by check` registers for django finds. django is written outside the
+    // project and reached through an extra search path, as an installed package is
+    let dir = Scratch::new("by_cli_build_reads_django_settings");
+    let project = dir.join("project");
+    for (path, source) in [
+        (
+            "project/ty.toml",
+            "[environment]\nextra-paths = [\"../libs\"]\n",
+        ),
+        (
+            "project/manage.py",
+            "import os\n\nos.environ.setdefault(\"DJANGO_SETTINGS_MODULE\", \"mysite.settings\")\n",
+        ),
+        ("project/mysite/__init__.py", ""),
+        (
+            "project/mysite/settings.py",
+            "ROOT_URLCONF = \"mysite.urls\"\n",
+        ),
+        (
+            "project/main.by",
+            "from django.conf import settings\n\nx: int = settings.ROOT_URLCONF\n",
+        ),
+        ("libs/django/__init__.py", ""),
+        (
+            "libs/django/conf/__init__.py",
+            "from typing import Any\n\n\nclass LazySettings:\n    \
+             def __getattr__(self, name: str) -> Any: ...\n\n\nsettings = LazySettings()\n",
+        ),
+    ] {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+
+    let by = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_by"))
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env(EnvVars::TY_OUTPUT_FORMAT, "concise")
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .expect("failed to spawn by")
+    };
+    let expected = "main.by:3:10: error[invalid-assignment] ";
+    let checked = String::from_utf8_lossy(&by(&["check"]).stdout).into_owned();
+    assert!(
+        checked.contains(expected),
+        "the check reads the setting as a `str`\n{checked}"
+    );
+    let built = String::from_utf8_lossy(&by(&["build"]).stderr).into_owned();
+    assert!(
+        built.contains(expected),
+        "`by build` reads the setting as `by check` does\n{built}"
+    );
+}
+
+#[cfg(feature = "test-uv")]
+#[test]
+fn build_takes_a_uv_workspace_for_its_project_as_check_does() {
+    // with uv's discovery on, the project a member of a uv workspace sits in is the
+    // workspace, so a sibling member is the project's as much as the member itself
+    let dir = Scratch::new("by_cli_build_uv_workspace");
+    for (path, source) in [
+        (
+            "pyproject.toml",
+            "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+        ),
+        (
+            "packages/member/pyproject.toml",
+            "[project]\nname = \"member\"\nversion = \"0.1.0\"\nrequires-python = \">=3.13\"\n",
+        ),
+        ("packages/member/main.by", "x: int = 1\n"),
+        (
+            "packages/sibling/pyproject.toml",
+            "[project]\nname = \"sibling\"\nversion = \"0.1.0\"\nrequires-python = \">=3.13\"\n",
+        ),
+        ("packages/sibling/other.by", "y: int = \"in the sibling\"\n"),
+    ] {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+
+    let by = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_by"))
+            .env_clear()
+            .envs(ty_project::uv_test_env_vars())
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env(EnvVars::TY_OUTPUT_FORMAT, "concise")
+            .env(EnvVars::TY_UV, "1")
+            .env("UV", "uv")
+            .env("UV_CACHE_DIR", dir.join("cache"))
+            .env("UV_OFFLINE", "1")
+            .env("UV_PYTHON_DOWNLOADS", "never")
+            .args(args)
+            .current_dir(dir.join("packages/member"))
+            .output()
+            .expect("failed to spawn by")
+    };
+    let expected = "error[invalid-assignment] Object of type `\"in the sibling\"`";
+    let checked = String::from_utf8_lossy(&by(&["check"]).stdout).into_owned();
+    assert!(
+        checked.contains(expected),
+        "the check reports the sibling\n{checked}"
+    );
+    let built = String::from_utf8_lossy(&by(&["build"]).stderr).into_owned();
+    assert!(
+        built.contains(expected),
+        "`by build` takes the workspace for its project as `by check` does\n{built}"
+    );
+}
+
 /// write a project of package members under `dir`, each answering with its own
 /// dotted name
 fn write_package_project(dir: &std::path::Path) {

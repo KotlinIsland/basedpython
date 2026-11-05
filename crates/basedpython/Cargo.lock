@@ -327,6 +327,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "ty_ide",
  "ty_module_resolver",
  "ty_project",
  "ty_python_semantic",

@@ -22,7 +22,7 @@ mod version;
 use std::fmt::Display;
 use std::io::{BufWriter, Write};
 use std::process::{ExitCode, Termination};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use anyhow::Result;
 use anyhow::{Context, anyhow};
@@ -49,7 +49,7 @@ use ty_project::metadata::value::RelativePathBuf;
 use ty_project::watch::ProjectWatcher;
 use ty_project::{
     ChangeResult, CollectReporter, Db, Project, ScriptEnvironmentAvailability, UseUv,
-    UvSyncProgress, UvWorkspace, watch,
+    UvSyncProgress, watch,
 };
 use ty_project::{ProjectDatabase, ProjectMetadata, ProjectReloadResult};
 use ty_python_semantic::api_lockfile::{ApiLockTarget, FORMAT_VERSION, format_version};
@@ -479,8 +479,6 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
         None => ProjectMetadata::discover(&project_path, &system)?,
     };
 
-    project_metadata.apply_configuration_files(&system)?;
-
     let no_server = args.no_server;
     project_metadata.set_override_options(args.into_options());
     if project_metadata.use_uv() == UseUv::On
@@ -495,21 +493,17 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
         project_metadata = project_metadata.with_use_uv(UseUv::Scripts);
     }
 
-    if project_metadata.use_uv().workspace_discovery_enabled() {
-        let workspace = UvWorkspace::discover(&project_path, &system);
-        project_metadata.apply_uv_workspace(&system, workspace)?;
-    }
+    by_stage::project::read_surrounding_configuration(
+        &mut project_metadata,
+        &project_path,
+        &system,
+    )?;
 
     // the answer this command exists to produce may already exist, in a server that has been
     // holding this project open. what comes back is only ever the answer this process would
     // have computed — see `by_project_server` for what that costs and what it refuses
     let mut db = ProjectDatabase::fallible(project_metadata, system)?;
-
-    // the project's django, which the type checker does not read: its templates are
-    // checked alongside the python files, and what its routes get wrong is folded
-    // into the python files' own diagnostics. a project without django registers a
-    // checker that answers with nothing, and pays nothing
-    db.set_checker(Arc::new(ty_ide::DjangoChecker));
+    by_stage::project::register_checkers(&mut db);
 
     let project = db.project();
 

@@ -19,15 +19,16 @@
 use std::ffi::OsStr;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
-use ruff_db::system::{OsSystem, SystemPath, SystemPathBuf};
+use ruff_db::system::{OsSystem, System, SystemPath, SystemPathBuf};
 use ruff_python_ast::PythonVersion;
 use ruff_ranged_value::RangedValue;
 use ty_project::metadata::options::{EnvironmentOptions, Options};
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::value::RelativePathBuf;
-use ty_project::{Db, ProjectDatabase, ProjectMetadata};
+use ty_project::{Db, ProjectDatabase, ProjectMetadata, UvWorkspace};
 
 /// Everything needed to build a project db a second time.
 ///
@@ -142,10 +143,40 @@ impl Rebuilder {
     pub fn project_database(&self) -> ProjectDatabase {
         let mut db =
             ProjectDatabase::use_defaults(self.metadata.clone(), OsSystem::new(&self.root));
+        register_checkers(&mut db);
         db.project()
             .set_included_paths(&mut db, self.included.clone());
         db
     }
+}
+
+/// reads what surrounds the project into `metadata`, as `by check` reads it: the user-level
+/// configuration, and, where uv's discovery is on (`TY_UV`), the uv workspace the project at
+/// `path` is a member of, whose root is then the project's unless the project configures ty
+/// itself
+///
+/// one path for every command, because a command that read less than the check analyses
+/// another project than the one the check reported on
+pub fn read_surrounding_configuration(
+    metadata: &mut ProjectMetadata,
+    path: &SystemPath,
+    system: &dyn System,
+) -> anyhow::Result<()> {
+    metadata.apply_configuration_files(system)?;
+    if metadata.use_uv().workspace_discovery_enabled() {
+        let workspace = UvWorkspace::discover(path, system);
+        metadata.apply_uv_workspace(system, workspace)?;
+    }
+    Ok(())
+}
+
+/// registers on `db` what `by check` checks a project with beside the type checker: django's
+/// checks, whose templates are checked alongside the python files, and what its routes get
+/// wrong is folded into the python files' own diagnostics. they also name the settings module
+/// a setting takes its type from, so a db without them infers another type for it. a project
+/// without django registers a checker that answers with nothing, and pays nothing
+pub fn register_checkers(db: &mut ProjectDatabase) {
+    db.set_checker(Arc::new(ty_ide::DjangoChecker));
 }
 
 /// A project db, the `(source_path, File)` pairs for the `.by` files it was
@@ -359,6 +390,7 @@ pub fn build_project_db_for(
     let system = OsSystem::new(sys_cwd);
     let mut project_metadata = ProjectMetadata::discover(sys_cwd, &system)
         .with_context(|| format!("failed to discover project at {sys_cwd}"))?;
+    read_surrounding_configuration(&mut project_metadata, sys_cwd, &system)?;
     let python_version = python_version
         .map(|version| {
             SupportedPythonVersion::try_from(version).map_err(|version| {
@@ -401,6 +433,7 @@ pub fn build_project_db_for(
 
     let metadata = project_metadata.clone();
     let mut db = ProjectDatabase::use_defaults(project_metadata, system);
+    register_checkers(&mut db);
     // an input like any other, so it is set before the freeze below
     if let Some(only) = only {
         db.project().set_included_paths(&mut db, only);
