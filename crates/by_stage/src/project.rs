@@ -169,6 +169,19 @@ pub fn read_surrounding_configuration(
     system: &dyn System,
 ) -> anyhow::Result<()> {
     metadata.apply_configuration_files(system)?;
+    read_uv_workspace(metadata, path, system)
+}
+
+/// the half of [`read_surrounding_configuration`] after the user-level configuration: the uv
+/// workspace the project at `path` is a member of, where uv's discovery is on
+///
+/// apart for the language server, which reads the user-level configuration into a project it
+/// could not discover, to fall back on, but asks uv about none
+pub fn read_uv_workspace(
+    metadata: &mut ProjectMetadata,
+    path: &SystemPath,
+    system: &dyn System,
+) -> anyhow::Result<()> {
     if metadata.use_uv().workspace_discovery_enabled() {
         let workspace = UvWorkspace::discover(path, system);
         metadata.apply_uv_workspace(system, workspace)?;

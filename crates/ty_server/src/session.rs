@@ -25,7 +25,7 @@ use ty_project::metadata::Options;
 use ty_project::watch::{ChangeEvent, DeletedKind, ProjectWatcher};
 use ty_project::{
     ChangeResult, Db as _, ProjectDatabase, ProjectMetadata, ProjectReloadResult,
-    ScriptEnvironmentAvailability, UseUv, UvSyncChanges, UvWorkspace,
+    ScriptEnvironmentAvailability, UseUv, UvSyncChanges,
 };
 
 use index::DocumentError;
@@ -1111,7 +1111,9 @@ impl Session {
             metadata.set_override_options(override_options.clone());
         }
 
-        // Load user configuration even if project discovery failed.
+        // Load user configuration even if project discovery failed, but ask uv about a
+        // workspace only for a project that was discovered: the fallback stays rooted at the
+        // workspace directory.
         let project = discovery_result
             .and(
                 metadata
@@ -1119,14 +1121,10 @@ impl Session {
                     .context("Failed to apply configuration files"),
             )
             .and_then(|()| {
-                if metadata.use_uv().workspace_discovery_enabled() {
-                    let workspace = UvWorkspace::discover(workspace_directory, &system);
-                    metadata
-                        .apply_uv_workspace(&system, workspace)
-                        .context("Failed to discover uv workspace")?;
-                }
-                ProjectDatabase::fallible(metadata.clone(), system.clone())
-            });
+                by_stage::project::read_uv_workspace(&mut metadata, workspace_directory, &system)
+                    .context("Failed to discover uv workspace")
+            })
+            .and_then(|()| by_stage::project::project_database(metadata.clone(), system.clone()));
 
         let mut db = project.unwrap_or_else(|err| {
             tracing::error!(
@@ -1137,13 +1135,10 @@ impl Session {
                 "Failed to load project for workspace {uri}. {}",
                 self.client_name.log_guidance(),
             ));
-            ProjectDatabase::use_defaults(metadata, system)
+            let mut db = ProjectDatabase::use_defaults(metadata, system);
+            by_stage::project::register_checkers(&mut db);
+            db
         });
-
-        // the same checker `by check` registers, so that a python file's django
-        // diagnostics reach the editor through `check_file` — one set of rules, one
-        // set of suppressions
-        db.set_checker(Arc::new(ty_ide::DjangoChecker));
 
         // Carry forward diagnostic state if any exists
         let previous = self.projects.remove(&root);

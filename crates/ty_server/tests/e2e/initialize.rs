@@ -600,3 +600,78 @@ fn missing_virtual_env_does_not_panic() -> Result<()> {
 
     Ok(())
 }
+
+/// a uv that writes down that it ran, then fails as a uv that cannot answer does
+#[cfg(unix)]
+const RECORDING_UV: &str = "\
+#!/bin/sh
+printf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/uv-ran\"
+exit 1
+";
+
+/// a server started with uv's workspace discovery on, for the workspace `project`, whose
+/// `pyproject.toml` is `pyproject`, with a uv that writes down each time it runs
+#[cfg(unix)]
+fn server_asking_a_recording_uv(
+    pyproject: &str,
+) -> Result<(crate::TestServer, std::path::PathBuf)> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let builder = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_file(SystemPath::new("project/pyproject.toml"), pyproject)?
+        .with_file(SystemPath::new("project/main.py"), "x = 1\n")?
+        .with_file(SystemPath::new("uv"), RECORDING_UV)?;
+    let uv = builder.file_path(SystemPath::new("uv"));
+    fs::set_permissions(uv.as_std_path(), fs::Permissions::from_mode(0o755))?;
+    let ran = builder
+        .file_path(SystemPath::new("uv-ran"))
+        .into_std_path_buf();
+    let server = builder
+        .with_env_var("TY_UV", "true")
+        .with_env_var("UV", uv.to_string())
+        .build()
+        .wait_until_workspaces_are_initialized();
+    Ok((server, ran))
+}
+
+/// a project that cannot be discovered falls back to defaults rooted at the workspace directory,
+/// and uv is not asked about a workspace for it: the workspace uv would answer with is that of a
+/// project nobody could read
+#[cfg(unix)]
+#[test]
+fn an_undiscoverable_project_asks_uv_nothing() -> Result<()> {
+    let (mut server, ran) = server_asking_a_recording_uv("[project\n")?;
+
+    let message = server.await_notification::<ShowMessageNotification>();
+    assert!(
+        message
+            .message
+            .starts_with("Failed to load project for workspace"),
+        "{message:?}"
+    );
+    assert!(!ran.exists(), "uv ran: {:?}", std::fs::read_to_string(&ran));
+    Ok(())
+}
+
+/// the other half of the test above, so that it can fail: a project that is discovered asks uv
+/// about its workspace
+#[cfg(unix)]
+#[test]
+fn a_discovered_project_asks_uv_about_its_workspace() -> Result<()> {
+    let (mut server, ran) = server_asking_a_recording_uv("[project]\nname = \"p\"\n")?;
+
+    // what the failed answer is reported as
+    let diagnostics = server.await_notification::<PublishDiagnosticsNotification>();
+    assert_eq!(
+        diagnostics
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.as_ref())
+            .collect::<Vec<_>>(),
+        [Some(&Code::String("uv-metadata".to_string()))],
+    );
+    assert!(ran.exists(), "uv was never asked");
+    Ok(())
+}
