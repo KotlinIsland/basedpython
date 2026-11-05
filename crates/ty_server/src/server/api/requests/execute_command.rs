@@ -413,10 +413,11 @@ impl ManageRun {
         // need not be this workspace's: a `pyproject.toml` beside `manage.py` makes a project
         // of its own
         let chosen = self.chosen_environment.as_deref();
-        let runner = match by_stage::project::build_run_project_db(
+        let runner = match by_stage::project::DiscoveredProject::discover(
             self.working_directory.as_std_path(),
-            chosen,
-        ) {
+        )
+        .and_then(|project| by_stage::project::build_run_project_db(&project, chosen))
+        {
             Ok((_, sources, _, _)) if !sources.is_empty() => Runner::ByRun,
             Ok((db, _, _, _)) => Runner::Python(self.python(db.project().metadata(&*db))?),
             // `by run` cannot run a project it cannot discover, and python alone would run

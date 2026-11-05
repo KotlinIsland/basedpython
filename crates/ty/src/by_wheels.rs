@@ -25,7 +25,7 @@ use std::process::Command;
 use anyhow::Context;
 use ruff_db::system::{OsSystem, System, SystemPath};
 use ruff_python_ast::PythonVersion as AstPythonVersion;
-use ty_project::{Db, ProjectDatabase, ProjectMetadata};
+use ty_project::Db;
 use ty_site_packages::PythonEnvironment;
 
 use crate::ExitStatus;
@@ -293,13 +293,13 @@ fn wheel_versions(cwd: &Path) -> anyhow::Result<Vec<String>> {
         anyhow::bail!("non-utf8 path: {}", cwd.display());
     };
     let system = OsSystem::new(sys_cwd);
-    let metadata = ProjectMetadata::discover(sys_cwd, &system)
-        .with_context(|| format!("failed to discover project at {sys_cwd}"))?;
-    let db = ProjectDatabase::use_defaults(metadata, system);
+    let metadata = by_stage::project::discover_project(sys_cwd, &system)?;
+    let db = by_stage::project::project_database(metadata, system)?;
 
     if let Some(listed) = db
         .project()
         .metadata(&db)
+        .to_merged_options()
         .options()
         .build
         .as_ref()

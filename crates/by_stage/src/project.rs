@@ -18,6 +18,7 @@
 
 use std::ffi::OsStr;
 use std::ops::Deref;
+use std::panic::RefUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -44,16 +45,6 @@ pub struct Rebuilder {
 }
 
 impl Rebuilder {
-    /// A rebuilder for the project `db` holds, able to serve any file the
-    /// project claims.
-    ///
-    /// The whole-tree commands narrow `included` to the sources they are about to
-    /// emit, because that is also the set they check. A caller that arrived here
-    /// holding only a db — the language server, re-staging one file — has no such
-    /// list, and an empty one is exactly right: the project reads it as "the root",
-    /// which is the whole project. The rebuilt db exists to resolve the file's
-    /// *imports*, and narrowing it to the one file under the transpiler would
-    /// resolve none of them.
     /// A rebuilder for a project read from `metadata` at `root`, narrowed to the
     /// sources a command is about to emit.
     ///
@@ -74,6 +65,16 @@ impl Rebuilder {
         }
     }
 
+    /// A rebuilder for the project `db` holds, able to serve any file the
+    /// project claims.
+    ///
+    /// The whole-tree commands narrow `included` to the sources they are about to
+    /// emit, because that is also the set they check. A caller that arrived here
+    /// holding only a db — the language server, re-staging one file — has no such
+    /// list, and an empty one is exactly right: the project reads it as "the root",
+    /// which is the whole project. The rebuilt db exists to resolve the file's
+    /// *imports*, and narrowing it to the one file under the transpiler would
+    /// resolve none of them.
     pub(crate) fn for_project(db: &ProjectDatabase) -> Self {
         Self {
             metadata: db.project().metadata(db).clone(),
@@ -102,7 +103,7 @@ impl Rebuilder {
     }
 
     pub fn rebuild(&self) -> Box<dyn ty_python_semantic::Db> {
-        Box::new(self.project_database())
+        Box::new(self.rebuild_database())
     }
 
     /// the same project with `extra` one of its first-party roots too, searched after its own
@@ -113,7 +114,7 @@ impl Rebuilder {
     /// session's module is first-party
     #[must_use]
     pub fn with_first_party_root(&self, extra: &SystemPath) -> Self {
-        let db = self.project_database();
+        let db = self.rebuild_database();
         let mut roots: Vec<RelativePathBuf> = db
             .project()
             .program(&db)
@@ -140,7 +141,12 @@ impl Rebuilder {
     /// the project's db built again, and not frozen: what a caller holds that goes on
     /// changing an input after the build, as a `by repl` session changes its module with
     /// every input
-    pub fn project_database(&self) -> ProjectDatabase {
+    ///
+    /// unlike [`project_database`], it reads a misconfigured project with defaults in place of
+    /// what the configuration gets wrong rather than refusing it
+    pub fn rebuild_database(&self) -> ProjectDatabase {
+        // the project is one a db already holds, and a refusal would have come when that db was
+        // built. the language server holds a db for a misconfigured project too, read this way
         let mut db =
             ProjectDatabase::use_defaults(self.metadata.clone(), OsSystem::new(&self.root));
         register_checkers(&mut db);
@@ -168,6 +174,71 @@ pub fn read_surrounding_configuration(
         metadata.apply_uv_workspace(system, workspace)?;
     }
     Ok(())
+}
+
+/// the project at `path`, read as `by check` reads it: its own configuration, and what
+/// [`read_surrounding_configuration`] reads around it
+pub fn discover_project(path: &SystemPath, system: &dyn System) -> anyhow::Result<ProjectMetadata> {
+    let mut metadata = ProjectMetadata::discover(path, system)
+        .with_context(|| format!("failed to discover project at {path}"))?;
+    read_surrounding_configuration(&mut metadata, path, system)?;
+    Ok(metadata)
+}
+
+/// a project discovered once, for every database a command builds of it and every option it
+/// reads from it
+///
+/// discovering the project is reading its configuration, the user-level one among it, and where
+/// uv's discovery is on (`TY_UV`), asking uv about its workspace. a command that discovered it
+/// again for each answer it took from it paid for that each time, and two discoveries need not
+/// agree: the configuration or the workspace can change in between
+#[derive(Clone)]
+pub struct DiscoveredProject {
+    metadata: ProjectMetadata,
+    /// the directory it was discovered from, canonical, which the system its databases read
+    /// through starts in
+    cwd: SystemPathBuf,
+}
+
+impl DiscoveredProject {
+    /// the project around `start`, read as [`discover_project`] reads it
+    ///
+    /// `start` is canonicalized first, so that the project root and every path under it are
+    /// spelled the way the files the project claims are: a file's search path is recognised as
+    /// first-party only where the root is a prefix of it, and on windows `canonicalize` expands
+    /// the short (`RUNNER~1`) components an un-canonicalized root keeps. `dunce` drops the
+    /// `\\?\` verbatim prefix `std::fs::canonicalize` adds there whenever the path means the same
+    /// thing without it, so the paths in the db, and those a traceback or sourcemap later shows,
+    /// are spelled as a user spells them. a path that needs the prefix (one longer than 260
+    /// characters, or naming a reserved device or ending in a dot) keeps it
+    pub fn discover(start: &Path) -> anyhow::Result<Self> {
+        let canonical = dunce::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+        let cwd = SystemPath::from_std_path(&canonical)
+            .with_context(|| format!("non-utf8 path: {}", canonical.display()))?
+            .to_path_buf();
+        let metadata = discover_project(&cwd, &OsSystem::new(&cwd))?;
+        Ok(Self { metadata, cwd })
+    }
+
+    pub fn metadata(&self) -> &ProjectMetadata {
+        &self.metadata
+    }
+
+    pub fn root(&self) -> &SystemPath {
+        self.metadata.root()
+    }
+}
+
+/// a db for the project `metadata` describes, as `by check` builds its own: a misconfigured
+/// project is refused, rather than read with defaults in place of what it gets wrong, and the db
+/// checks with what [`register_checkers`] registers
+pub fn project_database<S>(metadata: ProjectMetadata, system: S) -> anyhow::Result<ProjectDatabase>
+where
+    S: System + Send + Sync + RefUnwindSafe + 'static,
+{
+    let mut db = ProjectDatabase::fallible(metadata, system)?;
+    register_checkers(&mut db);
+    Ok(db)
 }
 
 /// registers on `db` what `by check` checks a project with beside the type checker: django's
@@ -333,17 +404,17 @@ pub fn source_files(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Build a project db rooted at `cwd`, returning it alongside the
+/// Build a db of `project`, returning it alongside the
 /// `(source_path, File)` pair for every source the *project* claims whose
 /// extension is in `extensions`
 /// — the same set `by check` walks, so `src.exclude` and the ignore files it
 /// honours apply here too — and the means to build the same project again.
 pub fn build_project_db(
-    cwd: &Path,
+    project: &DiscoveredProject,
     extensions: &[&str],
     output: Option<&Path>,
 ) -> anyhow::Result<ProjectBuild> {
-    build_project_db_for(cwd, extensions, output, None, None, None)
+    build_project_db_for(project, extensions, output, None, None, None)
 }
 
 /// [`build_project_db`], checking the project against the python environment `python` — an
@@ -366,31 +437,15 @@ pub fn build_project_db(
 /// its lints in a file the project claims, and a lint in a sibling reads further code of its
 /// own, which a command about the named files has no use for
 pub fn build_project_db_for(
-    cwd: &Path,
+    project: &DiscoveredProject,
     extensions: &[&str],
     output: Option<&Path>,
     python: Option<&SystemPath>,
     python_version: Option<PythonVersion>,
     only: Option<&[PathBuf]>,
 ) -> anyhow::Result<ProjectBuild> {
-    // the project root must be canonicalized the same way the included files
-    // are (below) so it stays a path *prefix* of them: otherwise a file's
-    // search path isn't recognized as first-party and boundary diagnostics
-    // (e.g. `subclass-of-sealed-class`) misfire. this bites on windows, where
-    // `canonicalize` expands the short (`RUNNER~1`) components an
-    // un-canonicalized root keeps. `dunce` drops the `\\?\` verbatim prefix
-    // `std::fs::canonicalize` adds there whenever the path means the same thing
-    // without it, so the paths in the db, and those a traceback or sourcemap
-    // later shows, are spelled as a user spells them. a path that needs the
-    // prefix (one longer than 260 characters, or naming a reserved device or
-    // ending in a dot) keeps it
-    let canonical_cwd = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let sys_cwd = SystemPath::from_std_path(&canonical_cwd)
-        .with_context(|| format!("non-utf8 path: {}", canonical_cwd.display()))?;
-    let system = OsSystem::new(sys_cwd);
-    let mut project_metadata = ProjectMetadata::discover(sys_cwd, &system)
-        .with_context(|| format!("failed to discover project at {sys_cwd}"))?;
-    read_surrounding_configuration(&mut project_metadata, sys_cwd, &system)?;
+    let system = OsSystem::new(&project.cwd);
+    let mut project_metadata = project.metadata.clone();
     let python_version = python_version
         .map(|version| {
             SupportedPythonVersion::try_from(version).map_err(|version| {
@@ -432,8 +487,7 @@ pub fn build_project_db_for(
         .transpose()?;
 
     let metadata = project_metadata.clone();
-    let mut db = ProjectDatabase::use_defaults(project_metadata, system);
-    register_checkers(&mut db);
+    let mut db = project_database(project_metadata, system)?;
     // an input like any other, so it is set before the freeze below
     if let Some(only) = only {
         db.project().set_included_paths(&mut db, only);
@@ -510,18 +564,18 @@ pub(crate) fn project_sources(
         .collect()
 }
 
-/// the project `by run` started in `cwd` runs: the one discovered from `cwd`, with the `.by`
-/// sources it stages, checked against the python environment `python` as
-/// `build_project_db_for` takes one
+/// the project `by run` runs, with the `.by` sources it stages, checked against the python
+/// environment `python` as `build_project_db_for` takes one
 ///
-/// the language server builds it from the directory it would start `by run` in, to run a
+/// the language server builds it from the project discovered in the directory it would start
+/// `by run` in, to run a
 /// program through `by run` exactly when `by run` would run it: with no source to stage, `by run`
 /// refuses to run (`no .by files found`)
 pub fn build_run_project_db(
-    cwd: &Path,
+    project: &DiscoveredProject,
     python: Option<&SystemPath>,
 ) -> anyhow::Result<ProjectBuild> {
-    build_project_db_for(cwd, BY_SOURCES, None, python, None, None)
+    build_project_db_for(project, BY_SOURCES, None, python, None, None)
 }
 
 /// whether the project `db` holds has a source `by run` would stage, which the language server
@@ -551,7 +605,7 @@ pub fn module_roots(db: &ProjectDatabase, cwd: &Path) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BY_SOURCES, build_project_db, is_hidden_within};
+    use super::{BY_SOURCES, DiscoveredProject, build_project_db, is_hidden_within};
     use ruff_db::files::File;
     use salsa::Setter as _;
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -565,8 +619,9 @@ mod tests {
     fn refuses_as_frozen(write: impl FnOnce(&mut ProjectDatabase, File)) -> bool {
         let project = tempfile::tempdir().expect("tempdir");
         std::fs::write(project.path().join("main.by"), "x = 1\n").expect("a source");
+        let project = DiscoveredProject::discover(project.path()).expect("a project");
         let (db, sources, _, _) =
-            build_project_db(project.path(), BY_SOURCES, None).expect("a project db");
+            build_project_db(&project, BY_SOURCES, None).expect("a project db");
         assert_eq!(sources.len(), 1);
         let file = sources[0].1;
         let mut db = db.0;

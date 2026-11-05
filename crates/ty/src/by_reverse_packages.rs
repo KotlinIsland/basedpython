@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use by_stage::project::{build_project_db, module_roots};
+use by_stage::project::{DiscoveredProject, build_project_db, module_roots};
 use ruff_db::system::SystemPath;
 use ruff_python_stdlib::identifiers::is_identifier;
 use ty_module_resolver::PACKAGE_INITIALIZERS;
@@ -33,7 +33,11 @@ impl NamespacePackages {
     /// the namespace packages of the project around `directory` that converting `files`, the
     /// python sources under it, would turn into regular packages
     pub(crate) fn of(directory: &Path, files: &[PathBuf]) -> anyhow::Result<Self> {
-        let (db, _, _, project_root) = build_project_db(directory, &["py", "pyi"], None)?;
+        let (db, _, _, project_root) = build_project_db(
+            &DiscoveredProject::discover(directory)?,
+            &["py", "pyi"],
+            None,
+        )?;
         let roots = module_roots(&db, &project_root);
         let environment = db.project().program(&*db).resolver_environment(&*db);
         let search_paths = environment.search_paths(&*db);
@@ -183,7 +187,11 @@ pub(crate) fn redundant_initializers(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let (db, ..) = build_project_db(directory, &["by", "byi"], None)?;
+    let (db, ..) = build_project_db(
+        &DiscoveredProject::discover(directory)?,
+        &["by", "byi"],
+        None,
+    )?;
     let environment = db.project().program(&*db).resolver_environment(&*db);
     Ok(candidates
         .into_iter()

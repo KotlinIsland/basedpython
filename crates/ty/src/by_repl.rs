@@ -346,7 +346,7 @@ impl Repl {
                 let directory = SystemPath::from_std_path(module_dir.path())
                     .with_context(|| format!("non-utf8 path: {}", module_dir.path().display()))?;
                 let rebuilder = rebuilder.with_first_party_root(directory);
-                let db = rebuilder.project_database();
+                let db = rebuilder.rebuild_database();
                 let system_path = SystemPath::from_std_path(&module_path)
                     .with_context(|| format!("non-utf8 path: {}", module_path.display()))?;
                 let module = system_path_to_file(&db, system_path)
@@ -354,7 +354,7 @@ impl Repl {
                 (rebuilder, db, module, Some(module_dir), None)
             }
             Some(entry) => {
-                let db = rebuilder.project_database();
+                let db = rebuilder.rebuild_database();
                 // the module or file `by run` would run: the session is its continuation,
                 // checked as the module itself, so a relative import resolves in it and in an
                 // input alike

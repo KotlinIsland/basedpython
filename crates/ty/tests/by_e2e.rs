@@ -721,7 +721,7 @@ fn compile_reports_each_diagnostic_once() {
 }
 
 #[test]
-fn build_and_compile_read_the_user_configuration_as_check_does() {
+fn build_transpile_and_compile_read_the_user_configuration_as_check_does() {
     let dir = Scratch::new("by_cli_build_reads_user_configuration");
     let project = dir.join("project");
     let config = dir.join("config");
@@ -762,6 +762,13 @@ fn build_and_compile_read_the_user_configuration_as_check_does() {
         "`by build` reads the user's configuration as `by check` does\n{reported}"
     );
 
+    let transpiled = by(&["transpile", "main.by"]);
+    let reported = String::from_utf8_lossy(&transpiled.stderr);
+    assert!(
+        transpiled.status.success() && !reported.contains("invalid-assignment"),
+        "`by transpile main.by` reads the user's configuration as `by check main.by` does\n{reported}"
+    );
+
     let compiled = by(&["compile", "main.by", "--emit-c-only"]);
     if refused_for_python_version(&compiled) {
         return;
@@ -771,6 +778,180 @@ fn build_and_compile_read_the_user_configuration_as_check_does() {
         compiled.status.success() && !reported.contains("invalid-assignment"),
         "`by compile` reads the user's configuration as `by check` does\n{reported}"
     );
+}
+
+/// a project of `files` under a new `name`d directory, and a user-level `configuration` beside
+/// it: the project's directory, and a `by` that runs in it with that configuration
+fn with_user_configuration(
+    name: &str,
+    files: &[(&str, &str)],
+    configuration: &str,
+) -> (Scratch, PathBuf, impl Fn(&[&str]) -> std::process::Output) {
+    let dir = Scratch::new(name);
+    let project = dir.join("project");
+    let config = dir.join("config");
+    for (path, source) in files {
+        let path = project.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    fs::create_dir_all(config.join("ty")).unwrap();
+    fs::write(config.join("ty").join("ty.toml"), configuration).unwrap();
+    let in_project = project.clone();
+    let by = move |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env(user_config_directory_env_var(), &config)
+            .args(args)
+            .current_dir(&in_project)
+            .output()
+            .expect("failed to spawn by")
+    };
+    (dir, project, by)
+}
+
+#[test]
+fn build_lowers_as_the_user_configuration_asks() {
+    let (_dir, project, by) = with_user_configuration(
+        "by_cli_build_lowers_as_user_configuration_asks",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
+            ),
+            ("main.by", "ratio: 1.5 = 1.5\n"),
+        ],
+        "[lowering]\nfloat-literals = \"literal\"\n",
+    );
+    let built = by(&["build"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let emitted = fs::read_to_string(project.join("build/main.py")).unwrap();
+    assert!(
+        emitted.contains("ratio: Literal[1.5]"),
+        "the float literal is lowered as the user's configuration asks\n{emitted}"
+    );
+}
+
+#[test]
+fn run_takes_the_environment_the_user_configuration_names() {
+    // an environment that is not there, which `by check` refuses, and so does the run rather
+    // than run the program on another python than the one it was to be checked against
+    let (_dir, _project, by) = with_user_configuration(
+        "by_cli_run_takes_user_environment",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
+            ),
+            ("main.by", "print(\"ran\")\n"),
+        ],
+        "[environment]\npython = \"not-a-python-environment\"\n",
+    );
+    let checked = by(&["check"]);
+    assert!(
+        String::from_utf8_lossy(&checked.stderr).contains("Invalid `environment.python` setting"),
+        "the check refuses the environment\n{checked:?}"
+    );
+    let ran = by(&["run", "main"]);
+    let reported = String::from_utf8_lossy(&ran.stderr);
+    assert!(
+        !ran.status.success() && reported.contains("`environment.python` is"),
+        "`by run` takes the environment the user's configuration names\n{ran:?}"
+    );
+}
+
+#[test]
+fn run_takes_its_main_module_from_the_user_configuration() {
+    let (_dir, _project, by) = with_user_configuration(
+        "by_cli_run_takes_user_main",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
+            ),
+            ("app.by", "print(\"ran app\")\n"),
+        ],
+        "[run]\nmain = \"app\"\n",
+    );
+    let ran = by(&["run"]);
+    assert!(
+        ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains("ran app"),
+        "`by run` runs the module the user's configuration names\n{ran:?}"
+    );
+}
+
+#[test]
+fn compile_reads_its_options_from_the_user_configuration() {
+    // a compiled call asks whether the name still holds the function unless the module's
+    // functions are never rebound, and then it asks nothing
+    let (_dir, project, by) = with_user_configuration(
+        "by_cli_compile_reads_user_options",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
+            ),
+            (
+                "calls.py",
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n\ndef twice(a: int) -> int:\n    return add(a, a)\n",
+            ),
+        ],
+        "[compile]\nbind-functions-early = true\n",
+    );
+    let compiled = by(&["compile", "--emit-c-only", "calls.py"]);
+    if refused_for_python_version(&compiled) {
+        return;
+    }
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let emitted = fs::read_to_string(project.join("build/calls.c")).unwrap();
+    assert!(
+        !emitted.contains("By_ResolveFunction"),
+        "the call asks nothing, as the user's configuration says"
+    );
+}
+
+#[test]
+fn build_and_transpile_refuse_a_misconfigured_project_as_check_does() {
+    let dir = Scratch::new("by_cli_build_refuses_misconfigured_project");
+    fs::create_dir_all(&*dir).unwrap();
+    fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\n\
+         [tool.ty.environment]\npython = \"not-a-python-environment\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("main.by"), "x: int = 1\n").unwrap();
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+    let refusal = "Invalid `environment.python` setting";
+    let checked = by(&["check"]);
+    assert!(
+        !checked.status.success() && String::from_utf8_lossy(&checked.stderr).contains(refusal),
+        "the check refuses the project\n{checked:?}"
+    );
+    for command in [&["build"][..], &["transpile", "main.by"]] {
+        let refused = by(command);
+        assert!(
+            !refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains(refusal),
+            "`by {}` refuses the project as `by check` does\n{refused:?}",
+            command.join(" ")
+        );
+    }
+    assert!(!dir.join("build").exists(), "nothing is built");
 }
 
 #[test]
@@ -830,6 +1011,65 @@ fn build_reads_a_django_setting_as_check_does() {
         built.contains(expected),
         "`by build` reads the setting as `by check` does\n{built}"
     );
+}
+
+/// each command discovers the project once and asks uv about its workspace once, however many
+/// databases it builds of the project and options it reads from it
+#[cfg(unix)]
+#[test]
+fn each_command_asks_uv_about_the_workspace_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Scratch::new("by_cli_uv_workspace_asked_once");
+    let project = dir.join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("pyproject.toml"),
+        "[project]\nname = \"p\"\nversion = \"0\"\n\n[tool.ty]\n",
+    )
+    .unwrap();
+    fs::write(project.join("main.by"), "print(1)\n").unwrap();
+    // a uv that writes down what it was asked, and cannot answer: the project is then read
+    // without a workspace, which every command here still runs
+    let uv = dir.join("uv");
+    let asked = dir.join("asked");
+    fs::write(
+        &uv,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+            asked.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for args in [
+        &["check"][..],
+        &["transpile", "main.by"],
+        &["run", "main"],
+        &["build"],
+        &["compile", "--emit-c-only"],
+    ] {
+        let _ = fs::remove_file(&asked);
+        let output = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env(EnvVars::TY_UV, "1")
+            .env("UV", &uv)
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .expect("failed to spawn by");
+        let asked = fs::read_to_string(&asked).unwrap_or_default();
+        assert_eq!(
+            asked
+                .lines()
+                .filter(|line| line.starts_with("workspace metadata"))
+                .count(),
+            1,
+            "`by {}` asked uv:\n{asked}\n{output:?}",
+            args.join(" ")
+        );
+    }
 }
 
 /// what a test here runs reads no user-level configuration but the one the test gives it: run
@@ -11453,6 +11693,57 @@ fn a_release_hands_each_build_the_stamps_and_the_lowering() {
     );
 }
 
+/// the versions a release builds for are the user's configuration's to choose too: the ones it
+/// lists, else every one from the version it targets up
+#[cfg(unix)]
+#[test]
+fn a_release_builds_for_the_versions_the_user_configuration_asks_for() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (configuration, expected) in [
+        (
+            "[environment]\npython-version = \"3.12\"\n",
+            "building for 3.12, 3.13, ",
+        ),
+        (
+            "[build]\nwheel-versions = [\"3.13\"]\n",
+            "building for 3.13\n",
+        ),
+    ] {
+        let (dir, project, _) = with_user_configuration(
+            "by_cli_release_reads_user_configuration",
+            &[
+                (
+                    "pyproject.toml",
+                    "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+                ),
+                ("main.by", "x = 1\n"),
+            ],
+            configuration,
+        );
+        // a `uv` that builds nothing, so the release fails once it has said what it builds for
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("uv"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(bin.join("uv"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env(user_config_directory_env_var(), dir.join("config"))
+            .args(["build", "--wheels"])
+            .current_dir(&project)
+            .env("PATH", &bin)
+            .env_remove("VIRTUAL_ENV")
+            .output()
+            .expect("failed to spawn by");
+        let reported = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            reported.contains(expected),
+            "the release builds for what `{configuration}` asks for\n{reported}"
+        );
+    }
+}
+
 /// `--wheels` produces a release, `--min-version` produces one tree lowered to
 /// one python. asking for both is asking for two different things at once
 #[test]
@@ -12110,13 +12401,20 @@ fn build_does_not_carry_a_compilers_output_directory() {
 /// `git` in `dir`, with none of the configuration of the machine it runs on: a user's
 /// `merge.conflictStyle` would change what a merge writes
 fn git_in(dir: &Path, args: &[&str]) -> std::process::Output {
-    without_user_configuration(&mut Command::new("git"))
+    git_command(dir)
         .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("failed to spawn git")
+}
+
+/// `git` in `dir`, reading the repository's configuration and no other
+fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    without_user_configuration(&mut command)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
 }
 
 /// a repository whose `file` was `base`, changed to `theirs` on the branch `theirs` and to
@@ -12138,6 +12436,19 @@ fn merged_with_the_driver_configured(
     theirs: impl AsRef<[u8]>,
     config: &[(&str, &str)],
 ) -> (tempfile::TempDir, std::process::Output) {
+    let dir = repository_to_merge(file, base, ours, theirs, config);
+    let output = git_in(dir.path(), &["merge", "--no-edit", "theirs"]);
+    (dir, output)
+}
+
+/// the repository [`merged_with_the_driver_configured`] merges in, before the merge
+fn repository_to_merge(
+    file: &str,
+    base: impl AsRef<[u8]>,
+    ours: impl AsRef<[u8]>,
+    theirs: impl AsRef<[u8]>,
+    config: &[(&str, &str)],
+) -> tempfile::TempDir {
     let (base, ours, theirs) = (base.as_ref(), ours.as_ref(), theirs.as_ref());
     let dir = tempfile::tempdir().expect("tempdir");
     let git = |args: &[&str]| {
@@ -12169,8 +12480,7 @@ fn merged_with_the_driver_configured(
             git(&["checkout", "-q", "HEAD~1"]);
         }
     }
-    let output = git_in(dir.path(), &["merge", "--no-edit", "theirs"]);
-    (dir, output)
+    dir
 }
 
 /// ours removed the last function reading `json` and its import, theirs changed another
@@ -12188,6 +12498,77 @@ fn the_merge_driver_imports_what_a_clean_line_merge_dropped() {
     assert_eq!(
         fs::read_to_string(dir.path().join("m.by")).unwrap(),
         "import json\nimport os\n\n\ndef a():\n    return os.sep\n\n\ndef c():\n    return json.loads(\"3\")\n"
+    );
+}
+
+/// the merged file is read as `by check` reads it, at the python version the user's configuration
+/// names: `ExceptionGroup` is a builtin from 3.11, so at 3.10 the merged file reads it unbound, and
+/// it is imported as the versions import it
+#[test]
+fn the_merge_driver_reads_the_user_configuration() {
+    let base = "from compat import ExceptionGroup\nimport os\n\n\ndef a():\n    return os.sep\n\n\ndef b():\n    return ExceptionGroup\n\n\ndef c():\n    return 1\n";
+    let ours = "import os\n\n\ndef a():\n    return os.sep\n\n\ndef c():\n    return 1\n";
+    let theirs = "from compat import ExceptionGroup\nimport os\n\n\ndef a():\n    return os.sep\n\n\ndef b():\n    return ExceptionGroup\n\n\ndef c():\n    return ExceptionGroup\n";
+
+    let (dir, output) = merged_with_the_driver("m.by", base, ours, theirs);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("m.by")).unwrap(),
+        "import os\n\n\ndef a():\n    return os.sep\n\n\ndef c():\n    return ExceptionGroup\n",
+        "without the configuration, the builtin is read"
+    );
+
+    let config = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(config.path().join("ty")).unwrap();
+    fs::write(
+        config.path().join("ty").join("ty.toml"),
+        "[environment]\npython-version = \"3.10\"\n",
+    )
+    .unwrap();
+    let dir = repository_to_merge("m.by", base, ours, theirs, &[]);
+    let output = git_command(dir.path())
+        .env(user_config_directory_env_var(), config.path())
+        .args(["merge", "--no-edit", "theirs"])
+        .output()
+        .expect("failed to spawn git");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("m.by")).unwrap(),
+        "import os\n\nfrom compat import ExceptionGroup\n\n\ndef a():\n    return os.sep\n\n\ndef c():\n    return ExceptionGroup\n"
+    );
+}
+
+/// a user-level configuration the driver cannot read fails no merge: the file is merged as its
+/// project alone would have it
+#[test]
+fn the_merge_driver_merges_past_a_user_configuration_it_cannot_read() {
+    let config = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(config.path().join("ty")).unwrap();
+    fs::write(
+        config.path().join("ty").join("ty.toml"),
+        "this is not toml\n",
+    )
+    .unwrap();
+    let dir = repository_to_merge(
+        "m.by",
+        "import json\nimport os\n\n\ndef a():\n    return os.sep\n\n\ndef b():\n    return json.dumps(1)\n\n\ndef c():\n    return 1\n",
+        "import os\n\n\ndef a():\n    return os.sep\n\n\ndef c():\n    return 1\n",
+        "import json\nimport os\n\n\ndef a():\n    return os.sep\n\n\ndef b():\n    return json.dumps(1)\n\n\ndef c():\n    return json.loads(\"3\")\n",
+        &[],
+    );
+    let output = git_command(dir.path())
+        .env(user_config_directory_env_var(), config.path())
+        .args(["merge", "--no-edit", "theirs"])
+        .output()
+        .expect("failed to spawn git");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("m.by")).unwrap(),
+        "import json\nimport os\n\n\ndef a():\n    return os.sep\n\n\ndef c():\n    return json.loads(\"3\")\n"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("read without it"),
+        "the driver says what it could not read\n{output:?}"
     );
 }
 

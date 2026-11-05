@@ -679,3 +679,38 @@ fn describes_an_anonymous_named_tuple_by_its_fields() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// a setting takes its type from the project's settings module, which `manage.py` names and the
+/// checker `by check` registers for django finds, so the lockfile records the type `by check`
+/// reads. django is written outside the project and reached through an extra search path, as an
+/// installed package is
+#[test]
+fn records_a_django_setting_as_check_reads_it() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        ("ty.toml", "[environment]\nextra-paths = [\"../libs\"]\n"),
+        (
+            "manage.py",
+            "import os\n\nos.environ.setdefault(\"DJANGO_SETTINGS_MODULE\", \"mysite.settings\")\n",
+        ),
+        ("mysite/__init__.py", ""),
+        ("mysite/settings.py", "ROOT_URLCONF = \"mysite.urls\"\n"),
+        (
+            "mysite/urls.py",
+            "from django.conf import settings\n\nURLCONF = settings.ROOT_URLCONF\n",
+        ),
+        ("../libs/django/__init__.py", ""),
+        (
+            "../libs/django/conf/__init__.py",
+            "from typing import Any\n\n\nclass LazySettings:\n    \
+             def __getattr__(self, name: str) -> Any: ...\n\n\nsettings = LazySettings()\n",
+        ),
+    ])?;
+
+    let lockfile =
+        stdout_of(api_lockfile_command(&case).args(["--stdout", "--python-version", "3.12"]))?;
+    assert!(
+        lockfile.contains("\nmysite.urls.URLCONF:v=builtins.str\n"),
+        "{lockfile}"
+    );
+    Ok(())
+}

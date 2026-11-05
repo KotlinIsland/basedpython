@@ -337,6 +337,9 @@ fn run_generate_api_file(
 
     let system = OsSystem::new(&cwd);
 
+    // the project is the directory the command runs in, or `--project`, and never the uv
+    // workspace that holds it, whatever `TY_UV` says: a lockfile describes one package's api,
+    // and read as a workspace's root, a member's would describe every member's modules
     let mut project_metadata = ProjectMetadata::discover(&project_path, &system)?;
     project_metadata.apply_configuration_files(&system)?;
 
@@ -350,7 +353,9 @@ fn run_generate_api_file(
     };
     project_metadata.set_override_options(cli_options);
 
-    let db = ProjectDatabase::fallible(project_metadata, system)?;
+    // with the checkers `by check` registers, so a name records the type the check reads: a
+    // django setting's is the settings module's, and `Any` without them
+    let db = by_stage::project::project_database(project_metadata, system)?;
     // the lockfile the command regenerates, which `--stdout` prints rather than writes
     let output_path = match output {
         Some(output) => SystemPath::absolute(
@@ -502,8 +507,7 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
     // the answer this command exists to produce may already exist, in a server that has been
     // holding this project open. what comes back is only ever the answer this process would
     // have computed — see `by_project_server` for what that costs and what it refuses
-    let mut db = ProjectDatabase::fallible(project_metadata, system)?;
-    by_stage::project::register_checkers(&mut db);
+    let mut db = by_stage::project::project_database(project_metadata, system)?;
 
     let project = db.project();
 

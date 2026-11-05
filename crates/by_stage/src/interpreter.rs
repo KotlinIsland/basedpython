@@ -112,11 +112,13 @@ pub fn discover_interpreter(
     }))
 }
 
-/// The environment the project configures, as an absolute path.
+/// The environment the project configures, as an absolute path: the project's own setting,
+/// else the user-level one, as `by check` combines them.
 fn configured_environment(project: &ProjectMetadata) -> Option<PathBuf> {
     let root = project.root();
     let system = OsSystem::new(root);
-    let configured = project.options().environment.as_ref()?.python.as_ref()?;
+    let options = project.to_merged_options();
+    let configured = options.options().environment.as_ref()?.python.as_ref()?;
     Some(PathBuf::from(configured.absolute(root, &system).as_str()))
 }
 

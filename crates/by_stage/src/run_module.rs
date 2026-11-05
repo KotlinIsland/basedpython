@@ -39,8 +39,8 @@ use crate::verbatim::verbatim_destination;
 
 /// The module `by run` executes when none is named: the project's `run.main`.
 pub fn configured_main(db: &ProjectDatabase) -> Option<String> {
-    let options = db.project().metadata(db).options();
-    let main = options.run.as_ref()?.main.as_ref()?;
+    let merged = db.project().metadata(db).to_merged_options();
+    let main = merged.options().run.as_ref()?.main.as_ref()?;
     Some((**main).clone())
 }
 

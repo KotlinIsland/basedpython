@@ -25,6 +25,7 @@ use ruff_db::files::File;
 use ruff_db::panic::PanicActivity;
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
+use ty_project::metadata::options::{FloatLiteralLowering, Options};
 use ty_project::parallel::ParallelIteratorExt;
 use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::Db as _;
@@ -386,22 +387,23 @@ pub fn project_config(db: &ProjectDatabase) -> Config {
             .to_string()
             .parse()
             .unwrap_or_else(|_| Config::default().min_version),
-        float_literals: match db
-            .project()
-            .metadata(db)
-            .options()
-            .lowering
-            .as_ref()
-            .and_then(|lowering| lowering.float_literals.as_deref())
-        {
-            Some(ty_project::metadata::options::FloatLiteralLowering::Literal) => {
-                by_transforms::FloatLiteralLowering::Literal
-            }
-            Some(ty_project::metadata::options::FloatLiteralLowering::Nominal) | None => {
-                by_transforms::FloatLiteralLowering::Nominal
-            }
-        },
+        float_literals: float_literal_lowering(
+            db.project().metadata(db).to_merged_options().options(),
+        ),
         ..Config::default()
+    }
+}
+
+/// how a project configured with `options` spells a float or complex literal type in the python
+/// it emits
+pub fn float_literal_lowering(options: &Options) -> by_transforms::FloatLiteralLowering {
+    match options
+        .lowering
+        .as_ref()
+        .and_then(|lowering| lowering.float_literals.as_deref())
+    {
+        Some(FloatLiteralLowering::Literal) => by_transforms::FloatLiteralLowering::Literal,
+        Some(FloatLiteralLowering::Nominal) | None => by_transforms::FloatLiteralLowering::Nominal,
     }
 }
 

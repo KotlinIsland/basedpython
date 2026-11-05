@@ -156,7 +156,7 @@ fn module_tree_base(relative: &Path, source: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use crate::project::{BY_SOURCES, FrozenProjectDatabase, build_project_db};
+    use crate::project::{BY_SOURCES, DiscoveredProject, FrozenProjectDatabase, build_project_db};
 
     use super::*;
 
@@ -186,7 +186,8 @@ mod tests {
                     .expect("create");
                 std::fs::write(&path, "").expect("write");
             }
-            let (db, ..) = build_project_db(&root, BY_SOURCES, None).expect("a project db");
+            let project = DiscoveredProject::discover(&root).expect("a project");
+            let (db, ..) = build_project_db(&project, BY_SOURCES, None).expect("a project db");
             Self {
                 _directory: directory,
                 root,

@@ -31,8 +31,8 @@ use by_stage::emit::{
 use by_stage::interpreter::{Interpreter, discover_interpreter};
 use by_stage::packages::{directory_packages, stage_package_initializers};
 use by_stage::project::{
-    BY_SOURCES, COMPILABLE_SOURCES, Rebuilder, build_project_db, build_project_db_for,
-    build_run_project_db, may_contain_sources, module_roots, source_files,
+    BY_SOURCES, COMPILABLE_SOURCES, DiscoveredProject, Rebuilder, build_project_db,
+    build_project_db_for, build_run_project_db, may_contain_sources, module_roots, source_files,
 };
 use by_stage::record::{BuildRecord, parse_soundness, stage_build_record};
 use by_stage::run_module::Entry;
@@ -48,14 +48,17 @@ use by_stage::write_back::{Inventory, Mirror};
 /// Without the flag the target is the version the project configures, so that the
 /// checker and the emitter agree about which python this project is for. Outside a
 /// project — `by transpile` reading a lone file — the transpiler's own default
-/// stands in.
-fn version_config(min_version: Option<&str>, cwd: &Path) -> anyhow::Result<Config> {
+/// stands in, as it does for a project that could not be discovered.
+fn version_config(
+    min_version: Option<&str>,
+    project: Option<&ResolvedProject>,
+) -> anyhow::Result<Config> {
     match min_version {
         Some(spelled) => parse_version(spelled),
         None => Ok(Config {
-            min_version: ResolvedProject::discover(cwd).map_or_else(
-                |_| Config::default().min_version,
-                |project| project.python_version(),
+            min_version: project.map_or_else(
+                || Config::default().min_version,
+                ResolvedProject::python_version,
             ),
             ..Config::default()
         }),
@@ -88,8 +91,8 @@ fn parse_version(s: &str) -> anyhow::Result<Config> {
 impl LoweringArgs {
     /// Fold the lowering options this command was given into a config already
     /// carrying its target version.
-    fn apply(&self, config: &mut Config, cwd: &Path) -> anyhow::Result<()> {
-        self.fold(&SettledLowering::from(self), config, cwd)
+    fn apply(&self, config: &mut Config, project: Option<&ResolvedProject>) -> anyhow::Result<()> {
+        self.fold(&SettledLowering::from(self), config, project)
     }
 
     /// [`apply`](Self::apply) for `by build`, which is the only command a
@@ -104,24 +107,27 @@ impl LoweringArgs {
     /// what the emitted python does, and a variable left in the environment
     /// must not silently re-lower a `by transpile` that was given options of its
     /// own.
-    fn apply_for_build(&self, config: &mut Config, cwd: &Path) -> anyhow::Result<()> {
+    fn apply_for_build(
+        &self,
+        config: &mut Config,
+        project: &ResolvedProject,
+    ) -> anyhow::Result<()> {
         let settled = crate::by_lowering::settled_by_the_release()
             .unwrap_or_else(|| SettledLowering::from(self));
-        self.fold(&settled, config, cwd)
+        self.fold(&settled, config, Some(project))
     }
 
     /// Fold settled lowering options into a config already carrying its target
     /// version.
     ///
-    /// `cwd` is where the project is looked for: the lowerings a project
-    /// configures belong to every command that emits python, so they are read
-    /// here rather than at each command's own config. Outside a project the
-    /// transpiler's own defaults stand.
+    /// The lowerings `project` configures belong to every command that emits
+    /// python, so they are read here rather than at each command's own config.
+    /// Without a project the transpiler's own defaults stand.
     fn fold(
         &self,
         lowering: &SettledLowering,
         config: &mut Config,
-        cwd: &Path,
+        project: Option<&ResolvedProject>,
     ) -> anyhow::Result<()> {
         // destructured for the same reason the arguments are on the way in: an
         // option carried across but never applied is dropped just as quietly as
@@ -134,7 +140,7 @@ impl LoweringArgs {
         config.soundness = parse_soundness(soundness)?;
         config.runtime_raises_checks = *runtime_raises_checks;
         config.unique_loop_bindings = !*no_unique_loop_bindings;
-        if let Ok(project) = ResolvedProject::discover(cwd) {
+        if let Some(project) = project {
             config.float_literals = project.float_literals();
         }
         // only what was asked for explicitly. what the build can work out for
@@ -229,7 +235,7 @@ pub(crate) fn stage_run(
     // both: they are two readings of the same configuration and must not be able
     // to disagree
     let project = ResolvedProject::discover(&cwd)?;
-    let interpreter = discover_interpreter(python_flag, &project.metadata)?;
+    let interpreter = discover_interpreter(python_flag, project.metadata())?;
     let python = interpreter.path.clone();
     // `run` executes on a specific interpreter, so by default target *its*
     // version: the emitted code (dataclass `slots=`, PEP 695 syntax, …) must
@@ -275,7 +281,7 @@ pub(crate) fn stage_run(
             );
         }
     }
-    lowering.apply(&mut config, &cwd)?;
+    lowering.apply(&mut config, Some(&project))?;
     let target = config.min_version.to_string();
     crate::by_stamps::fill_discovered(&mut config.stamps, project.root(), Some(&target));
     let tmp = tempfile::TempDir::new().context("failed to create temp directory")?;
@@ -284,7 +290,8 @@ pub(crate) fn stage_run(
     let checked_against = probe
         .filter(|_| interpreter.named_for_run)
         .map(|probe| probe.prefix);
-    let (db, handles, rebuilder, root) = build_run_project_db(&cwd, checked_against.as_deref())?;
+    let (db, handles, rebuilder, root) =
+        build_run_project_db(&project.discovered, checked_against.as_deref())?;
     // a session can start in a project with nothing to stage, as python's repl starts
     // anywhere; a program has to be somewhere. the language server asks this of the same
     // directory, through `build_run_project_db`, before it starts `by run` there
@@ -979,7 +986,7 @@ pub(crate) fn default_project_python_version() -> PythonVersion {
     let Ok(project) = ResolvedProject::discover(&cwd) else {
         return latest_python_version();
     };
-    let Ok(interpreter) = discover_interpreter(None, &project.metadata) else {
+    let Ok(interpreter) = discover_interpreter(None, project.metadata()) else {
         return latest_python_version();
     };
     if interpreter.is_from_path {
@@ -1006,28 +1013,37 @@ fn latest_python_version() -> PythonVersion {
 /// one falling back to the working directory where another gave up.
 struct ResolvedProject {
     root: PathBuf,
-    metadata: ProjectMetadata,
+    /// what every database the command builds of the project is built from
+    discovered: DiscoveredProject,
+    /// every layer of the project's configuration merged, the user-level one among them, as
+    /// the checker reads them
+    options: Options,
 }
 
 impl ResolvedProject {
     fn discover(cwd: &Path) -> anyhow::Result<Self> {
-        let sys_cwd = SystemPath::from_std_path(cwd)
-            .with_context(|| format!("non-utf8 path: {}", cwd.display()))?;
-        let system = OsSystem::new(sys_cwd);
-        let metadata = ProjectMetadata::discover(sys_cwd, &system)
-            .with_context(|| format!("failed to discover project at {sys_cwd}"))?;
-        let root = PathBuf::from(metadata.root().as_str());
-        Ok(Self { root, metadata })
+        let discovered = DiscoveredProject::discover(cwd)?;
+        let root = PathBuf::from(discovered.root().as_str());
+        let options = discovered.metadata().to_merged_options().options().clone();
+        Ok(Self {
+            root,
+            discovered,
+            options,
+        })
     }
 
     fn root(&self) -> &Path {
         &self.root
     }
 
+    fn metadata(&self) -> &ProjectMetadata {
+        self.discovered.metadata()
+    }
+
     /// Whether this project writes its python for other python tools to read, for a source
     /// that is no file: a file's own settings say it for a typed transpile.
     fn compatibility(&self) -> bool {
-        self.metadata
+        self.metadata()
             .options()
             .lowering
             .as_ref()
@@ -1038,20 +1054,7 @@ impl ResolvedProject {
     /// How this project spells a float or complex literal type in the python it
     /// emits.
     fn float_literals(&self) -> by_transforms::FloatLiteralLowering {
-        match self
-            .metadata
-            .options()
-            .lowering
-            .as_ref()
-            .and_then(|lowering| lowering.float_literals.as_deref())
-        {
-            Some(ty_project::metadata::options::FloatLiteralLowering::Literal) => {
-                by_transforms::FloatLiteralLowering::Literal
-            }
-            Some(ty_project::metadata::options::FloatLiteralLowering::Nominal) | None => {
-                by_transforms::FloatLiteralLowering::Nominal
-            }
-        }
+        by_stage::emit::float_literal_lowering(&self.options)
     }
 
     /// What the project's `compile` options ask of a native build.
@@ -1062,7 +1065,7 @@ impl ResolvedProject {
         let Some(ty_project::metadata::options::CompileOptions {
             follow_recursion_limit,
             bind_functions_early,
-        }) = self.metadata.options().compile.as_ref()
+        }) = self.options.compile.as_ref()
         else {
             return;
         };
@@ -1086,13 +1089,7 @@ impl ResolvedProject {
     /// but the newest python there is — a thing nobody asked for, and a thing the
     /// author cannot act on.
     fn declared_python_version(&self) -> Option<PythonVersion> {
-        let declared = self
-            .metadata
-            .options()
-            .environment
-            .as_ref()?
-            .python_version
-            .as_ref()?;
+        let declared = self.options.environment.as_ref()?.python_version.as_ref()?;
         declared.to_string().parse().ok()
     }
 
@@ -1101,7 +1098,7 @@ impl ResolvedProject {
             return Config::default().min_version;
         };
         let system = OsSystem::new(sys_root);
-        let db = ProjectDatabase::use_defaults(self.metadata.clone(), system);
+        let db = ProjectDatabase::use_defaults(self.metadata().clone(), system);
         db.project()
             .program(&db)
             .python_version(&db)
@@ -1170,7 +1167,8 @@ pub(crate) fn cmd_restage(build_directory: &Path, files: &[PathBuf]) -> anyhow::
             }
         })
         .collect();
-    let (db, _, _, _) = build_project_db(&cwd, BY_SOURCES, Some(build_directory))?;
+    let project = DiscoveredProject::discover(&cwd)?;
+    let (db, _, _, _) = build_project_db(&project, BY_SOURCES, Some(build_directory))?;
 
     let restaged = by_stage::restage::restage(&db, build_directory, &files)?;
     println!(
@@ -1193,14 +1191,16 @@ pub(crate) fn cmd_build(
     output_format: OutputFormat,
 ) -> anyhow::Result<ExitStatus> {
     let cwd = std::env::current_dir().context("failed to get current directory")?;
-    let mut config = version_config(min_version, &cwd)?;
-    lowering.apply_for_build(&mut config, &cwd)?;
+    let project = ResolvedProject::discover(&cwd)?;
+    let mut config = version_config(min_version, Some(&project))?;
+    lowering.apply_for_build(&mut config, &project)?;
     let target = config.min_version.to_string();
     crate::by_stamps::fill_discovered(&mut config.stamps, &cwd, Some(&target));
 
-    let out = output_dir(&cwd, out)?;
+    let out = output_dir(&cwd, out, &project);
 
-    let (db, handles, rebuilder, root) = build_project_db(&cwd, BY_SOURCES, Some(&out))?;
+    let (db, handles, rebuilder, root) =
+        build_project_db(&project.discovered, BY_SOURCES, Some(&out))?;
     if handles.is_empty() {
         eprintln!("no .by files found");
         return Ok(ExitStatus::Success);
@@ -1319,17 +1319,14 @@ fn print_build_manifest(
 /// it — not the language server's `by/buildOutput`, which names one build directory per project,
 /// and not the next `by build` run from the root. [`by_stage::layout::default_build_directory`] is
 /// the one answer both of them read.
-fn output_dir(cwd: &Path, out: Option<&Path>) -> anyhow::Result<PathBuf> {
-    Ok(match out {
+fn output_dir(cwd: &Path, out: Option<&Path>, project: &ResolvedProject) -> PathBuf {
+    match out {
         Some(out) => settled_output_dir(cwd, out),
-        None => {
-            let project = ResolvedProject::discover(cwd)?;
-            settled_output_dir(
-                cwd,
-                &by_stage::layout::default_build_directory(project.root()),
-            )
-        }
-    })
+        None => settled_output_dir(
+            cwd,
+            &by_stage::layout::default_build_directory(project.root()),
+        ),
+    }
 }
 
 /// Where a build's output goes, settled before the project is read.
@@ -1394,8 +1391,9 @@ pub(crate) fn cmd_compile(
     // transpiled with the same options a `transpile` of this module would use —
     // otherwise the compiled half and the interpreted half check different things
     let cwd = std::env::current_dir().context("failed to get current directory")?;
+    let project = ResolvedProject::discover(&cwd)?;
     let mut fallback = Config::default();
-    lowering.apply(&mut fallback, &cwd)?;
+    lowering.apply(&mut fallback, Some(&project))?;
     // no target python: `by_build` transpiles the interpreted twin for whatever
     // interpreter the toolchain turns out to be, replacing this config's version
     // as it goes — so naming one here would stamp a python the output was not
@@ -1413,8 +1411,8 @@ pub(crate) fn cmd_compile(
     // which command ran last. `build/` is also where an editable install points,
     // so the losing half of that is code the project says it supports and no
     // longer runs on
-    let mut tree_config = version_config(None, &cwd)?;
-    lowering.apply_for_build(&mut tree_config, &cwd)?;
+    let mut tree_config = version_config(None, Some(&project))?;
+    lowering.apply_for_build(&mut tree_config, &project)?;
     let target = tree_config.min_version.to_string();
     crate::by_stamps::fill_discovered(&mut tree_config.stamps, &cwd, Some(&target));
     let sources: Vec<PathBuf> = if files.is_empty() {
@@ -1430,14 +1428,13 @@ pub(crate) fn cmd_compile(
     // the same interpreter `by run` picks, resolved the same way: an extension
     // built against one abi is unimportable by another, and `by run --compiled`
     // imports what this wrote
-    let project = ResolvedProject::discover(&cwd)?;
     project.apply_compile_options(&mut options);
-    let python = discover_interpreter(None, &project.metadata)?.path;
+    let python = discover_interpreter(None, project.metadata())?.path;
     // see the note on the other `probe` call: its own errors are self-describing, and the
     // context that used to sit here misreported a version refusal as a missing header
     let toolchain = by_build::Toolchain::probe(&python)?;
 
-    let out_dir = output_dir(&cwd, output)?;
+    let out_dir = output_dir(&cwd, output, &project);
     let mut compiled = 0usize;
     let mut declined_total = 0usize;
     // the output tree. `by_build` lays the artefacts out itself, so they are
@@ -1447,8 +1444,8 @@ pub(crate) fn cmd_compile(
 
     // one database for the whole project, which is what the output tree is written from: every
     // module of it reaches the tree, as `by build` would write it
-    let (db, project, rebuilder, root) =
-        build_project_db(&cwd, COMPILABLE_SOURCES, Some(&out_dir))?;
+    let (db, claimed, rebuilder, root) =
+        build_project_db(&project.discovered, COMPILABLE_SOURCES, Some(&out_dir))?;
 
     // only the files that were *asked for* are checked and emitted. compiling the
     // project regardless of the arguments is not a harmless superset: it costs every
@@ -1467,7 +1464,7 @@ pub(crate) fn cmd_compile(
         })
         .map(|source| dunce::canonicalize(&source).unwrap_or(source))
         .collect();
-    let handles: Vec<_> = project
+    let handles: Vec<_> = claimed
         .iter()
         .filter(|(path, _)| {
             files.is_empty()
@@ -1503,7 +1500,7 @@ pub(crate) fn cmd_compile(
         .filter(|named| named.iter().any(|path| !is_by_source(path)))
         .map(|named| {
             build_project_db_for(
-                &cwd,
+                &project.discovered,
                 COMPILABLE_SOURCES,
                 Some(&out_dir),
                 None,
@@ -1524,7 +1521,7 @@ pub(crate) fn cmd_compile(
     // that branch binds it
     let analysed_at = by_build::analysis_version(&options, Some(&toolchain));
     let (lowering_db, lowering_files, _, _) = build_project_db_for(
-        &cwd,
+        &project.discovered,
         COMPILABLE_SOURCES,
         Some(&out_dir),
         None,
@@ -1580,7 +1577,7 @@ pub(crate) fn cmd_compile(
     // left — and `by restage` then refused that tree, which took the language
     // server's re-stage down with it
     let roots = module_roots(&db, &root);
-    let transpilable: Vec<(PathBuf, ruff_db::files::File)> = project
+    let transpilable: Vec<(PathBuf, ruff_db::files::File)> = claimed
         .iter()
         .filter(|(path, _)| is_by_source(path))
         .cloned()
@@ -1838,8 +1835,20 @@ pub(crate) fn cmd_transpile(
     lowering: &LoweringArgs,
 ) -> anyhow::Result<ExitStatus> {
     let cwd = std::env::current_dir().context("failed to get current directory")?;
-    let mut config = version_config(min_version, &cwd)?;
-    lowering.apply(&mut config, &cwd)?;
+    // the project of what is transpiled, discovered once: the directory a directory argument
+    // names, the one holding a file, and for standard input the working directory. a source
+    // outside any project, or in one that cannot be read, takes the transpiler's defaults
+    let file_directory = file
+        .filter(|p| !p.is_dir())
+        .and_then(|p| dunce::canonicalize(p).ok())
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let start = match file {
+        Some(p) if p.is_dir() => p.as_path(),
+        _ => file_directory.as_deref().unwrap_or(&cwd),
+    };
+    let project = ResolvedProject::discover(start);
+    let mut config = version_config(min_version, project.as_ref().ok())?;
+    lowering.apply(&mut config, project.as_ref().ok())?;
     let target = config.min_version.to_string();
     crate::by_stamps::fill_discovered(&mut config.stamps, &cwd, Some(&target));
 
@@ -1849,7 +1858,7 @@ pub(crate) fn cmd_transpile(
     // the single-file/stdin path below
     if let Some(p) = file {
         if p.is_dir() {
-            return cmd_transpile_dir(p, reverse, &config);
+            return cmd_transpile_dir(p, reverse, &config, project);
         }
     }
 
@@ -1874,8 +1883,7 @@ pub(crate) fn cmd_transpile(
     // a typed transpile reads this from the file's settings. standard input is no file, so
     // it is the project's
     let config = Config {
-        compatibility: path.is_none()
-            && ResolvedProject::discover(&cwd).is_ok_and(|project| project.compatibility()),
+        compatibility: path.is_none() && project.as_ref().is_ok_and(ResolvedProject::compatibility),
         ..config
     };
 
@@ -1913,8 +1921,7 @@ pub(crate) fn cmd_transpile(
             .with_context(|| format!("non-utf8 path: {}", abs.display()))?;
         let project_root = sys_path.parent().unwrap_or(sys_path);
         let system = OsSystem::new(project_root);
-        let mut project_metadata = ProjectMetadata::discover(project_root, &system)
-            .with_context(|| format!("failed to discover project at {project_root}"))?;
+        let mut project_metadata = project?.metadata().clone();
         // the check runs at the version the output is for, so it reads the syntax that
         // python reads
         project_metadata.set_override_options(analysed_at(config.min_version)?);
@@ -1923,7 +1930,7 @@ pub(crate) fn cmd_transpile(
             project_root.to_path_buf(),
             vec![sys_path.to_path_buf()],
         );
-        let mut db = ProjectDatabase::use_defaults(project_metadata, system);
+        let mut db = by_stage::project::project_database(project_metadata, system)?;
         let file = system_path_to_file(&db, sys_path)
             .with_context(|| format!("file not found in db: {sys_path}"))?;
 
@@ -1968,11 +1975,16 @@ pub(crate) fn cmd_transpile(
 
 // ── directory transpile ───────────────────────────────────────────────────────
 
-fn cmd_transpile_dir(dir: &Path, reverse: bool, config: &Config) -> anyhow::Result<ExitStatus> {
+fn cmd_transpile_dir(
+    dir: &Path,
+    reverse: bool,
+    config: &Config,
+    project: anyhow::Result<ResolvedProject>,
+) -> anyhow::Result<ExitStatus> {
     if reverse {
         reverse_dir(dir, config)
     } else {
-        forward_dir(dir, config)
+        forward_dir(&project?.discovered, config)
     }
 }
 
@@ -2105,9 +2117,15 @@ fn reverse_dir_converting(
 /// shared project db so cross-module types resolve (the same path as `by
 /// build`, but written in place rather than to `build/`).
 #[allow(clippy::print_stderr)]
-fn forward_dir(dir: &Path, config: &Config) -> anyhow::Result<ExitStatus> {
-    let (db, handles, rebuilder, root) =
-        build_project_db_for(dir, BY_SOURCES, None, None, Some(config.min_version), None)?;
+fn forward_dir(project: &DiscoveredProject, config: &Config) -> anyhow::Result<ExitStatus> {
+    let (db, handles, rebuilder, root) = build_project_db_for(
+        project,
+        BY_SOURCES,
+        None,
+        None,
+        Some(config.min_version),
+        None,
+    )?;
     if handles.is_empty() {
         eprintln!("no .by files found");
         return Ok(ExitStatus::Success);
