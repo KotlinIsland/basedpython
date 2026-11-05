@@ -1,7 +1,6 @@
 use std::path::Path;
-use std::process::Command;
 
-use insta_cmd::get_cargo_bin;
+use crate::common::by_command;
 
 /// the version the wheel is published under, read from the manifest as the test runs
 fn manifest_version() -> anyhow::Result<String> {
@@ -17,7 +16,7 @@ fn manifest_version() -> anyhow::Result<String> {
 }
 
 fn stdout_of(args: &[&str]) -> anyhow::Result<String> {
-    let output = Command::new(get_cargo_bin("by")).args(args).output()?;
+    let output = by_command().args(args).output()?;
     anyhow::ensure!(output.status.success(), "`by {}` failed", args.join(" "));
     Ok(String::from_utf8(output.stdout)?)
 }

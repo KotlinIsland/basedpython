@@ -1,4 +1,9 @@
 //! Shared fixtures for ty CLI integration tests.
+//!
+//! The only place a test names the `by` under test: [`by_command`] starts it reading no
+//! user-level configuration, and [`by_executable`] hands its path to a test whose `by` another
+//! program starts. `by_e2e`'s `only_the_common_module_names_the_by_under_test` holds every test
+//! to it, so a configuration on the machine running the tests reaches none of them
 
 use std::{
     path::{Path, PathBuf},
@@ -8,7 +13,6 @@ use std::{
 use anyhow::Context as _;
 use insta::Settings;
 use insta::internals::SettingsBindDropGuard;
-use insta_cmd::get_cargo_bin;
 use tempfile::TempDir;
 use ty_static::EnvVars;
 
@@ -67,7 +71,7 @@ impl CliTest {
             _temp_dir: temp_dir,
             settings,
             settings_scope: Some(settings_scope),
-            ty_binary_path: get_cargo_bin("by"),
+            ty_binary_path: PathBuf::from(by_executable()),
         })
     }
 
@@ -186,10 +190,42 @@ fn tempdir_filter(path: &Path) -> String {
     format!(r"{}\\?/?", regex::escape(path.to_str().unwrap()))
 }
 
+/// the variable naming the directory a user-level configuration is read from
 pub(crate) fn user_config_directory_env_var() -> &'static str {
     if cfg!(windows) {
         "APPDATA"
     } else {
         "XDG_CONFIG_HOME"
     }
+}
+
+/// the `by` under test, reading no user-level configuration
+///
+/// clearing its environment afterwards clears that too, so a test that clears it passes the
+/// command through [`without_user_configuration`] again
+pub fn by_command() -> Command {
+    let mut command = Command::new(by_executable());
+    without_user_configuration(&mut command);
+    command
+}
+
+/// `command` reading its user-level configuration from a directory that holds none, as
+/// `CliTest`'s commands do. a `by` started by another program, as a merge driver is by `git`,
+/// inherits it from the command that started that program
+pub fn without_user_configuration(command: &mut Command) -> &mut Command {
+    command.env(
+        user_config_directory_env_var(),
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("no_user_configuration"),
+    )
+}
+
+/// the path of the `by` under test, for a test whose `by` another program starts (a shell,
+/// `git` running a merge driver, python), or that compares a path with it
+///
+/// the command starting that program goes through [`without_user_configuration`]. a test that
+/// starts `by` itself takes [`by_command`]
+pub fn by_executable() -> &'static str {
+    // cargo sets `CARGO_BIN_EXE_<name>` for integration tests, pointing to the binary built in
+    // the same package, so the tests never depend on a `by` being on `PATH`
+    env!("CARGO_BIN_EXE_by")
 }

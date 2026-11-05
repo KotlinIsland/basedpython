@@ -32,6 +32,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use test_case::test_case;
 
+pub mod common;
+
+use common::by_command;
+
 fn mdtest_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../ty_python_semantic/resources/mdtest")
 }
@@ -200,7 +204,7 @@ fn transpile(source: &str, min_version: &str) -> Result<String, String> {
 }
 
 fn transpile_with(source: &str, min_version: &str, soundness: &str) -> Result<String, String> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_by"))
+    let mut child = by_command()
         .args([
             "transpile",
             "--min-version",
@@ -230,7 +234,7 @@ fn transpile_with(source: &str, min_version: &str, soundness: &str) -> Result<St
 /// the error-level diagnostics `by check` reports for the module `dir/main.by`, without their
 /// positions, which removing an import shifts
 fn check_errors(dir: &Path) -> Vec<String> {
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .args([
             "check",
             "--output-format",
@@ -295,7 +299,7 @@ fn unused_import_leg(
         fs::write(dir.join("pyproject.toml"), &project).unwrap();
         fs::write(dir.join("main.by"), block).unwrap();
     }
-    Command::new(env!("CARGO_BIN_EXE_by"))
+    by_command()
         .args([
             "check",
             "--ignore",

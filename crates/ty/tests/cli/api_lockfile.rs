@@ -1,14 +1,9 @@
 use crate::CliTest;
-use insta_cmd::{assert_cmd_snapshot, get_cargo_bin};
+use insta_cmd::assert_cmd_snapshot;
 use std::process::Command;
 
 fn api_lockfile_command(case: &CliTest) -> Command {
-    let mut command = Command::new(get_cargo_bin("by"));
-    command
-        .current_dir(case.root())
-        .arg("generate-api-file")
-        .env_clear();
-    command
+    case.command_with_subcommand("generate-api-file")
 }
 
 #[test]

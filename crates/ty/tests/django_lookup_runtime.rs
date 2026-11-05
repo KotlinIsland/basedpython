@@ -13,6 +13,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+pub mod common;
+
+use common::by_command;
+
 /// the stubs of a django small enough to read: ty recognizes the model, the
 /// fields and the manager from them (the `KnownClass` names have to be *defined*
 /// in django's own module paths, on a third-party search path, hence the
@@ -365,7 +369,7 @@ fn write(root: &Path, relative: &str, contents: &str) {
 }
 
 fn transpile(project: &Path, module: &str) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .args(["transpile", module])
         .current_dir(project)
         .output()

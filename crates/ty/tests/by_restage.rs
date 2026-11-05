@@ -5,7 +5,10 @@
 //! should be there now. A test that called one function twice could not tell them apart.
 
 use std::path::Path;
-use std::process::Command;
+
+pub mod common;
+
+use common::by_command;
 
 /// A project with one `.by`, one hand-written `.py` beside it, and nothing else.
 fn write_project(dir: &Path) {
@@ -23,7 +26,7 @@ fn write_project(dir: &Path) {
 }
 
 fn build(dir: &Path) {
-    let status = Command::new(env!("CARGO_BIN_EXE_by"))
+    let status = by_command()
         .args(["build", "--out", "build"])
         .current_dir(dir)
         .status()
@@ -32,7 +35,7 @@ fn build(dir: &Path) {
 }
 
 fn restage_all(dir: &Path, files: &[&str]) -> (bool, serde_json::Value) {
-    let out = Command::new(env!("CARGO_BIN_EXE_by"))
+    let out = by_command()
         .args(["restage", "build"])
         .args(files)
         .current_dir(dir)
@@ -110,7 +113,7 @@ build-stamps = true
     )
     .unwrap();
 
-    let status = Command::new(env!("CARGO_BIN_EXE_by"))
+    let status = by_command()
         .args(["build", "--out", "build", "--stamp", "GIT_SHA=abc123"])
         .current_dir(dir.path())
         .status()

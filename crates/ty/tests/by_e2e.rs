@@ -8,6 +8,12 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 use ty_static::EnvVars;
 
+pub mod common;
+
+use common::{
+    by_command, by_executable, user_config_directory_env_var, without_user_configuration,
+};
+
 /// a directory a test builds a project in, which goes when the test passes
 ///
 /// a failing test keeps it, so the project and whatever the command wrote into it can
@@ -57,6 +63,46 @@ impl Drop for Scratch {
     }
 }
 
+/// every test starts the `by` under test through `common`, which keeps the user-level
+/// configuration of the machine running the tests away from it: no other test source names the
+/// binary, and none spawns the path `common` hands out for another program to start
+#[test]
+fn only_the_common_module_names_the_by_under_test() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let common = tests.join("common").join("mod.rs");
+    // spelled in pieces, so this source does not name what it looks for
+    let names = [
+        concat!("CARGO_BIN_", "EXE_"),
+        concat!("cargo_", "bin("),
+        concat!("cargo_", "bin!("),
+    ];
+    let spawned = regex::Regex::new(concat!(
+        r"Command::new\(\s*(common::)?",
+        r"by_executable\(\)"
+    ))
+    .unwrap();
+    let mut offenders = Vec::new();
+    for entry in walkdir::WalkDir::new(&tests) {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path == common || path.extension().is_none_or(|extension| extension != "rs") {
+            continue;
+        }
+        let source = fs::read_to_string(path).unwrap();
+        for (number, line) in source.lines().enumerate() {
+            if names.iter().any(|name| line.contains(name)) || spawned.is_match(line) {
+                offenders.push(format!("{}:{}: {line}", path.display(), number + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "start the `by` under test through `common::by_command`, or hand `common::by_executable` \
+         to a program whose command goes through `common::without_user_configuration`:\n{}",
+        offenders.join("\n")
+    );
+}
+
 fn transpile(source: &str) -> String {
     let raw = run_transpile(source, &[]);
     // the future import is opt-in, so it's normally absent. a few inputs
@@ -72,12 +118,7 @@ fn reverse_transpile(source: &str) -> String {
 }
 
 fn run_transpile(source: &str, extra_args: &[&str]) -> String {
-    // Cargo sets `CARGO_BIN_EXE_<name>` for integration tests, pointing to
-    // the binary built in the same package. The `ty` crate's binary is
-    // `by`, so we use its compiled path rather than relying on `by` being
-    // on `$PATH`
-    let bin = env!("CARGO_BIN_EXE_by");
-    let mut cmd = Command::new(bin);
+    let mut cmd = by_command();
     cmd.arg("transpile");
     cmd.args(extra_args);
     let mut child = cmd
@@ -157,7 +198,7 @@ fn refused_for_python_version(result: &std::process::Output) -> bool {
 
 /// Run `by compile` in `dir`, or `None` when this host cannot compile natively.
 fn compile_in(dir: &Path) -> Option<std::process::Output> {
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .args(["compile", "--emit-c-only"])
         .current_dir(dir)
         .output()
@@ -220,7 +261,7 @@ fn compiling_one_module_leaves_the_others_importable() {
     fs::write(dir.join("other.by"), "def other() -> int:\n    return 2\n").unwrap();
 
     let compile_one = |name: &str| -> bool {
-        let result = Command::new(env!("CARGO_BIN_EXE_by"))
+        let result = by_command()
             .args(["compile", "--emit-c-only", name])
             .current_dir(&dir)
             .output()
@@ -265,7 +306,7 @@ fn a_compile_leaves_a_build_tree_readable() {
     // then refused the tree for having no `_by_build.json`, so a compile silently
     // disabled the editor plugin against it
     let dir = resource_project("by_cli_compile_then_restage");
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .arg("build")
         .current_dir(&dir)
         .output()
@@ -275,7 +316,7 @@ fn a_compile_leaves_a_build_tree_readable() {
         return;
     }
 
-    let restaged = Command::new(env!("CARGO_BIN_EXE_by"))
+    let restaged = by_command()
         .args(["restage", "build", "main.by"])
         .current_dir(&dir)
         .output()
@@ -301,7 +342,7 @@ fn a_build_with_nothing_to_write_leaves_no_output_directory() {
     .unwrap();
     fs::write(dir.join("only.py"), "x = 1\n").unwrap();
 
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .arg("build")
         .current_dir(&dir)
         .output()
@@ -336,7 +377,7 @@ fn a_second_output_directory_is_not_carried_into_the_first() {
     fs::write(dir.join("data.json"), "{}\n").unwrap();
 
     let build_into = |name: &str| {
-        let result = Command::new(env!("CARGO_BIN_EXE_by"))
+        let result = by_command()
             .args(["build", "--out", name])
             .current_dir(&dir)
             .output()
@@ -391,7 +432,7 @@ fn a_build_takes_back_the_artifacts_a_compile_left() {
     let out = dir.join("build");
     assert!(out.join("main.c").exists());
 
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .arg("build")
         .current_dir(&dir)
         .output()
@@ -418,7 +459,7 @@ fn compile_refuses_to_carry_a_file_over_an_artifact_it_wrote() {
     let dir = resource_project("by_cli_compile_artifact_collision");
     fs::write(dir.join("main.c"), "/* hand-written */\n").unwrap();
 
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .args(["compile", "--emit-c-only"])
         .current_dir(&dir)
         .output()
@@ -459,7 +500,7 @@ fn compile_does_not_read_the_tree_it_writes() {
     // is for
     let dir = resource_project("by_cli_compile_not_own_input");
     let compile = || -> Option<usize> {
-        let result = Command::new(env!("CARGO_BIN_EXE_by"))
+        let result = by_command()
             .args(["compile", "--emit-c-only", "-o", "generated"])
             .current_dir(&dir)
             .output()
@@ -528,7 +569,7 @@ fn compile_emits_only_the_files_it_was_given_and_still_resolves_the_others() {
     .unwrap();
 
     let out = dir.join("build");
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["compile", "wanted.py", "-o"])
         .arg(&out)
@@ -587,7 +628,7 @@ fn compile_checks_the_files_it_was_given_as_check_does() {
     .unwrap();
     std::fs::write(dir.join("main.py"), "from lib import C\n\nC()\n").unwrap();
 
-    let checked = Command::new(env!("CARGO_BIN_EXE_by"))
+    let checked = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["check", "main.py"])
         .current_dir(&dir)
@@ -600,7 +641,7 @@ fn compile_checks_the_files_it_was_given_as_check_does() {
     );
 
     let out = dir.join("build");
-    let compiled = Command::new(env!("CARGO_BIN_EXE_by"))
+    let compiled = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["compile", "main.py", "-o"])
         .arg(&out)
@@ -639,7 +680,7 @@ fn compile_reports_each_diagnostic_once() {
     std::fs::write(dir.join("lib.py"), "y: int = \"in lib\"\n").unwrap();
 
     let by = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_by"))
+        by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .args(args)
             .current_dir(&dir)
@@ -679,15 +720,6 @@ fn compile_reports_each_diagnostic_once() {
     );
 }
 
-/// the variable naming the directory a user-level configuration is read from
-fn user_config_directory_env_var() -> &'static str {
-    if cfg!(windows) {
-        "APPDATA"
-    } else {
-        "XDG_CONFIG_HOME"
-    }
-}
-
 #[test]
 fn build_and_compile_read_the_user_configuration_as_check_does() {
     let dir = Scratch::new("by_cli_build_reads_user_configuration");
@@ -708,7 +740,7 @@ fn build_and_compile_read_the_user_configuration_as_check_does() {
     .unwrap();
 
     let by = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_by"))
+        by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .env(user_config_directory_env_var(), &config)
             .args(args)
@@ -779,7 +811,7 @@ fn build_reads_a_django_setting_as_check_does() {
     }
 
     let by = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_by"))
+        by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .env(EnvVars::TY_OUTPUT_FORMAT, "concise")
             .args(args)
@@ -797,6 +829,27 @@ fn build_reads_a_django_setting_as_check_does() {
     assert!(
         built.contains(expected),
         "`by build` reads the setting as `by check` does\n{built}"
+    );
+}
+
+/// what a test here runs reads no user-level configuration but the one the test gives it: run
+/// again under a user-level configuration no `by` can read, a test of `by check` and `by build`
+/// still passes
+#[test]
+fn a_user_configuration_where_the_tests_run_reaches_none_of_them() {
+    let dir = Scratch::new("by_cli_host_user_configuration");
+    fs::create_dir_all(dir.join("ty")).unwrap();
+    fs::write(dir.join("ty").join("ty.toml"), "this is not toml\n").unwrap();
+    let rerun = Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", "build_reads_a_django_setting_as_check_does"])
+        .env(user_config_directory_env_var(), &*dir)
+        .output()
+        .expect("failed to spawn the tests again");
+    let reported = String::from_utf8_lossy(&rerun.stdout);
+    assert!(
+        rerun.status.success() && reported.contains("1 passed"),
+        "the test passes whatever user-level configuration it runs under\n{reported}\n{}",
+        String::from_utf8_lossy(&rerun.stderr)
     );
 }
 
@@ -828,8 +881,8 @@ fn build_takes_a_uv_workspace_for_its_project_as_check_does() {
     }
 
     let by = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_by"))
-            .env_clear()
+        // cleared first, which takes the directory `by_command` names away with the rest
+        without_user_configuration(by_command().env_clear())
             .envs(ty_project::uv_test_env_vars())
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .env(EnvVars::TY_OUTPUT_FORMAT, "concise")
@@ -891,7 +944,7 @@ fn compile_writes_each_package_member_at_its_own_place_in_the_output_tree() {
     write_package_project(&dir);
 
     let out = dir.join("o");
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["compile", "-o"])
         .arg(&out)
@@ -956,7 +1009,7 @@ fn compile_refuses_two_sources_that_would_write_the_same_artifact() {
     std::fs::write(dir.join("b-two/m.py"), "def tag() -> int:\n    return 2\n").unwrap();
 
     let out = dir.join("o");
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["compile", "-o"])
         .arg(&out)
@@ -997,7 +1050,7 @@ fn compile_declines_a_package_body_whose_package_has_no_importable_name() {
     std::fs::write(dir.join("a-one/inner.py"), "VALUE = 2\n").unwrap();
 
     let out = dir.join("o");
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["compile", "-o"])
         .arg(&out)
@@ -1037,7 +1090,7 @@ async def total(s: str, n: int) -> int:
 
     let emitted = |spec: &str| -> Option<String> {
         let out = dir.join(spec);
-        let status = Command::new(env!("CARGO_BIN_EXE_by"))
+        let status = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .args(["compile"])
             .arg(&file)
@@ -1088,7 +1141,7 @@ fn compile_reads_whether_to_follow_the_recursion_limit_from_the_project() {
             "def depth(n: int) -> int:\n    if n == 0:\n        return 0\n    return depth(n - 1) + 1\n",
         )
         .unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_by"))
+        let result = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .args(["compile", "--emit-c-only", "deep.py"])
             .current_dir(&dir)
@@ -1142,7 +1195,7 @@ fn compile_reads_whether_to_bind_functions_early_from_the_project() {
             "def add(a: int, b: int) -> int:\n    return a + b\n\n\ndef twice(a: int) -> int:\n    return add(a, a)\n",
         )
         .unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_by"))
+        let result = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .args(["compile", "--emit-c-only", "calls.py"])
             .current_dir(&dir)
@@ -1182,7 +1235,7 @@ fn run_executes_module() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print('hello from by run')\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -1220,7 +1273,7 @@ fn run_needs_no_typing_extensions_for_a_typed_dict_literal() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env("PYTHONPATH", missing.path())
         .args(["run", "main"])
@@ -1292,7 +1345,7 @@ fn run_checks_against_the_python_it_runs_on() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env_remove("VIRTUAL_ENV")
         .env_remove("CONDA_PREFIX")
@@ -1383,7 +1436,7 @@ fn run_checks_against_the_environment_a_launcher_runs_in() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env_remove("VIRTUAL_ENV")
         .env_remove("CONDA_PREFIX")
@@ -1415,7 +1468,7 @@ fn run_exits_with_the_signal_that_ended_the_program() {
         "import os\nimport signal\n\nos.kill(os.getpid(), signal.SIGKILL)\n",
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -1506,11 +1559,7 @@ fn run_and_signal(dir: &Path, signal: &str, command: &mut Command) -> (Option<i3
 fn run_passes_a_sigterm_on_to_the_program() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), ENDS_WHEN_ASKED).unwrap();
-    let (code, printed) = run_and_signal(
-        dir.path(),
-        "TERM",
-        &mut Command::new(env!("CARGO_BIN_EXE_by")),
-    );
+    let (code, printed) = run_and_signal(dir.path(), "TERM", &mut by_command());
     assert_eq!(code, Some(7), "{printed}");
     assert!(printed.contains("got SIGTERM"), "{printed}");
 }
@@ -1524,7 +1573,7 @@ fn run_passes_a_sigint_on_to_the_program_outside_a_terminal() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), ENDS_WHEN_ASKED).unwrap();
-    let mut by = Command::new(env!("CARGO_BIN_EXE_by"));
+    let mut by = by_command();
     // a process group of its own is the foreground of no terminal, whatever runs the tests
     by.process_group(0);
     let (code, printed) = run_and_signal(dir.path(), "INT", &mut by);
@@ -1543,9 +1592,9 @@ fn run_leaves_a_signal_it_was_started_ignoring_ignored() {
         "import signal\nprint(signal.getsignal(signal.SIGHUP) == signal.SIG_IGN)\n",
     )
     .unwrap();
-    let output = Command::new("sh")
+    let output = without_user_configuration(&mut Command::new("sh"))
         .args(["-c", "trap '' HUP; exec \"$0\" run main"])
-        .arg(env!("CARGO_BIN_EXE_by"))
+        .arg(by_executable())
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .current_dir(dir.path())
         .output()
@@ -1619,7 +1668,7 @@ while os.waitpid(pid, os.WNOHANG)[0] == 0:
     time.sleep(0.05)
 ";
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    let output = Command::new(python)
+    let output = without_user_configuration(&mut Command::new(python))
         .args(["-c", driver])
         .args(command)
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
@@ -1636,7 +1685,7 @@ while os.waitpid(pid, os.WNOHANG)[0] == 0:
 #[test]
 fn run_passes_on_the_sighup_of_a_hangup_when_it_is_the_terminals_first_process() {
     assert_eq!(
-        sighups_after_a_hangup(&[env!("CARGO_BIN_EXE_by"), "run", "main"]),
+        sighups_after_a_hangup(&[by_executable(), "run", "main"]),
         "1"
     );
 }
@@ -1648,12 +1697,7 @@ fn run_passes_on_the_sighup_of_a_hangup_when_it_is_the_terminals_first_process()
 #[test]
 fn run_passes_on_no_second_sighup_when_its_terminals_shell_hangs_up() {
     assert_eq!(
-        sighups_after_a_hangup(&[
-            "sh",
-            "-c",
-            "\"$0\" run main; exit",
-            env!("CARGO_BIN_EXE_by"),
-        ]),
+        sighups_after_a_hangup(&["sh", "-c", "\"$0\" run main; exit", by_executable(),]),
         "1"
     );
 }
@@ -1676,7 +1720,7 @@ fn run_names_the_by_source_for_file_and_argv() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -1736,7 +1780,7 @@ fn run_runs_in_the_directory_it_was_started_in() {
     project_reporting_where_it_runs(dir.path());
     let elsewhere = dir.path().join("tools");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(&elsewhere)
@@ -1773,7 +1817,7 @@ fn run_in_build_runs_in_the_tree_it_staged() {
     project_reporting_where_it_runs(dir.path());
     let elsewhere = dir.path().join("tools");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--in-build", "main"])
         .current_dir(&elsewhere)
@@ -1839,7 +1883,7 @@ fn project_writing_into_its_package(dir: &Path, program: &str) {
 
 /// `by run main` in `dir`, and what it wrote on stderr
 fn run_writing_into_the_tree(dir: &Path) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         // so that python caches the bytecode of what it imports beside it, in the tree
         .env_remove("PYTHONDONTWRITEBYTECODE")
@@ -1857,7 +1901,7 @@ fn run_writing_into_the_tree(dir: &Path) -> String {
 /// goes when the test passes. the run exits as the program did, since nothing is lost: the tree
 /// holds it
 fn run_not_writing_back(dir: &Path) -> (String, Scratch) {
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir)
@@ -1934,7 +1978,7 @@ fn run_writes_its_notes_to_the_file_it_is_given() {
          _ = sys.stderr.write('the program is done\\n')\n",
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--notes", "notes.jsonl", "main"])
         .current_dir(&*dir)
@@ -2003,7 +2047,7 @@ fn run_replaces_the_notes_an_earlier_run_left() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--notes", "out/notes.jsonl", "main"])
         .current_dir(&*dir)
@@ -2052,7 +2096,7 @@ fn run_writes_back_what_a_failing_program_wrote() {
          sys.exit(3)\n",
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(&*dir)
@@ -2086,7 +2130,7 @@ fn run_does_not_write_back_what_a_restage_wrote_into_its_tree() {
          while not os.path.exists('go') and time.time() < deadline:\n    \
          time.sleep(0.05)\n",
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_by"))
+    let mut child = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(&*dir)
@@ -2104,7 +2148,7 @@ fn run_does_not_write_back_what_a_restage_wrote_into_its_tree() {
     let helper = dir.join("app").join("helper.py");
     fs::write(&helper, "VALUE = 'edited'\n").unwrap();
     fs::write(dir.join("app").join("store.by"), "VALUE = 'edited'\n").unwrap();
-    let restage = Command::new(env!("CARGO_BIN_EXE_by"))
+    let restage = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("restage")
         .arg(&tree)
@@ -2175,7 +2219,7 @@ fn run_compiled_does_not_write_back_the_extensions_it_built() {
     fs::create_dir_all(&*dir).unwrap();
     project_writing_into_its_package(&dir, "import app.store\n\nprint(app.store.VALUE)\n");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--compiled", "--python"])
         .arg(&python)
@@ -2503,7 +2547,7 @@ fn run_in_build_writes_back_to_the_project_root_what_the_program_wrote_at_the_tr
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--in-build", "main"])
         .current_dir(&*dir)
@@ -2658,7 +2702,7 @@ fn run_exits_as_the_program_did_when_a_file_is_not_written_back() {
          sys.exit(3)\n",
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(&*dir)
@@ -2679,7 +2723,7 @@ fn run_refuses_a_path_naming_no_file_before_checking() {
     fs::write(dir.path().join("main.by"), "count: int = 'one'\n").unwrap();
     let cwd = dunce::canonicalize(dir.path()).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "tools/nothere.py"])
         .current_dir(&cwd)
@@ -2720,7 +2764,7 @@ fn run_refuses_a_script_it_cannot_read_as_python_does() {
         return;
     }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "tools/locked.py"])
         .current_dir(&cwd)
@@ -2756,7 +2800,7 @@ fn run_refuses_a_script_named_without_a_separator_it_cannot_read_as_python_does(
         return;
     }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "locked.py"])
         .current_dir(&cwd)
@@ -2817,13 +2861,7 @@ fn run_reports_a_scripts_uncaught_exception_as_python_does() {
 
     for mode in ["chain", "recurse", "unprintable"] {
         let by = ran(
-            Command::new(env!("CARGO_BIN_EXE_by")).args([
-                "run",
-                "--python",
-                &python,
-                "tools/exc.py",
-                mode,
-            ]),
+            by_command().args(["run", "--python", &python, "tools/exc.py", mode]),
             &dir,
         );
         let python = ran(Command::new(&python).args(["tools/exc.py", mode]), &dir);
@@ -2855,10 +2893,7 @@ fn run_gives_a_script_what_python_gives_one() {
     std::os::unix::fs::symlink("tools/show.py", dir.join("linked.py")).unwrap();
 
     for typed in ["tools/show.py", "./tools/../tools/show.py", "linked.py"] {
-        let by = ran(
-            Command::new(env!("CARGO_BIN_EXE_by")).args(["run", "--python", &python, typed]),
-            &dir,
-        );
+        let by = ran(by_command().args(["run", "--python", &python, typed]), &dir);
         let python = ran(Command::new(&python).arg(typed), &dir);
         assert_eq!((by.0, &by.1), (python.0, &python.1), "{typed}\n{}", by.2);
     }
@@ -2888,7 +2923,7 @@ fn run_in_build_keeps_the_tree_for_a_file_staging_left_out_of_it() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--in-build", "main"])
         .current_dir(&*dir)
@@ -2942,17 +2977,11 @@ fn run_in_build_gives_a_script_its_path_in_the_tree_as_argv0() {
     let tools = dir.path().join("tools");
 
     // python writes its output in text mode, which ends a line with `\r\n` on windows
-    let (code, stdout, stderr) = ran(
-        Command::new(env!("CARGO_BIN_EXE_by")).args(["run", "show.py"]),
-        &tools,
-    );
+    let (code, stdout, stderr) = ran(by_command().args(["run", "show.py"]), &tools);
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(stdout.replace("\r\n", "\n"), "show.py\nTrue\n", "{stderr}");
 
-    let (code, stdout, stderr) = ran(
-        Command::new(env!("CARGO_BIN_EXE_by")).args(["run", "--in-build", "show.py"]),
-        &tools,
-    );
+    let (code, stdout, stderr) = ran(by_command().args(["run", "--in-build", "show.py"]), &tools);
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(
         stdout.replace("\r\n", "\n"),
@@ -3075,7 +3104,7 @@ fn run_coverage_reports_by_lines_and_project_files() {
     project_with_partly_covered_modules(dir.path());
     let project = dunce::canonicalize(dir.path()).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args([
             "run",
@@ -3174,7 +3203,7 @@ fn run_coverage_does_not_count_a_synthesized_class_as_its_types_line() {
 /// The report of a `by run --coverage main` of `dir` with `python`, which can
 /// import coverage.py, after checking the run succeeded and printed `stdout`.
 fn coverage_report(dir: &Path, python: &str, stdout: &str) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args([
             "run",
@@ -3282,7 +3311,7 @@ fn run_coverage_reports_a_by_module_that_never_ran() {
         "coverage.py has no core to test on {python}"
     );
     for core in &cores {
-        let output = Command::new(env!("CARGO_BIN_EXE_by"))
+        let output = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .env("COVERAGE_CORE", core)
             .args([
@@ -3345,7 +3374,7 @@ fn run_coverage_in_build_applies_the_configuration_to_project_files() {
     .unwrap();
     let project = dunce::canonicalize(dir.path()).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--python", &python, "--in-build", "--coverage"])
         .arg(project.join("report.lcov"))
@@ -3389,7 +3418,7 @@ fn run_names_a_hand_written_module_s_project_file_in_a_traceback() {
     let project = dunce::canonicalize(dir.path()).unwrap();
     let helper = project.join("helper.py");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -3499,7 +3528,7 @@ fn run_coverage_maps_a_module_a_test_runner_compiled() {
     let project = dunce::canonicalize(dir.path()).unwrap();
     let report = project.join("report.lcov");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
         .args(["--python", &python, "--in-build", "--coverage"])
@@ -3607,7 +3636,7 @@ fn run_profile_names_functions_by_their_project_files() {
     let project = dunce::canonicalize(dir.path()).unwrap();
     let file = |relative: &str| project_file(&project, relative).display().to_string();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args([
             "run",
@@ -3700,7 +3729,7 @@ fn run_profile_names_the_runtime_s_helpers_by_the_runtime() {
     let project = dunce::canonicalize(dir.path()).unwrap();
     let main = project.join("main.by").display().to_string();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--python", &python, "--profile", "run.pstat", "main"])
         .current_dir(dir.path())
@@ -3818,7 +3847,7 @@ fn run_profile_leaves_out_by_s_own_machinery() {
     .unwrap();
     let project = dunce::canonicalize(dir.path()).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--python", &python, "--profile", "run.pstat", "main"])
         .current_dir(dir.path())
@@ -3874,7 +3903,7 @@ fn run_profile_maps_a_module_a_test_runner_compiled() {
     let project = dunce::canonicalize(dir.path()).unwrap();
     let snapshot = project.join("tests.pstat");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
         .args(["--python", &python, "--in-build", "--profile"])
@@ -3916,7 +3945,7 @@ fn run_profile_maps_a_module_a_test_runner_compiled() {
 /// input, which is not a terminal: no prompts are written
 fn repl_session(dir: &Path, input: &str, extra: &[&str]) -> (Option<i32>, String, String) {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_by"))
+    let mut child = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env("NO_COLOR", "1")
         .args(["repl", "--python", &python])
@@ -4308,7 +4337,7 @@ fn repl_exits_with_the_signal_that_ended_its_interpreter() {
 fn repl_passes_a_sigterm_on_to_its_interpreter() {
     let dir = tempfile::tempdir().expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    let mut by = Command::new(env!("CARGO_BIN_EXE_by"))
+    let mut by = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env("NO_COLOR", "1")
         .args(["repl", "--python", &python])
@@ -4375,7 +4404,7 @@ impl EditorSession {
         let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port to listen on");
         let port = listener.local_addr().expect("the port").port().to_string();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_by"))
+        let mut child = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .env(EnvVars::BY_REPL_EVENTS_TOKEN, "the editor's token")
             .env("NO_COLOR", "1")
@@ -4618,7 +4647,7 @@ fn pytest_project(dir: &Path) -> Option<String> {
 
 /// `by run --in-build pytest` in `dir`, with `env` set, answering its standard output
 fn run_pytest(dir: &Path, python: &str, env: &[(&str, &str)]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .envs(env.iter().copied())
         .arg("run")
@@ -4892,7 +4921,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -4921,7 +4950,7 @@ fn run_enters_a_package_through_its_main_module() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "app"])
         .current_dir(dir.path())
@@ -4937,7 +4966,7 @@ fn run_enters_a_package_through_its_main_module() {
 
 /// what `by run ARGS` in `cwd` printed, and whether it succeeded
 fn run_in(cwd: &Path, args: &[&str]) -> (bool, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
         .args(args)
@@ -5137,7 +5166,7 @@ fn run_still_rewrites_traceback_frames_to_by_lines() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -5188,7 +5217,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -5253,7 +5282,7 @@ main()
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -5306,7 +5335,7 @@ fn run_reports_the_call_of_main_at_the_line_main_is_defined_on() {
     .unwrap();
     let main = dunce::canonicalize(dir.path()).unwrap().join("main.by");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--python", &python, "--profile", "run.pstat", "main"])
         .current_dir(dir.path())
@@ -5339,7 +5368,7 @@ fn run_checks_a_deeply_nested_expression() {
     let terms = vec!["1"; 2000].join(" + ");
     fs::write(dir.path().join("main.by"), format!("print({terms})\n")).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -5373,7 +5402,7 @@ fn run_compiles_a_deeply_nested_expression_on_each_interpreter() {
                 .is_ok_and(|status| status.success())
         });
     for python in interpreters {
-        let output = Command::new(env!("CARGO_BIN_EXE_by"))
+        let output = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .args(["run", "--python", python, "main"])
             .current_dir(dir.path())
@@ -5406,7 +5435,7 @@ fn run_names_the_by_line_of_a_compile_time_warning() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         // an invalid escape is a `DeprecationWarning` before 3.12, hidden by default
         .env("PYTHONWARNINGS", "always")
@@ -5446,7 +5475,7 @@ fn run_names_the_by_line_of_a_compile_time_warning_made_an_error() {
     .unwrap();
 
     for (module, by_file) in [("main", "main.by"), ("importer", "bad.by")] {
-        let output = Command::new(env!("CARGO_BIN_EXE_by"))
+        let output = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             // an invalid escape is a `DeprecationWarning` before 3.12 and a
             // `SyntaxWarning` from it, and an error under this filter on both
@@ -5483,7 +5512,7 @@ fn run_force_unwrap_yields_inner_value() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = Some(5)\nprint(x! + 1)\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -5509,7 +5538,7 @@ fn run_invokes_top_level_main() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -5534,7 +5563,7 @@ fn run_invokes_async_main_via_asyncio() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -5559,7 +5588,7 @@ fn run_uses_the_configured_entry_point() {
     fs::write(dir.path().join("ty.toml"), "[run]\nmain = \"app\"\n").unwrap();
     fs::write(dir.path().join("app.by"), "print('ran the entry point')\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
         .current_dir(dir.path())
@@ -5589,7 +5618,7 @@ fn run_reads_the_entry_point_from_pyproject() {
     fs::write(dir.path().join("pkg/__init__.by"), "").unwrap();
     fs::write(dir.path().join("pkg/cli.by"), "print('ran pkg.cli')\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
         .current_dir(dir.path())
@@ -5617,7 +5646,7 @@ fn run_reads_the_entry_point_from_basedpython_toml() {
     .unwrap();
     fs::write(dir.path().join("app.by"), "print('ran the entry point')\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
         .current_dir(dir.path())
@@ -5647,7 +5676,7 @@ fn run_reads_the_entry_point_from_the_basedpython_section() {
     fs::write(dir.path().join("pkg/__init__.by"), "").unwrap();
     fs::write(dir.path().join("pkg/cli.by"), "print('ran pkg.cli')\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
         .current_dir(dir.path())
@@ -5672,7 +5701,7 @@ fn run_prefers_an_explicit_module_over_the_configured_entry_point() {
     fs::write(dir.path().join("app.by"), "print('configured')\n").unwrap();
     fs::write(dir.path().join("other.by"), "print('explicit')\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "other"])
         .current_dir(dir.path())
@@ -5699,7 +5728,7 @@ fn run_forwards_arguments_to_the_named_entry_point() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "app", "--name", "asdf"])
         .current_dir(dir.path())
@@ -5719,7 +5748,7 @@ fn run_without_a_module_or_entry_point_reports_both_ways_out() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print('unreached')\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
         .current_dir(dir.path())
@@ -5741,7 +5770,7 @@ fn run_main_with_args(source: &str, args: &[&str]) -> (String, String, i32) {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), source).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .args(args)
@@ -5949,7 +5978,7 @@ fn run_main_stamped(source: &str, stamps: &[&str]) -> (String, String, i32) {
     fs::write(dir.path().join("main.by"), source).unwrap();
     fs::write(dir.path().join("basedpython.toml"), OPT_IN_TO_STAMPS).unwrap();
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_by"));
+    let mut command = by_command();
     command.env(EnvVars::BY_NO_PROJECT_SERVER, "1");
     command.arg("run");
     for stamp in stamps {
@@ -6111,7 +6140,7 @@ def main():
     .unwrap();
     fs::write(dir.path().join("basedpython.toml"), OPT_IN_TO_STAMPS).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--compiled", "--python"])
         .arg(&python)
@@ -6182,7 +6211,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--compiled", "--python"])
         .arg(&python)
@@ -6246,7 +6275,7 @@ def doubled() -> object:
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env(EnvVars::PYTHON, &python)
         .args(["compile", "limits.by"])
@@ -6424,7 +6453,7 @@ Grid()[(1, 2)]
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -6454,7 +6483,7 @@ print(A.__sealed_members__ == (B, C))
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -6525,7 +6554,7 @@ print(names(shapes.Shape))
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -6571,7 +6600,7 @@ print(f(B()), f(C()))
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -6610,7 +6639,7 @@ print(sealed.__sealed_members__ == members, Outer.X.__sealed_members__ == (Outer
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -6644,7 +6673,7 @@ print(shout(\"moon\", greeting=\"good night\"))
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -6686,7 +6715,7 @@ print(\"quiet\".shouty)
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -6748,7 +6777,7 @@ print(b not in w)
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -6795,7 +6824,7 @@ print(Widget().kind)
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -6832,7 +6861,7 @@ extension str:
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -6867,7 +6896,7 @@ print(Holder.value)
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -6905,7 +6934,7 @@ print(xs.second())
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -6989,7 +7018,7 @@ print(Color.Green.name)
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -7028,7 +7057,7 @@ main()
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -7105,7 +7134,7 @@ except RuntimeError:
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -7180,7 +7209,7 @@ except ExceptionGroup:
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--python", &python, "main"])
         .current_dir(dir.path())
@@ -7227,7 +7256,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -7312,7 +7341,7 @@ boom()
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--python", &python, "main"])
         .current_dir(dir.path())
@@ -7361,7 +7390,7 @@ except KeyError:
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -7434,7 +7463,7 @@ print('verified', checked)
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -7486,7 +7515,7 @@ boom()
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -7552,7 +7581,7 @@ print(last_frame())
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -7593,7 +7622,7 @@ fn build_skips_a_source_it_cannot_read() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--min-version", "3.12"])
         .current_dir(dir.path())
@@ -7705,7 +7734,7 @@ fn a_refused_transpile_is_not_reported_as_a_syntax_error() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("transpile")
         .arg(&by_path)
@@ -7736,7 +7765,7 @@ fn transpile_renders_parse_error_with_location() {
     let by_path = dir.path().join("broken.by");
     fs::write(&by_path, "a b\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("transpile")
         .arg(&by_path)
@@ -7811,7 +7840,7 @@ fn transpile_malformed_inputs_never_panic() {
         "match",
     ];
     for src in inputs {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_by"))
+        let mut child = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .arg("transpile")
             .stdin(Stdio::piped())
@@ -7846,7 +7875,7 @@ fn run_renders_parse_error_and_aborts() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "a b\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -7874,7 +7903,7 @@ fn build_renders_parse_error_and_aborts() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("bad.by"), "a b\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -7901,7 +7930,7 @@ fn build_prints_its_diagnostics_in_the_format_asked_for() {
     fs::create_dir_all(&*dir).unwrap();
     fs::write(dir.join("main.by"), "x: int = \"nope\"\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--output-format", "github"])
         .current_dir(&*dir)
@@ -7936,7 +7965,7 @@ fn build_reads_the_output_format_from_the_environment() {
     fs::create_dir_all(&*dir).unwrap();
     fs::write(dir.join("main.by"), "x: int = \"nope\"\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env(EnvVars::TY_OUTPUT_FORMAT, "concise")
         .arg("build")
@@ -7964,7 +7993,7 @@ fn run_refuses_to_execute_on_check_errors() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -8005,7 +8034,7 @@ fn run_min_version_newer_than_interpreter_errors() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--min-version", "3.99", "main"])
         .env("PYTHON", python)
@@ -8041,7 +8070,7 @@ fn run_honors_explicit_min_version() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print('versioned')\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--min-version", "3.9", "main"])
         .env("PYTHON", python)
@@ -8067,7 +8096,7 @@ fn build_skips_hidden_directories() {
     fs::create_dir_all(&hidden).unwrap();
     fs::write(hidden.join("junk.by"), "a b\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -8107,7 +8136,7 @@ fn build_writes_what_the_project_exports_into_its_marker() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -8141,7 +8170,7 @@ fn build_writes_its_lowering_into_its_marker() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -8165,7 +8194,7 @@ fn build_writes_a_marker_for_a_project_that_exports_nothing() {
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("__init__.by"), "").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -8197,7 +8226,7 @@ fn build_mirrors_the_module_tree_not_the_directory_tree() {
     fs::write(package.join("__init__.by"), "").unwrap();
     fs::write(package.join("main.by"), "print(\"src layout\")\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -8225,7 +8254,7 @@ fn build_writes_a_sourcemap_beside_the_generated_python() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print(\"built\")\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -8281,7 +8310,7 @@ fn sourcemap_table_for(source: &str) -> (Vec<Option<u32>>, String) {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), source).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -8339,7 +8368,7 @@ fn an_empty_module_maps_to_a_table_of_no_lines_and_runs() {
         "import empty\n\ndef boom() -> None:\n    raise ValueError(\"bang\")\n\nboom()\n",
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -8426,7 +8455,7 @@ fn run_resolves_a_src_layout_entry_point() {
     fs::write(package.join("__init__.by"), "").unwrap();
     fs::write(package.join("main.by"), "print(\"src layout\")\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
         .current_dir(dir.path())
@@ -8455,7 +8484,7 @@ fn build_targets_the_configured_python_version() {
     .unwrap();
     fs::write(dir.path().join("main.by"), "type X = int\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -8481,7 +8510,7 @@ fn build_emits_every_file_it_can_past_a_broken_one() {
     fs::write(dir.path().join("good.by"), "print(1)\n").unwrap();
     fs::write(dir.path().join("broken.by"), "x = (\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -8521,7 +8550,7 @@ fn transpile_failures_are_reported_in_source_order() {
     fs::write(dir.path().join("b.by"), refused).unwrap();
     fs::write(dir.path().join("main.by"), "print('main ran')\n").unwrap();
     let by = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_by"))
+        by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .args(args)
             .current_dir(dir.path())
@@ -8572,7 +8601,7 @@ fn build_honours_src_exclude() {
     fs::create_dir_all(&negative).unwrap();
     fs::write(negative.join("bad.by"), "def f(:\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -8597,7 +8626,7 @@ fn transpile_proceeds_past_non_syntax_errors() {
     let by_path = dir.path().join("typed.by");
     fs::write(&by_path, "x: int = \"string\"\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("transpile")
         .arg(&by_path)
@@ -8637,7 +8666,7 @@ fn transpile_directory_reverses_in_place() {
     fs::create_dir_all(root.join(".venv")).unwrap();
     fs::write(root.join(".venv/dep.py"), "x = 1\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("transpile")
         .arg("--reverse")
@@ -8675,7 +8704,7 @@ fn transpile_directory_round_trips_through_build() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(root)
@@ -8762,7 +8791,7 @@ fn a_project_is_checked_at_the_version_it_is_transpiled_for() {
     )
     .unwrap();
 
-    let file = Command::new(env!("CARGO_BIN_EXE_by"))
+    let file = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .current_dir(dir.path())
         .args(["transpile", "--min-version", "3.12", "main.by"])
@@ -8779,7 +8808,7 @@ fn a_project_is_checked_at_the_version_it_is_transpiled_for() {
         String::from_utf8_lossy(&file.stdout)
     );
 
-    let tree = Command::new(env!("CARGO_BIN_EXE_by"))
+    let tree = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .current_dir(dir.path())
         .args(["transpile", "--min-version", "3.12", "."])
@@ -8877,7 +8906,7 @@ a.f()
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .env("PYTHON", &python)
@@ -8951,7 +8980,7 @@ def main():
     )
     .unwrap();
 
-    let check = Command::new(env!("CARGO_BIN_EXE_by"))
+    let check = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["check"])
         .current_dir(dir.path())
@@ -8963,7 +8992,7 @@ def main():
         String::from_utf8_lossy(&check.stdout)
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .env("PYTHON", &python)
@@ -9014,7 +9043,7 @@ A[int]().f()
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--min-version", "3.11", "main"])
         .env("PYTHON", &python)
@@ -9088,7 +9117,7 @@ fn declared_reified_generic_runs() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .env("PYTHON", python)
@@ -9130,7 +9159,7 @@ fn reified_generic_infers_specialization_from_arguments() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .env("PYTHON", python)
@@ -9175,7 +9204,7 @@ print(Attribute().m())
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .env("PYTHON", python)
@@ -9221,7 +9250,7 @@ print(Field(1.5).has(\"a\"))
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .env("PYTHON", python)
@@ -9282,7 +9311,7 @@ print(C[int]().read())
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .env("PYTHON", python)
@@ -9356,7 +9385,7 @@ Box().kind[float]()
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .env("PYTHON", python)
@@ -9444,7 +9473,7 @@ print(sorted(s))
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .env("PYTHON", python)
@@ -9523,7 +9552,7 @@ x(A(True))
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -9597,7 +9626,7 @@ print(h(A(\"x\")))
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .env("PYTHON", python)
@@ -9665,7 +9694,7 @@ con(Con[object]())
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .env("PYTHON", python)
@@ -9773,7 +9802,7 @@ print(object() is Sequence[int])
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .env("PYTHON", &python)
@@ -9821,7 +9850,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main", "--runtime-raises-checks"])
         .current_dir(dir.path())
@@ -9874,7 +9903,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main", "--runtime-raises-checks"])
         .env("PYTHON", &python)
@@ -9927,7 +9956,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main", "--runtime-raises-checks"])
         .env("PYTHON", &python)
@@ -9982,7 +10011,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args([
             "run",
@@ -10043,7 +10072,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main", "--runtime-raises-checks"])
         .env("PYTHON", &python)
@@ -10095,7 +10124,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main", "--runtime-raises-checks"])
         .env("PYTHON", &python)
@@ -10146,7 +10175,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main", "--runtime-raises-checks"])
         .env("PYTHON", &python)
@@ -10201,7 +10230,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main", "--runtime-raises-checks"])
         .env("PYTHON", &python)
@@ -10245,7 +10274,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main", "--runtime-raises-checks"])
         .env("PYTHON", &python)
@@ -10296,7 +10325,7 @@ def main():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main", "--runtime-raises-checks"])
         .current_dir(dir.path())
@@ -10342,7 +10371,7 @@ def main():
     fs::write(dir.path().join("main.by"), source).unwrap();
 
     let check = || {
-        Command::new(env!("CARGO_BIN_EXE_by"))
+        by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .arg("check")
             .current_dir(dir.path())
@@ -10417,7 +10446,7 @@ fn a_lazy_from_import_resolves_a_submodule_and_refuses_a_missing_name_as_python_
     )
     .unwrap();
 
-    let transpiled = Command::new(env!("CARGO_BIN_EXE_by"))
+    let transpiled = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["transpile", "main.by"])
         .env("PYTHON", python)
@@ -10484,7 +10513,7 @@ fn build_carries_a_python_module_into_the_output() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -10512,7 +10541,7 @@ fn build_carries_data_files_into_the_output() {
     fs::write(package.join("py.typed"), "").unwrap();
     fs::write(package.join("template.html"), "<p>hi</p>\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -10539,7 +10568,7 @@ fn build_writes_a_stub_as_a_stub() {
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
     fs::write(dir.path().join("shapes.byi"), "def area() -> int: ...\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -10570,7 +10599,7 @@ fn build_writes_a_stub_as_declarations() {
         "import json\nfrom dataclasses import dataclass\n\ndef main(name: str) -> None: ...\n";
     fs::write(dir.path().join("shapes.byi"), stub).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -10594,7 +10623,7 @@ fn build_refuses_two_sources_that_are_one_module() {
     fs::write(dir.path().join("thing.by"), "x = 1\n").unwrap();
     fs::write(dir.path().join("thing.py"), "x = 2\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -10622,7 +10651,7 @@ fn build_deletes_output_the_project_no_longer_has() {
     fs::write(dir.path().join("removed.by"), "y = 2\n").unwrap();
 
     let build = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_by"))
+        let output = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .arg("build")
             .current_dir(dir.path())
@@ -10657,7 +10686,7 @@ fn build_leaves_output_it_never_wrote_alone() {
     fs::create_dir_all(dir.path().join("build")).unwrap();
     fs::write(dir.path().join("build/theirs.txt"), "hands off\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -10677,7 +10706,7 @@ fn build_writes_where_out_says() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--out", "elsewhere"])
         .current_dir(dir.path())
@@ -10697,7 +10726,7 @@ fn build_does_not_read_its_own_output() {
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
 
     for _ in 0..2 {
-        let output = Command::new(env!("CARGO_BIN_EXE_by"))
+        let output = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .args(["build", "--out", "elsewhere"])
             .current_dir(dir.path())
@@ -10727,7 +10756,7 @@ fn build_reports_what_it_read_and_what_it_produced() {
     fs::write(package.join("__init__.by"), "").unwrap();
     fs::write(package.join("helper.py"), "x = 1\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--print-manifest"])
         .current_dir(dir.path())
@@ -10798,7 +10827,7 @@ fn build_writes_the_initializer_of_a_package_without_one() {
     fs::create_dir_all(&tests).unwrap();
     fs::write(tests.join("test_it.by"), "def test_x(): pass\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--print-manifest"])
         .current_dir(dir.path())
@@ -10862,7 +10891,7 @@ fn build_writes_no_initializer_where_another_root_brings_one() {
         fs::write(path, text).unwrap();
     }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -10899,7 +10928,7 @@ fn build_does_not_ship_what_lives_outside_the_source_root() {
     fs::write(tests.join("__init__.py"), "").unwrap();
     fs::write(tests.join("test_it.py"), "def test_x(): pass\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--print-manifest"])
         .current_dir(dir.path())
@@ -10937,7 +10966,7 @@ fn build_marks_a_package_as_carrying_its_sources() {
     fs::write(package.join("__init__.by"), "").unwrap();
     fs::write(package.join("deep.by"), "x = 1\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -10971,7 +11000,7 @@ fn build_ships_python_only_when_the_project_says_so() {
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("__init__.by"), "").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -11009,7 +11038,7 @@ fn build_honours_the_configured_exclusions() {
     fs::write(dir.path().join("secrets.json"), "{}\n").unwrap();
     fs::write(dir.path().join("public.json"), "{}\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -11043,7 +11072,7 @@ fn build_carries_a_directory_a_negated_exclude_takes_back() {
     fs::write(generated.join("kept.by"), "x = 1\n").unwrap();
     fs::write(generated.join("kept.json"), "{}\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -11079,7 +11108,7 @@ fn build_ships_a_source_directory_that_is_itself_a_package() {
     fs::write(dir.path().join("src").join("__init__.py"), "").unwrap();
     fs::write(package.join("__init__.by"), "").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--print-manifest"])
         .current_dir(dir.path())
@@ -11121,7 +11150,7 @@ fn build_reports_what_lowering_needs_at_run_time() {
     .unwrap();
 
     let manifest = |extra: &[&str]| -> String {
-        let output = Command::new(env!("CARGO_BIN_EXE_by"))
+        let output = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .args(["build", "--print-manifest"])
             .args(extra)
@@ -11166,7 +11195,7 @@ fn building_wheels_without_a_frontend_says_what_is_missing() {
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("__init__.by"), "").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--wheels"])
         .current_dir(dir.path())
@@ -11221,7 +11250,7 @@ fn build_emitting(source: &str, settled: Option<&str>) -> String {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), source).unwrap();
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_by"));
+    let mut command = by_command();
     command.env(EnvVars::BY_NO_PROJECT_SERVER, "1");
     command
         .args(["build", "--out", "build"])
@@ -11314,7 +11343,7 @@ fn only_a_build_takes_its_lowering_from_the_environment() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), LOWERED_THREE_WAYS).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["transpile", "main.by"])
         .current_dir(dir.path())
@@ -11342,7 +11371,7 @@ fn building_wheels_refuses_a_soundness_spec_it_cannot_parse() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--wheels", "--soundness", "nonsense"])
         .current_dir(dir.path())
@@ -11394,7 +11423,7 @@ fn a_release_hands_each_build_the_stamps_and_the_lowering() {
     .unwrap();
     fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--wheels", "--soundness", "none"])
         .current_dir(dir.path())
@@ -11431,7 +11460,7 @@ fn building_wheels_refuses_a_single_target_version() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--wheels", "--min-version", "3.12"])
         .current_dir(dir.path())
@@ -11465,7 +11494,7 @@ fn run_imports_a_python_module_beside_the_transpiled_ones() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -11491,7 +11520,7 @@ fn run_reads_a_data_file_beside_the_program() {
     .unwrap();
     fs::write(dir.path().join("greeting.txt"), "read from disk\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -11534,7 +11563,7 @@ fn run_refuses_an_interpreter_older_than_the_project_targets() {
     .unwrap();
     fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -11666,7 +11695,7 @@ fn run_uses_the_environment_the_project_configures() {
     .unwrap();
     fs::write(dir.path().join("main.by"), REPORTS_ITS_INTERPRETER).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -11706,7 +11735,7 @@ fn run_from_a_subdirectory_is_still_the_project() {
     let elsewhere = dir.path().join("tools");
     fs::create_dir_all(&elsewhere).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
         .current_dir(&elsewhere)
@@ -11756,7 +11785,7 @@ fn run_starts_the_program_through_a_launcher_with_the_interpreter_it_discovered(
     .unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
         .arg("--launcher")
@@ -11818,7 +11847,7 @@ fn build_from_a_subdirectory_builds_the_project() {
     let elsewhere = dir.path().join("tools");
     fs::create_dir_all(&elsewhere).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(&elsewhere)
@@ -11857,7 +11886,7 @@ fn an_explicit_output_directory_is_relative_to_where_the_build_runs() {
     let elsewhere = dir.path().join("tools");
     fs::create_dir_all(&elsewhere).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--out", "here"])
         .current_dir(&elsewhere)
@@ -11897,7 +11926,7 @@ fn run_prefers_the_project_environment_to_the_python_variable() {
     .unwrap();
     fs::write(dir.path().join("main.by"), REPORTS_ITS_INTERPRETER).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -11935,7 +11964,7 @@ fn run_falls_back_to_the_python_variable() {
     .unwrap();
     fs::write(project.join("main.by"), REPORTS_ITS_INTERPRETER).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(&project)
@@ -11959,7 +11988,7 @@ fn run_finds_a_bare_python_name_on_path() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--python", "python3", "main"])
         .current_dir(dir.path())
@@ -11982,7 +12011,7 @@ fn run_reports_a_relative_python_that_is_not_one() {
     fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
     fs::create_dir(dir.path().join("empty")).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--python", "empty", "main"])
         .current_dir(dir.path())
@@ -12012,7 +12041,7 @@ fn run_refuses_a_configured_environment_that_is_not_one() {
     .unwrap();
     fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -12036,7 +12065,7 @@ fn run_refuses_a_project_file_that_collides_with_its_shim() {
     fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
     fs::write(dir.path().join("_by_runner.py"), "x = 1\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -12060,7 +12089,7 @@ fn build_does_not_carry_a_compilers_output_directory() {
     fs::create_dir_all(&artifacts).unwrap();
     fs::write(artifacts.join("blob"), "an enormous binary").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .current_dir(dir.path())
@@ -12081,7 +12110,7 @@ fn build_does_not_carry_a_compilers_output_directory() {
 /// `git` in `dir`, with none of the configuration of the machine it runs on: a user's
 /// `merge.conflictStyle` would change what a merge writes
 fn git_in(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new("git")
+    without_user_configuration(&mut Command::new("git"))
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -12119,10 +12148,7 @@ fn merged_with_the_driver_configured(
     git(&["config", "user.email", "test@example.com"]);
     git(&["config", "user.name", "test"]);
     git(&["config", "merge.by.name", "by merge driver"]);
-    let driver = format!(
-        "'{}' merge-driver %O %A %B %L %P %S %X %Y",
-        env!("CARGO_BIN_EXE_by")
-    );
+    let driver = format!("'{}' merge-driver %O %A %B %L %P %S %X %Y", by_executable());
     git(&["config", "merge.by.driver", &driver]);
     for (key, value) in config {
         git(&["config", key, value]);
@@ -12327,7 +12353,7 @@ fn init_writes_a_project_that_builds_and_runs() {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let (major, minor) = interpreter_version(Path::new(&python));
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args([
             "init",
@@ -12349,7 +12375,7 @@ fn init_writes_a_project_that_builds_and_runs() {
     // a directory holding a module is a package without one
     assert!(!project.join("src/demo/__init__.by").exists());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env_remove("VIRTUAL_ENV")
         .env_remove("CONDA_PREFIX")
@@ -12389,7 +12415,7 @@ fn fake_uv(script: &str) -> (tempfile::TempDir, std::ffi::OsString) {
 /// `by init` with `uv` found on `path`, in `dir`, outside any environment
 #[cfg(unix)]
 fn init_with_path(dir: &Path, path: &std::ffi::OsStr, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_by"))
+    by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -12543,7 +12569,7 @@ fn init_refuses_to_write_over_a_project() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("init")
         .current_dir(dir.path())
@@ -12563,7 +12589,7 @@ fn init_refuses_to_write_over_a_project() {
 
 /// `by init --git-merge` in `dir`, with none of the configuration of the machine it runs on
 fn init_git_merge(dir: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_by"))
+    by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -12606,7 +12632,7 @@ fn init_sets_up_git_merges_of_a_project_already_there() {
     assert!(
         driver.starts_with(&format!(
             "'{}' merge-driver %O %A %B %L %P %S %X %Y; ",
-            env!("CARGO_BIN_EXE_by")
+            by_executable()
         )),
         "{driver}"
     );
@@ -12677,7 +12703,7 @@ fn a_driver_whose_by_does_not_merge_falls_back_to_git_and_is_set_up_again() {
     )
     .unwrap();
     assert!(init_git_merge(dir.path()).status.success());
-    let by = env!("CARGO_BIN_EXE_by");
+    let by = by_executable();
     let driver = git(&["config", "--get", "merge.by.driver"]);
 
     for (gone, version_without_it) in [
@@ -12818,7 +12844,7 @@ fn init_refuses_to_set_up_git_merges_with_a_git_older_than_2_44() {
     ))
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -12846,9 +12872,9 @@ fn init_names_a_by_run_by_a_relative_path_absolutely() {
     let output = git_in(&project, &["init", "-q", "-b", "main"]);
     assert!(output.status.success(), "{output:?}");
     fs::create_dir(dir.path().join("bin")).unwrap();
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_by"), dir.path().join("bin/by")).unwrap();
+    std::os::unix::fs::symlink(by_executable(), dir.path().join("bin/by")).unwrap();
 
-    let output = Command::new("bin/by")
+    let output = without_user_configuration(&mut Command::new("bin/by"))
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -12916,7 +12942,7 @@ fn runtime_project(name: &str) -> Scratch {
 }
 
 fn build_in(dir: &Path) {
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .arg("build")
         .current_dir(dir)
         .output()
@@ -13023,7 +13049,7 @@ fn by_run_runs_a_package_that_imports_relatively() {
         return;
     };
     let dir = runtime_project("shared_runtime_run");
-    let ran = Command::new(env!("CARGO_BIN_EXE_by"))
+    let ran = by_command()
         .args(["run", "app.main"])
         .env("PYTHON", &python)
         .current_dir(&dir)
@@ -13074,7 +13100,7 @@ fn a_protocol_extends_a_protocol_of_another_package() {
          def main():\n    print(Box() is Sized, Box() is Both)\n",
     )
     .unwrap();
-    let ran = Command::new(env!("CARGO_BIN_EXE_by"))
+    let ran = by_command()
         .args(["run", "app.main"])
         .env("PYTHON", &python)
         .current_dir(&dir)
@@ -13160,7 +13186,7 @@ fn transpiling_a_directory_in_place_writes_no_runtime_file() {
         return;
     };
     let dir = runtime_project("shared_runtime_in_place");
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .args(["transpile", "src"])
         .current_dir(&dir)
         .output()
@@ -13195,7 +13221,7 @@ fn transpiling_a_directory_in_place_writes_the_initializer_of_a_package_without_
     fs::create_dir_all(&inner).unwrap();
     fs::write(inner.join("a.by"), "x = 1\n").unwrap();
 
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["transpile", "src"])
         .current_dir(dir.path())
@@ -13233,7 +13259,7 @@ fn a_restaged_module_finds_a_helper_the_build_never_used() {
         "from . import one\n\n\ndef check(x: object) -> str | None:\n    return x cast? str\n\n\ndef main():\n    print(one.dumps({}), check(1))\n",
     )
     .unwrap();
-    let restaged = Command::new(env!("CARGO_BIN_EXE_by"))
+    let restaged = by_command()
         .args(["restage", "build", "src/app/main.by"])
         .current_dir(&dir)
         .output()
@@ -13248,7 +13274,7 @@ fn a_restaged_module_finds_a_helper_the_build_never_used() {
 
 /// `by check` in `dir`, as the path, relative to `dir`, of each diagnostic it reports
 fn checked_paths(dir: &Path, extra: &[&str]) -> Vec<String> {
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["check", "--output-format", "concise"])
         .args(extra)
@@ -13289,7 +13315,7 @@ fn project_with_an_error_in_each_module(name: &str) -> Scratch {
 /// the build reports the project's type errors and exits non-zero for them, and writes the tree
 /// all the same, which is the tree these tests are about
 fn build_into(dir: &Path, out: &str, args: &[&str]) {
-    let build = Command::new(env!("CARGO_BIN_EXE_by"))
+    let build = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
         .args(args)
@@ -13382,7 +13408,7 @@ fn run_through_a_launcher_reading_the_map(files: &[(&str, &str)]) -> (String, St
     .unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "--launcher"])
         .arg(&launcher)
@@ -13500,7 +13526,7 @@ fn receive_lsp(stdout: &mut BufReader<std::process::ChildStdout>) -> serde_json:
 #[test]
 fn the_server_describes_by_s_own_command_line() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_by"))
+    let mut child = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("server")
         .current_dir(dir.path())
@@ -13646,7 +13672,7 @@ elif sys.argv[1:] == ['test', 'app']:
     )
     .unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_by"))
+    let mut child = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("server")
         .current_dir(&*dir)
@@ -13845,7 +13871,7 @@ for position in sorted(calls(build.__code__), key=str):
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -13930,7 +13956,7 @@ def locate():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -13998,7 +14024,7 @@ def locate():
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -14036,7 +14062,7 @@ fn a_forwarding_function_of_another_file_is_called_through_the_helper() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["transpile", "main.by"])
         .current_dir(dir.path())
@@ -14092,7 +14118,7 @@ fn a_sealed_class_closes_over_the_source_of_the_project() {
     .unwrap();
 
     let by = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_by"))
+        let output = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .args(args)
             .current_dir(dir.path())
@@ -14146,7 +14172,7 @@ fn run_keeps_the_by_line_a_class_records_for_inspect() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -14213,7 +14239,7 @@ fn run_reads_a_subscript_of_another_module_as_what_it_is() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -14250,7 +14276,7 @@ fn run_keeps_the_name_of_a_helper_the_program_binds_its_own() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -14327,7 +14353,7 @@ fn run_reads_a_type_argument_holding_a_class_of_another_module_for_what_its_defa
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -14385,7 +14411,7 @@ fn run_reads_a_class_of_another_module_past_the_names_this_one_binds() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -14471,7 +14497,7 @@ fn run_tests_in_place_as_a_type_argument_tests_what_another_module_holds() {
     }
     fs::write(dir.path().join("main.by"), main).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -14513,7 +14539,7 @@ fn run_refuses_a_test_of_a_name_bound_only_for_a_checker() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -14559,7 +14585,7 @@ fn the_file_of_helpers_holds_what_every_module_reads_of_a_stub() {
         ),
     )
     .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--out", "out"])
         .current_dir(&dir)
@@ -14619,7 +14645,7 @@ fn a_module_holding_its_own_helpers_holds_what_the_program_reads_if_it_tests() {
         ),
     )
     .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_by"))
+    let result = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["build", "--out", "out"])
         .current_dir(&dir)
@@ -14687,7 +14713,7 @@ fn a_module_a_stub_describes_can_not_upset_a_test() {
         ),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -14728,7 +14754,7 @@ fn run_records_the_type_argument_of_a_class_a_stub_outside_the_standard_library_
         ),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main"])
         .current_dir(dir.path())
@@ -14742,7 +14768,7 @@ fn run_records_the_type_argument_of_a_class_a_stub_outside_the_standard_library_
             .collect::<Vec<_>>(),
         ["True False", "deque([1])"]
     );
-    let transpiled = Command::new(env!("CARGO_BIN_EXE_by"))
+    let transpiled = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["transpile", "main.by"])
         .current_dir(dir.path())

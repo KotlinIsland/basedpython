@@ -1,9 +1,13 @@
-use insta_cmd::{assert_cmd_snapshot, get_cargo_bin};
+use insta_cmd::assert_cmd_snapshot;
 use std::process::Command;
 
+use crate::common::{by_command, without_user_configuration};
+
 fn ty_cmd() -> Command {
-    let mut cmd = Command::new(get_cargo_bin("by"));
+    let mut cmd = by_command();
+    // which takes the directory `by_command` names away with the rest
     cmd.env_clear();
+    without_user_configuration(&mut cmd);
     cmd
 }
 
