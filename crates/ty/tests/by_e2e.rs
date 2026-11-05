@@ -623,6 +623,62 @@ fn compile_checks_the_files_it_was_given_as_check_does() {
     );
 }
 
+#[test]
+fn compile_reports_each_diagnostic_once() {
+    // a `.by` source is checked by the transpile that writes the tree, as `by build` checks
+    // it, and the compile reports what that check found rather than checking a named one a
+    // second time. a `.py` source is not transpiled, so its check is the compile's own
+    let dir = Scratch::new("by_cli_compile_reports_once");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.by"), "x: int = \"in main\"\n").unwrap();
+    std::fs::write(dir.join("lib.py"), "y: int = \"in lib\"\n").unwrap();
+
+    let by = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_by"))
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+    let checked = String::from_utf8_lossy(&by(&["check", "main.by"]).stdout).into_owned();
+    assert!(
+        checked.contains("in main") && checked.contains("Found 1 diagnostic\n"),
+        "the check reports the assignment:\n{checked}"
+    );
+    let built = String::from_utf8_lossy(&by(&["build"]).stderr).into_owned();
+    assert!(
+        built.contains(&checked),
+        "`by build` reports what `by check main.by` reports\ncheck:\n{checked}\nbuild:\n{built}"
+    );
+
+    let compiled = by(&["compile", "main.by", "--emit-c-only"]);
+    if refused_for_python_version(&compiled) {
+        return;
+    }
+    let reported = String::from_utf8_lossy(&compiled.stderr);
+    assert!(
+        reported.contains(&checked) && reported.matches("--> main.by").count() == 1,
+        "`by compile main.by` reports what `by check main.by` reports, once\n\
+         check:\n{checked}\ncompile:\n{reported}"
+    );
+
+    let compiled = by(&["compile", "--emit-c-only"]);
+    let reported = String::from_utf8_lossy(&compiled.stderr);
+    assert!(
+        reported.matches("--> main.by").count() == 1
+            && reported.matches("--> lib.py").count() == 1
+            && reported.matches("Found ").count() == 1
+            && reported.contains("Found 2 diagnostics\n"),
+        "`by compile` reports each source's diagnostic once, under one count\n{reported}"
+    );
+}
+
 /// write a project of package members under `dir`, each answering with its own
 /// dotted name
 fn write_package_project(dir: &std::path::Path) {

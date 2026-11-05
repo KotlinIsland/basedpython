@@ -26,7 +26,7 @@ use crate::by_lowering::SettledLowering;
 use crate::by_reverse_packages::{NamespacePackages, redundant_initializers};
 use crate::by_signals::Forwarding;
 use by_stage::emit::{
-    CheckGate, Emit, Transpiled, is_unusable_source, transpile_failure_diagnostic,
+    CheckGate, Emit, Emitted, Transpiled, is_unusable_source, transpile_failure_diagnostic,
 };
 use by_stage::interpreter::{Interpreter, discover_interpreter};
 use by_stage::packages::{directory_packages, stage_package_initializers};
@@ -1482,16 +1482,25 @@ pub(crate) fn cmd_compile(
         return Ok(ExitStatus::Success);
     }
 
-    // the named files are checked and lowered against databases that claim them and nothing
-    // else, as `by check <files>` claims its arguments. the rest of the project still resolves,
-    // so a type imported from a sibling is that type rather than a gradual one (`--no-any`
-    // would fail on that noise), but the checker runs a sibling's lints only in a file the
-    // project claims, and those read further code of their own: through the whole-project
-    // database, compiling one module of a large unannotated project checked most of it
+    // every `.by` source is checked by the transpile that writes the tree below, against the
+    // whole-project database, as `by build` checks it. the rest are this command's to check,
+    // and named ones are checked and lowered against databases that claim the named files and
+    // nothing else, as `by check <files>` claims its arguments. the rest of the project still
+    // resolves, so a type imported from a sibling is that type rather than a gradual one
+    // (`--no-any` would fail on that noise), but the checker runs a sibling's lints only in a
+    // file the project claims, and those read further code of their own: through the
+    // whole-project database, compiling one module of a large unannotated project checked most
+    // of it
+    let is_by_source = |path: &Path| {
+        path.extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|extension| BY_SOURCES.contains(&extension))
+    };
     let named: Option<Vec<PathBuf>> =
         (!files.is_empty()).then(|| handles.iter().map(|(path, _)| path.clone()).collect());
     let checking = named
         .as_deref()
+        .filter(|named| named.iter().any(|path| !is_by_source(path)))
         .map(|named| {
             build_project_db_for(
                 &cwd,
@@ -1530,21 +1539,29 @@ pub(crate) fn cmd_compile(
     // diagnostic is advisory: many valid basedpython type forms still read as errors
     // to ty, and the compiler degrades to the object protocol rather than being
     // wrong about them
-    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut checked_here: Vec<Diagnostic> = Vec::new();
     let mut blocked = false;
-    for (_, file) in checked {
+    for (_, file) in checked.iter().filter(|(path, _)| !is_by_source(path)) {
         let found = check_db.check_file(*file);
         if found.iter().any(is_unusable_source) {
             blocked = true;
         }
-        diagnostics.extend(found);
+        checked_here.extend(found);
+    }
+    // what the tree's transpile reports of a `.by` source, asked for before anything is
+    // written so that one with nothing to lower stops the command. the transpile reads this
+    // check back from the database rather than repeating it, and reports it itself
+    let mut checked_in_tree: Vec<Diagnostic> = Vec::new();
+    for (_, file) in handles.iter().filter(|(path, _)| is_by_source(path)) {
+        let found = db.check_file(*file);
+        if found.iter().any(is_unusable_source) {
+            blocked = true;
+        }
+        checked_in_tree.extend(found);
     }
     if blocked {
-        render_diagnostics(check_db, &diagnostics)?;
+        render_diagnostics_from(&[(check_db, &checked_here), (&db, &checked_in_tree)])?;
         return Ok(ExitStatus::Failure);
-    }
-    if !diagnostics.is_empty() {
-        render_diagnostics(check_db, &diagnostics)?;
     }
 
     // `compile` writes a superset of what `build` writes: the whole project as
@@ -1565,20 +1582,15 @@ pub(crate) fn cmd_compile(
     let roots = module_roots(&db, &root);
     let transpilable: Vec<(PathBuf, ruff_db::files::File)> = project
         .iter()
-        .filter(|(path, _)| {
-            path.extension()
-                .and_then(OsStr::to_str)
-                .is_some_and(|extension| BY_SOURCES.contains(&extension))
-        })
+        .filter(|(path, _)| is_by_source(path))
         .cloned()
         .collect();
     let mut entries: Vec<TracebackEntry> = Vec::new();
     let mut requirements = by_transforms::RuntimeRequirements::default();
     let mut layout = RuntimeLayout::shipped();
-    let transpiled = render_check_and_transpile(
+    let emitted = by_stage::emit::check_and_transpile(
         &db,
         &transpilable,
-        OutputFormat::Full,
         &mut Emit {
             config: &tree_config,
             gate: CheckGate::ParseErrorsOnly,
@@ -1594,6 +1606,17 @@ pub(crate) fn cmd_compile(
             Ok(())
         },
     );
+    let transpiled = render_diagnostics_from(&[
+        (check_db, &checked_here),
+        (
+            &db,
+            emitted
+                .as_ref()
+                .map_or(&[][..], |emitted| &emitted.diagnostics),
+        ),
+    ])
+    .and(emitted)
+    .map(|emitted| transpile_status(&emitted));
 
     // what each source will be compiled as, worked out before anything is written:
     // two sources that land on the same artefact used to leave only the second, and
@@ -4627,13 +4650,20 @@ fn render_check_and_transpile(
     if !emitted.diagnostics.is_empty() {
         render_diagnostics_as(format, db, &emitted.diagnostics)?;
     }
-    Ok(if emitted.ok {
+    Ok(transpile_status(&emitted))
+}
+
+/// the exit status a transpile of the project ends its command with: a failure when
+/// something was reported, and an internal error when that was `by` itself panicking, the
+/// way `by check` tells the two apart
+fn transpile_status(emitted: &Emitted) -> ExitStatus {
+    if emitted.ok {
         ExitStatus::Success
     } else if emitted.diagnostics.iter().any(|d| d.severity().is_fatal()) {
         ExitStatus::InternalError
     } else {
         ExitStatus::Failure
-    })
+    }
 }
 
 /// [`render_diagnostics_as`] in the full format, which every command but
@@ -4668,12 +4698,38 @@ fn render_diagnostics_as(
     if !format.is_human_readable() {
         return Ok(());
     }
-    let n = diagnostics.len();
-    writeln!(
-        stderr,
-        "Found {n} diagnostic{}",
-        if n == 1 { "" } else { "s" }
-    )?;
+    write_diagnostic_count(&mut stderr, diagnostics.len())
+}
+
+/// [`render_diagnostics`] for what more than one database found, each diagnostic rendered
+/// against the database that found it, since a diagnostic names its file by that database's
+/// handle, and all of them counted once
+#[allow(clippy::print_stderr)]
+fn render_diagnostics_from(found: &[(&ProjectDatabase, &[Diagnostic])]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let n: usize = found.iter().map(|(_, diagnostics)| diagnostics.len()).sum();
+    if n == 0 {
+        return Ok(());
+    }
+    let display_config = DisplayDiagnosticConfig::new("ty")
+        .color(colored::control::SHOULD_COLORIZE.should_colorize())
+        .context(0);
+    let mut stderr = std::io::stderr().lock();
+    for (db, diagnostics) in found {
+        if !diagnostics.is_empty() {
+            write!(
+                stderr,
+                "{}",
+                OutputFormat::Full.display(*db, &display_config, diagnostics)
+            )?;
+        }
+    }
+    write_diagnostic_count(&mut stderr, n)
+}
+
+fn write_diagnostic_count(out: &mut impl std::io::Write, n: usize) -> anyhow::Result<()> {
+    writeln!(out, "Found {n} diagnostic{}", if n == 1 { "" } else { "s" })?;
     Ok(())
 }
 
