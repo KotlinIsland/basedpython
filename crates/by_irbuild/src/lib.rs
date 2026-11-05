@@ -10686,7 +10686,12 @@ impl Lowering<'_, '_> {
             self.attribute_read(receiver.clone(), receiver_ty, &held.name, dest, &field_ty);
             self.builder.terminate(Terminator::Goto(join));
             self.builder.switch_to(hit);
-            self.licence_holds(&receiver, class, &held.name, LicenceKind::Field);
+            self.licence_holds(
+                &receiver,
+                class,
+                &held.name,
+                LicenceKind::Field { write: false },
+            );
             join
         });
         self.require_field(&receiver, &owner, held);
@@ -10727,7 +10732,12 @@ impl Lowering<'_, '_> {
             self.attribute_write(receiver.clone(), receiver_ty, &held.name, value.clone(), ty);
             self.builder.terminate(Terminator::Goto(join));
             self.builder.switch_to(hit);
-            self.licence_holds(receiver, class, &held.name, LicenceKind::Field);
+            self.licence_holds(
+                receiver,
+                class,
+                &held.name,
+                LicenceKind::Field { write: true },
+            );
             Some(join)
         } else {
             None
@@ -11977,9 +11987,28 @@ impl Lowering<'_, '_> {
         // answer rather than an error
         // an instance without the field does not match, the way python's lookup
         // failing with `AttributeError` does not
-        let field_read = |lowering: &mut Self, index: usize| {
+        //
+        // a read at an offset skips two lookups python makes: the attribute itself, and
+        // for a positional sub-pattern the entry of `__match_args__` that names it. both
+        // are re-asked under the re-check mode, `position` being the entry's index
+        let pattern_class = class;
+        let field_read = |lowering: &mut Self, index: usize, position: Option<i64>| {
             let receiver = held.cloned()?;
             let (class, field, rtype) = reads.get(index)?.clone()?;
+            if let Some(index) = position {
+                lowering.licence_holds(
+                    pattern_class,
+                    &class,
+                    &field,
+                    LicenceKind::MatchPosition { index, count },
+                );
+            }
+            lowering.licence_holds(
+                &receiver,
+                &class,
+                &field,
+                LicenceKind::Field { write: false },
+            );
             let has = lowering.builder.temp(RType::BIT);
             lowering.builder.push(Op::FieldIsSet {
                 dest: has,
@@ -12004,19 +12033,20 @@ impl Lowering<'_, '_> {
             Some((Value::Register(dest), rtype))
         };
         for (index, sub) in positional.iter().enumerate() {
-            let (read, read_ty) = match field_read(self, index) {
+            let position = i64::try_from(index).unwrap_or(0);
+            let position = if index < before_star {
+                position
+            } else {
+                position - count
+            };
+            let (read, read_ty) = match field_read(self, index, Some(position)) {
                 Some(field) => field,
                 None => {
-                    let position = i64::try_from(index).unwrap_or(0);
                     let read = self.read_match_attr(
                         subject,
                         None,
                         Some(class.clone()),
-                        if index < before_star {
-                            position
-                        } else {
-                            position - count
-                        },
+                        position,
                         count,
                         unmatched,
                     );
@@ -12026,7 +12056,7 @@ impl Lowering<'_, '_> {
             branch_to_sub(self, read, &read_ty, sub, &mut done)?;
         }
         for (index, keyword) in keywords.iter().enumerate() {
-            let (read, read_ty) = match field_read(self, positional.len() + index) {
+            let (read, read_ty) = match field_read(self, positional.len() + index, None) {
                 Some(field) => field,
                 None => {
                     let read = self.read_match_attr(
@@ -16456,7 +16486,7 @@ impl Lowering<'_, '_> {
         // one class to the left type's slot alone, and a right-hand operand of some
         // other class would have had a second body to try
         for operand in &args {
-            self.licence_holds(operand, &call.owner, &call.callee, LicenceKind::Method);
+            self.licence_holds(operand, &call.owner, &call.callee, LicenceKind::Operator);
         }
         let dest = self.builder.temp(call.ret.clone());
         self.builder.push(Op::CallNative {

@@ -233,6 +233,11 @@ pub enum LicenceKind {
     /// the instance as well as the type, because a method is a non-data descriptor and
     /// a value stored on the instance wins
     Method,
+    /// `a + b` handed straight to the body of `member` on both operands' class. python
+    /// does not look an operator up by name: it calls the slot of the operands' type, and
+    /// an emitted type's slots are fixed when it is made, so the receiver's class is the
+    /// whole of what an operator's lookup can answer differently
+    Operator,
     /// a `@property` half reached without the descriptor protocol. a `property` is a
     /// data descriptor, so the lookup is on the type alone — and it stops at the
     /// descriptor rather than calling a half, since calling one would run a body the
@@ -240,8 +245,16 @@ pub enum LicenceKind {
     Accessor,
     /// a field read or written at its offset in the layout rather than through the
     /// descriptor the class publishes for it. like a property, the descriptor is a data
-    /// descriptor, so the lookup is on the type alone
-    Field,
+    /// descriptor, so the lookup is on the type alone. a read is answered by the class's
+    /// `tp_getattro` and a write by its `tp_setattro`, so `write` says which of the two the
+    /// skipped lookup went through
+    Field { write: bool },
+    /// which attribute the positional sub-pattern at `index` of a class pattern names,
+    /// settled from the class's `__match_args__` when the module was compiled. `src` is
+    /// the class the pattern names, as the pattern evaluated it, and `member` the field
+    /// the position was resolved to. `index` counts back from the end when it is
+    /// negative, and `count` is how many positional sub-patterns the pattern has
+    MatchPosition { index: i64, count: i64 },
 }
 
 /// which error class a [`Op::RaiseStandard`] raises
@@ -591,11 +604,13 @@ pub enum Op {
     /// only under the re-check mode, since a lookup per call is the whole cost the
     /// licence exists to avoid
     LicenceHolds {
-        /// the receiver the licensed call is about to run a body on
+        /// the receiver the licensed call is about to run a body on — or, for
+        /// [`LicenceKind::MatchPosition`], the class the pattern names
         src: Value,
-        /// the emitted class the licence named, which `src` has to be *exactly*
+        /// the emitted class the licence named, which `src` has to be *exactly* an
+        /// instance of, or for [`LicenceKind::MatchPosition`] has to be
         class: String,
-        /// the method or property the call reaches
+        /// the method, property or field the call reaches
         member: String,
         kind: LicenceKind,
     },

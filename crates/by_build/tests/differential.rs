@@ -48882,6 +48882,340 @@ fn a_licensed_call_re_asks_its_lookup_under_the_mode() {
     assert_eq!(checked_out, plain_out);
 }
 
+/// `source` built as python with the re-check mode `recheck`, and the C it was built from
+fn licensed_build(tag: &str, source: &str, recheck: bool) -> Option<(String, Scratch, String)> {
+    let (python, toolchain) = environment()?;
+    let dir = Scratch::new(tag);
+    let built = match build_source(
+        source,
+        tag,
+        &toolchain,
+        &dir,
+        &Options {
+            language: by_irbuild::Language::Python,
+            recheck_licences: recheck,
+            ..Options::default()
+        },
+    ) {
+        Ok(built) => built,
+        Err(error) => {
+            assert!(missing_toolchain(&error), "failed to build: {error:#}");
+            eprintln!("skipping: no working C toolchain ({error})");
+            return None;
+        }
+    };
+    assert!(built.declined.is_empty(), "declined: {:?}", built.declined);
+    let c = std::fs::read_to_string(&built.artifact.source).expect("the generated C is read");
+    Some((python, dir, c))
+}
+
+/// what python wrote to stderr running `body` against `dir`, where it has to have been
+/// stopped by the licence re-check rather than finishing
+///
+/// [`run`] insists the program succeeds, and an abort is the one outcome these programs
+/// are written to reach
+fn licence_abort(python: &str, dir: &Path, body: &str) -> String {
+    let program = dir.join("by_violation.py");
+    std::fs::write(
+        &program,
+        format!(
+            "import sys\nsys.path.insert(0, {:?})\n{body}",
+            dir.display().to_string()
+        ),
+    )
+    .expect("the program is written");
+    let output = Command::new(python)
+        .arg(&program)
+        .output()
+        .expect("the interpreter runs");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success() && stderr.contains("by: licence re-check failed on "),
+        "the re-check let the program finish ({}):\n{}{stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+    );
+    stderr
+}
+
+/// puts `members` into the dict of `cls` itself, which is where an emitted type refuses
+/// to let `setattr` write. nothing an ordinary program does reaches this, which is what a
+/// licence resting on that refusal counts on, and why breaking one takes it
+const REWRITE_TYPE_DICT: &str = "\
+import ctypes, gc
+def rewrite(cls, **members):
+    gc.get_referents(cls.__dict__)[0].update(members)
+    ctypes.pythonapi.PyType_Modified(ctypes.py_object(cls))
+";
+
+/// a class pattern over a class nothing extends reads its captures at their offsets,
+/// which skips two lookups python makes: the entry of `__match_args__` a position names,
+/// and the attribute that entry names. the re-check asks both, and the class the pattern
+/// evaluated to besides, since that is where python finds `__match_args__`
+#[test]
+fn a_class_pattern_read_at_an_offset_re_asks_the_lookups_it_skipped_under_the_mode() {
+    let source = "\
+class Point:
+    __match_args__ = ('x', 'y')
+
+    def __init__(self, x: int, y: int) -> None:
+        self.x = x
+        self.y = y
+
+
+def first(p: object) -> int:
+    match p:
+        case Point(a, b):
+            return a * 10 + b
+    return -1
+";
+    let mut written = Vec::new();
+    for recheck in [false, true] {
+        let tag = format!("by_diff_matchrecheck_{}", u8::from(recheck));
+        let Some((python, dir, c)) = licensed_build(&tag, source, recheck) else {
+            return;
+        };
+        let out = run(
+            &python,
+            &dir,
+            &format!("import {tag} as m\nprint(m.first(m.Point(1, 2)), m.first(3))\n"),
+        );
+        assert_eq!(out, "12 -1", "re-check {recheck}");
+        written.push((python, dir, tag, c));
+    }
+    let mut written = written.into_iter();
+    let (_, _, _, plain) = written.next().expect("the plain build was written");
+    assert!(!plain.contains("By_Recheck"), "{plain}");
+    let (python, dir, tag, checked) = written.next().expect("the checked build was written");
+
+    for (break_it, why) in [
+        (
+            "rewrite(m.Point, __match_args__=('y', 'x'))",
+            "Point.x: the class's `__match_args__` no longer names this field there",
+        ),
+        (
+            "rewrite(m.Point, x=property(lambda self: 99))",
+            "Point.x: the class no longer publishes the compiled field",
+        ),
+        (
+            "m.Point = object",
+            "Point.x: the pattern names another class",
+        ),
+    ] {
+        let stderr = licence_abort(
+            &python,
+            &dir,
+            &format!(
+                "import {tag} as m\n{REWRITE_TYPE_DICT}point = m.Point(1, 2)\n{break_it}\nprint(m.first(point))\n"
+            ),
+        );
+        assert!(stderr.contains(why), "{break_it}:\n{stderr}");
+    }
+    assert!(
+        checked.contains("By_RecheckMatchPosition((PyObject *)"),
+        "{checked}"
+    );
+}
+
+/// a field name is any identifier, and the emitted C spells one as its utf-8 bytes. the
+/// re-check compared the `__match_args__` entry against those bytes read as ascii, so a
+/// pattern naming `café` aborted on a class that still named it there
+#[test]
+fn a_class_pattern_naming_a_field_outside_ascii_passes_its_re_check() {
+    let source = "\
+class Point:
+    __match_args__ = ('café', 'y')
+
+    def __init__(self, café: int, y: int) -> None:
+        self.café = café
+        self.y = y
+
+
+def first(p: object) -> int:
+    match p:
+        case Point(a, b):
+            return a * 10 + b
+    return -1
+";
+    let tag = "by_diff_matchrecheck_utf8";
+    let Some((python, dir, checked)) = licensed_build(tag, source, true) else {
+        return;
+    };
+    assert!(
+        checked.contains("By_RecheckMatchPosition((PyObject *)"),
+        "{checked}"
+    );
+    assert_eq!(
+        run(
+            &python,
+            &dir,
+            &format!("import {tag} as m\nprint(m.first(m.Point(1, 2)), m.first(3))\n"),
+        ),
+        "12 -1"
+    );
+    let stderr = licence_abort(
+        &python,
+        &dir,
+        &format!(
+            "import {tag} as m\n{REWRITE_TYPE_DICT}point = m.Point(1, 2)\n\
+             rewrite(m.Point, __match_args__=('y', 'café'))\nprint(m.first(point))\n"
+        ),
+    );
+    assert!(
+        stderr
+            .contains("Point.café: the class's `__match_args__` no longer names this field there"),
+        "{stderr}"
+    );
+}
+
+/// a written `__getattr__` stands behind the ordinary read rather than replacing it, and
+/// a field's descriptor is a data descriptor, so the read at the field's offset is the one
+/// python makes. the re-check refused any read hook that was not the generic one and
+/// aborted a pattern over such a class, which a field descriptor replaced still does
+#[test]
+fn a_class_pattern_over_a_class_writing_getattr_passes_its_re_check() {
+    let source = "\
+class Hooked:
+    __match_args__ = ('x',)
+
+    def __init__(self, x: int) -> None:
+        self.x = x
+
+    def __getattr__(self, name: str) -> int:
+        return 99
+
+
+def hooked(p: object) -> int:
+    match p:
+        case Hooked(a):
+            return a
+    return -1
+";
+    let tag = "by_diff_matchrecheck_getattr";
+    let Some((python, dir, checked)) = licensed_build(tag, source, true) else {
+        return;
+    };
+    assert!(
+        checked.contains("By_RecheckField((PyObject *)"),
+        "{checked}"
+    );
+    assert_eq!(
+        run(
+            &python,
+            &dir,
+            &format!(
+                "import {tag} as m\nprint(m.hooked(m.Hooked(5)), m.Hooked(5).missing, m.hooked(3))\n"
+            ),
+        ),
+        "5 99 -1"
+    );
+    let stderr = licence_abort(
+        &python,
+        &dir,
+        &format!(
+            "import {tag} as m\n{REWRITE_TYPE_DICT}hooked = m.Hooked(5)\n\
+             rewrite(m.Hooked, x=property(lambda self: 7))\nprint(m.hooked(hooked))\n"
+        ),
+    );
+    assert!(
+        stderr.contains("Hooked.x: the class no longer publishes the compiled field"),
+        "{stderr}"
+    );
+}
+
+/// a dunder called by its name is a method call, and is licensed as one. its name reaches
+/// the wrapper `PyType_Ready` publishes around the slot rather than the method table's
+/// entry, so the re-check compares that wrapper; an operator stays the receiver's class
+/// alone, since python calls the slot and never the name
+#[test]
+fn a_dunder_called_by_name_re_asks_which_body_its_name_reaches_under_the_mode() {
+    let source = "\
+class Coin:
+    def __init__(self, amount: int) -> None:
+        self.amount = amount
+
+    def __add__(self, other: 'Coin') -> 'Coin':
+        return Coin(self.amount + other.amount)
+
+    def __radd__(self, other: 'Coin') -> 'Coin':
+        return Coin(self.amount + other.amount + 1000)
+
+    def __len__(self) -> int:
+        return self.amount
+
+    def __enter__(self) -> int:
+        return self.amount + 7
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def by_name() -> tuple[int, int, int]:
+    coin = Coin(4)
+    return (coin.__add__(coin).amount, coin.__len__(), coin.__enter__())
+
+
+def by_operator() -> int:
+    coin = Coin(4)
+    return (coin + coin).amount
+";
+    let tag = "by_diff_dunderrecheck";
+    let Some((python, dir, checked)) = licensed_build(tag, source, true) else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &dir,
+            &format!("import {tag} as m\nprint(m.by_name(), m.by_operator())\n")
+        ),
+        "(8, 4, 11) 8"
+    );
+    for (break_it, why) in [
+        // a slot dunder's name reaches the slot wrapper, so a function put in its place
+        // and the wrapper of the *reflected* slot are both something else
+        (
+            "rewrite(m.Coin, __len__=lambda self: 99)",
+            "Coin.__len__: the lookup reaches something other than the compiled body (function)",
+        ),
+        (
+            "rewrite(m.Coin, __add__=m.Coin.__dict__['__radd__'])",
+            "Coin.__add__: the lookup reaches something other than the compiled body (wrapper_descriptor)",
+        ),
+        // a dunder no slot backs is the method table's entry, compared as any method is
+        (
+            "rewrite(m.Coin, __enter__=lambda self: 99)",
+            "Coin.__enter__: the lookup reaches something other than the compiled body (function)",
+        ),
+    ] {
+        let stderr = licence_abort(
+            &python,
+            &dir,
+            &format!("import {tag} as m\n{REWRITE_TYPE_DICT}{break_it}\nprint(m.by_name())\n"),
+        );
+        assert!(stderr.contains(why), "{break_it}:\n{stderr}");
+    }
+    let rechecks = |helper: &str| {
+        checked
+            .lines()
+            .filter(|line| line.contains(helper))
+            .collect::<Vec<_>>()
+    };
+    let by_name = rechecks("By_RecheckDunder(");
+    for member in ["\"__add__\"", "\"__len__\"", "\"__enter__\""] {
+        assert!(
+            by_name.iter().any(|line| line.contains(member)),
+            "{member} is not re-asked by name:\n{checked}"
+        );
+    }
+    assert!(
+        rechecks("By_RecheckMethod(")
+            .iter()
+            .any(|line| line.ends_with("\"Coin\", \"__add__\", NULL);")),
+        "the operator is not re-asked as an operator:\n{checked}"
+    );
+}
+
 // ── what a module installed, against what it reported compiling ──────────────────────
 //
 // every test above compares the compiled leg against the interpreted twin, and a class

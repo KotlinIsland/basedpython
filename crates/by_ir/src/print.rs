@@ -281,9 +281,14 @@ fn print_op(function: &Function, op: &Op) -> String {
             kind,
         } => {
             let kind = match kind {
-                LicenceKind::Method => "method",
-                LicenceKind::Accessor => "accessor",
-                LicenceKind::Field => "field",
+                LicenceKind::Method => "method".to_string(),
+                LicenceKind::Operator => "operator".to_string(),
+                LicenceKind::Accessor => "accessor".to_string(),
+                LicenceKind::Field { write: false } => "field".to_string(),
+                LicenceKind::Field { write: true } => "field write".to_string(),
+                LicenceKind::MatchPosition { index, count } => {
+                    format!("match-position {index}/{count}")
+                }
             };
             format!("licence-holds {kind} {} {class}.{member}", value(src))
         }

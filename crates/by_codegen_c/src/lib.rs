@@ -4488,6 +4488,26 @@ fn compiled_method(module: &ModuleIr, class: &str, member: &str) -> Option<Strin
     None
 }
 
+/// the class `member` is declared on, walking up from `class` as [`compiled_method`] does
+fn declaring_class<'a>(module: &'a ModuleIr, class: &str, member: &str) -> Option<&'a ClassIr> {
+    let mut current = class_named(module, class);
+    // bounded by the class count, for the reason [`inherits_layout`] gives
+    for _ in 0..=module.classes.len() {
+        let candidate = current?;
+        if module.all_functions().any(|function| {
+            function.owner.as_deref() == Some(candidate.name.as_str()) && function.name == member
+        }) {
+            return Some(candidate);
+        }
+        current = candidate
+            .base
+            .as_ref()
+            .and_then(ClassBase::in_module)
+            .and_then(|base| class_named(module, base));
+    }
+    None
+}
+
 /// the static holding a dispatch site's licence to reach one compiled method body
 /// without the protocol — see `By_ArmMethod`
 fn dispatch_licence(module: &ModuleIr, class: &str, method: &str) -> String {
@@ -8265,20 +8285,40 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
             };
             let type_name = owner.type_name(module.name.dotted());
             match kind {
+                // an operator is the receiver's class alone: python calls the slot, and
+                // an emitted type's slots are fixed when it is made
+                LicenceKind::Operator => format!(
+                    "    By_RecheckMethod((PyObject *){}, {type_name}_OBJ, {}, {}, NULL);\n",
+                    value_expr(src),
+                    c_string(class),
+                    c_string(member),
+                ),
+                // a dunder is installed twice, as an ordinary method and as the slot, and
+                // `PyType_Ready` publishes a wrapper around the slot under the name — which
+                // shadows the `tp_methods` entry. so a call by name reaches that wrapper,
+                // and it is the wrapper that is compared, against the class declaring the
+                // dunder, which is the one whose slot the wrapper is around
+                LicenceKind::Method if is_dunder(member) => {
+                    let Some(declaring) = declaring_class(module, class, member) else {
+                        return refuse("no class in the chain declares the dunder");
+                    };
+                    let body = compiled_method(module, class, member).map_or_else(
+                        || "NULL".to_string(),
+                        |symbol| format!("(PyCFunction){symbol}"),
+                    );
+                    format!(
+                        "    By_RecheckDunder((PyObject *){}, {type_name}_OBJ, {}_OBJ, {}, {}, {body});\n",
+                        value_expr(src),
+                        declaring.type_name(module.name.dotted()),
+                        c_string(class),
+                        c_string(member),
+                    )
+                }
                 LicenceKind::Method => {
-                    // a dunder is installed twice, as an ordinary method and as the slot,
-                    // and `PyType_Ready` publishes a wrapper around the slot under the
-                    // name — which shadows the `tp_methods` entry. so a lookup by name
-                    // reaches that wrapper, and it carries no `PyMethodDef` to compare
-                    // the compiled body against. what stays checkable is the receiver's
-                    // class, which for an operator is the whole of the licence anyway
-                    let body = (!is_dunder(member))
-                        .then(|| compiled_method(module, class, member))
-                        .flatten()
-                        .map_or_else(
-                            || "NULL".to_string(),
-                            |symbol| format!("(PyCFunction){symbol}"),
-                        );
+                    let body = compiled_method(module, class, member).map_or_else(
+                        || "NULL".to_string(),
+                        |symbol| format!("(PyCFunction){symbol}"),
+                    );
                     format!(
                         "    By_RecheckMethod((PyObject *){}, {type_name}_OBJ, {}, {}, {body});\n",
                         value_expr(src),
@@ -8312,19 +8352,36 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
                         c_string(member),
                     )
                 }
-                LicenceKind::Field => {
+                LicenceKind::MatchPosition { index, count } => format!(
+                    "    By_RecheckMatchPosition((PyObject *){}, {type_name}_OBJ, {}, {}, {index}, {count});\n",
+                    value_expr(src),
+                    c_string(class),
+                    c_string(member),
+                ),
+                LicenceKind::Field { write } => {
                     // the getter the field's descriptor carries, which is what arming the
                     // licence found under the name
                     let Some(publisher) = publishing_class(module, owner, member) else {
                         return refuse("no class in the chain publishes the field");
                     };
+                    // the read slot a written `__getattr__` filled, which the class holds as
+                    // its own or inherits from the base of ours that wrote it
+                    let hook = declaring_class(module, class, "__getattr__")
+                        .filter(|declaring| fills_slot(declaring, "__getattr__"))
+                        .map_or_else(
+                            || "NULL".to_string(),
+                            |declaring| {
+                                format!("{}_getattr", declaring.type_name(module.name.dotted()))
+                            },
+                        );
                     format!(
-                        "    By_RecheckField((PyObject *){}, {type_name}_OBJ, {}, {}, {}_get_{});\n",
+                        "    By_RecheckField((PyObject *){}, {type_name}_OBJ, {}, {}, {}_get_{}, {}, {hook});\n",
                         value_expr(src),
                         c_string(class),
                         c_string(member),
                         publisher.type_name(module.name.dotted()),
                         mangle(member),
+                        i32::from(*write),
                     )
                 }
             }

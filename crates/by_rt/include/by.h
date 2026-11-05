@@ -373,6 +373,28 @@ static inline int By_OptionalAttr(PyObject *o, PyObject *name, PyObject **found)
 #endif
 }
 
+/* whether `text` is a string spelling exactly what `utf8` encodes
+ *
+ * a name the emitted C carries is written out as its utf-8 bytes, so `café` is
+ * `"calf\303\251"`. `PyUnicode_CompareWithASCIIString` reads those bytes as latin-1 and
+ * answers that no string spells them. a string utf-8 cannot encode, one holding a lone
+ * surrogate, spells no name, and nothing is raised for it */
+static inline int By_UnicodeEqualsUTF8(PyObject *text, const char *utf8) {
+#if PY_VERSION_HEX >= 0x030D0000
+    return PyUnicode_EqualToUTF8(text, utf8);
+#else
+    PyObject *type, *value, *traceback;
+    Py_ssize_t size;
+    const char *encoded;
+    if (!PyUnicode_Check(text)) return 0;
+    PyErr_Fetch(&type, &value, &traceback);
+    encoded = PyUnicode_AsUTF8AndSize(text, &size);
+    PyErr_Clear();
+    PyErr_Restore(type, value, traceback);
+    return encoded != NULL && (size_t)size == strlen(utf8) && memcmp(encoded, utf8, (size_t)size) == 0;
+#endif
+}
+
 /* ── soundness checks ──────────────────────────────────────────────────────────
  *
  * where a value whose type nothing verified meets a declared one, the transpiled build
@@ -5581,6 +5603,83 @@ static void By_RecheckMethod(PyObject *o, PyObject *type, const char *class_name
     }
 }
 
+/* re-ask the lookup a licensed direct call to a dunder skipped, as `receiver.__len__()`
+ * spells one
+ *
+ * a dunder is installed twice, as an entry in the method table and as the slot, and
+ * `PyType_Ready` publishes a wrapper around the slot under the name, which shadows the
+ * table entry. so the lookup reaches no `PyMethodDef` to compare with `body`. what it
+ * reaches instead is that wrapper, and `PyType_Ready` makes exactly one per name a filled
+ * slot backs, on the type whose slot it is, around the function the type was made with:
+ * a slot wrapper of `owner`'s, under this very name, is the slot this module filled with
+ * the compiled body. a dunder no slot backs keeps its table entry, and is compared with
+ * `body` as any method is
+ *
+ * the receiver is asked as well, because a method is a non-data descriptor: what it
+ * answers under the name has to be that descriptor bound to it, and both a slot wrapper
+ * and a method say whether two bindings are the same one */
+static void By_RecheckDunder(PyObject *o, PyObject *type, PyObject *owner,
+                             const char *class_name, const char *member, PyCFunction body) {
+    if (o == NULL) {
+        By_LicenceFailed(class_name, member, "the receiver is NULL", NULL);
+        return;
+    }
+    if ((PyObject *)Py_TYPE(o) != type) {
+        By_LicenceFailed(class_name, member, "the receiver is not this class",
+                         Py_TYPE(o)->tp_name);
+        return;
+    }
+    PyObject *key = PyUnicode_InternFromString(member);
+    if (key == NULL) {
+        PyErr_Clear();
+        By_LicenceFailed(class_name, member, "the name could not be interned", NULL);
+        return;
+    }
+    /* borrowed, and found without being run */
+    PyObject *descriptor = _PyType_Lookup((PyTypeObject *)type, key);
+    Py_DECREF(key);
+    if (descriptor == NULL) {
+        By_LicenceFailed(class_name, member, "the name no longer resolves on the class", NULL);
+        return;
+    }
+    PyObject *table_entry = By_MethodDescriptorOf(descriptor);
+    int published;
+    if (table_entry != NULL) {
+        published = body != NULL && ((PyMethodDescrObject *)table_entry)->d_method != NULL
+                    && ((PyMethodDescrObject *)table_entry)->d_method->ml_meth == body;
+    } else if (Py_IS_TYPE(descriptor, &PyWrapperDescr_Type)) {
+        PyWrapperDescrObject *wrapper = (PyWrapperDescrObject *)descriptor;
+        published = (PyObject *)PyDescr_TYPE(wrapper) == owner && wrapper->d_base != NULL
+                    && strcmp(wrapper->d_base->name, member) == 0;
+    } else {
+        published = 0;
+    }
+    if (!published) {
+        By_LicenceFailed(class_name, member,
+                         "the lookup reaches something other than the compiled body",
+                         Py_TYPE(descriptor)->tp_name);
+        return;
+    }
+    descrgetfunc get = Py_TYPE(descriptor)->tp_descr_get;
+    Py_INCREF(descriptor);
+    PyObject *bound = get == NULL ? Py_NewRef(descriptor) : get(descriptor, o, type);
+    Py_DECREF(descriptor);
+    PyObject *found = bound == NULL ? NULL : PyObject_GetAttrString(o, member);
+    /* the types first, so that a value of the program's own stored under the name is never
+     * asked to compare itself */
+    int same = found != NULL && Py_TYPE(found) == Py_TYPE(bound)
+               && PyObject_RichCompareBool(found, bound, Py_EQ) == 1;
+    const char *reached = found == NULL ? NULL : Py_TYPE(found)->tp_name;
+    Py_XDECREF(found);
+    Py_XDECREF(bound);
+    PyErr_Clear();
+    if (!same) {
+        By_LicenceFailed(class_name, member,
+                         "the receiver answers the name with something other than the compiled body",
+                         reached);
+    }
+}
+
 /* re-ask the property lookup a licensed direct call to one half skipped
  *
  * the *descriptor* is resolved and left alone rather than invoked: calling a half here
@@ -5619,6 +5718,43 @@ static void By_RecheckAccessor(PyObject *o, PyObject *type, const char *class_na
     if (!published) {
         By_LicenceFailed(class_name, name,
                          "the class no longer publishes the compiled property", reached);
+    }
+}
+
+/* re-ask which attribute the positional sub-pattern at `index` of a class pattern
+ * names, which the compiled pattern settled from the class's `__match_args__` when the
+ * module was compiled and reads at an offset
+ *
+ * `pattern_class` is the class the pattern evaluated to, which is where python looks
+ * `__match_args__` up, so it has to be the class the offset belongs to. a negative
+ * `index` counts back from the end, as [`By_MatchPositional`] counts it */
+static void By_RecheckMatchPosition(PyObject *pattern_class, PyObject *type,
+                                    const char *class_name, const char *name,
+                                    Py_ssize_t index, Py_ssize_t count) {
+    if (pattern_class != type) {
+        const char *named = pattern_class == NULL       ? NULL
+                            : PyType_Check(pattern_class) ? ((PyTypeObject *)pattern_class)->tp_name
+                                                          : Py_TYPE(pattern_class)->tp_name;
+        By_LicenceFailed(class_name, name, "the pattern names another class", named);
+        return;
+    }
+    PyObject *names = PyObject_GetAttrString(type, "__match_args__");
+    if (names == NULL) {
+        PyErr_Clear();
+        By_LicenceFailed(class_name, name, "the class no longer has a `__match_args__`", NULL);
+        return;
+    }
+    Py_ssize_t available = PyTuple_CheckExact(names) ? PyTuple_GET_SIZE(names) : -1;
+    if (index < 0) index += available;
+    PyObject *entry = available >= count && index >= 0 && index < available
+                          ? PyTuple_GET_ITEM(names, index)
+                          : NULL;
+    int same = entry != NULL && PyUnicode_CheckExact(entry)
+               && By_UnicodeEqualsUTF8(entry, name);
+    Py_DECREF(names);
+    if (!same) {
+        By_LicenceFailed(class_name, name,
+                         "the class's `__match_args__` no longer names this field there", NULL);
     }
 }
 
@@ -9678,12 +9814,19 @@ static inline void By_ArmField(ByAccessorLicence *licence, PyObject *type, const
 #ifdef BY_LICENCE_RECHECK
 
 /* re-ask the lookup a field read or written at its offset skipped: that the receiver is
- * exactly the class, the class answers reads and writes the generic way, and the name still
- * resolves on the class to the descriptor this module published for the field
+ * exactly the class, the class answers a read (or, where `writes`, a write) the generic way,
+ * and the name still resolves on the class to the descriptor this module published for the
+ * field. only the hook the skipped lookup goes through is asked: a frozen data class answers
+ * writes with a hook of its own and reads the generic way
+ *
+ * `hook` is the read slot this module filled from a written `__getattr__`, or NULL. it runs
+ * the generic read first and only asks the method once that read raised `AttributeError`,
+ * so a field's descriptor, which is a data descriptor, is found before the method is ever
+ * asked: a read through it is the generic one
  *
  * the descriptor is found without being run, as [`By_ArmField`] finds it */
 static void By_RecheckField(PyObject *o, PyObject *type, const char *class_name,
-                            const char *name, getter get) {
+                            const char *name, getter get, int writes, getattrofunc hook) {
     if (o == NULL) {
         By_LicenceFailed(class_name, name, "the receiver is NULL", NULL);
         return;
@@ -9694,10 +9837,13 @@ static void By_RecheckField(PyObject *o, PyObject *type, const char *class_name,
         return;
     }
     PyTypeObject *owner = (PyTypeObject *)type;
-    if (owner->tp_getattro != PyObject_GenericGetAttr
-        || owner->tp_setattro != PyObject_GenericSetAttr) {
+    if (writes ? owner->tp_setattro != PyObject_GenericSetAttr
+               : owner->tp_getattro != PyObject_GenericGetAttr
+                     && (hook == NULL || owner->tp_getattro != hook)) {
         By_LicenceFailed(class_name, name,
-                         "the class answers reads or writes with a hook of its own", NULL);
+                         writes ? "the class answers writes with a hook of its own"
+                                : "the class answers reads with a hook of its own",
+                         NULL);
         return;
     }
     PyObject *key = PyUnicode_InternFromString(name);
