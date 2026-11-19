@@ -220,16 +220,43 @@ and what any run still going needs; the next run that finds no other run of the
 project writing into the cache removes the rest, and the cache of any project that
 has not run for 30 days
 
+every python the program starts imports the project's modules as the program does: a
+child started with `sys.executable` through `subprocess`, the workers of
+`multiprocessing`'s spawn and forkserver, and django's autoreloader, which runs the
+program again in a child each time a module it imported is saved. a child gets the
+import support through its environment: `by run` puts a directory of its cache at the
+head of the program's `PYTHONPATH`, followed by the project's module roots, and
+python's `site` imports the `sitecustomize` there as the child starts, which runs the
+environment's own `sitecustomize` after it. so each process imports a `.by` module as
+the checker reads it, and a `.by` run as a script by its path, as spawn runs the
+program's `__main__` again, runs its transpile at its lines rather than being read as
+python. python runs it as it runs a zip file by its path: the file is the entry at the
+head of `sys.path`, imports are looked for in its directory, and its `__main__` has a
+`__spec__`, named `__main__`. a child
+that leaves the environment out gets what python gives it of it: one started with
+`-E` or `-I`, or with an environment that has no `PYTHONPATH`, imports none of the
+project's `.by` modules, and one started with `-S` has the module roots and imports
+only the project's `.py` modules. a child started with a python older than the one
+the program was transpiled for gets nothing either, since it cannot run the
+transpiles
+
+`pkgutil.iter_modules` lists a directory's `.by` modules and packages with its python
+ones, so django finds a management command written in basedpython
+
+a `.by` saved while the program runs is transpiled again when a module is next
+imported from it, or reloaded, in the program or in a child: the program runs `by`
+for it, which checks it as `by run` checks the program and transpiles it with the
+run's configuration, and the module runs what was saved, at its lines. a `.by` that
+does not check is not transpiled again: the module runs what was transpiled before,
+at the lines of its python, and the program says why once for what the file holds.
+the stamps a `build:` block reads that `by` works out for itself, the commit and
+`BUILT_AT` among them, are worked out again for such a module, which is transpiled
+out of the project as it is then; one given with `--stamp` is kept
+
 what it does not cover yet:
 
-- a child process the program starts — through `subprocess`, `multiprocessing`'s
-    spawn, or django's autoreloader — does not get the import support, so a child
-    that imports a `.by` module does not find it
-- `pkgutil.iter_modules` lists no `.by` module, so django finds no management
-    command written in basedpython
-- a `.by` saved while the program runs is not transpiled again: a module imported
-    after that runs what was transpiled, at the lines of its python, and `by run`
-    says so
+- a `.by` module added while the program runs is not imported: the program imports
+    the modules of the project the run checked
 - `--compiled` and `--coverage` are refused, and so is a pytest run, which would
     collect none of the project's `.by` test modules
 - `by repl` has no `--in-place`

@@ -4783,7 +4783,8 @@ fn run_in_place_reuses_what_an_earlier_run_cached() {
 
 /// two runs of one project at once, from an empty cache, both write what they need into it and
 /// both run. a third run of the project as it has changed meanwhile, which collects the cache's
-/// garbage, leaves what the two are still to import from it: they import what they transpiled
+/// garbage, leaves what the two are still to import from it: they import what they transpiled,
+/// and the module saved meanwhile as it was saved, which each has `by` transpile again
 #[test]
 fn run_in_place_two_runs_of_one_project_at_once() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -4853,11 +4854,8 @@ fn run_in_place_two_runs_of_one_project_at_once() {
         let mut stderr = String::new();
         std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
         assert!(status.success(), "run {name} failed:\n{stderr}");
-        assert_eq!(rest, format!("{name} 190\n"), "{stderr}");
-        assert!(
-            stderr.contains("mod19.by no longer matches what it was transpiled from"),
-            "{stderr}"
-        );
+        assert_eq!(rest, format!("{name} 271\n"), "{stderr}");
+        assert!(!stderr.contains("note:"), "{stderr}");
     }
 }
 
@@ -4922,6 +4920,268 @@ fn run_in_place_refuses_a_test_run() {
         stderr.contains("`by run --in-place` does not run tests yet"),
         "{stdout}\n{stderr}"
     );
+}
+
+/// a python the program starts imports the project's `.by` modules as the program does, through
+/// the environment it inherits. one started with `-E`, which leaves the environment out, gets
+/// none of it, as python gives it nothing of the environment
+#[test]
+fn run_in_place_child_process_imports_a_by_module() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("helper.by"),
+        "def name(prefix: str | None = None) -> str:\n    return (prefix ?? \"\") + \"helper\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import subprocess\n\
+         import sys\n\
+         \n\
+         code = \"import helper; print(helper.name(), helper.__file__)\"\n\
+         for flags in ([], [\"-E\"]):\n    \
+             result = subprocess.run([sys.executable, *flags, \"-c\", code], capture_output=True, text=True)\n    \
+             said = result.stdout.strip() or result.stderr.strip().splitlines()[-1]\n    \
+             print(flags, result.returncode, said)\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "[] 0 helper {}\n['-E'] 1 ModuleNotFoundError: No module named 'helper'\n",
+            canonical(&dir.path().join("helper.by"))
+        ),
+        "{stderr}"
+    );
+}
+
+/// `multiprocessing`'s spawn starts each worker with the program's interpreter, which imports the
+/// program's `__main__` again: a module by its name, and a script by its path, which is a `.by`
+/// that runs as the program's modules do, at its lines, rather than as python. either way the
+/// worker imports the `.by` modules the work needs
+#[test]
+fn run_in_place_spawned_workers_import_the_program_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("helper.by"),
+        "def square(x: int) -> int:\n    return x * x\n",
+    )
+    .unwrap();
+    // a worker that cannot import what it needs is replaced by another, for ever, so the pool is
+    // given a while and no longer
+    fs::write(
+        dir.path().join("pool_main.by"),
+        "import multiprocessing\n\
+         \n\
+         from helper import square\n\
+         \n\
+         \n\
+         def work(x: int | None) -> int:\n    \
+             return square(x ?? 0)\n\
+         \n\
+         \n\
+         if __name__ == \"__main__\":\n    \
+             with multiprocessing.get_context(\"spawn\").Pool(2) as pool:\n        \
+                 print(pool.map_async(work, [1, 2, 3]).get(timeout=120))\n",
+    )
+    .unwrap();
+
+    for target in ["pool_main.by", "pool_main"] {
+        let output = run_in_place(dir.path(), cache.path(), &[target]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{target}:\n{stderr}");
+        assert_eq!(stdout, "[1, 4, 9]\n", "{target}:\n{stderr}");
+    }
+}
+
+/// `pkgutil` lists the modules and packages of a directory the program runs in place as its
+/// finder finds them, the `.by` ones among them: a module, a package with an `__init__.by`, and a
+/// directory the checker reads as a package without an initializer. django finds the management
+/// commands of an app this way, and imports one by its name
+#[test]
+fn run_in_place_pkgutil_lists_the_by_modules_of_a_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"site\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    let commands = dir.path().join("src/commands");
+    fs::create_dir_all(commands.join("with_init")).unwrap();
+    fs::create_dir_all(commands.join("directory")).unwrap();
+    fs::write(commands.join("__init__.py"), "").unwrap();
+    fs::write(
+        commands.join("hello.by"),
+        "def run(name: str | None = None) -> str:\n    return \"hello \" + (name ?? \"world\")\n",
+    )
+    .unwrap();
+    fs::write(commands.join("plain.py"), "").unwrap();
+    fs::write(commands.join("with_init/__init__.by"), "X = 1\n").unwrap();
+    fs::write(commands.join("directory/inner.by"), "X = 1\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import importlib\n\
+         import pkgutil\n\
+         \n\
+         import commands\n\
+         \n\
+         print([(info.name, info.ispkg) for info in pkgutil.iter_modules(commands.__path__)])\n\
+         print(importlib.import_module(\"commands.hello\").run())\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        stdout,
+        "[('directory', True), ('hello', False), ('plain', False), ('with_init', True)]\n\
+         hello world\n",
+        "{stderr}"
+    );
+}
+
+/// a reloader that runs the program again in a child each time a module of it is saved, as
+/// django's autoreloader runs `manage.py runserver`: the child is started as the program was, a
+/// `.by` script by its path, and serves the module as it was saved, which it has `by` transpile
+/// again as it imports it
+#[test]
+fn run_in_place_a_restarted_child_serves_a_saved_edit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("view.by"),
+        "def response(suffix: str | None = None) -> str:\n    return \"first\" + (suffix ?? \"\")\n",
+    )
+    .unwrap();
+    // the child saves the edit itself, where django's waits for the user to, and asks to be
+    // restarted for it as django's does when it sees a module it imported change
+    fs::write(
+        dir.path().join("serve.by"),
+        "import os\n\
+         import subprocess\n\
+         import sys\n\
+         \n\
+         EDITED = 'def response(suffix: str | None = None) -> str:\\n    return \"edited\" + (suffix ?? \"\")\\n'\n\
+         \n\
+         if os.environ.get(\"RUN_MAIN\") != \"true\":\n    \
+             while True:\n        \
+                 child = subprocess.run([sys.executable, *sys.argv], env={**os.environ, \"RUN_MAIN\": \"true\"})\n        \
+                 if child.returncode != 3:\n            \
+                     sys.exit(child.returncode)\n\
+         else:\n    \
+             import view\n\
+         \n    \
+             print(view.response())\n    \
+             if view.response() == \"first\":\n        \
+                 with open(view.__file__ ?? \"\", \"w\") as handle:\n            \
+                     handle.write(EDITED)\n        \
+                 sys.exit(3)\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["serve.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "first\nedited\n", "{stderr}");
+}
+
+/// the contents of `helper.by` for the reloading tests: `value` answers `value`, and `boom` raises
+/// on the line after `gap` empty lines below it
+fn reloaded_helper(value: u32, gap: usize) -> String {
+    format!(
+        "def value(extra: int | None = None) -> int:\n    return {value} + (extra ?? 0)\n\n\n{}\
+         def boom() -> int:\n    raise ValueError(\"boom\")\n",
+        "\n".repeat(gap)
+    )
+}
+
+/// a module reloaded after its `.by` was saved runs what was saved, transpiled again, and a
+/// traceback through it names the line it is on now
+#[test]
+fn run_in_place_a_reload_after_an_edit_runs_the_edit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("helper.by"), reloaded_helper(1, 0)).unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        format!(
+            "import importlib\n\
+             import traceback\n\
+             \n\
+             import helper\n\
+             \n\
+             print(helper.value())\n\
+             with open(helper.__file__ ?? \"\", \"w\") as handle:\n    \
+                 handle.write({:?})\n\
+             importlib.reload(helper)\n\
+             print(helper.value())\n\
+             try:\n    \
+                 helper.boom()\n\
+             except ValueError:\n    \
+                 print(traceback.format_exc().splitlines()[-3].strip())\n",
+            reloaded_helper(2, 2)
+        ),
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "1\n2\nFile \"{}\", line 8, in boom\n",
+            canonical(&dir.path().join("helper.by"))
+        ),
+        "{stderr}"
+    );
+}
+
+/// a `.by` saved with an error is not transpiled again: a reload of it runs what was transpiled
+/// before, and says why once, however often it is loaded
+#[test]
+fn run_in_place_a_reload_of_an_edit_that_does_not_check_runs_the_last_transpile() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("helper.by"), reloaded_helper(1, 0)).unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import importlib\n\
+         \n\
+         import helper\n\
+         \n\
+         with open(helper.__file__ ?? \"\", \"w\") as handle:\n    \
+             handle.write(\"def value() -> int:\\n    return no_such_name\\n\")\n\
+         importlib.reload(helper)\n\
+         importlib.reload(helper)\n\
+         print(helper.value())\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "1\n", "{stderr}");
+    assert_eq!(
+        stderr.matches("could not be transpiled again").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("no_such_name"), "{stderr}");
 }
 
 /// the modules, separated by whitespace, that whoever installed them says the interpreter

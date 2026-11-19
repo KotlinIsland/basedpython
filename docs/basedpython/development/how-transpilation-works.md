@@ -344,10 +344,14 @@ its canonical path:
     name, and writes it only when it is missing or damaged
 - `runs/<digest>/` is what one run needs beside its modules: the runner
     (`_by_runner.py`, the one a staged tree has), the map, `_by_project.py`, the
-    runtime's one copy, a pytest plugin that refuses a test run, and the list of the
-    objects the map names. it is named by the sha-256 of those files as they would be
-    written at a fixed path, since the map names its neighbours by their absolute
-    paths, so an unchanged project runs out of the directory its last run made
+    runtime's one copy, a pytest plugin that refuses a test run, the `boot/` a python
+    the program starts gets the import support from, the record of what the modules
+    were transpiled with (`_by_run.json`), and the list of the objects the map names.
+    it is named by the sha-256 of those files as they would be written at a fixed
+    path, since the map names its neighbours by their absolute paths, so an unchanged
+    project runs out of the directory its last run made. its `retranspiled/` holds,
+    named as the objects are, the transpile of each `.by` saved while a program ran
+    out of it, which lasts as long as the run directory does
 - `locks/<digest>` is held shared by each `by` running a program out of that run
     directory, and its modification time is when it last started one. `lock` is the
     project's: held shared by a run while it writes into the cache, and exclusively
@@ -383,14 +387,70 @@ a `.by` module, a package with an `__init__.by` or a directory package with a
 a `.by` module's loader is `_ByModuleLoader`, whose path is the `.by`: `__file__`,
 the spec's origin and `importlib.resources` are the project's. its code is the
 object compiled by `_by_code` at the `.by`'s lines, the same compile a staged module
-gets, and it writes no bytecode. a `.by` saved since the transpile runs as it was
-transpiled, at the object's lines, as in a staged run. a `.py` module is python's,
-loaded from where it is
+gets, and it writes no bytecode. a `.py` module is python's, loaded from where it is.
+`pkgutil.iter_importer_modules` is told how to list what a `_ByDirectoryFinder`
+finds, the `.by` modules and packages among a directory's python ones, since it would
+otherwise list a `FileFinder`'s, which `_ByDirectoryFinder` is to everything that asks
 
-what a staged run has that a run in place does not yet: the import support in a child
-process,
-`pkgutil`'s listing of `.by` modules, a re-transpile of a `.by` saved during the run,
-`--compiled`, coverage and test runs, and `by repl`
+### a python the program starts
+
+a python the program starts gets the import support through the environment it
+inherits, which is the only thing every way of starting one passes on. the runner
+puts the run directory's `boot/` at the head of the program's `PYTHONPATH`, followed by
+the project's module roots (`_by_project.py`'s `ROOTS`), the module tree a module of
+the program runs with. python's `site` imports the first `sitecustomize` on
+`sys.path`, and `PYTHONPATH`'s entries come before the environment's, so a child imports
+`boot/sitecustomize.py`, which only imports `_by_boot` beside it. `_by_boot`
+
+- loads `_by_project`, `_by_sourcemap` and the runner out of the run directory above
+    it, by their paths, and calls the runner's `install_in_child`: the path hook and
+    `pkgutil`'s listing as the program has them, and the finder of by's own modules.
+    `sys.path` is python's, and the excepthook too, since a `.by` module's frames are
+    at its lines already. a python older than the one the modules were transpiled for
+    cannot run them and gets none of it
+- then runs the next `sitecustomize` on `sys.path` after `boot/`, the environment's
+    own, which this one displaced, as `sitecustomize`. only one after it: one ahead of
+    it would have been imported in its place, and has run. `_by_boot` is a module of
+    its own so that it runs once: a `sitecustomize` that runs the one it displaced, as
+    a debugger's does, finds `boot/sitecustomize.py` ahead of it and runs it again, and
+    its `import _by_boot` is then python's import of a module it has
+
+the bootstrap is in the run directory, so a child of a run finds that run's map, and
+lasts as long as the run directory does. a child started with `-E` or `-I` ignores
+`PYTHONPATH`, and one with `-S` imports no `sitecustomize`: each gets what python
+gives it, as it gets nothing of any other customisation of the environment. its cost
+is that of importing the runner, once in each python the program starts
+
+a python started to run a `.by` by its path, `python app.by` and the spawn start
+method's `runpy.run_path` of the program's `__main__`, asks the path hooks about the
+file before it reads it as python, as it does to run a zip file. the path hook answers
+for a `.by` of the map with a `_ByScriptFinder`, whose `__main__` is the `.by` and
+whose other names are its directory's, so python runs the transpile as `__main__` at
+the `.by`'s lines, with the file at the head of `sys.path` and a `__spec__` named
+`__main__`, as a zip file's
+
+### a `.by` saved while the program runs
+
+`_ByModuleLoader` checks the `.by` against the digest its entry was transpiled from each
+time it loads the module, on an import and on a reload. one saved since is transpiled
+again by the `by` that transpiled the run (`_by_project.py`'s `BY`), as
+`by retranspile RUN_DIR FILE` (`by_stage::retranspile`), run with the `PYTHONPATH` the
+program was given, whose directories `by` checks the project against. it reads what
+the run was transpiled with from `_by_run.json`, checks the module out of the project
+as it is now with the gate `by run` uses, transpiles it as a re-stage does
+(`by_stage::restage::transpile_for_running`), and writes it to the run directory's
+`retranspiled/`. it answers the entry as the map's tables spell it, which the runner
+adds to them, so the module runs the new transpile at the `.by`'s new lines, and a
+frame of it names them. a module that does not check, or a `by` that is not the build
+that transpiled the run, is refused: the module runs its last transpile, at the lines
+of its python, and the runner says why once for what the `.by` holds. `_by_run.json`
+records the stamps the run was given and not those it worked out for itself, which
+`BUILT_AT` makes different for every run: `by retranspile` works those out again, for a
+module transpiled out of the project as it is then
+
+what a staged run has that a run in place does not yet: `--compiled`, coverage and
+test runs, and `by repl`. a `.by` module added while the program runs is not imported,
+since the path hook answers for the modules of the map
 
 ## reverse transforms
 

@@ -36,6 +36,7 @@ use by_stage::project::{
     module_roots, source_files,
 };
 use by_stage::record::{BuildRecord, parse_soundness, stage_build_record};
+use by_stage::retranspile::{RUN_RECORD_FILENAME, Retranspile, RunRecord};
 use by_stage::run_cache::{self, PublishedRun, RunCache};
 use by_stage::run_module::Entry;
 use by_stage::run_notes::{Level, Note};
@@ -232,6 +233,11 @@ struct PreparedRun {
     root: PathBuf,
     roots: Vec<PathBuf>,
     entry: Option<Entry>,
+    /// the python environment the project was checked against, when the run was told an
+    /// interpreter rather than finding the project's own environment
+    environment: Option<SystemPathBuf>,
+    /// the stamps the run was given, which `config` holds with those it worked out for itself
+    given_stamps: BTreeMap<String, String>,
 }
 
 /// resolve and read the project around the working directory for `target`, on the interpreter
@@ -306,6 +312,7 @@ fn prepare_run(
         }
     }
     lowering.apply(&mut config, Some(&project))?;
+    let given_stamps = config.stamps.clone();
     let target = config.min_version.to_string();
     crate::by_stamps::fill_discovered(&mut config.stamps, project.root(), Some(&target));
     // the program is checked against the packages of the python it is about to run on
@@ -351,6 +358,8 @@ fn prepare_run(
         root,
         roots,
         entry,
+        environment: checked_against,
+        given_stamps,
     }))
 }
 
@@ -376,6 +385,8 @@ pub(crate) fn stage_run(
         root,
         roots,
         entry,
+        environment: _,
+        given_stamps: _,
     } = match prepare_run(min_version, lowering, python_flag, run_target, tmp.path())? {
         Ok(prepared) => prepared,
         Err(status) => return Ok(Err(status)),
@@ -495,6 +506,8 @@ fn stage_in_place(
         root,
         roots,
         entry,
+        environment,
+        given_stamps,
     } = match prepare_run(
         min_version,
         lowering,
@@ -544,15 +557,47 @@ fn stage_in_place(
     );
     let runtime = runtime_source(&requirements);
     let runner = runner_source()?;
-    let project = project_module(&root, &BTreeMap::new(), Some(&packages))?;
+    let project = project_module(
+        &root,
+        &BTreeMap::new(),
+        Some(&InPlaceProject {
+            packages: &packages,
+            roots: &roots,
+            by: &std::env::current_exe()
+                .context("could not find the `by` executable a program runs to transpile again")?,
+            python_path: python_path()?,
+        }),
+    )?;
+    // the stamps the run worked out for itself, `BUILT_AT` among them, are left out: they are
+    // worked out again for a module transpiled again, which is transpiled out of the project as it
+    // is then. kept, they would make each run's directory a new one
+    let record = RunRecord::new(
+        &root,
+        &roots,
+        &layout,
+        &Config {
+            stamps: given_stamps,
+            ..config.clone()
+        },
+        environment
+            .as_ref()
+            .map(|environment| environment.as_std_path()),
+    )?
+    .render()?;
+    let boot = boot_module(config.min_version);
     let run = cache.publish(|tree| {
         let own = OwnCode {
             launcher: Some(PathBuf::from(BY_RUNNER_FILENAME)),
-            files: [BY_PROJECT_FILENAME, BY_PYTEST_PLUGIN_FILENAME]
-                .iter()
-                .map(PathBuf::from)
-                .chain(layout.files())
-                .collect(),
+            files: [
+                BY_PROJECT_FILENAME,
+                BY_PYTEST_PLUGIN_FILENAME,
+                BY_SITECUSTOMIZE_PATH,
+                BY_BOOT_PATH,
+            ]
+            .iter()
+            .map(PathBuf::from)
+            .chain(layout.files())
+            .collect(),
         };
         let mut files = vec![
             (
@@ -561,6 +606,12 @@ fn stage_in_place(
             ),
             (PathBuf::from(BY_RUNNER_FILENAME), runner.clone()),
             (PathBuf::from(BY_PROJECT_FILENAME), project.clone()),
+            (PathBuf::from(RUN_RECORD_FILENAME), record.clone()),
+            (
+                PathBuf::from(BY_SITECUSTOMIZE_PATH),
+                BY_SITECUSTOMIZE_SRC.to_owned(),
+            ),
+            (PathBuf::from(BY_BOOT_PATH), boot.clone()),
             (
                 PathBuf::from(BY_PYTEST_PLUGIN_FILENAME),
                 BY_PYTEST_IN_PLACE_SRC.to_owned(),
@@ -1490,6 +1541,28 @@ pub(crate) fn cmd_restage(build_directory: &Path, files: &[PathBuf]) -> anyhow::
     Ok(match restaged {
         by_stage::restage::Restage::Ready(_) => ExitStatus::Success,
         by_stage::restage::Restage::Refused(_) => ExitStatus::Failure,
+    })
+}
+
+/// transpile `files` again into the run directory `run` of a program `by run --in-place` runs,
+/// and print what became of each, as json, a line of its own. a module refused, for not checking,
+/// is a result rather than an error, and makes the exit status a failure
+#[allow(clippy::print_stdout)]
+pub(crate) fn cmd_retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<ExitStatus> {
+    let outcomes = by_stage::retranspile::retranspile(run, files, |config, root| {
+        let target = config.min_version.to_string();
+        crate::by_stamps::fill_discovered(&mut config.stamps, root, Some(&target));
+    })?;
+    for outcome in &outcomes {
+        println!(
+            "{}",
+            serde_json::to_string(outcome).context("could not render a module transpiled again")?
+        );
+    }
+    Ok(if outcomes.iter().any(Retranspile::is_refused) {
+        ExitStatus::Failure
+    } else {
+        ExitStatus::Success
     })
 }
 
@@ -3361,39 +3434,171 @@ def coverage_init(reg, options):
 /// the runner's record of the project the tree was staged from
 const BY_PROJECT_FILENAME: &str = "_by_project.py";
 
+/// what a program run in place, `by run --in-place`, knows of its project beside what a staged
+/// one does
+struct InPlaceProject<'a> {
+    /// the directories the checker reads as packages without an initializer, which the runner
+    /// imports as packages whose initializer is empty
+    packages: &'a BTreeSet<PathBuf>,
+    /// the project's module roots, longest first, which a python the program starts has on its
+    /// `sys.path`
+    roots: &'a [PathBuf],
+    /// the `by` that transpiled the program, which transpiles a `.by` saved while it runs again
+    by: &'a Path,
+    /// the `PYTHONPATH` the program was started with, whose directories `by` checks the project
+    /// against: what `by` is run with when it transpiles a module again
+    python_path: Option<String>,
+}
+
+/// the `PYTHONPATH` `by run --in-place` is run with, which it records for the program to run `by`
+/// with again
+fn python_path() -> anyhow::Result<Option<String>> {
+    match std::env::var("PYTHONPATH") {
+        Ok(python_path) => Ok(Some(python_path)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!(
+            "`PYTHONPATH` is not utf-8, and `by run --in-place` records it for the program to \
+             transpile a module again with"
+        ),
+    }
+}
+
 /// the text of `_by_project.py`: the project's root, the project file each hand-written module in
 /// the tree is a copy of, which the runner runs it as, and for a run in place, which has no tree,
-/// the directories `packages` the checker reads as packages without an initializer, which the
-/// runner imports as packages whose initializer is empty
+/// what [`InPlaceProject`] holds
 fn project_module(
     root: &Path,
     carried: &BTreeMap<PathBuf, PathBuf>,
-    packages: Option<&BTreeSet<PathBuf>>,
+    in_place: Option<&InPlaceProject<'_>>,
 ) -> anyhow::Result<String> {
-    // a json string is a python string literal, escapes included
+    // a json string is a python string literal, escapes included, and so is a json array of
+    // strings a list literal
     let modules: BTreeMap<String, String> = carried
         .iter()
         .filter(|(_, source)| source.extension() == Some(OsStr::new("py")))
         .map(|(staged, source)| (staged.display().to_string(), source.display().to_string()))
         .collect();
-    let in_place = packages.is_some();
-    let packages: Vec<String> = packages
-        .into_iter()
-        .flatten()
-        .map(|package| package.display().to_string())
-        .collect();
+    let paths = |paths: &mut dyn Iterator<Item = &PathBuf>| -> anyhow::Result<String> {
+        Ok(serde_json::to_string(
+            &paths
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>(),
+        )?)
+    };
+    let optional = |value: Option<String>| -> anyhow::Result<String> {
+        Ok(match value {
+            Some(value) => serde_json::to_string(&value)?,
+            None => "None".to_owned(),
+        })
+    };
     Ok(format!(
         "# generated by `by run` — the project this program runs from\n\
          ROOT = {}\n\
          CARRIED = {}\n\
          IN_PLACE = {}\n\
-         PACKAGES = {}\n",
+         PACKAGES = {}\n\
+         ROOTS = {}\n\
+         BY = {}\n\
+         PYTHONPATH = {}\n",
         serde_json::to_string(&root.display().to_string())?,
         serde_json::to_string(&modules)?,
-        if in_place { "True" } else { "False" },
-        serde_json::to_string(&packages)?,
+        if in_place.is_some() { "True" } else { "False" },
+        paths(&mut in_place.into_iter().flat_map(|project| project.packages))?,
+        paths(&mut in_place.into_iter().flat_map(|project| project.roots))?,
+        optional(in_place.map(|project| project.by.display().to_string()))?,
+        optional(in_place.and_then(|project| project.python_path.clone()))?,
     ))
 }
+
+/// where a run directory's `sitecustomize` is, in the directory a program run in place puts at the
+/// head of `PYTHONPATH` for the pythons it starts
+const BY_SITECUSTOMIZE_PATH: &str = "boot/sitecustomize.py";
+
+/// where the module the `sitecustomize` imports is, beside it
+const BY_BOOT_PATH: &str = "boot/_by_boot.py";
+
+/// the `sitecustomize` of a program run in place: python's `site` imports the first one on
+/// `sys.path`, which is this one in a python whose `PYTHONPATH` starts with its directory.
+/// everything it does is in a module of its own, which python imports once however often this
+/// runs: a `sitecustomize` the environment has, which this runs in turn, may run this again, as one
+/// that runs what it displaced does
+const BY_SITECUSTOMIZE_SRC: &str =
+    "# generated by `by run --in-place`, see _by_boot.py beside it\nimport _by_boot\n";
+
+/// the line [`BY_BOOT_SRC`] holds for the python the run's modules were transpiled for
+const BOOT_VERSION_PLACEHOLDER: &str = "_MIN_VERSION = ()\n";
+
+/// `_by_boot.py` beside a run's `sitecustomize`, for modules transpiled for `min_version`
+fn boot_module(min_version: PythonVersion) -> String {
+    BY_BOOT_SRC.replacen(
+        BOOT_VERSION_PLACEHOLDER,
+        &format!(
+            "_MIN_VERSION = ({}, {})\n",
+            min_version.major, min_version.minor
+        ),
+        1,
+    )
+}
+
+/// what a run's `sitecustomize` runs. it is read by every python that has the directory in its
+/// `PYTHONPATH`, which can be one the program was not transpiled for, and older than any `by`
+/// supports, so it is plain ascii and holds nothing a python 3 cannot read
+const BY_BOOT_SRC: &str = r#"# generated by `by run --in-place`. the program starts each python with the directory this is
+# in at the head of its PYTHONPATH, where python's `site` finds the `sitecustomize` beside it
+# first: this gives that python the import support of the run directory above it, so it imports
+# the program's `.by` modules as the program does, then runs the `sitecustomize` the environment
+# has, which this one displaced
+import os
+import sys
+
+# the python the run's modules were transpiled for. a python older than it cannot run them, and
+# gets no import support
+_MIN_VERSION = ()
+_BOOT = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load(name, path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _install():
+    run = os.path.dirname(_BOOT)
+    # the runner imports the two by name, which python would look for on `sys.path`
+    _load("_by_project", os.path.join(run, "_by_project.py"))
+    _load("_by_sourcemap", os.path.join(run, "_by_sourcemap.py"))
+    _load("_by_runner", os.path.join(run, "_by_runner.py")).install_in_child()
+
+
+def _chain():
+    # the next `sitecustomize` on `sys.path` after this directory. one ahead of it would have been
+    # imported in place of this one, and has run already
+    import importlib.machinery
+    import importlib.util
+
+    here = os.path.realpath(_BOOT)
+    real = [os.path.realpath(entry or os.curdir) for entry in sys.path]
+    after = sys.path[real.index(here) + 1 :] if here in real else []
+    spec = importlib.machinery.PathFinder.find_spec("sitecustomize", after)
+    if spec is None or spec.loader is None:
+        return
+    module = importlib.util.module_from_spec(spec)
+    # what `import sitecustomize` gives from here on, as it would without this one
+    sys.modules["sitecustomize"] = module
+    spec.loader.exec_module(module)
+
+
+try:
+    if sys.version_info[:2] >= _MIN_VERSION:
+        _install()
+finally:
+    _chain()
+"#;
 
 /// the line [`BY_RUNNER_SRC`] holds for the runtime's definitions, which [`runner_source`] fills in
 const RUNTIME_LINES_PLACEHOLDER: &str = "_RUNTIME_LINES = {}\n";
@@ -3472,13 +3677,12 @@ const BY_RUNNER_SRC: &str = r#"# generated by `by run` — runs the target modul
 # file's, which is one, before anything here binds a name. the program's `__main__` is given them
 _SCRIPT_NAMES = frozenset(globals())
 
+# every python a program run in place starts imports this as it starts, so a module only some of
+# what follows needs is imported where it is needed
 import atexit
 import builtins
-import dis
-import hashlib
 import importlib.machinery
 import importlib.util
-import json
 import linecache
 import marshal
 import os
@@ -3488,7 +3692,7 @@ import types
 import warnings
 from importlib import _bootstrap_external
 
-from _by_project import CARRIED, IN_PLACE, PACKAGES, ROOT
+from _by_project import BY, CARRIED, IN_PLACE, PACKAGES, PYTHONPATH, ROOT, ROOTS
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
 # index the sourcemap by realpath so symlinked temp dirs (e.g. /tmp on macOS)
@@ -3573,6 +3777,8 @@ _LINES = {}
 def _digest_matches(path, spec):
     # the algorithm is named in the value, so one this reader does not know is a
     # refusal rather than hex it could never have produced
+    import hashlib
+
     algorithm, _, expected = spec.partition(":")
     try:
         digest = hashlib.new(algorithm)
@@ -3843,6 +4049,8 @@ def _class_first_line(code, consts, by_line):
     keeps the number it has."""
     if sys.version_info < (3, 13) or "__firstlineno__" not in code.co_names:
         return code.co_code, consts
+    import dis
+
     load = None
     for instruction in dis.get_instructions(code):
         if instruction.opname == "STORE_NAME" and instruction.argval == "__firstlineno__":
@@ -3899,6 +4107,8 @@ def _relined_one(code, filename, by_line, width, by_span):
     (3.11 on) and `Objects/lnotab_notes.txt` (3.10, and 3.9 before it) in cpython. Only
     3.11 on has columns.
     """
+    import dis
+
     consts = tuple(
         _relined(const, filename, by_line, width, by_span)
         if isinstance(const, types.CodeType)
@@ -4361,6 +4571,9 @@ class _ByFinder:
         own = _OWN_MODULES.get(fullname)
         if own is not None:
             return importlib.util.spec_from_file_location(fullname, own)
+        if IN_PLACE:
+            # a program run in place has no staged module for a loader of its own to go on
+            return None
         for finder in sys.meta_path:
             if finder is self:
                 continue
@@ -4437,25 +4650,24 @@ class _ByModuleLoader(_bootstrap_external.FileLoader, _bootstrap_external.Source
 
     Its `path`, which python names the module's `__file__` and its spec's origin after, is the
     `.by` in the project, so what python finds beside it is the project's. Its code is the
-    module's transpile, the map's entry `key`, compiled by `_by_code` at the `.by`'s lines.
+    module's transpile, compiled by `_by_code` at the `.by`'s lines: the one the run made, or for
+    a `.by` saved since, the one `_current_key` has `by` make as it is loaded, on an import and on
+    a reload alike.
 
     It is no `SourceFileLoader`, whose source a tool would read as python: a `.by` is not. And
     it writes no bytecode, which python would put in a `__pycache__` beside the `.by`, where it
     is the cache of a `.py` of the same name.
     """
 
-    def __init__(self, fullname, path, key):
-        super().__init__(fullname, path)
-        self._by_key = key
-
     def get_code(self, fullname):
-        code = _by_code(self._by_key, _compiled)
+        key = _current_key(self.path)
+        code = _by_code(key, _compiled)
         if code is not None:
             return code
-        # a `.by` saved over since it was transpiled, which `_stale` has said: what was
-        # transpiled runs, at the lines of its python
-        with open(self._by_key, "rb") as handle:
-            return _compiled(handle.read(), self._by_key)
+        # a `.by` saved over since it was transpiled, which `by` could not transpile again, as
+        # `_retranspiled` has said: what was transpiled runs, at the lines of its python
+        with open(key, "rb") as handle:
+            return _compiled(handle.read(), key)
 
     def set_data(self, path, data, *, _mode=0o666):
         pass
@@ -4481,8 +4693,8 @@ class _ByDirectoryPackageLoader(_bootstrap_external.FileLoader, _bootstrap_exter
         pass
 
 
-def _by_module_spec(fullname, path, key, package_dir=None):
-    loader = _ByModuleLoader(fullname, path, key)
+def _by_module_spec(fullname, path, package_dir=None):
+    loader = _ByModuleLoader(fullname, path)
     spec = importlib.util.spec_from_file_location(
         fullname,
         path,
@@ -4512,11 +4724,8 @@ class _ByDirectoryFinder(importlib.machinery.FileFinder):
         tail = fullname.rpartition(".")[2]
         package_dir = os.path.join(self.path, tail)
         real_package_dir = os.path.join(self._by_real, tail)
-        key = _BY_SOURCES.get(os.path.join(real_package_dir, "__init__.by"))
-        if key is not None:
-            return _by_module_spec(
-                fullname, os.path.join(package_dir, "__init__.by"), key, package_dir
-            )
+        if os.path.join(real_package_dir, "__init__.by") in _BY_SOURCES:
+            return _by_module_spec(fullname, os.path.join(package_dir, "__init__.by"), package_dir)
         spec = super().find_spec(fullname, target)
         if spec is not None and spec.loader is not None and spec.submodule_search_locations:
             return spec
@@ -4530,9 +4739,8 @@ class _ByDirectoryFinder(importlib.machinery.FileFinder):
             )
             package.cached = None
             return package
-        key = _BY_SOURCES.get(os.path.join(self._by_real, tail + ".by"))
-        if key is not None:
-            return _by_module_spec(fullname, os.path.join(self.path, tail + ".by"), key)
+        if os.path.join(self._by_real, tail + ".by") in _BY_SOURCES:
+            return _by_module_spec(fullname, os.path.join(self.path, tail + ".by"))
         return spec
 
 
@@ -4550,26 +4758,222 @@ def _in_place_directories():
     return frozenset(directories)
 
 
-def _install_in_place(search_path):
-    """Run the program in place: with `search_path`, the project's own directories, at the head
-    of `sys.path` where python put this file's, and its `.by` modules found in them."""
+class _ByScriptFinder:
+    """The finder of a `.by` of a program run in place as a path on `sys.path`, which is what
+    python makes of a file a python the program starts runs as a script by its path:
+    `python app.by`, and `multiprocessing`'s spawn re-running the program's `__main__`, which is
+    `runpy.run_path`. Each asks the path hooks about the file, and runs `__main__` out of what
+    they answer, as it runs a zip file's.
+
+    `__main__` is the `.by`, the code `_ByModuleLoader` gives it, so it runs as the program's
+    modules run, at its lines. python makes it `__main__` as it does a zip file's: in no
+    package, `__file__` the `.by`, and with the spec that found it, named `__main__`. Every other
+    name is looked for in the file's directory, which python puts at the head of `sys.path` for a
+    script."""
+
+    def __init__(self, path, real):
+        self.path = path
+        directory = os.path.dirname(path)
+        self._by_directory = _ByDirectoryFinder(directory, os.path.dirname(real))
+
+    def find_spec(self, fullname, target=None):
+        if fullname == "__main__":
+            return _by_module_spec("__main__", self.path)
+        return self._by_directory.find_spec(fullname, target)
+
+    def invalidate_caches(self):
+        self._by_directory.invalidate_caches()
+
+    def iter_modules(self, prefix=""):
+        return _iter_by_directory_modules(self._by_directory, prefix)
+
+
+def _is_by_package(path, real):
+    # a package the finder of a directory of a program run in place finds: one with an
+    # `__init__.by`, a directory package, or one with an initializer of python's own
+    if os.path.join(real, "__init__.by") in _BY_SOURCES or real in _BY_PACKAGES:
+        return True
+    import inspect
+
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return False
+    return any(inspect.getmodulename(name) == "__init__" for name in names)
+
+
+def _iter_by_directory_modules(importer, prefix=""):
+    """What `pkgutil.iter_modules` lists of a directory of a program run in place: the modules and
+    packages its finder finds, the `.by` ones among them, listed as python lists a directory's,
+    in the order of their file names, a package before a module of its name. django finds a
+    management command written in basedpython this way."""
+    import inspect
+
+    try:
+        names = sorted(os.listdir(importer.path))
+    except OSError:
+        return
+    listed = set()
+    for name in names:
+        path = os.path.join(importer.path, name)
+        real = os.path.join(importer._by_real, name)
+        if os.path.isdir(path):
+            if "." in name or not _is_by_package(path, real):
+                continue
+            module, is_package = name, True
+        else:
+            module = inspect.getmodulename(name)
+            if module is None and name.endswith(".by") and real in _BY_SOURCES:
+                module = name[: -len(".by")]
+            is_package = False
+        if not module or module == "__init__" or "." in module or module in listed:
+            continue
+        listed.add(module)
+        yield prefix + module, is_package
+
+
+def _install_finders():
+    """Find the `.by` modules of a program run in place: a path hook in front of python's for each
+    of the project's directories holding one, and for each `.by` run as a script by its path, and
+    `pkgutil`'s listing of them."""
+    import pkgutil
+
     directories = _in_place_directories()
 
     def finder(path):
         real = os.path.realpath(path or os.getcwd())
         if real in directories:
             return _ByDirectoryFinder(path, real)
+        if real in _BY_SOURCES:
+            return _ByScriptFinder(path, real)
         raise ImportError("no basedpython module is in " + repr(path))
 
-    # the directory holding this file, which python put first, holds none of the program's
-    if sys.path and os.path.realpath(sys.path[0] or os.getcwd()) == _TREE:
-        sys.path_importer_cache.pop(sys.path.pop(0), None)
-    sys.path[0:0] = search_path
     sys.path_hooks.insert(0, finder)
     # a finder python already made for a directory of the project, before there was the hook
     for entry in list(sys.path_importer_cache):
         if isinstance(entry, str) and os.path.realpath(entry or os.getcwd()) in directories:
             del sys.path_importer_cache[entry]
+    # `pkgutil` lists what a finder of python's own finds, which `_ByDirectoryFinder` is one of
+    # to everything that asks which kind of finder it is
+    pkgutil.iter_importer_modules.register(_ByDirectoryFinder, _iter_by_directory_modules)
+
+
+def _install_in_place(search_path):
+    """Run the program in place: with `search_path`, the project's own directories, at the head
+    of `sys.path` where python put this file's, and its `.by` modules found in them, by it and by
+    every python it starts.
+
+    A python the program starts gets the import support through the `sitecustomize` in the run
+    directory's `boot`, which is at the head of its `PYTHONPATH`, followed by the project's module
+    roots, the module tree a module of the program runs with: each of the program's processes
+    imports its modules as the checker reads them. A python started with `-E`, `-I` or `-S`, or
+    with an environment that leaves `PYTHONPATH` out, gets what python gives it of `PYTHONPATH`:
+    `-S` keeps the module roots, and the others nothing."""
+    # the directory holding this file, which python put first, holds none of the program's
+    if sys.path and os.path.realpath(sys.path[0] or os.getcwd()) == _TREE:
+        sys.path_importer_cache.pop(sys.path.pop(0), None)
+    sys.path[0:0] = search_path
+    inherited = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        [os.path.join(_TREE, "boot"), *ROOTS, *([inherited] if inherited else [])]
+    )
+    _install_finders()
+
+
+def install_in_child():
+    """Give a python the program run in place starts its import support, as `_install_in_place`
+    gives the program's own: `_by_boot` calls this as python starts, before the python runs what it
+    was started for. by's own modules, which the program's import, are found as they are in the
+    program, and nothing else of it changes: its `sys.path` is python's, and an exception it does
+    not catch is reported by python, which names a `.by` module's frames at its lines already."""
+    sys.meta_path.insert(0, _ByFinder())
+    _install_finders()
+
+
+# each `.by` and the digest of what it held that `by` could not transpile again, which is said once
+# for each and not asked again
+_UNTRANSPILABLE = set()
+
+
+def _current_key(by_path):
+    """The map's entry for the `.by` of a program run in place at `by_path`, as its module is
+    loaded: the one its transpile has, or, for a `.by` saved since, the one `by` transpiles it
+    into now."""
+    key = _BY_SOURCES[os.path.realpath(by_path)]
+    digests = DIGESTS.get(key)
+    if key not in _STALE and digests is not None and _digest_matches(by_path, digests["by"]):
+        return key
+    return _retranspiled(by_path, key)
+
+
+def _retranspiled(by_path, key):
+    """The entry `by` transpiles the `.by` at `by_path`, saved since `key` was transpiled from it,
+    into, added to the map: the module is that transpile, at the lines of the `.by` as it is now.
+
+    `by` checks the module as `by run` checks the program, and one that does not check is not
+    transpiled: `key` is answered, the transpile the module had, now stale, and why is said once
+    for what the `.by` holds. `by` is the one that transpiled the program, and it is run with
+    the `PYTHONPATH` the program was, whose directories it checks the project against."""
+    import hashlib
+
+    try:
+        with open(by_path, "rb") as handle:
+            held = hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        held = None
+    attempt = (os.path.realpath(by_path), held)
+    if attempt in _UNTRANSPILABLE:
+        _STALE.add(key)
+        return key
+    import subprocess
+
+    environment = dict(os.environ)
+    environment.pop("PYTHONPATH", None)
+    if PYTHONPATH is not None:
+        environment["PYTHONPATH"] = PYTHONPATH
+    try:
+        result = subprocess.run(
+            [BY, "retranspile", _TREE, by_path],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=environment,
+        )
+    except OSError as error:
+        answer, failure = None, f"`{BY}` could not be run: {error}"
+    else:
+        answer, failure = _retranspile_answer(result)
+    if answer is not None and "key" in answer:
+        new = answer["key"]
+        SOURCEMAP[new] = (answer["byPath"], answer["lines"])
+        DIGESTS[new] = answer["digests"]
+        COLUMNS[new] = answer["columns"]
+        _BY_MAP[os.path.realpath(new)] = (new, SOURCEMAP[new])
+        _BY_SOURCES[os.path.realpath(answer["byPath"])] = new
+        return new
+    if answer is not None:
+        failure = answer["refused"] + "".join("\n  " + line for line in answer["diagnostics"])
+    _UNTRANSPILABLE.add(attempt)
+    _STALE.add(key)
+    sys.stderr.write(
+        f"note: {by_path} was saved since the program started, and could not be transpiled "
+        f"again, so what was transpiled before runs, and no frame names a line of it: {failure}\n"
+    )
+    return key
+
+
+def _retranspile_answer(result):
+    # what `by retranspile` answered for the one module it was asked about, or why it answered
+    # nothing
+    import json
+
+    lines = result.stdout.decode("utf-8", "replace").splitlines()
+    if len(lines) == 1:
+        try:
+            return json.loads(lines[0]), None
+        except ValueError:
+            pass
+    stderr = result.stderr.decode("utf-8", "replace").strip()
+    return None, f"`{BY} retranspile` exited {result.returncode}: {stderr}"
 
 
 def _entry_spec(module):
@@ -4689,7 +5093,7 @@ def _run_script_in_place(origin, file, argv0, profiler=None):
         with open(origin, "rb") as handle:
             code = _compiled(handle.read(), file)
     else:
-        loader = _ByModuleLoader("__main__", file, key)
+        loader = _ByModuleLoader("__main__", file)
         main_module = _script_module(loader, file, argv0)
         code = loader.get_code("__main__")
     if profiler is not None:
@@ -4791,6 +5195,8 @@ def _write_coverage(measurement, report):
     every other file is reported as coverage.py measured it, staged copies included:
     `by run` puts those back where they came from once the run ends.
     """
+    import json
+
     measurement.stop()
     data = measurement.get_data()
     ran = {}

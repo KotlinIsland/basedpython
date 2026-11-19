@@ -128,9 +128,10 @@ pub(crate) enum Command {
         /// The working directory, `__file__` and a package's `__path__` are the
         /// project's, so what the program writes lands where python would put it.
         /// Each `.by` module is imported from its transpile, kept in the user cache
-        /// directory rather than in the project. An opt-in for now: child processes
-        /// do not get the import support yet, and `--compiled`, `--coverage` and test
-        /// runs are refused.
+        /// directory rather than in the project, by the program and by every python
+        /// it starts, and a `.by` saved while it runs is transpiled again when it is
+        /// next imported. An opt-in for now: `--compiled`, `--coverage` and test runs
+        /// are refused.
         #[arg(long, conflicts_with = "in_build")]
         in_place: bool,
         /// Measure which lines run, with coverage.py, and write them to PATH as
@@ -322,6 +323,22 @@ pub(crate) enum Command {
         /// The files in the project that were edited. Name every file of one
         /// edit together: they share a sourcemap, and re-staging them one at a
         /// time answers with a map per file that each drop the others' entries.
+        #[arg(value_name = "FILE", required = true)]
+        files: Vec<PathBuf>,
+    },
+
+    /// Transpile again the `.by` modules of a program `by run --in-place` runs that were saved
+    /// since the run transpiled them.
+    ///
+    /// The program runs this itself, as it imports such a module: it is how a program run in
+    /// place sees an edit. It writes each module's transpile into the run directory and prints,
+    /// as json, where it is and its `.by` lines, or why it was refused.
+    #[clap(hide = true)]
+    Retranspile {
+        /// The run directory in the run cache the program runs out of.
+        #[arg(value_name = "RUN_DIR")]
+        run: PathBuf,
+        /// The `.by` modules to transpile again.
         #[arg(value_name = "FILE", required = true)]
         files: Vec<PathBuf>,
     },

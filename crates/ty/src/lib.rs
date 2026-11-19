@@ -217,6 +217,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             build_directory,
             files,
         } => by_commands::cmd_restage(&build_directory, &files),
+        Command::Retranspile { run, files } => by_commands::cmd_retranspile(&run, &files),
         Command::Build {
             min_version,
             wheels,
