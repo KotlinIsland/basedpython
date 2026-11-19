@@ -344,8 +344,7 @@ its canonical path:
     name, and writes it only when it is missing or damaged
 - `runs/<digest>/` is what one run needs beside its modules: the runner
     (`_by_runner.py`, the one a staged tree has), the map, `_by_project.py`, the
-    runtime's one copy, the coverage.py plugin, a pytest plugin that refuses a test
-    run, the `boot/` a python
+    runtime's one copy, the pytest and coverage.py plugins, the `boot/` a python
     the program starts gets the import support from, the record of what the modules
     were transpiled with (`_by_run.json`), and the list of the objects the map names.
     it is named by the sha-256 of those files as they would be written at a fixed
@@ -449,13 +448,44 @@ records the stamps the run was given and not those it worked out for itself, whi
 `BUILT_AT` makes different for every run: `by retranspile` works those out again, for a
 module transpiled out of the project as it is then
 
-`--coverage` measures the program as a staged run does: the runner's `_start_coverage`
-and `_write_coverage` are shared, and the report drops what ran out of the project's
-part of the run cache, as a staged one drops what ran out of the tree
+### pytest and coverage.py
 
-what a staged run has that a run in place does not yet: `--compiled`, test runs and
-`by repl`. a `.by` module added while the program runs is not imported,
-since the path hook answers for the modules of the map
+pytest finds a test module by file name, and the project has no `.py` for a `.by`: a
+staged run gave it the transpile at the same place in the tree. in place, the pytest
+plugin a staged tree has (`_by_pytest`, loaded through the `_by_pytest-0.dist-info`
+entry point beside it) answers for the `.by` files itself, asking pytest's own rules
+about the `.py` a build writes for each, at its path with `.py` for `.by`, so that a run
+in place collects, rewrites and imports what a staged run does:
+
+- `pytest_collect_file` collects a `.by` of the map named on the command line or
+    matching `python_files`, as pytest's own hook collects a `.py`. its node is pytest's
+    `Module` at the `.by`, so its node id is the `.by`'s
+- `compile_like` tells the runner, beside how pytest's assertion rewriter compiles a
+    module, whether it would: `_ByModuleLoader` asks each rewriter in `sys.meta_path`,
+    with its `_should_rewrite` about the `.py`, or its session's `isinitpath` about the
+    `.by` named on the command line, and compiles the module as it does, which
+    `_by_code` moves to the `.by`'s lines as it does every module
+- pytest imports a test module or a `conftest` by the name its packages give it, and
+    a package is a directory with an `__init__.py` to it. the plugin replaces pytest's
+    `resolve_package_path` with its own rule, under which a directory the program
+    imports as a package (`is_package_in_place`) is one too, as the build's
+    `__init__.py` makes it one
+- pytest looks for a `conftest.py` alone. the plugin wraps the plugin manager's
+    `_loadconftestmodules`: after pytest's own search of a directory and its parents,
+    it imports each `conftest.by` among them with pytest's `_importconftest`, and puts
+    it with that directory's conftests in pytest's order, from the outermost in.
+    pytest knows a conftest's fixtures are for its directory by the name it is
+    registered under, so a `conftest.by` is registered under its `conftest.py`'s
+
+the plugin is loaded in each python started with the program's environment, which is
+how pytest-xdist's workers get it. `--coverage` measures the program as a staged run
+does: the runner's `_start_coverage` and `_write_coverage` are shared, and the report
+drops what ran out of the project's part of the run cache, as a staged one drops what
+ran out of the tree
+
+what a staged run has that a run in place does not yet: `--compiled` and `by repl`. a
+`.by` module added while the program runs is not imported, since the path hook answers
+for the modules of the map
 
 ## reverse transforms
 

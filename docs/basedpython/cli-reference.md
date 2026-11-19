@@ -253,14 +253,33 @@ the stamps a `build:` block reads that `by` works out for itself, the commit and
 `BUILT_AT` among them, are worked out again for such a module, which is transpiled
 out of the project as it is then; one given with `--stamp` is kept
 
+pytest runs the project's tests where they are: a `.by` test module is collected as
+the `.py` a build writes for it would be, by the project's `python_files`, and its node
+id is its `.by` path. so a test is named on the command line by that path, pytest's
+cache is the project's own, and `--lf` runs again what failed last time:
+
+```console
+$ by run --in-place pytest tests/test_calc.by::test_add
+$ by run --in-place pytest --lf
+```
+
+assertions are rewritten as pytest rewrites them, and a failure is reported at the
+`.by` line. a `conftest.by` is loaded where pytest loads a `conftest.py`, its fixtures
+for the tests in its directory and below, and a test module or a `conftest` is imported
+by the name a build gives it: a directory the checker reads as a package is a package
+to pytest too. pytest-xdist's workers are pythons the program starts, so they run the
+tests as it would. loading a `conftest.by` needs pytest 8 or later. the package-level
+fixtures of an `__init__.by` (`setup_module` and `teardown_module` in it) do not run,
+since pytest takes a directory without an `__init__.py` for a plain directory, and
+`--doctest-modules` reads no `.by` module
+
 `--coverage` reports the same lines a staged run does, see below
 
 what it does not cover yet:
 
 - a `.by` module added while the program runs is not imported: the program imports
     the modules of the project the run checked
-- `--compiled` is refused, and so is a pytest run, which would collect none of the
-    project's `.by` test modules
+- `--compiled` is refused
 - `by repl` has no `--in-place`
 
 `--in-build` names a tree a run in place has none of, so the two cannot be combined
@@ -277,6 +296,7 @@ assertions, as much as for one python imported
 
 ```console
 $ by run --coverage coverage.lcov --in-build pytest
+$ by run --coverage coverage.lcov --in-place pytest
 ```
 
 coverage.py has to be installed in the interpreter the program runs on: without

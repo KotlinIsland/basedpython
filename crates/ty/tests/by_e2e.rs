@@ -4883,38 +4883,237 @@ fn run_in_place_refuses_what_it_cannot_do_yet() {
     }
 }
 
-/// a test run in place would collect none of the project's `.by` test modules, so pytest is told
-/// to refuse it, and says why
+/// the project the pytest runs in place run: `pytest_project`'s, with a test module of a test
+/// that passes, asking for a fixture of the `conftest.by` beside it, and a test that fails at line
+/// 10. `None`, having said why, when the interpreter cannot import pytest
+fn in_place_pytest_project(dir: &Path) -> Option<String> {
+    let python = pytest_project(dir)?;
+    fs::write(
+        dir.join("tests/conftest.by"),
+        "import pytest\n\n\n@pytest.fixture\ndef base() -> int:\n    let value = 1\n    return value\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tests/test_calc.by"),
+        "from pkg.calc import add\n\n\ndef test_add(base: int):\n    assert add(base, 2) == 3\n\n\ndef test_sum():\n    let total = add(1, 2)\n    assert total == 4\n",
+    )
+    .unwrap();
+    Some(python)
+}
+
+/// `by run --in-place --python PYTHON pytest ARGS` in `dir`, with `env` set: its exit status and
+/// standard output
+fn in_place_pytest(
+    dir: &Path,
+    cache: &Path,
+    python: &str,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> (Option<i32>, String) {
+    let output = in_place(dir, cache)
+        .envs(env.iter().copied())
+        .args(["--python", python, "pytest"])
+        .args(args)
+        .output()
+        .expect("failed to spawn by");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+    )
+}
+
+/// pytest collects a `.by` test module where it is, under its `.by` path, which is its node id,
+/// and rewrites its assertions: a failure is reported at the `.by` line, explained. its cache is
+/// the project's, so a second run with `--lf` runs only what failed in the first
 #[test]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped test must say why it skipped, or it reads as a pass"
-)]
-fn run_in_place_refuses_a_test_run() {
-    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    if !imports(&python, "pytest") {
-        eprintln!("skipping: {python} cannot import pytest");
-        return;
-    }
+fn run_in_place_pytest_reruns_the_last_failure_by_its_by_node_id() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = tempfile::tempdir().expect("tempdir");
-    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+
+    let (code, first) = in_place_pytest(dir.path(), cache.path(), &python, &[], &[]);
+    assert_eq!(code, Some(1), "{first}");
+    assert!(
+        first.contains("FAILED tests/test_calc.by::test_sum - assert 3 == 4")
+            && first.contains("1 failed, 1 passed"),
+        "{first}"
+    );
+    assert!(
+        first.contains(&format!(
+            "{}:10: AssertionError",
+            Path::new("tests").join("test_calc.by").display()
+        )) && first.contains(">       assert total == 4"),
+        "the failure is not reported at its `.by` line:\n{first}"
+    );
+    let last_failed = fs::read_to_string(dir.path().join(".pytest_cache/v/cache/lastfailed"))
+        .unwrap_or_else(|error| panic!("no cache in the project ({error}):\n{first}"));
+    assert!(
+        last_failed.contains("\"tests/test_calc.by::test_sum\": true"),
+        "{last_failed}"
+    );
+
+    let (code, second) = in_place_pytest(dir.path(), cache.path(), &python, &[], &["--lf"]);
+    assert_eq!(code, Some(1), "{second}");
+    assert!(
+        second.contains("collected 1 item")
+            && second.contains("run-last-failure: rerun previous 1 failure")
+            && second.contains("FAILED tests/test_calc.by::test_sum")
+            && second.contains("= 1 failed in "),
+        "the second run did not run only the failure:\n{second}"
+    );
+}
+
+/// a test is named on pytest's command line by its node id, which is its `.by` path
+#[test]
+fn run_in_place_pytest_runs_a_test_named_by_its_by_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+
+    let (code, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[],
+        &["-p", "no:cacheprovider", "tests/test_calc.by::test_add"],
+    );
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(
+        stdout.contains("collected 1 item") && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+}
+
+/// pytest imports a test module and a `conftest` by the name its packages give it, and a
+/// directory the program imports as a package — one the checker reads as a package without an
+/// `__init__` — is one to it too, as it is in a build, which writes one there. a `conftest.by`
+/// is loaded as a `conftest.py` is, and its fixtures are for the tests in its directory and below
+#[test]
+fn run_in_place_pytest_imports_a_test_module_by_its_name_in_the_program() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let mut configuration = fs::read_to_string(dir.path().join("pyproject.toml")).unwrap();
+    configuration.push_str("package-roots = [\".\"]\n");
+    fs::write(dir.path().join("pyproject.toml"), configuration).unwrap();
+    fs::create_dir_all(dir.path().join("tests/sub")).unwrap();
+    fs::create_dir_all(dir.path().join("tests/plain")).unwrap();
     fs::write(
-        dir.path().join("tests/test_calc.by"),
-        "def test_add():\n    assert 1 + 1 == 2\n",
+        dir.path().join("tests/test_names.by"),
+        "def test_name(base: int):\n    assert (__name__, base) == (\"tests.test_names\", 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/sub/conftest.by"),
+        "import pytest\n\n\n@pytest.fixture\ndef base() -> int:\n    return 2\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/sub/test_sub.by"),
+        "def test_overridden(base: int):\n    assert (__name__, base) == (\"tests.sub.test_sub\", 2)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/plain/conftest.py"),
+        "import pytest\n\n\n@pytest.fixture\ndef plain():\n    return 3\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/plain/test_plain.by"),
+        "def test_beside_a_py_conftest(base: int, plain: int):\n    assert (__name__, base, plain) == (\"tests.plain.test_plain\", 1, 3)\n",
     )
     .unwrap();
 
-    let output = in_place(dir.path(), cache.path())
-        .args(["--python", &python, "pytest", "tests"])
-        .output()
-        .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(4), "{stdout}\n{stderr}");
+    let (code, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[],
+        &[
+            "-p",
+            "no:cacheprovider",
+            "tests/test_names.by",
+            "tests/sub",
+            "tests/plain",
+        ],
+    );
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.contains("3 passed"), "{stdout}");
+}
+
+/// a test module that fails as it is imported is reported as `by run` reports an error: from
+/// the line of the `.by` that failed, with none of what ran before it
+#[test]
+fn run_in_place_pytest_reports_an_error_importing_a_test_module_at_the_by_line() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_broken.by"),
+        "from pkg.calc import add\n\nlet total = add(1, 2)\nraise RuntimeError(f\"broken at {total}\")\n",
+    )
+    .unwrap();
+    let project = dunce::canonicalize(dir.path()).unwrap();
+
+    let (code, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[],
+        &["-p", "no:cacheprovider", "tests/test_broken.by"],
+    );
+    assert_eq!(code, Some(2), "{stdout}");
+    let traceback = format!(
+        "Traceback (most recent call last):\n  File \"{}\", line 4, in <module>\n    raise RuntimeError(f\"broken at {{total}}\")\nRuntimeError: broken at 3\n",
+        project.join("tests").join("test_broken.by").display()
+    );
     assert!(
-        stderr.contains("`by run --in-place` does not run tests yet"),
-        "{stdout}\n{stderr}"
+        stdout.contains(&traceback),
+        "the error is not reported from its `.by` line alone:\n{stdout}"
+    );
+}
+
+/// with `BY_TEST_REPORTER=teamcity` a run in place is reported as a staged one is, each test
+/// carrying its node id, which is its `.by` path
+#[test]
+fn run_in_place_pytest_reports_teamcity_messages() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let project = dunce::canonicalize(dir.path()).unwrap();
+    let url = format!(
+        "file://{}",
+        project.join("tests").join("test_calc.by").display()
+    );
+
+    let (_, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+        &["-p", "no:cacheprovider"],
+    );
+    for message in [
+        format!("##teamcity[testSuiteStarted name='tests/test_calc.by' locationHint='{url}']\n"),
+        format!(
+            "##teamcity[testStarted name='test_add' locationHint='{url}:4' metainfo='tests/test_calc.by::test_add' captureStandardOutput='false']\n"
+        ),
+    ] {
+        assert!(stdout.contains(&message), "no `{message}`:\n{stdout}");
+    }
+    assert!(
+        stdout.contains("##teamcity[testFailed name='test_sum' message='assert 3 == 4'"),
+        "{stdout}"
     );
 }
 
@@ -5003,6 +5202,76 @@ fn run_in_place_coverage_reports_what_a_staged_run_reports() {
             .iter()
             .all(|file| Path::new(file).starts_with(&project)),
         "a file outside the project was reported: {named:?}"
+    );
+}
+
+/// a pytest run in place measured with `--coverage` reports its test modules and their
+/// `conftest.by`, compiled as pytest compiles them, at their `.by` lines, as a staged one does
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_coverage_of_a_pytest_run_reports_what_a_staged_run_reports() {
+    let (python, importable) = coverage_interpreter();
+    if !importable {
+        eprintln!("skipping: {python} cannot import coverage");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let reports = tempfile::tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let project = dunce::canonicalize(dir.path()).unwrap();
+    let staged = reports.path().join("staged.lcov");
+    let in_place_report = reports.path().join("in-place.lcov");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["run", "--python", &python, "--in-build", "--coverage"])
+        .arg(&staged)
+        .args(["pytest", "-p", "no:cacheprovider"])
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let output = in_place(dir.path(), cache.path())
+        .args(["--python", &python, "--coverage"])
+        .arg(&in_place_report)
+        .args(["pytest", "-p", "no:cacheprovider"])
+        .output()
+        .expect("failed to spawn by");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let report = fs::read_to_string(&in_place_report).expect("a report");
+    assert_eq!(
+        report,
+        fs::read_to_string(&staged).expect("a report"),
+        "the two runs report differently"
+    );
+    assert_eq!(
+        lcov_lines(&report, &project_file(&project, "tests/test_calc.by")),
+        Some(vec![
+            "DA:1,1", "DA:4,1", "DA:5,1", "DA:8,1", "DA:9,1", "DA:10,1"
+        ]),
+        "{report}"
+    );
+    assert_eq!(
+        lcov_lines(&report, &project_file(&project, "tests/conftest.by")),
+        Some(vec!["DA:1,1", "DA:4,1", "DA:5,1", "DA:6,1", "DA:7,1"]),
+        "{report}"
     );
 }
 

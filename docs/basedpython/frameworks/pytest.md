@@ -128,7 +128,20 @@ custom collection configs in `pytest.ini` or `pyproject.toml` aren't read yet, s
 
 ## running tests
 
-`.by` test files transpile to `.py`, so run tests on the transpiled output:
+`by run --in-place pytest` runs the tests where they are. a `.by` test module is
+collected as the `.py` it transpiles to would be, its node id is its `.by` path, and
+pytest's cache is the project's, so `--lf` works across runs:
+
+```sh
+by run --in-place pytest
+by run --in-place pytest tests/test_calc.by::test_add
+by run --in-place --coverage coverage.lcov pytest
+```
+
+a `conftest.by` holds fixtures as a `conftest.py` does, and a failure is reported at
+the `.by` line. see [`by run`](../cli-reference.md) for what a run in place covers.
+`by run --in-build pytest` runs the tests in a staged tree instead, where their node
+ids are the transpiled `.py` paths, and `.by` test files can also be run from a build:
 
 ```sh
 by build
