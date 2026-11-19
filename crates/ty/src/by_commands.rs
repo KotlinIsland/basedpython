@@ -233,9 +233,6 @@ struct PreparedRun {
     root: PathBuf,
     roots: Vec<PathBuf>,
     entry: Option<Entry>,
-    /// the python environment the project was checked against, when the run was told an
-    /// interpreter rather than finding the project's own environment
-    environment: Option<SystemPathBuf>,
     /// the stamps the run was given, which `config` holds with those it worked out for itself
     given_stamps: BTreeMap<String, String>,
 }
@@ -358,7 +355,6 @@ fn prepare_run(
         root,
         roots,
         entry,
-        environment: checked_against,
         given_stamps,
     }))
 }
@@ -385,7 +381,6 @@ pub(crate) fn stage_run(
         root,
         roots,
         entry,
-        environment: _,
         given_stamps: _,
     } = match prepare_run(min_version, lowering, python_flag, run_target, tmp.path())? {
         Ok(prepared) => prepared,
@@ -513,7 +508,6 @@ pub(crate) fn stage_in_place(
         root,
         roots,
         entry,
-        environment,
         given_stamps,
     } = match prepare_run(min_version, lowering, python_flag, run_target, &cache_root)? {
         Ok(prepared) => prepared,
@@ -588,7 +582,6 @@ pub(crate) fn stage_in_place(
             roots: &roots,
             by: &std::env::current_exe()
                 .context("could not find the `by` executable a program runs to transpile again")?,
-            python_path: python_path()?,
             extensions: &extensions,
         }),
     )?;
@@ -603,9 +596,7 @@ pub(crate) fn stage_in_place(
             stamps: given_stamps,
             ..config.clone()
         },
-        environment
-            .as_ref()
-            .map(|environment| environment.as_std_path()),
+        &db,
     )?
     .render()?;
     let boot = boot_module(config.min_version);
@@ -3743,24 +3734,8 @@ struct InPlaceProject<'a> {
     roots: &'a [PathBuf],
     /// the `by` that transpiled the program, which transpiles a `.by` saved while it runs again
     by: &'a Path,
-    /// the `PYTHONPATH` the program was started with, whose directories `by` checks the project
-    /// against: what `by` is run with when it transpiles a module again
-    python_path: Option<String>,
     /// the modules `--compiled` built extensions of
     extensions: &'a [CompiledModule],
-}
-
-/// the `PYTHONPATH` `by run --in-place` is run with, which it records for the program to run `by`
-/// with again
-fn python_path() -> anyhow::Result<Option<String>> {
-    match std::env::var("PYTHONPATH") {
-        Ok(python_path) => Ok(Some(python_path)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!(
-            "`PYTHONPATH` is not utf-8, and `by run --in-place` records it for the program to \
-             transpile a module again with"
-        ),
-    }
 }
 
 /// the text of `_by_project.py`: the project's root, the project file each hand-written module in
@@ -3813,7 +3788,6 @@ fn project_module(
          PACKAGES = {}\n\
          ROOTS = {}\n\
          BY = {}\n\
-         PYTHONPATH = {}\n\
          EXTENSIONS = {}\n",
         serde_json::to_string(&root.display().to_string())?,
         serde_json::to_string(&modules)?,
@@ -3821,7 +3795,6 @@ fn project_module(
         paths(&mut in_place.into_iter().flat_map(|project| project.packages))?,
         paths(&mut in_place.into_iter().flat_map(|project| project.roots))?,
         optional(in_place.map(|project| project.by.display().to_string()))?,
-        optional(in_place.and_then(|project| project.python_path.clone()))?,
         serde_json::to_string(&extensions)?,
     ))
 }
@@ -4008,7 +3981,7 @@ import types
 import warnings
 from importlib import _bootstrap_external
 
-from _by_project import BY, CARRIED, EXTENSIONS, IN_PLACE, PACKAGES, PYTHONPATH, ROOT, ROOTS
+from _by_project import BY, CARRIED, EXTENSIONS, IN_PLACE, PACKAGES, ROOT, ROOTS
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
 # index the sourcemap by realpath so symlinked temp dirs (e.g. /tmp on macOS)
@@ -5305,8 +5278,8 @@ def _retranspiled(by_path, key):
 
     `by` checks the module as `by run` checks the program, and one that does not check is not
     transpiled: `key` is answered, the transpile the module had, now stale, and why is said once
-    for what the `.by` holds. `by` is the one that transpiled the program, and it is run with
-    the `PYTHONPATH` the program was, whose directories it checks the project against."""
+    for what the `.by` holds. `by` is the one that transpiled the program, and it checks the
+    module in the environment the run recorded, whatever this one has become."""
     import hashlib
 
     try:
@@ -5320,16 +5293,11 @@ def _retranspiled(by_path, key):
         return key
     import subprocess
 
-    environment = dict(os.environ)
-    environment.pop("PYTHONPATH", None)
-    if PYTHONPATH is not None:
-        environment["PYTHONPATH"] = PYTHONPATH
     try:
         result = subprocess.run(
             [BY, "retranspile", _TREE, by_path],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            env=environment,
         )
     except OSError as error:
         answer, failure = None, f"`{BY}` could not be run: {error}"

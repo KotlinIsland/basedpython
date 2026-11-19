@@ -5,7 +5,8 @@
 //! `.by` saved while the program runs is no longer what that transpile was made from. the program
 //! — the process `by run` started, or any python that one started in turn — finds that out as it
 //! imports the module, and has `by retranspile` transpile it again as the run transpiled the rest:
-//! with the run's configuration, out of the project as it is now, through the gate `by run` uses.
+//! with the run's configuration, in the run's environment whatever environment asks, out of the
+//! project as it is now, through the gate `by run` uses.
 //! the transpile goes into the run directory (see [`crate::run_cache::store_retranspiled`]), and
 //! what the program needs to import it, where it is and its `.by` lines, is answered as the map's
 //! tables spell an entry
@@ -16,9 +17,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use by_transforms::config::Config;
-use ruff_db::system::SystemPath;
+use ruff_db::Db as _;
+use ruff_db::system::{SystemPath, SystemPathBuf};
+use ty_project::{Db as _, ProjectDatabase};
+use ty_static::EnvVars;
 
-use crate::project::{DiscoveredProject, build_run_project_db};
+use crate::project::{PinnedVariables, build_recorded_run_project_db};
 use crate::record::{BuildRecord, build_identity};
 use crate::restage::{render_diagnostics, transpile_for_running};
 use crate::run_cache::store_retranspiled;
@@ -37,25 +41,70 @@ pub struct RunRecord {
     /// as a build tree records it: which build of `by`, the project and its module roots, where
     /// the runtime's helpers are, and the configuration
     build: BuildRecord,
-    /// the python environment the project was checked against, when the run was told an
-    /// interpreter rather than finding the project's own environment
+    /// the python environment the project was checked against, whether the run was told it or
+    /// found it: a module transpiled again is checked against it, not against the one whatever
+    /// asks finds
     environment: Option<PathBuf>,
+    /// the directories of the `PYTHONPATH` the project was checked with, absolute, or `None` when
+    /// it was checked with none: a module transpiled again is checked with them, not with the
+    /// `PYTHONPATH` of whatever asks
+    python_path: Option<Vec<PathBuf>>,
 }
 
 impl RunRecord {
     /// the record of a run of the project rooted at `root`, with the module roots `roots`, its
-    /// runtime laid out as `runtime`, transpiled with `config` and checked against `environment`
+    /// runtime laid out as `runtime`, transpiled with `config`, and checked in `checked`, the db
+    /// whose environment and `PYTHONPATH` it records
     pub fn new(
         root: &Path,
         roots: &[PathBuf],
         runtime: &RuntimeLayout,
         config: &Config,
-        environment: Option<&Path>,
+        checked: &ProjectDatabase,
     ) -> anyhow::Result<Self> {
+        let environment = checked
+            .project()
+            .program_settings(checked)
+            .python_environment
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|environment| environment.sys_prefix().as_std_path().to_path_buf());
+        // read as the checker reads it, which leaves out a `PYTHONPATH` that is not utf-8 and
+        // each entry that is not, and takes a relative one from its working directory
+        let system = checked.system();
+        let python_path = system.env_var(EnvVars::PYTHONPATH).ok().map(|python_path| {
+            std::env::split_paths(&python_path)
+                .filter_map(|path| SystemPathBuf::from_path_buf(path).ok())
+                .map(|path| {
+                    SystemPath::absolute(path, system.current_directory()).into_std_path_buf()
+                })
+                .collect()
+        });
         Ok(Self {
             build: BuildRecord::new(root, roots, None, false, runtime, config)?,
-            environment: environment.map(Path::to_path_buf),
+            environment,
+            python_path,
         })
+    }
+
+    /// the environment variables a module transpiled again is checked with as the run was, see
+    /// [`PinnedVariables`]
+    fn pinned(&self) -> anyhow::Result<PinnedVariables> {
+        let python_path = self
+            .python_path
+            .as_ref()
+            .map(|python_path| {
+                std::env::join_paths(python_path)
+                    .ok()
+                    .and_then(|joined| joined.into_string().ok())
+                    .context("the run's `PYTHONPATH` cannot be written as one again")
+            })
+            .transpose()?;
+        Ok(PinnedVariables::from([(
+            EnvVars::PYTHONPATH.to_owned(),
+            python_path,
+        )]))
     }
 
     /// the text of [`RUN_RECORD_FILENAME`]
@@ -180,8 +229,8 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                 .with_context(|| format!("non-utf8 path: {}", environment.display()))
         })
         .transpose()?;
-    let project = DiscoveredProject::discover(&record.build.project_root)?;
-    let (db, sources, rebuilder, _) = build_run_project_db(&project, environment)?;
+    let (db, sources, rebuilder, _) =
+        build_recorded_run_project_db(&record.build.project_root, environment, record.pinned()?)?;
     let copies: Vec<String> = record
         .build
         .runtime_layout()

@@ -5746,6 +5746,139 @@ fn run_in_place_a_reload_of_an_edit_that_does_not_check_runs_the_last_transpile(
     assert!(stderr.contains("no_such_name"), "{stderr}");
 }
 
+/// a project run in place whose `helper.by` reads `base` from `extra`, a module the program finds
+/// only through the environment variables `env` it is started with: `main.py` prints
+/// `helper.value()` and then the directory the program runs out of. `dir` holds the project in
+/// `proj` and the run cache in `cache`. what was run, and where: the project and the run directory
+fn run_in_place_reading_extra(dir: &Path, env: &[(&str, &Path)]) -> (PathBuf, PathBuf) {
+    let project = dir.join("proj");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("helper.by"), retranspiled_helper(1)).unwrap();
+    fs::write(
+        project.join("main.py"),
+        "import os\n\
+         import sys\n\
+         \n\
+         import helper\n\
+         \n\
+         print(helper.value())\n\
+         print(os.path.dirname(sys.modules['_by_project'].__file__))\n",
+    )
+    .unwrap();
+    let mut command = in_place(&project, &dir.join("cache"));
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.arg("main.py").output().expect("failed to spawn by");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    let mut lines = stdout.lines();
+    assert_eq!(lines.next(), Some("41"), "{stdout}");
+    let run = PathBuf::from(
+        lines
+            .next()
+            .unwrap_or_else(|| panic!("no run directory:\n{stdout}")),
+    );
+    (project, run)
+}
+
+/// [`run_in_place_reading_extra`] with `extra` in a directory of its own, `dir/extra`, on the
+/// program's `PYTHONPATH`
+fn run_in_place_with_python_path(dir: &Path) -> (PathBuf, PathBuf) {
+    let extra = dir.join("extra");
+    fs::create_dir_all(&extra).unwrap();
+    fs::write(extra.join("extra.py"), "base = 40\n").unwrap();
+    run_in_place_reading_extra(dir, &[("PYTHONPATH", &extra)])
+}
+
+/// the contents of `helper.by` for [`run_in_place_reading_extra`]: `value` answers `base`
+/// and `step`
+fn retranspiled_helper(step: u32) -> String {
+    format!("from extra import base\n\ndef value() -> int:\n    return base + {step}\n")
+}
+
+/// `by retranspile RUN FILES` in `project`, with `PYTHONPATH` and `VIRTUAL_ENV` left out of its
+/// environment
+fn retranspile(project: &Path, run: &Path, files: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_by"))
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .env_remove("PYTHONPATH")
+        .env_remove("VIRTUAL_ENV")
+        .arg("retranspile")
+        .arg(run)
+        .args(files)
+        .current_dir(project)
+        .output()
+        .expect("failed to spawn by")
+}
+
+/// a module transpiled again is checked with the `PYTHONPATH` the run was started with, which the
+/// run records, not with the one whatever asks has: asked with none, `extra` still resolves
+#[test]
+fn retranspile_checks_a_module_with_the_python_path_the_run_recorded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (project, run) = run_in_place_with_python_path(dir.path());
+    fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
+
+    let output = retranspile(&project, &run, &["helper.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    let answer: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
+    assert_eq!(answer["source"], "helper.by", "{answer}");
+    let key = answer["key"]
+        .as_str()
+        .unwrap_or_else(|| panic!("refused: {answer}"));
+    assert!(
+        fs::read_to_string(key).unwrap().contains("base + 2"),
+        "{answer}"
+    );
+}
+
+/// a module transpiled again is checked against the environment the run found, which the run
+/// records, not against the one whatever asks finds: asked with no `VIRTUAL_ENV`, the package
+/// the run's virtual environment holds still resolves
+#[test]
+fn retranspile_checks_a_module_against_the_environment_the_run_found() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let venv = dir.path().join("venv");
+    let created = Command::new(&python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&venv)
+        .output()
+        .expect("failed to spawn python");
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let interpreter = venv.join(if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python"
+    });
+    let site = Command::new(&interpreter)
+        .args([
+            "-c",
+            "import sysconfig; print(sysconfig.get_paths()['purelib'])",
+        ])
+        .output()
+        .expect("failed to spawn the environment's python");
+    let site = PathBuf::from(String::from_utf8_lossy(&site.stdout).trim());
+    fs::write(site.join("extra.py"), "base = 40\n").unwrap();
+    let (project, run) = run_in_place_reading_extra(dir.path(), &[("VIRTUAL_ENV", &venv)]);
+    fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
+
+    let output = retranspile(&project, &run, &["helper.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    let answer: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
+    assert!(answer["key"].is_string(), "{answer}");
+}
+
 /// the modules, separated by whitespace, that whoever installed them says the interpreter
 /// `$PYTHON` names can import. a test that needs one fails when it cannot import it, rather
 /// than skipping as it does on an interpreter that was not given it

@@ -14,6 +14,7 @@ use crate::system::{
 };
 use filetime::FileTime;
 use ruff_notebook::{Notebook, NotebookError};
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::process::Output;
 use std::sync::Arc;
@@ -29,6 +30,10 @@ pub struct OsSystem {
 struct OsSystemInner {
     cwd: SystemPathBuf,
 
+    /// environment variables answered as given rather than read from the process's
+    /// environment, `None` answered as unset
+    env_vars: BTreeMap<String, Option<String>>,
+
     /// Overrides the user's configuration directory for testing.
     /// This is an `Option<Option<..>>` to allow setting an override of `None`.
     #[cfg(feature = "testing")]
@@ -37,6 +42,16 @@ struct OsSystemInner {
 
 impl OsSystem {
     pub fn new(cwd: impl AsRef<SystemPath>) -> Self {
+        Self::with_env_vars(cwd, BTreeMap::new())
+    }
+
+    /// a system that answers each of `env_vars` as given, `None` as unset, whatever the process's
+    /// environment holds: for a command that reproduces the environment of another process,
+    /// which it has recorded
+    pub fn with_env_vars(
+        cwd: impl AsRef<SystemPath>,
+        env_vars: BTreeMap<String, Option<String>>,
+    ) -> Self {
         let cwd = cwd.as_ref();
         assert!(cwd.as_utf8_path().is_absolute());
 
@@ -50,6 +65,7 @@ impl OsSystem {
             // Spreading `..Default` because it isn't possible to feature gate the initializer of a single field.
             inner: Arc::new(OsSystemInner {
                 cwd: cwd.to_path_buf(),
+                env_vars,
                 ..Default::default()
             }),
         }
@@ -220,7 +236,11 @@ impl System for OsSystem {
     }
 
     fn env_var(&self, name: &str) -> std::result::Result<String, std::env::VarError> {
-        std::env::var(name)
+        match self.inner.env_vars.get(name) {
+            Some(Some(value)) => Ok(value.clone()),
+            Some(None) => Err(std::env::VarError::NotPresent),
+            None => std::env::var(name),
+        }
     }
 
     fn dyn_clone(&self) -> Box<dyn System> {
@@ -565,6 +585,21 @@ mod tests {
             DirectoryEntry::new(tempdir_path.join("a/foo"), FileType::Directory),
         ];
         assert_eq!(sorted_contents, expected_contents)
+    }
+
+    #[test]
+    fn env_vars_answer_as_given() {
+        let tempdir = TempDir::new().unwrap();
+        let system = OsSystem::with_env_vars(
+            SystemPath::from_std_path(tempdir.path()).unwrap(),
+            BTreeMap::from([
+                ("PATH".to_owned(), None),
+                ("BY_GIVEN".to_owned(), Some("given".to_owned())),
+            ]),
+        );
+        assert_eq!(system.env_var("PATH"), Err(std::env::VarError::NotPresent));
+        assert_eq!(system.env_var("BY_GIVEN").as_deref(), Ok("given"));
+        assert_eq!(system.env_var("HOME"), std::env::var("HOME"));
     }
 
     #[test]

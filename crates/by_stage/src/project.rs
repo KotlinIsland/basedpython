@@ -16,6 +16,7 @@
 //! build would have transpiled it, and the only way to guarantee that is for there
 //! to be one implementation of each.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ops::Deref;
 use std::panic::RefUnwindSafe;
@@ -44,6 +45,9 @@ pub struct Rebuilder {
     metadata: ProjectMetadata,
     root: SystemPathBuf,
     included: Vec<SystemPathBuf>,
+    /// the environment variables the project is read with as a command pinned them, see
+    /// [`PinnedVariables`]
+    pinned: PinnedVariables,
 }
 
 impl Rebuilder {
@@ -64,6 +68,7 @@ impl Rebuilder {
             metadata,
             root,
             included,
+            pinned: PinnedVariables::new(),
         }
     }
 
@@ -82,6 +87,7 @@ impl Rebuilder {
             metadata: db.project().metadata(db).clone(),
             root: db.project().root(db).to_path_buf(),
             included: Vec::new(),
+            pinned: PinnedVariables::new(),
         }
     }
 
@@ -101,6 +107,7 @@ impl Rebuilder {
             metadata,
             root,
             included,
+            pinned: PinnedVariables::new(),
         }
     }
 
@@ -147,6 +154,7 @@ impl Rebuilder {
             metadata,
             root: self.root.clone(),
             included: self.included.clone(),
+            pinned: self.pinned.clone(),
         }
     }
 
@@ -159,8 +167,10 @@ impl Rebuilder {
     pub fn rebuild_database(&self) -> ProjectDatabase {
         // the project is one a db already holds, and a refusal would have come when that db was
         // built. the language server holds a db for a misconfigured project too, read this way
-        let mut db =
-            ProjectDatabase::use_defaults(self.metadata.clone(), OsSystem::new(&self.root));
+        let mut db = ProjectDatabase::use_defaults(
+            self.metadata.clone(),
+            OsSystem::with_env_vars(&self.root, self.pinned.clone()),
+        );
         register_checkers(&mut db);
         db.project()
             .set_included_paths(&mut db, self.included.clone());
@@ -223,6 +233,9 @@ pub struct DiscoveredProject {
     /// the directory it was discovered from, canonical, which the system its databases read
     /// through starts in
     cwd: SystemPathBuf,
+    /// the environment variables it was read with as a command pinned them, which its databases
+    /// read it with too, see [`PinnedVariables`]
+    pinned: PinnedVariables,
 }
 
 impl DiscoveredProject {
@@ -237,12 +250,22 @@ impl DiscoveredProject {
     /// are spelled as a user spells them. a path that needs the prefix (one longer than 260
     /// characters, or naming a reserved device or ending in a dot) keeps it
     pub fn discover(start: &Path) -> anyhow::Result<Self> {
+        Self::discover_pinned(start, PinnedVariables::new())
+    }
+
+    /// [`Self::discover`], reading the project with the environment variables `pinned` as a
+    /// command pinned them, whatever this process's environment holds
+    pub fn discover_pinned(start: &Path, pinned: PinnedVariables) -> anyhow::Result<Self> {
         let canonical = dunce::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
         let cwd = SystemPath::from_std_path(&canonical)
             .with_context(|| format!("non-utf8 path: {}", canonical.display()))?
             .to_path_buf();
-        let metadata = discover_project(&cwd, &OsSystem::new(&cwd))?;
-        Ok(Self { metadata, cwd })
+        let metadata = discover_project(&cwd, &OsSystem::with_env_vars(&cwd, pinned.clone()))?;
+        Ok(Self {
+            metadata,
+            cwd,
+            pinned,
+        })
     }
 
     pub fn metadata(&self) -> &ProjectMetadata {
@@ -274,6 +297,11 @@ where
 pub fn register_checkers(db: &mut ProjectDatabase) {
     db.set_checker(Arc::new(ty_ide::DjangoChecker));
 }
+
+/// environment variables a project is read with as a command pins them, whatever the process's
+/// environment holds, `None` for one pinned unset: what a command reproducing another process's
+/// check of the project, which recorded them, reads it with
+pub type PinnedVariables = BTreeMap<String, Option<String>>;
 
 /// A project db, the `(source_path, File)` pairs for the `.by` files it was
 /// built for, the canonical project root every one of those paths is rooted at,
@@ -442,7 +470,7 @@ pub fn build_project_db_for(
     python_version: Option<PythonVersion>,
     only: Option<&[PathBuf]>,
 ) -> anyhow::Result<ProjectBuild> {
-    let system = OsSystem::new(&project.cwd);
+    let system = OsSystem::with_env_vars(&project.cwd, project.pinned.clone());
     let mut project_metadata = project.metadata.clone();
     let python_version = python_version
         .map(|version| {
@@ -511,6 +539,7 @@ pub fn build_project_db_for(
         metadata,
         root: sys_root.to_path_buf(),
         included,
+        pinned: project.pinned.clone(),
     };
     Ok((
         FrozenProjectDatabase(db),
@@ -574,6 +603,17 @@ pub fn build_run_project_db(
     python: Option<&SystemPath>,
 ) -> anyhow::Result<ProjectBuild> {
     build_project_db_for(project, BY_SOURCES, None, python, None, None)
+}
+
+/// [`build_run_project_db`] as a run recorded it: the project `by run` started in `cwd` ran,
+/// checked against the python environment `python`, with the environment variables `pinned` as
+/// the run had them rather than as this process has them
+pub fn build_recorded_run_project_db(
+    cwd: &Path,
+    python: Option<&SystemPath>,
+    pinned: PinnedVariables,
+) -> anyhow::Result<ProjectBuild> {
+    build_run_project_db(&DiscoveredProject::discover_pinned(cwd, pinned)?, python)
 }
 
 /// whether the project `db` holds has a source `by run` would stage, which the language server

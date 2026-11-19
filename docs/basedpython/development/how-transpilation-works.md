@@ -438,12 +438,13 @@ the `.by`'s lines, with the file at the head of `sys.path` and a `__spec__` name
 `_ByModuleLoader` checks the `.by` against the digest its entry was transpiled from each
 time it loads the module, on an import and on a reload. one saved since is transpiled
 again by the `by` that transpiled the run (`_by_project.py`'s `BY`), as
-`by retranspile RUN_DIR FILE` (`by_stage::retranspile`), run with the `PYTHONPATH` the
-program was given, whose directories `by` checks the project against. it reads what
-the run was transpiled with from `_by_run.json`, checks the module out of the project
-as it is now with the gate `by run` uses, transpiles it as a re-stage does
-(`by_stage::restage::transpile_for_running`), and writes it to the run directory's
-`retranspiled/`. it answers the entry as the map's tables spell it, which the runner
+`by retranspile RUN_DIR FILE` (`by_stage::retranspile`). it reads what the run was
+transpiled with from `_by_run.json`, which also records the python environment the
+project was checked against and the directories of the `PYTHONPATH` it was checked
+with, so that whatever environment asks, the module is checked in the run's. it checks
+the module out of the project as it is now with the gate `by run` uses, transpiles it
+as a re-stage does (`by_stage::restage::transpile_for_running`), and writes it to the
+run directory's `retranspiled/`. it answers the entry as the map's tables spell it, which the runner
 adds to them, so the module runs the new transpile at the `.by`'s new lines, and a
 frame of it names them. a module that does not check, or a `by` that is not the build
 that transpiled the run, is refused: the module runs its last transpile, at the lines
