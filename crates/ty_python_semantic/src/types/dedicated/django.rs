@@ -2522,6 +2522,34 @@ fn drf_serializer_model<'db>(
     meta_model(db, meta)
 }
 
+/// whether `class`'s metaclass takes a class-body binding of a `value_ty` value
+/// out of the namespace before the class is created, so that it never becomes
+/// an attribute of the class
+///
+/// drf's `SerializerMetaclass` moves every `Field` instance into the class's
+/// `_declared_fields`
+pub(in crate::types) fn metaclass_consumes<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    value_ty: Type<'db>,
+) -> bool {
+    class
+        .metaclass(db)
+        .as_class_literal()
+        .and_then(ClassLiteral::as_static)
+        .is_some_and(|metaclass| {
+            has_base_named(
+                db,
+                metaclass,
+                "rest_framework.serializers",
+                "SerializerMetaclass",
+            )
+        })
+        && instance_static_class(db, env, value_ty)
+            .is_some_and(|field| has_base_named(db, field, "rest_framework.fields", "Field"))
+}
+
 /// the serializer class a drf view's own `serializer_class` names. `None` when
 /// there is none, or it doesn't resolve to a serializer
 #[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]

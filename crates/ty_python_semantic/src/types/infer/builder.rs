@@ -2110,6 +2110,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             place_and_quals = declared;
         }
 
+        let mut inherited_declaration = false;
         if place_and_quals.is_undefined()
             && is_local
             // Avoid allocating inheritance-query cache entries for ordinary local variables.
@@ -2119,6 +2120,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 inherited_class_body_declaration(db, binding.scope(db), symbol)
         {
             place_and_quals = inherited.member;
+            inherited_declaration = true;
         }
 
         // Fall back to implicit module globals for (possibly) unbound names
@@ -2163,6 +2165,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             qualifiers,
             is_local,
             has_final_declaration,
+            inherited_declaration,
         }
     }
 
@@ -5828,6 +5831,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 qualifiers: TypeQualifiers::empty(),
                 is_local: true,
                 has_final_declaration: false,
+                inherited_declaration: false,
             };
             let target_ty = if let Some(value) = value {
                 // Infer the value as an ordinary assignment without using the rejected annotation
@@ -19195,6 +19199,8 @@ struct AddBinding<'db, 'ast> {
     is_local: bool,
     /// Whether `Final` comes from an actual declaration, rather than an import.
     has_final_declaration: bool,
+    /// Whether the declared type is a base class's declaration of a class attribute.
+    inherited_declaration: bool,
 }
 
 impl<'db, 'ast> AddBinding<'db, 'ast> {
@@ -19281,27 +19287,34 @@ impl<'db, 'ast> AddBinding<'db, 'ast> {
             }
         }
 
-        if builder.validate_assignment_type(
-            self.node,
-            self.binding,
-            self.declaration,
-            declared_ty,
-            bound_ty,
-        ) {
-            // the assignment is valid, which is the only case `bool-as-int` speaks about: a
-            // `bool` *is* assignable to an `int`, and that is the point
-            report_bool_as_int_assignment(
-                &builder.context,
+        // basedpython: a class-body binding the class's metaclass takes out of the namespace
+        // never becomes an attribute of the class, so no declaration of a base class governs it
+        let consumed_by_metaclass = self.inherited_declaration
+            && nearest_enclosing_class(db, builder.index, builder.scope())
+                .is_some_and(|class| django::metaclass_consumes(db, env, class, bound_ty));
+        if !consumed_by_metaclass {
+            if builder.validate_assignment_type(
                 self.node,
                 self.binding,
+                self.declaration,
                 declared_ty,
                 bound_ty,
-            );
-        } else {
-            builder.discard_dict_key_assignments_for(self.binding);
+            ) {
+                // the assignment is valid, which is the only case `bool-as-int` speaks about: a
+                // `bool` *is* assignable to an `int`, and that is the point
+                report_bool_as_int_assignment(
+                    &builder.context,
+                    self.node,
+                    self.binding,
+                    declared_ty,
+                    bound_ty,
+                );
+            } else {
+                builder.discard_dict_key_assignments_for(self.binding);
 
-            // Allow declarations to override inference in case of invalid assignment.
-            bound_ty = declared_ty;
+                // Allow declarations to override inference in case of invalid assignment.
+                bound_ty = declared_ty;
+            }
         }
         // In the following cases, the bound type may not be the same as the RHS value type.
         if let AnyNodeRef::ExprAttribute(ast::ExprAttribute { value, attr, .. }) = self.node {

@@ -145,6 +145,40 @@ class PlainSerializer(serializers.Serializer[Book]):
         fields = ["nope"]
 ```
 
+## Declared fields
+
+A serializer is itself a `Field`, but drf's `SerializerMetaclass` moves every `Field` a serializer's
+body assigns into its `_declared_fields` before the class is created. A declared field is never an
+attribute of the serializer, so it can share a name with one of `Field`'s own attributes.
+
+```py
+from django.db import models
+from rest_framework import serializers
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+
+class BookSerializer(serializers.Serializer[Book]):
+    label = serializers.CharField(source="title")  # no diagnostic
+    required = serializers.BooleanField()  # no diagnostic
+```
+
+Anything else the body assigns stays on the class, and is still checked against what a base declares
+for it.
+
+```py
+class Labelled(serializers.Serializer[Book]):
+    # error: [invalid-assignment] "Object of type `Literal[3]` is not assignable to `str | _StrPromise | None`"
+    label = 3
+
+class NotASerializer:
+    label: str | None = None
+
+class Plain(NotASerializer):
+    # error: [invalid-assignment] "Object of type `CharField` is not assignable to `str | None`"
+    label = serializers.CharField()
+```
+
 ## View filter-backend field lists
 
 `ordering_fields`, `filterset_fields` and `search_fields` are resolved against the model the view's
