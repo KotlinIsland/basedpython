@@ -235,6 +235,21 @@ print(first, by_reload_user.VALUE)
     ),
 ];
 
+/// a namespace package, a directory without an `__init__`, imports as python imports it, and so
+/// does a module in it
+const NAMESPACE_PACKAGE: &[(&str, &str)] = &[
+    ("by_namespace_pkg/mod", "X = 1\n"),
+    (
+        "main",
+        r#"
+import by_namespace_pkg
+import by_namespace_pkg.mod
+
+print(by_namespace_pkg.__name__, list(by_namespace_pkg.__path__) != [], by_namespace_pkg.mod.X)
+"#,
+    ),
+];
+
 /// a failing `from` import reports the error python reports: a submodule's own missing
 /// dependency, an `AttributeError` the module's body raises, the name that is not there, and
 /// the name a module still being imported has not bound yet
@@ -1150,6 +1165,14 @@ fn a_reloaded_module_binds_what_its_modules_hold_now() {
         return;
     };
     agrees_with_python(&python, "lazy_reload", RELOAD);
+}
+
+#[test]
+fn a_namespace_package_imports_as_python_imports_it() {
+    let Some(python) = python() else {
+        return;
+    };
+    agrees_with_python(&python, "lazy_namespace_package", NAMESPACE_PACKAGE);
 }
 
 #[test]

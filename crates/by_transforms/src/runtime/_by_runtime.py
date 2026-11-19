@@ -2942,6 +2942,10 @@ def _lazy_module(name, package=None):
     if "." in name:
         return _by_il.import_module(name)
     spec = _by_iu.find_spec(name)
+    if spec is not None and spec.loader is None and spec.submodule_search_locations is not None:
+        # a namespace package, whose spec has no loader until it is imported. it has no body
+        # whose running could be deferred, so importing it now runs nothing
+        return _by_il.import_module(name)
     if spec is None or spec.loader is None:
         raise ModuleNotFoundError(f"No module named {name!r}", name=name)
     spec.loader = _by_iu.LazyLoader(spec.loader)
