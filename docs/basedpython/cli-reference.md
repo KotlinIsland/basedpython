@@ -289,11 +289,12 @@ outside the directories at the head of `sys.path`, which has no name to be built
 a `.by` saved while the program runs is transpiled again, as above, and runs that
 transpile until the next run builds its extension
 
+`by repl --in-place` starts a session in place, see [`by repl`](#by-repl)
+
 what it does not cover yet:
 
 - a `.by` module added while the program runs is not imported: the program imports
     the modules of the project the run checked
-- `by repl` has no `--in-place`
 
 `--in-build` names a tree a run in place has none of, so the two cannot be combined
 
@@ -527,6 +528,7 @@ by repl                             # an interactive session, on the project's i
 by repl --python python3.14         # on another interpreter
 by repl --module app.main           # starting in a module of the project, after running it
 by repl --module scripts/seed.by    # starting in a file of the project, run as a script
+by repl --in-place                  # against the project's own directories
 ```
 
 an interactive session in which you type basedpython, each input checked and transpiled as the
@@ -537,7 +539,10 @@ console to complete against, and `--events PORT` tells the console, on a connect
 whether standard input is read for an input or by the program. `--module MODULE` starts the
 session in a module of the project, or in a file of it given by its path, which runs as `by run` runs one: it runs first, and each input is its continuation. what the
 session wrote into the staged tree is carried back to the project when it ends, as `by run`
-carries a program's. see [the repl](features/repl.md)
+carries a program's. `--in-place` runs the session against the project's own directories, as
+[`by run --in-place`](#by-run) runs a program: a module's `__file__` and a package's `__path__`
+are the project's, a python the session starts imports the project's `.by` modules, and there
+is nothing to carry back. see [the repl](features/repl.md)
 
 ## `by build`
 

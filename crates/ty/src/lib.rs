@@ -167,6 +167,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             session_file,
             events,
             module,
+            in_place,
         } => by_repl::cmd_repl(
             min_version.as_deref(),
             &lowering,
@@ -175,6 +176,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
                 session_file: session_file.as_deref(),
                 events,
                 module: module.as_deref(),
+                in_place,
             },
         ),
         Command::Init {

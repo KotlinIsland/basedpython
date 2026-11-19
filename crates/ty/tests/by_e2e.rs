@@ -6700,8 +6700,18 @@ fn run_profile_maps_a_module_a_test_runner_compiled() {
 /// what a `by repl` session in `dir` printed, and how it ended, given `input` on its standard
 /// input, which is not a terminal: no prompts are written
 fn repl_session(dir: &Path, input: &str, extra: &[&str]) -> (Option<i32>, String, String) {
+    repl_session_of(by_command(), dir, input, extra)
+}
+
+/// [`repl_session`], of `by` as `command` starts it
+fn repl_session_of(
+    mut command: Command,
+    dir: &Path,
+    input: &str,
+    extra: &[&str],
+) -> (Option<i32>, String, String) {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    let mut child = by_command()
+    let mut child = command
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env("NO_COLOR", "1")
         .args(["repl", "--python", &python])
@@ -7068,6 +7078,82 @@ fn repl_does_not_start_in_a_module_the_project_does_not_have() {
     assert_eq!(stdout, "");
     assert!(
         stderr.contains("no module named `app.nowhere` in the project"),
+        "{stderr}"
+    );
+}
+
+/// what a `by repl --in-place` session in `dir`, with its run cache in `cache`, printed, and how it
+/// ended, as [`repl_session`] says
+fn repl_in_place_session(
+    dir: &Path,
+    cache: &Path,
+    input: &str,
+    extra: &[&str],
+) -> (Option<i32>, String, String) {
+    let mut command = by_command();
+    command.env("XDG_CACHE_HOME", cache);
+    repl_session_of(command, dir, input, &[&["--in-place"], extra].concat())
+}
+
+/// a session run in place imports the project's modules where they are: a module's `__file__` is
+/// the project's, the session runs in the directory it was started in, a python it starts imports
+/// the project's `.by` modules too, and what it writes through a package's `__path__` is written
+/// into the project, with nothing to carry back when it ends
+#[test]
+fn repl_in_place_imports_the_project_s_modules_where_they_are() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    project_with_a_module(dir.path());
+    let before = sources_below(dir.path());
+    let (status, stdout, stderr) = repl_in_place_session(
+        dir.path(),
+        cache.path(),
+        "import os\nimport subprocess\nimport sys\nimport pkg.calc\n\
+         pkg.calc.__file__ == os.path.join(os.getcwd(), 'pkg', 'calc.by')\n\
+         child = 'import pkg.calc; print(pkg.calc.__file__, pkg.calc.fib(10))'\n\
+         subprocess.run([sys.executable, '-c', child], capture_output=True, text=True).stdout\n\
+         open(os.path.join(pkg.__path__[0], 'made.txt'), 'w').write('made')\n",
+        &[],
+    );
+    assert_eq!(status, Some(0), "{stderr}");
+    let calc = canonical(&dir.path().join("pkg/calc.by"));
+    assert_eq!(stdout, format!("True\n'{calc} 55\\n'\n4\n"), "{stderr}");
+    assert!(!stderr.contains("wrote back"), "{stderr}");
+    let mut expected = before;
+    expected.insert(PathBuf::from("pkg/made.txt"));
+    assert_eq!(sources_below(dir.path()), expected, "{stderr}");
+}
+
+/// run in place, `--module` takes the path of a file, as `by run --in-place` does, and starts in
+/// it as `python -i` starts in a script: as `__main__` in no package, with the project's own
+/// directory of it at the head of `sys.path`
+#[test]
+fn repl_in_place_starts_in_a_file_given_by_its_path_as_a_script() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    project_with_a_program(dir.path());
+    let scripts = dir.path().join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::write(
+        scripts.join("start.by"),
+        "import os\nimport sys\n\nhere = sys.path[0]\nprint('started')\n",
+    )
+    .unwrap();
+    let (status, stdout, stderr) = repl_in_place_session(
+        dir.path(),
+        cache.path(),
+        "(__name__, __package__, __spec__, sys.argv[0])\n\
+         __file__ == os.path.join(os.getcwd(), 'scripts', 'start.by')\n\
+         here\n",
+        &["--module", "scripts/start.by"],
+    );
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "started\n('__main__', None, None, 'scripts/start.by')\nTrue\n'{}'\n",
+            canonical(&scripts)
+        ),
         "{stderr}"
     );
 }

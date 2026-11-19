@@ -34,6 +34,14 @@ the project has check errors, and what it writes into the staged tree — a file
 and what is not carried back is kept in the staged tree, whose path is said, with the session
 still exiting as its interpreter did
 
+`by repl --in-place` starts the session against the project's own directories instead, as
+[`by run --in-place`](../cli-reference.md#by-run) runs a program: `import app.pricing` imports
+`app/pricing.by` where it is, its `__file__` is that file, a package's `__path__` is its
+directory in the project, and a python the session starts with `subprocess` or
+`multiprocessing` imports the project's `.by` modules too. what the session writes lands where
+python puts it, so nothing is carried back when it ends. `--module` takes a module or a file as
+it does without it
+
 ## a session is a module
 
 the inputs that ran, in order, are the source of one module, and each new input is that

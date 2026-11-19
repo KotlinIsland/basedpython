@@ -347,7 +347,8 @@ its canonical path:
 - `runs/<digest>/` is what one run needs beside its modules: the runner
     (`_by_runner.py`, the one a staged tree has), the map, `_by_project.py`, the
     runtime's one copy, the pytest and coverage.py plugins, the `boot/` a python
-    the program starts gets the import support from, the record of what the modules
+    the program starts gets the import support from, the python half of a `by repl`
+    session (`_by_repl.py`), the record of what the modules
     were transpiled with (`_by_run.json`), and the list of the objects the map and
     `_by_project.py` name.
     it is named by the sha-256 of those files as they would be written at a fixed
@@ -525,9 +526,22 @@ of each child that imports it, and a reload of an extension cannot run its new c
 python loads an extension module's shared library once for each process. a python the
 program starts finds the extensions through the same path hook
 
-what a staged run has that a run in place does not yet: `by repl`. a `.by` module added
-while the program runs is not imported, since the path hook answers for the modules of the
-map
+### `by repl --in-place`
+
+a session in place is checked and transpiled into the run cache as a program is, by
+`stage_in_place`, which `by run --in-place` shares: the run directory holds `_by_repl.py`,
+the python half of a session, beside the runner, and the session starts it with the
+search path as the runner is started, `--path DIR` for each directory: every module root
+for a session that starts in no module, or in a module named, and for one that starts in a
+file given by its path, that file's directory and the directories after it, as for a
+script. `_by_repl.py` gives itself the import support with the runner's
+`_install_in_place`, so the session imports the project's modules where they are, and
+so does a python it starts, through the run directory's `boot/`. the module a session
+starts in runs as `__main__` from the session's own transpile of it, as it does in a
+staged session. nothing is carried back when the session ends
+
+a `.by` module added while the program runs is not imported, since the path hook answers
+for the modules of the map
 
 ## reverse transforms
 

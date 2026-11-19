@@ -214,6 +214,15 @@ pub(crate) enum Command {
         /// is a function like any other in a session: nothing calls it
         #[arg(long, value_name = "MODULE")]
         module: Option<ModuleName>,
+        /// run against the project's own directories rather than a staged copy of them, as
+        /// `by run --in-place` does
+        ///
+        /// the working directory, `__file__` and a package's `__path__` are the project's, so
+        /// what the session writes lands where python would put it, and nothing is carried back
+        /// when it ends. each `.by` module is imported from its transpile, kept in the user cache
+        /// directory, by the session and by every python it starts
+        #[arg(long)]
+        in_place: bool,
     },
 
     /// Start a new project.

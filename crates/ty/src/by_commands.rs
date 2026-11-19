@@ -471,30 +471,35 @@ pub(crate) fn stage_run(
     }))
 }
 
-/// a program `by run --in-place` runs: the project checked and transpiled into the run cache, and
-/// what runs as `__main__`
-struct InPlaceRun {
+/// what `by run --in-place` and `by repl --in-place` both start from: the project checked and
+/// transpiled into the run cache, and what runs as `__main__`
+pub(crate) struct InPlaceRun {
     /// where the command was invoked, which is where the program runs
-    cwd: PathBuf,
-    interpreter: Interpreter,
+    pub(crate) cwd: PathBuf,
+    pub(crate) interpreter: Interpreter,
+    /// what the project was transpiled for: the interpreter's version unless told otherwise
+    pub(crate) config: Config,
+    /// the means to build the project's db again, unfrozen
+    pub(crate) rebuilder: Rebuilder,
     /// the run's directory in the cache, which holds the runner
-    run: PublishedRun,
-    entry: Entry,
+    pub(crate) run: PublishedRun,
+    /// what runs as `__main__`: the module or file `by run` runs, or the one a session starts in
+    pub(crate) entry: Option<Entry>,
     /// the project's directories at the head of `sys.path`, see
     /// [`by_stage::run_module::search_path`]
-    search_path: Vec<PathBuf>,
+    pub(crate) search_path: Vec<PathBuf>,
 }
 
-/// check and transpile the project around the working directory into the run cache for `by run
-/// --in-place` to run `module` out of, on the interpreter `python_flag` names or discovery finds,
-/// its modules compiled to extensions too when `compiled`. `Err` is the exit status of a project
-/// that cannot run, having said why
-fn stage_in_place(
+/// check and transpile the project around the working directory into the run cache for `target`
+/// to run out of in place, on the interpreter `python_flag` names or discovery finds, its modules
+/// compiled to extensions too when `compiled`. `Err` is the exit status of a project that cannot
+/// run, having said why
+pub(crate) fn stage_in_place(
     min_version: Option<&str>,
     lowering: &LoweringArgs,
     python_flag: Option<&Path>,
     compiled: bool,
-    module: Option<&str>,
+    run_target: RunTarget<'_>,
 ) -> anyhow::Result<Result<InPlaceRun, ExitStatus>> {
     let cache_root = run_cache::cache_root(user_cache_dir().as_deref())?;
     let PreparedRun {
@@ -510,17 +515,10 @@ fn stage_in_place(
         entry,
         environment,
         given_stamps,
-    } = match prepare_run(
-        min_version,
-        lowering,
-        python_flag,
-        RunTarget::Module(module),
-        &cache_root,
-    )? {
+    } = match prepare_run(min_version, lowering, python_flag, run_target, &cache_root)? {
         Ok(prepared) => prepared,
         Err(status) => return Ok(Err(status)),
     };
-    let entry = entry.context("a program runs what it is given or the configured entry point")?;
     let mut cache = RunCache::open(&cache_root, &root)?;
     let mut entries: Vec<TracebackEntry> = Vec::new();
     // one copy of the runtime, beside the runner, as in a staged tree: no module of the project
@@ -552,21 +550,28 @@ fn stage_in_place(
         return Ok(Err(status));
     }
     by_stage::staging::lay_out_modules(&db, &root, &roots)?;
-    let search_path = by_stage::run_module::search_path(&entry, &roots, &root);
-    let extensions = if compiled {
-        // no added context, as for a staged run: every way `probe` fails names the interpreter
-        let toolchain = by_build::Toolchain::probe(&interpreter.path)?;
-        compile_in_place(
-            &mut cache,
-            &db,
-            &entries,
-            &entry,
-            &search_path,
-            &toolchain,
-            &running_compile_options(&project, config.clone()),
-        )?
-    } else {
-        Vec::new()
+    // a session that starts in no module of the project has the module tree at the head of
+    // `sys.path`, as a module run has
+    let search_path = match &entry {
+        Some(entry) => by_stage::run_module::search_path(entry, &roots, &root),
+        None => roots.clone(),
+    };
+    let extensions = match &entry {
+        Some(entry) if compiled => {
+            // no added context, as for a staged run: every way `probe` fails names the
+            // interpreter
+            let toolchain = by_build::Toolchain::probe(&interpreter.path)?;
+            compile_in_place(
+                &mut cache,
+                &db,
+                &entries,
+                entry,
+                &search_path,
+                &toolchain,
+                &running_compile_options(&project, config.clone()),
+            )?
+        }
+        _ => Vec::new(),
     };
     let packages = directory_packages(
         &db,
@@ -609,6 +614,7 @@ fn stage_in_place(
             launcher: Some(PathBuf::from(BY_RUNNER_FILENAME)),
             files: [
                 BY_PROJECT_FILENAME,
+                BY_REPL_FILENAME,
                 BY_PYTEST_PLUGIN_FILENAME,
                 BY_COVERAGE_PLUGIN_FILENAME,
                 BY_SITECUSTOMIZE_PATH,
@@ -625,6 +631,7 @@ fn stage_in_place(
                 sourcemap_module(&entries, tree, &own)?,
             ),
             (PathBuf::from(BY_RUNNER_FILENAME), runner.clone()),
+            (PathBuf::from(BY_REPL_FILENAME), BY_REPL_SRC.to_owned()),
             (PathBuf::from(BY_PROJECT_FILENAME), project.clone()),
             (PathBuf::from(RUN_RECORD_FILENAME), record.clone()),
             (
@@ -653,6 +660,8 @@ fn stage_in_place(
     Ok(Ok(InPlaceRun {
         cwd,
         interpreter,
+        config,
+        rebuilder,
         run,
         entry,
         search_path,
@@ -1020,13 +1029,22 @@ fn cmd_run_in_place(
     let InPlaceRun {
         cwd,
         interpreter,
+        config: _,
+        rebuilder: _,
         run,
         entry,
         search_path,
-    } = match stage_in_place(min_version, lowering, python_flag, compiled, module)? {
+    } = match stage_in_place(
+        min_version,
+        lowering,
+        python_flag,
+        compiled,
+        RunTarget::Module(module),
+    )? {
         Ok(run) => run,
         Err(status) => return Ok(status),
     };
+    let entry = entry.context("a program runs what it is given or the configured entry point")?;
     let mut command = interpreter_command(&interpreter.path, launcher);
     command.arg(run.dir().join(BY_RUNNER_FILENAME));
     for directory in &search_path {
@@ -2804,6 +2822,7 @@ _SCRIPT_NAMES = frozenset(globals())
 
 import ast
 import contextlib
+import importlib.machinery
 import io
 import json
 import linecache
@@ -3106,7 +3125,15 @@ def _start_in(session, main_module, start):
     own directory at the head of `sys.path`."""
     by_path = start["file"]
     try:
-        if "script" in start:
+        if "script" in start and _by_runner.IN_PLACE:
+            # the project's own file, whose directory is at the head of `sys.path` already
+            loader = (
+                _by_runner._ByModuleLoader("__main__", by_path)
+                if _by_runner.is_by_module(by_path)
+                else importlib.machinery.SourceFileLoader("__main__", by_path)
+            )
+            package = spec = directory = None
+        elif "script" in start:
             staged = os.path.join(_by_runner._TREE, start["script"])
             loader = _by_runner._BySourceLoader("__main__", staged, by_path)
             package = spec = None
@@ -3121,6 +3148,7 @@ def _start_in(session, main_module, start):
         return
     if directory is not None:
         sys.path[0] = directory
+    if "script" in start:
         main_module.__cached__ = None
         # as python gives a script them: the path as it was typed, and that path made absolute,
         # which through a symbolic link names the link
@@ -3139,6 +3167,11 @@ def main():
     session = _Session()
     sys.meta_path.insert(0, _by_runner._ByFinder())
     sys.excepthook = _by_runner._excepthook
+    # in place, each of the project's directories at the head of `sys.path`, in order, named as
+    # `by run` names them to the runner
+    search_path = [path for flag, path in zip(sys.argv[1::2], sys.argv[2::2]) if flag == "--path"]
+    if _by_runner.IN_PLACE:
+        _by_runner._install_in_place(search_path)
     sys.argv = [""]
     main_module = _by_runner._script_main(_SCRIPT_NAMES)
     sys.modules["__main__"] = main_module

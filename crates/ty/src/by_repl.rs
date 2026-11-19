@@ -31,8 +31,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use by_stage::project::Rebuilder;
+use by_stage::run_cache::PublishedRun;
 use by_stage::run_module::Entry;
 use by_stage::session::{Refusal, Session, input_status};
+use by_stage::write_back::Inventory;
 use by_transforms::config::Config;
 use ruff_db::diagnostic::render::{FullRenderer, Renderer};
 use ruff_db::diagnostic::{
@@ -56,7 +58,9 @@ use ty_static::EnvVars;
 
 use crate::ExitStatus;
 use crate::args::LoweringArgs;
-use crate::by_commands::{BY_REPL_FILENAME, RunTarget, StagedRun, stage_run};
+use crate::by_commands::{
+    BY_REPL_FILENAME, InPlaceRun, RunTarget, StagedRun, stage_in_place, stage_run,
+};
 use crate::by_signals::Forwarding;
 
 /// how long the interpreter has to connect and send its token once it has started: it does both
@@ -75,6 +79,24 @@ pub(crate) struct ReplFlags<'a> {
     /// `--module`: the module of the project the session starts in, or the file it starts in as
     /// a script
     pub(crate) module: Option<&'a str>,
+    /// `--in-place`: run against the project's own directories rather than a staged copy of them
+    pub(crate) in_place: bool,
+}
+
+/// where a session's python runs out of
+enum Prepared {
+    /// a tree the project was staged into, with what was in it before the session started, for
+    /// what the session writes there to be carried back
+    Staged {
+        tree: tempfile::TempDir,
+        inventory: Inventory,
+    },
+    /// the project's own directories, the run cache's directory for the session holding what runs
+    /// it, and the directories at the head of `sys.path`
+    InPlace {
+        run: PublishedRun,
+        search_path: Vec<PathBuf>,
+    },
 }
 
 #[expect(clippy::exit, clippy::print_stderr)]
@@ -89,26 +111,54 @@ pub(crate) fn cmd_repl(
     // process lives as long as the session does
     let signals =
         Forwarding::install().context("could not handle the signals that end a session")?;
-    let staged = match stage_run(
-        min_version,
-        lowering,
-        flags.python,
-        false,
-        RunTarget::Session(flags.module),
-    )? {
-        Ok(staged) => staged,
-        Err(status) => return Ok(status),
+    let target = RunTarget::Session(flags.module);
+    let (cwd, interpreter, config, rebuilder, entry, prepared) = if flags.in_place {
+        let InPlaceRun {
+            cwd,
+            interpreter,
+            config,
+            rebuilder,
+            run,
+            entry,
+            search_path,
+        } = match stage_in_place(min_version, lowering, flags.python, false, target)? {
+            Ok(run) => run,
+            Err(status) => return Ok(status),
+        };
+        (
+            cwd,
+            interpreter,
+            config,
+            rebuilder,
+            entry,
+            Prepared::InPlace { run, search_path },
+        )
+    } else {
+        let StagedRun {
+            cwd,
+            interpreter,
+            config,
+            tree,
+            rebuilder,
+            mirror,
+            entry,
+            ..
+        } = match stage_run(min_version, lowering, flags.python, false, target)? {
+            Ok(staged) => staged,
+            Err(status) => return Ok(status),
+        };
+        let inventory = mirror
+            .inventory(tree.path())
+            .context("could not read the staged tree before starting the session")?;
+        (
+            cwd,
+            interpreter,
+            config,
+            rebuilder,
+            entry,
+            Prepared::Staged { tree, inventory },
+        )
     };
-    let StagedRun {
-        cwd,
-        interpreter,
-        config,
-        tree,
-        rebuilder,
-        mirror,
-        entry,
-        ..
-    } = staged;
     let session_file = flags.session_file.map(|path| cwd.join(path));
     if let Some(path) = &session_file {
         fs::write(path, "").with_context(|| format!("could not write {}", path.display()))?;
@@ -125,8 +175,18 @@ pub(crate) fn cmd_repl(
     let port = listener.local_addr()?.port();
     let token = token();
     let mut command = Command::new(&interpreter.path);
+    match &prepared {
+        Prepared::Staged { tree, .. } => {
+            command.arg(tree.path().join(BY_REPL_FILENAME));
+        }
+        Prepared::InPlace { run, search_path } => {
+            command.arg(run.dir().join(BY_REPL_FILENAME));
+            for directory in search_path {
+                command.arg("--path").arg(directory);
+            }
+        }
+    }
     command
-        .arg(tree.path().join(BY_REPL_FILENAME))
         .env("BY_REPL_PORT", port.to_string())
         .env("BY_REPL_TOKEN", &token)
         // set either way, so a value this process was started with is never the session's
@@ -137,9 +197,6 @@ pub(crate) fn cmd_repl(
         // the editor's, not the program's
         .env_remove(EnvVars::BY_REPL_EVENTS_TOKEN)
         .current_dir(&cwd);
-    let inventory = mirror
-        .inventory(tree.path())
-        .context("could not read the staged tree before starting the session")?;
     let mut child = signals.start(&mut command).with_context(|| {
         format!(
             "could not run `{}`, the interpreter from {}",
@@ -165,11 +222,17 @@ pub(crate) fn cmd_repl(
     drop(repl);
     let code = crate::by_commands::exit_code(status);
     let mut notes = Vec::new();
-    if crate::by_commands::carry_back(&inventory, &cwd, &mut notes) {
-        crate::by_commands::keep_tree(tree, &mut notes);
-    } else {
-        // `process::exit` skips destructors, and the tree is a temporary directory
-        drop(tree);
+    // `process::exit` skips destructors: the tree is a temporary directory, and the run
+    // directory's lock goes with the process
+    match prepared {
+        Prepared::Staged { tree, inventory }
+            if crate::by_commands::carry_back(&inventory, &cwd, &mut notes) =>
+        {
+            crate::by_commands::keep_tree(tree, &mut notes);
+        }
+        // a session run in place wrote where python put what it wrote, and has nothing to carry
+        // back
+        prepared => drop(prepared),
     }
     let _ = crate::by_commands::tell(&notes, None);
     drop(signals);
