@@ -68,6 +68,7 @@ pub mod packages;
 pub mod project;
 pub mod record;
 pub mod restage;
+pub mod retranspile;
 pub mod run_cache;
 pub mod run_module;
 pub mod run_notes;

@@ -1,0 +1,228 @@
+//! transpiling again the `.by` modules of a program `by run --in-place` runs that were saved
+//! after the run transpiled them
+//!
+//! a program run in place imports each `.by` module from its transpile in the run cache, and a
+//! `.by` saved while the program runs is no longer what that transpile was made from. the program
+//! — the process `by run` started, or any python that one started in turn — finds that out as it
+//! imports the module, and has `by retranspile` transpile it again as the run transpiled the rest:
+//! with the run's configuration, out of the project as it is now, through the gate `by run` uses.
+//! the transpile goes into the run directory (see [`crate::run_cache::store_retranspiled`]), and
+//! what the program needs to import it, where it is and its `.by` lines, is answered as the map's
+//! tables spell an entry
+//!
+//! what the run was transpiled with is in the run directory's [`RUN_RECORD_FILENAME`]
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use by_transforms::config::Config;
+use ruff_db::system::SystemPath;
+
+use crate::project::{DiscoveredProject, build_run_project_db};
+use crate::record::{BuildRecord, build_identity};
+use crate::restage::{render_diagnostics, transpile_for_running};
+use crate::run_cache::store_retranspiled;
+use crate::runtime::RuntimeLayout;
+use crate::sourcemap::{pack_columns, pack_line_map};
+
+/// the file of a run directory recording what its modules were transpiled with
+pub const RUN_RECORD_FILENAME: &str = "_by_run.json";
+
+/// what the modules of a run directory were transpiled with, which a module transpiled again into
+/// it is transpiled with too
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunRecord {
+    /// as a build tree records it: which build of `by`, the project and its module roots, where
+    /// the runtime's helpers are, and the configuration
+    build: BuildRecord,
+    /// the python environment the project was checked against, when the run was told an
+    /// interpreter rather than finding the project's own environment
+    environment: Option<PathBuf>,
+}
+
+impl RunRecord {
+    /// the record of a run of the project rooted at `root`, with the module roots `roots`, its
+    /// runtime laid out as `runtime`, transpiled with `config` and checked against `environment`
+    pub fn new(
+        root: &Path,
+        roots: &[PathBuf],
+        runtime: &RuntimeLayout,
+        config: &Config,
+        environment: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            build: BuildRecord::new(root, roots, None, false, runtime, config)?,
+            environment: environment.map(Path::to_path_buf),
+        })
+    }
+
+    /// the text of [`RUN_RECORD_FILENAME`]
+    pub fn render(&self) -> anyhow::Result<String> {
+        let mut rendered =
+            serde_json::to_string_pretty(self).context("could not render the run's record")?;
+        rendered.push('\n');
+        Ok(rendered)
+    }
+
+    fn read(run: &Path) -> anyhow::Result<Self> {
+        let path = run.join(RUN_RECORD_FILENAME);
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("could not read {}", path.display()))
+    }
+}
+
+/// one `.by` module transpiled again, as the map's tables spell its entry
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Retranspiled {
+    /// the file asked about, as it was named
+    source: PathBuf,
+    /// where the transpile is, which is the entry's key in each of the map's tables
+    key: PathBuf,
+    /// the `.by`, as the map names it
+    by_path: PathBuf,
+    /// the line table, packed as `SOURCEMAP` packs it
+    lines: String,
+    /// the columns, packed as `COLUMNS` packs them
+    columns: String,
+    /// the entry of `DIGESTS`: the digests of the `.by` that was read and the python written
+    digests: Digests,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Digests {
+    by: String,
+    py: String,
+}
+
+/// why one `.by` module was not transpiled again
+#[derive(Debug, serde::Serialize)]
+pub struct Refusal {
+    /// the file asked about, as it was named
+    source: PathBuf,
+    /// one sentence, written for a user
+    refused: String,
+    /// the errors behind it, one line each, when it does not check
+    diagnostics: Vec<String>,
+}
+
+/// what became of one module of a [`retranspile`]
+#[derive(Debug, serde::Serialize)]
+#[serde(untagged)]
+pub enum Retranspile {
+    Transpiled(Retranspiled),
+    Refused(Refusal),
+}
+
+impl Retranspile {
+    pub fn is_refused(&self) -> bool {
+        matches!(self, Self::Refused(_))
+    }
+}
+
+/// transpile `files`, `.by` modules of the program running out of the run directory `run`, again,
+/// into `run`, as the run transpiled them: each is refused on its own, when it is not one of the
+/// project's sources or does not check, and every one is when this is not the build of `by` that
+/// transpiled the run, whose transpile it could not promise to reproduce
+///
+/// the run records the stamps it was given, and `settle` adds to the configuration those `by`
+/// works out for itself out of the project, at its root: a module transpiled again is transpiled
+/// out of the project as it is now
+pub fn retranspile(
+    run: &Path,
+    files: &[PathBuf],
+    settle: impl FnOnce(&mut Config, &Path),
+) -> anyhow::Result<Vec<Retranspile>> {
+    let record = RunRecord::read(run)?;
+    let refuse = |source: &Path, refused: String, diagnostics: Vec<String>| {
+        Retranspile::Refused(Refusal {
+            source: source.to_path_buf(),
+            refused,
+            diagnostics,
+        })
+    };
+    let identity = match build_identity() {
+        Ok(identity) => identity,
+        Err(reason) => {
+            return Ok(files
+                .iter()
+                .map(|file| refuse(file, reason.to_owned(), Vec::new()))
+                .collect());
+        }
+    };
+    if record.build.by_build != identity {
+        return Ok(files
+            .iter()
+            .map(|file| {
+                refuse(
+                    file,
+                    format!(
+                        "the program's modules were transpiled by by {}, and this is by \
+                         {identity}, which may transpile them otherwise",
+                        record.build.by_build
+                    ),
+                    Vec::new(),
+                )
+            })
+            .collect());
+    }
+    let mut config = record.build.config()?;
+    settle(&mut config, &record.build.project_root);
+    let environment = record
+        .environment
+        .as_deref()
+        .map(|environment| {
+            SystemPath::from_std_path(environment)
+                .with_context(|| format!("non-utf8 path: {}", environment.display()))
+        })
+        .transpose()?;
+    let project = DiscoveredProject::discover(&record.build.project_root)?;
+    let (db, sources, rebuilder, _) = build_run_project_db(&project, environment)?;
+    let copies: Vec<String> = record
+        .build
+        .runtime_layout()
+        .files()
+        .filter_map(|copy| std::fs::read_to_string(run.join(copy)).ok())
+        .collect();
+    let mut outcomes = Vec::with_capacity(files.len());
+    for file in files {
+        let wanted = dunce::canonicalize(file).unwrap_or_else(|_| file.clone());
+        let Some(source) = sources.iter().find(|(path, _)| {
+            *path == wanted || dunce::canonicalize(path).is_ok_and(|path| path == wanted)
+        }) else {
+            outcomes.push(refuse(
+                file,
+                format!(
+                    "`{}` is not one of the project's `.by` sources",
+                    file.display()
+                ),
+                Vec::new(),
+            ));
+            continue;
+        };
+        match transpile_for_running(&db, source, &record.build, &config, &rebuilder, &copies)? {
+            Ok((entry, python)) => {
+                let entry = store_retranspiled(run, entry, &python)?;
+                outcomes.push(Retranspile::Transpiled(Retranspiled {
+                    source: file.clone(),
+                    lines: pack_line_map(&entry.line_map),
+                    columns: pack_columns(&entry.columns),
+                    digests: Digests {
+                        by: entry.by_digest,
+                        py: entry.py_digest,
+                    },
+                    key: entry.py_path,
+                    by_path: entry.by_path,
+                }));
+            }
+            Err(diagnostics) => outcomes.push(refuse(
+                file,
+                format!("`{}` does not check", file.display()),
+                render_diagnostics(&*db, &diagnostics),
+            )),
+        }
+    }
+    Ok(outcomes)
+}

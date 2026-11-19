@@ -364,7 +364,7 @@ fn columns_line(entry: &TracebackEntry) -> String {
 /// lines is the one packed as the empty string
 ///
 /// nothing it writes needs escaping in a string literal
-fn pack_line_map(line_map: &[Option<u32>]) -> String {
+pub(crate) fn pack_line_map(line_map: &[Option<u32>]) -> String {
     let mut packed = String::new();
     for (index, line) in line_map.iter().enumerate() {
         if index > 0 {
@@ -385,7 +385,7 @@ fn pack_line_map(line_map: &[Option<u32>]) -> String {
 /// joined, so a line with no runs is still one line: `;;` is two of them
 ///
 /// nothing it writes needs escaping in a string literal
-fn pack_columns(columns: &Columns) -> String {
+pub(crate) fn pack_columns(columns: &Columns) -> String {
     let mut packed = String::new();
     for line in columns {
         for (index, segment) in line.iter().enumerate() {

@@ -17,7 +17,11 @@
 //! - `runs/<digest>/`: what one run needs beside its modules: the runner, the map from each
 //!   module's transpile to its `.by` and lines, the record of the project, the runtime's helpers,
 //!   and the list of the objects the map names. it is named by the sha-256 of those files, so a run
-//!   that needs what an earlier run needed runs out of the earlier run's directory
+//!   that needs what an earlier run needed runs out of the earlier run's directory. its
+//!   `retranspiled/` holds, named as the objects are, the transpile of each `.by` module saved while
+//!   a program runs out of it, which the program has `by` make when it imports the module
+//! - `runs/<digest>/boot/`: what puts the import support in each python the program starts: a
+//!   `sitecustomize` that loads the runner out of the run directory
 //! - `locks/<digest>`: a lock on each run directory, which every process running a program out of
 //!   it holds shared while the program runs. its modification time is when it last started one
 //! - `lock`: the project's lock, held shared by a run while it writes into the cache, and
@@ -47,6 +51,7 @@
 //! a run directory is removed by renaming it under `tmp/` first, so a name never holds part of one
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -73,6 +78,10 @@ const OBJECTS: &str = "objects";
 const RUNS: &str = "runs";
 const LOCKS: &str = "locks";
 const TMP: &str = "tmp";
+
+/// the directory of a run directory holding the modules transpiled again while a program ran out of
+/// it
+const RETRANSPILED: &str = "retranspiled";
 
 /// the file of a run directory listing the objects its map names, one a line, relative to
 /// `objects/`
@@ -139,14 +148,12 @@ impl RunCache {
     /// its python
     pub fn store_module(&mut self, emitted: &Transpiled<'_>) -> anyhow::Result<TracebackEntry> {
         let mut entry = describe_module(emitted);
-        let digest = object_digest(&entry.by_path, emitted.python.as_bytes());
-        let relative = format!("{}/{}.py", &digest[..2], &digest[2..]);
-        let path = self.dir.join(OBJECTS).join(&relative);
-        let held =
-            read_whole(&path).is_some_and(|held| object_digest(&entry.by_path, &held) == digest);
-        if !held {
-            write_file(&self.dir, &path, emitted.python.as_bytes())?;
-        }
+        let (path, relative) = store_object(
+            &self.dir,
+            &self.dir.join(OBJECTS),
+            &entry.by_path,
+            emitted.python.as_bytes(),
+        )?;
         entry.py_path = path;
         self.objects.insert(relative);
         Ok(entry)
@@ -185,6 +192,59 @@ impl RunCache {
             _lock: lock,
         })
     }
+}
+
+/// `python`, the module `entry` describes, of the program running out of the run directory `run`,
+/// transpiled again since `run` was published: stored in `run`'s `retranspiled/`, and `entry`
+/// with what it stored as its python
+///
+/// it goes in the run directory rather than among the objects, which garbage collection removes
+/// once no run directory lists them, so it lasts as long as the run directory does: at least while
+/// a program runs out of it. it is named as an object is, so two processes of a program that
+/// transpile a module alike write the same bytes to the same name
+pub fn store_retranspiled(
+    run: &Path,
+    mut entry: TracebackEntry,
+    python: &str,
+) -> anyhow::Result<TracebackEntry> {
+    let project = run
+        .parent()
+        .filter(|runs| runs.file_name() == Some(OsStr::new(RUNS)))
+        .and_then(Path::parent)
+        .filter(|_| run.is_dir())
+        .with_context(|| {
+            format!(
+                "`{}` is not a run directory of the run cache",
+                run.display()
+            )
+        })?;
+    let (path, _) = store_object(
+        project,
+        &run.join(RETRANSPILED),
+        &entry.by_path,
+        python.as_bytes(),
+    )?;
+    entry.py_path = path;
+    Ok(entry)
+}
+
+/// `python`, transpiled from the `.by` at `by_path`, stored in `objects`, written whole through
+/// `dir`'s `tmp/`: where it is, and where relative to `objects`. the file is named by
+/// [`object_digest`], and kept as it is when it holds what that name says
+fn store_object(
+    dir: &Path,
+    objects: &Path,
+    by_path: &Path,
+    python: &[u8],
+) -> anyhow::Result<(PathBuf, String)> {
+    let digest = object_digest(by_path, python);
+    let relative = format!("{}/{}.py", &digest[..2], &digest[2..]);
+    let path = objects.join(&relative);
+    let held = read_whole(&path).is_some_and(|held| object_digest(by_path, &held) == digest);
+    if !held {
+        write_file(dir, &path, python)?;
+    }
+    Ok((path, relative))
 }
 
 /// the user cache directory, `cache_dir`, as the cache takes it: absolute, or refused

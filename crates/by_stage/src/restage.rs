@@ -42,13 +42,13 @@ use ruff_db::diagnostic::render::{ConciseRenderer, Renderer};
 use ruff_db::diagnostic::{Diagnostic, DisplayDiagnosticConfig, FileResolver, Severity};
 use ty_project::ProjectDatabase;
 
-use crate::emit::{CheckGate, Emit, Transpiled, check_and_transpile};
+use crate::emit::{CheckGate, Emit, Emitted, Transpiled, check_and_transpile};
 use crate::project::{BY_SOURCES, Rebuilder, project_sources};
 use crate::record::{BY_BUILD_FILENAME, BuildRecord, build_identity};
 use crate::sourcemap::{
-    BY_SOURCEMAP_FILENAME, RewriteRefusal, content_digest, describe_module, map_digest,
-    restaged_files, rewrite_sourcemap_entry, sourcemap_build, sourcemap_key_for, tree_key,
-    with_restaged_files,
+    BY_SOURCEMAP_FILENAME, RewriteRefusal, TracebackEntry, content_digest, describe_module,
+    map_digest, restaged_files, rewrite_sourcemap_entry, sourcemap_build, sourcemap_key_for,
+    tree_key, with_restaged_files,
 };
 use crate::staging::transpiled_destination;
 use crate::verbatim::verbatim_destination;
@@ -427,35 +427,6 @@ fn restage_transpiled(
         )));
     }
 
-    // the generated text travels with its description, because the two are one
-    // transpile: a caller that re-read either of them separately could pair a line
-    // table with bytes it does not describe
-    let mut produced: Option<(crate::sourcemap::TracebackEntry, String)> = None;
-    let mut requirements = by_transforms::RuntimeRequirements::default();
-    let outcome = check_and_transpile(
-        db,
-        std::slice::from_ref(&(source.clone(), *source_file)),
-        &mut Emit {
-            config: &tree.config,
-            // the gate `by run` uses: a program that fails `by check` must not
-            // run, and a module reloaded into a running one is that program
-            // continuing
-            gate: CheckGate::AllErrors,
-            rebuilder: &tree.rebuilder,
-            requirements: &mut requirements,
-            // a re-stage writes modules back into a tree the build already laid
-            // out, so what it records is thrown away: whatever copy of the runtime
-            // a module imports is already sitting where the build put it
-            runtime: Some(&mut tree.record.runtime_layout()),
-            roots: &tree.record.module_roots,
-            root: &tree.record.project_root,
-        },
-        |emitted: &Transpiled<'_>| {
-            produced = Some((describe_module(emitted), emitted.python.to_owned()));
-            Ok(())
-        },
-    )?;
-
     // the running program has already run its file of helpers, and that file was written before
     // this edit: what it doesn't hold, the module says itself
     let copies: Vec<String> = tree
@@ -464,47 +435,25 @@ fn restage_transpiled(
         .files()
         .filter_map(|copy| std::fs::read_to_string(tree.directory.join(copy)).ok())
         .collect();
-    let outcome = if !copies.is_empty()
-        && requirements
-            .told()
-            .values()
-            .any(|row| !copies.iter().all(|copy| copy.contains(row.as_str())))
-    {
-        let config = by_transforms::Config {
-            told_in_module: true,
-            ..tree.config.clone()
-        };
-        produced = None;
-        check_and_transpile(
-            db,
-            std::slice::from_ref(&(source.clone(), *source_file)),
-            &mut Emit {
-                config: &config,
-                gate: CheckGate::AllErrors,
-                rebuilder: &tree.rebuilder,
-                requirements: &mut by_transforms::RuntimeRequirements::default(),
-                runtime: Some(&mut tree.record.runtime_layout()),
-                roots: &tree.record.module_roots,
-                root: &tree.record.project_root,
-            },
-            |emitted: &Transpiled<'_>| {
-                produced = Some((describe_module(emitted), emitted.python.to_owned()));
-                Ok(())
-            },
-        )?
-    } else {
-        outcome
-    };
-
-    let Some((mut entry, python)) = produced.filter(|_| outcome.ok) else {
-        return Ok(Err(refuse_file(
-            file,
-            format!(
-                "`{}` does not check, so it cannot be reloaded into a running program",
-                file.display(),
-            ),
-            render_diagnostics(db, &outcome.diagnostics),
-        )));
+    let (mut entry, python) = match transpile_for_running(
+        db,
+        &(source.clone(), *source_file),
+        &tree.record,
+        &tree.config,
+        &tree.rebuilder,
+        &copies,
+    )? {
+        Ok(produced) => produced,
+        Err(diagnostics) => {
+            return Ok(Err(refuse_file(
+                file,
+                format!(
+                    "`{}` does not check, so it cannot be reloaded into a running program",
+                    file.display(),
+                ),
+                render_diagnostics(db, &diagnostics),
+            )));
+        }
     };
     // the key the map already holds, so the rewritten file differs in the two
     // lines that had to move and in nothing else
@@ -539,6 +488,71 @@ fn restage_transpiled(
         py_digest: entry.py_digest,
         generated,
     }))
+}
+
+/// `source`, a module of a program that is running already, transpiled as the build `record`
+/// names transpiled the rest of it, with the gate `by run` uses: a program that fails `by check`
+/// must not run, and a module put into a running one is that program continuing. `Err` holds the
+/// diagnostics of a module that does not check
+///
+/// the program has already run its file of helpers, `copies`, which was written before this
+/// edit: a module needing one it does not hold says it itself
+pub(crate) fn transpile_for_running(
+    db: &ProjectDatabase,
+    source: &(PathBuf, ruff_db::files::File),
+    record: &BuildRecord,
+    config: &by_transforms::config::Config,
+    rebuilder: &Rebuilder,
+    copies: &[String],
+) -> anyhow::Result<Result<(TracebackEntry, String), Vec<Diagnostic>>> {
+    // the generated text travels with its description, because the two are one
+    // transpile: a caller that re-read either of them separately could pair a line
+    // table with bytes it does not describe
+    let transpile = |config: &by_transforms::config::Config,
+                     requirements: &mut by_transforms::RuntimeRequirements|
+     -> anyhow::Result<(Emitted, Option<(TracebackEntry, String)>)> {
+        let mut produced = None;
+        let outcome = check_and_transpile(
+            db,
+            std::slice::from_ref(source),
+            &mut Emit {
+                config,
+                gate: CheckGate::AllErrors,
+                rebuilder,
+                requirements,
+                // a module goes into a program whose modules are laid out already, so what this
+                // records is thrown away: whatever copy of the runtime a module imports is
+                // already where the build put it
+                runtime: Some(&mut record.runtime_layout()),
+                roots: &record.module_roots,
+                root: &record.project_root,
+            },
+            |emitted: &Transpiled<'_>| {
+                produced = Some((describe_module(emitted), emitted.python.to_owned()));
+                Ok(())
+            },
+        )?;
+        Ok((outcome, produced))
+    };
+    let mut requirements = by_transforms::RuntimeRequirements::default();
+    let (mut outcome, mut produced) = transpile(config, &mut requirements)?;
+    if !copies.is_empty()
+        && requirements
+            .told()
+            .values()
+            .any(|row| !copies.iter().all(|copy| copy.contains(row.as_str())))
+    {
+        let config = by_transforms::config::Config {
+            told_in_module: true,
+            ..config.clone()
+        };
+        (outcome, produced) =
+            transpile(&config, &mut by_transforms::RuntimeRequirements::default())?;
+    }
+    Ok(match produced.filter(|_| outcome.ok) {
+        Some(produced) => Ok(produced),
+        None => Err(outcome.diagnostics),
+    })
 }
 
 /// A hand-written `.py`, or anything else the build copies: its own bytes, at the
@@ -606,7 +620,7 @@ fn differs_on_disk(path: &Path, digest: &str) -> bool {
 /// Concise rather than the full rendering `by check` prints: these travel as an
 /// array of strings to a client that will put them in a list, and a multi-line
 /// entry with source carets in it reads as several broken ones.
-fn render_diagnostics(db: &dyn FileResolver, diagnostics: &[Diagnostic]) -> Vec<String> {
+pub(crate) fn render_diagnostics(db: &dyn FileResolver, diagnostics: &[Diagnostic]) -> Vec<String> {
     let config = DisplayDiagnosticConfig::new("ty").color(false);
     let renderer = ConciseRenderer::new(db, &config);
     diagnostics
