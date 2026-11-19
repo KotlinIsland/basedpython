@@ -51,6 +51,7 @@
 //!   which source, for an editor to ask.
 //! - [`run_module`] — which file `by run <module>` executes, and the module a
 //!   file runs as.
+//! - [`run_cache`] — the cache `by run --in-place` runs a program out of, outside the project
 //! - [`session`] — a `by repl` session, and whether what has been typed into it
 //!   is a whole input yet
 //! - [`write_back`] — what a program run out of a staged tree wrote there, carried back to the
@@ -67,6 +68,7 @@ pub mod packages;
 pub mod project;
 pub mod record;
 pub mod restage;
+pub mod run_cache;
 pub mod run_module;
 pub mod run_notes;
 pub mod runtime;

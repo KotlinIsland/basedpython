@@ -1,0 +1,648 @@
+//! the cache `by run --in-place` runs a program out of: each `.by` module's transpile, and what
+//! runs the program, kept outside the project
+//!
+//! # where
+//!
+//! under the user cache directory `by` shares with ty (`$XDG_CACHE_HOME/ty`, else `~/.cache/ty`,
+//! or `%LOCALAPPDATA%\ty\cache` on windows), in `basedpython-run/<project>`, where `<project>` is
+//! the project root's directory name and a digest of its canonical path. no part of it is inside
+//! the project, and a cache directory that is not absolute is refused rather than made relative
+//! to wherever `by` runs
+//!
+//! # what
+//!
+//! - `objects/ab/cdef….py`: one module's transpile, named by the sha-256 of the `.by` path it was
+//!   transpiled from and the python it was transpiled into. a run that transpiles a module as an
+//!   earlier run did reads the earlier run's file rather than writing it again
+//! - `runs/<digest>/`: what one run needs beside its modules: the runner, the map from each
+//!   module's transpile to its `.by` and lines, the record of the project, the runtime's helpers,
+//!   and the list of the objects the map names. it is named by the sha-256 of those files, so a run
+//!   that needs what an earlier run needed runs out of the earlier run's directory
+//! - `locks/<digest>`: a lock on each run directory, which every process running a program out of
+//!   it holds shared while the program runs. its modification time is when it last started one
+//! - `lock`: the project's lock, held shared by a run while it writes into the cache, and
+//!   exclusively while the garbage is collected. its modification time is when a run last started
+//! - `tmp/`: what is being written
+//!
+//! # writing
+//!
+//! a file or a directory is written whole under `tmp/` and renamed to its name, so a name holds a
+//! whole entry or nothing. two runs that write one name write the same bytes, so whichever rename
+//! comes second either replaces a file with its equal or finds the directory there already. what
+//! is there already is read and compared before it is used, so an entry a crash left damaged is
+//! written again rather than run
+//!
+//! # garbage
+//!
+//! a run that finds no other run of the project writing into the cache, nor running a program out
+//! of a run directory it would remove, collects the garbage before it writes:
+//!
+//! - everything under `tmp/`, which nothing is writing
+//! - every run directory but the 8 that most recently started a program, and those a program is
+//!   running out of
+//! - every object no run directory left lists
+//! - the cache of every other project that has not started a run for 30 days, down to its lock,
+//!   which is kept for a run that has it open to find the project empty
+//!
+//! a run directory is removed by renaming it under `tmp/` first, so a name never holds part of one
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use anyhow::Context;
+use sha2::{Digest, Sha256};
+
+use crate::emit::Transpiled;
+use crate::sourcemap::{TracebackEntry, describe_module};
+
+/// the directory of the user cache directory the cache is in
+const CACHE_DIRECTORY: &str = "basedpython-run";
+
+/// how many run directories a project keeps besides the ones a program is running out of
+const KEPT_RUNS: usize = 8;
+
+/// how long a project that starts no run keeps its cache
+const ABANDONED_AFTER: Duration = Duration::from_hours(30 * 24);
+
+const LOCK: &str = "lock";
+const OBJECTS: &str = "objects";
+const RUNS: &str = "runs";
+const LOCKS: &str = "locks";
+const TMP: &str = "tmp";
+
+/// the file of a run directory listing the objects its map names, one a line, relative to
+/// `objects/`
+const OBJECT_LIST: &str = "objects.txt";
+
+/// a project's part of the cache, held open for one run while that run writes into it
+pub struct RunCache {
+    dir: PathBuf,
+    /// the project's lock, held shared until the run's directory is in place
+    lock: File,
+    /// every object this run's modules were stored as, relative to `objects/`
+    objects: BTreeSet<String>,
+}
+
+/// a run directory in place, locked against garbage collection for as long as this lives
+pub struct PublishedRun {
+    dir: PathBuf,
+    _lock: File,
+}
+
+impl PublishedRun {
+    /// the run directory
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl RunCache {
+    /// the part of the cache under `cache_root`, as [`cache_root`] gives it, of the project
+    /// rooted at `project_root`, after collecting the garbage when nothing else is using it
+    pub fn open(cache_root: &Path, project_root: &Path) -> anyhow::Result<Self> {
+        let dir = project_directory(cache_root, project_root);
+        fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+        let lock = open_lock(&dir.join(LOCK))?;
+        // read by another project's garbage collection as when this one last started a run
+        let _ = lock.set_modified(SystemTime::now());
+        match lock.try_lock() {
+            Ok(()) => {
+                collect_garbage(&dir);
+                if let Some(parent) = dir.parent() {
+                    collect_abandoned_projects(parent, &dir, SystemTime::now());
+                }
+                lock.unlock()
+                    .with_context(|| format!("could not unlock {}", dir.join(LOCK).display()))?;
+                lock.lock_shared()
+            }
+            Err(TryLockError::WouldBlock) => lock.lock_shared(),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+        .with_context(|| format!("could not lock {}", dir.join(LOCK).display()))?;
+        for part in [OBJECTS, RUNS, LOCKS, TMP] {
+            let path = dir.join(part);
+            fs::create_dir_all(&path)
+                .with_context(|| format!("could not create {}", path.display()))?;
+        }
+        Ok(Self {
+            dir,
+            lock,
+            objects: BTreeSet::new(),
+        })
+    }
+
+    /// the module `emitted`, stored as an object, and described for the map with the object as
+    /// its python
+    pub fn store_module(&mut self, emitted: &Transpiled<'_>) -> anyhow::Result<TracebackEntry> {
+        let mut entry = describe_module(emitted);
+        let digest = object_digest(&entry.by_path, emitted.python.as_bytes());
+        let relative = format!("{}/{}.py", &digest[..2], &digest[2..]);
+        let path = self.dir.join(OBJECTS).join(&relative);
+        let held =
+            read_whole(&path).is_some_and(|held| object_digest(&entry.by_path, &held) == digest);
+        if !held {
+            write_file(&self.dir, &path, emitted.python.as_bytes())?;
+        }
+        entry.py_path = path;
+        self.objects.insert(relative);
+        Ok(entry)
+    }
+
+    /// put the run directory holding `files` in place, and lock it for as long as the run lasts
+    ///
+    /// `files` gives each file's path relative to the run directory and its text, for a run
+    /// directory at the path it is called with: its map names the files beside it by their
+    /// absolute paths. it is called once to name the directory, at a path the cache never puts
+    /// one, and once more to write it
+    pub fn publish(
+        self,
+        files: impl Fn(&Path) -> anyhow::Result<Vec<(PathBuf, String)>>,
+    ) -> anyhow::Result<PublishedRun> {
+        let runs = self.dir.join(RUNS);
+        let listing = object_list(&self.objects);
+        let mut named = files(&runs)?;
+        named.push((PathBuf::from(OBJECT_LIST), listing.clone()));
+        let name = run_digest(&named);
+        let run = runs.join(&name);
+        let mut contents = files(&run)?;
+        contents.push((PathBuf::from(OBJECT_LIST), listing));
+        publish_directory(&self.dir, &run, &contents)?;
+        let lock_path = self.dir.join(LOCKS).join(&name);
+        let lock = open_lock(&lock_path)?;
+        lock.lock_shared()
+            .with_context(|| format!("could not lock {}", lock_path.display()))?;
+        // when it last started a program, which garbage collection keeps the latest of
+        let _ = lock.set_modified(SystemTime::now());
+        // the run directory is locked, so the project's lock can go: garbage collection keeps a
+        // locked run directory and every object it lists
+        drop(self.lock);
+        Ok(PublishedRun {
+            dir: run,
+            _lock: lock,
+        })
+    }
+}
+
+/// the user cache directory, `cache_dir`, as the cache takes it: absolute, or refused
+pub fn cache_root(cache_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
+    match cache_dir {
+        Some(dir) if dir.is_absolute() => Ok(dir.to_path_buf()),
+        Some(dir) => anyhow::bail!(
+            "`by run --in-place` keeps its cache in the user cache directory, and found none: \
+             it would be `{}`, relative to wherever `by` runs. set `XDG_CACHE_HOME` to a \
+             directory to keep it in",
+            dir.display()
+        ),
+        None => anyhow::bail!(
+            "`by run --in-place` keeps its cache in the user cache directory, and found none. \
+             set `XDG_CACHE_HOME` to a directory to keep it in"
+        ),
+    }
+}
+
+/// the directory of the cache under `cache_root`, as [`cache_root`] gives it, holding the project
+/// rooted at `project_root`
+fn project_directory(cache_root: &Path, project_root: &Path) -> PathBuf {
+    cache_root
+        .join(CACHE_DIRECTORY)
+        .join(project_key(project_root))
+}
+
+/// the name of a project's directory in the cache: its root's directory name, made of characters
+/// any file system takes, and a digest of the root's path, which tells two projects of one name
+/// apart
+fn project_key(project_root: &Path) -> String {
+    let name: String = project_root
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let digest = hex(&Sha256::digest(project_root.as_os_str().as_encoded_bytes()));
+    format!("{}-{}", name.trim_start_matches('.'), &digest[..16])
+}
+
+/// the name of the object holding `python`, transpiled from the `.by` at `by_path`. the path is
+/// part of it because the map has one entry for each object, which names the `.by` frames of its
+/// code are in: two modules that transpile alike are still two objects
+fn object_digest(by_path: &Path, python: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(by_path.as_os_str().as_encoded_bytes());
+    digest.update([0]);
+    digest.update(python);
+    hex(&digest.finalize())
+}
+
+/// the name of the run directory holding `files`
+fn run_digest(files: &[(PathBuf, String)]) -> String {
+    let mut sorted: Vec<&(PathBuf, String)> = files.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut digest = Sha256::new();
+    for (path, text) in sorted {
+        let path = path.as_os_str().as_encoded_bytes();
+        digest.update((path.len() as u64).to_le_bytes());
+        digest.update(path);
+        digest.update((text.len() as u64).to_le_bytes());
+        digest.update(text.as_bytes());
+    }
+    hex(&digest.finalize())
+}
+
+/// the text of a run directory's [`OBJECT_LIST`]
+fn object_list<'a>(objects: impl IntoIterator<Item = &'a String>) -> String {
+    objects
+        .into_iter()
+        .fold(String::new(), |mut listing, object| {
+            listing.push_str(object);
+            listing.push('\n');
+            listing
+        })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn open_lock(path: &Path) -> anyhow::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("could not open {}", path.display()))
+}
+
+fn read_whole(path: &Path) -> Option<Vec<u8>> {
+    let mut held = Vec::new();
+    File::open(path).ok()?.read_to_end(&mut held).ok()?;
+    Some(held)
+}
+
+/// a path under `dir`'s `tmp/` that nothing has, made by `make`, which refuses one that exists
+fn fresh<T>(dir: &Path, make: impl Fn(&Path) -> io::Result<T>) -> anyhow::Result<(PathBuf, T)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(TMP);
+    fs::create_dir_all(&tmp).with_context(|| format!("could not create {}", tmp.display()))?;
+    loop {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let path = tmp.join(format!(
+            "{}-{nanos}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match make(&path) {
+            Ok(made) => return Ok((path, made)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not create {}", path.display()));
+            }
+        }
+    }
+}
+
+/// write `bytes` to `path` whole: to a file under `dir`'s `tmp/`, then renamed to `path`
+fn write_file(dir: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let (temporary, mut file) = fresh(dir, |path| {
+        File::options().write(true).create_new(true).open(path)
+    })?;
+    io::Write::write_all(&mut file, bytes)
+        .with_context(|| format!("could not write {}", temporary.display()))?;
+    drop(file);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        // another run renamed the same bytes into place first, and the file is held open where
+        // that refuses a rename over it
+        if read_whole(path).is_some_and(|held| held == bytes) {
+            return Ok(());
+        }
+        return Err(error).with_context(|| format!("could not write {}", path.display()));
+    }
+    Ok(())
+}
+
+/// whether the directory `run` holds each of `contents`, as it was written
+fn holds_all(run: &Path, contents: &[(PathBuf, String)]) -> bool {
+    contents.iter().all(|(relative, text)| {
+        read_whole(&run.join(relative)).is_some_and(|held| held == text.as_bytes())
+    })
+}
+
+/// put the directory `run` holding `contents` in place: written whole under `dir`'s `tmp/` and
+/// renamed to `run`, or left as it is when another run put it there first. one holding something
+/// else, which a crash left part written, is set aside and written again
+fn publish_directory(dir: &Path, run: &Path, contents: &[(PathBuf, String)]) -> anyhow::Result<()> {
+    // a rename can lose to one other run's at most once for each time that run set the
+    // directory aside, which it does only to replace one that was damaged
+    for _ in 0..3 {
+        if run.is_dir() {
+            if holds_all(run, contents) {
+                return Ok(());
+            }
+            discard(dir, run);
+        }
+        let (temporary, ()) = fresh(dir, |path| fs::create_dir(path))?;
+        for (relative, text) in contents {
+            let path = temporary.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("could not create {}", parent.display()))?;
+            }
+            fs::write(&path, text)
+                .with_context(|| format!("could not write {}", path.display()))?;
+        }
+        match fs::rename(&temporary, run) {
+            Ok(()) => return Ok(()),
+            Err(error) if !run.is_dir() => {
+                let _ = fs::remove_dir_all(&temporary);
+                return Err(error).with_context(|| format!("could not create {}", run.display()));
+            }
+            Err(_) => {
+                let _ = fs::remove_dir_all(&temporary);
+            }
+        }
+    }
+    anyhow::bail!(
+        "could not create {}: other runs kept replacing it",
+        run.display()
+    )
+}
+
+/// remove `path`, a run directory or a part of a project's cache, by renaming it under `dir`'s
+/// `tmp/` first, so its name never holds part of it
+fn discard(dir: &Path, path: &Path) {
+    if let Ok((aside, ())) = fresh(dir, |aside| fs::rename(path, aside)) {
+        let _ = fs::remove_dir_all(aside);
+    }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
+/// whether a process holds the lock at `path`
+fn is_locked(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+fn children(path: &Path) -> Vec<PathBuf> {
+    fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn remove(path: &Path) {
+    if path.is_dir() && !path.is_symlink() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// collect the garbage of the project's cache at `dir`, whose lock is held exclusively, so no run
+/// of the project is writing into it. it is best effort: what cannot be removed stays for the next
+/// collection
+fn collect_garbage(dir: &Path) {
+    for leftover in children(&dir.join(TMP)) {
+        remove(&leftover);
+    }
+    let locks = dir.join(LOCKS);
+    let mut runs: Vec<(SystemTime, PathBuf)> = children(&dir.join(RUNS))
+        .into_iter()
+        .filter(|run| run.is_dir())
+        .map(|run| {
+            let started = run
+                .file_name()
+                .and_then(|name| modified(&locks.join(name)))
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            (started, run)
+        })
+        .collect();
+    runs.sort_by_key(|run| std::cmp::Reverse(run.0));
+    let mut kept = Vec::new();
+    for (index, (_, run)) in runs.into_iter().enumerate() {
+        let Some(name) = run.file_name().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if index < KEPT_RUNS || is_locked(&locks.join(&name)) {
+            kept.push(run);
+            continue;
+        }
+        discard(dir, &run);
+        let _ = fs::remove_file(locks.join(&name));
+    }
+    for lock in children(&locks) {
+        if lock
+            .file_name()
+            .is_none_or(|name| !dir.join(RUNS).join(name).is_dir())
+        {
+            let _ = fs::remove_file(lock);
+        }
+    }
+    let mut listed = BTreeSet::new();
+    for run in &kept {
+        // a run directory whose list cannot be read may name any object, so none is removed
+        let Ok(listing) = fs::read_to_string(run.join(OBJECT_LIST)) else {
+            return;
+        };
+        listed.extend(listing.lines().map(str::to_owned));
+    }
+    let objects = dir.join(OBJECTS);
+    for fan in children(&objects) {
+        for object in children(&fan) {
+            let relative = object
+                .strip_prefix(&objects)
+                .ok()
+                .map(|relative| relative.to_string_lossy().replace('\\', "/"));
+            if relative.is_none_or(|relative| !listed.contains(&relative)) {
+                remove(&object);
+            }
+        }
+        let _ = fs::remove_dir(&fan);
+    }
+}
+
+/// empty the cache of every project under `parent` but the one at `own` that has started no run
+/// since `now` less [`ABANDONED_AFTER`], and that no run is using. each keeps its lock: a run
+/// that opened it then finds the project empty, as a first run does
+fn collect_abandoned_projects(parent: &Path, own: &Path, now: SystemTime) {
+    let abandoned = |lock: &Path| {
+        modified(lock).is_some_and(|started| {
+            now.duration_since(started)
+                .is_ok_and(|since| since > ABANDONED_AFTER)
+        })
+    };
+    for project in children(parent) {
+        let lock_path = project.join(LOCK);
+        if project == own || !abandoned(&lock_path) {
+            continue;
+        }
+        let Ok(lock) = open_lock(&lock_path) else {
+            continue;
+        };
+        // a run that started since the first look has stamped the lock before waiting for it
+        if lock.try_lock().is_err() || !abandoned(&lock_path) {
+            continue;
+        }
+        for part in [RUNS, OBJECTS, LOCKS] {
+            let path = project.join(part);
+            if path.exists() {
+                discard(&project, &path);
+            }
+        }
+        for leftover in children(&project.join(TMP)) {
+            remove(&leftover);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_directory(project: &Path, name: &str, objects: &[&str], started: SystemTime) {
+        let run = project.join(RUNS).join(name);
+        fs::create_dir_all(&run).unwrap();
+        let objects: Vec<String> = objects.iter().map(|object| (*object).to_owned()).collect();
+        fs::write(run.join(OBJECT_LIST), object_list(&objects)).unwrap();
+        fs::create_dir_all(project.join(LOCKS)).unwrap();
+        let lock = open_lock(&project.join(LOCKS).join(name)).unwrap();
+        lock.set_modified(started).unwrap();
+    }
+
+    fn object(project: &Path, relative: &str) {
+        let path = project.join(OBJECTS).join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x = 1\n").unwrap();
+    }
+
+    fn project() -> (tempfile::TempDir, PathBuf) {
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path().join(CACHE_DIRECTORY).join("p-0");
+        for part in [OBJECTS, RUNS, LOCKS, TMP] {
+            fs::create_dir_all(dir.join(part)).unwrap();
+        }
+        (cache, dir)
+    }
+
+    fn names(path: &Path) -> BTreeSet<String> {
+        children(path)
+            .iter()
+            .filter_map(|child| Some(child.file_name()?.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    /// the most recently started runs stay, with the objects they list; older runs go, and so do
+    /// the objects only they listed, and whatever was left being written
+    #[test]
+    fn garbage_collection_keeps_the_latest_runs_and_their_objects() {
+        let (_cache, dir) = project();
+        let epoch = SystemTime::UNIX_EPOCH;
+        for index in 0..KEPT_RUNS + 2 {
+            let started = epoch + Duration::from_secs(1000 + index as u64);
+            let shared = "00/shared.py";
+            let own = format!("{index:02}/own.py");
+            object(&dir, shared);
+            object(&dir, &own);
+            run_directory(&dir, &format!("run{index:02}"), &[shared, &own], started);
+        }
+        fs::write(dir.join(TMP).join("left"), "").unwrap();
+
+        collect_garbage(&dir);
+
+        let expected: BTreeSet<String> = (2..KEPT_RUNS + 2).map(|i| format!("run{i:02}")).collect();
+        assert_eq!(names(&dir.join(RUNS)), expected);
+        assert_eq!(names(&dir.join(LOCKS)), expected);
+        let objects = names(&dir.join(OBJECTS));
+        assert!(objects.contains("00"), "an object a kept run lists went");
+        assert!(
+            !objects.contains("01"),
+            "an object only a removed run listed stayed"
+        );
+        assert!(names(&dir.join(TMP)).is_empty());
+    }
+
+    /// a run directory a program is running out of stays, however long ago it started
+    #[test]
+    fn garbage_collection_keeps_a_run_in_use() {
+        let (_cache, dir) = project();
+        let epoch = SystemTime::UNIX_EPOCH;
+        for index in 0..=KEPT_RUNS {
+            let started = epoch + Duration::from_secs(1000 + index as u64);
+            run_directory(&dir, &format!("run{index:02}"), &[], started);
+        }
+        let held = open_lock(&dir.join(LOCKS).join("run00")).unwrap();
+        held.lock_shared().unwrap();
+
+        collect_garbage(&dir);
+
+        assert!(dir.join(RUNS).join("run00").is_dir());
+        assert_eq!(names(&dir.join(RUNS)).len(), KEPT_RUNS + 1);
+    }
+
+    /// another project that has started no run for a long while is emptied down to its lock; one
+    /// that started a run recently, and one a run is using, are left
+    #[test]
+    fn garbage_collection_empties_an_abandoned_project() {
+        let (cache, own) = project();
+        let parent = cache.path().join(CACHE_DIRECTORY);
+        let now = SystemTime::now();
+        let long_ago = now - ABANDONED_AFTER - Duration::from_secs(60);
+        let make = |name: &str, started: SystemTime| {
+            let dir = parent.join(name);
+            run_directory(&dir, "run", &["00/x.py"], started);
+            object(&dir, "00/x.py");
+            let lock = open_lock(&dir.join(LOCK)).unwrap();
+            lock.set_modified(started).unwrap();
+            dir
+        };
+        let abandoned = make("abandoned-0", long_ago);
+        let recent = make("recent-0", now);
+        let busy = make("busy-0", long_ago);
+        let held = open_lock(&busy.join(LOCK)).unwrap();
+        held.lock_shared().unwrap();
+
+        collect_abandoned_projects(&parent, &own, now);
+
+        assert_eq!(
+            names(&abandoned),
+            BTreeSet::from([LOCK.to_owned(), TMP.to_owned()])
+        );
+        assert!(names(&abandoned.join(TMP)).is_empty());
+        assert!(recent.join(RUNS).join("run").is_dir());
+        assert!(busy.join(RUNS).join("run").is_dir());
+    }
+}
