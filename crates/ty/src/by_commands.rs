@@ -1729,10 +1729,7 @@ pub(crate) fn cmd_restage(build_directory: &Path, files: &[PathBuf]) -> anyhow::
 pub(crate) fn cmd_retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<ExitStatus> {
     let outcomes = by_stage::retranspile::retranspile(run, files)?;
     for outcome in &outcomes {
-        println!(
-            "{}",
-            serde_json::to_string(outcome).context("could not render a module transpiled again")?
-        );
+        print!("{}", outcome.render()?);
     }
     Ok(if outcomes.iter().any(Retranspile::is_refused) {
         ExitStatus::Failure

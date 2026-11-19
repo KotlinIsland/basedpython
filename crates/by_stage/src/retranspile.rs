@@ -6,10 +6,11 @@
 //! — the process `by run` started, or any python that one started in turn — finds that out as it
 //! imports the module, and has `by retranspile` transpile it again as the run transpiled the rest:
 //! with the run's configuration, in the run's environment whatever environment asks, out of the
-//! project as it is now, through the gate `by run` uses.
-//! the transpile goes into the run directory (see [`crate::run_cache::store_retranspiled`]), and
-//! what the program needs to import it, where it is and its `.by` lines, is answered as the map's
-//! tables spell an entry
+//! project as it is now, through the gate `by run` uses. the transpile goes into the run directory
+//! (see [`crate::run_cache::store_retranspiled`]), and what the program needs to import it, where
+//! it is and its `.by` lines, is answered as the map's tables spell an entry. the answer is
+//! written beside the transpile too (see [`crate::run_cache::store_retranspiled_answer`]), for
+//! whatever else reads the run directory to learn of a transpile the program asked for itself
 //!
 //! what the run was transpiled with is in the run directory's [`RUN_RECORD_FILENAME`]
 
@@ -26,7 +27,7 @@ use ty_static::EnvVars;
 use crate::project::{PinnedVariables, build_recorded_run_project_db};
 use crate::record::{BuildRecord, build_identity};
 use crate::restage::{render_diagnostics, transpile_for_running};
-use crate::run_cache::store_retranspiled;
+use crate::run_cache::{store_retranspiled, store_retranspiled_answer};
 use crate::runtime::RuntimeLayout;
 use crate::sourcemap::{pack_columns, pack_line_map};
 use crate::stamps::fill_discovered;
@@ -185,6 +186,15 @@ impl Retranspile {
     pub fn is_refused(&self) -> bool {
         matches!(self, Self::Refused(_))
     }
+
+    /// the answer as `by retranspile` prints it, a line of json, and as the run directory records
+    /// it beside the transpile, see [`store_retranspiled_answer`]
+    pub fn render(&self) -> anyhow::Result<String> {
+        let mut line =
+            serde_json::to_string(self).context("could not render a module transpiled again")?;
+        line.push('\n');
+        Ok(line)
+    }
 }
 
 /// transpile `files`, `.by` modules of the program running out of the run directory `run`, again,
@@ -306,7 +316,8 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         match transpile_for_running(&db, source, &record.build, &config, &rebuilder, &copies)? {
             Ok((entry, python)) => {
                 let entry = store_retranspiled(run, entry, &python)?;
-                outcomes.push(Retranspile::Transpiled(Retranspiled {
+                let transpile = entry.py_path.clone();
+                let answer = Retranspile::Transpiled(Retranspiled {
                     source: file.clone(),
                     lines: pack_line_map(&entry.line_map),
                     columns: pack_columns(&entry.columns),
@@ -316,7 +327,9 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                     },
                     key: entry.py_path,
                     by_path: entry.by_path,
-                }));
+                });
+                store_retranspiled_answer(run, &transpile, &answer.render()?)?;
+                outcomes.push(answer);
             }
             Err(diagnostics) => outcomes.push(refuse(
                 file,

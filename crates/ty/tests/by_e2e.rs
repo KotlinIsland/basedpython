@@ -5880,6 +5880,94 @@ fn retranspile_refuses_a_file_that_is_not_a_module_of_the_run() {
     );
 }
 
+/// `by retranspile` records what it answered for each module it transpiled again beside the
+/// transpile, byte for byte as it printed it, and nothing for a module it refused
+#[test]
+fn retranspile_records_its_answer_beside_the_transpile() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (project, run) = run_in_place_with_python_path(dir.path());
+    fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
+    fs::write(project.join("added.by"), "x: int = 1\n").unwrap();
+
+    let output = retranspile(&project, &run, &["helper.by", "added.by"]);
+    let answers = retranspile_answers(&output);
+    let key = answers[0]["key"]
+        .as_str()
+        .unwrap_or_else(|| panic!("refused: {answers:?}"));
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let first_line = printed.split_inclusive('\n').next().unwrap();
+    assert_eq!(
+        fs::read_to_string(Path::new(key).with_extension("json")).unwrap(),
+        first_line
+    );
+    let recorded: Vec<_> = files_below(&run.join("retranspiled"))
+        .into_iter()
+        .filter(|file| {
+            file.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+}
+
+/// the answer for a module the program had `by` transpile again itself, on a reload, is in the run
+/// directory beside the transpile, for whatever reads the run directory to learn of it
+#[test]
+fn run_in_place_a_reload_after_an_edit_records_the_answer_in_the_run_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("helper.by"), reloaded_helper(1, 0)).unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        format!(
+            "import importlib\n\
+             import os\n\
+             import sys\n\
+             \n\
+             import helper\n\
+             \n\
+             with open(helper.__file__, 'w') as handle:\n    \
+                 handle.write({:?})\n\
+             importlib.reload(helper)\n\
+             print(helper.value())\n\
+             print(os.path.dirname(sys.modules['_by_project'].__file__))\n",
+            reloaded_helper(2, 2)
+        ),
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.py"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    let mut lines = stdout.lines();
+    assert_eq!(lines.next(), Some("2"), "{stdout}");
+    let run = PathBuf::from(lines.next().unwrap());
+    let recorded: Vec<_> = files_below(&run.join("retranspiled"))
+        .into_iter()
+        .filter(|file| {
+            file.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    let answer: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(run.join("retranspiled").join(&recorded[0])).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        answer["byPath"].as_str(),
+        Some(canonical(&dir.path().join("helper.by")).as_str()),
+        "{answer}"
+    );
+    assert_eq!(
+        Path::new(answer["key"].as_str().unwrap()),
+        run.join("retranspiled")
+            .join(recorded[0].with_extension("py")),
+        "{answer}"
+    );
+}
+
 /// a module transpiled again is checked against the environment the run found, which the run
 /// records, not against the one whatever asks finds: asked with no `VIRTUAL_ENV`, the package
 /// the run's virtual environment holds still resolves

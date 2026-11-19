@@ -45,7 +45,12 @@ a correct sourcemap is the single primitive all of these share
     it lives only as long as that run. `by run --in-place` writes it into its run
     directory in the run cache, its keys the cached transpiles rather than files
     beside it (see [running a program in place](how-transpilation-works.md#running-a-program-in-place)).
-    see [staleness](#staleness) below
+    a module of it saved while the program runs is transpiled again by
+    `by retranspile`, whose answer is one more entry of the three tables. the
+    program adds it to the map it holds, and `by retranspile` writes it into the
+    run directory beside the transpile, as `retranspiled/ab/cdef….json` beside
+    `retranspiled/ab/cdef….py`, for a debugger reading the run directory to add
+    to the map it read there. see [staleness](#staleness) below
 - a line table is packed into one string: the zero-based `.by` line of each
     generated line, or `-` for a line the transpiler wrote on its own, joined by
     `,`. `"-,0,1,1,3"` is a five line file whose first line is the transpiler's.

@@ -23,7 +23,8 @@
 //!   and the list of the objects the map names. it is named by the sha-256 of those files, so a run
 //!   that needs what an earlier run needed runs out of the earlier run's directory. its
 //!   `retranspiled/` holds, named as the objects are, the transpile of each `.by` module saved while
-//!   a program runs out of it, which the program has `by` make when it imports the module
+//!   a program runs out of it, which the program has `by` make when it imports the module, and
+//!   beside each, with `.json` for `.py`, the answer `by retranspile` gave for it
 //! - `runs/<digest>/boot/`: what puts the import support in each python the program starts: a
 //!   `sitecustomize` that loads the runner out of the run directory
 //! - `locks/<digest>`: a lock on each run directory, which every process running a program out of
@@ -262,8 +263,46 @@ pub fn store_retranspiled(
     mut entry: TracebackEntry,
     python: &str,
 ) -> anyhow::Result<TracebackEntry> {
-    let project = run
-        .parent()
+    let (path, _) = store_object(
+        run_project(run)?,
+        &run.join(RETRANSPILED),
+        &entry.by_path,
+        python.as_bytes(),
+    )?;
+    entry.py_path = path;
+    Ok(entry)
+}
+
+/// `answer`, what `by retranspile` answered for the module it transpiled again into `transpile`,
+/// which [`store_retranspiled`] stored in the run directory `run`, written whole beside it: named
+/// as the transpile is, with `.json` for `.py`. where it is
+///
+/// a process of the program has `by` transpile a module again itself, as it imports it, and passes
+/// the answer to nothing else: whatever else reads the run directory, a debugger asking how the
+/// program's modules map to their `.by` lines, learns of it here. two answers for one transpile
+/// differ only in how the file asked about was named, and the last written is the one kept
+pub fn store_retranspiled_answer(
+    run: &Path,
+    transpile: &Path,
+    answer: &str,
+) -> anyhow::Result<PathBuf> {
+    let retranspiled = run.join(RETRANSPILED);
+    if !transpile.starts_with(&retranspiled) {
+        anyhow::bail!(
+            "`{}` is not a module transpiled again into `{}`",
+            transpile.display(),
+            retranspiled.display()
+        );
+    }
+    let path = transpile.with_extension("json");
+    write_file(run_project(run)?, &path, answer.as_bytes())?;
+    Ok(path)
+}
+
+/// the project's part of the cache that holds the run directory `run`, or why `run` is not a run
+/// directory
+fn run_project(run: &Path) -> anyhow::Result<&Path> {
+    run.parent()
         .filter(|runs| runs.file_name() == Some(OsStr::new(RUNS)))
         .and_then(Path::parent)
         .filter(|_| run.is_dir())
@@ -272,15 +311,7 @@ pub fn store_retranspiled(
                 "`{}` is not a run directory of the run cache",
                 run.display()
             )
-        })?;
-    let (path, _) = store_object(
-        project,
-        &run.join(RETRANSPILED),
-        &entry.by_path,
-        python.as_bytes(),
-    )?;
-    entry.py_path = path;
-    Ok(entry)
+        })
 }
 
 /// `python`, transpiled from the `.by` at `by_path`, stored in `objects`, written whole through

@@ -355,7 +355,8 @@ its canonical path:
     path, since the map names its neighbours by their absolute paths, so an unchanged
     project runs out of the directory its last run made. its `retranspiled/` holds,
     named as the objects are, the transpile of each `.by` saved while a program ran
-    out of it, which lasts as long as the run directory does
+    out of it, and beside each, with `.json` for `.py`, the answer `by retranspile`
+    gave for it, which last as long as the run directory does
 - `locks/<digest>` is held shared by each `by` running a program out of that run
     directory, and its modification time is when it last started one. `lock` is the
     project's: held shared by a run while it writes into the cache, and exclusively
@@ -446,7 +447,11 @@ the module out of the project as it is now with the gate `by run` uses, transpil
 as a re-stage does (`by_stage::restage::transpile_for_running`), and writes it to the
 run directory's `retranspiled/`. it answers the entry as the map's tables spell it, which the runner
 adds to them, so the module runs the new transpile at the `.by`'s new lines, and a
-frame of it names them. a file that is not one of the modules the run was transpiled
+frame of it names them. the answer, the line `by retranspile` prints, is also written
+whole beside the transpile, named as it is with `.json` for `.py`, because the runner
+passes it to nothing else: a debugger reading the run directory can learn there of a
+module the program had transpiled again by itself, as it was reloaded, and check the
+answer as it checks an entry of the map. a file that is not one of the modules the run was transpiled
 with (`_by_run.json` lists them), as a `.by` added since is not, is refused, since the
 program imports nothing of it out of the map, and so is every file asked about a
 directory with no `_by_run.json`. a module that does not check, or a `by` that is not
