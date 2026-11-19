@@ -24,6 +24,7 @@ basedpython supports django models. the type checker understands django's unanno
 - queryset API: `filter()`, `get()`, `exclude()`, `create()`, `all()` are typed
 - lookup kwargs are validated: `filter(name__startswith="x")` checks that `name` is a field and `startswith` is a valid lookup for strings
 - relation traversal in lookups: `filter(author__birthday__lt=date(2000, 1, 1))` follows foreign keys and checks field types
+- reverse relations in lookups: `Author.objects.filter(book__title="x")` spans the relation `Book.author` declares, under django's query name for it — the `related_query_name`, else the related name (`related_name` or `Meta.default_related_name`), else the declaring model's name in lower case — and a typo after it is reported against `Book`
 
 ### lookups written as expressions
 
@@ -179,7 +180,7 @@ class MyModel(models.Model):
 
 ### cross-module reverse accessors
 
-reverse accessors only work within the same module. if you define `Book` in `app/models/book.py` and `Author` in `app/models/author.py`, then `author.book_set` won't resolve. move related models to the same file, or annotate the accessor:
+reverse accessors only work within the same module. if you define `Book` in `app/models/book.py` and `Author` in `app/models/author.py`, then `author.book_set` won't resolve, and `Author.objects.filter(book__title="x")` reports that `Author` has no field `book`. move related models to the same file, or annotate the accessor:
 
 ```by
 class Author(models.Model):

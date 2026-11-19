@@ -3491,9 +3491,9 @@ impl<'db> StaticClassLiteral<'db> {
     /// Django's value-inferred fields: *unannotated* class-body assignments
     /// whose inferred type is a `django.db.models.Field` instance, keyed by
     /// the field's name. Per-field facts (`name`, `null`, `primary_key`,
-    /// `related_name`, `to_field`, `choices`) come from literal keywords of
-    /// the field constructor call; anything dynamic degrades the field to
-    /// unknown-but-present.
+    /// `related_name`, `related_query_name`, `to_field`, `choices`) come from
+    /// literal keywords of the field constructor call; anything dynamic
+    /// degrades the field to unknown-but-present.
     fn django_own_fields(
         self,
         db: &'db dyn Db,
@@ -3543,6 +3543,8 @@ impl<'db> StaticClassLiteral<'db> {
                     null: facts.null,
                     many_to_many: django::is_many_to_many_instance(db, env, ty),
                     related_name: facts.related_name,
+                    related_query_name: facts.related_query_name,
+                    parent_link: facts.parent_link,
                     to_field: facts.to_field,
                     has_choices: facts.has_choices,
                 },

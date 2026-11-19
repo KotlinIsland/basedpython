@@ -506,6 +506,52 @@ reveal_type(author.profile)  # revealed: Profile
 author.proofreader_set
 ```
 
+## Reverse accessors of inherited relations
+
+A relation an abstract model declares belongs to each concrete model inheriting it, and a
+`Meta.default_related_name` names the accessor of every relation that gives no `related_name`. A
+model inheriting from a concrete model gets a one-to-one link to it, so the parent has an accessor
+named after the child.
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Stamped(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = True
+
+class Post(Stamped):
+    pass
+
+class Note(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name = "notes"
+
+class Place(models.Model):
+    name = models.CharField(max_length=100)
+
+class Restaurant(Place):
+    seats = models.IntegerField()
+
+author = Author.objects.get(pk=1)
+reveal_type(author.post_set)  # revealed: RelatedManager[Post]
+reveal_type(author.notes)  # revealed: RelatedManager[Note]
+reveal_type(Place.objects.get(pk=1).restaurant)  # revealed: Restaurant
+
+# error: [unresolved-attribute]
+author.stamped_set
+
+# error: [unresolved-attribute]
+author.note_set
+```
+
 ## Lookup, create, and field-name validation
 
 The queryset API accepts `**kwargs` in the stubs; ty validates lookup keys, `create()` keywords, and
@@ -580,6 +626,220 @@ Author.objects.get_or_create(nam="x", defaults={"age": 3})
 # and `defaults` is not a keyword of the plain lookup methods
 # error: [invalid-field-lookup] "Model `Author` has no field `defaults`"
 Author.objects.filter(defaults={"age": 3})
+```
+
+## Reverse relations in lookups
+
+A lookup can span a relation from its other end: django finds the relations other models declare to
+a model under each relation's *query name*, which is not the name of its reverse accessor. ty
+resolves the relations declared in the model's own module, as it does for reverse accessors.
+
+### The default query name
+
+Without a `related_name`, the query name is the declaring model's name in lower case: `book`, where
+the accessor is `book_set`. The lookup continues on the declaring model, so a typo after the
+relation is reported against that model.
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+Author.objects.filter(book__title="x")  # no diagnostic
+Author.objects.filter(book=1)  # no diagnostic
+Author.objects.filter(book__isnull=True)  # no diagnostic
+Author.objects.exclude(book__author__name="x")  # no diagnostic
+Author.objects.order_by("book__title")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel` (in lookup `book__titel`)"
+Author.objects.filter(book__titel="x")
+
+# the accessor's name is not a query name
+# error: [invalid-field-lookup] "Model `Author` has no field `book_set` (in lookup `book_set__title`)"
+Author.objects.filter(book_set__title="x")
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Author.objects.order_by("book__titel")
+```
+
+### `related_name` and `related_query_name`
+
+A `related_name` names the accessor and the query name both; a `related_query_name` replaces the
+query name alone. A related name ending in `+` hides the accessor, but a `related_query_name` beside
+it still names the relation in lookups.
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=100)
+
+class Item(models.Model):
+    name = models.CharField(max_length=100)
+    shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="items")
+    spare = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="spares", related_query_name="spare")
+    hidden = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="+", related_query_name="hidden_item")
+
+Shelf.objects.filter(items__name="x")  # no diagnostic
+Shelf.objects.filter(spare__name="x")  # no diagnostic
+Shelf.objects.filter(hidden_item__name="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Item` has no field `nme` (in lookup `items__nme`)"
+Shelf.objects.filter(items__nme="x")
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `spares` (in lookup `spares__name`)"
+Shelf.objects.filter(spares__name="x")
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `item` (in lookup `item__name`)"
+Shelf.objects.filter(item__name="x")
+```
+
+### Many-to-many and one-to-one relations
+
+```py
+from django.db import models
+
+class Tag(models.Model):
+    label = models.CharField(max_length=100)
+
+class Article(models.Model):
+    title = models.CharField(max_length=100)
+    tags = models.ManyToManyField(Tag, related_name="articles")
+
+class Profile(models.Model):
+    tag = models.OneToOneField(Tag, on_delete=models.CASCADE)
+    bio = models.CharField(max_length=100)
+
+Tag.objects.filter(articles__title="x")  # no diagnostic
+Tag.objects.filter(profile__bio="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Article` has no field `titel` (in lookup `articles__titel`)"
+Tag.objects.filter(articles__titel="x")
+```
+
+### `Meta.default_related_name` and `%(class)s`
+
+A model's `Meta.default_related_name` is the related name of each of its relations that gives none.
+django formats a related name with the declaring model's names, so `%(class)s` reads as the model's
+name in lower case. A relation an abstract model declares belongs to each concrete model inheriting
+it.
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Note(models.Model):
+    text = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name = "%(class)s_entries"
+
+class Stamped(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="%(class)s_stamps")
+
+    class Meta:
+        abstract = True
+
+class Post(Stamped):
+    body = models.CharField(max_length=100)
+
+Author.objects.filter(note_entries__text="x")  # no diagnostic
+Author.objects.filter(post_stamps__body="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Author` has no field `note` (in lookup `note__text`)"
+Author.objects.filter(note__text="x")
+
+# the abstract model declares no relation of its own
+# error: [invalid-field-lookup] "Model `Author` has no field `stamped_stamps` (in lookup `stamped_stamps__body`)"
+Author.objects.filter(stamped_stamps__body="x")
+```
+
+### A related name with the app label
+
+`%(app_label)s` comes from the app registry, so a name with it is matched against every label: a
+segment it could spell is not reported, and nothing is said about what follows it.
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Comment(models.Model):
+    text = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="%(app_label)s_%(class)s_set")
+
+Author.objects.filter(blog_comment_set__text="x")  # no diagnostic
+Author.objects.filter(blog_comment_set__txet="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Author` has no field `comment_set` (in lookup `comment_set__text`)"
+Author.objects.filter(comment_set__text="x")
+```
+
+### Multi-table inheritance
+
+A model inheriting from a concrete model is linked to it by a one-to-one field django adds, whose
+query name is the child's name. A child's lookups also span the relations declared to its parent.
+
+```py
+from django.db import models
+
+class Place(models.Model):
+    name = models.CharField(max_length=100)
+
+class Restaurant(Place):
+    seats = models.IntegerField()
+
+class Review(models.Model):
+    place = models.ForeignKey(Place, on_delete=models.CASCADE)
+
+Place.objects.filter(restaurant__seats=1)  # no diagnostic
+Restaurant.objects.filter(review__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Restaurant` has no field `sets` (in lookup `restaurant__sets`)"
+Place.objects.filter(restaurant__sets=1)
+```
+
+A proxy model shares its parent's table, so django adds no link for it.
+
+```py
+class CheapPlace(Place):
+    class Meta:
+        proxy = True
+
+# error: [invalid-field-lookup] "Model `Place` has no field `cheapplace` (in lookup `cheapplace__name`)"
+Place.objects.filter(cheapplace__name="x")
+```
+
+### A relation whose target can't be resolved
+
+A relation to a model named by a string may point at any model of its module, so its query name is
+not reported there, and neither is anything after it. A relation declared in another module is not
+seen at all.
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=100)
+
+class Item(models.Model):
+    name = models.CharField(max_length=100)
+    shelf = models.ForeignKey("Shelf", on_delete=models.CASCADE, related_name="items")
+
+Shelf.objects.filter(items__name="x")  # no diagnostic
+Shelf.objects.filter(items__nme="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `itemz` (in lookup `itemz__name`)"
+Shelf.objects.filter(itemz__name="x")
 ```
 
 ## Model `Meta.ordering`
@@ -1068,6 +1328,27 @@ class Book(models.Model):
 
 # error: [invalid-field-lookup] "Model `Author` has no field `nonfield` (in lookup `author__nonfield`)"
 Book.objects.filter(author.nonfield == "x")
+```
+
+## A reverse relation in a lookup expression
+
+The leading name can be the query name of a relation another model declares, and the segments after
+it are member accesses on that model.
+
+```by
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+Author.objects.filter(book.title == "x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel` (in lookup `book__titel`)"
+Author.objects.filter(book.titel == "x")
 ```
 
 ## A value the field cannot hold is reported

@@ -19,7 +19,7 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::ScopeId;
-use ty_python_core::{global_scope, place_table, use_def_map};
+use ty_python_core::{ProgramFile, global_scope, place_table, use_def_map};
 
 use crate::place::{Place, known_module_symbol};
 use crate::types::ProgramEnvironment;
@@ -347,8 +347,59 @@ fn instance_static_class<'db>(
     nominal_class(db, env, ty)?.class_literal(db).as_static()
 }
 
+/// a string argument a model declares, as far as it can be read statically
+#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize)]
+pub(crate) enum StringArgument {
+    /// not given
+    Absent,
+    /// a literal string
+    Literal(Box<str>),
+    /// given, but not as a literal string
+    Dynamic,
+}
+
+impl StringArgument {
+    /// the name django builds from a related-name argument, formatting it with
+    /// the declaring model's lowercased class name. an empty string is falsy,
+    /// so django treats it exactly as a missing one
+    fn related_name(&self, class_name: &str, allow_model_name: bool) -> RelatedName {
+        match self {
+            Self::Absent => RelatedName::Absent,
+            Self::Literal(value) if value.is_empty() => RelatedName::Absent,
+            Self::Literal(value) => NamePattern::format(value, class_name, allow_model_name)
+                .map_or(RelatedName::Unreadable, RelatedName::Known),
+            Self::Dynamic => RelatedName::Unreadable,
+        }
+    }
+}
+
+/// a related name or related query name in effect for a relation
+enum RelatedName {
+    /// none is given, so django falls back to the next source of the name
+    Absent,
+    Known(NamePattern),
+    /// one is given, but it can't be read statically
+    Unreadable,
+}
+
+impl RelatedName {
+    /// the query name this gives, where it is the last source django consults:
+    /// the declaring model's name. `None` when it can't be read
+    fn query_name(self, class_name: &str) -> Option<NamePattern> {
+        match self {
+            Self::Absent => Some(NamePattern::literal(class_name)),
+            Self::Known(name) => Some(name),
+            Self::Unreadable => None,
+        }
+    }
+}
+
 /// the per-field facts read from a field constructor call in a class-body
 /// assignment. literal arguments only; anything dynamic leaves the default
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent keyword argument of the field constructor"
+)]
 pub(in crate::types) struct FieldFacts {
     /// a literal non-empty `name=`, which replaces the attribute name as the
     /// field's name: the name django's constructor, lookups and generated
@@ -356,7 +407,10 @@ pub(in crate::types) struct FieldFacts {
     pub(in crate::types) name: Option<Name>,
     pub(in crate::types) primary_key: bool,
     pub(in crate::types) null: bool,
-    pub(in crate::types) related_name: Option<Box<str>>,
+    pub(in crate::types) related_name: StringArgument,
+    pub(in crate::types) related_query_name: StringArgument,
+    /// a literal `parent_link=True` passed to a one-to-one field
+    pub(in crate::types) parent_link: bool,
     /// a literal-string `to_field=` passed to a relation field
     pub(in crate::types) to_field: Option<Box<str>>,
     pub(in crate::types) has_choices: bool,
@@ -371,7 +425,9 @@ pub(in crate::types) fn field_facts<'db>(
         name: None,
         primary_key: false,
         null: false,
-        related_name: None,
+        related_name: StringArgument::Absent,
+        related_query_name: StringArgument::Absent,
+        parent_link: false,
         to_field: None,
         has_choices: false,
     };
@@ -408,6 +464,7 @@ pub(in crate::types) fn field_facts<'db>(
         .map(Name::new);
     facts.primary_key = literal_true("primary_key");
     facts.null = literal_true("null");
+    facts.parent_link = literal_true("parent_link");
     // django adds `get_<field>_display` for a field whose `choices` is not
     // `None`, whatever else it holds
     facts.has_choices = call
@@ -416,7 +473,51 @@ pub(in crate::types) fn field_facts<'db>(
         .is_some_and(|choices| {
             !definition_expression_type(db, definition, &choices.value).is_none(db)
         });
-    facts.related_name = literal_string("related_name").map(Box::from);
+    // `related_name` and `related_query_name` follow the target (and `on_delete`)
+    // in the signatures of `ForeignKey` and `ManyToManyField`, so a positional
+    // argument there, or an unpacked one anywhere, may be either
+    let positional_names: &[&str] = {
+        let env = ProgramEnvironment::from_file(definition.program_file(db));
+        match instance_static_class(db, &env, definition_expression_type(db, definition, value)) {
+            Some(class) if has_base(db, class, KnownClass::DjangoOneToOneField) => &[],
+            Some(class) if has_base(db, class, KnownClass::DjangoForeignKey) => {
+                &["to", "on_delete", "related_name", "related_query_name"]
+            }
+            Some(class) if has_base(db, class, KnownClass::DjangoManyToManyField) => {
+                &["to", "related_name", "related_query_name"]
+            }
+            _ => &[],
+        }
+    };
+    let has_unpacking = call.arguments.args.iter().any(ast::Expr::is_starred_expr)
+        || call
+            .arguments
+            .keywords
+            .iter()
+            .any(|keyword| keyword.arg.is_none());
+    let string_argument = |name: &str| {
+        let value = call
+            .arguments
+            .find_keyword(name)
+            .map(|keyword| &keyword.value)
+            .or_else(|| {
+                positional_names
+                    .iter()
+                    .position(|positional| *positional == name)
+                    .and_then(|index| call.arguments.args.get(index))
+            });
+        match value {
+            None if has_unpacking => StringArgument::Dynamic,
+            None => StringArgument::Absent,
+            Some(value) => definition_expression_type(db, definition, value)
+                .as_string_literal()
+                .map_or(StringArgument::Dynamic, |literal| {
+                    StringArgument::Literal(literal.value(db).into())
+                }),
+        }
+    };
+    facts.related_name = string_argument("related_name");
+    facts.related_query_name = string_argument("related_query_name");
     facts.to_field = literal_string("to_field").map(Box::from);
     facts
 }
@@ -694,32 +795,249 @@ fn date_navigation_method<'db>(
     Type::function_like_callable(db, signature)
 }
 
-/// same-module reverse accessors for `class`: for every model in the file
-/// declaring a to-one relation field targeting `class`, the accessor name —
-/// the literal `related_name`, or `<source>_set` (bare `<source>` for
-/// one-to-one) — maps to `RelatedManager[Source]` (`Source` for one-to-one).
-/// cross-module relations degrade to unresolved attributes: a project-wide
-/// edge index was deliberately deferred for its incrementality cost (see
-/// `docs/basedpython/frameworks/django.md`)
+/// a name django builds by `%`-formatting an argument with the declaring
+/// model's names. the fragments are literal text, and between each two of them
+/// stands an `%(app_label)s`: the label comes from the app registry, so it is
+/// the one placeholder that can't be filled statically
+#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize)]
+struct NamePattern {
+    fragments: Box<[Box<str>]>,
+}
+
+impl NamePattern {
+    fn literal(name: &str) -> Self {
+        Self {
+            fragments: Box::new([name.into()]),
+        }
+    }
+
+    /// django's `template % {"class": …, "model_name": …, "app_label": …}`, with
+    /// `class` and `model_name` both the model's lowercased class name.
+    /// `related_query_name` is formatted without `model_name`, so
+    /// `allow_model_name` is false there. `None` for anything else `%` would
+    /// do to the template
+    fn format(template: &str, class_name: &str, allow_model_name: bool) -> Option<Self> {
+        let mut fragments = Vec::new();
+        let mut fragment = String::new();
+        let mut rest = template;
+        while let Some(percent) = rest.find('%') {
+            fragment.push_str(&rest[..percent]);
+            rest = &rest[percent + 1..];
+            if let Some(after) = rest.strip_prefix('%') {
+                fragment.push('%');
+                rest = after;
+                continue;
+            }
+            let (key, after) = rest.strip_prefix('(')?.split_once(')')?;
+            rest = after.strip_prefix('s')?;
+            match key {
+                "class" => fragment.push_str(class_name),
+                "model_name" if allow_model_name => fragment.push_str(class_name),
+                "app_label" => fragments.push(std::mem::take(&mut fragment).into_boxed_str()),
+                _ => return None,
+            }
+        }
+        fragment.push_str(rest);
+        fragments.push(fragment.into_boxed_str());
+        Some(Self {
+            fragments: fragments.into_boxed_slice(),
+        })
+    }
+
+    /// the name, when it holds no placeholder
+    fn as_literal(&self) -> Option<&str> {
+        match &*self.fragments {
+            [name] => Some(name),
+            _ => None,
+        }
+    }
+
+    /// whether some app label makes the pattern spell `name`
+    fn matches(&self, name: &str) -> bool {
+        let Some((first, rest)) = self.fragments.split_first() else {
+            return false;
+        };
+        let Some(mut remaining) = name.strip_prefix(&**first) else {
+            return false;
+        };
+        let Some((last, middle)) = rest.split_last() else {
+            return remaining.is_empty();
+        };
+        for fragment in middle {
+            let Some(position) = remaining.find(&**fragment) else {
+                return false;
+            };
+            remaining = &remaining[position + fragment.len()..];
+        }
+        remaining.ends_with(&**last)
+    }
+}
+
+/// a relation a concrete model declares, as django registers it on the model
+/// it points at
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(in crate::types) struct DeclaredRelation<'db> {
+    /// the concrete model the relation belongs to
+    source: StaticClassLiteral<'db>,
+    /// the model the relation points at. `None` when which one can't be told:
+    /// a string reference, or a target that is not a model class
+    target: Option<StaticClassLiteral<'db>>,
+    /// the reverse accessor django adds to the target and the type it reads
+    /// as. `None` for a hidden relation, or one whose name can't be read
+    accessor: Option<(Name, Type<'db>)>,
+    /// the name a lookup on the target spans the relation by. `None` when it
+    /// can't be read
+    query_name: Option<NamePattern>,
+}
+
+/// the class bodies whose fields django gives `model` as its own: its own body
+/// and those of the abstract models it inherits from, up to its first concrete
+/// parent, which keeps its own fields
+fn own_field_scopes<'db>(db: &'db dyn Db, model: StaticClassLiteral<'db>) -> Vec<ScopeId<'db>> {
+    let mut scopes = vec![model.body_scope(db)];
+    for base in model
+        .iter_mro(db, None)
+        .skip(1)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.class_literal(db).as_static())
+    {
+        if base.is_known(db, KnownClass::DjangoModel) {
+            break;
+        }
+        if !is_model(db, base) {
+            // django collects fields only from models
+            continue;
+        }
+        if !is_abstract_model(db, base) {
+            break;
+        }
+        scopes.push(base.body_scope(db));
+    }
+    scopes
+}
+
+/// an option of a model's `Meta`
+enum MetaOption<'db> {
+    Unset,
+    Set(Type<'db>),
+    /// what it is set to can't be told
+    Unreadable,
+}
+
+/// an option of `model`'s `Meta` as django's `ModelBase` reads it
+///
+/// the options come from the model's own `Meta`, or else the first one it
+/// inherits — a concrete model does not keep its `Meta`, so that is an abstract
+/// model's, or one on a class that is not a model — and an option is looked up
+/// on that `Meta` as an ordinary attribute, through its own bases
+fn meta_option<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    option: &str,
+) -> MetaOption<'db> {
+    let Some(holder) = model
+        .iter_mro(db, None)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.class_literal(db).as_static())
+        .filter(|base| {
+            *base == model
+                || !is_model(db, *base)
+                || is_abstract_model(db, *base) && !base.is_known(db, KnownClass::DjangoModel)
+        })
+        .find(|base| {
+            place_table(db, base.body_scope(db))
+                .symbol_id("Meta")
+                .is_some()
+        })
+    else {
+        return MetaOption::Unset;
+    };
+    let Some(meta) = own_body_binding(db, holder, "Meta")
+        .and_then(Type::as_class_literal)
+        .and_then(ClassLiteral::as_static)
+    else {
+        return MetaOption::Unreadable;
+    };
+    let Some(declarer) = meta
+        .iter_mro(db, None)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.class_literal(db).as_static())
+        .find(|base| {
+            place_table(db, base.body_scope(db))
+                .symbol_id(option)
+                .is_some()
+        })
+    else {
+        return MetaOption::Unset;
+    };
+    own_body_binding(db, declarer, option).map_or(MetaOption::Unreadable, MetaOption::Set)
+}
+
+/// the `Meta.default_related_name` django reads for `model`
+fn default_related_name<'db>(db: &'db dyn Db, model: StaticClassLiteral<'db>) -> StringArgument {
+    match meta_option(db, model, "default_related_name") {
+        MetaOption::Unset => StringArgument::Absent,
+        MetaOption::Set(value) => value
+            .as_string_literal()
+            .map_or(StringArgument::Dynamic, |literal| {
+                StringArgument::Literal(literal.value(db).into())
+            }),
+        MetaOption::Unreadable => StringArgument::Dynamic,
+    }
+}
+
+/// whether `model` is a proxy model, `None` when that can't be told
+fn is_proxy_model<'db>(db: &'db dyn Db, model: StaticClassLiteral<'db>) -> Option<bool> {
+    match meta_option(db, model, "proxy") {
+        MetaOption::Unset => Some(false),
+        MetaOption::Set(value) if value == Type::bool_literal(true) => Some(true),
+        MetaOption::Set(value) if value == Type::bool_literal(false) => Some(false),
+        MetaOption::Set(_) | MetaOption::Unreadable => None,
+    }
+}
+
+/// the model whose table a model's rows live in: itself, or for a proxy model
+/// the first concrete model it inherits from. `None` when that can't be told
+fn concrete_model<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+) -> Option<StaticClassLiteral<'db>> {
+    for base in model
+        .iter_mro(db, None)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.class_literal(db).as_static())
+    {
+        if base.is_known(db, KnownClass::DjangoModel) {
+            return None;
+        }
+        if !is_model(db, base) || is_abstract_model(db, base) {
+            continue;
+        }
+        if !is_proxy_model(db, base)? {
+            return Some(base);
+        }
+    }
+    None
+}
+
+/// every relation the concrete models of `file` declare, the fields they
+/// inherit from abstract models included
+///
+/// a relation declared in another module is not among them: a project-wide
+/// index of relations was deliberately deferred for its incrementality cost
+/// (see `docs/basedpython/frameworks/django.md`)
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|_, _, _| FxIndexMap::default(),
+    cycle_initial=|_, _, _| Box::default(),
     heap_size=ruff_memory_usage::heap_size,
 )]
-pub(in crate::types) fn reverse_accessors<'db>(
-    db: &'db dyn Db,
-    class: StaticClassLiteral<'db>,
-) -> FxIndexMap<Name, Type<'db>> {
-    let env = &ProgramEnvironment::from_file(class.program_file(db));
-    let mut accessors = FxIndexMap::default();
-    if class.is_known(db, KnownClass::DjangoModel) || is_abstract_model(db, class) {
-        return accessors;
-    }
+fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[DeclaredRelation<'db>]> {
+    let env = &ProgramEnvironment::from_file(file);
 
     // enumerate the module's class *definitions* structurally rather than
     // resolving every global symbol: inferring arbitrary bindings from here
     // can cycle back into member lookups that consult this query
-    let global = global_scope(db, class.program_file(db));
+    let global = global_scope(db, file);
     let use_def = use_def_map(db, global);
     let mut sources = Vec::new();
     for (_, bindings) in use_def.all_end_of_scope_symbol_bindings() {
@@ -734,13 +1052,38 @@ pub(in crate::types) fn reverse_accessors<'db>(
         }
     }
 
+    let mut relations = Vec::new();
     for source in sources {
-        if !is_model(db, source) {
+        if !is_model(db, source)
+            || source.is_known(db, KnownClass::DjangoModel)
+            || is_abstract_model(db, source)
+        {
             continue;
         }
+        let own_scopes = own_field_scopes(db, source);
+        let class_name = source.name(db).to_lowercase();
+        let source_instance = Type::instance(db, env, source.default_specialization(db));
+        let mut default_related = None;
+        let mut explicit_parent_links = Vec::new();
+
         for field in source.fields(db, None, CodeGeneratorKind::Django).values() {
+            if !field
+                .first_declaration
+                .is_some_and(|definition| own_scopes.contains(&definition.scope(db)))
+            {
+                continue;
+            }
+            let FieldKind::Django {
+                related_name,
+                related_query_name,
+                parent_link,
+                ..
+            } = &field.kind
+            else {
+                continue;
+            };
             let is_m2m = is_many_to_many_instance(db, env, field.declared_ty);
-            if !is_relation_field_instance(db, env, field.declared_ty) && !is_m2m {
+            if !is_m2m && !is_relation_field_instance(db, env, field.declared_ty) {
                 continue;
             }
 
@@ -749,53 +1092,207 @@ pub(in crate::types) fn reverse_accessors<'db>(
             // second (`_Through`) carries the through model
             let (target, through) = if is_m2m {
                 match m2m_target_and_through(db, env, field.declared_ty) {
-                    Some((target, through)) => (target, Some(through)),
-                    None => continue,
+                    Some((target, through)) => (Some(target), Some(through)),
+                    None => (None, None),
                 }
             } else {
-                match field_get_type(db, env, field.declared_ty) {
-                    Some(target) => (
-                        target.filter_union(db, env, |element| !element.is_none(db)),
-                        None,
-                    ),
-                    None => continue,
-                }
+                let target = field_get_type(db, env, field.declared_ty)
+                    .map(|target| target.filter_union(db, env, |element| !element.is_none(db)));
+                (target, None)
             };
-            if instance_static_class(db, env, target) != Some(class) {
-                continue;
-            }
-            let FieldKind::Django { related_name, .. } = &field.kind else {
-                continue;
-            };
-            // `related_name="+"` disables the reverse accessor
-            if related_name.as_deref() == Some("+") {
-                continue;
-            }
+            let target = target
+                .and_then(|target| instance_static_class(db, env, target))
+                .filter(|target| is_model(db, *target));
             let one_to_one =
                 instance_static_class(db, env, field.declared_ty).is_some_and(|field_class| {
                     has_base(db, field_class, KnownClass::DjangoOneToOneField)
                 });
-            let accessor = match related_name {
-                Some(name) => Name::new(&**name),
-                None if one_to_one => Name::new(source.name(db).to_lowercase()),
-                None => Name::new(format!("{}_set", source.name(db).to_lowercase())),
-            };
-            let source_instance = Type::instance(db, env, source.default_specialization(db));
-            let accessor_ty = if let Some(through) = through {
-                // the reverse of a many-to-many is itself a many-to-many manager
-                many_related_manager_instance(db, env, source_instance, through)
-            } else if one_to_one {
-                Some(source_instance)
-            } else {
-                related_manager_instance(db, env, source_instance)
-            };
-            if let Some(accessor_ty) = accessor_ty {
-                accessors.insert(accessor, accessor_ty);
+            if one_to_one && *parent_link {
+                explicit_parent_links.push(target);
             }
+
+            // the related name in effect: the field's own, or else the model's
+            // `Meta.default_related_name`
+            let related_name = match related_name.related_name(&class_name, true) {
+                RelatedName::Absent => default_related
+                    .get_or_insert_with(|| default_related_name(db, source))
+                    .related_name(&class_name, true),
+                given => given,
+            };
+
+            // a related name ending in `+` hides the accessor
+            let accessor_name = match &related_name {
+                RelatedName::Known(name) => name
+                    .as_literal()
+                    .filter(|name| !name.ends_with('+'))
+                    .map(Name::new),
+                RelatedName::Unreadable => None,
+                RelatedName::Absent if one_to_one => Some(Name::new(&class_name)),
+                RelatedName::Absent => Some(Name::new(format!("{class_name}_set"))),
+            };
+            let accessor = accessor_name.and_then(|name| {
+                let accessor_ty = if is_m2m {
+                    // the reverse of a many-to-many is itself a many-to-many manager
+                    many_related_manager_instance(db, env, source_instance, through?)
+                } else if one_to_one {
+                    Some(source_instance)
+                } else {
+                    related_manager_instance(db, env, source_instance)
+                };
+                Some((name, accessor_ty?))
+            });
+
+            // django's `related_query_name or related_name or model_name`
+            let query_name = match related_query_name.related_name(&class_name, false) {
+                RelatedName::Absent => related_name.query_name(&class_name),
+                given => given.query_name(&class_name),
+            };
+
+            relations.push(DeclaredRelation {
+                source,
+                target,
+                accessor,
+                query_name,
+            });
+        }
+
+        // multi-table inheritance: django links a model to each concrete model
+        // it inherits from directly with a one-to-one field of its own, unless
+        // it declares that link itself or is a proxy
+        let is_proxy = is_proxy_model(db, source);
+        if is_proxy == Some(true) {
+            continue;
+        }
+        for base in source.explicit_bases(db) {
+            let Some(base) = base.as_class_literal().and_then(ClassLiteral::as_static) else {
+                continue;
+            };
+            if !is_model(db, base)
+                || base.is_known(db, KnownClass::DjangoModel)
+                || is_abstract_model(db, base)
+            {
+                continue;
+            }
+            let parent = concrete_model(db, base);
+            if parent.is_some() && explicit_parent_links.contains(&parent) {
+                continue;
+            }
+            // an explicit link whose target can't be told may be this one
+            let certain = is_proxy.is_some() && !explicit_parent_links.contains(&None);
+            let related_name = default_related
+                .get_or_insert_with(|| default_related_name(db, source))
+                .related_name(&class_name, true);
+            let accessor_name = match &related_name {
+                RelatedName::Known(name) => name
+                    .as_literal()
+                    .filter(|name| !name.ends_with('+'))
+                    .map(Name::new),
+                RelatedName::Unreadable => None,
+                RelatedName::Absent => Some(Name::new(&class_name)),
+            };
+            relations.push(DeclaredRelation {
+                source,
+                target: parent.filter(|_| certain),
+                accessor: accessor_name
+                    .filter(|_| certain)
+                    .map(|name| (name, source_instance)),
+                query_name: related_name.query_name(&class_name),
+            });
+        }
+    }
+    relations.into_boxed_slice()
+}
+
+/// same-module reverse accessors for `class`: the accessor each relation
+/// declared to it in its own module adds — the related name, or `<source>_set`
+/// (bare `<source>` for one-to-one) — mapped to `RelatedManager[Source]`
+/// (`Source` for one-to-one, `ManyRelatedManager[Source, Through]` for a
+/// many-to-many). cross-module relations degrade to unresolved attributes
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=|_, _, _| FxIndexMap::default(),
+    heap_size=ruff_memory_usage::heap_size,
+)]
+pub(in crate::types) fn reverse_accessors<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+) -> FxIndexMap<Name, Type<'db>> {
+    let mut accessors = FxIndexMap::default();
+    if class.is_known(db, KnownClass::DjangoModel) || is_abstract_model(db, class) {
+        return accessors;
+    }
+    for relation in module_relations(db, class.program_file(db)) {
+        if relation.target == Some(class)
+            && let Some((name, accessor_ty)) = &relation.accessor
+        {
+            accessors.insert(name.clone(), *accessor_ty);
         }
     }
     accessors.shrink_to_fit();
     accessors
+}
+
+/// what a lookup segment that names no field of a model can still name: a
+/// relation another model declares to it
+enum ReverseRelation<'db> {
+    /// a relation `source` declares; the lookup continues on `source`
+    Known(StaticClassLiteral<'db>),
+    /// a relation in the model's own module might be named so, but which model
+    /// it points at, or what its name is, can't be told
+    Undetermined,
+    /// nothing in the model's module is named so
+    None,
+}
+
+/// the reverse relation `name` spans in a lookup on `model`. django's
+/// `Options.get_field` finds the relations declared to the model itself and to
+/// the concrete models it inherits from, under each relation's query name
+fn reverse_relation<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> ReverseRelation<'db> {
+    let mut undetermined = false;
+    for ancestor in model
+        .iter_mro(db, None)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.class_literal(db).as_static())
+    {
+        if ancestor.is_known(db, KnownClass::DjangoModel) {
+            break;
+        }
+        if !is_model(db, ancestor) || is_abstract_model(db, ancestor) {
+            continue;
+        }
+        for relation in module_relations(db, ancestor.program_file(db)) {
+            let names_it = relation
+                .query_name
+                .as_ref()
+                .is_none_or(|query_name| query_name.matches(name));
+            if !names_it {
+                continue;
+            }
+            match relation.target {
+                Some(target) if target != ancestor => {}
+                Some(_)
+                    if relation
+                        .query_name
+                        .as_ref()
+                        .and_then(NamePattern::as_literal)
+                        == Some(name) =>
+                {
+                    return ReverseRelation::Known(relation.source);
+                }
+                // a string reference may point here
+                Some(_) | None => undetermined = true,
+            }
+        }
+    }
+    if undetermined {
+        ReverseRelation::Undetermined
+    } else {
+        ReverseRelation::None
+    }
 }
 
 /// the `(_To, _Through)` specialization of a `ManyToManyField` instance — its
@@ -1030,6 +1527,19 @@ struct FieldRef<'db> {
     declared_type: Option<Type<'db>>,
 }
 
+impl<'db> FieldRef<'db> {
+    /// a reverse relation, which reads back as rows of the model declaring it
+    fn reverse(source: StaticClassLiteral<'db>) -> Self {
+        Self {
+            relation_model: Some(source),
+            is_relation: true,
+            set_type: Type::unknown(),
+            value_type: Type::unknown(),
+            declared_type: None,
+        }
+    }
+}
+
 /// resolve `name` (a real field, `pk`, `id`, or an `<fk>_id` attname) on
 /// `model` to a reference for path walking
 fn field_ref<'db>(
@@ -1094,6 +1604,44 @@ fn field_ref<'db>(
     None
 }
 
+/// what a lookup segment names on a model
+enum LookupField<'db> {
+    /// a field the model declares, `pk`, or a synthesized attname
+    Field(FieldRef<'db>),
+    /// a relation another model declares to this one, spanned by its query
+    /// name; the lookup continues on `source`
+    Reverse { source: StaticClassLiteral<'db> },
+    /// a relation in the model's module might be named so, but can't be
+    /// resolved
+    Undetermined,
+    /// nothing the model has is named so
+    Unknown,
+}
+
+impl<'db> LookupField<'db> {
+    fn resolve(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        model: StaticClassLiteral<'db>,
+        name: &str,
+    ) -> Self {
+        // django's `Options.get_field` looks among the forward fields first
+        if let Some(field) = field_ref(db, env, model, name) {
+            return Self::Field(field);
+        }
+        match reverse_relation(db, model, name) {
+            ReverseRelation::Known(source) => Self::Reverse { source },
+            ReverseRelation::Undetermined => Self::Undetermined,
+            ReverseRelation::None => Self::Unknown,
+        }
+    }
+
+    /// whether a lookup can traverse into, or end on, what this names
+    fn is_found(&self) -> bool {
+        matches!(self, Self::Field(_) | Self::Reverse { .. })
+    }
+}
+
 /// the operand type a single recognized lookup expects on a concrete field of
 /// `set_type`; `None` for lookups without a checkable operand
 fn concrete_lookup_operand<'db>(
@@ -1142,13 +1690,18 @@ pub(in crate::types) fn resolve_lookup<'db>(
         let segment = segments[index];
         let is_last = index + 1 == segments.len();
 
-        let Some(field) = field_ref(db, env, model, segment) else {
-            // only the leading segment is unambiguously a field position; a
-            // later unknown segment was already classified as a lookup below
-            return FieldResolution::Unknown {
-                model: model.name(db).as_str().into(),
-                segment: segment.into(),
-            };
+        // only the leading segment is unambiguously a field position; a later
+        // unknown segment was already classified as a lookup below
+        let field = match LookupField::resolve(db, env, model, segment) {
+            LookupField::Field(field) => field,
+            LookupField::Reverse { source } => FieldRef::reverse(source),
+            LookupField::Undetermined => return FieldResolution::Resolved { operand: None },
+            LookupField::Unknown => {
+                return FieldResolution::Unknown {
+                    model: model.name(db).as_str().into(),
+                    segment: segment.into(),
+                };
+            }
         };
 
         if field.is_relation {
@@ -1163,7 +1716,8 @@ pub(in crate::types) fn resolve_lookup<'db>(
             let next = segments[index + 1];
             // after a relation hop the next segment is expected to be a field
             // on the target model — traverse into it
-            if field_ref(db, env, target, next).is_some() {
+            let next_field = LookupField::resolve(db, env, target, next);
+            if next_field.is_found() {
                 model = target;
                 index += 1;
                 continue;
@@ -1177,6 +1731,9 @@ pub(in crate::types) fn resolve_lookup<'db>(
                     _ => None,
                 };
                 return FieldResolution::Resolved { operand };
+            }
+            if matches!(next_field, LookupField::Undetermined) {
+                return FieldResolution::Resolved { operand: None };
             }
             return FieldResolution::Unknown {
                 model: target.name(db).as_str().into(),
@@ -1371,11 +1928,11 @@ fn path_field<'db>(
     let (&last, leading) = names.split_last()?;
     let mut model = model;
     for name in leading {
-        let field = field_ref(db, env, model, name)?;
-        if !field.is_relation {
-            return None;
-        }
-        model = field.relation_model?;
+        model = match LookupField::resolve(db, env, model, name) {
+            LookupField::Field(field) if field.is_relation => field.relation_model?,
+            LookupField::Reverse { source } => source,
+            _ => return None,
+        };
     }
     field_ref(db, env, model, last)
 }
@@ -1395,7 +1952,12 @@ fn lookup_root_type<'db>(
     {
         return m2m_target_and_through(db, env, field.declared_ty).map(|(target, _)| target);
     }
-    let field = field_ref(db, env, model, name)?;
+    let field = match LookupField::resolve(db, env, model, name) {
+        LookupField::Field(field) => field,
+        // a reverse relation spans the rows of the model declaring it
+        LookupField::Reverse { source } => FieldRef::reverse(source),
+        LookupField::Undetermined | LookupField::Unknown => return None,
+    };
     if field.is_relation {
         // an unresolved relation target leaves nothing to traverse into
         let target = field.relation_model?;

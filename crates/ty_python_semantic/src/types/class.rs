@@ -2959,8 +2959,12 @@ pub(crate) enum FieldKind<'db> {
         null: bool,
         /// the field is a `ManyToManyField`, which the constructor rejects
         many_to_many: bool,
-        /// a literal-string `related_name=` passed to a relation field
-        related_name: Option<Box<str>>,
+        /// the `related_name=` passed to a relation field
+        related_name: django::StringArgument,
+        /// the `related_query_name=` passed to a relation field
+        related_query_name: django::StringArgument,
+        /// a literal `parent_link=True` passed to a one-to-one field
+        parent_link: bool,
         /// a literal-string `to_field=` passed to a relation field: the target field its
         /// `<name>_id` column holds
         to_field: Option<Box<str>>,
