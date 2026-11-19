@@ -446,8 +446,11 @@ the module out of the project as it is now with the gate `by run` uses, transpil
 as a re-stage does (`by_stage::restage::transpile_for_running`), and writes it to the
 run directory's `retranspiled/`. it answers the entry as the map's tables spell it, which the runner
 adds to them, so the module runs the new transpile at the `.by`'s new lines, and a
-frame of it names them. a module that does not check, or a `by` that is not the build
-that transpiled the run, is refused: the module runs its last transpile, at the lines
+frame of it names them. a file that is not one of the modules the run was transpiled
+with (`_by_run.json` lists them), as a `.by` added since is not, is refused, since the
+program imports nothing of it out of the map, and so is every file asked about a
+directory with no `_by_run.json`. a module that does not check, or a `by` that is not
+the build that transpiled the run, is refused: the module runs its last transpile, at the lines
 of its python, and the runner says why once for what the `.by` holds. `_by_run.json`
 records the stamps the run was given and not those it worked out for itself, which
 `BUILT_AT` makes different for every run: `by retranspile` works those out again, for a

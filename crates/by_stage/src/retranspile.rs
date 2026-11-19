@@ -13,6 +13,7 @@
 //!
 //! what the run was transpiled with is in the run directory's [`RUN_RECORD_FILENAME`]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -49,18 +50,23 @@ pub struct RunRecord {
     /// it was checked with none: a module transpiled again is checked with them, not with the
     /// `PYTHONPATH` of whatever asks
     python_path: Option<Vec<PathBuf>>,
+    /// the `.by` modules the program was transpiled with, as the map names them: the only ones
+    /// it can import a transpile of
+    modules: BTreeSet<PathBuf>,
 }
 
 impl RunRecord {
     /// the record of a run of the project rooted at `root`, with the module roots `roots`, its
     /// runtime laid out as `runtime`, transpiled with `config`, and checked in `checked`, the db
-    /// whose environment and `PYTHONPATH` it records
+    /// whose environment and `PYTHONPATH` it records, whose `.by` modules are `modules`, as the
+    /// map names them
     pub fn new(
         root: &Path,
         roots: &[PathBuf],
         runtime: &RuntimeLayout,
         config: &Config,
         checked: &ProjectDatabase,
+        modules: impl IntoIterator<Item = PathBuf>,
     ) -> anyhow::Result<Self> {
         let environment = checked
             .project()
@@ -85,6 +91,7 @@ impl RunRecord {
             build: BuildRecord::new(root, roots, None, false, runtime, config)?,
             environment,
             python_path,
+            modules: modules.into_iter().collect(),
         })
     }
 
@@ -115,11 +122,19 @@ impl RunRecord {
         Ok(rendered)
     }
 
-    fn read(run: &Path) -> anyhow::Result<Self> {
+    /// the record of the run directory `run`, or `None` when it has none, and is no run directory
+    fn read(run: &Path) -> anyhow::Result<Option<Self>> {
         let path = run.join(RUN_RECORD_FILENAME);
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("could not read {}", path.display()))?;
-        serde_json::from_str(&text).with_context(|| format!("could not read {}", path.display()))
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not read {}", path.display()));
+            }
+        };
+        serde_json::from_str(&text)
+            .map(Some)
+            .with_context(|| format!("could not read {}", path.display()))
     }
 }
 
@@ -174,20 +189,36 @@ impl Retranspile {
 
 /// transpile `files`, `.by` modules of the program running out of the run directory `run`, again,
 /// into `run`, as the run transpiled them: each is refused on its own, when it is not one of the
-/// project's sources or does not check, and every one is when this is not the build of `by` that
-/// transpiled the run, whose transpile it could not promise to reproduce
+/// modules the program was transpiled with, is no longer one of the project's sources or does not
+/// check, and every one is when `run` is not the directory of a program run in place, or this is
+/// not the build of `by` that transpiled the run, whose transpile it could not promise to reproduce
 ///
 /// the run records the stamps it was given, and those `by` works out for itself out of the
 /// project are worked out again: a module transpiled again is transpiled out of the project as it
 /// is now
 pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retranspile>> {
-    let record = RunRecord::read(run)?;
     let refuse = |source: &Path, refused: String, diagnostics: Vec<String>| {
         Retranspile::Refused(Refusal {
             source: source.to_path_buf(),
             refused,
             diagnostics,
         })
+    };
+    let Some(record) = RunRecord::read(run)? else {
+        return Ok(files
+            .iter()
+            .map(|file| {
+                refuse(
+                    file,
+                    format!(
+                        "`{}` is not the directory of a program `by run --in-place` runs: it holds \
+                         no `{RUN_RECORD_FILENAME}`",
+                        run.display()
+                    ),
+                    Vec::new(),
+                )
+            })
+            .collect());
     };
     let identity = match build_identity() {
         Ok(identity) => identity,
@@ -237,9 +268,28 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         .files()
         .filter_map(|copy| std::fs::read_to_string(run.join(copy)).ok())
         .collect();
+    let canonical = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let modules: BTreeSet<PathBuf> = record
+        .modules
+        .iter()
+        .map(|module| canonical(module))
+        .collect();
     let mut outcomes = Vec::with_capacity(files.len());
     for file in files {
-        let wanted = dunce::canonicalize(file).unwrap_or_else(|_| file.clone());
+        let wanted = canonical(file);
+        // a `.by` the program was not transpiled with, one added since, is not a module the
+        // program imports out of the map, and a transpile of it would be used by nothing
+        if !modules.contains(&wanted) {
+            outcomes.push(refuse(
+                file,
+                format!(
+                    "`{}` is not one of the modules the program was transpiled with",
+                    file.display()
+                ),
+                Vec::new(),
+            ));
+            continue;
+        }
         let Some(source) = sources.iter().find(|(path, _)| {
             *path == wanted || dunce::canonicalize(path).is_ok_and(|path| path == wanted)
         }) else {

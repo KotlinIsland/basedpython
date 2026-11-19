@@ -597,6 +597,7 @@ pub(crate) fn stage_in_place(
             ..config.clone()
         },
         &db,
+        entries.iter().map(|entry| entry.by_path.clone()),
     )?
     .render()?;
     let boot = boot_module(config.min_version);

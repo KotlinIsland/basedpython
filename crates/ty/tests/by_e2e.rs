@@ -5836,6 +5836,50 @@ fn retranspile_checks_a_module_with_the_python_path_the_run_recorded() {
     );
 }
 
+/// what `by retranspile` printed: one json answer a line, in the order the files were named
+fn retranspile_answers(output: &std::process::Output) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not json: {line}")))
+        .collect()
+}
+
+/// each file is answered on its own: a `.by` added to the project since the run started is not a
+/// module the program imports out of the map, and is refused beside a module that is transpiled
+/// again. a directory no run made is no run directory, and refuses every file
+#[test]
+fn retranspile_refuses_a_file_that_is_not_a_module_of_the_run() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (project, run) = run_in_place_with_python_path(dir.path());
+    fs::write(project.join("added.by"), "x: int = 1\n").unwrap();
+
+    let output = retranspile(&project, &run, &["added.by", "helper.by"]);
+    assert!(!output.status.success());
+    let answers = retranspile_answers(&output);
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert_eq!(answers[0]["source"], "added.by", "{answers:?}");
+    assert!(
+        answers[0]["refused"]
+            .as_str()
+            .is_some_and(|refused| refused.contains("not one of the modules")),
+        "{answers:?}"
+    );
+    assert!(answers[1]["key"].is_string(), "{answers:?}");
+
+    let nothing = dir.path().join("nothing");
+    fs::create_dir_all(&nothing).unwrap();
+    let output = retranspile(&project, &nothing, &["helper.by"]);
+    assert!(!output.status.success());
+    let answers = retranspile_answers(&output);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(
+        answers[0]["refused"]
+            .as_str()
+            .is_some_and(|refused| refused.contains("is not the directory of a program")),
+        "{answers:?}"
+    );
+}
+
 /// a module transpiled again is checked against the environment the run found, which the run
 /// records, not against the one whatever asks finds: asked with no `VIRTUAL_ENV`, the package
 /// the run's virtual environment holds still resolves
