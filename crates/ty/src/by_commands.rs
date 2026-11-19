@@ -3217,6 +3217,8 @@ _OWN_DISTRIBUTIONS = []
 _CARRIED = {
     os.path.realpath(os.path.join(_TREE, staged)): source for staged, source in CARRIED.items()
 }
+# the project's root, as the frames of its hand-written modules name it
+_ROOT = os.path.realpath(ROOT)
 
 # entries a check has found no longer the files they were transpiled from. a `.by` can be
 # saved over at any moment of a run, so one that matched is checked again before a module
@@ -3293,6 +3295,13 @@ def _still_current(key, by_path, checked):
     return current
 
 
+def _is_project_file(filename):
+    # a hand-written `.py` of the project: one run in place, or a staged copy compiled under the
+    # project file's path. none of by's own files is one
+    real = os.path.realpath(filename)
+    return real.startswith(_ROOT + os.sep) and real not in _MACHINERY
+
+
 def _rewrite(frames, checked):
     # drop what ran before the program's first frame. an input to a `by repl` session is the
     # program's own as much as a module of the project is
@@ -3302,6 +3311,7 @@ def _rewrite(frames, checked):
             for i, f in enumerate(frames)
             if os.path.realpath(f.filename) in _BY_MAP
             or os.path.realpath(f.filename) in _BY_SOURCES
+            or _is_project_file(f.filename)
             or f.filename.startswith(_SESSION_INPUT)
         ),
         None,

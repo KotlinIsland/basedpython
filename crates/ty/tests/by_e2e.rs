@@ -4150,6 +4150,63 @@ fn run_in_build_gives_a_script_its_path_in_the_tree_as_argv0() {
     );
 }
 
+/// a project's path as python reports it: canonical, as `by` reads the project
+fn canonical(path: &Path) -> String {
+    dunce::canonicalize(path).unwrap().display().to_string()
+}
+
+/// a `main.py` calling into a `.by` module that raises
+fn project_with_a_py_entry_into_a_failing_by(dir: &Path) {
+    fs::create_dir_all(dir.join("app")).unwrap();
+    fs::write(
+        dir.join("app/boom.by"),
+        "def fail() -> None:\n    raise ValueError(\"x\")\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.py"),
+        "import app.boom\n\n\ndef run():\n    app.boom.fail()\n\n\nrun()\n",
+    )
+    .unwrap();
+}
+
+fn assert_frames_of_a_py_entry(dir: &Path, stderr: &str) {
+    let traceback = &stderr[stderr.find("Traceback").expect("a traceback")..];
+    let frames: Vec<&str> = traceback
+        .lines()
+        .filter(|line| line.trim_start().starts_with("File "))
+        .collect();
+    let main = canonical(&dir.join("main.py"));
+    let boom = canonical(&dir.join("app/boom.by"));
+    assert_eq!(
+        frames,
+        [
+            format!("  File \"{main}\", line 8, in <module>"),
+            format!("  File \"{main}\", line 5, in run"),
+            format!("  File \"{boom}\", line 2, in fail"),
+        ],
+        "{stderr}"
+    );
+}
+
+/// a traceback through a hand-written `.py` keeps that file's frames above the first `.by` one,
+/// as python prints them
+#[test]
+fn run_traceback_keeps_the_frames_of_a_py_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    project_with_a_py_entry_into_a_failing_by(dir.path());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["run", "main.py"])
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_frames_of_a_py_entry(dir.path(), &stderr);
+}
+
 /// the modules, separated by whitespace, that whoever installed them says the interpreter
 /// `$PYTHON` names can import. a test that needs one fails when it cannot import it, rather
 /// than skipping as it does on an interpreter that was not given it
