@@ -451,7 +451,10 @@ frame of it names them. the answer, the line `by retranspile` prints, is also wr
 whole beside the transpile, named as it is with `.json` for `.py`, because the runner
 passes it to nothing else: a debugger reading the run directory can learn there of a
 module the program had transpiled again by itself, as it was reloaded, and check the
-answer as it checks an entry of the map. a file that is not one of the modules the run was transpiled
+answer as it checks an entry of the map. an editor's language server answers
+`by/retranspile` (see [the editor](../features/editor.md#reloading-a-module-of-a-program-run-in-place))
+as `by retranspile` answers, for a client reloading a module into the program
+without starting `by` itself. a file that is not one of the modules the run was transpiled
 with (`_by_run.json` lists them), as a `.by` added since is not, is refused, since the
 program imports nothing of it out of the map, and so is every file asked about a
 directory with no `_by_run.json`. a module that does not check, or a `by` that is not
@@ -578,8 +581,8 @@ for the staged tree, the write-back and `--in-build` to go once it covers them a
 | `--notes`                                                                                     | as staged; there are no write-back notes                                                                                                     |
 | `--in-build`                                                                                  | refused with `--in-place`: there is no tree to run in. what it was for, a program given the project's files, is pytest's collection of `.by` |
 | pytest: collection, node ids, `--lf`, `conftest.by`, assertion rewriting, xdist               | `.by` node ids, run where they are; an `__init__.by`'s `setup_module` does not run and `--doctest-modules` reads no `.by`                    |
-| a debugger's reload of a saved module (`by restage` into the tree)                            | `by retranspile` into the run directory, which the runner asks for itself; the debugger and the IntelliJ plugin still start a staged run     |
-| the language server's run lens and `experimental` flags                                       | start a staged `by run`; `--in-place` is not among the flags `initialize` names                                                              |
+| a debugger's reload of a saved module (`by restage` into the tree)                            | `by retranspile` into the run directory, for the runner or, as `by/retranspile`, an editor; the debugger and the plugin still stage          |
+| the language server's run lens and `experimental` flags                                       | the lens starts a staged `by run`; `initialize` names `inPlace` among the flags of `run` and `repl`                                          |
 | `by repl`                                                                                     | `--in-place`: the project's modules where they are, children import them, nothing carried back                                               |
 | `by repl --module MODULE`, `--module path/to/file`                                            | as staged, with the project's directory of a file at the head of `sys.path`                                                                  |
 | `by repl --session-file`, `--events`, ctrl-c                                                  | as staged: they are the session's, not the tree's                                                                                            |

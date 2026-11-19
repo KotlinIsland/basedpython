@@ -1585,6 +1585,7 @@ impl Session {
             resolved_client_capabilities: self.resolved_client_capabilities,
             revision: self.revision,
             client_name: self.client_name,
+            workspace_trusted: self.is_workspace_trusted(),
             native_system: self.native_system.clone(),
         }
     }
@@ -2024,6 +2025,9 @@ pub(crate) struct SessionSnapshot {
     in_test: bool,
     revision: u64,
     client_name: ClientName,
+    /// whether the client trusts the files in the workspace, see
+    /// [`Session::is_workspace_trusted`]
+    workspace_trusted: bool,
 
     /// The file system underneath the editor's buffers.
     ///
@@ -2049,6 +2053,12 @@ pub(crate) struct SessionSnapshot {
 impl SessionSnapshot {
     pub(crate) fn projects(&self) -> &[ProjectDatabase] {
         &self.projects
+    }
+
+    /// whether the client trusts the files in the workspace, which an untrusted workspace's
+    /// code must never be run for
+    pub(crate) fn is_workspace_trusted(&self) -> bool {
+        self.workspace_trusted
     }
 
     /// The project the session analyses the file at `path` in, as it would were the file open,

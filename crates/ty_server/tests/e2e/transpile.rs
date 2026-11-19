@@ -1,4 +1,4 @@
-//! The `by/transpile` and `by/transpileForBuild` requests, exercised through the
+//! The `by/transpile`, `by/transpileForBuild` and `by/retranspile` requests, exercised through the
 //! server rather than through the library they call.
 //!
 //! That distinction is the whole reason these exist. The transpiler builds a
@@ -619,5 +619,115 @@ fn a_directory_that_is_not_a_build_refuses_the_set() -> Result<()> {
             .contains("_by_build.json"),
         "{answer}"
     );
+    Ok(())
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RetranspileParams {
+    text_documents: Vec<TextDocumentIdentifier>,
+    run_directory: std::path::PathBuf,
+}
+
+enum Retranspile {}
+
+impl Request for Retranspile {
+    type Params = RetranspileParams;
+    // read as json, as `by/transpileForBuild`'s answer is, so the shape a client depends on is
+    // what is asserted
+    type Result = serde_json::Value;
+    const METHOD: LspRequestMethod<'static> = LspRequestMethod::Custom("by/retranspile");
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
+}
+
+/// `by/retranspile` of `uris` in the run directory `run`: the reason each document was refused,
+/// asserting that every one of them was
+fn retranspile_refusals(server: &mut TestServer, run: &SystemPath, uris: Vec<Uri>) -> Vec<String> {
+    let count = uris.len();
+    let answer = server.send_request_await::<Retranspile>(RetranspileParams {
+        text_documents: uris
+            .into_iter()
+            .map(|uri| TextDocumentIdentifier { uri })
+            .collect(),
+        run_directory: run.as_std_path().to_path_buf(),
+    });
+    let answers = answer
+        .as_array()
+        .unwrap_or_else(|| panic!("not one answer for each document: {answer}"));
+    assert_eq!(answers.len(), count, "{answer}");
+    answers
+        .iter()
+        .map(|answer| {
+            answer["refused"]
+                .as_str()
+                .unwrap_or_else(|| panic!("not refused: {answer}"))
+                .to_owned()
+        })
+        .collect()
+}
+
+/// A directory no program run in place runs out of is refused for every module, each answered as
+/// `by retranspile` answers it.
+#[test]
+fn retranspiling_in_a_directory_that_is_not_an_in_place_run_refuses_each_module() -> Result<()> {
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_file("project/main.by", "x: int = 1\n")?
+        .with_file("project/other.by", "y: int = 2\n")?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    let nothing = server.file_path("nothing");
+    std::fs::create_dir_all(nothing.as_std_path())?;
+    let uris = vec![
+        server.file_uri("project/main.by"),
+        server.file_uri("project/other.by"),
+    ];
+
+    for refused in retranspile_refusals(&mut server, &nothing, uris) {
+        assert!(
+            refused.contains("is not the directory of a program `by run --in-place` runs"),
+            "{refused}"
+        );
+    }
+    Ok(())
+}
+
+/// Reading a project as `by run` reads it runs what `by run` runs, which an untrusted workspace's
+/// files are never run for: every module is refused before the run is read.
+#[test]
+fn retranspiling_in_an_untrusted_workspace_refuses_each_module() -> Result<()> {
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_file("project/main.by", "x: int = 1\n")?
+        .with_raw_initialization_options(serde_json::json!({"untrustedWorkspace": true}))
+        .build()
+        .wait_until_workspaces_are_initialized();
+    let nothing = server.file_path("nothing");
+    let uris = vec![server.file_uri("project/main.by")];
+
+    let refusals = retranspile_refusals(&mut server, &nothing, uris);
+    assert!(refusals[0].contains("untrusted workspace"), "{refusals:?}");
+    Ok(())
+}
+
+/// A document that is no file on disk is no module a program imports, and a reload names every
+/// module of it together: each is refused, naming the one that is not a file.
+#[test]
+fn retranspiling_a_document_that_is_not_a_file_refuses_each_module() -> Result<()> {
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_file("project/main.by", "x: int = 1\n")?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    let nothing = server.file_path("nothing");
+    let untitled: Uri = "untitled:Untitled-1".parse()?;
+    let uris = vec![server.file_uri("project/main.by"), untitled];
+
+    for refused in retranspile_refusals(&mut server, &nothing, uris) {
+        assert!(
+            refused.contains("`untitled:Untitled-1` is not a file on disk"),
+            "{refused}"
+        );
+    }
     Ok(())
 }

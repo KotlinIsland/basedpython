@@ -140,7 +140,7 @@ impl RunRecord {
 }
 
 /// one `.by` module transpiled again, as the map's tables spell its entry
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Retranspiled {
     /// the file asked about, as it was named
@@ -157,14 +157,14 @@ pub struct Retranspiled {
     digests: Digests,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Digests {
     by: String,
     py: String,
 }
 
 /// why one `.by` module was not transpiled again
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Refusal {
     /// the file asked about, as it was named
     source: PathBuf,
@@ -175,7 +175,7 @@ pub struct Refusal {
 }
 
 /// what became of one module of a [`retranspile`]
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum Retranspile {
     Transpiled(Retranspiled),
@@ -183,6 +183,16 @@ pub enum Retranspile {
 }
 
 impl Retranspile {
+    /// `source`, as it was named, refused for `refused`, one sentence written for a user: for a
+    /// caller that refuses a file before it asks [`retranspile`] about it
+    pub fn refused(source: PathBuf, refused: String) -> Self {
+        Self::Refused(Refusal {
+            source,
+            refused,
+            diagnostics: Vec::new(),
+        })
+    }
+
     pub fn is_refused(&self) -> bool {
         matches!(self, Self::Refused(_))
     }

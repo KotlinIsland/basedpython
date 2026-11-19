@@ -1313,8 +1313,10 @@ camelCase, `true`
 
 `sessionFile` is `--session-file`, and `inPlace` is `--in-place`: a `by` that names
 it runs a program, or a session, against the project's own directories (see
-[running a program in place](../development/how-transpilation-works.md#running-a-program-in-place)).
-a flag that is not named — or an answer with no `experimental` at all, from a `by` before this — is one this `by` does not
+[running a program in place](../development/how-transpilation-works.md#running-a-program-in-place)),
+and its server answers
+[`by/retranspile`](#reloading-a-module-of-a-program-run-in-place). a flag that is
+not named — or an answer with no `experimental` at all, from a `by` before this — is one this `by` does not
 take
 
 ### completing `by` in a terminal
@@ -2206,6 +2208,54 @@ tree: a tree built by another `by` or with `--compiled`, one with no sourcemap, 
 file that is not one the build was made from, documents of different projects,
 and a file that does not check, whose diagnostics come with it. a refusal is an
 answer rather than an error, so that a client shows why the reload did nothing
+
+### reloading a module of a program run in place
+
+a program run with `by run --in-place` imports each `.by` module from its
+transpile in a run directory in the run cache, so reloading a saved module into
+it means transpiling the module again into that directory. `by/retranspile` does
+it, as `by retranspile RUN_DIR FILE…` does, through the same code and with the
+same gate: with the configuration, the python environment and the `PYTHONPATH`
+the run recorded, out of the project as it is on disk. so its answer is the one
+`by retranspile` prints, whatever environment the server was started in, and a
+client reloading a module needs no `by` of its own to start
+
+its params are `textDocuments`, every module of the reload (the files on disk are
+what is transpiled, as the program would load them, so a client saves first), and
+`runDirectory`, the run directory the program runs out of, which only whatever
+started the program knows: the directory of the runner it started. the answer is
+one entry for each document, in their order, as `by retranspile` prints them,
+one a line:
+
+```json
+[
+  { "source": "/p/app/views.by",
+    "key": "/cache/ty/basedpython-run/p-1a2b…/runs/9f3e…/retranspiled/58/6a84….py",
+    "byPath": "/p/app/views.by", "lines": "-,-,0,1,2", "columns": ";;0 19 2 0;…",
+    "digests": { "by": "sha256:…", "py": "sha256:…" } },
+  { "source": "/p/app/new.by",
+    "refused": "`/p/app/new.by` is not one of the modules the program was transpiled with",
+    "diagnostics": [] }
+]
+```
+
+an entry with a `key` is a module transpiled again: `key` is where its transpile
+is, and the entry's key in each of the map's tables, `byPath` the `.by` as the map
+names it, and `lines`, `columns` and `digests` its entry of `SOURCEMAP`,
+`COLUMNS` and `DIGESTS`, packed as the map packs them. the transpile is in the
+run directory, where nothing the program runs reads it until it is told to, and a
+debugger tells it by adding the entry to the program's map. the answer is also
+written beside the transpile, with `.json` for `.py`, as `by retranspile` writes
+it (see [running a program in place](../development/how-transpilation-works.md#a-by-saved-while-the-program-runs))
+
+an entry with `refused` says why that module was not transpiled again, one
+sentence, with `diagnostics` for a module that does not check. each module is
+refused on its own when it is not one of the modules the program was transpiled
+with, as a `.by` added since is not, is no longer one of the project's sources,
+or does not check. every module is refused when the directory is not one a
+program run in place runs out of, when its run was transpiled by another `by`,
+when a document is not a file on disk, and in an untrusted workspace, since
+reading the project as `by run` does runs what `by run` runs, `git` among it
 
 ## the whole project's diagnostics
 

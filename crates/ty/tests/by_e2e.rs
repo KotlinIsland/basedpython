@@ -5968,6 +5968,119 @@ fn run_in_place_a_reload_after_an_edit_records_the_answer_in_the_run_directory()
     );
 }
 
+/// `by server`, started in `dir` with no `PYTHONPATH` or `VIRTUAL_ENV`, asked `method` with
+/// `params` once it is initialized: its answer's `result`
+fn ask_by_server(dir: &Path, method: &str, params: &serde_json::Value) -> serde_json::Value {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_by"))
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .env_remove("PYTHONPATH")
+        .env_remove("VIRTUAL_ENV")
+        .arg("server")
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn by server");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    send_lsp(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"processId": null, "rootUri": null, "capabilities": {}}}),
+    );
+    let answer = loop {
+        let message = receive_lsp(&mut stdout);
+        if message["id"] == 1 && message.get("method").is_none() {
+            send_lsp(
+                &mut stdin,
+                &serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+            );
+            send_lsp(
+                &mut stdin,
+                &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}),
+            );
+        } else if message["id"] == 2 && message.get("method").is_none() {
+            break message;
+        } else if let Some(id) = message
+            .get("id")
+            .filter(|_| message.get("method").is_some())
+        {
+            // a request of the server's own, which it waits on before it answers ours
+            let result = match message["params"]["items"].as_array() {
+                Some(items) => serde_json::Value::Array(vec![serde_json::Value::Null; items.len()]),
+                None => serde_json::Value::Null,
+            };
+            send_lsp(
+                &mut stdin,
+                &serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            );
+        }
+    };
+    send_lsp(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown"}),
+    );
+    send_lsp(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+    );
+    drop(stdin);
+    let _ = child.wait();
+    answer["result"].clone()
+}
+
+/// the language server's `by/retranspile` answers what `by retranspile` answers, from the same
+/// run directory, whatever environment the server was started in: a saved module transpiled
+/// again, its answer recorded beside the transpile, and a `.by` added since refused as no module
+/// of the run
+#[test]
+fn the_server_retranspiles_a_module_of_a_program_run_in_place_as_by_retranspile_does() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (project, run) = run_in_place_with_python_path(dir.path());
+    fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
+    fs::write(project.join("added.by"), "x: int = 1\n").unwrap();
+    let helper = canonical(&project.join("helper.by"));
+    let added = canonical(&project.join("added.by"));
+    // a temporary directory's path holds nothing a uri escapes
+    let uri = |path: &str| {
+        if cfg!(windows) {
+            format!("file:///{}", path.replace('\\', "/"))
+        } else {
+            format!("file://{path}")
+        }
+    };
+
+    let answers = ask_by_server(
+        &project,
+        "by/retranspile",
+        &serde_json::json!({
+            "textDocuments": [{"uri": uri(&helper)}, {"uri": uri(&added)}],
+            "runDirectory": run,
+        }),
+    );
+
+    let printed = retranspile_answers(&retranspile(&project, &run, &[&helper, &added]));
+    assert_eq!(answers, serde_json::Value::Array(printed), "{answers}");
+    let key = answers[0]["key"]
+        .as_str()
+        .unwrap_or_else(|| panic!("refused: {answers}"));
+    assert!(
+        fs::read_to_string(key).unwrap().contains("base + 2"),
+        "{answers}"
+    );
+    let recorded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(Path::new(key).with_extension("json")).unwrap())
+            .unwrap();
+    assert_eq!(recorded, answers[0]);
+    assert!(
+        answers[1]["refused"]
+            .as_str()
+            .is_some_and(|refused| refused.contains("not one of the modules")),
+        "{answers}"
+    );
+}
+
 /// a module transpiled again is checked against the environment the run found, which the run
 /// records, not against the one whatever asks finds: asked with no `VIRTUAL_ENV`, the package
 /// the run's virtual environment holds still resolves

@@ -141,6 +141,13 @@ pub(super) fn request(req: server::Request) -> Task {
                 BackgroundSchedule::LatencySensitive,
             )
         }
+        // the sibling of `by/transpileForBuild` for a program run in place, sent on the same
+        // press of reload
+        requests::RetranspileRequestHandler::METHOD => background_request_task::<
+            requests::RetranspileRequestHandler,
+        >(
+            req, BackgroundSchedule::LatencySensitive
+        ),
         // A table lookup with no document behind it: a reader can ask about a code they typed
         // into a prompt, with no file open at all.
         requests::ExplainRuleHandler::METHOD => {
