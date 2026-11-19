@@ -130,8 +130,7 @@ pub(crate) enum Command {
         /// Each `.by` module is imported from its transpile, kept in the user cache
         /// directory rather than in the project, by the program and by every python
         /// it starts, and a `.by` saved while it runs is transpiled again when it is
-        /// next imported. An opt-in for now: `--compiled`, `--coverage` and test runs
-        /// are refused.
+        /// next imported. An opt-in for now.
         #[arg(long, conflicts_with = "in_build")]
         in_place: bool,
         /// Measure which lines run, with coverage.py, and write them to PATH as

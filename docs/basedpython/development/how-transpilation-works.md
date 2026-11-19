@@ -341,12 +341,15 @@ its canonical path:
     path and its python. the path is in the name because the map has one entry for
     each object, naming the `.by` its frames are at. a run that transpiles a module
     as an earlier run did reads the earlier run's object, checks it against its
-    name, and writes it only when it is missing or damaged
+    name, and writes it only when it is missing or damaged. `objects/ab/cdef….so`,
+    with the interpreter's suffix, is one module's extension, for `--compiled`, see
+    below
 - `runs/<digest>/` is what one run needs beside its modules: the runner
     (`_by_runner.py`, the one a staged tree has), the map, `_by_project.py`, the
     runtime's one copy, the pytest and coverage.py plugins, the `boot/` a python
     the program starts gets the import support from, the record of what the modules
-    were transpiled with (`_by_run.json`), and the list of the objects the map names.
+    were transpiled with (`_by_run.json`), and the list of the objects the map and
+    `_by_project.py` name.
     it is named by the sha-256 of those files as they would be written at a fixed
     path, since the map names its neighbours by their absolute paths, so an unchanged
     project runs out of the directory its last run made. its `retranspiled/` holds,
@@ -483,9 +486,48 @@ does: the runner's `_start_coverage` and `_write_coverage` are shared, and the r
 drops what ran out of the project's part of the run cache, as a staged one drops what
 ran out of the tree
 
-what a staged run has that a run in place does not yet: `--compiled` and `by repl`. a
-`.by` module added while the program runs is not imported, since the path hook answers
-for the modules of the map
+### `--compiled`
+
+`by run --in-place --compiled` builds an extension of each `.by` module the program can
+import by a name, with the build a staged `--compiled` run uses
+(`by_build::prepare_lowered`, the lowering `by_build::build_lowered` finishes), into the
+cache's `objects/`, beside the transpiles. an extension is named by the sha-256 of
+everything it is a function of (`by_build::Prepared::identity`: the runtime header, the
+C, which holds the module's name and its `.by` path, and the compiler's command), with
+the interpreter's own suffix, so a run that would build what an earlier run built takes
+the earlier run's extension and runs no compiler. one that is missing is compiled in a
+directory of its own under `tmp/` and renamed into place, and the run directory lists it
+with the transpiles, so garbage collection keeps it as long as a run directory lists it
+
+an extension names its types after the module it was built as, and a class's
+`__module__` is read off its type's name, so a module has to be built as the name the
+program imports it under, or `pickle` and anything else that imports a class by its
+`__module__` finds nothing there. that name is the `.by`'s path below the nearest
+directory of the run's search path holding it: the directories at the head of
+`sys.path`, where python looks a top-level name up. the nearest, since each of them is
+the root of a module tree rather than a package of another: `src/pkg/m.by` is `pkg.m`
+with both the project root and `src` on the search path, as the staged tree, which
+merges them, and the checker read it. a module that has no such name, one outside every
+directory of the search path, and the module that runs as `__main__`, which takes a code
+object, are not built
+
+`_by_project.py`'s `EXTENSIONS` gives each module built its name, its extension and the
+digest of the `.by` it was built from. the path hook's finder gives a `.by` module
+imported under that name, whose `.by` still has that digest, `_ByExtensionLoader`: a
+`_ByModuleLoader` whose module is the extension, created and executed as python's own
+extension loader does it, from a spec naming the extension. its path is the `.by`, so the
+module's `__file__` and its spec's origin are the project's, and its code, which `runpy`
+asks for, is the module's transpile. a module imported under another name, and one whose
+`.by` was saved since, gets `_ByModuleLoader`, which transpiles a saved module again:
+it runs its transpile until the next run, which builds its extension as it is then.
+building it as it is loaded would run the C compiler inside an import of the program, or
+of each child that imports it, and a reload of an extension cannot run its new code:
+python loads an extension module's shared library once for each process. a python the
+program starts finds the extensions through the same path hook
+
+what a staged run has that a run in place does not yet: `by repl`. a `.by` module added
+while the program runs is not imported, since the path hook answers for the modules of the
+map
 
 ## reverse transforms
 

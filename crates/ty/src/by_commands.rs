@@ -486,18 +486,20 @@ struct InPlaceRun {
 }
 
 /// check and transpile the project around the working directory into the run cache for `by run
-/// --in-place` to run `module` out of, on the interpreter `python_flag` names or discovery finds.
-/// `Err` is the exit status of a project that cannot run, having said why
+/// --in-place` to run `module` out of, on the interpreter `python_flag` names or discovery finds,
+/// its modules compiled to extensions too when `compiled`. `Err` is the exit status of a project
+/// that cannot run, having said why
 fn stage_in_place(
     min_version: Option<&str>,
     lowering: &LoweringArgs,
     python_flag: Option<&Path>,
+    compiled: bool,
     module: Option<&str>,
 ) -> anyhow::Result<Result<InPlaceRun, ExitStatus>> {
     let cache_root = run_cache::cache_root(user_cache_dir().as_deref())?;
     let PreparedRun {
         cwd,
-        project: _,
+        project,
         interpreter,
         config,
         db,
@@ -550,6 +552,22 @@ fn stage_in_place(
         return Ok(Err(status));
     }
     by_stage::staging::lay_out_modules(&db, &root, &roots)?;
+    let search_path = by_stage::run_module::search_path(&entry, &roots, &root);
+    let extensions = if compiled {
+        // no added context, as for a staged run: every way `probe` fails names the interpreter
+        let toolchain = by_build::Toolchain::probe(&interpreter.path)?;
+        compile_in_place(
+            &mut cache,
+            &db,
+            &entries,
+            &entry,
+            &search_path,
+            &toolchain,
+            &running_compile_options(&project, config.clone()),
+        )?
+    } else {
+        Vec::new()
+    };
     let packages = directory_packages(
         &db,
         &roots,
@@ -566,6 +584,7 @@ fn stage_in_place(
             by: &std::env::current_exe()
                 .context("could not find the `by` executable a program runs to transpile again")?,
             python_path: python_path()?,
+            extensions: &extensions,
         }),
     )?;
     // the stamps the run worked out for itself, `BUILT_AT` among them, are left out: they are
@@ -631,7 +650,6 @@ fn stage_in_place(
         files.extend(layout.files().map(|file| (file, runtime.clone())));
         Ok(files)
     })?;
-    let search_path = by_stage::run_module::search_path(&entry, &roots, &root);
     Ok(Ok(InPlaceRun {
         cwd,
         interpreter,
@@ -647,6 +665,138 @@ fn user_cache_dir() -> Option<PathBuf> {
     OsSystem::new(&cwd)
         .cache_dir()
         .map(SystemPathBuf::into_std_path_buf)
+}
+
+/// what `by run --compiled` builds the project's modules with, transpiled for `config`
+fn running_compile_options(project: &ResolvedProject, config: Config) -> by_build::Options {
+    let mut options = by_build::Options {
+        fallback: Some(config),
+        language: by_irbuild::Language::default(),
+        ..by_build::Options::default()
+    };
+    project.apply_compile_options(&mut options);
+    options
+}
+
+/// the module `entry` describes lowered for `by run --compiled` to build as `name`
+fn lowered_for_running(
+    entry: &TracebackEntry,
+    name: by_ir::ModuleName,
+    options: &by_build::Options,
+    toolchain: &by_build::Toolchain,
+) -> by_ir::function::ModuleIr {
+    // the text the transpile ran on, not a fresh read of the file: a `.by` saved between the two
+    // would give this native module a different source than the sourcemap and its digest describe
+    let source = &entry.by_source;
+    let mut lowered = by_build::lower_source(source, name, options, Some(toolchain));
+    lowered.lines = Some(by_ir::function::LineTable::new(
+        entry.by_path.display().to_string(),
+        source,
+    ));
+    lowered
+}
+
+/// say that `by run --compiled` compiled none of the program's modules, `entry` alone running
+/// from the project
+#[allow(clippy::print_stderr)]
+fn nothing_to_compile(entry: &Entry) {
+    let entry = match entry {
+        Entry::Module(module) => format!("`{module}` is the entry module"),
+        Entry::Script(script) => format!("`{}` is the entry script", script.file.display()),
+    };
+    eprintln!(
+        "note: {entry}, which has to run as `__main__` from source — nothing else to compile"
+    );
+}
+
+/// a `.by` module of a program run in place that `by run --compiled` built an extension of
+struct CompiledModule {
+    /// the `.by`
+    by_path: PathBuf,
+    /// the name it was built for, the only one it is imported under as its extension
+    name: String,
+    /// the extension, in the run cache
+    extension: PathBuf,
+    /// the digest of the `.by` it was built from, which a module saved since no longer has
+    digest: String,
+}
+
+/// the name the program run in place with `search_path` at the head of `sys.path` imports the
+/// `.by` at `by_path` as: its path below the nearest directory of `search_path` holding it,
+/// dotted. `None` when none holds it
+///
+/// the nearest, since a directory of the search path is the root of a module tree rather than a
+/// package of another: a src-layout project's `src/pkg/m.by` is `pkg.m`, as a staged tree, which
+/// merges the two into one, and the checker read it, and not `src.pkg.m`
+fn in_place_module_name(search_path: &[PathBuf], by_path: &Path) -> Option<by_ir::ModuleName> {
+    let canonical = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let by_path = canonical(by_path);
+    let relative = search_path
+        .iter()
+        .map(|directory| canonical(directory))
+        .filter_map(|directory| Some(by_path.strip_prefix(directory).ok()?.to_path_buf()))
+        .min_by_key(|relative| relative.components().count())?;
+    dotted_module_name(&relative)
+}
+
+/// build an extension of each of `entries`, a program's modules, into the run cache `cache`, for
+/// the program run in place to run `main` of with `search_path` at the head of `sys.path`: each
+/// under the name the program imports it as. a module that has none, and the one that runs as
+/// `__main__`, which takes a code object, run their transpiles
+fn compile_in_place(
+    cache: &mut RunCache,
+    db: &ProjectDatabase,
+    entries: &[TracebackEntry],
+    main: &Entry,
+    search_path: &[PathBuf],
+    toolchain: &by_build::Toolchain,
+    options: &by_build::Options,
+) -> anyhow::Result<Vec<CompiledModule>> {
+    let canonical = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let main_file = match main {
+        Entry::Module(module) => by_stage::run_module::module_file(db, module)
+            .and_then(|file| Some(canonical(file.path(db).as_system_path()?.as_std_path()))),
+        Entry::Script(script) => Some(canonical(&script.file)),
+    };
+    let mut compiled = Vec::new();
+    for entry in entries {
+        if main_file.as_ref() == Some(&canonical(&entry.by_path)) {
+            continue;
+        }
+        let Some(name) = in_place_module_name(search_path, &entry.by_path) else {
+            continue;
+        };
+        let dotted = name.dotted().to_owned();
+        let extension = by_build::prepare_lowered(
+            lowered_for_running(entry, name, options, toolchain),
+            &entry.by_source,
+            toolchain,
+            options,
+        )
+        .and_then(|prepared| {
+            cache.store_extension(
+                &prepared.identity(toolchain),
+                &toolchain.ext_suffix,
+                |directory| {
+                    prepared
+                        .build(toolchain, directory)?
+                        .extension
+                        .context("a build compiles an extension")
+                },
+            )
+        })
+        .with_context(|| format!("could not compile {}", entry.by_path.display()))?;
+        compiled.push(CompiledModule {
+            by_path: entry.by_path.clone(),
+            name: dotted,
+            extension,
+            digest: entry.by_digest.clone(),
+        });
+    }
+    if compiled.is_empty() {
+        nothing_to_compile(main);
+    }
+    Ok(compiled)
 }
 
 #[allow(clippy::exit, clippy::print_stderr)]
@@ -709,12 +859,7 @@ pub(crate) fn cmd_run(
         // the entry module or script is the exception, and it has to be: running
         // something as `__main__` takes a code object, and an extension has none.
         // so the entry stays interpreted and everything it imports is native
-        let mut options = by_build::Options {
-            fallback: Some(config),
-            language: by_irbuild::Language::default(),
-            ..by_build::Options::default()
-        };
-        project.apply_compile_options(&mut options);
+        let options = running_compile_options(&project, config);
         // no added context: every way `probe` fails already names the interpreter and says
         // what about it was refused, and a blanket "could not read its build configuration"
         // on top of them told a user to go and install headers when the real answer was that
@@ -722,10 +867,6 @@ pub(crate) fn cmd_run(
         let toolchain = by_build::Toolchain::probe(&python)?;
         let mut built = 0usize;
         for entry in &traceback_entries {
-            // the text the transpile ran on, not a fresh read of the file: a
-            // `.by` saved between the two would give this native module a
-            // different source than the sourcemap and its digest describe
-            let source = &entry.by_source;
             // the generated tree *is* the module tree, so the dotted name is the
             // path within it — and it has to be dotted, because a class's
             // `__module__` is read off the front of its type's `tp_name`. a file
@@ -745,27 +886,21 @@ pub(crate) fn cmd_run(
             if is_entry {
                 continue;
             }
-            let mut lowered = by_build::lower_source(source, name, &options, Some(&toolchain));
-            lowered.lines = Some(by_ir::function::LineTable::new(
-                entry.by_path.display().to_string(),
-                source,
-            ));
             // the root of the generated tree, not the directory the `.py` landed
             // in: the build lays the extension out at its module's own place, and
             // handing it the leaf directory would nest the tree inside itself
-            by_build::build_lowered(lowered, source, &toolchain, tmp.path(), &options)
-                .with_context(|| format!("could not compile {}", entry.by_path.display()))?;
+            by_build::build_lowered(
+                lowered_for_running(entry, name, &options, &toolchain),
+                &entry.by_source,
+                &toolchain,
+                tmp.path(),
+                &options,
+            )
+            .with_context(|| format!("could not compile {}", entry.by_path.display()))?;
             built += 1;
         }
         if built == 0 {
-            let entry = match &run_as_main {
-                Entry::Module(module) => format!("`{module}` is the entry module"),
-                Entry::Script(script) => format!("`{}` is the entry script", script.file.display()),
-            };
-            eprintln!(
-                "note: {entry}, which has to run as `__main__` from source — nothing else to \
-                 compile"
-            );
+            nothing_to_compile(&run_as_main);
         }
     }
 
@@ -880,14 +1015,6 @@ fn cmd_run_in_place(
         profile,
         notes: notes_file,
     } = flags;
-    // what a run in place cannot do yet, refused before anything runs rather than done by halves
-    if compiled {
-        eprintln!(
-            "by: `by run --in-place` does not compile modules yet: run without `--compiled`, or \
-             without `--in-place`"
-        );
-        return Ok(ExitStatus::Error);
-    }
     let notes_file = fresh_notes_file(notes_file)?;
     let signals = Forwarding::install().context("could not handle the signals that end a run")?;
     let InPlaceRun {
@@ -896,7 +1023,7 @@ fn cmd_run_in_place(
         run,
         entry,
         search_path,
-    } = match stage_in_place(min_version, lowering, python_flag, module)? {
+    } = match stage_in_place(min_version, lowering, python_flag, compiled, module)? {
         Ok(run) => run,
         Err(status) => return Ok(status),
     };
@@ -1294,7 +1421,10 @@ fn dotted_module_name(relative: &Path) -> Option<by_ir::ModuleName> {
         components.push(name.to_str()?);
     }
     let last = components.pop()?;
-    let stem = last.strip_suffix(".py").unwrap_or(last);
+    let stem = last
+        .strip_suffix(".py")
+        .or_else(|| last.strip_suffix(".by"))
+        .unwrap_or(last);
     // a package's `__init__` is not a module beside the package, it *is* the
     // package — so a class written in it belongs to the package's own name
     let is_package = stem == "__init__";
@@ -3586,6 +3716,8 @@ struct InPlaceProject<'a> {
     /// the `PYTHONPATH` the program was started with, whose directories `by` checks the project
     /// against: what `by` is run with when it transpiles a module again
     python_path: Option<String>,
+    /// the modules `--compiled` built extensions of
+    extensions: &'a [CompiledModule],
 }
 
 /// the `PYTHONPATH` `by run --in-place` is run with, which it records for the program to run `by`
@@ -3623,6 +3755,20 @@ fn project_module(
                 .collect::<Vec<_>>(),
         )?)
     };
+    let extensions: BTreeMap<String, [String; 3]> = in_place
+        .into_iter()
+        .flat_map(|project| project.extensions)
+        .map(|module| {
+            (
+                module.by_path.display().to_string(),
+                [
+                    module.name.clone(),
+                    module.extension.display().to_string(),
+                    module.digest.clone(),
+                ],
+            )
+        })
+        .collect();
     let optional = |value: Option<String>| -> anyhow::Result<String> {
         Ok(match value {
             Some(value) => serde_json::to_string(&value)?,
@@ -3637,7 +3783,8 @@ fn project_module(
          PACKAGES = {}\n\
          ROOTS = {}\n\
          BY = {}\n\
-         PYTHONPATH = {}\n",
+         PYTHONPATH = {}\n\
+         EXTENSIONS = {}\n",
         serde_json::to_string(&root.display().to_string())?,
         serde_json::to_string(&modules)?,
         if in_place.is_some() { "True" } else { "False" },
@@ -3645,6 +3792,7 @@ fn project_module(
         paths(&mut in_place.into_iter().flat_map(|project| project.roots))?,
         optional(in_place.map(|project| project.by.display().to_string()))?,
         optional(in_place.and_then(|project| project.python_path.clone()))?,
+        serde_json::to_string(&extensions)?,
     ))
 }
 
@@ -3830,7 +3978,7 @@ import types
 import warnings
 from importlib import _bootstrap_external
 
-from _by_project import BY, CARRIED, IN_PLACE, PACKAGES, PYTHONPATH, ROOT, ROOTS
+from _by_project import BY, CARRIED, EXTENSIONS, IN_PLACE, PACKAGES, PYTHONPATH, ROOT, ROOTS
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
 # index the sourcemap by realpath so symlinked temp dirs (e.g. /tmp on macOS)
@@ -3901,6 +4049,9 @@ _ROOT = os.path.realpath(ROOT)
 # a program run in place, `by run --in-place`, runs out of the project's own directories rather
 # than a tree. the directories the checker reads as packages without an initializer
 _BY_PACKAGES = frozenset(map(os.path.realpath, PACKAGES))
+# each `.by` module of a program run in place `by run --compiled` built an extension of, with the
+# name it was built for, the extension and the digest of the `.by` it was built from
+_BY_EXTENSIONS = {os.path.realpath(by_path): built for by_path, built in EXTENSIONS.items()}
 
 # entries a check has found no longer the files they were transpiled from. a `.by` can be
 # saved over at any moment of a run, so one that matched is checked again before a module
@@ -4866,8 +5017,47 @@ class _ByDirectoryPackageLoader(_bootstrap_external.FileLoader, _bootstrap_exter
         pass
 
 
+class _ByExtensionLoader(_ByModuleLoader):
+    """The loader of a `.by` module of a program run in place that `by run --compiled` built an
+    extension of, imported under the name it was built for, and as it was when it was built.
+
+    The module is the extension, which names its types after the module it was built as, so a
+    class's `__module__` is the name the program imports it under. Its `path`, which python names
+    the module's `__file__` and its spec's origin after, is the `.by`, as for `_ByModuleLoader`,
+    and its code, which `runpy` asks for to run a module as `__main__`, is the module's transpile,
+    an extension having none.
+    """
+
+    def __init__(self, fullname, path, extension):
+        super().__init__(fullname, path)
+        self._by_extension = extension
+
+    def create_module(self, spec):
+        import _imp
+
+        return _imp.create_dynamic(
+            importlib.machinery.ModuleSpec(spec.name, self, origin=self._by_extension)
+        )
+
+    def exec_module(self, module):
+        import _imp
+
+        _imp.exec_dynamic(module)
+
+
+def _by_module_loader(fullname, path):
+    """The loader of the `.by` module at `path` of a program run in place, imported as `fullname`:
+    its extension, when `by run --compiled` built one for that name of the `.by` as it is, and
+    otherwise its transpile. A module saved since runs its transpile, which `_ByModuleLoader`
+    has `by` make again, until a run builds the extension of it as it is then."""
+    built = _BY_EXTENSIONS.get(os.path.realpath(path))
+    if built is not None and built[0] == fullname and _digest_matches(path, built[2]):
+        return _ByExtensionLoader(fullname, path, built[1])
+    return _ByModuleLoader(fullname, path)
+
+
 def _by_module_spec(fullname, path, package_dir=None):
-    loader = _ByModuleLoader(fullname, path)
+    loader = _by_module_loader(fullname, path)
     spec = importlib.util.spec_from_file_location(
         fullname,
         path,
@@ -5907,7 +6097,7 @@ pub(crate) fn cmd_version_by(output_format: crate::args::HelpFormat) -> ExitStat
 
 #[cfg(test)]
 mod tests {
-    use super::{dotted_module_name, reverse_dir, reverse_dir_converting};
+    use super::{dotted_module_name, in_place_module_name, reverse_dir, reverse_dir_converting};
     // the staging half of what these used to exercise lives in `by_stage` now,
     // because the language server needs the same answers and cannot depend on this
     // crate — and so do the tests for it
@@ -5944,6 +6134,26 @@ mod tests {
         );
         // and at the root there is no package for it to be, so there is no name
         assert_eq!(dotted_module_name(Path::new("__init__.py")), None);
+    }
+
+    /// a program run in place imports a `.by` by its path below the nearest directory at the head
+    /// of `sys.path`: the root of a module tree is no package of another's
+    #[test]
+    fn a_module_run_in_place_is_named_below_the_nearest_directory_of_the_search_path() {
+        let root = std::env::temp_dir().join("by-in-place-names");
+        let search_path = [root.clone(), root.join("src")];
+        let name = |path: &str| in_place_module_name(&search_path, &root.join(path));
+        assert_eq!(name("src/pkg/m.by"), Some(by_ir::ModuleName::new("pkg.m")));
+        assert_eq!(
+            name("src/pkg/__init__.by"),
+            Some(by_ir::ModuleName::package("pkg"))
+        );
+        assert_eq!(name("tool.by"), Some(by_ir::ModuleName::new("tool")));
+        assert_eq!(
+            in_place_module_name(&search_path[1..], &root.join("tool.by")),
+            None,
+            "a module no directory of the search path holds has no name"
+        );
     }
 
     /// a source that declares its own encoding converts like any other, and the

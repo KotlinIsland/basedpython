@@ -113,14 +113,7 @@ pub fn emit_source(
 
 /// verify a lowered module and write its C
 fn emit_verified(module: &ModuleIr, out_dir: &Path, options: &Options) -> Result<Built> {
-    if let Err(errors) = verify_module(module) {
-        let detail = errors
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n  ");
-        bail!("the generated IR is not well-formed:\n  {detail}");
-    }
+    verify(module)?;
     fs::create_dir_all(out_dir)
         .with_context(|| format!("could not create {}", out_dir.display()))?;
     let header = out_dir.join(by_rt::BY_H_NAME);
@@ -494,12 +487,69 @@ pub struct Built {
     pub declined: Vec<by_ir::function::Declined>,
 }
 
-/// compile a module to a native extension in `out_dir`
+/// a module the caller lowered, finished and verified, with the C it compiles from, before the
+/// compiler runs
 ///
-/// the module is verified first, unconditionally: codegen is only correct for
-/// verified BIR, so skipping the check would trade a clear error for a
-/// miscompile
-pub fn build_module(module: &ModuleIr, toolchain: &Toolchain, out_dir: &Path) -> Result<Artifact> {
+/// the C is a faithful function of the optimized BIR, so what [`Self::identity`] holds is
+/// everything an extension built from it is a function of: a caller that keeps extensions can
+/// tell from it whether one it has is this one, without running the compiler
+pub struct Prepared {
+    module: ModuleIr,
+    c: String,
+}
+
+/// finish a module the caller lowered itself and emit its C, as [`build_lowered`] does before
+/// it compiles
+pub fn prepare_lowered(
+    module: ModuleIr,
+    source: &str,
+    toolchain: &Toolchain,
+    options: &Options,
+) -> Result<Prepared> {
+    let module = finish(module, source, options, Some(toolchain))?;
+    verify(&module)?;
+    let c = by_codegen_c::emit_module(&module);
+    Ok(Prepared { module, c })
+}
+
+impl Prepared {
+    /// each function left to the interpreted definition
+    pub fn declined(&self) -> Vec<by_ir::function::Declined> {
+        left_interpreted(&self.module)
+    }
+
+    /// what the extension built from this with `toolchain` is a function of: the runtime
+    /// header, the C, and the compiler's command, in which the paths a build writes stand for
+    /// themselves relative to its output tree
+    pub fn identity(&self, toolchain: &Toolchain) -> Vec<u8> {
+        let command = compile_command(
+            toolchain,
+            &self.module.name.relative_path(".c"),
+            &toolchain.extension_path(&self.module.name),
+            Path::new("."),
+        );
+        let mut identity = Vec::new();
+        for part in [by_rt::BY_H, &self.c]
+            .into_iter()
+            .chain(command.iter().map(String::as_str))
+        {
+            identity.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            identity.extend_from_slice(part.as_bytes());
+        }
+        identity
+    }
+
+    /// compile it to a native extension in `out_dir`, as [`build_module`] compiles a module
+    pub fn build(&self, toolchain: &Toolchain, out_dir: &Path) -> Result<Artifact> {
+        compile_emitted(&self.module.name, &self.c, toolchain, out_dir)
+    }
+}
+
+/// refuse a module that is not well-formed
+///
+/// codegen is only correct for verified BIR, so skipping the check would trade a clear error for
+/// a miscompile
+fn verify(module: &ModuleIr) -> Result<()> {
     if let Err(errors) = verify_module(module) {
         let detail = errors
             .iter()
@@ -508,7 +558,32 @@ pub fn build_module(module: &ModuleIr, toolchain: &Toolchain, out_dir: &Path) ->
             .join("\n  ");
         bail!("the generated IR is not well-formed:\n  {detail}");
     }
+    Ok(())
+}
 
+/// compile a module to a native extension in `out_dir`
+///
+/// the module is verified first, unconditionally: codegen is only correct for
+/// verified BIR, so skipping the check would trade a clear error for a
+/// miscompile
+pub fn build_module(module: &ModuleIr, toolchain: &Toolchain, out_dir: &Path) -> Result<Artifact> {
+    verify(module)?;
+    compile_emitted(
+        &module.name,
+        &by_codegen_c::emit_module(module),
+        toolchain,
+        out_dir,
+    )
+}
+
+/// write `c`, the C of the module `name`, into `out_dir` and compile it to the module's
+/// extension there, unless the extension there was compiled from exactly this
+fn compile_emitted(
+    name: &by_ir::ModuleName,
+    c: &str,
+    toolchain: &Toolchain,
+    out_dir: &Path,
+) -> Result<Artifact> {
     fs::create_dir_all(out_dir)
         .with_context(|| format!("could not create {}", out_dir.display()))?;
 
@@ -518,11 +593,11 @@ pub fn build_module(module: &ModuleIr, toolchain: &Toolchain, out_dir: &Path) ->
     let header = out_dir.join(by_rt::BY_H_NAME);
     let header_changed = write_if_changed(&header, by_rt::BY_H.as_bytes())?;
 
-    let source = out_dir.join(module.name.relative_path(".c"));
+    let source = out_dir.join(name.relative_path(".c"));
     create_parent(&source)?;
-    let source_changed = write_if_changed(&source, by_codegen_c::emit_module(module).as_bytes())?;
+    let source_changed = write_if_changed(&source, c.as_bytes())?;
 
-    let extension = out_dir.join(toolchain.extension_path(&module.name));
+    let extension = out_dir.join(toolchain.extension_path(name));
     // the C compiler is by far the slowest step, and the emitted C is a faithful
     // function of the optimized BIR — so identical C means an identical compile.
     // keying on the C rather than on the `.by` is what makes a comment-only edit,

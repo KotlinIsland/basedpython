@@ -14,6 +14,10 @@
 //! - `objects/ab/cdef….py`: one module's transpile, named by the sha-256 of the `.by` path it was
 //!   transpiled from and the python it was transpiled into. a run that transpiles a module as an
 //!   earlier run did reads the earlier run's file rather than writing it again
+//! - `objects/ab/cdef….cpython-313-darwin.so`, with the interpreter's own suffix: one module's
+//!   extension, for `--compiled`, named by the sha-256 of everything it is a function of (see
+//!   `by_build::Prepared::identity`). a run that would build what an earlier run built uses the
+//!   earlier run's
 //! - `runs/<digest>/`: what one run needs beside its modules: the runner, the map from each
 //!   module's transpile to its `.by` and lines, the record of the project, the runtime's helpers,
 //!   and the list of the objects the map names. it is named by the sha-256 of those files, so a run
@@ -165,6 +169,48 @@ impl RunCache {
         entry.py_path = path;
         self.objects.insert(relative);
         Ok(entry)
+    }
+
+    /// an extension module, stored as an object named by the sha-256 of `identity`, everything it
+    /// is a function of, with `suffix`, the extension's own: where it is. `build` compiles it into
+    /// the empty directory it is given and answers where the extension is, and is called only when
+    /// the cache does not hold one of that name, so an extension a run built is never built again
+    ///
+    /// an extension is not read and compared as a transpile is: it was renamed into place whole,
+    /// and only the compiler can say what it should hold
+    pub fn store_extension(
+        &mut self,
+        identity: &[u8],
+        suffix: &str,
+        build: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
+    ) -> anyhow::Result<PathBuf> {
+        let mut digest = Sha256::new();
+        digest.update(b"extension\0");
+        digest.update(identity);
+        let digest = hex(&digest.finalize());
+        let relative = format!("{}/{}{suffix}", &digest[..2], &digest[2..]);
+        let path = self.dir.join(OBJECTS).join(&relative);
+        if !path.is_file() {
+            let (scratch, ()) = fresh(&self.dir, |path| fs::create_dir(path))?;
+            let stored = build(&scratch).and_then(|built| {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("could not create {}", parent.display()))?;
+                }
+                match fs::rename(&built, &path) {
+                    // another run put one there first, held open where that refuses a rename
+                    // over it
+                    Err(_) if path.is_file() => Ok(()),
+                    renamed => {
+                        renamed.with_context(|| format!("could not write {}", path.display()))
+                    }
+                }
+            });
+            let _ = fs::remove_dir_all(&scratch);
+            stored?;
+        }
+        self.objects.insert(relative);
+        Ok(path)
     }
 
     /// put the run directory holding `files` in place, and lock it for as long as the run lasts

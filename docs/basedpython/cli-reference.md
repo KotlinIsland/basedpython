@@ -275,11 +275,24 @@ since pytest takes a directory without an `__init__.py` for a plain directory, a
 
 `--coverage` reports the same lines a staged run does, see below
 
+with `--compiled`, each `.by` module the program imports is the extension built of
+it, kept in the cache beside the transpiles, under the digest of everything it was
+built from, so a run of an unchanged module imports the extension an earlier run
+built rather than building it again. a module is built as the name the program
+imports it under, its path below the nearest directory at the head of `sys.path`, so
+a class in `backend/app/models.by` of `by run --in-place --compiled backend/manage.py`
+is `app.models.Widget`, which `pickle` finds again. its `__file__` is the `.by`, as
+without `--compiled`, and a python the program starts imports the extensions too.
+the module that runs as `__main__` runs its transpile, as without `--in-place`, and so
+does a module imported under another name than the one it was built as, and one
+outside the directories at the head of `sys.path`, which has no name to be built as.
+a `.by` saved while the program runs is transpiled again, as above, and runs that
+transpile until the next run builds its extension
+
 what it does not cover yet:
 
 - a `.by` module added while the program runs is not imported: the program imports
     the modules of the project the run checked
-- `--compiled` is refused
 - `by repl` has no `--in-place`
 
 `--in-build` names a tree a run in place has none of, so the two cannot be combined

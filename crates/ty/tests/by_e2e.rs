@@ -4184,6 +4184,18 @@ fn files_below(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
         .collect()
 }
 
+/// every file below `dir`, relative to it, but the bytecode python writes beside a `.py` it imports
+fn sources_below(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
+    files_below(dir)
+        .into_iter()
+        .filter(|path| {
+            !path
+                .components()
+                .any(|part| part.as_os_str() == "__pycache__")
+        })
+        .collect()
+}
+
 /// a django-shaped project: an app package with a model written in basedpython, and a
 /// `manage.py` that imports it and writes a migration into the app's `migrations` package, through
 /// the package's `__path__`, as `makemigrations` does
@@ -4859,28 +4871,225 @@ fn run_in_place_two_runs_of_one_project_at_once() {
     }
 }
 
-/// what a run in place cannot do yet is refused before anything runs, saying so, rather than done
-/// by halves
+/// a run in place runs in the project's directories, which `--in-build` would have it run
+/// outside of: the two are refused together before anything runs
 #[test]
-fn run_in_place_refuses_what_it_cannot_do_yet() {
+fn run_in_place_refuses_in_build() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print('ran')\n").unwrap();
-    for (flags, said) in [
-        (&["--compiled"][..], "does not compile modules yet"),
-        (&["--in-build"][..], "cannot be used with"),
-    ] {
-        let output = in_place(dir.path(), cache.path())
-            .args(flags)
-            .arg("main")
-            .output()
-            .expect("failed to spawn by");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "{flags:?}:\n{stderr}");
-        assert!(stdout.is_empty(), "{flags:?} ran the program:\n{stdout}");
-        assert!(stderr.contains(said), "{flags:?}:\n{stderr}");
+    let output = in_place(dir.path(), cache.path())
+        .args(["--in-build", "main"])
+        .output()
+        .expect("failed to spawn by");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stdout.is_empty(), "ran the program:\n{stdout}");
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+/// `by run --in-place --compiled ARGS` in `dir` on `python`, with its run cache in `cache`: what it
+/// printed, or `None`, having said why, when this host has no C toolchain
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_compiled(dir: &Path, cache: &Path, python: &str, args: &[&str]) -> Option<String> {
+    let output = in_place(dir, cache)
+        .args(["--compiled", "--python", python])
+        .args(args)
+        .output()
+        .expect("failed to spawn by");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
+        eprintln!("skipping: no working C toolchain");
+        return None;
     }
+    assert!(
+        output.status.success(),
+        "by run --in-place --compiled failed:\n{stderr}"
+    );
+    Some(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"))
+}
+
+/// a program that asks of a module whether it was imported from the extension `--compiled` built
+/// of it: whether its loader is the one for an extension, and a method of its class is one the
+/// extension made rather than a function python made of a `def`
+const IMPORTED_FROM_ITS_EXTENSION: &str = "\
+def compiled(module, method) -> bool:
+    return type(module.__loader__).__name__ == '_ByExtensionLoader' and type(method).__module__ == 'by'
+";
+
+/// with `--compiled`, a module the program imports is the extension built of it, which the run
+/// cache keeps: its `__file__` and its spec's origin are the `.by` in the project, in the program
+/// and in a python it starts. the module that runs as `__main__`, which takes a code object, runs
+/// its transpile. a second run of the unchanged project imports the extensions the first built,
+/// writing nothing into the cache again
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_compiled_imports_a_module_from_its_extension() {
+    let Some(python) = native_interpreter() else {
+        eprintln!("skipping: no interpreter new enough for a native build");
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join("app")).unwrap();
+    fs::write(dir.path().join("app/__init__.py"), "").unwrap();
+    fs::write(
+        dir.path().join("app/calc.by"),
+        "class Point:\n    def __init__(self, x: int) -> None:\n        self.x = x\n\n\
+         \x20   def norm(self) -> int:\n        return self.x\n\n\n\
+         def add(a: int, b: int | None = None) -> int:\n    return a + (b ?? 0)\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("probe.py"), IMPORTED_FROM_ITS_EXTENSION).unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import subprocess\nimport sys\n\nimport app.calc\nfrom probe import compiled\n\n\
+         print(app.calc.add(2, 3), compiled(app.calc, app.calc.Point.norm))\n\
+         print(app.calc.__file__ == app.calc.__spec__!.origin, app.calc.__file__)\n\
+         print(type(sys.modules['__main__'].__loader__).__name__)\n\
+         child = 'import app.calc, probe; print(probe.compiled(app.calc, app.calc.Point.norm))'\n\
+         print(subprocess.run([sys.executable, '-c', child], capture_output=True, text=True).stdout, end='')\n",
+    )
+    .unwrap();
+    let calc = canonical(&dir.path().join("app/calc.by"));
+    let expected = format!("5 True\nTrue {calc}\n_ByModuleLoader\nTrue\n");
+
+    let Some(stdout) = run_in_place_compiled(dir.path(), cache.path(), &python, &["main"]) else {
+        return;
+    };
+    assert_eq!(stdout, expected);
+    let first = cache_entries(cache.path());
+    let extensions = first
+        .keys()
+        .filter(|path| path.starts_with("objects") && path.extension().is_some_and(|x| x == "so"))
+        .count();
+    assert_eq!(extensions, 1, "{first:?}");
+
+    let stdout = run_in_place_compiled(dir.path(), cache.path(), &python, &["main"]).unwrap();
+    assert_eq!(stdout, expected);
+    assert_eq!(
+        cache_entries(cache.path()),
+        first,
+        "the second run wrote the cache again"
+    );
+    assert_eq!(
+        sources_below(dir.path()),
+        ["app/__init__.py", "app/calc.by", "main.by", "probe.py"]
+            .map(PathBuf::from)
+            .into(),
+        "a compiled run wrote into the project"
+    );
+}
+
+/// a module is built as the name the program imports it under, which for a script in a
+/// subdirectory is its path below the script's directory, so its classes name the module python
+/// imported and `pickle` finds them again. imported under another name, by a python the program
+/// starts in the project's root, it runs its transpile, as does a module outside the directories
+/// `by run` puts at the head of `sys.path`, which the program reaches by a directory it adds
+/// itself, and has no name to be built as
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_compiled_builds_a_module_as_the_name_it_is_imported_under() {
+    let Some(python) = native_interpreter() else {
+        eprintln!("skipping: no interpreter new enough for a native build");
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"site\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("backend/app")).unwrap();
+    fs::write(dir.path().join("backend/app/__init__.py"), "").unwrap();
+    fs::write(
+        dir.path().join("backend/app/models.by"),
+        "class Widget:\n    def size(self) -> int:\n        return 3\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("shared.by"), "NAME = 'shared'\n").unwrap();
+    fs::write(
+        dir.path().join("backend/probe.py"),
+        IMPORTED_FROM_ITS_EXTENSION,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("backend/manage.py"),
+        "import os\nimport pickle\nimport subprocess\nimport sys\n\nimport app.models\nfrom probe import compiled\n\n\
+         widget = pickle.loads(pickle.dumps(app.models.Widget()))\n\
+         print(app.models.Widget.__module__, compiled(app.models, app.models.Widget.size), widget.size())\n\
+         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n\
+         child = 'import backend.app.models as m; print(m.Widget.__module__, type(m.__loader__).__name__)'\n\
+         print(subprocess.run([sys.executable, '-c', child], capture_output=True, text=True, cwd=root).stdout, end='')\n\
+         sys.path.append(root)\n\
+         import shared\n\
+         print(shared.NAME, type(shared.__loader__).__name__)\n",
+    )
+    .unwrap();
+
+    let Some(stdout) =
+        run_in_place_compiled(dir.path(), cache.path(), &python, &["backend/manage.py"])
+    else {
+        return;
+    };
+    assert_eq!(
+        stdout,
+        "app.models True 3\nbackend.app.models _ByModuleLoader\nshared _ByModuleLoader\n"
+    );
+}
+
+/// a module saved while the program runs is imported again from its transpile, which `by`
+/// transpiles again as it is reloaded: the extension was built of what the module held. the next
+/// run builds the extension of what it holds then
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_compiled_runs_a_module_saved_since_from_its_transpile() {
+    let Some(python) = native_interpreter() else {
+        eprintln!("skipping: no interpreter new enough for a native build");
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("calc.by"),
+        "class Box:\n    def side(self) -> int:\n        return 1\n\n\ndef square(x: int) -> int:\n    return x * x\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("probe.py"), IMPORTED_FROM_ITS_EXTENSION).unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import importlib\nimport pathlib\nimport sys\n\nimport calc\nfrom probe import compiled\n\n\
+         print(calc.square(3), compiled(calc, calc.Box.side))\n\
+         if sys.argv[1:] == ['save']:\n\
+         \x20   path = pathlib.Path(calc.__file__ ?? '')\n\
+         \x20   path.write_text(path.read_text().replace('x * x', 'x * x + 1'))\n\
+         \x20   importlib.reload(calc)\n\
+         \x20   print(calc.square(3), compiled(calc, calc.Box.side))\n",
+    )
+    .unwrap();
+
+    let Some(stdout) = run_in_place_compiled(dir.path(), cache.path(), &python, &["main", "save"])
+    else {
+        return;
+    };
+    assert_eq!(stdout, "9 True\n10 False\n");
+    let stdout = run_in_place_compiled(dir.path(), cache.path(), &python, &["main"]).unwrap();
+    assert_eq!(stdout, "10 True\n");
 }
 
 /// the project the pytest runs in place run: `pytest_project`'s, with a test module of a test
