@@ -344,7 +344,8 @@ its canonical path:
     name, and writes it only when it is missing or damaged
 - `runs/<digest>/` is what one run needs beside its modules: the runner
     (`_by_runner.py`, the one a staged tree has), the map, `_by_project.py`, the
-    runtime's one copy, a pytest plugin that refuses a test run, the `boot/` a python
+    runtime's one copy, the coverage.py plugin, a pytest plugin that refuses a test
+    run, the `boot/` a python
     the program starts gets the import support from, the record of what the modules
     were transpiled with (`_by_run.json`), and the list of the objects the map names.
     it is named by the sha-256 of those files as they would be written at a fixed
@@ -448,8 +449,12 @@ records the stamps the run was given and not those it worked out for itself, whi
 `BUILT_AT` makes different for every run: `by retranspile` works those out again, for a
 module transpiled out of the project as it is then
 
-what a staged run has that a run in place does not yet: `--compiled`, coverage and
-test runs, and `by repl`. a `.by` module added while the program runs is not imported,
+`--coverage` measures the program as a staged run does: the runner's `_start_coverage`
+and `_write_coverage` are shared, and the report drops what ran out of the project's
+part of the run cache, as a staged one drops what ran out of the tree
+
+what a staged run has that a run in place does not yet: `--compiled`, test runs and
+`by repl`. a `.by` module added while the program runs is not imported,
 since the path hook answers for the modules of the map
 
 ## reverse transforms

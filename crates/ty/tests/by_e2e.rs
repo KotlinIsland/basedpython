@@ -4868,10 +4868,6 @@ fn run_in_place_refuses_what_it_cannot_do_yet() {
     fs::write(dir.path().join("main.by"), "print('ran')\n").unwrap();
     for (flags, said) in [
         (&["--compiled"][..], "does not compile modules yet"),
-        (
-            &["--coverage", "out.lcov"][..],
-            "does not measure coverage yet",
-        ),
         (&["--in-build"][..], "cannot be used with"),
     ] {
         let output = in_place(dir.path(), cache.path())
@@ -4919,6 +4915,94 @@ fn run_in_place_refuses_a_test_run() {
     assert!(
         stderr.contains("`by run --in-place` does not run tests yet"),
         "{stdout}\n{stderr}"
+    );
+}
+
+/// `--coverage` in place reports what a staged run reports: each `.by` module at its lines, the
+/// project's `.py` where it is, a `.by` module under `source` that never ran as not run, and
+/// nothing of by's own, the run cache included
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_coverage_reports_what_a_staged_run_reports() {
+    let (python, importable) = coverage_interpreter();
+    if !importable {
+        eprintln!("skipping: {python} cannot import coverage");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let reports = tempfile::tempdir().expect("tempdir");
+    project_with_partly_covered_modules(dir.path());
+    fs::write(
+        dir.path().join("pkg/unused.by"),
+        "def unused() -> int:\n    return 5\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[tool.coverage.run]\nsource = [\".\"]\n",
+    )
+    .unwrap();
+    let project = dunce::canonicalize(dir.path()).unwrap();
+    let staged = reports.path().join("staged.lcov");
+    let in_place_report = reports.path().join("in-place.lcov");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["run", "--python", &python, "--coverage"])
+        .arg(&staged)
+        .arg("main")
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = in_place(dir.path(), cache.path())
+        .args(["--python", &python, "--coverage"])
+        .arg(&in_place_report)
+        .arg("main")
+        .output()
+        .expect("failed to spawn by");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "4");
+
+    let report = fs::read_to_string(&in_place_report).expect("a report");
+    assert_eq!(
+        report,
+        fs::read_to_string(&staged).expect("a report"),
+        "the two runs report differently"
+    );
+    assert_eq!(
+        lcov_lines(&report, &project_file(&project, "pkg/calc.by")),
+        Some(vec!["DA:1,1", "DA:2,1", "DA:3,0", "DA:4,1"]),
+        "{report}"
+    );
+    assert_eq!(
+        lcov_lines(&report, &project_file(&project, "pkg/unused.by")),
+        Some(vec!["DA:1,0", "DA:2,0"]),
+        "{report}"
+    );
+    assert_eq!(
+        lcov_lines(&report, &project_file(&project, "pkg/plain.py")),
+        Some(vec!["DA:1,1", "DA:2,1", "DA:5,1", "DA:6,0"]),
+        "{report}"
+    );
+    let named: Vec<&str> = report
+        .lines()
+        .filter_map(|line| line.strip_prefix("SF:"))
+        .collect();
+    assert!(
+        named
+            .iter()
+            .all(|file| Path::new(file).starts_with(&project)),
+        "a file outside the project was reported: {named:?}"
     );
 }
 

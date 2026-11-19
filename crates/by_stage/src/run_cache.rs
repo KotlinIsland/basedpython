@@ -99,6 +99,8 @@ pub struct RunCache {
 /// a run directory in place, locked against garbage collection for as long as this lives
 pub struct PublishedRun {
     dir: PathBuf,
+    /// the project's part of the cache, which holds the run directory and the objects
+    project: PathBuf,
     _lock: File,
 }
 
@@ -106,6 +108,12 @@ impl PublishedRun {
     /// the run directory
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// the project's part of the cache: the run directory, the transpiles its map names and
+    /// everything else of by's own the program can run code from
+    pub fn project(&self) -> &Path {
+        &self.project
     }
 }
 
@@ -189,6 +197,7 @@ impl RunCache {
         drop(self.lock);
         Ok(PublishedRun {
             dir: run,
+            project: self.dir,
             _lock: lock,
         })
     }

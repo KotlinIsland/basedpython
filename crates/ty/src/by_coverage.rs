@@ -10,7 +10,8 @@
 //! in a temporary directory that is deleted when the run ends. the staging knows what each copy is a copy of, so the
 //! report is finished here: every staged copy is put back on the file it was
 //! copied from, and the runner's own files, which belong to no project, are left
-//! out.
+//! out. a run in place (`--in-place`) runs the project's own `.py` files, so it has
+//! no copies, and its own files are in the run cache.
 //!
 //! LCOV because it is the format the tools that read coverage share: an editor's
 //! gutter, `genhtml`, a CI service. Each line is reported as run once or not at
@@ -47,8 +48,9 @@ struct Covered {
 
 /// Turn the runner's measurement at `measured` into an LCOV report at `report`.
 ///
-/// `tree` is the staged directory the program ran in, and `carried` maps a path
-/// within it to the project file it is a copy of.
+/// `tree` is the directory of by's own the program ran out of: the staged tree, or for
+/// a run in place, the project's part of the run cache. `carried` maps a path within
+/// it to the project file it is a copy of.
 pub(crate) fn write_report(
     measured: &Path,
     report: &Path,

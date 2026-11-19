@@ -591,6 +591,7 @@ fn stage_in_place(
             files: [
                 BY_PROJECT_FILENAME,
                 BY_PYTEST_PLUGIN_FILENAME,
+                BY_COVERAGE_PLUGIN_FILENAME,
                 BY_SITECUSTOMIZE_PATH,
                 BY_BOOT_PATH,
             ]
@@ -615,6 +616,10 @@ fn stage_in_place(
             (
                 PathBuf::from(BY_PYTEST_PLUGIN_FILENAME),
                 BY_PYTEST_IN_PLACE_SRC.to_owned(),
+            ),
+            (
+                PathBuf::from(BY_COVERAGE_PLUGIN_FILENAME),
+                BY_COVERAGE_PLUGIN_SRC.to_owned(),
             ),
         ];
         files.extend(BY_PYTEST_DISTRIBUTION.iter().map(|(name, text)| {
@@ -779,16 +784,7 @@ pub(crate) fn cmd_run(
     // the program makes of the tree is what it would have made of the project
     let workdir = if in_build { tmp.path() } else { cwd.as_path() };
     command.arg(tmp.path().join(BY_RUNNER_FILENAME));
-    // what the runner measured, written outside the tree the program can see
-    let measured = match coverage {
-        Some(_) => {
-            let dir = tempfile::TempDir::new().context("failed to create temp directory")?;
-            let file = dir.path().join("measured.json");
-            command.arg("--coverage").arg(&file);
-            Some((dir, file))
-        }
-        None => None,
-    };
+    let measured = measured_file(&mut command, coverage)?;
     // the runner writes the snapshot itself, every function already named by its
     // project file: the program can run somewhere else, so the path is settled here
     let snapshot = fresh_file(&cwd, profile)?;
@@ -834,31 +830,15 @@ pub(crate) fn cmd_run(
     // what was not written back is in the tree, which is kept for it, so the run still exits as
     // the program did: a test run whose cache is refused has still passed
     let keeps_tree = carry_back(&inventory, &cwd, &mut notes);
-    if let (Some(report), Some((_, file))) = (coverage, &measured) {
-        if file.is_file() {
-            let report = cwd.join(report);
-            if let Err(error) =
-                crate::by_coverage::write_report(file, &report, tmp.path(), &carried)
-            {
-                notes.push(Note::new(
-                    Level::Error,
-                    format!("no coverage report was written: {error:#}"),
-                ));
-                if code == 0 {
-                    code = 1;
-                }
-            }
-        } else if code != 2 {
-            // 2 is the runner refusing to start without coverage.py, which it has
-            // said already
-            notes.push(Note::new(
-                Level::Warning,
-                "no coverage report was written: the program ended without returning \
-                 to `by run`, as one that calls `os._exit`, replaces itself with `os.exec*` or \
-                 is killed by a signal does",
-            ));
-        }
-    }
+    report_coverage(
+        coverage,
+        measured.as_ref(),
+        &cwd,
+        tmp.path(),
+        &carried,
+        &mut code,
+        &mut notes,
+    );
     if let Some(snapshot) = &snapshot
         && !snapshot.is_file()
     {
@@ -908,13 +888,6 @@ fn cmd_run_in_place(
         );
         return Ok(ExitStatus::Error);
     }
-    if coverage.is_some() {
-        eprintln!(
-            "by: `by run --in-place` does not measure coverage yet: run without `--coverage`, or \
-             without `--in-place`"
-        );
-        return Ok(ExitStatus::Error);
-    }
     let notes_file = fresh_notes_file(notes_file)?;
     let signals = Forwarding::install().context("could not handle the signals that end a run")?;
     let InPlaceRun {
@@ -932,6 +905,7 @@ fn cmd_run_in_place(
     for directory in &search_path {
         command.arg("--path").arg(directory);
     }
+    let measured = measured_file(&mut command, coverage)?;
     let snapshot = fresh_file(&cwd, profile)?;
     if let Some(snapshot) = &snapshot {
         command.arg("--profile").arg(snapshot);
@@ -954,6 +928,16 @@ fn cmd_run_in_place(
     )?;
     let mut code = exit_code(status);
     let mut notes = Vec::new();
+    // what ran out of the cache is by's own, the project's `.by` modules having run at their lines
+    report_coverage(
+        coverage,
+        measured.as_ref(),
+        &cwd,
+        run.project(),
+        &BTreeMap::new(),
+        &mut code,
+        &mut notes,
+    );
     if let Some(snapshot) = &snapshot
         && !snapshot.is_file()
     {
@@ -962,10 +946,64 @@ fn cmd_run_in_place(
     if !tell(&notes, notes_file.as_deref()) && code == 0 {
         code = 1;
     }
+    drop(measured);
     // `process::exit` skips destructors: the run directory's lock goes with the process
     drop(run);
     drop(signals);
     std::process::exit(code);
+}
+
+/// where the runner `command` starts writes what it measured for `--coverage`, which it is told,
+/// in a temporary directory outside anything the program can see. `None` without `--coverage`
+fn measured_file(
+    command: &mut Command,
+    coverage: Option<&Path>,
+) -> anyhow::Result<Option<(tempfile::TempDir, PathBuf)>> {
+    if coverage.is_none() {
+        return Ok(None);
+    }
+    let dir = tempfile::TempDir::new().context("failed to create temp directory")?;
+    let file = dir.path().join("measured.json");
+    command.arg("--coverage").arg(&file);
+    Ok(Some((dir, file)))
+}
+
+/// write the `--coverage` report, at `report` relative to `cwd`, of what the runner measured into
+/// `measured`, as [`crate::by_coverage::write_report`] writes it from what ran out of `own`, by's
+/// own directory, and the copies `carried` names. a report that could not be written fails a
+/// program that succeeded, and one the program left no measurement for is noted
+fn report_coverage(
+    report: Option<&Path>,
+    measured: Option<&(tempfile::TempDir, PathBuf)>,
+    cwd: &Path,
+    own: &Path,
+    carried: &BTreeMap<PathBuf, PathBuf>,
+    code: &mut i32,
+    notes: &mut Vec<Note>,
+) {
+    let (Some(report), Some((_, file))) = (report, measured) else {
+        return;
+    };
+    if file.is_file() {
+        if let Err(error) = crate::by_coverage::write_report(file, &cwd.join(report), own, carried)
+        {
+            notes.push(Note::new(
+                Level::Error,
+                format!("no coverage report was written: {error:#}"),
+            ));
+            if *code == 0 {
+                *code = 1;
+            }
+        }
+    } else if *code != 2 {
+        // 2 is the runner refusing to start without coverage.py, which it has said already
+        notes.push(Note::new(
+            Level::Warning,
+            "no coverage report was written: the program ended without returning to `by run`, \
+             as one that calls `os._exit`, replaces itself with `os.exec*` or is killed by a \
+             signal does",
+        ));
+    }
 }
 
 /// the file `--notes` names, ready for this run: its directory made, and notes an earlier run

@@ -253,12 +253,14 @@ the stamps a `build:` block reads that `by` works out for itself, the commit and
 `BUILT_AT` among them, are worked out again for such a module, which is transpiled
 out of the project as it is then; one given with `--stamp` is kept
 
+`--coverage` reports the same lines a staged run does, see below
+
 what it does not cover yet:
 
 - a `.by` module added while the program runs is not imported: the program imports
     the modules of the project the run checked
-- `--compiled` and `--coverage` are refused, and so is a pytest run, which would
-    collect none of the project's `.by` test modules
+- `--compiled` is refused, and so is a pytest run, which would collect none of the
+    project's `.by` test modules
 - `by repl` has no `--in-place`
 
 `--in-build` names a tree a run in place has none of, so the two cannot be combined
@@ -285,9 +287,11 @@ no `.coverage` data file is written: the report is the result. its `source`,
 `--in-build` too, since every module runs as the file it was written as. the one
 exception is a module an import hook other than pytest's assertion rewriter
 compiled itself, which runs as the staged copy it compiled: a `source` or an
-`omit` naming it does not reach it. a `.by`
+`omit` naming it does not reach it. with `--in-place` there is no copy, and every
+module runs as its project file. a `.by`
 module under `source` that never ran is reported as not run, as coverage.py
-reports a `.py` that never ran. a program that
+reports a `.py` that never ran. only the program's own process is measured, not a
+python it starts. a program that
 leaves without returning to `by run` — on `os._exit`, an `os.exec*` or a signal — leaves no report, and
 `--compiled` cannot be combined with it, since a native module runs no python
 lines to measure
