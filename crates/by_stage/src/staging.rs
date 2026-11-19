@@ -13,8 +13,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use ruff_db::system::SystemPath;
-use ty_module_resolver::{BuildInput, IMPORT_RULE, LaidOutTree, Origin, shadowed_modules};
+use ty_module_resolver::{BuildInput, IMPORT_RULE, LaidOutTree, Origin, Tree, shadowed_modules};
 use ty_project::{Db as _, ProjectDatabase};
+
+use crate::packages::stage_package_initializers;
+use crate::project::{BY_SOURCES, project_sources};
+use crate::verbatim::stage_verbatim;
 
 /// The name of the file that records what the last build wrote.
 ///
@@ -48,6 +52,9 @@ pub struct Staging {
     /// relative destination of each initializer written for a directory package -> the
     /// project directory it is the package of
     initializers: BTreeMap<PathBuf, PathBuf>,
+    /// whether what is laid out is written, or only recorded where it lands, see
+    /// [`Self::unwritten`]
+    writes: bool,
 }
 
 impl Staging {
@@ -59,6 +66,17 @@ impl Staging {
             copied: BTreeSet::new(),
             marked: false,
             initializers: BTreeMap::new(),
+            writes: true,
+        }
+    }
+
+    /// a tree that is never written: each file laid out in it is only recorded where it lands,
+    /// and refused where a build would refuse it, for a command that runs the project where it
+    /// is rather than from a tree ([`lay_out_modules`])
+    fn unwritten() -> Self {
+        Self {
+            writes: false,
+            ..Self::new(Path::new(""))
         }
     }
 
@@ -74,7 +92,7 @@ impl Staging {
     /// writing and copying through the staging mark it themselves, and so does [`Self::record`].
     /// a writer that lays files out itself, as `by compile` does, calls this before it writes
     pub fn mark_as_output(&mut self) -> anyhow::Result<()> {
-        if self.marked {
+        if self.marked || !self.writes {
             return Ok(());
         }
         let manifest = self.out.join(MANIFEST_FILENAME);
@@ -153,6 +171,9 @@ impl Staging {
     ) -> anyhow::Result<()> {
         self.claim(relative, source)?;
         self.copied.remove(relative);
+        if !self.writes {
+            return Ok(());
+        }
         self.mark_as_output()?;
         let destination = self.out.join(relative);
         create_parent(&destination)?;
@@ -215,6 +236,9 @@ impl Staging {
     pub(crate) fn copy(&mut self, relative: &Path, source: &Path) -> anyhow::Result<()> {
         self.claim(relative, Some(source))?;
         self.copied.insert(relative.to_path_buf());
+        if !self.writes {
+            return Ok(());
+        }
         self.mark_as_output()?;
         let destination = self.out.join(relative);
         create_parent(&destination)?;
@@ -264,7 +288,7 @@ impl Staging {
     ///
     /// the tree is recorded whatever it holds, so that the next build prunes it
     pub fn finish(self, db: &ProjectDatabase, root: &Path) -> anyhow::Result<()> {
-        let shadowed = shadowed_module(db, root, &self);
+        let shadowed = shadowed_module(db, root, &self.tree(db));
         self.write_manifest()?;
         shadowed
     }
@@ -350,12 +374,13 @@ impl Staging {
 }
 
 /// the first module name, in name order, that `by check` resolves, in the project `db` holds
-/// rooted at `root`, to another module than python imports from the tree `staging` lays out, or
-/// that python finds nothing of there, as a refusal
+/// rooted at `root`, to another module than python imports from the tree `tree`, or that python
+/// finds nothing of there, as a refusal
 ///
 /// it is the computation `by check` reports such a name with as `shadowed-first-party-module`,
-/// over the tree as it was laid out rather than as `by check` expects it
-fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyhow::Result<()> {
+/// over the tree as a build laid it out, or would lay it out for a run in place
+/// ([`lay_out_modules`])
+fn shadowed_module(db: &ProjectDatabase, root: &Path, tree: &dyn Tree) -> anyhow::Result<()> {
     let Some(root) = SystemPath::from_std_path(root) else {
         anyhow::bail!(
             "the project root `{}` is no UTF-8 path, so which module python imports from the \
@@ -367,7 +392,7 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
         db,
         db.project().program(db).resolver_environment(db),
         Some(root),
-        &staging.tree(db),
+        tree,
     );
     let Some(module) = shadowed.first() else {
         return Ok(());
@@ -379,6 +404,26 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
         module.checked().describe(&format!("the module `{name}`")),
         module.imported().describe(name),
     )
+}
+
+/// Lay the project's modules out as a build lays them out, writing nothing, to refuse what a build
+/// refuses: two files of the project that build to one path, as a `.by` beside a `.py` of the same
+/// name or a `.by` at the same place below two module roots do, and a module name `by check`
+/// resolves to another module than python would import from the tree ([`shadowed_module`]).
+///
+/// `by run --in-place` builds no tree, so the build's own staging lays the project out in one that
+/// is never written ([`Staging::unwritten`]): the project's `.by` sources at their transpiles, every
+/// file the build carries over, and the initializer of each directory package. the tree is then
+/// asked about as `by build` asks about the one it wrote ([`Staging::finish`]), so a program run
+/// in place is refused where its build would be, and never runs a module the build would not.
+pub fn lay_out_modules(db: &ProjectDatabase, root: &Path, roots: &[PathBuf]) -> anyhow::Result<()> {
+    let mut layout = Staging::unwritten();
+    for (source, _) in project_sources(db, BY_SOURCES, root, None) {
+        layout.claim(&transpiled_destination(roots, root, &source), Some(&source))?;
+    }
+    stage_verbatim(db, root, roots, &mut layout)?;
+    stage_package_initializers(db, &mut layout)?;
+    shadowed_module(db, root, &layout.tree(db))
 }
 
 /// How a collision names the thing that wanted the destination.

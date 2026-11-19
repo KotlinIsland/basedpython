@@ -323,6 +323,75 @@ generated. it powers `by run`'s traceback rewriting and the
 the byte-accurate, bidirectional design is in
 [sourcemaps](sourcemaps.md)
 
+## running a program in place
+
+`by run` stages the project into a temporary tree and runs the program out of it,
+carrying what the program wrote there back to the project when it ends.
+`by run --in-place` runs it against the project's own directories instead, with
+nothing to carry back, and the staged tree and the write-back go once it covers what
+they do. it is the same check and the same transpile as a staged run; what differs is
+where the python goes and how the program finds it
+
+the transpiled modules go to a cache outside the project (`by_stage::run_cache`),
+under the user cache directory `by` shares with ty, in
+`basedpython-run/<project>`, `<project>` the root's directory name and a digest of
+its canonical path:
+
+- `objects/ab/cdef….py` is one module's transpile, named by the sha-256 of its `.by`
+    path and its python. the path is in the name because the map has one entry for
+    each object, naming the `.by` its frames are at. a run that transpiles a module
+    as an earlier run did reads the earlier run's object, checks it against its
+    name, and writes it only when it is missing or damaged
+- `runs/<digest>/` is what one run needs beside its modules: the runner
+    (`_by_runner.py`, the one a staged tree has), the map, `_by_project.py`, the
+    runtime's one copy, a pytest plugin that refuses a test run, and the list of the
+    objects the map names. it is named by the sha-256 of those files as they would be
+    written at a fixed path, since the map names its neighbours by their absolute
+    paths, so an unchanged project runs out of the directory its last run made
+- `locks/<digest>` is held shared by each `by` running a program out of that run
+    directory, and its modification time is when it last started one. `lock` is the
+    project's: held shared by a run while it writes into the cache, and exclusively
+    by garbage collection
+- everything is written whole under `tmp/` and renamed to its name, so a name holds
+    a whole entry or nothing, and two runs that write one name write the same bytes
+
+a run that can take the project's lock exclusively collects the garbage before it
+writes: what is under `tmp/`, every run directory but the 8 that most recently
+started a program and those still locked, every object no run directory left lists,
+and the cache of any other project that has started no run for 30 days, down to its
+lock file. a run directory is renamed under `tmp/` before it is removed, so a crash
+never leaves part of one under its name
+
+the runner tells the two modes apart by `_by_project.py`'s `IN_PLACE`. in place,
+`by run` starts it with `--path DIR` for each of the project's directories that go at
+the head of `sys.path` (`by_stage::run_module::search_path`): every module root for a
+module, as the staged tree's root merges them, and for a script its own directory,
+then the directory at the same place below each other module root, which the tree
+would have merged into it. the runner puts them where python put its own directory,
+and puts a path hook in front of python's, which answers for every directory holding
+a `.by` module, a package with an `__init__.by` or a directory package with a
+`_ByDirectoryFinder`: python's own `FileFinder`, which also finds
+
+- a package with an `__init__.by`, then one with python's own initializer, then a
+    directory the checker reads as a package without an initializer
+    (`_by_project.py`'s `PACKAGES`, from `by_stage::packages::directory_packages`),
+    as a regular package whose initializer is empty and whose `__file__` names it
+- a `.by` module, ahead of python's own modules of that name, of which only an
+    extension module can be there: `by_stage::staging::lay_out_modules` refuses a
+    `.by` and a `.py` of one module, as the staging does
+
+a `.by` module's loader is `_ByModuleLoader`, whose path is the `.by`: `__file__`,
+the spec's origin and `importlib.resources` are the project's. its code is the
+object compiled by `_by_code` at the `.by`'s lines, the same compile a staged module
+gets, and it writes no bytecode. a `.by` saved since the transpile runs as it was
+transpiled, at the object's lines, as in a staged run. a `.py` module is python's,
+loaded from where it is
+
+what a staged run has that a run in place does not yet: the import support in a child
+process,
+`pkgutil`'s listing of `.by` modules, a re-transpile of a `.by` saved during the run,
+`--compiled`, coverage and test runs, and `by repl`
+
 ## reverse transforms
 
 basedpython also supports reverse transpilation — converting standard Python

@@ -35,7 +35,7 @@ use crate::staging::Staging;
 
 /// python module the runner shim imports to translate generated frames back to
 /// `.by`
-pub(crate) const BY_SOURCEMAP_FILENAME: &str = "_by_sourcemap.py";
+pub const BY_SOURCEMAP_FILENAME: &str = "_by_sourcemap.py";
 
 /// a generated `.py` file paired with the `.by` it came from and the line table
 /// mapping generated lines (0-indexed) back to `.by` lines
@@ -129,14 +129,24 @@ pub fn write_sourcemap_module(
     entries: &[TracebackEntry],
     own: &OwnCode,
 ) -> anyhow::Result<()> {
+    let rendered = sourcemap_module(entries, staging.out(), own)?;
+    staging.write(Path::new(BY_SOURCEMAP_FILENAME), None, &rendered)
+}
+
+/// the text of the sourcemap module for `entries`, beside its python in the tree at `tree`, as
+/// [`write_sourcemap_module`] writes it, for a caller that writes the tree itself
+pub fn sourcemap_module(
+    entries: &[TracebackEntry],
+    tree: &Path,
+    own: &OwnCode,
+) -> anyhow::Result<String> {
     let build = build_identity().map_err(|reason| {
         anyhow::anyhow!(
             "could not name the build of `by` writing `{}`: {reason}",
-            staging.out().join(BY_SOURCEMAP_FILENAME).display()
+            tree.join(BY_SOURCEMAP_FILENAME).display()
         )
     })?;
-    let rendered = render_sourcemap_module(entries, staging.out(), own, build);
-    staging.write(Path::new(BY_SOURCEMAP_FILENAME), None, &rendered)
+    Ok(render_sourcemap_module(entries, tree, own, build))
 }
 
 /// The text of `_by_sourcemap.py` for these entries, in the tree at `tree`, written by the build

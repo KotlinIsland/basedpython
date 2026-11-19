@@ -34,7 +34,7 @@ use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::Db as _;
 
 use crate::project::{BY_SOURCES, module_roots, project_sources};
-use crate::staging::transpiled_destination;
+use crate::staging::{placement_base, transpiled_destination};
 use crate::verbatim::verbatim_destination;
 
 /// The module `by run` executes when none is named: the project's `run.main`.
@@ -282,6 +282,38 @@ pub fn run_argument(
         argument: PathBuf::from(argument),
         absolute,
     }))
+}
+
+/// The directories at the head of `sys.path` for a program `by run --in-place` runs `entry` of, in
+/// a project rooted at `root` with the module roots `roots`, longest first: the project's own
+/// directories that a staged tree would have laid out into the one directory at the head of it.
+///
+/// A module runs as `python -m` runs one, with the module tree at the head of `sys.path`, which
+/// is every module root. A file runs as python runs a script, with its own directory there, and
+/// after it the directory at the same place below every other module root, which a staged tree
+/// lays out into one with it: a `script.by` at the root of a src-layout project imports `src/pkg`
+/// as `pkg`, as the checker reads it.
+pub fn search_path(entry: &Entry, roots: &[PathBuf], root: &Path) -> Vec<PathBuf> {
+    match entry {
+        Entry::Module(_) => roots.to_vec(),
+        Entry::Script(script) => {
+            let Some(directory) = script.file.parent() else {
+                return Vec::new();
+            };
+            let mut path = vec![directory.to_path_buf()];
+            if let Some(below) = placement_base(roots, root, directory)
+                .and_then(|base| directory.strip_prefix(base).ok())
+            {
+                path.extend(
+                    roots
+                        .iter()
+                        .map(|other| other.join(below))
+                        .filter(|other| other != directory && other.is_dir()),
+                );
+            }
+            path
+        }
+    }
 }
 
 /// Where the build stages `file`, relative to the tree: the module a `.by` source transpiles to,

@@ -172,6 +172,70 @@ layout
 it is a flag rather than something inferred because only the caller knows which
 of the two directories they mean, and the program's name does not say
 
+`--in-place` runs the program against the project's own directories instead of a
+staged tree. it is an opt-in while it does not cover everything a staged run does
+(see below), and the way `by run` runs a program once it does
+
+the program runs in the directory `by run` was run in, as without it, and every
+path python derives from a module is the project's: a `.by` module's `__file__` is
+the `.by`, a package's `__path__` is its directory in the project, and what python
+finds beside either is what the project holds there. so what the program writes
+lands where python would put it, and nothing is carried back afterwards:
+
+```console
+$ by run --in-place manage.py makemigrations app
+Migrations for 'app':
+  app/migrations/0001_initial.py
+    + Create model Widget
+```
+
+a `.by` module is imported from its transpile, which `by run` keeps in the user
+cache directory (`$XDG_CACHE_HOME/ty`, else `~/.cache/ty`, or
+`%LOCALAPPDATA%\ty\cache` on windows), never in the project. it is compiled at the
+`.by`'s lines, so a traceback, a warning and `inspect` name the `.by` and its lines,
+and no bytecode is written beside it, where it would be the cache of a `.py` of that
+name. a `.py` module of the project is imported by python from where it is, and
+python writes its bytecode where it always does
+
+the project is checked as it is without `--in-place`, and a program with errors does
+not run. a module name and a path mean what they mean without it: a name runs as
+`python -m` runs one, with the project's module roots at the head of `sys.path`, and
+a path runs the file as a script, with its own directory there, followed by the
+directory at the same place below every other module root, so a script at the root
+of a src-layout project imports `src/pkg` as `pkg`, as the checker reads it. a
+directory the checker reads as a package without an `__init__` — one holding a
+basedpython module — is imported as a package whose `__init__` is empty, rather than
+as the namespace package python would make of it: its `__path__` is a list, and its
+`__file__` names that `__init__.py` in the directory, which is not there. a project
+in which a `.by` and a `.py` are one module is refused, as it is without
+`--in-place`
+
+each module's transpile is kept under the digest of its `.by` path and its python,
+so a run that transpiles a module as an earlier run did reads the earlier run's
+copy, and what a run needs beside its modules — the runner, and the map from each
+module to its `.by` lines — is kept under the digest of what it holds. each is
+written whole and then renamed into place, so two runs of a project at once share
+what they both write. a project keeps what its 8 most recently started runs need,
+and what any run still going needs; the next run that finds no other run of the
+project writing into the cache removes the rest, and the cache of any project that
+has not run for 30 days
+
+what it does not cover yet:
+
+- a child process the program starts — through `subprocess`, `multiprocessing`'s
+    spawn, or django's autoreloader — does not get the import support, so a child
+    that imports a `.by` module does not find it
+- `pkgutil.iter_modules` lists no `.by` module, so django finds no management
+    command written in basedpython
+- a `.by` saved while the program runs is not transpiled again: a module imported
+    after that runs what was transpiled, at the lines of its python, and `by run`
+    says so
+- `--compiled` and `--coverage` are refused, and so is a pytest run, which would
+    collect none of the project's `.by` test modules
+- `by repl` has no `--in-place`
+
+`--in-build` names a tree a run in place has none of, so the two cannot be combined
+
 `--coverage PATH` measures which lines the program runs, with coverage.py, and
 writes them to `PATH` as an LCOV report — the format an editor's gutter,
 `genhtml` and CI coverage services all read. coverage.py measures the python the

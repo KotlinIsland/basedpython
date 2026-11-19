@@ -140,6 +140,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             lowering,
             compiled,
             in_build,
+            in_place,
             coverage,
             profile,
             notes,
@@ -151,6 +152,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             by_commands::RunFlags {
                 compiled,
                 in_build,
+                in_place,
                 python: python.as_deref(),
                 launcher: launcher.as_deref(),
                 coverage: coverage.as_deref(),

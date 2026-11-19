@@ -42,7 +42,10 @@ a correct sourcemap is the single primitive all of these share
     both files that entry describes, and `COLUMNS`, which columns of each
     generated line are the `.by`'s text (see [columns](#columns)). `by build` writes it into `build/` beside the
     python it describes, and `by run` into the temporary tree it executes — where
-    it lives only as long as that run. see [staleness](#staleness) below
+    it lives only as long as that run. `by run --in-place` writes it into its run
+    directory in the run cache, its keys the cached transpiles rather than files
+    beside it (see [running a program in place](how-transpilation-works.md#running-a-program-in-place)).
+    see [staleness](#staleness) below
 - a line table is packed into one string: the zero-based `.by` line of each
     generated line, or `-` for a line the transpiler wrote on its own, joined by
     `,`. `"-,0,1,1,3"` is a five line file whose first line is the transpiler's.

@@ -1,4 +1,5 @@
 use by_ir::mangle::mangle;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -4150,9 +4151,241 @@ fn run_in_build_gives_a_script_its_path_in_the_tree_as_argv0() {
     );
 }
 
+/// `by run --in-place ARGS` in `dir`, with its run cache in `cache`, which is outside the project
+fn in_place(dir: &Path, cache: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_by"));
+    command
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .env("XDG_CACHE_HOME", cache)
+        .args(["run", "--in-place"])
+        .current_dir(dir);
+    command
+}
+
+fn run_in_place(dir: &Path, cache: &Path, args: &[&str]) -> std::process::Output {
+    in_place(dir, cache)
+        .args(args)
+        .output()
+        .expect("failed to spawn by")
+}
+
 /// a project's path as python reports it: canonical, as `by` reads the project
 fn canonical(path: &Path) -> String {
     dunce::canonicalize(path).unwrap().display().to_string()
+}
+
+/// every file below `dir`, relative to it
+fn files_below(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| entry.path().strip_prefix(dir).unwrap().to_path_buf())
+        .collect()
+}
+
+/// a django-shaped project: an app package with a model written in basedpython, and a
+/// `manage.py` that imports it and writes a migration into the app's `migrations` package, through
+/// the package's `__path__`, as `makemigrations` does
+fn project_writing_a_migration(dir: &Path) {
+    fs::create_dir_all(dir.join("app/migrations")).unwrap();
+    fs::write(dir.join("app/__init__.py"), "").unwrap();
+    fs::write(dir.join("app/migrations/__init__.py"), "").unwrap();
+    fs::write(
+        dir.join("app/models.by"),
+        "class Widget:\n    name: str = \"widget\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("manage.py"),
+        "import os\n\
+         import app.models\n\
+         import app.migrations\n\
+         \n\
+         target = os.path.join(app.migrations.__path__[0], '0001_initial.py')\n\
+         with open(target, 'w') as handle:\n    handle.write('# ' + app.models.Widget.name + '\\n')\n\
+         print('Migrations for app:', target)\n",
+    )
+    .unwrap();
+}
+
+/// the program runs against the project's own directories: a package's `__path__` is the
+/// project's, so a migration written through it lands in the project, at the path the program
+/// names, and nothing is carried back afterwards
+#[test]
+fn run_in_place_writes_into_the_project_through_a_package() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    project_writing_a_migration(dir.path());
+
+    let output = run_in_place(dir.path(), cache.path(), &["manage.py"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    let migration = dir.path().join("app/migrations/0001_initial.py");
+    assert_eq!(
+        stdout.trim(),
+        format!(
+            "Migrations for app: {}{}0001_initial.py",
+            canonical(&dir.path().join("app/migrations")),
+            std::path::MAIN_SEPARATOR
+        ),
+        "the program named somewhere else than the project:\n{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&migration).unwrap(), "# widget\n");
+    assert!(
+        !stderr.contains("wrote back"),
+        "a run in place has nothing to write back:\n{stderr}"
+    );
+}
+
+/// a program that makes a new package where it runs, as `manage.py startapp` does, makes it in
+/// the project directory it was started in
+#[test]
+fn run_in_place_makes_new_files_where_it_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"site\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("site")).unwrap();
+    fs::write(
+        dir.path().join("startapp.by"),
+        "import os\nimport sys\n\nname = sys.argv[1]\nos.makedirs(os.path.join(name, 'migrations'))\n\
+         for file in ['__init__.py', 'models.py', 'migrations/__init__.py']:\n    \
+         with open(os.path.join(name, file), 'w') as handle:\n        handle.write('')\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(
+        &dir.path().join("site"),
+        cache.path(),
+        &["../startapp.by", "blog"],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        files_below(&dir.path().join("site")),
+        [
+            "blog/__init__.py",
+            "blog/models.py",
+            "blog/migrations/__init__.py"
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect(),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("wrote back"), "{stderr}");
+}
+
+/// a directory the checker reads as a package without an `__init__` (one below a package root,
+/// `src` by default, holding a basedpython module) is imported as a regular package, as a build
+/// makes it with an empty `__init__.py`, rather than as the namespace package python would make of
+/// it: its `__path__` is a list, and its `__file__` names that initializer in the project
+/// directory, which django reads both of
+#[test]
+fn run_in_place_imports_a_directory_package_as_a_regular_package() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"site\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("src/app")).unwrap();
+    fs::write(dir.path().join("src/app/models.by"), "NAME = 'widget'\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import app\nimport app.models\n\n\
+         print(type(app.__path__).__name__, list(app.__path__))\n\
+         print(app.__file__)\n\
+         print(app.models.__file__)\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    let app = canonical(&dir.path().join("src/app"));
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            format!("list ['{app}']"),
+            format!("{app}{}__init__.py", std::path::MAIN_SEPARATOR),
+            format!("{app}{}models.by", std::path::MAIN_SEPARATOR),
+        ],
+        "{stderr}"
+    );
+}
+
+/// the program's frames name the `.by` files and lines it was written at, with python's carets
+/// under the part of the line that failed
+#[test]
+fn run_in_place_traceback_names_by_lines() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("helper.by"),
+        "def fail(x: int | None) -> int:\n    raise ValueError(f\"failed {x ?? 0}\")\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("boom.by"),
+        "import helper\n\n\ndef outer() -> int:\n    return helper.fail(None) + 1\n\n\n_ = outer()\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["boom.by"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let boom = dir.path().join("boom.by");
+    let helper = canonical(&dir.path().join("helper.by"));
+    let traceback = &stderr[stderr.find("Traceback").expect("a traceback")..];
+    let boom = canonical(&boom);
+    // the carets are python's own, which differ between its versions, so only where they are is
+    // asserted: under a call whose text is the author's, where python marks part of the line
+    let carets = |line: &str| {
+        line.trim_start().chars().all(|c| matches!(c, '~' | '^')) && line.contains('^')
+    };
+    let lines: Vec<&str> = traceback.lines().collect();
+    assert_eq!(
+        lines
+            .iter()
+            .copied()
+            .filter(|line| !carets(line))
+            .collect::<Vec<_>>(),
+        [
+            "Traceback (most recent call last):".to_owned(),
+            format!("  File \"{boom}\", line 8, in <module>"),
+            "    _ = outer()".to_owned(),
+            format!("  File \"{boom}\", line 5, in outer"),
+            "    return helper.fail(None) + 1".to_owned(),
+            format!("  File \"{helper}\", line 2, in fail"),
+            "    raise ValueError(f\"failed {x ?? 0}\")".to_owned(),
+            "ValueError: failed 0".to_owned(),
+        ],
+        "{stderr}"
+    );
+    let call = "    return helper.fail(None) + 1";
+    let at = lines.iter().position(|line| *line == call).unwrap();
+    assert!(carets(lines[at + 1]), "no carets under {call:?}:\n{stderr}");
+}
+
+/// run in place too, a traceback through a hand-written `.py` keeps that file's frames
+#[test]
+fn run_in_place_traceback_keeps_the_frames_of_a_py_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    project_with_a_py_entry_into_a_failing_by(dir.path());
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.py"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_frames_of_a_py_entry(dir.path(), &stderr);
 }
 
 /// a `main.py` calling into a `.by` module that raises
@@ -4205,6 +4438,490 @@ fn run_traceback_keeps_the_frames_of_a_py_entry() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert_frames_of_a_py_entry(dir.path(), &stderr);
+}
+
+/// a src-layout project: a script at the root runs with its own directory at the head of
+/// `sys.path`, and imports `src/pkg` as `pkg`, as the checker reads it; a module of the package
+/// run by its name has `src` there. every path is the project's
+#[test]
+fn run_in_place_runs_a_src_layout_project_from_its_directories() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"srcprobe\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("src/pkg")).unwrap();
+    fs::write(dir.path().join("src/pkg/__init__.py"), "").unwrap();
+    fs::write(
+        dir.path().join("src/pkg/core.by"),
+        "def double(x: int) -> int:\n    return x * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/pkg/main.by"),
+        "import sys\n\nprint(sys.path[0])\nprint(__file__)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("script.by"),
+        "import sys\n\nimport pkg.core\n\n\
+         print(sys.path[0])\nprint(list(pkg.__path__))\nprint(pkg.core.__file__)\nprint(pkg.core.double(2))\n",
+    )
+    .unwrap();
+    let root = canonical(dir.path());
+    let src = canonical(&dir.path().join("src"));
+    let package = canonical(&dir.path().join("src/pkg"));
+    let separator = std::path::MAIN_SEPARATOR;
+
+    let output = run_in_place(dir.path(), cache.path(), &["script.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            root,
+            format!("['{package}']"),
+            format!("{package}{separator}core.by"),
+            "4".to_owned(),
+        ],
+        "{stderr}"
+    );
+
+    let output = run_in_place(dir.path(), cache.path(), &["pkg.main"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [src, format!("{package}{separator}main.by")],
+        "{stderr}"
+    );
+}
+
+/// a file the program writes through the package, as `importlib.resources` finds it, is the file
+/// a module reads beside its `__file__`, and the other way about: one directory, the project's
+#[test]
+fn run_in_place_finds_the_same_files_beside_file_and_through_the_package() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join("app")).unwrap();
+    fs::write(dir.path().join("app/__init__.py"), "").unwrap();
+    fs::write(
+        dir.path().join("app/mixed.by"),
+        "import importlib.resources\nfrom pathlib import Path\n\n\n\
+         def roundtrip():\n    \
+         package = Path(str(importlib.resources.files(\"app\")))\n    \
+         (package / \"one.txt\").write_text(\"written through the package\")\n    \
+         print((Path(__file__).parent / \"one.txt\").read_text())\n    \
+         (Path(__file__).parent / \"two.txt\").write_text(\"written beside __file__\")\n    \
+         print((package / \"two.txt\").read_text())\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import app.mixed\n\napp.mixed.roundtrip()\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        stdout, "written through the package\nwritten beside __file__\n",
+        "{stderr}"
+    );
+    assert!(dir.path().join("app/one.txt").is_file());
+    assert!(dir.path().join("app/two.txt").is_file());
+}
+
+/// a `.by` and a `.py` of one name are one module, which a run in place refuses as a staged run
+/// does, rather than importing one and having checked the other
+#[test]
+fn run_in_place_refuses_a_by_and_a_py_of_one_module() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join("app")).unwrap();
+    fs::write(dir.path().join("app/__init__.py"), "").unwrap();
+    fs::write(dir.path().join("app/dup.by"), "X = 1\n").unwrap();
+    fs::write(dir.path().join("app/dup.py"), "X = 2\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import app.dup\n\nprint(app.dup.X)\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the program ran:\n{stdout}");
+    assert!(stdout.is_empty(), "the program ran:\n{stdout}");
+    assert!(
+        stderr.contains("python imports `app.dup` from one of")
+            && stderr.contains("which the build lays out at one path"),
+        "{stderr}"
+    );
+}
+
+/// a module two module roots provide is refused by a run in place as `by build` refuses it, by the
+/// rule `by check` reports as `shadowed-first-party-module`, and with that rule disabled as well: a
+/// run in place lays no tree out, but runs what the build would, which python imports the package
+/// of the name from while `by check` checks the module of the root it searches first
+#[test]
+fn run_in_place_refuses_a_module_two_module_roots_provide_as_the_build_does() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    for (path, source) in [
+        (
+            "pyproject.toml",
+            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+             [tool.basedpython.rules]\nshadowed-first-party-module = \"ignore\"\n",
+        ),
+        ("src/x.by", "def fx() -> str:\n    return \"src\"\n"),
+        ("x/__init__.by", "def fx() -> int:\n    return 1\n"),
+        ("main.by", "from x import fx\n\nprint(fx().upper())\n"),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    let refused = |output: &std::process::Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        !output.status.success()
+            && output.stdout.is_empty()
+            && stderr.contains(&format!(
+                "`by check` resolves the module `x` to `{}`",
+                canonical(&dir.path().join("src/x.by"))
+            ))
+            && stderr.contains(&format!(
+                "python imports `x` from `{}`",
+                canonical(&dir.path().join("x/__init__.by"))
+            ))
+    };
+
+    let ran = run_in_place(dir.path(), cache.path(), &["main.by"]);
+    assert!(refused(&ran), "a run in place refuses the module\n{ran:?}");
+    let built = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .arg("build")
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    assert!(refused(&built), "`by build` refuses the module\n{built:?}");
+}
+
+/// a program that does not check does not run, in place as staged
+#[test]
+fn run_in_place_does_not_run_a_program_that_does_not_check() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("main.by"), "x: int = 'no'\nprint('ran')\n").unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "the program ran:\n{stdout}");
+    assert!(!stdout.contains("ran"), "the program ran:\n{stdout}");
+}
+
+/// a run in place writes nothing into the project: its cache is in the user cache directory, and
+/// no bytecode goes beside a `.by` module, where it would be the cache of a `.py` of that name.
+/// what is new in the project afterwards is what the program wrote, and the bytecode python
+/// writes for the project's one `.py` module
+#[cfg(unix)]
+#[test]
+fn run_in_place_writes_nothing_into_the_project_but_what_the_program_writes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join("pkg")).unwrap();
+    fs::write(dir.path().join("helper.by"), "NAME = 'helper'\n").unwrap();
+    fs::write(dir.path().join("pkg/mod.by"), "NAME = 'mod'\n").unwrap();
+    fs::write(dir.path().join("plain.py"), "NAME = 'plain'\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import helper\nimport plain\nimport pkg.mod\n\n\
+         with open('out.txt', 'w') as handle:\n    handle.write(helper.NAME + plain.NAME + pkg.mod.NAME)\n",
+    )
+    .unwrap();
+    let before = files_below(dir.path());
+
+    let output = in_place(dir.path(), cache.path())
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .arg("main")
+        .output()
+        .expect("failed to spawn by");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("out.txt")).unwrap(),
+        "helperplainmod"
+    );
+    let new: Vec<PathBuf> = files_below(dir.path())
+        .difference(&before)
+        .cloned()
+        .collect();
+    let (bytecode, others): (Vec<&PathBuf>, Vec<&PathBuf>) =
+        new.iter().partition(|path| path.starts_with("__pycache__"));
+    assert_eq!(others, [&PathBuf::from("out.txt")], "{new:?}");
+    assert_eq!(bytecode.len(), 1, "{new:?}");
+    assert!(
+        bytecode[0]
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("plain.")),
+        "{new:?}"
+    );
+    assert!(
+        !files_below(cache.path()).is_empty(),
+        "nothing was cached where the cache is"
+    );
+}
+
+/// the run directories and objects of the run cache, each with when it was last written
+#[cfg(unix)]
+fn cache_entries(cache: &Path) -> BTreeMap<PathBuf, std::time::SystemTime> {
+    let project = fs::read_dir(cache.join("ty/basedpython-run"))
+        .unwrap()
+        .next()
+        .expect("a project in the cache")
+        .unwrap()
+        .path();
+    let mut entries = BTreeMap::new();
+    for part in ["runs", "objects"] {
+        for path in walkdir::WalkDir::new(project.join(part))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_file())
+            .map(walkdir::DirEntry::into_path)
+            // python's own bytecode of the runner's modules, which it writes beside them
+            .filter(|path| {
+                !path
+                    .components()
+                    .any(|part| part.as_os_str() == "__pycache__")
+            })
+        {
+            let written = fs::metadata(&path).unwrap().modified().unwrap();
+            entries.insert(path.strip_prefix(&project).unwrap().to_path_buf(), written);
+        }
+    }
+    entries
+}
+
+/// a second run of an unchanged project runs out of what the first one cached, writing none of
+/// it again: the same run directory and the same objects, untouched since. a change to one module
+/// makes a new run directory, and one new object, the changed module's
+#[cfg(unix)]
+#[test]
+fn run_in_place_reuses_what_an_earlier_run_cached() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("helper.by"), "NAME = 'one'\n").unwrap();
+    fs::write(dir.path().join("other.by"), "OTHER = 'other'\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import helper\nimport other\n\nprint(helper.NAME, other.OTHER)\n",
+    )
+    .unwrap();
+    let run = || {
+        let output = run_in_place(dir.path(), cache.path(), &["main"]);
+        assert!(
+            output.status.success(),
+            "by run failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    assert_eq!(run(), "one other\n");
+    let first = cache_entries(cache.path());
+    let runs = |entries: &BTreeMap<PathBuf, std::time::SystemTime>| {
+        entries
+            .keys()
+            .filter(|path| path.starts_with("runs"))
+            .filter_map(|path| path.components().nth(1))
+            .map(|name| name.as_os_str().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let objects = |entries: &BTreeMap<PathBuf, std::time::SystemTime>| {
+        entries
+            .keys()
+            .filter(|path| path.starts_with("objects"))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(runs(&first).len(), 1, "{first:?}");
+    assert_eq!(objects(&first).len(), 3, "{first:?}");
+
+    assert_eq!(run(), "one other\n");
+    assert_eq!(
+        cache_entries(cache.path()),
+        first,
+        "the second run wrote the cache again"
+    );
+
+    fs::write(dir.path().join("helper.by"), "NAME = 'two'\n").unwrap();
+    assert_eq!(run(), "two other\n");
+    let third = cache_entries(cache.path());
+    assert_eq!(runs(&third).len(), 2, "{third:?}");
+    let added: Vec<_> = objects(&third)
+        .difference(&objects(&first))
+        .cloned()
+        .collect();
+    assert_eq!(added.len(), 1, "{third:?}");
+    for (path, written) in &first {
+        if path.starts_with("objects") {
+            assert_eq!(
+                third.get(path),
+                Some(written),
+                "{} was written again",
+                path.display()
+            );
+        }
+    }
+}
+
+/// two runs of one project at once, from an empty cache, both write what they need into it and
+/// both run. a third run of the project as it has changed meanwhile, which collects the cache's
+/// garbage, leaves what the two are still to import from it: they import what they transpiled
+#[test]
+fn run_in_place_two_runs_of_one_project_at_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    for index in 0..20 {
+        fs::write(
+            dir.path().join(format!("mod{index}.by")),
+            format!("VALUE = {index}\n"),
+        )
+        .unwrap();
+    }
+    let imports = (0..20).fold(String::new(), |mut imports, index| {
+        let _ = writeln!(imports, "import mod{index}");
+        imports
+    });
+    let sum = (0..20)
+        .map(|index| format!("mod{index}.VALUE"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // each waits for `go` before it imports anything of the project's
+    fs::write(
+        dir.path().join("main.by"),
+        format!(
+            "import os\nimport sys\nimport time\n\nprint(sys.argv[1], 'started', flush=True)\n\
+             while not os.path.exists('go'):\n    time.sleep(0.05)\n{imports}\nprint(sys.argv[1], sum([{sum}]))\n"
+        ),
+    )
+    .unwrap();
+    fs::write(dir.path().join("quick.by"), "print('quick')\n").unwrap();
+
+    let mut children: Vec<(Child, &str)> = ["a", "b"]
+        .into_iter()
+        .map(|name| {
+            let child = in_place(dir.path(), cache.path())
+                .args(["main", name])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("failed to spawn by");
+            (child, name)
+        })
+        .collect();
+    let mut outputs: Vec<BufReader<std::process::ChildStdout>> = Vec::new();
+    for (child, name) in &mut children {
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(
+            line,
+            format!("{name} started\n"),
+            "run {name} did not start"
+        );
+        outputs.push(stdout);
+    }
+    fs::write(dir.path().join("mod19.by"), "VALUE = 100\n").unwrap();
+    let quick = run_in_place(dir.path(), cache.path(), &["quick"]);
+    assert!(
+        quick.status.success(),
+        "{}",
+        String::from_utf8_lossy(&quick.stderr)
+    );
+    fs::write(dir.path().join("go"), "").unwrap();
+    for ((mut child, name), mut stdout) in children.into_iter().zip(outputs) {
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+        let status = child.wait().expect("by ran");
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+        assert!(status.success(), "run {name} failed:\n{stderr}");
+        assert_eq!(rest, format!("{name} 190\n"), "{stderr}");
+        assert!(
+            stderr.contains("mod19.by no longer matches what it was transpiled from"),
+            "{stderr}"
+        );
+    }
+}
+
+/// what a run in place cannot do yet is refused before anything runs, saying so, rather than done
+/// by halves
+#[test]
+fn run_in_place_refuses_what_it_cannot_do_yet() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("main.by"), "print('ran')\n").unwrap();
+    for (flags, said) in [
+        (&["--compiled"][..], "does not compile modules yet"),
+        (
+            &["--coverage", "out.lcov"][..],
+            "does not measure coverage yet",
+        ),
+        (&["--in-build"][..], "cannot be used with"),
+    ] {
+        let output = in_place(dir.path(), cache.path())
+            .args(flags)
+            .arg("main")
+            .output()
+            .expect("failed to spawn by");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{flags:?}:\n{stderr}");
+        assert!(stdout.is_empty(), "{flags:?} ran the program:\n{stdout}");
+        assert!(stderr.contains(said), "{flags:?}:\n{stderr}");
+    }
+}
+
+/// a test run in place would collect none of the project's `.by` test modules, so pytest is told
+/// to refuse it, and says why
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_refuses_a_test_run() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(
+        dir.path().join("tests/test_calc.by"),
+        "def test_add():\n    assert 1 + 1 == 2\n",
+    )
+    .unwrap();
+
+    let output = in_place(dir.path(), cache.path())
+        .args(["--python", &python, "pytest", "tests"])
+        .output()
+        .expect("failed to spawn by");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("`by run --in-place` does not run tests yet"),
+        "{stdout}\n{stderr}"
+    );
 }
 
 /// the modules, separated by whitespace, that whoever installed them says the interpreter

@@ -123,6 +123,16 @@ pub(crate) enum Command {
         /// was started in.
         #[arg(long)]
         in_build: bool,
+        /// Run against the project's own directories rather than a staged copy of them.
+        ///
+        /// The working directory, `__file__` and a package's `__path__` are the
+        /// project's, so what the program writes lands where python would put it.
+        /// Each `.by` module is imported from its transpile, kept in the user cache
+        /// directory rather than in the project. An opt-in for now: child processes
+        /// do not get the import support yet, and `--compiled`, `--coverage` and test
+        /// runs are refused.
+        #[arg(long, conflicts_with = "in_build")]
+        in_place: bool,
         /// Measure which lines run, with coverage.py, and write them to PATH as
         /// an LCOV report.
         ///

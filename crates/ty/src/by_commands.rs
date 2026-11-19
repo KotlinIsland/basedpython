@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
@@ -12,7 +12,7 @@ use ruff_db::diagnostic::{
     SubDiagnostic, SubDiagnosticSeverity,
 };
 use ruff_db::files::system_path_to_file;
-use ruff_db::system::{OsSystem, SystemPath, SystemPathBuf};
+use ruff_db::system::{OsSystem, System as _, SystemPath, SystemPathBuf};
 use ruff_ranged_value::RangedValue;
 use ruff_text_size::TextRange;
 use ty_project::metadata::options::{EnvironmentOptions, Options, OutputFormat};
@@ -31,14 +31,19 @@ use by_stage::emit::{
 use by_stage::interpreter::{Interpreter, discover_interpreter};
 use by_stage::packages::{directory_packages, stage_package_initializers};
 use by_stage::project::{
-    BY_SOURCES, COMPILABLE_SOURCES, DiscoveredProject, Rebuilder, build_project_db,
-    build_project_db_for, build_run_project_db, may_contain_sources, module_roots, source_files,
+    BY_SOURCES, COMPILABLE_SOURCES, DiscoveredProject, FrozenProjectDatabase, Rebuilder,
+    build_project_db, build_project_db_for, build_run_project_db, may_contain_sources,
+    module_roots, source_files,
 };
 use by_stage::record::{BuildRecord, parse_soundness, stage_build_record};
+use by_stage::run_cache::{self, PublishedRun, RunCache};
 use by_stage::run_module::Entry;
 use by_stage::run_notes::{Level, Note};
 use by_stage::runtime::RuntimeLayout;
-use by_stage::sourcemap::{OwnCode, TracebackEntry, stage_module, write_sourcemap_module};
+use by_stage::sourcemap::{
+    BY_SOURCEMAP_FILENAME, OwnCode, TracebackEntry, sourcemap_module, stage_module,
+    write_sourcemap_module,
+};
 use by_stage::staging::{Staging, transpiled_destination};
 use by_stage::verbatim::stage_verbatim;
 use by_stage::write_back::{Inventory, Mirror};
@@ -164,6 +169,8 @@ pub(crate) struct RunFlags<'a> {
     pub(crate) compiled: bool,
     /// Run the program in the tree the run staged rather than where it was typed.
     pub(crate) in_build: bool,
+    /// Run the program against the project's own directories rather than a staged tree.
+    pub(crate) in_place: bool,
     /// `--python`: the interpreter, or the environment holding it.
     pub(crate) python: Option<&'a Path>,
     /// `--launcher`: a program to start the interpreter through.
@@ -211,17 +218,34 @@ pub(crate) enum RunTarget<'a> {
     Session(Option<&'a str>),
 }
 
-/// check, transpile and stage the project around the working directory for `target`, on the
-/// interpreter `python_flag` names or discovery finds. `Err` is the exit status of a project
-/// that cannot run: one that does not check, having said why
+/// what `by run` and `by repl` know before they write anything: the project resolved and read,
+/// the interpreter the program runs on, what it is transpiled for, and what runs as `__main__`
+struct PreparedRun {
+    /// where the command was invoked, which is where the program runs
+    cwd: PathBuf,
+    project: ResolvedProject,
+    interpreter: Interpreter,
+    config: Config,
+    db: FrozenProjectDatabase,
+    handles: Vec<(PathBuf, ruff_db::files::File)>,
+    rebuilder: Rebuilder,
+    root: PathBuf,
+    roots: Vec<PathBuf>,
+    entry: Option<Entry>,
+}
+
+/// resolve and read the project around the working directory for `target`, on the interpreter
+/// `python_flag` names or discovery finds, for a program whose modules go to `tree`, which is
+/// none of the project's directories. `Err` is the exit status of one that cannot run, having
+/// said why
 #[allow(clippy::print_stderr)]
-pub(crate) fn stage_run(
+fn prepare_run(
     min_version: Option<&str>,
     lowering: &LoweringArgs,
     python_flag: Option<&Path>,
-    compiled: bool,
     run_target: RunTarget<'_>,
-) -> anyhow::Result<Result<StagedRun, ExitStatus>> {
+    tree: &Path,
+) -> anyhow::Result<Result<PreparedRun, ExitStatus>> {
     let cwd = std::env::current_dir().context("failed to get current directory")?;
     // a script can be opened or it cannot, which needs nothing of the project: python says so
     // before it runs anything, and so does this, before the project is read
@@ -284,8 +308,6 @@ pub(crate) fn stage_run(
     lowering.apply(&mut config, Some(&project))?;
     let target = config.min_version.to_string();
     crate::by_stamps::fill_discovered(&mut config.stamps, project.root(), Some(&target));
-    let tmp = tempfile::TempDir::new().context("failed to create temp directory")?;
-
     // the program is checked against the packages of the python it is about to run on
     let checked_against = probe
         .filter(|_| interpreter.named_for_run)
@@ -306,7 +328,7 @@ pub(crate) fn stage_run(
     // project with neither fails immediately rather than after transpiling
     let entry = match run_target {
         RunTarget::Module(Some(argument)) | RunTarget::Session(Some(argument)) => Some(
-            by_stage::run_module::run_argument(&db, &root, &roots, tmp.path(), &cwd, argument)?,
+            by_stage::run_module::run_argument(&db, &root, &roots, tree, &cwd, argument)?,
         ),
         RunTarget::Module(None) => match by_stage::run_module::configured_main(&db) {
             Some(main) => Some(Entry::Module(main)),
@@ -316,6 +338,47 @@ pub(crate) fn stage_run(
             ),
         },
         RunTarget::Session(None) => None,
+    };
+
+    Ok(Ok(PreparedRun {
+        cwd,
+        project,
+        interpreter,
+        config,
+        db,
+        handles,
+        rebuilder,
+        root,
+        roots,
+        entry,
+    }))
+}
+
+/// check, transpile and stage the project around the working directory for `target`, on the
+/// interpreter `python_flag` names or discovery finds. `Err` is the exit status of a project
+/// that cannot run: one that does not check, having said why
+pub(crate) fn stage_run(
+    min_version: Option<&str>,
+    lowering: &LoweringArgs,
+    python_flag: Option<&Path>,
+    compiled: bool,
+    run_target: RunTarget<'_>,
+) -> anyhow::Result<Result<StagedRun, ExitStatus>> {
+    let tmp = tempfile::TempDir::new().context("failed to create temp directory")?;
+    let PreparedRun {
+        cwd,
+        project,
+        interpreter,
+        config,
+        db,
+        handles,
+        rebuilder,
+        root,
+        roots,
+        entry,
+    } = match prepare_run(min_version, lowering, python_flag, run_target, tmp.path())? {
+        Ok(prepared) => prepared,
+        Err(status) => return Ok(Err(status)),
     };
 
     // each generated `.py` paired with its source `.by` and the line table that
@@ -376,7 +439,11 @@ pub(crate) fn stage_run(
             Some((staged.to_path_buf(), source.to_path_buf()))
         })
         .collect();
-    write_project_module(&mut staging, &root, &carried)?;
+    staging.write(
+        Path::new(BY_PROJECT_FILENAME),
+        None,
+        &project_module(&root, &carried, None)?,
+    )?;
     let mirror = Mirror::of(&staging, &roots, &root);
     staging.finish(&db, &root)?;
     Ok(Ok(StagedRun {
@@ -393,6 +460,139 @@ pub(crate) fn stage_run(
     }))
 }
 
+/// a program `by run --in-place` runs: the project checked and transpiled into the run cache, and
+/// what runs as `__main__`
+struct InPlaceRun {
+    /// where the command was invoked, which is where the program runs
+    cwd: PathBuf,
+    interpreter: Interpreter,
+    /// the run's directory in the cache, which holds the runner
+    run: PublishedRun,
+    entry: Entry,
+    /// the project's directories at the head of `sys.path`, see
+    /// [`by_stage::run_module::search_path`]
+    search_path: Vec<PathBuf>,
+}
+
+/// check and transpile the project around the working directory into the run cache for `by run
+/// --in-place` to run `module` out of, on the interpreter `python_flag` names or discovery finds.
+/// `Err` is the exit status of a project that cannot run, having said why
+fn stage_in_place(
+    min_version: Option<&str>,
+    lowering: &LoweringArgs,
+    python_flag: Option<&Path>,
+    module: Option<&str>,
+) -> anyhow::Result<Result<InPlaceRun, ExitStatus>> {
+    let cache_root = run_cache::cache_root(user_cache_dir().as_deref())?;
+    let PreparedRun {
+        cwd,
+        project: _,
+        interpreter,
+        config,
+        db,
+        handles,
+        rebuilder,
+        root,
+        roots,
+        entry,
+    } = match prepare_run(
+        min_version,
+        lowering,
+        python_flag,
+        RunTarget::Module(module),
+        &cache_root,
+    )? {
+        Ok(prepared) => prepared,
+        Err(status) => return Ok(Err(status)),
+    };
+    let entry = entry.context("a program runs what it is given or the configured entry point")?;
+    let mut cache = RunCache::open(&cache_root, &root)?;
+    let mut entries: Vec<TracebackEntry> = Vec::new();
+    // one copy of the runtime, beside the runner, as in a staged tree: no module of the project
+    // has a copy beside it to import
+    let mut layout = RuntimeLayout::unshipped();
+    let mut requirements = by_transforms::RuntimeRequirements::default();
+    let status = render_check_and_transpile(
+        &db,
+        &handles,
+        OutputFormat::Full,
+        &mut Emit {
+            config: &config,
+            gate: CheckGate::AllErrors,
+            rebuilder: &rebuilder,
+            requirements: &mut requirements,
+            runtime: Some(&mut layout),
+            roots: &roots,
+            root: &root,
+        },
+        |emitted| {
+            // a stub is never imported
+            if emitted.by_path.extension() != Some(OsStr::new("byi")) {
+                entries.push(cache.store_module(emitted)?);
+            }
+            Ok(())
+        },
+    )?;
+    if !matches!(status, ExitStatus::Success) {
+        return Ok(Err(status));
+    }
+    by_stage::staging::lay_out_modules(&db, &root, &roots)?;
+    let packages = directory_packages(
+        &db,
+        &roots,
+        handles.iter().map(|(source, _)| source.as_path()),
+    );
+    let runtime = runtime_source(&requirements);
+    let runner = runner_source()?;
+    let project = project_module(&root, &BTreeMap::new(), Some(&packages))?;
+    let run = cache.publish(|tree| {
+        let own = OwnCode {
+            launcher: Some(PathBuf::from(BY_RUNNER_FILENAME)),
+            files: [BY_PROJECT_FILENAME, BY_PYTEST_PLUGIN_FILENAME]
+                .iter()
+                .map(PathBuf::from)
+                .chain(layout.files())
+                .collect(),
+        };
+        let mut files = vec![
+            (
+                PathBuf::from(BY_SOURCEMAP_FILENAME),
+                sourcemap_module(&entries, tree, &own)?,
+            ),
+            (PathBuf::from(BY_RUNNER_FILENAME), runner.clone()),
+            (PathBuf::from(BY_PROJECT_FILENAME), project.clone()),
+            (
+                PathBuf::from(BY_PYTEST_PLUGIN_FILENAME),
+                BY_PYTEST_IN_PLACE_SRC.to_owned(),
+            ),
+        ];
+        files.extend(BY_PYTEST_DISTRIBUTION.iter().map(|(name, text)| {
+            (
+                Path::new(BY_PYTEST_DISTRIBUTION_DIR).join(name),
+                (*text).to_owned(),
+            )
+        }));
+        files.extend(layout.files().map(|file| (file, runtime.clone())));
+        Ok(files)
+    })?;
+    let search_path = by_stage::run_module::search_path(&entry, &roots, &root);
+    Ok(Ok(InPlaceRun {
+        cwd,
+        interpreter,
+        run,
+        entry,
+        search_path,
+    }))
+}
+
+/// the user cache directory `by` shares with ty, which `by run --in-place` keeps its cache in
+fn user_cache_dir() -> Option<PathBuf> {
+    let cwd = SystemPathBuf::from_path_buf(std::env::current_dir().ok()?).ok()?;
+    OsSystem::new(&cwd)
+        .cache_dir()
+        .map(SystemPathBuf::into_std_path_buf)
+}
+
 #[allow(clippy::exit, clippy::print_stderr)]
 pub(crate) fn cmd_run(
     module: Option<&str>,
@@ -401,37 +601,20 @@ pub(crate) fn cmd_run(
     lowering: &LoweringArgs,
     flags: RunFlags<'_>,
 ) -> anyhow::Result<ExitStatus> {
+    if flags.in_place {
+        return cmd_run_in_place(module, args, min_version, lowering, flags);
+    }
     let RunFlags {
         compiled,
         in_build,
+        in_place: _,
         python: python_flag,
         launcher,
         coverage,
         profile,
         notes: notes_file,
     } = flags;
-    // notes left from an earlier run would read as this run's when this one ends before the
-    // program does, as one whose project does not check does
-    let notes_file = match notes_file {
-        Some(file) => {
-            let file = std::env::current_dir()
-                .context("failed to get current directory")?
-                .join(file);
-            if let Some(parent) = file.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("could not create {}", parent.display()))?;
-            }
-            match fs::remove_file(&file) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(error)
-                        .with_context(|| format!("could not replace {}", file.display()));
-                }
-                _ => {}
-            }
-            Some(file)
-        }
-        None => None,
-    };
+    let notes_file = fresh_notes_file(notes_file)?;
     // from before the program is staged, so that `by` can be stopped while it stages, and the
     // program once it runs; see `by_signals`
     let signals = Forwarding::install().context("could not handle the signals that end a run")?;
@@ -537,20 +720,7 @@ pub(crate) fn cmd_run(
     // `sys.path`, so the module is still found there. a file run by its path
     // has the runner put the tree's copy of its own directory there instead, as
     // python does for a script.
-    //
-    // a launcher goes in front of the interpreter rather than in place of it. a
-    // debugger that has to *be* the process the program runs in used to get
-    // there as `--python`, which switched this discovery off and left it to name
-    // an interpreter it could only guess at — and to tell the version probe apart
-    // from the program, since both were sent to it
-    let mut command = match launcher {
-        Some(launcher) => {
-            let mut command = Command::new(launcher);
-            command.arg(&python);
-            command
-        }
-        None => Command::new(&python),
-    };
+    let mut command = interpreter_command(&python, launcher);
     // `--in-build` runs it in that tree instead, for the programs whose
     // arguments are the project's own files: the project is python only there,
     // so `pytest tests/test_x.py` finds a file at all only from inside it — and
@@ -570,27 +740,10 @@ pub(crate) fn cmd_run(
     };
     // the runner writes the snapshot itself, every function already named by its
     // project file: the program can run somewhere else, so the path is settled here
-    let snapshot = match profile {
-        Some(snapshot) => {
-            let snapshot = cwd.join(snapshot);
-            if let Some(parent) = snapshot.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("could not create {}", parent.display()))?;
-            }
-            // a snapshot left from an earlier run would read as this run's when
-            // this one leaves none
-            match fs::remove_file(&snapshot) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(error)
-                        .with_context(|| format!("could not replace {}", snapshot.display()));
-                }
-                _ => {}
-            }
-            command.arg("--profile").arg(&snapshot);
-            Some(snapshot)
-        }
-        None => None,
-    };
+    let snapshot = fresh_file(&cwd, profile)?;
+    if let Some(snapshot) = &snapshot {
+        command.arg("--profile").arg(snapshot);
+    }
     // the program that runs in the tree takes its root for the project root, as a relative path
     // it writes does
     let mirror = if in_build {
@@ -618,19 +771,12 @@ pub(crate) fn cmd_run(
                 &script.argument
             }),
     };
-    let status = signals
-        .run(command.args(args).current_dir(workdir))
-        .with_context(|| match launcher {
-            Some(launcher) => format!(
-                "could not run the launcher `{}` for `{python}`, the interpreter from {}",
-                launcher.display(),
-                interpreter.origin
-            ),
-            None => format!(
-                "could not run `{python}`, the interpreter from {}",
-                interpreter.origin
-            ),
-        })?;
+    let status = run_program(
+        &signals,
+        command.args(args).current_dir(workdir),
+        launcher,
+        &interpreter,
+    )?;
 
     let mut code = exit_code(status);
     let mut notes = Vec::new();
@@ -665,12 +811,7 @@ pub(crate) fn cmd_run(
     if let Some(snapshot) = &snapshot
         && !snapshot.is_file()
     {
-        notes.push(Note::new(
-            Level::Warning,
-            "no profile was written: the program ended without returning to `by run`, \
-             as one that calls `os._exit`, replaces itself with `os.exec*` or is killed by a \
-             signal does",
-        ));
+        notes.push(no_profile_note());
     }
     // drop the temp dir explicitly: `process::exit` skips destructors, so
     // exiting while it's still in scope would leak the directory
@@ -685,6 +826,170 @@ pub(crate) fn cmd_run(
     drop(measured);
     drop(signals);
     std::process::exit(code);
+}
+
+/// `by run --in-place`: run the program against the project's own directories, its `.by` modules
+/// imported from their transpiles in the run cache
+#[allow(clippy::exit, clippy::print_stderr)]
+fn cmd_run_in_place(
+    module: Option<&str>,
+    args: &[String],
+    min_version: Option<&str>,
+    lowering: &LoweringArgs,
+    flags: RunFlags<'_>,
+) -> anyhow::Result<ExitStatus> {
+    let RunFlags {
+        compiled,
+        // the two cannot be given together
+        in_build: _,
+        in_place: _,
+        python: python_flag,
+        launcher,
+        coverage,
+        profile,
+        notes: notes_file,
+    } = flags;
+    // what a run in place cannot do yet, refused before anything runs rather than done by halves
+    if compiled {
+        eprintln!(
+            "by: `by run --in-place` does not compile modules yet: run without `--compiled`, or \
+             without `--in-place`"
+        );
+        return Ok(ExitStatus::Error);
+    }
+    if coverage.is_some() {
+        eprintln!(
+            "by: `by run --in-place` does not measure coverage yet: run without `--coverage`, or \
+             without `--in-place`"
+        );
+        return Ok(ExitStatus::Error);
+    }
+    let notes_file = fresh_notes_file(notes_file)?;
+    let signals = Forwarding::install().context("could not handle the signals that end a run")?;
+    let InPlaceRun {
+        cwd,
+        interpreter,
+        run,
+        entry,
+        search_path,
+    } = match stage_in_place(min_version, lowering, python_flag, module)? {
+        Ok(run) => run,
+        Err(status) => return Ok(status),
+    };
+    let mut command = interpreter_command(&interpreter.path, launcher);
+    command.arg(run.dir().join(BY_RUNNER_FILENAME));
+    for directory in &search_path {
+        command.arg("--path").arg(directory);
+    }
+    let snapshot = fresh_file(&cwd, profile)?;
+    if let Some(snapshot) = &snapshot {
+        command.arg("--profile").arg(snapshot);
+    }
+    match &entry {
+        Entry::Module(module) => command.arg(module),
+        // the file that runs is the project's own, `__file__` the path to it as it was typed,
+        // made absolute, and `sys.argv[0]` as it was typed
+        Entry::Script(script) => command
+            .arg("--script")
+            .arg(&script.file)
+            .arg(cwd.join(&script.argument))
+            .arg(&script.argument),
+    };
+    let status = run_program(
+        &signals,
+        command.args(args).current_dir(&cwd),
+        launcher,
+        &interpreter,
+    )?;
+    let mut code = exit_code(status);
+    let mut notes = Vec::new();
+    if let Some(snapshot) = &snapshot
+        && !snapshot.is_file()
+    {
+        notes.push(no_profile_note());
+    }
+    if !tell(&notes, notes_file.as_deref()) && code == 0 {
+        code = 1;
+    }
+    // `process::exit` skips destructors: the run directory's lock goes with the process
+    drop(run);
+    drop(signals);
+    std::process::exit(code);
+}
+
+/// the file `--notes` names, ready for this run: its directory made, and notes an earlier run
+/// left gone, which would read as this run's when this one ends before the program does, as one
+/// whose project does not check does
+fn fresh_notes_file(notes_file: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+    let cwd = std::env::current_dir().context("failed to get current directory")?;
+    fresh_file(&cwd, notes_file)
+}
+
+/// `file` joined to `cwd`, ready for the run to write: its directory made, and what an earlier run
+/// left there gone, which would read as this run's when this one leaves none
+fn fresh_file(cwd: &Path, file: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let file = cwd.join(file);
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    match fs::remove_file(&file) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("could not replace {}", file.display()))
+        }
+        _ => Ok(Some(file)),
+    }
+}
+
+/// the command starting `python`, through `launcher` when there is one
+///
+/// a launcher goes in front of the interpreter rather than in place of it. a debugger that has to
+/// *be* the process the program runs in used to get there as `--python`, which switched discovery
+/// off and left it to name an interpreter it could only guess at — and to tell the version probe
+/// apart from the program, since both were sent to it
+fn interpreter_command(python: &str, launcher: Option<&Path>) -> Command {
+    match launcher {
+        Some(launcher) => {
+            let mut command = Command::new(launcher);
+            command.arg(python);
+            command
+        }
+        None => Command::new(python),
+    }
+}
+
+/// run `command`, the program on `interpreter` through `launcher` when there is one, with the
+/// signals that end a run passed on to it
+fn run_program(
+    signals: &Forwarding,
+    command: &mut Command,
+    launcher: Option<&Path>,
+    interpreter: &Interpreter,
+) -> anyhow::Result<std::process::ExitStatus> {
+    let python = &interpreter.path;
+    signals.run(command).with_context(|| match launcher {
+        Some(launcher) => format!(
+            "could not run the launcher `{}` for `{python}`, the interpreter from {}",
+            launcher.display(),
+            interpreter.origin
+        ),
+        None => format!(
+            "could not run `{python}`, the interpreter from {}",
+            interpreter.origin
+        ),
+    })
+}
+
+/// what `by run` says of a profile the program left no snapshot of
+fn no_profile_note() -> Note {
+    Note::new(
+        Level::Warning,
+        "no profile was written: the program ended without returning to `by run`, as one that \
+         calls `os._exit`, replaces itself with `os.exec*` or is killed by a signal does",
+    )
 }
 
 /// carry what the program wrote in the staged tree back to the project, adding to `notes`
@@ -818,7 +1123,17 @@ fn stage_runtime(
     layout: &RuntimeLayout,
     requirements: &by_transforms::RuntimeRequirements,
 ) -> anyhow::Result<()> {
-    let source = if requirements.told().is_empty() {
+    let source = runtime_source(requirements);
+    for relative in layout.files() {
+        staging.write(&relative, None, &source)?;
+    }
+    Ok(())
+}
+
+/// the text of each copy of the runtime, holding what the modules of the build read of the classes
+/// of a stub
+fn runtime_source(requirements: &by_transforms::RuntimeRequirements) -> String {
+    if requirements.told().is_empty() {
         by_transforms::runtime::SOURCE.to_owned()
     } else {
         format!(
@@ -826,11 +1141,7 @@ fn stage_runtime(
             by_transforms::runtime::SOURCE,
             by_transforms::runtime::told_statement(requirements.told().values())
         )
-    };
-    for relative in layout.files() {
-        staging.write(&relative, None, &source)?;
     }
-    Ok(())
 }
 
 /// Write the `by.typed` marker into every package the build ships.
@@ -3000,6 +3311,20 @@ const BY_PYTEST_DISTRIBUTION: [(&str, &str); 2] = [
     ("entry_points.txt", "[pytest11]\nby = _by_pytest\n"),
 ];
 
+/// what `by run --in-place` gives pytest as `_by_pytest` in place of the plugin a staged tree
+/// holds: a run in place cannot run the project's tests yet, since pytest collects none of its
+/// `.by` modules, so it refuses to start a test run rather than run what is not a `.by`
+const BY_PYTEST_IN_PLACE_SRC: &str = r#"# generated by `by run --in-place` — refuses a test run, which a run in place cannot make yet
+import pytest
+
+
+def pytest_configure(config):
+    raise pytest.UsageError(
+        "`by run --in-place` does not run tests yet: pytest would collect none of the "
+        "project's `.by` test modules. run it without `--in-place`"
+    )
+"#;
+
 /// the coverage.py plugin `by run --coverage` measures with, which the runner
 /// names by its module name
 const BY_COVERAGE_PLUGIN_FILENAME: &str = "_by_coverage_plugin.py";
@@ -3036,27 +3361,38 @@ def coverage_init(reg, options):
 /// the runner's record of the project the tree was staged from
 const BY_PROJECT_FILENAME: &str = "_by_project.py";
 
-/// writes `_by_project.py`: the project's root, and the project file each
-/// hand-written module in the tree is a copy of, which the runner runs it as
-fn write_project_module(
-    staging: &mut Staging,
+/// the text of `_by_project.py`: the project's root, the project file each hand-written module in
+/// the tree is a copy of, which the runner runs it as, and for a run in place, which has no tree,
+/// the directories `packages` the checker reads as packages without an initializer, which the
+/// runner imports as packages whose initializer is empty
+fn project_module(
     root: &Path,
     carried: &BTreeMap<PathBuf, PathBuf>,
-) -> anyhow::Result<()> {
+    packages: Option<&BTreeSet<PathBuf>>,
+) -> anyhow::Result<String> {
     // a json string is a python string literal, escapes included
     let modules: BTreeMap<String, String> = carried
         .iter()
         .filter(|(_, source)| source.extension() == Some(OsStr::new("py")))
         .map(|(staged, source)| (staged.display().to_string(), source.display().to_string()))
         .collect();
-    let text = format!(
-        "# generated by `by run` — the project this tree was staged from\n\
+    let in_place = packages.is_some();
+    let packages: Vec<String> = packages
+        .into_iter()
+        .flatten()
+        .map(|package| package.display().to_string())
+        .collect();
+    Ok(format!(
+        "# generated by `by run` — the project this program runs from\n\
          ROOT = {}\n\
-         CARRIED = {}\n",
+         CARRIED = {}\n\
+         IN_PLACE = {}\n\
+         PACKAGES = {}\n",
         serde_json::to_string(&root.display().to_string())?,
         serde_json::to_string(&modules)?,
-    );
-    staging.write(Path::new(BY_PROJECT_FILENAME), None, &text)
+        if in_place { "True" } else { "False" },
+        serde_json::to_string(&packages)?,
+    ))
 }
 
 /// the line [`BY_RUNNER_SRC`] holds for the runtime's definitions, which [`runner_source`] fills in
@@ -3150,8 +3486,9 @@ import sys
 import traceback
 import types
 import warnings
+from importlib import _bootstrap_external
 
-from _by_project import CARRIED, ROOT
+from _by_project import CARRIED, IN_PLACE, PACKAGES, ROOT
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
 # index the sourcemap by realpath so symlinked temp dirs (e.g. /tmp on macOS)
@@ -3219,6 +3556,9 @@ _CARRIED = {
 }
 # the project's root, as the frames of its hand-written modules name it
 _ROOT = os.path.realpath(ROOT)
+# a program run in place, `by run --in-place`, runs out of the project's own directories rather
+# than a tree. the directories the checker reads as packages without an initializer
+_BY_PACKAGES = frozenset(map(os.path.realpath, PACKAGES))
 
 # entries a check has found no longer the files they were transpiled from. a `.by` can be
 # saved over at any moment of a run, so one that matched is checked again before a module
@@ -4092,6 +4432,146 @@ def compile_like(loader_type, compile_source):
     ]
 
 
+class _ByModuleLoader(_bootstrap_external.FileLoader, _bootstrap_external.SourceLoader):
+    """The loader of a `.by` module of a program run in place.
+
+    Its `path`, which python names the module's `__file__` and its spec's origin after, is the
+    `.by` in the project, so what python finds beside it is the project's. Its code is the
+    module's transpile, the map's entry `key`, compiled by `_by_code` at the `.by`'s lines.
+
+    It is no `SourceFileLoader`, whose source a tool would read as python: a `.by` is not. And
+    it writes no bytecode, which python would put in a `__pycache__` beside the `.by`, where it
+    is the cache of a `.py` of the same name.
+    """
+
+    def __init__(self, fullname, path, key):
+        super().__init__(fullname, path)
+        self._by_key = key
+
+    def get_code(self, fullname):
+        code = _by_code(self._by_key, _compiled)
+        if code is not None:
+            return code
+        # a `.by` saved over since it was transpiled, which `_stale` has said: what was
+        # transpiled runs, at the lines of its python
+        with open(self._by_key, "rb") as handle:
+            return _compiled(handle.read(), self._by_key)
+
+    def set_data(self, path, data, *, _mode=0o666):
+        pass
+
+
+class _ByDirectoryPackageLoader(_bootstrap_external.FileLoader, _bootstrap_external.SourceLoader):
+    """The loader of a directory the checker reads as a package without an initializer, in a
+    program run in place.
+
+    It is a regular package, as a build makes it with an empty `__init__.py`, rather than the
+    namespace package python would make of a directory without one. Its `path` is that
+    initializer, which is not there, so `__file__` and what python finds beside it are the
+    directory's, and its code is empty.
+    """
+
+    def get_code(self, fullname):
+        return _compiled(b"", self.path)
+
+    def get_source(self, fullname):
+        return ""
+
+    def set_data(self, path, data, *, _mode=0o666):
+        pass
+
+
+def _by_module_spec(fullname, path, key, package_dir=None):
+    loader = _ByModuleLoader(fullname, path, key)
+    spec = importlib.util.spec_from_file_location(
+        fullname,
+        path,
+        loader=loader,
+        submodule_search_locations=None if package_dir is None else [package_dir],
+    )
+    spec.cached = None
+    return spec
+
+
+class _ByDirectoryFinder(importlib.machinery.FileFinder):
+    """Python's own finder for a directory of a program run in place, which also finds the `.by`
+    modules in it and the packages the checker reads without an initializer.
+
+    A name is looked for as python looks for it: a package before a module. A package is one
+    with an `__init__.by`, one with an initializer of python's own, or a directory package, in
+    that order, and a module a `.by` before python's own. `by run` has refused a project in
+    which a `.by` and a `.py` are one module, so the `.by` is ahead of only an extension module,
+    which the checker cannot read.
+    """
+
+    def __init__(self, path, real):
+        super().__init__(path, *_bootstrap_external._get_supported_file_loaders())
+        self._by_real = real
+
+    def find_spec(self, fullname, target=None):
+        tail = fullname.rpartition(".")[2]
+        package_dir = os.path.join(self.path, tail)
+        real_package_dir = os.path.join(self._by_real, tail)
+        key = _BY_SOURCES.get(os.path.join(real_package_dir, "__init__.by"))
+        if key is not None:
+            return _by_module_spec(
+                fullname, os.path.join(package_dir, "__init__.by"), key, package_dir
+            )
+        spec = super().find_spec(fullname, target)
+        if spec is not None and spec.loader is not None and spec.submodule_search_locations:
+            return spec
+        if real_package_dir in _BY_PACKAGES:
+            initializer = os.path.join(package_dir, "__init__.py")
+            package = importlib.util.spec_from_file_location(
+                fullname,
+                initializer,
+                loader=_ByDirectoryPackageLoader(fullname, initializer),
+                submodule_search_locations=[package_dir],
+            )
+            package.cached = None
+            return package
+        key = _BY_SOURCES.get(os.path.join(self._by_real, tail + ".by"))
+        if key is not None:
+            return _by_module_spec(fullname, os.path.join(self.path, tail + ".by"), key)
+        return spec
+
+
+def _in_place_directories():
+    """The directories of the project a finder of the program run in place answers for: each
+    holding one of its `.by` modules, a package with an `__init__.by`, or a directory package.
+    python's own finder answers for every other."""
+    directories = set()
+    for by_path in _BY_SOURCES:
+        directory = os.path.dirname(by_path)
+        directories.add(directory)
+        if os.path.basename(by_path) == "__init__.by":
+            directories.add(os.path.dirname(directory))
+    directories.update(os.path.dirname(package) for package in _BY_PACKAGES)
+    return frozenset(directories)
+
+
+def _install_in_place(search_path):
+    """Run the program in place: with `search_path`, the project's own directories, at the head
+    of `sys.path` where python put this file's, and its `.by` modules found in them."""
+    directories = _in_place_directories()
+
+    def finder(path):
+        real = os.path.realpath(path or os.getcwd())
+        if real in directories:
+            return _ByDirectoryFinder(path, real)
+        raise ImportError("no basedpython module is in " + repr(path))
+
+    # the directory holding this file, which python put first, holds none of the program's
+    if sys.path and os.path.realpath(sys.path[0] or os.getcwd()) == _TREE:
+        sys.path_importer_cache.pop(sys.path.pop(0), None)
+    sys.path[0:0] = search_path
+    sys.path_hooks.insert(0, finder)
+    # a finder python already made for a directory of the project, before there was the hook
+    for entry in list(sys.path_importer_cache):
+        if isinstance(entry, str) and os.path.realpath(entry or os.getcwd()) in directories:
+            del sys.path_importer_cache[entry]
+
+
 def _entry_spec(module):
     """The spec whose code `by run <module>` should execute.
 
@@ -4165,6 +4645,18 @@ def _run_as_main(module, profiler=None):
     exec(code, main_module.__dict__)
 
 
+def _script_module(loader, file, argv0):
+    """The `__main__` of a script python runs: `file`, the path to it as it was typed, made
+    absolute, for `__file__`, `loader` for `__loader__`, and `argv0` for `argv[0]`."""
+    sys.argv[0] = argv0
+    main_module = _script_main(_SCRIPT_NAMES)
+    main_module.__file__ = file
+    main_module.__cached__ = None
+    main_module.__loader__ = loader
+    sys.modules["__main__"] = main_module
+    return main_module
+
+
 def _run_script(staged, file, argv0, profiler=None):
     """Run the staged file at `staged` as python runs a script: as `__main__` in no package,
     with its own directory at the head of `sys.path` where python put the runner's, `file`, the
@@ -4172,12 +4664,7 @@ def _run_script(staged, file, argv0, profiler=None):
     `argv[0]`, measured by `profiler` from its first line when there is one."""
     sys.path[0] = os.path.dirname(staged)
     loader = _BySourceLoader("__main__", staged, file)
-    sys.argv[0] = argv0
-    main_module = _script_main(_SCRIPT_NAMES)
-    main_module.__file__ = file
-    main_module.__cached__ = None
-    main_module.__loader__ = loader
-    sys.modules["__main__"] = main_module
+    main_module = _script_module(loader, file, argv0)
     if os.path.realpath(staged) in _CARRIED:
         # a copy of a hand-written file is compiled under the path python would compile it
         # under, which is `__file__`, the path as it was typed rather than the file it reaches
@@ -4187,6 +4674,26 @@ def _run_script(staged, file, argv0, profiler=None):
         code = loader.get_code("__main__")
     if profiler is not None:
         _measure(profiler)
+    exec(code, main_module.__dict__)
+
+
+def _run_script_in_place(origin, file, argv0, profiler=None):
+    """Run the project's file at `origin` as python runs a script, in place: `_run_script`, with
+    the file's own directory at the head of `sys.path` already. a `.by` is its transpile,
+    compiled at its lines, and a `.py` its own text, compiled under `file`, as python compiles a
+    script."""
+    key = _BY_SOURCES.get(os.path.realpath(origin))
+    if key is None:
+        loader = importlib.machinery.SourceFileLoader("__main__", file)
+        main_module = _script_module(loader, file, argv0)
+        with open(origin, "rb") as handle:
+            code = _compiled(handle.read(), file)
+    else:
+        loader = _ByModuleLoader("__main__", file, key)
+        main_module = _script_module(loader, file, argv0)
+        code = loader.get_code("__main__")
+    if profiler is not None:
+        profiler.enable()
     exec(code, main_module.__dict__)
 
 
@@ -4618,9 +5125,16 @@ def main():
     # its path in the module's place, with its `__file__` and `argv[0]` after it, and the
     # program's arguments after those
     written = {}
-    while sys.argv[1] in ("--coverage", "--profile"):
-        written[sys.argv[1]] = sys.argv[2]
+    # in place, each of the project's directories at the head of `sys.path`, in order
+    search_path = []
+    while sys.argv[1] in ("--coverage", "--profile", "--path"):
+        if sys.argv[1] == "--path":
+            search_path.append(sys.argv[2])
+        else:
+            written[sys.argv[1]] = sys.argv[2]
         del sys.argv[1:3]
+    if IN_PLACE:
+        _install_in_place(search_path)
     script = None
     if sys.argv[1] == "--script":
         script, script_file, script_argv0 = sys.argv[2:5]
@@ -4640,6 +5154,8 @@ def main():
     # it here had it see a `SystemExit` the runner raised in a frame of its own
     if script is None:
         _run_as_main(module, profiler)
+    elif IN_PLACE:
+        _run_script_in_place(script, script_file, script_argv0, profiler)
     else:
         _run_script(os.path.join(_TREE, script), script_file, script_argv0, profiler)
 
