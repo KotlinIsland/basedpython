@@ -64,7 +64,7 @@ pub(crate) fn cmd_build_wheels(
     // on, so a spec it cannot parse is one error from the command the user ran
     // — not the same error from each of the builds inside the release, and not
     // one arriving after a `git` discovery has already run
-    let mut stamps = crate::by_stamps::parse_explicit(&lowering.stamps)?;
+    let mut stamps = by_stage::stamps::parse_explicit(&lowering.stamps)?;
     let lowering_options = SettledLowering::from(lowering);
     let _ = parse_soundness(&lowering_options.soundness)?;
 
@@ -76,7 +76,7 @@ pub(crate) fn cmd_build_wheels(
     // release was asked to rather than the way the backend happens to call it.
     // `PYTHON_VERSION` is left out on purpose: each wheel is lowered to a
     // different python and settles that one for itself
-    crate::by_stamps::fill_discovered(&mut stamps, &cwd, None);
+    by_stage::stamps::fill_discovered(&mut stamps, &cwd, None);
     let settled = SettledRelease {
         stamps: serde_json::to_string(&stamps)
             .context("could not describe the stamps this release settled")?,
@@ -381,7 +381,7 @@ fn run_uv(
         .current_dir(cwd)
         // both reach the `by build` the frontend eventually runs, through the
         // backend, which passes its environment on
-        .env(crate::by_stamps::SETTLED_STAMPS, &settled.stamps)
+        .env(by_stage::stamps::SETTLED_STAMPS, &settled.stamps)
         .env(crate::by_lowering::SETTLED_LOWERING, &settled.lowering)
         .status()
         .with_context(|| format!("could not run `{}`", uv.display()))?;

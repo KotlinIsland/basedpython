@@ -58,6 +58,7 @@
 //!   project
 //! - [`run_notes`] — what `by run` says once the program has ended, for an editor to read apart
 //!   from the program's own output
+//! - [`stamps`] — the values a `build:` block's stamps take, settled once by a command
 //! - [`interpreter`] — the python `by run` runs a program on, for an editor to start a program on
 //!   the same one
 
@@ -76,5 +77,6 @@ pub mod runtime;
 pub mod session;
 pub mod sourcemap;
 pub mod staging;
+pub mod stamps;
 pub mod verbatim;
 pub mod write_back;

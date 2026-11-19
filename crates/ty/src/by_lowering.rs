@@ -8,7 +8,7 @@
 //! accepted and then quietly produce wheels full of soundness checks.
 //!
 //! So the outer command settles the options once and hands them down, the same
-//! way and for much the same reason as the stamps in [`crate::by_stamps`]: the
+//! way and for much the same reason as the stamps in [`by_stage::stamps`]: the
 //! wheels of one release have to be one artifact set, and wheels lowered under
 //! different options are not that.
 //!

@@ -151,7 +151,7 @@ impl LoweringArgs {
         }
         // only what was asked for explicitly. what the build can work out for
         // itself needs the project root, which is settled after this
-        config.stamps = crate::by_stamps::parse_explicit(&self.stamps)?;
+        config.stamps = by_stage::stamps::parse_explicit(&self.stamps)?;
         Ok(())
     }
 }
@@ -314,7 +314,7 @@ fn prepare_run(
     lowering.apply(&mut config, Some(&project))?;
     let given_stamps = config.stamps.clone();
     let target = config.min_version.to_string();
-    crate::by_stamps::fill_discovered(&mut config.stamps, project.root(), Some(&target));
+    by_stage::stamps::fill_discovered(&mut config.stamps, project.root(), Some(&target));
     // the program is checked against the packages of the python it is about to run on
     let checked_against = probe
         .filter(|_| interpreter.named_for_run)
@@ -1735,10 +1735,7 @@ pub(crate) fn cmd_restage(build_directory: &Path, files: &[PathBuf]) -> anyhow::
 /// is a result rather than an error, and makes the exit status a failure
 #[allow(clippy::print_stdout)]
 pub(crate) fn cmd_retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<ExitStatus> {
-    let outcomes = by_stage::retranspile::retranspile(run, files, |config, root| {
-        let target = config.min_version.to_string();
-        crate::by_stamps::fill_discovered(&mut config.stamps, root, Some(&target));
-    })?;
+    let outcomes = by_stage::retranspile::retranspile(run, files)?;
     for outcome in &outcomes {
         println!(
             "{}",
@@ -1765,7 +1762,7 @@ pub(crate) fn cmd_build(
     let mut config = version_config(min_version, Some(&project))?;
     lowering.apply_for_build(&mut config, &project)?;
     let target = config.min_version.to_string();
-    crate::by_stamps::fill_discovered(&mut config.stamps, &cwd, Some(&target));
+    by_stage::stamps::fill_discovered(&mut config.stamps, &cwd, Some(&target));
 
     let out = output_dir(&cwd, out, &project);
 
@@ -1969,7 +1966,7 @@ pub(crate) fn cmd_compile(
     // as it goes — so naming one here would stamp a python the output was not
     // lowered for. a program that wants `PYTHON_VERSION` under `by compile` has
     // to say which, and gets told so rather than told the wrong one
-    crate::by_stamps::fill_discovered(&mut fallback.stamps, &cwd, None);
+    by_stage::stamps::fill_discovered(&mut fallback.stamps, &cwd, None);
     options.fallback = Some(fallback);
     // the python this writes into the tree is `by build`'s python, derived the
     // way `build` derives it: from the version the *project* declares.
@@ -1984,7 +1981,7 @@ pub(crate) fn cmd_compile(
     let mut tree_config = version_config(None, Some(&project))?;
     lowering.apply_for_build(&mut tree_config, &project)?;
     let target = tree_config.min_version.to_string();
-    crate::by_stamps::fill_discovered(&mut tree_config.stamps, &cwd, Some(&target));
+    by_stage::stamps::fill_discovered(&mut tree_config.stamps, &cwd, Some(&target));
     let sources: Vec<PathBuf> = if files.is_empty() {
         compilable_files(&cwd)
     } else {
@@ -2425,7 +2422,7 @@ pub(crate) fn cmd_transpile(
     let mut config = version_config(min_version, project.as_ref().ok())?;
     lowering.apply(&mut config, project.as_ref().ok())?;
     let target = config.min_version.to_string();
-    crate::by_stamps::fill_discovered(&mut config.stamps, &cwd, Some(&target));
+    by_stage::stamps::fill_discovered(&mut config.stamps, &cwd, Some(&target));
 
     // a directory argument transpiles the whole tree in place: forward turns
     // every `.by` into a `.py` (type-aware, one shared project db); reverse

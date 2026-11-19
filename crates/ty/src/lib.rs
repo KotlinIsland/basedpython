@@ -9,7 +9,6 @@ mod by_repl;
 mod by_reverse_packages;
 mod by_signals;
 mod by_source_encoding;
-mod by_stamps;
 mod by_wheels;
 mod command_line;
 mod logging;

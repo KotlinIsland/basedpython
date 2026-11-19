@@ -29,6 +29,7 @@ ty_static = { workspace = true }
 
 anyhow = { workspace = true }
 dunce = { workspace = true }
+jiff = { workspace = true }
 rayon = { workspace = true }
 seahash = { workspace = true }
 serde = { workspace = true }

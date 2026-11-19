@@ -439,6 +439,7 @@ dependencies = [
  "anyhow",
  "by_transforms",
  "dunce",
+ "jiff",
  "libc",
  "rayon",
  "ruff_db",

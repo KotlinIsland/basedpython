@@ -1,6 +1,6 @@
 //! The values a `build:` block's stamps take.
 //!
-//! Discovery lives here, at the command layer, and never in the transpiler. The
+//! Discovery lives here, with what the commands share, and never in the transpiler. The
 //! emitted python has to be a function of the source and the transpile config;
 //! a pipeline that asked git for the commit itself would answer differently on
 //! every run, and a re-stage — which re-transpiles one file into a tree an
@@ -9,7 +9,10 @@
 //!
 //! So a command settles the stamps once, hands them to the transpiler as
 //! config, and the build record writes them down so a later re-stage reproduces
-//! them exactly.
+//! them exactly. A module of a program run in place, transpiled again, is the
+//! exception the run's record makes on purpose: it records only the stamps the
+//! run was given, and [`crate::retranspile`] works the rest out again, for the
+//! project as it is then, whichever caller asks.
 //!
 //! Nothing here guesses. A project outside a git checkout, or on a machine with
 //! no `git`, gets no git stamps at all — and a block that declared one with no
@@ -39,13 +42,13 @@ const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
 /// one release stamped a second apart — or, if something landed mid-release,
 /// two different commits — are not one artifact set, so the outer command
 /// settles the stamps once and passes them down through here.
-pub(crate) const SETTLED_STAMPS: &str = "BY_BUILD_STAMPS";
+pub const SETTLED_STAMPS: &str = "BY_BUILD_STAMPS";
 
 /// Parse the `--stamp NAME=VALUE` arguments into the map the transpiler takes.
 ///
 /// A value may contain `=`; only the first splits the pair, so
 /// `--stamp DESCRIBE=v1.2-3-gabc=def` is one stamp.
-pub(crate) fn parse_explicit(arguments: &[String]) -> anyhow::Result<BTreeMap<String, String>> {
+pub fn parse_explicit(arguments: &[String]) -> anyhow::Result<BTreeMap<String, String>> {
     let mut stamps = BTreeMap::new();
     for argument in arguments {
         let (name, value) = argument.split_once('=').with_context(|| {
@@ -75,7 +78,7 @@ pub(crate) fn parse_explicit(arguments: &[String]) -> anyhow::Result<BTreeMap<St
 /// says this command is not lowering for one — `by build --wheels` settles the
 /// stamps its wheels share, and each wheel is lowered to a different python, so
 /// `PYTHON_VERSION` is the one stamp the release must leave to them.
-pub(crate) fn fill_discovered(
+pub fn fill_discovered(
     stamps: &mut BTreeMap<String, String>,
     project_root: &Path,
     target_version: Option<&str>,

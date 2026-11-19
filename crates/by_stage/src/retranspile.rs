@@ -24,6 +24,7 @@ use crate::restage::{render_diagnostics, transpile_for_running};
 use crate::run_cache::store_retranspiled;
 use crate::runtime::RuntimeLayout;
 use crate::sourcemap::{pack_columns, pack_line_map};
+use crate::stamps::fill_discovered;
 
 /// the file of a run directory recording what its modules were transpiled with
 pub const RUN_RECORD_FILENAME: &str = "_by_run.json";
@@ -127,14 +128,10 @@ impl Retranspile {
 /// project's sources or does not check, and every one is when this is not the build of `by` that
 /// transpiled the run, whose transpile it could not promise to reproduce
 ///
-/// the run records the stamps it was given, and `settle` adds to the configuration those `by`
-/// works out for itself out of the project, at its root: a module transpiled again is transpiled
-/// out of the project as it is now
-pub fn retranspile(
-    run: &Path,
-    files: &[PathBuf],
-    settle: impl FnOnce(&mut Config, &Path),
-) -> anyhow::Result<Vec<Retranspile>> {
+/// the run records the stamps it was given, and those `by` works out for itself out of the
+/// project are worked out again: a module transpiled again is transpiled out of the project as it
+/// is now
+pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retranspile>> {
     let record = RunRecord::read(run)?;
     let refuse = |source: &Path, refused: String, diagnostics: Vec<String>| {
         Retranspile::Refused(Refusal {
@@ -169,7 +166,12 @@ pub fn retranspile(
             .collect());
     }
     let mut config = record.build.config()?;
-    settle(&mut config, &record.build.project_root);
+    let target = config.min_version.to_string();
+    fill_discovered(
+        &mut config.stamps,
+        &record.build.project_root,
+        Some(&target),
+    );
     let environment = record
         .environment
         .as_deref()
