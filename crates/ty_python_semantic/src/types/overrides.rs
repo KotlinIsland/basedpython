@@ -30,6 +30,7 @@ use crate::{
         class::{CodeGeneratorKind, FieldKind, MethodDecorator},
         constraints::ConstraintSetBuilder,
         context::InferContext,
+        dedicated::django,
         diagnostic::{
             INVALID_ASSIGNMENT, INVALID_ATTRIBUTE_OVERRIDE, INVALID_DATACLASS,
             INVALID_EXPLICIT_OVERRIDE, INVALID_METHOD_OVERRIDE, INVALID_MUTABLE_OVERRIDE,
@@ -977,6 +978,12 @@ fn check_class_declaration<'db>(
         *first_reachable_definition,
         subclass_instance_member.qualifiers,
     );
+
+    // basedpython: a binding the class's metaclass takes out of the namespace is not an
+    // attribute of the class, so it overrides nothing
+    if django::metaclass_consumes(db, env, literal, &member.name, member.ty) {
+        return;
+    }
 
     let Place::Defined(DefinedPlace {
         ty: type_on_subclass_instance,

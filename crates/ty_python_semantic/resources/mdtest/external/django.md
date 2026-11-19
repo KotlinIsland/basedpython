@@ -842,6 +842,62 @@ Shelf.objects.filter(items__nme="x")  # no diagnostic
 Shelf.objects.filter(itemz__name="x")
 ```
 
+## A concrete model's `Meta`
+
+django's `ModelBase` takes a model's `Meta` out of the class body and reads the model's options from
+it, so a concrete model has no `Meta` attribute of its own, and its `Meta` overrides nothing it
+inherits.
+
+```py
+from django.db import models
+
+class Stamped(models.Model):
+    created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        abstract = True
+        ordering = ["-created"]
+
+class Shelf(Stamped):
+    name = models.CharField(max_length=100)
+
+    class Meta:  # no diagnostic
+        ordering = ["name"]
+
+class Place(models.Model):
+    class Meta:
+        ordering = ["id"]
+
+class Restaurant(Place):
+    class Meta:  # no diagnostic
+        ordering = ["-id"]
+```
+
+An abstract model gets its `Meta` back as an attribute, for the models inheriting from it to inherit
+its options from, so a `Meta` there is checked as any nested class replacing an inherited one is.
+
+```py
+class Archived(Stamped):
+    class Meta:  # error: [invalid-attribute-override]
+        abstract = True
+```
+
+## A concrete model's `Meta` in a `.by` file
+
+```by
+from django.db import models
+
+class Base(models.Model):
+    class Meta:
+        abstract = True
+
+class Lid(Base):
+    size = models.IntegerField()
+
+    class Meta:  # no diagnostic
+        ordering = ["size"]
+```
+
 ## Model `Meta.ordering`
 
 `Meta.ordering` holds `order_by` syntax — a leading `-` and the `?` sentinel are both legal. Django

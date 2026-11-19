@@ -2522,32 +2522,39 @@ fn drf_serializer_model<'db>(
     meta_model(db, meta)
 }
 
-/// whether `class`'s metaclass takes a class-body binding of a `value_ty` value
-/// out of the namespace before the class is created, so that it never becomes
-/// an attribute of the class
+/// whether `class`'s metaclass takes the class-body binding of `name`, to a
+/// `value_ty` value, out of the namespace before the class is created, so that
+/// it never becomes an attribute of the class
 ///
-/// drf's `SerializerMetaclass` moves every `Field` instance into the class's
-/// `_declared_fields`
+/// - django's `ModelBase` pops a model's `Meta` and reads its options from it.
+///   only an abstract model gets its `Meta` back as an attribute, so that the
+///   models inheriting from it can inherit its options
+/// - drf's `SerializerMetaclass` moves every `Field` instance into the class's
+///   `_declared_fields`
 pub(in crate::types) fn metaclass_consumes<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     class: StaticClassLiteral<'db>,
+    name: &str,
     value_ty: Type<'db>,
 ) -> bool {
-    class
+    let Some(metaclass) = class
         .metaclass(db)
         .as_class_literal()
         .and_then(ClassLiteral::as_static)
-        .is_some_and(|metaclass| {
-            has_base_named(
-                db,
-                metaclass,
-                "rest_framework.serializers",
-                "SerializerMetaclass",
-            )
-        })
-        && instance_static_class(db, env, value_ty)
-            .is_some_and(|field| has_base_named(db, field, "rest_framework.fields", "Field"))
+    else {
+        return false;
+    };
+    if name == "Meta" && has_base_named(db, metaclass, "django.db.models.base", "ModelBase") {
+        return !is_abstract_model(db, class);
+    }
+    has_base_named(
+        db,
+        metaclass,
+        "rest_framework.serializers",
+        "SerializerMetaclass",
+    ) && instance_static_class(db, env, value_ty)
+        .is_some_and(|field| has_base_named(db, field, "rest_framework.fields", "Field"))
 }
 
 /// the serializer class a drf view's own `serializer_class` names. `None` when

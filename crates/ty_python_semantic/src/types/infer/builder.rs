@@ -19290,8 +19290,12 @@ impl<'db, 'ast> AddBinding<'db, 'ast> {
         // basedpython: a class-body binding the class's metaclass takes out of the namespace
         // never becomes an attribute of the class, so no declaration of a base class governs it
         let consumed_by_metaclass = self.inherited_declaration
-            && nearest_enclosing_class(db, builder.index, builder.scope())
-                .is_some_and(|class| django::metaclass_consumes(db, env, class, bound_ty));
+            && self.binding.place(db).as_symbol().is_some_and(|symbol| {
+                nearest_enclosing_class(db, builder.index, builder.scope()).is_some_and(|class| {
+                    let name = place_table.symbol(symbol).name();
+                    django::metaclass_consumes(db, env, class, name, bound_ty)
+                })
+            });
         if !consumed_by_metaclass {
             if builder.validate_assignment_type(
                 self.node,
