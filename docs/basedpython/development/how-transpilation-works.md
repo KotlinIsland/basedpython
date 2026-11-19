@@ -540,8 +540,43 @@ so does a python it starts, through the run directory's `boot/`. the module a se
 starts in runs as `__main__` from the session's own transpile of it, as it does in a
 staged session. nothing is carried back when the session ends
 
-a `.by` module added while the program runs is not imported, since the path hook answers
-for the modules of the map
+### what in place covers
+
+each flag and behaviour of `by run` and `by repl`, and what a run in place makes of it,
+for the staged tree, the write-back and `--in-build` to go once it covers them all:
+
+| `by run` / `by repl`                                                                          | in place                                                                                                                                     |
+| --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| the check gate, `--min-version`, `--python`, the lowering flags (`--soundness`, `--stamp`, …) | as staged: `prepare_run` is shared                                                                                                           |
+| `by run MODULE`, a package's `__main__`, `run.main`                                           | as staged: `python -m` semantics, the module roots at the head of `sys.path`                                                                 |
+| `by run path/to/file`                                                                         | as staged: script semantics, the file's own directory first, then the same place below each other module root                                |
+| program arguments, the working directory, the exit code, signals                              | as staged                                                                                                                                    |
+| `__file__`, `__path__`, `importlib.resources`, data files beside a module                     | the project's own, where staged gives a copy in the tree (data files, `__path__`) and the project file (`__file__`)                          |
+| what the program writes                                                                       | lands in the project: no write-back, so nothing is kept in a tree or noted                                                                   |
+| `__pycache__`                                                                                 | python's own, beside a `.py` of the project; none for a `.by`                                                                                |
+| a `.by` and a `.py` of one module                                                             | refused, as staged                                                                                                                           |
+| a directory the checker reads as a package without an `__init__`                              | a regular package with an empty initializer, as the staged tree's `__init__.py` makes it                                                     |
+| tracebacks, chained exceptions, warnings, `inspect`                                           | as staged: at the `.by`'s lines, each module compiled there by `_by_code`                                                                    |
+| a python the program starts (`subprocess`, spawn, forkserver, autoreloaders)                  | imports the project's modules through `boot/`; staged children cannot                                                                        |
+| a child started with `-E`, `-I`, `-S` or without `PYTHONPATH`                                 | what python gives it, as staged                                                                                                              |
+| `pkgutil.iter_modules`, django management commands                                            | lists `.by` modules                                                                                                                          |
+| a `.by` saved while the program runs                                                          | transpiled again as it is next imported or reloaded (`by retranspile`); staged runs the stale copy                                           |
+| a `.by` added while the program runs                                                          | not imported, as staged                                                                                                                      |
+| `--compiled`                                                                                  | extensions in the run cache, each built as the name the program imports it under; staged names them by their path in the tree                |
+| `--coverage`                                                                                  | as staged; the run cache is left out of the report as the tree is                                                                            |
+| `--profile`                                                                                   | as staged                                                                                                                                    |
+| `--launcher`                                                                                  | as staged                                                                                                                                    |
+| `--notes`                                                                                     | as staged; there are no write-back notes                                                                                                     |
+| `--in-build`                                                                                  | refused with `--in-place`: there is no tree to run in. what it was for, a program given the project's files, is pytest's collection of `.by` |
+| pytest: collection, node ids, `--lf`, `conftest.by`, assertion rewriting, xdist               | `.by` node ids, run where they are; an `__init__.by`'s `setup_module` does not run and `--doctest-modules` reads no `.by`                    |
+| a debugger's reload of a saved module (`by restage` into the tree)                            | `by retranspile` into the run directory, which the runner asks for itself; the debugger and the IntelliJ plugin still start a staged run     |
+| the language server's run lens and `experimental` flags                                       | start a staged `by run`; `--in-place` is not among the flags `initialize` names                                                              |
+| `by repl`                                                                                     | `--in-place`: the project's modules where they are, children import them, nothing carried back                                               |
+| `by repl --module MODULE`, `--module path/to/file`                                            | as staged, with the project's directory of a file at the head of `sys.path`                                                                  |
+| `by repl --session-file`, `--events`, ctrl-c                                                  | as staged: they are the session's, not the tree's                                                                                            |
+
+a `.by` module added while the program runs is not imported in either, since the path
+hook answers for the modules of the map, as the staged tree holds those alone
 
 ## reverse transforms
 
