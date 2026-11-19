@@ -189,12 +189,14 @@ expression: initialization_result
     "experimental": {
       "repl": {
         "events": true,
+        "inPlace": true,
         "module": true,
         "sessionFile": true
       },
       "run": {
         "coverage": true,
         "inBuild": true,
+        "inPlace": true,
         "launcher": true,
         "notes": true,
         "profile": true

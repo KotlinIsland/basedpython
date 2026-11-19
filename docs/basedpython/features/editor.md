@@ -1299,13 +1299,22 @@ camelCase, `true`
 
 ```json
 {
-  "repl": { "events": true, "module": true, "sessionFile": true },
-  "run": { "coverage": true, "inBuild": true, "launcher": true, "notes": true, "profile": true }
+  "repl": { "events": true, "inPlace": true, "module": true, "sessionFile": true },
+  "run": {
+    "coverage": true,
+    "inBuild": true,
+    "inPlace": true,
+    "launcher": true,
+    "notes": true,
+    "profile": true
+  }
 }
 ```
 
-`sessionFile` is `--session-file`. a flag that is not named — or an answer with
-no `experimental` at all, from a `by` before this — is one this `by` does not
+`sessionFile` is `--session-file`, and `inPlace` is `--in-place`: a `by` that names
+it runs a program, or a session, against the project's own directories (see
+[running a program in place](../development/how-transpilation-works.md#running-a-program-in-place)).
+a flag that is not named — or an answer with no `experimental` at all, from a `by` before this — is one this `by` does not
 take
 
 ### completing `by` in a terminal

@@ -688,13 +688,15 @@ impl ResolvedClientCapabilities {
 /// running it to read its `--help`:
 ///
 /// ```json
-/// { "repl": { "events": true, "module": true, "sessionFile": true }, "run": { ... } }
+/// { "repl": { "events": true, "inPlace": true, "module": true, "sessionFile": true }, "run": { ... } }
 /// ```
 pub const COMMAND_LINE_FLAGS: [(&str, &[&str]); 2] = [
-    ("repl", &["events", "module", "sessionFile"]),
+    ("repl", &["events", "inPlace", "module", "sessionFile"]),
     (
         "run",
-        &["coverage", "inBuild", "launcher", "notes", "profile"],
+        &[
+            "coverage", "inBuild", "inPlace", "launcher", "notes", "profile",
+        ],
     ),
 ];
 
