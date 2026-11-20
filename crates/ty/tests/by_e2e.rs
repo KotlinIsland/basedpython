@@ -7103,6 +7103,92 @@ fn profiled_functions(python: &str, snapshot: &Path) -> Vec<Profiled> {
         .collect()
 }
 
+/// the modules a profile is measured and written with, and coverage.py, are the installation's,
+/// whatever the project names a module of its own: the profile and the report are written all the
+/// same, and a project module named as one the profile is written with is the one the program
+/// imports
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped leg must say why it skipped, or it reads as a pass"
+)]
+fn run_measures_with_the_installation_s_modules_beside_project_modules_named_as_them() {
+    let (python, importable) = coverage_interpreter();
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["ast", "cProfile", "coverage", "pathlib"] {
+        fs::write(dir.path().join(format!("{name}.py")), "NAME = 'project'\n").unwrap();
+    }
+    fs::write(
+        dir.path().join("main.by"),
+        "import ast\n\
+         import pathlib\n\
+         \n\
+         \n\
+         def step(n: int) -> int:\n    return n + 1\n\
+         \n\
+         \n\
+         print(ast.NAME, pathlib.NAME, step(1))\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("measured.by"),
+        "def step(n: int) -> int:\n    return n + 1\n\n\nprint(step(1))\n",
+    )
+    .unwrap();
+    let run = |flag: &str, written: &str, module: &str| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(["run", "--python", &python, flag, written, module])
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to spawn by")
+    };
+
+    let output = run("--profile", "out/run.pstat", "main");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "by run --profile failed:\n{stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "project project 2\n",
+        "{stderr}"
+    );
+    let functions = profiled_functions(&python, &dir.path().join("out/run.pstat"));
+    let main = project_file(&dunce::canonicalize(dir.path()).unwrap(), "main.by")
+        .display()
+        .to_string();
+    assert!(
+        functions
+            .iter()
+            .any(|function| function.file == main && function.name == "step"),
+        "{functions:#?}"
+    );
+
+    if !importable {
+        eprintln!("only checking the profile: {python} cannot import coverage");
+        return;
+    }
+    let output = run("--coverage", "out/report.lcov", "measured");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "by run --coverage failed:\n{stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "2\n",
+        "{stderr}"
+    );
+    let report = fs::read_to_string(dir.path().join("out/report.lcov")).expect("a report");
+    let measured = project_file(&dunce::canonicalize(dir.path()).unwrap(), "measured.by");
+    assert!(
+        report.contains(&format!("SF:{}", measured.display())),
+        "{report}"
+    );
+}
+
 /// a profile viewer finds a function's source by the file and line the snapshot
 /// names it by, so a function of a transpiled module is named by its `.by` and the
 /// line it starts at there, and one of a carried-over `.py` by the project's file

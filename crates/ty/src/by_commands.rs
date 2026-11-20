@@ -3882,18 +3882,37 @@ def _installation_start(head):
     return start
 
 
-def _privately(*names):
-    """The standard library's modules `names`, for the import support alone: found among the
-    installation's entries of `sys.path`, and left out of `sys.modules` with every module they
-    imported, so the program imports each of them as it would were there no import support, as
-    the project's own module where the checker reads one of that name."""
+# the installation's entries of `sys.path` once the project's directories are put ahead of them
+# (see `_add_module_roots`), and `None` before
+_INSTALLATION = None
+
+
+def _on_installation(call):
+    """What `call()` answers with `sys.path` holding only the installation's entries, the standard
+    library's and the environment's installed packages: what it imports is found there rather
+    than in a directory of the project's, which the checker reads a module of that name in."""
     saved = sys.path[:]
-    before = set(sys.modules)
-    sys.path[:] = saved[_installation_start(0 if getattr(sys.flags, "safe_path", False) else 1) :]
+    if _INSTALLATION is None:
+        head = 0 if getattr(sys.flags, "safe_path", False) else 1
+        sys.path[:] = saved[_installation_start(head) :]
+    else:
+        sys.path[:] = _INSTALLATION
     try:
-        modules = [importlib.import_module(name) for name in names]
+        return call()
     finally:
         sys.path[:] = saved
+
+
+def _privately(*names):
+    """The standard library's modules `names`, for the runner alone: imported `_on_installation`,
+    and left out of `sys.modules` with every module they imported, so the program imports each of
+    them as it would were there no runner, as the project's own module where the checker reads one
+    of that name. Asked before the program runs, when every module `sys.modules` holds is the
+    installation's."""
+    before = set(sys.modules)
+    try:
+        modules = _on_installation(lambda: [importlib.import_module(name) for name in names])
+    finally:
         for name in set(sys.modules) - before:
             del sys.modules[name]
     return types.SimpleNamespace(**dict(zip(names, modules)))
@@ -3983,6 +4002,8 @@ _RUNTIME_FILE = "<by runtime>"
 _TRANSPILER_WRITTEN = None
 # the profiler measuring the program, once the program's first line has run
 _PROFILER = None
+# while the program is profiled, the modules the profile is measured and written with
+_PROFILING = None
 
 # this file, whose frames are never the program's
 _RUNNER = os.path.realpath(__file__)
@@ -5046,6 +5067,8 @@ def _add_module_roots(head):
         entry for entry in sys.path[start:] if os.path.realpath(entry or os.getcwd()) not in moved
     ]
     sys.path[:] = [*sys.path[:head], *extra, *sys.path[head:start], *roots, *installation]
+    global _INSTALLATION
+    _INSTALLATION = installation
     return installation
 
 
@@ -5363,10 +5386,12 @@ def _start_coverage(report):
     """Measure the program with coverage.py, and write what ran to `report` once the
     program has ended: after its other threads and its own `atexit` handlers, which
     python runs before the ones registered ahead of them."""
-    try:
-        import coverage
-        from coverage.exceptions import CoverageWarning
-    except ImportError:
+    # started `_on_installation`, so what it imports as it starts is the installation's too, and
+    # kept in `sys.modules`, with all it imported: coverage.py imports itself by name as it runs and
+    # as it reports, as the plugin does, and measures the program's threads through the
+    # `threading` the program imports
+    measurement = _on_installation(_coverage_started)
+    if measurement is None:
         sys.stderr.write(
             "error: `by run --coverage` measures with coverage.py, which "
             f"{sys.executable} cannot import\n"
@@ -5374,6 +5399,20 @@ def _start_coverage(report):
             f"`{sys.executable} -m pip install coverage`\n"
         )
         sys.exit(2)
+    atexit.register(_write_coverage, measurement, report)
+
+
+def _coverage_started():
+    """coverage.py measuring the program, started, or `None` when it cannot be imported."""
+    try:
+        import coverage
+        # what the report is read with, imported now so that what it imports is the
+        # installation's too
+        import coverage.python
+        from coverage.exceptions import CoverageWarning
+    except ImportError:
+        return None
+
     # the project's coverage configuration names the project's files, which is what every
     # module runs as, and is read, and its relative paths resolved, in the directory the program
     # runs in, as coverage.py reads it. no data file: what was measured is read back below, and a
@@ -5391,7 +5430,7 @@ def _start_coverage(report):
             category=CoverageWarning,
         )
         measurement.start()
-    atexit.register(_write_coverage, measurement, report)
+    return measurement
 
 
 def _analysed(measurement, filename):
@@ -5486,11 +5525,12 @@ def _start_profile(snapshot):
     """A profiler for the program, which writes what it measured to `snapshot` once
     the program has ended: after its other threads and its own `atexit` handlers,
     which python runs before the ones registered ahead of them."""
-    import cProfile
-
-    global _TRANSPILER_WRITTEN
+    global _PROFILING, _TRANSPILER_WRITTEN
+    # `ast` and `pathlib`, which the profile is written with, are imported now too: by then
+    # `sys.modules` holds what the program imported, which can be a module of the project's
+    _PROFILING = _privately("ast", "cProfile", "pathlib")
     _TRANSPILER_WRITTEN = {}
-    profiler = cProfile.Profile()
+    profiler = _PROFILING.cProfile.Profile()
     atexit.register(_write_profile, profiler, snapshot)
     # registered after it, so it runs before it: python calls it, where no frame of the
     # runner's can be measured calling it, and the profile has ended by the time the runner
@@ -5695,8 +5735,8 @@ def _runtime_line(path, line, name, parsed):
     at `line` of the file at `path` is, when it is the runtime's: in the run directory's copy
     of the runtime, or in one of the runtime's definitions the transpiler wrote into a module.
     `None` for any other code. `parsed` keeps each module's top-level statements once read."""
-    import ast
-    import pathlib
+    ast = _PROFILING.ast
+    pathlib = _PROFILING.pathlib
 
     real = os.path.realpath(path)
     # `is_relative_to` rather than `os.path.commonpath`, which raises for a path on another
