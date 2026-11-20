@@ -64,7 +64,7 @@ use crate::by_signals::Forwarding;
 /// before it runs anything of the session's
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// what `by repl` is given beyond what it stages the project with
+/// what `by repl` is given beyond what it checks the project with
 pub(crate) struct ReplFlags<'a> {
     /// `--python`: the interpreter, or the environment holding it
     pub(crate) python: Option<&'a Path>,
@@ -84,10 +84,10 @@ pub(crate) fn cmd_repl(
     lowering: &LoweringArgs,
     flags: &ReplFlags<'_>,
 ) -> anyhow::Result<ExitStatus> {
-    // from before the project is staged, as `by run` does it, so that `by` can be stopped while
-    // it stages, and the interpreter once it runs; see `by_signals`. ctrl-c in a terminal is the
-    // interpreter's to answer, with a `KeyboardInterrupt` in the input it is running, and this
-    // process lives as long as the session does
+    // from before the project is transpiled, as `by run` does it, so that `by` can be stopped
+    // while it transpiles, and the interpreter once it runs; see `by_signals`. ctrl-c in a
+    // terminal is the interpreter's to answer, with a `KeyboardInterrupt` in the input it is
+    // running, and this process lives as long as the session does
     let signals =
         Forwarding::install().context("could not handle the signals that end a session")?;
     let InPlaceRun {

@@ -429,8 +429,7 @@ pub(crate) fn stage_in_place(
     };
     let extensions = match &entry {
         Some(entry) if compiled => {
-            // no added context, as for a staged run: every way `probe` fails names the
-            // interpreter
+            // no added context: every way `probe` fails names the interpreter
             let toolchain = by_build::Toolchain::probe(&interpreter.path)?;
             compile_in_place(
                 &mut cache,
@@ -1379,7 +1378,7 @@ pub(crate) fn cmd_restage(build_directory: &Path, files: &[PathBuf]) -> anyhow::
     })
 }
 
-/// transpile `files` again into the run directory `run` of a program `by run --in-place` runs,
+/// transpile `files` again into the run directory `run` of a program `by run` runs,
 /// and print what became of each, as json, a line of its own. a module refused, for not checking,
 /// is a result rather than an error, and makes the exit status a failure
 #[allow(clippy::print_stdout)]

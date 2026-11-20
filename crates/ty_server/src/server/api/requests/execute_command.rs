@@ -405,12 +405,12 @@ impl ManageRun {
 
         // python never imports a `.by` module, so a project with a `.by` model run by python
         // alone has no such model: `makemigrations` finds no changes and `test` runs without
-        // it. `by run` stages the project, runs the command in it and writes back what the
-        // command wrote there, a migration included. it refuses a project with no `.by`
-        // source, which python runs as it is, on the interpreter `by run` would have run it
-        // on. the project is the one `by run` finds from the directory it is started in, which
-        // need not be this workspace's: a `pyproject.toml` beside `manage.py` makes a project
-        // of its own
+        // it. `by run` runs the command with the project's `.by` modules imported where they
+        // are, so what it writes, a migration included, lands in the project. it refuses a
+        // project with no `.by` source, which python runs as it is, on the interpreter `by run`
+        // would have run it on. the project is the one `by run` finds from the directory it is
+        // started in, which need not be this workspace's: a `pyproject.toml` beside `manage.py`
+        // makes a project of its own
         let chosen = self.chosen_environment.as_deref();
         let runner = match by_stage::project::DiscoveredProject::discover(
             self.working_directory.as_std_path(),
@@ -528,7 +528,7 @@ fn chosen_environment(db: &ProjectDatabase) -> Option<SystemPathBuf> {
 
 /// what runs a management command
 enum Runner {
-    /// `by run`, for a project with a source it stages
+    /// `by run`, for a project with a `.by` source
     ByRun,
     /// this interpreter, for a project `by run` refuses
     Python(String),

@@ -14,13 +14,13 @@
 //! Because a second program needs the same answers, and needs them to be the
 //! *same* answers rather than answers that happen to agree today.
 //!
-//! `by run` stages the project into a temp directory and runs the program out of
-//! there, so nothing the user is editing is the file the process is executing: a
-//! `.by` because it was transpiled, a hand-written `.py` because it was copied.
-//! Reloading a function into that running program therefore means putting new
-//! bytes into the tree first — and the bytes have to be the ones the build would
-//! have written, down to the byte, or the debugger is being handed a module body
-//! its line table does not describe.
+//! A program run out of the tree `by build` wrote runs no file the user is
+//! editing: a `.by` because it was transpiled, a hand-written `.py` because it
+//! was copied. Reloading a function into that running program therefore means
+//! putting new bytes into the tree first — and the bytes have to be the ones the
+//! build would have written, down to the byte, or the debugger is being handed a
+//! module body its line table does not describe. A program `by run` runs is
+//! reloaded the same way, from a module transpiled again into its run directory.
 //!
 //! Rebuilding the tree to get them is not affordable. Measured on a 97-file
 //! project, `by check` is 8.5 seconds and `by build` is 24.9; one file's share of
@@ -51,7 +51,7 @@
 //!   which source, for an editor to ask.
 //! - [`run_module`] — which file `by run <module>` executes, and the module a
 //!   file runs as.
-//! - [`run_cache`] — the cache `by run --in-place` runs a program out of, outside the project
+//! - [`run_cache`] — the cache `by run` runs a program out of, outside the project
 //! - [`session`] — a `by repl` session, and whether what has been typed into it
 //!   is a whole input yet
 //! - [`run_notes`] — what `by run` says once the program has ended, for an editor to read apart

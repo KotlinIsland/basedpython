@@ -1,4 +1,4 @@
-//! the cache `by run --in-place` runs a program out of: each `.by` module's transpile, and what
+//! the cache `by run` runs a program out of: each `.by` module's transpile, and what
 //! runs the program, kept outside the project
 //!
 //! # where
@@ -338,13 +338,13 @@ pub fn cache_root(cache_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
     match cache_dir {
         Some(dir) if dir.is_absolute() => Ok(dir.to_path_buf()),
         Some(dir) => anyhow::bail!(
-            "`by run --in-place` keeps its cache in the user cache directory, and found none: \
+            "`by run` keeps its cache in the user cache directory, and found none: \
              it would be `{}`, relative to wherever `by` runs. set `XDG_CACHE_HOME` to a \
              directory to keep it in",
             dir.display()
         ),
         None => anyhow::bail!(
-            "`by run --in-place` keeps its cache in the user cache directory, and found none. \
+            "`by run` keeps its cache in the user cache directory, and found none. \
              set `XDG_CACHE_HOME` to a directory to keep it in"
         ),
     }

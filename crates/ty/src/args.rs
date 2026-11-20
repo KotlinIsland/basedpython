@@ -297,12 +297,13 @@ pub(crate) enum Command {
     /// Recompute the slots of a set of edited files in a build tree that
     /// already exists.
     ///
-    /// What a debugger needs to give a running program an edit. `by run`
-    /// transpiles the project into a directory and runs the program out of
-    /// there, so nothing the user edits is the file the interpreter compiled: a
-    /// `.by` because it was transpiled, a hand-written `.py` because it was
-    /// copied. This produces what each file's slot in the tree should now hold,
-    /// and the one `_by_sourcemap.py` that describes all of them together.
+    /// What a debugger needs to give an edit to a program running out of the
+    /// tree `by build` or `by compile` wrote, where nothing the user edits is
+    /// the file the interpreter compiled: a `.by` because it was transpiled, a
+    /// hand-written `.py` because it was copied. This produces what each file's
+    /// slot in the tree should now hold, and the one `_by_sourcemap.py` that
+    /// describes all of them together. A program `by run` runs is given one
+    /// with `by retranspile` instead.
     ///
     /// It **writes nothing** and prints JSON. The caller writes the bytes,
     /// because the caller is the only one that can take the write back when the
@@ -323,7 +324,7 @@ pub(crate) enum Command {
         files: Vec<PathBuf>,
     },
 
-    /// Transpile again the `.by` modules of a program `by run --in-place` runs that were saved
+    /// Transpile again the `.by` modules of a program `by run` runs that were saved
     /// since the run transpiled them.
     ///
     /// The program runs this itself, as it imports such a module: it is how a program run in

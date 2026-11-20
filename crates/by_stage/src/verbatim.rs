@@ -35,8 +35,7 @@ struct Verbatim {
 /// Every file the build carries over untouched, in walk order.
 ///
 /// `out` is where the tree is being written, so that an output directory inside
-/// the project is not an input to itself. (`by run` stages into a temp directory,
-/// where the question never arises.)
+/// the project is not an input to itself.
 fn verbatim_files(
     db: &ProjectDatabase,
     root: &Path,

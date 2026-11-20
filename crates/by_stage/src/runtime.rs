@@ -63,7 +63,7 @@ impl RuntimeLayout {
         Self::default()
     }
 
-    /// the layout of a tree nothing ships, which `by run` stages: one copy, at the tree's root
+    /// the layout of what nothing ships, a program `by run` runs: one copy, beside the runner
     pub fn unshipped() -> Self {
         Self {
             packages: BTreeSet::new(),

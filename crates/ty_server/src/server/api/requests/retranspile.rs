@@ -1,10 +1,10 @@
-//! `by/retranspile` — the `.by` modules of a program `by run --in-place` runs, saved since it
-//! started, transpiled again into its run directory
+//! `by/retranspile` — the `.by` modules of a program `by run` runs, saved since it started,
+//! transpiled again into its run directory
 //!
-//! the sibling of `by/transpileForBuild`, for a program run in place rather than out of a staged
-//! tree. a program run in place imports each `.by` module from its transpile in the run cache,
-//! and a debugger reloading a saved module into it needs that module transpiled again as the run
-//! transpiled the rest. `by retranspile RUN_DIR FILE…` does that, and this request does what it
+//! the sibling of `by/transpileForBuild`, for a program run in place rather than out of a tree a
+//! build wrote. a program run in place imports each `.by` module from its transpile in the run
+//! cache, and a debugger reloading a saved module into it needs that module transpiled again as
+//! the run transpiled the rest. `by retranspile RUN_DIR FILE…` does that, and this request does what it
 //! does, through the one function both call, [`by_stage::retranspile::retranspile`], so an
 //! editor gets the answer without starting `by` itself
 //!

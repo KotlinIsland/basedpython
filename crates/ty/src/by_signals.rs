@@ -1,11 +1,12 @@
 //! `by run`'s program, and `by repl`'s interpreter, are asked to end when `by` is
 //!
-//! `by run` stages the program and then waits on the interpreter it starts, and `by repl` serves
-//! the interpreter its session runs in, so whatever stops either — an editor's stop, `docker stop`,
-//! a supervisor, `kill` — reaches `by`, and only `by`: nothing else names the interpreter. left to
-//! the defaults, `SIGTERM` ended `by` and left the program running with no parent and no notice,
-//! and as the first process of a container `by` ignored it outright, since the kernel gives that
-//! process no default action for it, so the container ran until it was killed
+//! `by run` transpiles the program and then waits on the interpreter it starts, and `by repl`
+//! serves the interpreter its session runs in, so whatever stops either — an editor's stop,
+//! `docker stop`, a supervisor, `kill` — reaches `by`, and only `by`: nothing else names the
+//! interpreter. left to the defaults, `SIGTERM` ended `by` and left the program running with no
+//! parent and no notice, and as the first process of a container `by` ignored it outright, since
+//! the kernel gives that process no default action for it, so the container ran until it was
+//! killed
 //!
 //! so on unix `by` handles the signals that ask a process to end — `SIGTERM`, `SIGINT`, `SIGHUP`
 //! and `SIGQUIT` — passes each on to the program, and exits as the program does. a program that
@@ -72,7 +73,7 @@ mod platform {
         Ended,
     }
 
-    /// the signals `by run` handles, from before the program is staged until it has ended
+    /// the signals `by run` handles, from before the program is transpiled until it has ended
     pub(crate) struct Forwarding {
         program: Arc<Mutex<Program>>,
         handle: Handle,

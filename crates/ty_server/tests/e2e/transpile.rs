@@ -683,7 +683,7 @@ fn retranspiling_in_a_directory_that_is_not_an_in_place_run_refuses_each_module(
 
     for refused in retranspile_refusals(&mut server, &nothing, uris) {
         assert!(
-            refused.contains("is not the directory of a program `by run --in-place` runs"),
+            refused.contains("is not the directory of a program `by run` runs"),
             "{refused}"
         );
     }

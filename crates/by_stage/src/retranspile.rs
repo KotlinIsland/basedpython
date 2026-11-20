@@ -1,4 +1,4 @@
-//! transpiling again the `.by` modules of a program `by run --in-place` runs that were saved
+//! transpiling again the `.by` modules of a program `by run` runs that were saved
 //! after the run transpiled them
 //!
 //! a program run in place imports each `.by` module from its transpile in the run cache, and a
@@ -231,7 +231,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                 refuse(
                     file,
                     format!(
-                        "`{}` is not the directory of a program `by run --in-place` runs: it holds \
+                        "`{}` is not the directory of a program `by run` runs: it holds \
                          no `{RUN_RECORD_FILENAME}`",
                         run.display()
                     ),

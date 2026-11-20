@@ -1,8 +1,8 @@
 //! Re-staging a set of edited files into a build tree that already exists.
 //!
-//! A build tree is what actually runs. `by run` transpiles the project into a
-//! temp directory, copies every other project file into it, and runs the program
-//! out of there — so nothing the user edits is the file the process is executing:
+//! A build tree is what a program started out of it runs: the tree `by build` or
+//! `by compile` writes holds the transpiled project and a copy of every other
+//! project file — so nothing the user edits is the file the process is executing:
 //! a `.by` because it was transpiled, a hand-written `.py` because it was copied.
 //! Replacing a function in a running program therefore means putting new bytes in
 //! the tree first, and only then asking the debugger to take them.

@@ -2,11 +2,12 @@
 //!
 //! ## why the language server and not the `by` binary
 //!
-//! Because of what it costs. A build tree is what actually runs: `by run` transpiles the project
-//! into a temp directory, copies every other project file in beside it, and runs the program out of
-//! there — so nothing the user is editing is the file the process is executing, a `.by` because it
-//! was transpiled and a hand-written `.py` because it was copied. Reloading a function into that
-//! program means putting new bytes in the tree first.
+//! Because of what it costs. A program run out of the tree `by build` or `by compile` wrote runs
+//! the transpiled project and a copy of every other project file beside it — so nothing the user
+//! is editing is the file the process is executing, a `.by` because it was transpiled and a
+//! hand-written `.py` because it was copied. Reloading a function into that program means putting
+//! new bytes in the tree first. A program `by run` runs is the project's own, and gets its
+//! reloads from `by/retranspile`.
 //!
 //! Rebuilding the tree to get them is not affordable. Measured on a 97-file project, `by check` is
 //! 8.5 seconds and `by build` is 24.9; one file's share of the latter is about 165 milliseconds.
@@ -78,8 +79,8 @@ pub(crate) struct TranspileForBuildParams {
 
     /// the build tree the program is running out of
     ///
-    /// the client knows this and the server cannot: `by run` chooses a temp directory, and the only
-    /// thing that sees the name is whatever started the program. It is not trusted on the strength
+    /// the client knows this and the server cannot: the tree a program runs out of is whatever
+    /// started the program chose to start it from. It is not trusted on the strength
     /// of being sent — `_by_build.json` in it has to say it was written by this same `by`, or the
     /// answer is a refusal.
     build_directory: std::path::PathBuf,

@@ -1,11 +1,11 @@
 //! `by/runModules` — the names `by run` runs a project's files under.
 //!
-//! `by run <module>` stages the project's module roots into a tree shaped like the module tree and
-//! hands the name to `runpy`, and with no name it runs the project's configured `run.main` — read
+//! `by run <module>` puts the project's module roots at the head of `sys.path` and hands the name
+//! to `runpy`, and with no name it runs the project's configured `run.main` — read
 //! through [`by_stage::run_module::configured_main`], which `by run` shares. Which file a name means
 //! is the project resolver's answer: search paths in order, only the module roots the build stages,
 //! a package running as its `__main__`, and one file per name — where two files would build to one
-//! module, `by run` refuses to stage either, and the resolver's choice is the one reported. An
+//! module, `by run` refuses to run either, and the resolver's choice is the one reported. An
 //! editor building a run configuration asks that here, rather than walking directories in an order
 //! that agrees with the resolver only until a project has two roots.
 

@@ -10,9 +10,10 @@
 //!
 //! a module's line table and its columns are each packed into one string, which a
 //! reader unpacks the first time it is asked about that module ([`UNPACK_SRC`]).
-//! `by run` imports the map in a tree it has just staged, so no bytecode of it is
-//! ever reused, and python compiling a literal list for every generated line of a
-//! large project took longer than the program it was about to run
+//! `by run` imports the map out of a run directory that is a new one whenever the
+//! project changes, so python compiles it again after every change, and python
+//! compiling a literal list for every generated line of a large project took longer
+//! than the program it was about to run
 //!
 //! It is written whole by a build and edited one entry at a time by a re-stage.
 //! The re-stage is a line substitution rather than a re-render, and deliberately:
