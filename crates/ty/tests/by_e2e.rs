@@ -7173,8 +7173,8 @@ fn run_runs_a_package_s_init_given_by_its_path_as_a_script() {
     assert_eq!(stdout, "init ran __main__ None\n", "{stderr}");
 }
 
-/// a file the build does not stage is not in the tree the program runs out of, so given by its
-/// path it is refused before anything runs
+/// a file the build does not stage is no file of the program, so given by its path it is
+/// refused before anything runs
 #[test]
 fn run_refuses_a_file_the_build_does_not_stage() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -7191,7 +7191,7 @@ fn run_refuses_a_file_the_build_does_not_stage() {
     assert!(!success, "{stdout}");
     assert_eq!(stdout, "", "{stderr}");
     assert!(
-        stderr.contains("`../outside.py` is not one of the files `by run` stages"),
+        stderr.contains("`../outside.py` is not one of the files a build of the project stages"),
         "{stderr}"
     );
 }

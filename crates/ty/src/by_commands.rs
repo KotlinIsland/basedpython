@@ -212,7 +212,7 @@ struct PreparedRun {
 }
 
 /// resolve and read the project around the working directory for `target`, on the interpreter
-/// `python_flag` names or discovery finds, for a program whose modules go to `tree`, which is
+/// `python_flag` names or discovery finds, for a program whose modules go to `out`, which is
 /// none of the project's directories. `Err` is the exit status of one that cannot run, having
 /// said why
 #[allow(clippy::print_stderr)]
@@ -221,7 +221,7 @@ fn prepare_run(
     lowering: &LoweringArgs,
     python_flag: Option<&Path>,
     run_target: RunTarget<'_>,
-    tree: &Path,
+    out: &Path,
 ) -> anyhow::Result<Result<PreparedRun, ExitStatus>> {
     let cwd = std::env::current_dir().context("failed to get current directory")?;
     // a script can be opened or it cannot, which needs nothing of the project: python says so
@@ -306,7 +306,7 @@ fn prepare_run(
     // project with neither fails immediately rather than after transpiling
     let entry = match run_target {
         RunTarget::Module(Some(argument)) | RunTarget::Session(Some(argument)) => Some(
-            by_stage::run_module::run_argument(&db, &root, &roots, tree, &cwd, argument)?,
+            by_stage::run_module::run_argument(&db, &root, &roots, out, &cwd, argument)?,
         ),
         RunTarget::Module(None) => match by_stage::run_module::configured_main(&db) {
             Some(main) => Some(Entry::Module(main)),
@@ -1479,7 +1479,7 @@ pub(crate) fn cmd_build(
     // `run` tree does. no entry module: a build is not pointed at one
     stage_build_record(
         &mut staging,
-        &BuildRecord::new(&root, &roots, None, false, &layout, &config)?,
+        &BuildRecord::new(&root, &roots, false, &layout, &config)?,
     )?;
     if print_manifest {
         print_build_manifest(&staging, &roots, &root, &requirements)?;
@@ -2008,7 +2008,7 @@ pub(crate) fn cmd_compile(
         let holds_extensions = !emit_c_only && compiled > 0;
         if let Err(error) = stage_build_record(
             &mut staging,
-            &BuildRecord::new(&root, &roots, None, holds_extensions, &layout, &tree_config)?,
+            &BuildRecord::new(&root, &roots, holds_extensions, &layout, &tree_config)?,
         ) {
             break 'compiling Err(error);
         }
@@ -2725,29 +2725,21 @@ def _start_in(session, main_module, start):
     own directory at the head of `sys.path`."""
     by_path = start["file"]
     try:
-        if "script" in start and _by_runner.IN_PLACE:
+        if "script" in start:
             # the project's own file, whose directory is at the head of `sys.path` already
             loader = (
                 _by_runner._ByModuleLoader("__main__", by_path)
                 if _by_runner.is_by_module(by_path)
                 else importlib.machinery.SourceFileLoader("__main__", by_path)
             )
-            package = spec = directory = None
-        elif "script" in start:
-            staged = os.path.join(_by_runner._TREE, start["script"])
-            loader = _by_runner._BySourceLoader("__main__", staged, by_path)
             package = spec = None
-            directory = os.path.dirname(staged)
         else:
             _, spec = _by_runner._entry_spec(start["module"])
             loader, package = spec.loader, spec.parent
-            directory = None
         codes = _codes(start, start["text"], by_path)
     except Exception:
         sys.stderr.write(_by_runner.format_exception(*sys.exc_info()))
         return
-    if directory is not None:
-        sys.path[0] = directory
     if "script" in start:
         main_module.__cached__ = None
         # as python gives a script them: the path as it was typed, and that path made absolute,

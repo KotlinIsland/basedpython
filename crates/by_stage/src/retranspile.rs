@@ -89,7 +89,7 @@ impl RunRecord {
                 .collect()
         });
         Ok(Self {
-            build: BuildRecord::new(root, roots, None, false, runtime, config)?,
+            build: BuildRecord::new(root, roots, false, runtime, config)?,
             environment,
             python_path,
             modules: modules.into_iter().collect(),

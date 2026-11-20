@@ -32,7 +32,6 @@ use by_transforms::SoundnessPositions;
 use by_transforms::config::FloatLiteralLowering;
 use by_transforms::config::{Config, PythonVersion};
 
-use crate::run_module::Entry;
 use crate::runtime::RuntimeLayout;
 use crate::staging::Staging;
 
@@ -166,18 +165,6 @@ pub struct BuildRecord {
     ///
     /// [`relative_destination`]: crate::staging::relative_destination
     pub(crate) module_roots: Vec<PathBuf>,
-    /// the module that runs as `__main__`, when the build has one
-    ///
-    /// `by run` has one unless it was given a file's path. `by build` has one only
-    /// when the project configures `run.main`, and `null` there is the honest
-    /// answer: an output tree nobody has named an entry point for does not have
-    /// one, and inventing a name would tell a debugger that a module it must not
-    /// replace is safe to replace.
-    pub(crate) entry_module: Option<String>,
-    /// the file that runs as `__main__`, relative to the tree, when `by run` was
-    /// given its path: it runs as a script, under no module name
-    #[serde(default)]
-    pub(crate) entry_script: Option<PathBuf>,
     /// whether the tree's modules were compiled to native extensions
     ///
     /// A compiled module has no `__code__` to assign, so a tree with this set can
@@ -201,7 +188,6 @@ impl BuildRecord {
     pub fn new(
         project_root: &Path,
         module_roots: &[PathBuf],
-        entry: Option<&Entry>,
         compiled: bool,
         runtime: &RuntimeLayout,
         config: &Config,
@@ -213,14 +199,6 @@ impl BuildRecord {
             by_build: by_build.to_owned(),
             project_root: project_root.to_path_buf(),
             module_roots: module_roots.to_vec(),
-            entry_module: match entry {
-                Some(Entry::Module(module)) => Some(module.clone()),
-                _ => None,
-            },
-            entry_script: match entry {
-                Some(Entry::Script(script)) => Some(script.staged.clone()),
-                _ => None,
-            },
             compiled,
             runtime_at_root: runtime.is_unshipped(),
             config: ConfigRecord {
@@ -410,7 +388,6 @@ mod tests {
         BuildRecord, ConfigRecord, build_identity, identify_executable, parse_soundness,
         spell_soundness,
     };
-    use crate::run_module::{Entry, Script};
     use crate::runtime::RuntimeLayout;
     use by_transforms::SoundnessPositions;
     use by_transforms::config::{Config, FloatLiteralLowering};
@@ -492,7 +469,6 @@ mod tests {
         let record = BuildRecord::new(
             Path::new("/p"),
             &[PathBuf::from("/p/src")],
-            Some(&Entry::Module("main".to_owned())),
             false,
             &RuntimeLayout::unshipped(),
             &Config::default(),
@@ -504,7 +480,6 @@ mod tests {
         assert!(json["byBuild"].as_str().is_some_and(|v| !v.is_empty()));
         assert_eq!(json["projectRoot"], "/p");
         assert_eq!(json["moduleRoots"][0], "/p/src");
-        assert_eq!(json["entryModule"], "main");
         assert_eq!(json["compiled"], false);
         assert_eq!(json["runtimeAtRoot"], true);
         assert_eq!(
@@ -540,47 +515,6 @@ mod tests {
         }
     }
 
-    /// a tree nobody named an entry point for says so, rather than naming one
-    #[test]
-    fn a_build_with_no_entry_module_says_null_and_keeps_the_key() {
-        let record = BuildRecord::new(
-            Path::new("/p"),
-            &[],
-            None,
-            false,
-            &RuntimeLayout::shipped(),
-            &Config::default(),
-        )
-        .expect("the running `by` names its build");
-        let json: serde_json::Value =
-            serde_json::from_str(&record.render()).expect("the record is plain data");
-        assert!(json.get("entryModule").is_some(), "the key stays: {json}");
-        assert!(json["entryModule"].is_null());
-    }
-
-    /// a file run by its path runs under no module name, so the record names the file instead
-    #[test]
-    fn a_script_entry_is_named_by_its_file() {
-        let record = BuildRecord::new(
-            Path::new("/p"),
-            &[],
-            Some(&Entry::Script(Script {
-                file: PathBuf::from("/p/backend/manage.py"),
-                staged: PathBuf::from("backend/manage.py"),
-                argument: PathBuf::from("backend/manage.py"),
-                absolute: PathBuf::from("/p/backend/manage.py"),
-            })),
-            false,
-            &RuntimeLayout::unshipped(),
-            &Config::default(),
-        )
-        .expect("the running `by` names its build");
-        let json: serde_json::Value =
-            serde_json::from_str(&record.render()).expect("the record is plain data");
-        assert!(json["entryModule"].is_null(), "{json}");
-        assert_eq!(json["entryScript"], "backend/manage.py");
-    }
-
     /// the config a re-stage transpiles under has to be the one the build used,
     /// down to the individual soundness positions
     #[test]
@@ -599,7 +533,6 @@ mod tests {
         let record = BuildRecord::new(
             Path::new("/p"),
             &[],
-            None,
             false,
             &RuntimeLayout::shipped(),
             &config,
@@ -636,7 +569,7 @@ mod tests {
     fn a_record_with_an_unknown_field_is_refused() {
         let json = r#"{
             "byBuild": "x", "projectRoot": "/p", "moduleRoots": [],
-            "entryModule": null, "compiled": false,
+            "compiled": false,
             "config": {"minVersion": "3.13", "soundness": "none",
                        "runtimeRaisesChecks": false, "uniqueLoopBindings": true,
                        "somethingNew": true}
@@ -645,20 +578,13 @@ mod tests {
     }
 
     /// a re-stage lays the runtime out as the build that wrote the tree did: every module of a
-    /// `by run` tree imports the root copy, and one in no package of a `by build` tree has the
-    /// definitions pasted in
+    /// program `by run` runs imports the run directory's copy, and one in no package of a `by
+    /// build` tree has the definitions pasted in
     #[test]
     fn the_record_keeps_how_the_build_laid_the_runtime_out() {
         for layout in [RuntimeLayout::unshipped(), RuntimeLayout::shipped()] {
-            let record = BuildRecord::new(
-                Path::new("/p"),
-                &[],
-                None,
-                false,
-                &layout,
-                &Config::default(),
-            )
-            .expect("the running `by` names its build");
+            let record = BuildRecord::new(Path::new("/p"), &[], false, &layout, &Config::default())
+                .expect("the running `by` names its build");
             let read: BuildRecord =
                 serde_json::from_str(&record.render()).expect("the record reads back");
             assert_eq!(
@@ -677,7 +603,6 @@ mod tests {
             &BuildRecord::new(
                 Path::new("/p"),
                 &[],
-                None,
                 false,
                 &RuntimeLayout::unshipped(),
                 &Config::default(),
@@ -699,8 +624,6 @@ mod tests {
             by_build: "x".to_owned(),
             project_root: PathBuf::from("/p"),
             module_roots: Vec::new(),
-            entry_module: None,
-            entry_script: None,
             compiled: false,
             runtime_at_root: false,
             config: ConfigRecord {

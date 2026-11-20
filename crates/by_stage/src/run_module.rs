@@ -1,24 +1,23 @@
 //! Which file `by run <module>` executes, which module a file runs as, and what `by run
 //! path/to/file.py` runs.
 //!
-//! `by run` stages every first-party module into a tree mirroring the module
-//! tree (see [`crate::staging::transpiled_destination`]) and hands the name to
-//! `runpy` there. So a name means what the project's resolver makes of it,
+//! `by run` puts every module root of the project at the head of `sys.path` and hands the name
+//! to `runpy` there. So a name means what the project's resolver makes of it,
 //! restricted to the module roots the build stages — and an editor asking "what
 //! does `by run app.cli` run" or "what do I pass `by run` to run this file" has
 //! to be told that, not a walk of the directory tree that agrees with it most of
 //! the time.
 //!
 //! A path to a file is not a name: `by run backend/manage.py` runs the file as python runs a
-//! script, in no package and with the staged copy of its directory at the head of `sys.path`,
-//! so any file the build stages runs this way, whether or not a module name reaches it. An
-//! argument with a path separator in it can only be a path, since no module name has one.
+//! script, in no package and with its directory at the head of `sys.path`, so any file the
+//! build stages runs this way, whether or not a module name reaches it. An argument with a path
+//! separator in it can only be a path, since no module name has one.
 //!
 //! One name is one file here. Two files that build to the same module — a
 //! `main.by` beside a `main.py`, or `main.by` at the project root beside
-//! `src/main.by` — are refused by the staging step itself, so neither runs until
-//! one is renamed; until then the name is reported for the file the resolver
-//! finds first, and the other runs under none.
+//! `src/main.by` — are refused before the program runs
+//! ([`crate::staging::lay_out_modules`]), so neither runs until one is renamed; until then the
+//! name is reported for the file the resolver finds first, and the other runs under none.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -34,7 +33,7 @@ use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::Db as _;
 
 use crate::project::{BY_SOURCES, module_roots, project_sources};
-use crate::staging::{placement_base, transpiled_destination};
+use crate::staging::placement_base;
 use crate::verbatim::verbatim_destination;
 
 /// The module `by run` executes when none is named: the project's `run.main`.
@@ -93,8 +92,6 @@ pub enum Entry {
 pub struct Script {
     /// The file, as the project holds it.
     pub file: PathBuf,
-    /// Where the build stages it, relative to the tree.
-    pub staged: PathBuf,
     /// The path to it `by run` was given, as it was typed, which python keeps for
     /// `sys.argv[0]`.
     pub argument: PathBuf,
@@ -248,12 +245,12 @@ fn c_runtime_error(code: i32) -> (i32, &'static str) {
     (errno, described)
 }
 
-/// What `by run` runs for `argument`, as it was typed in `cwd`, out of a tree a project rooted
-/// at `root` with the module roots `roots` is staged into at `tree`.
+/// What `by run` runs for `argument`, as it was typed in `cwd`, of a project rooted at `root`
+/// with the module roots `roots`, whose modules are transpiled into `out`, which is no part of it.
 ///
 /// A path runs the file it names as `python path/to/file.py` does: as `__main__` in no package,
-/// with its own directory at the head of `sys.path`, which for `by run` is the directory the
-/// build stages it into. An argument is a path when it has a path separator in it, which no
+/// with its own directory at the head of `sys.path`, when it is a file the build stages, and so
+/// a file of the program. An argument is a path when it has a path separator in it, which no
 /// module name has, and otherwise only when it names a `.by` or `.py` file that exists. Anything
 /// else is a module name, as `python -m` takes one, and is passed on as it was given: `foo.py`
 /// naming no file is the module `py` of the package `foo`, as it is to `python -m`.
@@ -261,7 +258,7 @@ pub fn run_argument(
     db: &ProjectDatabase,
     root: &Path,
     roots: &[PathBuf],
-    tree: &Path,
+    out: &Path,
     cwd: &Path,
     argument: &str,
 ) -> Result<Entry, UnrunnableFile> {
@@ -272,27 +269,27 @@ pub fn run_argument(
     // canonical, as the project's files are, so a file of the project is found among them
     // however the path to it was written
     let file = dunce::canonicalize(&absolute).unwrap_or_else(|_| absolute.clone());
-    let staged =
-        staged_destination(db, root, roots, tree, &file).ok_or_else(|| UnrunnableFile {
+    if !is_staged_file(db, root, roots, out, &file) {
+        return Err(UnrunnableFile {
             path: PathBuf::from(argument),
-        })?;
+        });
+    }
     Ok(Entry::Script(Script {
         file,
-        staged,
         argument: PathBuf::from(argument),
         absolute,
     }))
 }
 
-/// The directories at the head of `sys.path` for a program `by run --in-place` runs `entry` of, in
-/// a project rooted at `root` with the module roots `roots`, longest first: the project's own
-/// directories that a staged tree would have laid out into the one directory at the head of it.
+/// The directories at the head of `sys.path` for a program `by run` runs `entry` of, in a
+/// project rooted at `root` with the module roots `roots`, longest first: the project's own
+/// directories that a build lays out into the one directory of its output.
 ///
 /// A module runs as `python -m` runs one, with the module tree at the head of `sys.path`, which
 /// is every module root. A file runs as python runs a script, with its own directory there, and
-/// after it the directory at the same place below every other module root, which a staged tree
-/// lays out into one with it: a `script.by` at the root of a src-layout project imports `src/pkg`
-/// as `pkg`, as the checker reads it.
+/// after it the directory at the same place below every other module root, which a build lays
+/// out into one with it: a `script.by` at the root of a src-layout project imports `src/pkg` as
+/// `pkg`, as the checker reads it.
 pub fn search_path(entry: &Entry, roots: &[PathBuf], root: &Path) -> Vec<PathBuf> {
     match entry {
         Entry::Module(_) => roots.to_vec(),
@@ -316,32 +313,31 @@ pub fn search_path(entry: &Entry, roots: &[PathBuf], root: &Path) -> Vec<PathBuf
     }
 }
 
-/// Where the build stages `file`, relative to the tree: the module a `.by` source transpiles to,
-/// or the copy of any other file it carries over. `None` for a file it does not stage.
-fn staged_destination(
+/// Whether the build stages `file`, as the module a `.by` source transpiles to, or as a copy of
+/// any other file it carries over, of a build into `out`
+fn is_staged_file(
     db: &ProjectDatabase,
     root: &Path,
     roots: &[PathBuf],
-    tree: &Path,
+    out: &Path,
     file: &Path,
-) -> Option<PathBuf> {
+) -> bool {
     let is_source = file
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| BY_SOURCES.contains(&extension));
     if !is_source {
-        return verbatim_destination(db, root, roots, tree, file);
+        return verbatim_destination(db, root, roots, out, file).is_some();
     }
     project_sources(db, BY_SOURCES, root, None)
         .iter()
         .any(|(source, _)| {
             source == file || dunce::canonicalize(source).is_ok_and(|source| source == file)
         })
-        .then(|| transpiled_destination(roots, root, file))
 }
 
-/// A file `by run` was given by its path that the build does not stage, so it is not in the
-/// tree the program runs out of.
+/// A file `by run` was given by its path that the build does not stage, so it is no file of the
+/// program.
 #[derive(Debug)]
 pub struct UnrunnableFile {
     /// The path as it was given.
@@ -352,8 +348,8 @@ impl fmt::Display for UnrunnableFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "`{}` is not one of the files `by run` stages from the project, so it is not in the \
-             tree the program runs out of: it is outside the project, or the project excludes it",
+            "`{}` is not one of the files a build of the project stages, so it is no file of the \
+             program `by run` runs: it is outside the project, or the project excludes it",
             self.path.display()
         )
     }

@@ -447,7 +447,7 @@ impl Repl {
         match entry {
             Entry::Module(name) => reply["module"] = json!(name),
             Entry::Script(script) => {
-                reply["script"] = json!(script.staged);
+                reply["script"] = json!(true);
                 reply["argument"] = json!(script.argument);
                 reply["absolute"] = json!(script.absolute);
             }

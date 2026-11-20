@@ -265,7 +265,6 @@ fn stale_build(server: &TestServer, build: &SystemPath) -> Result<SystemPathBuf>
     let record = BuildRecord::new(
         project.as_std_path(),
         &[project.as_std_path().to_path_buf()],
-        None,
         false,
         &RuntimeLayout::shipped(),
         &Config::default(),
