@@ -363,7 +363,14 @@ its canonical path:
 - `locks/<digest>` is held shared by each `by` running a program out of that run
     directory and by every python running the program, the program's own and each it
     starts, which `_by_boot` takes it in before it reads anything else of the run
-    directory, and its modification time is when it last started one. `lock` is the
+    directory, and its modification time is when it last started one. the descriptor
+    a python holds it through is inherited across `exec`, so a python that runs
+    another program in its place holds it until that one ends. one that closes the
+    descriptor, as a daemon closing every descriptor it inherited does, takes the lock
+    again before it next reads a module out of the cache: from then on it holds the
+    run directory, unless the cache collected it meanwhile, when the python reads what
+    the cache still holds of it, and a module it holds nothing of is an `ImportError`
+    saying so `lock` is the
     project's: held shared by a run while it writes into the cache, and by
     `by retranspile` while it writes into a run directory, and exclusively by garbage
     collection

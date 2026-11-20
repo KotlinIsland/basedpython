@@ -4149,6 +4149,172 @@ fn run_in_place_a_program_and_its_children_keep_their_run_directory() {
     assert_eq!(written_by_then(&killed, "main-done", "main-err"), "helper");
 }
 
+/// a project in `dir/name` whose program starts a python that outlives it, running `code` with the
+/// program's `-c` imports through `then_import` of `wait`, and writes its run directory to `run`
+#[cfg(unix)]
+fn project_with_a_detached_child(dir: &Path, name: &str, code: &str) -> PathBuf {
+    let project = project_outliving_its_run(dir, name);
+    fs::write(
+        project.join("main.by"),
+        format!(
+            "import os\n\
+             import subprocess\n\
+             import sys\n\
+             import time\n\
+             \n\
+             with open('run', 'w') as run:\n    \
+                 run.write(sys.modules['_by_runner']._RUN_DIR)\n\
+             with open('child-err', 'w') as err:\n    \
+                 subprocess.Popen([sys.executable, '-c', {code:?}], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)\n\
+             while not os.path.exists('child-ready'):\n    \
+                 time.sleep(0.05)\n"
+        ),
+    )
+    .unwrap();
+    project
+}
+
+/// `by run tick` in `project` `times` times, each with a module changed, so each runs out of a run
+/// directory of its own, which the run cache keeps among the 8 most recently started
+#[cfg(unix)]
+fn run_anew(project: &Path, cache: &Path, times: u32) {
+    for time in 0..times {
+        fs::write(project.join("tick.by"), format!("TIME: int = {time}\n")).unwrap();
+        let output = run_in_place(project, cache, &["tick"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// a python the program starts keeps its run directory through the collection the project's own
+/// later runs make, which keeps only the 8 that most recently started a program and those held:
+/// one that holds it as it started, and one that closed every descriptor it inherited, as a daemon
+/// does, which takes its hold again as it next imports a module of the program
+#[cfg(unix)]
+#[test]
+fn run_in_place_a_child_keeps_its_run_directory_through_the_project_s_own_collection() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let held =
+        project_with_a_detached_child(dir.path(), "held", "import wait; wait.then_import('child')");
+    let daemon = project_with_a_detached_child(
+        dir.path(),
+        "daemon",
+        "import os; os.closerange(3, 4096); import wait; wait.then_import('child')",
+    );
+    for project in [&held, &daemon] {
+        let output = run_in_place(project, cache.path(), &["main"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        run_anew(project, cache.path(), 9);
+        let run = fs::read_to_string(project.join("run")).unwrap();
+        assert!(Path::new(&run).is_dir(), "{run} was collected");
+        fs::write(project.join("go"), "").unwrap();
+        assert_eq!(
+            written_by_then(project, "child-done", "child-err"),
+            "helper"
+        );
+    }
+}
+
+/// a python that closed every descriptor it inherited, as a daemon does, no longer holds its run
+/// directory, which the project's later runs can collect before it imports a module of the
+/// program again: a module the cache no longer holds the transpile of is then an `ImportError`
+/// saying so
+#[cfg(unix)]
+#[test]
+fn run_in_place_a_child_that_closed_its_hold_is_told_its_run_directory_was_collected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let project = project_with_a_detached_child(
+        dir.path(),
+        "collected",
+        "import os, time\n\
+         os.closerange(3, 4096)\n\
+         open('child-ready', 'w').close()\n\
+         while not os.path.exists('go'):\n    \
+             time.sleep(0.05)\n\
+         try:\n    \
+             import helper\n    \
+             said = helper.NAME\n\
+         except Exception as error:\n    \
+             said = type(error).__name__ + ': ' + str(error)\n\
+         with open('child-done', 'w') as done:\n    \
+             done.write(said)\n",
+    );
+    let output = run_in_place(&project, cache.path(), &["main"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // later runs without `helper.by` leave nothing listing its transpile, which goes with the
+    // run directory
+    let helper = fs::read_to_string(project.join("helper.by")).unwrap();
+    fs::remove_file(project.join("helper.by")).unwrap();
+    fs::write(project.join("wait.by"), "\n").unwrap();
+    run_anew(&project, cache.path(), 9);
+    fs::write(project.join("helper.by"), helper).unwrap();
+    fs::write(project.join("go"), "").unwrap();
+
+    let said = written_by_then(&project, "child-done", "child-err");
+    assert!(
+        said.starts_with("ImportError: the run cache no longer holds the transpile of")
+            && said.contains("stopped holding"),
+        "{said}"
+    );
+}
+
+/// a python of the program that runs another program in its place, through `os.execv`, holds its
+/// run directory until that one ends, which inherits the descriptor the hold was taken through,
+/// whatever program it is: there is no moment between the two at which nothing holds it
+#[cfg(unix)]
+#[test]
+fn run_in_place_a_program_holds_its_run_directory_across_exec() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(
+        dir.path().join("main.by"),
+        "import os\n\
+         import sys\n\
+         \n\
+         boot = sys.modules['_by_boot']\n\
+         project = os.path.dirname(os.path.dirname(boot._RUN))\n\
+         with open('lock', 'w') as lock:\n    \
+             lock.write(os.path.join(project, 'locks', os.path.basename(boot._RUN)))\n\
+         os.execv('/bin/sh', ['sh', '-c', 'touch ready; while [ ! -f go ]; do sleep 0.05; done'])\n",
+    )
+    .unwrap();
+    let mut by = in_place(dir.path(), cache.path())
+        .arg("main")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn by");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !dir.path().join("ready").exists() {
+        assert!(Instant::now() < deadline, "the program did not exec");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // `by` holds the run directory while the program runs, and the program in its place is all
+    // that holds it once `by` is gone
+    by.kill().unwrap();
+    by.wait().unwrap();
+    let lock = fs::read_to_string(dir.path().join("lock")).unwrap();
+    let taken = fs::File::open(&lock).unwrap().try_lock();
+    fs::write(dir.path().join("go"), "").unwrap();
+    assert!(
+        matches!(taken, Err(fs::TryLockError::WouldBlock)),
+        "nothing held {lock}: {taken:?}"
+    );
+}
+
 /// `--in-build` ran a program in the staged tree, which there is none of: it is refused before
 /// anything runs, naming what a test runner given the project's files does instead
 #[test]
@@ -5008,7 +5174,7 @@ fn run_in_place_a_module_s_spec_pickles_across_the_program_s_pythons() {
 }
 
 /// a module whose transpile the run cache no longer holds is said to be so as it is imported,
-/// rather than taken for a `.by` saved since
+/// rather than taken for a `.by` saved since, and is an `ImportError`
 #[test]
 fn run_in_place_says_a_transpile_is_gone_rather_than_its_by_saved() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -5023,7 +5189,7 @@ fn run_in_place_says_a_transpile_is_gone_rather_than_its_by_saved() {
          os.remove(runner._BY_SOURCES[os.path.realpath('helper.by')])\n\
          try:\n    \
              import helper\n\
-         except OSError:\n    \
+         except ImportError:\n    \
              pass\n",
     )
     .unwrap();

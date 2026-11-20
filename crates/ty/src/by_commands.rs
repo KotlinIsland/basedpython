@@ -3479,7 +3479,8 @@ import sys
 _MIN_VERSION = ()
 _BOOT = os.path.dirname(os.path.abspath(__file__))
 _RUN = os.path.dirname(_BOOT)
-# the descriptor of the run directory's lock once this python holds it, which it does until it ends
+# the descriptor of the run directory's lock once this python holds it, with the device and inode
+# of the file it was opened on, which it holds until it ends or closes the descriptor
 _HELD = None
 _BOOTED = False
 
@@ -3521,14 +3522,31 @@ def _lock_shared(fd):
         raise ctypes.WinError()
 
 
+def _still_held():
+    # whether the descriptor the lock was taken through is still open on the lock file: a python
+    # can close it, as a daemon closing every descriptor it inherited does, and open another file
+    # on the number it had
+    try:
+        found = os.fstat(_HELD[0])
+    except OSError:
+        return False
+    return (found.st_dev, found.st_ino) == _HELD[1]
+
+
 def hold():
     """Hold the lock on the run directory this is in for as long as this python lives, so the
     run cache keeps it, and say whether it is still there: the cache removes a run directory only
     while it holds the lock itself, and a python that takes it after that finds it gone. A python
-    the program started can outlive the program and the `by` that ran it, and holds it itself."""
+    the program started can outlive the program and the `by` that ran it, and holds it itself.
+
+    Asked again, it takes the lock again when this python closed the descriptor it held it
+    through. The descriptor is inherited across `exec`, so a python that runs another in its place
+    holds the lock until that one has taken it."""
     global _HELD
     if _HELD is not None:
-        return True
+        if _still_held():
+            return True
+        _HELD = None
     project = os.path.dirname(os.path.dirname(_RUN))
     lock = os.path.join(project, "locks", os.path.basename(_RUN))
     try:
@@ -3537,13 +3555,15 @@ def hold():
         return False
     try:
         _lock_shared(fd)
+        opened = os.fstat(fd)
+        os.set_inheritable(fd, True)
     except OSError:
         os.close(fd)
         return False
     if not os.path.isfile(os.path.join(_RUN, "_by_runner.py")):
         os.close(fd)
         return False
-    _HELD = fd
+    _HELD = (fd, (opened.st_dev, opened.st_ino))
     return True
 
 
@@ -3780,9 +3800,11 @@ def _hold_run_directory():
             f"by: the run cache no longer holds {boot._RUN}, which the program runs out of\n"
         )
         sys.exit(2)
+    return boot
 
 
-_hold_run_directory()
+# `_by_boot`, which holds the run directory for this python
+_BOOT = _hold_run_directory()
 
 from _by_project import BY, EXTENSIONS, PACKAGES, ROOT, ROOTS
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
@@ -4518,18 +4540,37 @@ class _ByModuleLoader(_bootstrap_external.FileLoader, _bootstrap_external.Source
     """
 
     def get_code(self, fullname):
+        held = _BOOT.hold()
         key = _current_key(self.path)
         compile_source = _in_place_compiler(fullname, self.path)
-        code = _by_code(key, compile_source, self.path)
-        if code is not None:
-            return code
-        # a `.by` saved over since it was transpiled, which `by` could not transpile again, as
-        # `_retranspiled` has said: what was transpiled runs, at the lines of its python
-        with open(key, "rb") as handle:
-            return compile_source(handle.read(), key)
+        try:
+            code = _by_code(key, compile_source, self.path)
+            if code is not None:
+                return code
+            # a `.by` saved over since it was transpiled, which `by` could not transpile again, as
+            # `_retranspiled` has said: what was transpiled runs, at the lines of its python
+            with open(key, "rb") as handle:
+                return compile_source(handle.read(), key)
+        except FileNotFoundError:
+            if os.path.isfile(key):
+                raise
+            raise ImportError(_gone(self.path, held), name=fullname, path=self.path) from None
 
     def set_data(self, path, data, *, _mode=0o666):
         pass
+
+
+def _gone(by_path, held):
+    """Why a module of the program whose transpile the run cache no longer holds is not imported:
+    one whose run directory this python no longer held, `held`, having closed the descriptor it
+    held it through, can have been collected since. What the cache still holds of a collected run
+    directory is read all the same, and only a module it holds nothing of is refused."""
+    if held:
+        return f"the run cache no longer holds the transpile of {by_path}"
+    return (
+        f"the run cache no longer holds the transpile of {by_path}: it has collected {_RUN_DIR}, "
+        "which this python stopped holding when it closed the descriptor it held it through"
+    )
 
 
 def _in_place_compiler(fullname, by_path):
@@ -4594,6 +4635,7 @@ class _ByExtensionLoader(_ByModuleLoader):
     def create_module(self, spec):
         import _imp
 
+        _BOOT.hold()
         return _imp.create_dynamic(
             importlib.machinery.ModuleSpec(spec.name, self, origin=self._by_extension)
         )

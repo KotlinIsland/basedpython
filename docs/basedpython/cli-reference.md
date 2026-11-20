@@ -151,7 +151,10 @@ and what any run still going needs; the next run that finds no other run of the
 project writing into the cache removes the rest, and the cache of any project that
 has not run for 30 days. every python running a program out of the cache keeps what
 it runs out of there for as long as it lives: the program's own, each python it
-starts, and one that outlives the program or the `by` that ran it
+starts, one that outlives the program or the `by` that ran it, and whatever a python
+runs in its place with `os.exec*`. a python that closes every descriptor it inherited,
+as a daemon does, keeps it again from the next time it imports a module of the
+program, and one the cache collected meanwhile is an `ImportError` saying so
 
 every python the program starts imports the project's modules as the program does: a
 child started with `sys.executable` through `subprocess`, the workers of
