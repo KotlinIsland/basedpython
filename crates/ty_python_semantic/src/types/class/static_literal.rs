@@ -1973,6 +1973,9 @@ impl<'db> StaticClassLiteral<'db> {
 
         // basedpython: a binding the class's metaclass takes out of the namespace before the
         // class is created never becomes an attribute of it, so the lookup goes on to its bases
+        if !member.is_undefined() && django::hides_popped_binding(db, env, self, name) {
+            return Member::definitely_declared(Type::unknown());
+        }
         if !member.is_undefined() && django::metaclass_consumes_binding(db, env, self, name) {
             return Member::unbound();
         }
@@ -2450,6 +2453,13 @@ impl<'db> StaticClassLiteral<'db> {
                     return None;
                 }
 
+                // a reading that doesn't know the model is created can't tell which
+                // parameters django gives it
+                if field_policy == CodeGeneratorKind::Django && !django::knows_model(db, env, self)
+                {
+                    return None;
+                }
+
                 let self_parameter = Parameter::positional_or_keyword(Name::new_static("self"))
                     // TODO: could be `Self`.
                     .with_annotated_type(instance_ty);
@@ -2471,7 +2481,6 @@ impl<'db> StaticClassLiteral<'db> {
                     self.fields(db, specialization, field_policy),
                     name,
                 )
-                .or_else(|| django::reverse_accessors(db, self).get(name).copied())
             }
             (
                 CodeGeneratorKind::NamedTuple,
@@ -4293,8 +4302,7 @@ impl<'db> StaticClassLiteral<'db> {
         }
         let class_body_scope = self.body_scope(db);
 
-        let file = class_body_scope.file(db);
-        let index = semantic_index(db, db.program_file(file));
+        let index = semantic_index(db, class_body_scope.program_file(db));
 
         let field_policy = CodeGeneratorKind::from_static_class(db, self);
 
@@ -4597,8 +4605,7 @@ pub(crate) fn based_enum_of_variant<'db>(
     if !variant.is_enum_variant(db) {
         return None;
     }
-    let file = variant.file(db);
-    let index = semantic_index(db, db.program_file(file));
+    let index = semantic_index(db, variant.program_file(db));
     index
         .ancestor_scopes(variant.body_scope(db).file_scope_id(db))
         .skip(1)

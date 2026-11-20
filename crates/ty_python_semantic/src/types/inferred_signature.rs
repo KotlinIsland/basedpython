@@ -48,6 +48,7 @@ use crate::types::{
     IntersectionBuilder, KnownClass, Type, TypeContext, UnionType, infer_function_default_types,
     infer_scope_types,
 };
+use ty_python_core::ProgramFile;
 
 /// The return type inferred for `overload` from its body.
 ///
@@ -78,7 +79,7 @@ pub(crate) fn inferred_return_type<'db>(
     let module = parsed_module(db, overload.python_file(db)).load(db);
     let node = overload.node(db, file, &module);
     let body_scope = overload.body_scope(db);
-    let index = semantic_index(db, db.program_file(file));
+    let index = semantic_index(db, body_scope.program_file(db));
     let file_scope_id = body_scope.file_scope_id(db);
     let inference = infer_scope_types(db, body_scope, TypeContext::default());
 
@@ -1760,9 +1761,10 @@ where
         // requires nothing of that value — the same rule that stops a narrowed parameter from
         // being the hole, read off the bindings instead of the type, since a type read out of
         // the body being inferred would change from one round of this analysis to the next
-        let mut bindings = self
-            .use_def
-            .bindings_at_use(name.scoped_use_id(self.db, db.program_file(self.file)));
+        let mut bindings = self.use_def.bindings_at_use(name.scoped_use_id(
+            self.db,
+            ProgramFile::new(self.db, self.file, self.env.program(self.db)),
+        ));
         let binding = bindings.next()?;
         let definition = binding.binding.definition()?;
         (bindings.next().is_none()

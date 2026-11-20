@@ -35,7 +35,7 @@ use crate::place::{
 use crate::place_load::{
     PlaceLoadMode, PlaceLoadResolutionStep, PlaceLoadSourceKind, resolve_place_load,
 };
-use crate::reachability::evaluate_reachability_with_cache;
+use crate::reachability::ReachabilityConstraintsExtension;
 use crate::types::signatures::Parameter;
 use crate::{Db, ProgramEnvironment};
 
@@ -782,14 +782,9 @@ fn repeated_parameter_in<'db>(
     let reachability_constraints = bindings.reachability_constraints();
     bindings
         .filter(|binding| {
-            !evaluate_reachability_with_cache(
-                db,
-                None,
-                reachability_constraints,
-                predicates,
-                binding.reachability_constraint,
-            )
-            .is_always_false()
+            !reachability_constraints
+                .evaluate(db, predicates, binding.reachability_constraint)
+                .is_always_false()
         })
         .find_map(|binding| match binding.binding {
             DefinitionState::Defined(definition) => repeated_parameter(db, module, definition),

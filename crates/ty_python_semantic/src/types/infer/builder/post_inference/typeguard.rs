@@ -213,14 +213,14 @@ fn check_guard_place_exists<'db>(
     // the annotation itself references the name, so merely appearing in a place table says
     // nothing — the name has to be bound or declared somewhere the guard can see
     let db = context.db();
-    let file = context.file();
-    let index = semantic_index(db, db.program_file(file));
+    let file = context.program_file();
+    let index = semantic_index(db, file);
     let root = PlaceExpr::from_symbol_with_members(&guard.name, &[]);
     let resolves = root.is_some_and(|root| {
         index
             .ancestor_scopes(context.scope().file_scope_id(db))
             .any(|(scope_id, _)| {
-                let places = place_table(db, scope_id.to_scope_id(db, db.program_file(file)));
+                let places = place_table(db, scope_id.to_scope_id(db, file));
                 places.place_id(&root).is_some_and(|place_id| {
                     let place = places.place(place_id);
                     place.is_bound() || place.is_declared()

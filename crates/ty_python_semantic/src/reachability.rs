@@ -198,6 +198,7 @@ use std::cell::RefCell;
 use std::ops::ControlFlow;
 
 use crate::types::context_sensitive::case_name_pattern_type;
+use crate::types::creation;
 use crate::types::function::KnownFunction;
 use crate::types::narrow::pattern_subject_type;
 use crate::types::normal_completion::{body_recovered_call_returns, nested_call_returns};
@@ -211,8 +212,8 @@ use crate::{
         CallableType, ComparisonSoundnessPolicy, EnumClassLiteral, KnownInstanceType,
         NarrowingConstraint, SpecialFormType, TruthinessAnalyzer, Type, TypeContext, UnionType,
         definite_match_pattern_type, definite_match_pattern_type_for_subject, equality_truthiness,
-        expand_type, infer_expression_types, infer_narrowing_constraints,
-        infer_same_file_expression_type, mapping_pattern_type, pattern_binding_fallthrough_type,
+        expand_type, infer_expression_types_in, infer_narrowing_constraints,
+        infer_same_file_expression_type_in, mapping_pattern_type, pattern_binding_fallthrough_type,
         sequence_pattern_type_builder, singleton_pattern_type,
     },
 };
@@ -252,29 +253,60 @@ pub(crate) enum PatternSubjectExpansion {
     Expanded,
 }
 
-/// Narrow the subject by preceding match patterns with no guard or an always-true guard.
+/// Narrow the subject by preceding match patterns with no guard or an always-true guard, as the
+/// reading of `env` reads them.
 ///
 /// Caching the subject type narrowed by the patterns before each case lets the next case reuse it
 /// instead of rebuilding it from the union of all preceding patterns, which can repeatedly
 /// distribute the same intersections.
 pub(crate) fn type_narrowed_by_previous_patterns<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     predicate: PatternPredicate<'db>,
     expansion: PatternSubjectExpansion,
 ) -> Type<'db> {
     let Some(previous) = predicate.previous_predicate(db) else {
-        let subject_ty = pattern_subject_type(db, predicate.subject(db));
+        let subject_ty = pattern_subject_type(db, env, predicate.subject(db));
         return match expansion {
             PatternSubjectExpansion::Raw => subject_ty,
-            PatternSubjectExpansion::Expanded => {
-                let env = ProgramEnvironment::from_scope(predicate.scope(db));
-                expand_type(db, &env, subject_ty)
-                    .map(|types| UnionType::from_elements(db, &env, types))
-                    .unwrap_or(subject_ty)
-            }
+            PatternSubjectExpansion::Expanded => expand_type(db, env, subject_ty)
+                .map(|types| UnionType::from_elements(db, env, types))
+                .unwrap_or(subject_ty),
         };
     };
-    type_narrowed_after_pattern(db, *previous, expansion)
+    type_narrowed_after_pattern_in(db, env, *previous, expansion)
+}
+
+/// [`type_narrowed_after_pattern`] as the reading of `env` reads it, see
+/// [`creation::reads_own`]
+fn type_narrowed_after_pattern_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    predicate: PatternPredicate<'db>,
+    expansion: PatternSubjectExpansion,
+) -> Type<'db> {
+    if creation::reads_own(db, env, || creation::pattern_reading(db, predicate)) {
+        creation_type_narrowed_after_pattern(db, predicate, expansion)
+    } else {
+        type_narrowed_after_pattern(db, predicate, expansion)
+    }
+}
+
+/// the environment of the ordinary reading of `predicate`
+fn pattern_env<'db>(db: &'db dyn Db, predicate: PatternPredicate<'db>) -> ProgramEnvironment<'db> {
+    ProgramEnvironment::from_scope(predicate.scope(db))
+}
+
+/// the environment of the creation reading `predicate` is matched in
+fn creation_pattern_env<'db>(
+    db: &'db dyn Db,
+    predicate: PatternPredicate<'db>,
+) -> ProgramEnvironment<'db> {
+    creation::reading_env(
+        db,
+        predicate.scope(db).program(db),
+        creation::pattern_reading(db, predicate),
+    )
 }
 
 /// Return the match subject's type after this case, excluding values matched by its pattern when
@@ -289,8 +321,7 @@ pub(crate) fn type_narrowed_by_previous_patterns<'db>(
     returns(copy),
     cycle_initial = |_, id, _, _| Type::divergent(id),
     cycle_fn = |db: &'db dyn Db, cycle, previous: &Type<'db>, result: Type<'db>, predicate: PatternPredicate<'db>, _| {
-        let env = ProgramEnvironment::from_scope(predicate.scope(db));
-        result.cycle_normalized(db, &env, *previous, cycle)
+        result.cycle_normalized(db, &pattern_env(db, predicate), *previous, cycle)
     },
     heap_size = ruff_memory_usage::heap_size
 )]
@@ -299,15 +330,46 @@ fn type_narrowed_after_pattern<'db>(
     predicate: PatternPredicate<'db>,
     expansion: PatternSubjectExpansion,
 ) -> Type<'db> {
+    type_narrowed_after_pattern_with(db, &pattern_env(db, predicate), predicate, expansion)
+}
+
+/// [`type_narrowed_after_pattern`] in the creation reading `predicate` is matched in
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, id, _, _| Type::divergent(id),
+    cycle_fn = |db: &'db dyn Db, cycle, previous: &Type<'db>, result: Type<'db>, predicate: PatternPredicate<'db>, _| {
+        result.cycle_normalized(db, &creation_pattern_env(db, predicate), *previous, cycle)
+    },
+    heap_size = ruff_memory_usage::heap_size
+)]
+fn creation_type_narrowed_after_pattern<'db>(
+    db: &'db dyn Db,
+    predicate: PatternPredicate<'db>,
+    expansion: PatternSubjectExpansion,
+) -> Type<'db> {
+    type_narrowed_after_pattern_with(
+        db,
+        &creation_pattern_env(db, predicate),
+        predicate,
+        expansion,
+    )
+}
+
+fn type_narrowed_after_pattern_with<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    predicate: PatternPredicate<'db>,
+    expansion: PatternSubjectExpansion,
+) -> Type<'db> {
     let narrowed_by_previous_patterns =
-        type_narrowed_by_previous_patterns(db, predicate, expansion);
+        type_narrowed_by_previous_patterns(db, env, predicate, expansion);
 
     let narrowed_by_pattern =
-        type_narrowed_by_pattern(db, predicate, narrowed_by_previous_patterns);
+        type_narrowed_by_pattern(db, env, predicate, narrowed_by_previous_patterns);
     // If the pattern does not narrow the subject, the guard's truthiness cannot affect the result.
     // Skipping its inference also avoids cycles through the subject or a pattern capture.
     if narrowed_by_pattern == narrowed_by_previous_patterns
-        || !pattern_guard_allows_all_matches(db, predicate)
+        || !pattern_guard_allows_all_matches(db, env, predicate)
     {
         narrowed_by_previous_patterns
     } else {
@@ -316,11 +378,15 @@ fn type_narrowed_after_pattern<'db>(
 }
 
 /// Whether the guard cannot reject a value matched by the pattern.
-fn pattern_guard_allows_all_matches(db: &dyn Db, predicate: PatternPredicate<'_>) -> bool {
+fn pattern_guard_allows_all_matches<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    predicate: PatternPredicate<'db>,
+) -> bool {
     // Condition analysis recovers cycles as ambiguous, so an unresolved guard cannot exclude values.
     predicate
         .guard(db)
-        .is_none_or(|guard| condition_truthiness(db, guard).is_always_true())
+        .is_none_or(|guard| condition_truthiness_in(db, env, guard).is_always_true())
 }
 
 /// Narrow `subject_ty` by a match pattern.
@@ -333,11 +399,11 @@ fn pattern_guard_allows_all_matches(db: &dyn Db, predicate: PatternPredicate<'_>
 /// subject type changes, introducing fresh recursive markers on every iteration.
 fn type_narrowed_by_pattern<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     predicate: PatternPredicate<'db>,
     subject_ty: Type<'db>,
 ) -> Type<'db> {
-    let env = ProgramEnvironment::from_file(predicate.program_file(db));
-    pattern_binding_fallthrough_type(db, &env, predicate.kind(db), subject_ty)
+    pattern_binding_fallthrough_type(db, env, predicate.kind(db), subject_ty)
 }
 
 /// Return the enum class and canonical member names represented by an enum-literal subject type.
@@ -485,7 +551,7 @@ fn analyze_enum_literal_union_pattern_predicate<'db>(
     while let Some(previous) = previous_predicate.previous_predicate(db) {
         previous_predicate = *previous;
 
-        if !pattern_guard_allows_all_matches(db, previous_predicate) {
+        if !pattern_guard_allows_all_matches(db, env, previous_predicate) {
             continue;
         }
 
@@ -521,6 +587,20 @@ fn analyze_enum_literal_union_pattern_predicate<'db>(
     }
 }
 
+/// Analyze a pattern predicate to determine its static truthiness, as the reading of `env` reads
+/// it, see [`creation::reads_own`].
+pub(crate) fn analyze_pattern_predicate_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    predicate: PatternPredicate<'db>,
+) -> Truthiness {
+    if creation::reads_own(db, env, || creation::pattern_reading(db, predicate)) {
+        creation_analyze_pattern_predicate(db, predicate)
+    } else {
+        analyze_pattern_predicate(db, predicate)
+    }
+}
+
 /// Analyze a pattern predicate to determine its static truthiness.
 ///
 /// This is a Salsa tracked function to enable memoization. Without memoization, for a match
@@ -536,17 +616,37 @@ pub(crate) fn analyze_pattern_predicate<'db>(
     db: &'db dyn Db,
     predicate: PatternPredicate<'db>,
 ) -> Truthiness {
-    let env = ProgramEnvironment::from_scope(predicate.scope(db));
-    let subject_ty = pattern_subject_type(db, predicate.subject(db));
+    analyze_pattern_predicate_with(db, &pattern_env(db, predicate), predicate)
+}
+
+/// [`analyze_pattern_predicate`] in the creation reading `predicate` is matched in
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _| Truthiness::Ambiguous,
+    heap_size = get_size2::GetSize::get_heap_size
+)]
+fn creation_analyze_pattern_predicate<'db>(
+    db: &'db dyn Db,
+    predicate: PatternPredicate<'db>,
+) -> Truthiness {
+    analyze_pattern_predicate_with(db, &creation_pattern_env(db, predicate), predicate)
+}
+
+fn analyze_pattern_predicate_with<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    predicate: PatternPredicate<'db>,
+) -> Truthiness {
+    let subject_ty = pattern_subject_type(db, env, predicate.subject(db));
 
     if let Some(truthiness) =
-        analyze_enum_literal_union_pattern_predicate(db, &env, predicate, subject_ty)
+        analyze_enum_literal_union_pattern_predicate(db, env, predicate, subject_ty)
     {
         return truthiness;
     }
 
     let narrowed_subject_ty =
-        type_narrowed_by_previous_patterns(db, predicate, PatternSubjectExpansion::Expanded);
+        type_narrowed_by_previous_patterns(db, env, predicate, PatternSubjectExpansion::Expanded);
 
     // Consider a case where we match on a subject type of `Self` with an upper bound of `Answer`,
     // where `Answer` is a {YES, NO} enum. After a previous pattern matching on `NO`, the narrowed
@@ -560,9 +660,9 @@ pub(crate) fn analyze_pattern_predicate<'db>(
     // This check concerns the pattern itself. The cached type after the case also accounts for
     // its guard and may therefore retain values matched by the pattern.
     let next_narrowed_subject_ty = if predicate.guard(db).is_none() {
-        type_narrowed_after_pattern(db, predicate, PatternSubjectExpansion::Expanded)
+        type_narrowed_after_pattern_in(db, env, predicate, PatternSubjectExpansion::Expanded)
     } else {
-        type_narrowed_by_pattern(db, predicate, narrowed_subject_ty)
+        type_narrowed_by_pattern(db, env, predicate, narrowed_subject_ty)
     };
     if !narrowed_subject_ty.is_never() && next_narrowed_subject_ty.is_never() {
         return Truthiness::AlwaysTrue;
@@ -570,7 +670,7 @@ pub(crate) fn analyze_pattern_predicate<'db>(
 
     let truthiness = analyze_single_pattern_predicate_kind(
         db,
-        &env,
+        env,
         predicate.kind(db),
         narrowed_subject_ty,
         None,
@@ -1417,6 +1517,7 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
                     let checkpoint_position =
                         index ^ (index / NARROWING_EVALUATION_CHECKPOINT_INTERVAL);
                     if (id != root || use_root_checkpoint)
+                        && !creation::is_statement_reading(db, self.env)
                         && (checkpoint_position + 1)
                             .is_multiple_of(NARROWING_EVALUATION_CHECKPOINT_INTERVAL)
                         && (self
@@ -1659,7 +1760,8 @@ fn analyze_single_pattern_predicate_kind<'db>(
             }
         }
         PatternPredicateKind::Value(value) => {
-            let value_ty = infer_same_file_expression_type(db, *value, TypeContext::default());
+            let value_ty =
+                infer_same_file_expression_type_in(db, env, *value, TypeContext::default());
 
             equality_truthiness(
                 db,
@@ -1743,16 +1845,18 @@ fn analyze_single_pattern_predicate_kind<'db>(
                 (Truthiness::AlwaysTrue, Truthiness::AlwaysTrue) => Truthiness::AlwaysTrue,
             }),
         PatternPredicateKind::Class(kind) => {
-            let class_ty =
-                match infer_same_file_expression_type(db, kind.class, TypeContext::default()) {
-                    Type::ClassLiteral(class) => {
-                        Type::instance(db, env, class.top_materialization(db))
-                    }
-                    Type::SpecialForm(SpecialFormType::CollectionsAbcCallable) => {
-                        Type::Callable(CallableType::top(db))
-                    }
-                    _ => return Truthiness::Ambiguous,
-                };
+            let class_ty = match infer_same_file_expression_type_in(
+                db,
+                env,
+                kind.class,
+                TypeContext::default(),
+            ) {
+                Type::ClassLiteral(class) => Type::instance(db, env, class.top_materialization(db)),
+                Type::SpecialForm(SpecialFormType::CollectionsAbcCallable) => {
+                    Type::Callable(CallableType::top(db))
+                }
+                _ => return Truthiness::Ambiguous,
+            };
             let definitely_matched = precomputed_definite_match_ty.unwrap_or_else(|| {
                 definite_match_pattern_type_for_subject(db, env, predicate_kind, subject_ty)
             });
@@ -1852,10 +1956,62 @@ pub(crate) fn analyze_non_terminal_call<'db>(
     db: &'db dyn Db,
     call: CallableAndCallExpr<'db>,
 ) -> Truthiness {
+    let env = ProgramEnvironment::from_scope(call.callable(db).scope(db));
+    analyze_non_terminal_call_with(db, &env, call)
+}
+
+/// [`analyze_non_terminal_call`] in the creation reading `call` is made in
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _| Truthiness::AlwaysTrue,
+    cycle_fn = |_, cycle: &salsa::Cycle, previous: &Truthiness, result: Truthiness, _| {
+        // A call can determine whether its own target is reachable, as with `sys.exit()` before
+        // `import sys` in a loop. Expression inference can lose its previous result when it stops
+        // being a cycle head, so widen the predicate itself to ensure convergence. Delay widening
+        // to allow the optimistic initial value to resolve to a terminal call.
+        if cycle.iteration() > crate::TAINTED_CYCLES {
+            previous.or(result)
+        } else {
+            result
+        }
+    },
+    heap_size = get_size2::GetSize::get_heap_size
+)]
+fn creation_analyze_non_terminal_call<'db>(
+    db: &'db dyn Db,
+    call: CallableAndCallExpr<'db>,
+) -> Truthiness {
+    let env = creation::reading_env(
+        db,
+        call.callable(db).program(db),
+        creation::expression_reading(db, call.call_expr(db)),
+    );
+    analyze_non_terminal_call_with(db, &env, call)
+}
+
+/// [`analyze_non_terminal_call`] as the reading of `env` reads it, see [`creation::reads_own`]
+fn analyze_non_terminal_call_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    call: CallableAndCallExpr<'db>,
+) -> Truthiness {
+    if creation::reads_own(db, env, || {
+        creation::expression_reading(db, call.call_expr(db))
+    }) {
+        creation_analyze_non_terminal_call(db, call)
+    } else {
+        analyze_non_terminal_call(db, call)
+    }
+}
+
+fn analyze_non_terminal_call_with<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    call: CallableAndCallExpr<'db>,
+) -> Truthiness {
     let callable = call.callable(db);
-    let env = ProgramEnvironment::from_scope(callable.scope(db));
     if call.is_nested(db) {
-        return nested_call_returns(db, &env, call);
+        return nested_call_returns(db, env, call);
     }
     // We first infer just the type of the callable. In the most likely case that the function is
     // not marked with `NoReturn`, or that it always returns `NoReturn`, doing so allows us to avoid
@@ -1863,11 +2019,11 @@ pub(crate) fn analyze_non_terminal_call<'db>(
     // inferring argument types to possibly run the overload selection algorithm). Avoiding this on
     // the happy path is important because these constraints can be very large in number, since we
     // add them on all statement-level function calls.
-    let ty = infer_same_file_expression_type(db, callable, TypeContext::default());
+    let ty = infer_same_file_expression_type_in(db, env, callable, TypeContext::default());
 
-    is_non_terminal_call(db, &env, ty, call.is_await(db), || {
+    is_non_terminal_call(db, env, ty, call.is_await(db), || {
         let call_expr = call.call_expr(db);
-        let inference = infer_expression_types(db, call_expr, TypeContext::default());
+        let inference = infer_expression_types_in(db, env, call_expr, TypeContext::default());
         let call_node = call_expr.node_ref(db);
         // basedpython: a type variable the call left unsolved is solved to `Never`, which says
         // that the call's result cannot be described — not that the call does not return
@@ -1953,12 +2109,59 @@ pub(crate) fn is_non_terminal_call<'db>(
     }
 }
 
-fn analyze_non_empty_iterable(db: &dyn Db, iterable: Expression) -> Truthiness {
-    match infer_same_file_expression_type(db, iterable, TypeContext::default()) {
+fn analyze_non_empty_iterable<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    iterable: Expression<'db>,
+) -> Truthiness {
+    match infer_same_file_expression_type_in(db, env, iterable, TypeContext::default()) {
         Type::KnownInstance(KnownInstanceType::Range { is_non_empty }) => {
             Truthiness::from(is_non_empty)
         }
         _ => Truthiness::Ambiguous,
+    }
+}
+
+/// the environment of the ordinary reading of the region `expression` is in
+fn expression_env<'db>(db: &'db dyn Db, expression: Expression<'db>) -> ProgramEnvironment<'db> {
+    ProgramEnvironment::from_scope(expression.scope(db))
+}
+
+/// the environment of the creation reading the region `expression` is in is read in
+fn creation_expression_env<'db>(
+    db: &'db dyn Db,
+    expression: Expression<'db>,
+) -> ProgramEnvironment<'db> {
+    creation::reading_env(
+        db,
+        expression.program(db),
+        creation::expression_reading(db, expression),
+    )
+}
+
+/// whether the reading of `env` reads `expression` in the creation reading of its region, see
+/// [`creation::reads_own`]
+fn reads_own_expression<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    expression: Expression<'db>,
+) -> bool {
+    creation::reads_own(db, env, || creation::expression_reading(db, expression))
+}
+
+/// whether the context manager `expression` may suppress an exception, as the reading of `env`
+/// reads it
+fn context_manager_suppresses_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    expression: Expression<'db>,
+    evaluation_mode: EvaluationMode,
+) -> bool {
+    match (reads_own_expression(db, env, expression), evaluation_mode) {
+        (false, EvaluationMode::Sync) => sync_context_manager_suppresses(db, expression),
+        (false, EvaluationMode::Async) => async_context_manager_suppresses(db, expression),
+        (true, EvaluationMode::Sync) => creation_sync_context_manager_suppresses(db, expression),
+        (true, EvaluationMode::Async) => creation_async_context_manager_suppresses(db, expression),
     }
 }
 
@@ -1971,7 +2174,8 @@ fn analyze_non_empty_iterable(db: &dyn Db, iterable: Expression) -> Truthiness {
     heap_size = get_size2::GetSize::get_heap_size
 )]
 fn sync_context_manager_suppresses<'db>(db: &'db dyn Db, expression: Expression<'db>) -> bool {
-    context_manager_suppresses(db, expression, EvaluationMode::Sync)
+    let env = expression_env(db, expression);
+    context_manager_suppresses(db, &env, expression, EvaluationMode::Sync)
 }
 
 #[salsa::tracked(
@@ -1980,20 +2184,72 @@ fn sync_context_manager_suppresses<'db>(db: &'db dyn Db, expression: Expression<
     heap_size = get_size2::GetSize::get_heap_size
 )]
 fn async_context_manager_suppresses<'db>(db: &'db dyn Db, expression: Expression<'db>) -> bool {
-    context_manager_suppresses(db, expression, EvaluationMode::Async)
+    let env = expression_env(db, expression);
+    context_manager_suppresses(db, &env, expression, EvaluationMode::Async)
+}
+
+/// [`sync_context_manager_suppresses`] in the creation reading of the region `expression` is in
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _| false,
+    heap_size = get_size2::GetSize::get_heap_size
+)]
+fn creation_sync_context_manager_suppresses<'db>(
+    db: &'db dyn Db,
+    expression: Expression<'db>,
+) -> bool {
+    let env = creation_expression_env(db, expression);
+    context_manager_suppresses(db, &env, expression, EvaluationMode::Sync)
+}
+
+/// [`async_context_manager_suppresses`] in the creation reading of the region `expression` is in
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _| false,
+    heap_size = get_size2::GetSize::get_heap_size
+)]
+fn creation_async_context_manager_suppresses<'db>(
+    db: &'db dyn Db,
+    expression: Expression<'db>,
+) -> bool {
+    let env = creation_expression_env(db, expression);
+    context_manager_suppresses(db, &env, expression, EvaluationMode::Async)
 }
 
 fn context_manager_suppresses<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     expression: Expression<'db>,
     evaluation_mode: EvaluationMode,
 ) -> bool {
-    let env = ProgramEnvironment::from_scope(expression.scope(db));
-    infer_same_file_expression_type(db, expression, TypeContext::default()).can_suppress_exceptions(
-        db,
-        &env,
-        evaluation_mode,
-    )
+    infer_same_file_expression_type_in(db, env, expression, TypeContext::default())
+        .can_suppress_exceptions(db, env, evaluation_mode)
+}
+
+/// the truthiness of the result object of `expression`, as the reading of `env` reads it
+fn value_truthiness_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    expression: Expression<'db>,
+) -> Truthiness {
+    if reads_own_expression(db, env, expression) {
+        creation_value_truthiness(db, expression)
+    } else {
+        value_truthiness(db, expression)
+    }
+}
+
+/// the truthiness of the condition `expression`, as the reading of `env` reads it
+fn condition_truthiness_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    expression: Expression<'db>,
+) -> Truthiness {
+    if reads_own_expression(db, env, expression) {
+        creation_condition_truthiness(db, expression)
+    } else {
+        condition_truthiness(db, expression)
+    }
 }
 
 /// Test an expression's result object, accounting for operands that cannot complete.
@@ -2006,7 +2262,8 @@ fn context_manager_suppresses<'db>(
     heap_size = get_size2::GetSize::get_heap_size
 )]
 fn value_truthiness<'db>(db: &'db dyn Db, expression: Expression<'db>) -> Truthiness {
-    expression_truthiness(db, expression, ExpressionContext::Value)
+    let env = expression_env(db, expression);
+    expression_truthiness(db, &env, expression, ExpressionContext::Value)
 }
 
 /// Follow short-circuit conditions without testing their result objects again.
@@ -2017,7 +2274,32 @@ fn value_truthiness<'db>(db: &'db dyn Db, expression: Expression<'db>) -> Truthi
     heap_size = get_size2::GetSize::get_heap_size
 )]
 fn condition_truthiness<'db>(db: &'db dyn Db, expression: Expression<'db>) -> Truthiness {
-    expression_truthiness(db, expression, ExpressionContext::Condition)
+    let env = expression_env(db, expression);
+    expression_truthiness(db, &env, expression, ExpressionContext::Condition)
+}
+
+/// [`value_truthiness`] in the creation reading of the region `expression` is in
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _| Truthiness::Ambiguous,
+    cycle_fn = |_, cycle: &salsa::Cycle, previous: &Truthiness, result: Truthiness, _| widen_truthiness(cycle, *previous, result),
+    heap_size = get_size2::GetSize::get_heap_size
+)]
+fn creation_value_truthiness<'db>(db: &'db dyn Db, expression: Expression<'db>) -> Truthiness {
+    let env = creation_expression_env(db, expression);
+    expression_truthiness(db, &env, expression, ExpressionContext::Value)
+}
+
+/// [`condition_truthiness`] in the creation reading of the region `expression` is in
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _| Truthiness::Ambiguous,
+    cycle_fn = |_, cycle: &salsa::Cycle, previous: &Truthiness, result: Truthiness, _| widen_truthiness(cycle, *previous, result),
+    heap_size = get_size2::GetSize::get_heap_size
+)]
+fn creation_condition_truthiness<'db>(db: &'db dyn Db, expression: Expression<'db>) -> Truthiness {
+    let env = creation_expression_env(db, expression);
+    expression_truthiness(db, &env, expression, ExpressionContext::Condition)
 }
 
 fn widen_truthiness(cycle: &salsa::Cycle, previous: Truthiness, result: Truthiness) -> Truthiness {
@@ -2036,16 +2318,16 @@ fn widen_truthiness(cycle: &salsa::Cycle, previous: Truthiness, result: Truthine
 /// boolean outcome. The calling query caches that distinction and widens it during inference cycles.
 fn expression_truthiness<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     expression: Expression<'db>,
     context: ExpressionContext,
 ) -> Truthiness {
-    let env = ProgramEnvironment::from_scope(expression.scope(db));
     let module = parsed_module(db, expression.python_file(db)).load(db);
-    let inference = infer_expression_types(db, expression, TypeContext::default());
+    let inference = infer_expression_types_in(db, env, expression, TypeContext::default());
     let node = expression.node_ref(db).node(&module);
     TruthinessAnalyzer::new(
         db,
-        &env,
+        env,
         |node| inference.expression_type(node),
         |node| inference.comparison_truthiness(node),
     )
@@ -2088,7 +2370,7 @@ impl<'db> PredicateReading<'db> for TypeReading<'_, 'db> {
     }
 
     fn statement_call(&mut self, call: CallableAndCallExpr<'db>) -> Truthiness {
-        analyze_non_terminal_call(self.db, call)
+        analyze_non_terminal_call_in(self.db, self.env, call)
     }
 
     fn continuation(
@@ -2235,7 +2517,7 @@ fn analyze_predicate<'db>(
             let Some(env) = reading.types() else {
                 return analyze_literal_condition(db, test_expr).negate_if(!predicate.is_positive);
             };
-            let inference = infer_expression_types(db, test_expr, TypeContext::default());
+            let inference = infer_expression_types_in(db, env, test_expr, TypeContext::default());
             let ty = inference.expression_type(test_expr.node_ref(db));
             if ty.is_equivalent_to(db, env, Type::Never) {
                 Truthiness::Uninhabited
@@ -2247,12 +2529,12 @@ fn analyze_predicate<'db>(
             expression: test_expr,
             truthiness_from_type: false,
         } => match reading.types() {
-            Some(_) => value_truthiness(db, test_expr),
+            Some(env) => value_truthiness_in(db, env, test_expr),
             None => analyze_literal_condition(db, test_expr),
         }
         .negate_if(!predicate.is_positive),
         PredicateNode::Condition(test_expr) => match reading.types() {
-            Some(_) => condition_truthiness(db, test_expr),
+            Some(env) => condition_truthiness_in(db, env, test_expr),
             None => analyze_literal_condition(db, test_expr),
         }
         .negate_if(!predicate.is_positive),
@@ -2260,15 +2542,16 @@ fn analyze_predicate<'db>(
             expression,
             is_async,
         } => {
-            if reading.types().is_none() {
+            let Some(env) = reading.types() else {
                 return Truthiness::Ambiguous;
-            }
-            Truthiness::from(if is_async {
-                async_context_manager_suppresses(db, expression)
+            };
+            let mode = if is_async {
+                EvaluationMode::Async
             } else {
-                sync_context_manager_suppresses(db, expression)
-            })
-            .negate_if(!predicate.is_positive)
+                EvaluationMode::Sync
+            };
+            Truthiness::from(context_manager_suppresses_in(db, env, expression, mode))
+                .negate_if(!predicate.is_positive)
         }
         PredicateNode::FinallyNormalPathImpossible {
             scope,
@@ -2292,10 +2575,10 @@ fn analyze_predicate<'db>(
         // constraint, so its truth value is the fact that the call returned
         PredicateNode::AssertsCall(_) => Truthiness::AlwaysTrue.negate_if(!predicate.is_positive),
         PredicateNode::Pattern(inner) => {
-            if reading.types().is_none() {
+            let Some(env) = reading.types() else {
                 return Truthiness::Ambiguous;
-            }
-            analyze_pattern_predicate(db, inner)
+            };
+            analyze_pattern_predicate_in(db, env, inner)
         }
         PredicateNode::OrPatternAlternative(_) => Truthiness::Ambiguous,
         // basedpython: the capture a bare `case A:` would bind exists only where
@@ -2308,16 +2591,16 @@ fn analyze_predicate<'db>(
                 .negate_if(!predicate.is_positive)
         }
         PredicateNode::SubjectElementPattern(subject_element) => {
-            if reading.types().is_none() {
+            let Some(env) = reading.types() else {
                 return Truthiness::Ambiguous;
-            }
-            analyze_pattern_predicate(db, subject_element.pattern)
+            };
+            analyze_pattern_predicate_in(db, env, subject_element.pattern)
         }
         PredicateNode::IsNonEmptyIterable(iterable) => {
-            if reading.types().is_none() {
+            let Some(env) = reading.types() else {
                 return Truthiness::Ambiguous;
-            }
-            analyze_non_empty_iterable(db, iterable).negate_if(!predicate.is_positive)
+            };
+            analyze_non_empty_iterable(db, env, iterable).negate_if(!predicate.is_positive)
         }
         PredicateNode::StarImportPlaceholder(star_import) => {
             let Some(env) = reading.types() else {
@@ -2427,7 +2710,12 @@ fn analyze_condition_expression(
 /// types would decide those the same way
 fn analyze_literal_condition(db: &dyn Db, condition: Expression<'_>) -> Truthiness {
     let module = parsed_module(db, condition.python_file(db)).load(db);
-    analyze_condition_expression(condition.node_ref(db).node(&module), &|leaf| {
+    literal_condition_truthiness(condition.node_ref(db).node(&module))
+}
+
+/// [`analyze_literal_condition`] of the condition `condition`
+pub(crate) fn literal_condition_truthiness(condition: &ast::Expr) -> Truthiness {
+    analyze_condition_expression(condition, &|leaf| {
         Some(match leaf {
             ast::Expr::BooleanLiteral(literal) => Truthiness::from(literal.value),
             ast::Expr::NoneLiteral(_) => Truthiness::AlwaysFalse,
@@ -2541,6 +2829,7 @@ impl<'db> ReachabilityEvaluationCache<'db> {
     fn evaluate(
         &self,
         db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
         constraints: &ReachabilityConstraints,
         predicates: &IndexSlice<ScopedPredicateId, Predicate<'db>>,
         id: ScopedReachabilityConstraintId,
@@ -2562,7 +2851,8 @@ impl<'db> ReachabilityEvaluationCache<'db> {
                 return result;
             }
 
-            let result = evaluate_reachability_constraint(db, scope, id);
+            let result =
+                evaluate_reachability_constraint_in(db, env, scope, constraints, predicates, id);
             self.other_entries.borrow_mut().insert(key, result);
             return result;
         }
@@ -2572,7 +2862,14 @@ impl<'db> ReachabilityEvaluationCache<'db> {
             return result;
         }
 
-        let result = evaluate_reachability_constraint(db, self.primary_scope, id);
+        let result = evaluate_reachability_constraint_in(
+            db,
+            env,
+            self.primary_scope,
+            constraints,
+            predicates,
+            id,
+        );
         let mut entries = self.primary_entries.borrow_mut();
         if entries.len() <= index {
             entries.resize(index + 1, None);
@@ -2582,18 +2879,110 @@ impl<'db> ReachabilityEvaluationCache<'db> {
     }
 }
 
-/// Evaluates a reachability constraint, optionally using an inference-local cache.
+/// Evaluates a reachability constraint as the reading of `env` reads it, optionally using an
+/// inference-local cache.
 pub(crate) fn evaluate_reachability_with_cache<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     cache: Option<&ReachabilityEvaluationCache<'db>>,
     constraints: &ReachabilityConstraints,
     predicates: &IndexSlice<ScopedPredicateId, Predicate<'db>>,
     id: ScopedReachabilityConstraintId,
 ) -> Truthiness {
     if let Some(cache) = cache {
-        cache.evaluate(db, constraints, predicates, id)
+        cache.evaluate(db, env, constraints, predicates, id)
+    } else if creation::is_statement_reading(db, env) {
+        evaluate_in_statement_reading(db, env, constraints, predicates, id)
     } else {
         constraints.evaluate(db, predicates, id)
+    }
+}
+
+/// [`evaluate_reachability_constraint`] as the reading of `env` reads it
+fn evaluate_reachability_constraint_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    scope: ScopeId<'db>,
+    constraints: &ReachabilityConstraints,
+    predicates: &IndexSlice<ScopedPredicateId, Predicate<'db>>,
+    id: ScopedReachabilityConstraintId,
+) -> Truthiness {
+    if creation::is_statement_reading(db, env) {
+        evaluate_in_statement_reading(db, env, constraints, predicates, id)
+    } else {
+        evaluate_reachability_constraint(db, scope, id)
+    }
+}
+
+/// walks `constraints` from `id`, deciding each predicate as the creation reading of a
+/// statement, `env`, reads it
+///
+/// what the ordinary queries of a scope cache, its checkpoints and the continuations of its
+/// `finally` suites, is what the scope's own reading answers, which can't stand in for what a
+/// statement reading reads there, so this walks the whole diagram, caching only within the walk
+fn evaluate_in_statement_reading<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    constraints: &ReachabilityConstraints,
+    predicates: &IndexSlice<ScopedPredicateId, Predicate<'db>>,
+    id: ScopedReachabilityConstraintId,
+) -> Truthiness {
+    let mut reading = StatementReading {
+        db,
+        env,
+        continuations: FxHashMap::default(),
+    };
+    reading.walk(constraints, predicates, id)
+}
+
+/// the reading of a diagram by the creation reading of a statement (see
+/// [`evaluate_in_statement_reading`])
+struct StatementReading<'a, 'db> {
+    db: &'db dyn Db,
+    env: &'a ProgramEnvironment<'db>,
+    continuations: FxHashMap<(ScopeId<'db>, ScopedReachabilityConstraintId), Truthiness>,
+}
+
+impl<'db> StatementReading<'_, 'db> {
+    fn walk(
+        &mut self,
+        constraints: &ReachabilityConstraints,
+        predicates: &IndexSlice<ScopedPredicateId, Predicate<'db>>,
+        id: ScopedReachabilityConstraintId,
+    ) -> Truthiness {
+        let db = self.db;
+        walk_decision_diagram(constraints, id, |_, atom, _| {
+            ControlFlow::Continue(analyze_predicate(db, self, &predicates[atom]))
+        })
+    }
+}
+
+impl<'db> PredicateReading<'db> for StatementReading<'_, 'db> {
+    fn types(&self) -> Option<&ProgramEnvironment<'db>> {
+        Some(self.env)
+    }
+
+    fn statement_call(&mut self, call: CallableAndCallExpr<'db>) -> Truthiness {
+        analyze_non_terminal_call_in(self.db, self.env, call)
+    }
+
+    fn continuation(
+        &mut self,
+        scope: ScopeId<'db>,
+        continuation: ScopedReachabilityConstraintId,
+    ) -> Truthiness {
+        if let Some(reachability) = self.continuations.get(&(scope, continuation)) {
+            return *reachability;
+        }
+        let use_def = use_def_map(self.db, scope);
+        let reachability = self.walk(
+            use_def.reachability_constraints(),
+            use_def.predicates(),
+            continuation,
+        );
+        self.continuations
+            .insert((scope, continuation), reachability);
+        reachability
     }
 }
 

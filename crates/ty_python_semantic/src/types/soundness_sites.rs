@@ -310,7 +310,7 @@ impl<'a, 'db, 'ast> Soundness<'a, 'db, 'ast> {
     ) -> Option<SiteCheck> {
         let db = self.db();
         let file = self.model.file();
-        let program_file = db.program_file(file);
+        let program_file = self.env().program_file_of(db, file);
         if plan.spelling().hidden_read(db, site).is_some() {
             return None;
         }
@@ -342,7 +342,10 @@ impl<'a, 'db, 'ast> Soundness<'a, 'db, 'ast> {
     /// whether `expr` runs only once a function or a lambda holding it is called, rather than
     /// as the module or a class body reaches it
     fn runs_later(&self, expr: &Expr) -> bool {
-        let index = semantic_index(self.db(), self.db().program_file(self.model.file()));
+        let index = semantic_index(
+            self.db(),
+            self.env().program_file_of(self.db(), self.model.file()),
+        );
         index.try_expression_scope_id(expr).is_some_and(|scope| {
             index
                 .ancestor_scopes(scope)

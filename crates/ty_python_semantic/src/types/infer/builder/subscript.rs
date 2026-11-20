@@ -102,7 +102,7 @@ fn add_typevar_definition<'db>(
         return;
     };
     let file = definition.file(db);
-    let module = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let module = parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
     let range = definition.focus_range(db, &module).range();
     diagnostic.annotate(
         Annotation::secondary(Span::from(file).with_range(range))

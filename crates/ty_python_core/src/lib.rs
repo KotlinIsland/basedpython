@@ -77,7 +77,9 @@ pub use db::TestProgramDb;
 pub mod program;
 pub mod program_file;
 pub use assumptions::{Assumptions, ClassName, Observation, Observed};
-pub use program::Program;
+pub use program::{
+    CreationReading, Program, ReadingGuard, assert_outside_creation_reading, chosen_program,
+};
 pub use program_file::ProgramFile;
 
 /// Returns the semantic index for `file`.

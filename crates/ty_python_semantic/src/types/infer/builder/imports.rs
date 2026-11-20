@@ -26,11 +26,12 @@ use crate::{
             hint_if_stdlib_submodule_exists_on_other_versions,
         },
         infer::TypeInferenceBuilder,
-        infer_definition_types, static_resource, underscore_names,
+        static_resource, underscore_names,
         visibility::private_symbols,
     },
 };
 use ruff_python_ast::name::Name;
+use ty_python_core::ProgramFile;
 use ty_python_core::definition::Definition;
 
 impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
@@ -427,10 +428,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         self.report_unusable_resource_keys(alias, &rendered.unusable_keys);
 
-        let ty = explicit_global_symbol(db, db.program_file(module), &rendered.root)
-            .place
-            .ignore_possibly_undefined()
-            .unwrap_or_else(Type::unknown);
+        let ty = explicit_global_symbol(
+            db,
+            ProgramFile::new(db, module, self.program_environment().program(db)),
+            &rendered.root,
+        )
+        .place
+        .ignore_possibly_undefined()
+        .unwrap_or_else(Type::unknown);
 
         self.add_binding(alias.into(), definition).insert(self, ty);
     }
@@ -518,6 +523,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         })
                         && evaluate_reachability_with_cache(
                             db,
+                            self.program_environment(),
                             Some(self.reachability_cache()),
                             use_def.reachability_constraints(),
                             use_def.predicates(),
@@ -529,7 +535,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                 }
 
-                let inferred = infer_definition_types(self.db(), *definition);
+                let inferred = self.definition_inference(*definition);
                 // Check non-star imports for missing direct dependencies.
                 if definition.kind(db).as_star_import().is_none() {
                     // Cycle recovery can omit bindings; the fallback below checks the parent module.
@@ -672,7 +678,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn check_dependency_declaration(&self, range: TextRange, module_name: &ModuleName) {
         // what both checks guard against is an import failing when it runs, and an import in a
         // stub or under `TYPE_CHECKING` never runs
-        if self.in_stub() || self.is_in_type_checking_block(self.scope(), range) {
+        if self.context.in_creation_reading()
+            || self.in_stub()
+            || self.is_in_type_checking_block(self.scope(), range)
+        {
             return;
         }
 
@@ -682,7 +691,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             db,
             ImportingFile::File(
                 self.file(),
-                db.program_file(self.file()).resolver_environment(db),
+                crate::types::context::chosen_resolver_environment(db, self.file()),
             ),
             module_name,
         ) else {
@@ -753,6 +762,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// Warn when a framework that needs an external PEP 561 stubs package
     /// resolves from its untyped runtime package instead of the stubs.
     fn check_framework_stubs(&self, range: TextRange, module_name: &ModuleName) {
+        if self.context.in_creation_reading() {
+            return;
+        }
         let db = self.db();
 
         let Some(framework) = EXTERNALLY_STUBBED_FRAMEWORKS
@@ -769,7 +781,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             db,
             ImportingFile::File(
                 self.file(),
-                db.program_file(self.file()).resolver_environment(db),
+                crate::types::context::chosen_resolver_environment(db, self.file()),
             ),
             &package_name,
         ) else {

@@ -711,7 +711,7 @@ impl<'db> SemanticModel<'db> {
         // the cheapest question first, because a caller may ask this of every attribute
         // it sees: a file with no extensions in scope — every python file, for one —
         // can answer without inferring or looking anything up
-        if crate::types::extensions::applicable_extensions(db, file).is_empty() {
+        if crate::types::extensions::applicable_extensions(db, self.file).is_empty() {
             return false;
         }
         let env = self.program_environment();
@@ -973,7 +973,7 @@ impl<'db> SemanticModel<'db> {
     fn call_may_convert(&self, call: &ast::ExprCall, callable_ty: Type<'db>) -> bool {
         let env = &self.program_environment();
         let db = self.db;
-        if !crate::types::conformance::visible_conformances(db, self.file.file(db)).is_empty() {
+        if !crate::types::conformance::visible_conformances(db, self.file).is_empty() {
             return true;
         }
         for argument in call.arguments.iter_source_order() {
@@ -1134,7 +1134,7 @@ impl<'db> SemanticModel<'db> {
         if function.is_async || file_scope.is_generator_function(index) {
             return None;
         }
-        crate::types::conversions::function_declared_return_type(db, self.file.file(db), function)
+        crate::types::conversions::function_declared_return_type(db, self.file, function)
     }
 
     /// basedpython: whether subscripting `value` is a runtime `__getitem__`
@@ -1430,7 +1430,7 @@ impl<'db> SemanticModel<'db> {
         match expr {
             ast::Expr::Name(name) => crate::place::global_symbol(
                 self.db,
-                self.db.program_file(self.file()),
+                env.program_file_of(self.db, self.file()),
                 name.id.as_str(),
             )
             .place

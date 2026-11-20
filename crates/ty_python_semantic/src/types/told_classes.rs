@@ -33,6 +33,7 @@ use crate::types::tuple::TupleSpec;
 use crate::types::typevar::BoundTypeVarInstance;
 use crate::types::{KnownClass, Type};
 use ty_module_resolver::{KnownModule, file_to_module, resolve_module_confident};
+use ty_python_core::ProgramFile;
 
 /// what the runtime is told, a row of python data by the path that names what it describes
 pub(crate) type ToldClasses = Arc<BTreeMap<String, String>>;
@@ -203,7 +204,7 @@ impl<'a, 'db> Reading<'a, 'db> {
 /// the rows of `class` and of every class of a stub its own rows read
 #[salsa::tracked]
 fn rows_of_class<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> ToldClasses {
-    let env = ProgramEnvironment::from_file(db.program_file(class.file(db)));
+    let env = ProgramEnvironment::from_file(class.program_file(db));
     let mut writing = Writing {
         db,
         env: &env,
@@ -244,7 +245,7 @@ fn constructors_of_class<'db>(
     if !class.file(db).source_type(db).is_stub() {
         return None;
     }
-    let env = ProgramEnvironment::from_file(db.program_file(class.file(db)));
+    let env = ProgramEnvironment::from_file(class.program_file(db));
     let literal = ClassLiteral::Static(class);
     let mut writing = Writing {
         db,
@@ -268,8 +269,7 @@ fn constructors_of_class<'db>(
 /// the names of the members of a protocol `typing` or `collections.abc` declares, which is what a
 /// test can name: a stub says of each class what each of those is
 #[salsa::tracked(returns(ref))]
-fn member_names_a_test_can_ask_about(db: &dyn Db, file: ruff_db::files::File) -> Vec<String> {
-    let file = db.program_file(file);
+fn member_names_a_test_can_ask_about<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Vec<String> {
     let env = ProgramEnvironment::from_file(file);
     let mut names = std::collections::BTreeSet::new();
     for module in [KnownModule::Typing, KnownModule::CollectionsAbcInternal] {
@@ -279,7 +279,7 @@ fn member_names_a_test_can_ask_about(db: &dyn Db, file: ruff_db::files::File) ->
         else {
             continue;
         };
-        let found = db.program_file(found);
+        let found = env.program_file_of(db, found);
         for exported in dunder_all_names(db, found).into_iter().flatten() {
             let Place::Defined(defined) = global_symbol(db, found, exported.as_str()).place else {
                 continue;
@@ -409,7 +409,8 @@ impl<'db> Writing<'_, 'db> {
     ) -> String {
         let (db, env) = (self.db, self.env);
         let mut members = Vec::new();
-        let mut names = member_names_a_test_can_ask_about(db, class.file(db)).clone();
+        let mut names =
+            member_names_a_test_can_ask_about(db, env.program_file_of(db, class.file(db))).clone();
         if let Some(protocol) = class.into_protocol_class(db) {
             names.extend(
                 protocol
@@ -616,9 +617,12 @@ impl<'db> Writing<'_, 'db> {
 
 /// `module:qualified.name`
 fn class_path<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> String {
-    let module = file_to_module(db, db.program_file(class.file(db)).resolver_file(db))
-        .map(|module| module.name(db).to_string())
-        .unwrap_or_default();
+    let module = file_to_module(
+        db,
+        crate::types::context::chosen_resolver_file(db, class.file(db)),
+    )
+    .map(|module| module.name(db).to_string())
+    .unwrap_or_default();
     let mut name = class.qualified_name(db).components_within_file();
     name.push(exported_name(db, class));
     format!("{module}:{}", name.join("."))
@@ -629,7 +633,7 @@ fn class_path<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> String {
 /// `class AbstractSet` and `Set = AbstractSet`
 fn exported_name<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> String {
     let name = class.name(db);
-    let file = db.program_file(class.file(db));
+    let file = class.program_file(db);
     if let Some(exported) = dunder_all_names(db, file)
         && !exported.contains(name)
         && let Some(alias) = exported.iter().find(|candidate| {

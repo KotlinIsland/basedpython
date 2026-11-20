@@ -40,6 +40,7 @@ use crate::types::receivers::{ImplicitReceiverName, implicit_receiver_name};
 use crate::types::signatures::{Parameter, Parameters, Signature};
 use crate::types::trailing_lambda::{enclosing_block_callee, trailing_lambda_it_type};
 use crate::types::{Type, binding_type};
+use ty_python_core::ProgramFile;
 
 /// the outcome of resolving one unmatched `context` parameter at a call site
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,8 +118,8 @@ pub(crate) fn resolve_context_argument<'db>(
     }
     let parameter_ty = parameter.annotated_type();
     let file = scope.file(db);
-    let index = semantic_index(db, db.program_file(file));
-    let module = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let index = semantic_index(db, scope.program_file(db));
+    let module = parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
 
     // a trailing lambda block's implicit names belong to the block's own scope,
     // which is the first enclosing scope that is not a comprehension — a block
@@ -131,7 +132,7 @@ pub(crate) fn resolve_context_argument<'db>(
     let mut nearer_scopes: Vec<ScopeId<'db>> = Vec::new();
 
     for (file_scope_id, ancestor) in index.visible_ancestor_scopes(scope.file_scope_id(db)) {
-        let ancestor_scope = file_scope_id.to_scope_id(db, db.program_file(file));
+        let ancestor_scope = file_scope_id.to_scope_id(db, scope.program_file(db));
         let is_call_scope = file_scope_id == scope.file_scope_id(db);
         let mut candidates: Vec<Candidate<'db>> = Vec::new();
         // the implicit names come first, so a `context` declaration in the block
@@ -332,11 +333,11 @@ pub fn implicit_context_arguments<'db>(
         return ImplicitContextArguments::default();
     };
 
-    let index = semantic_index(db, db.program_file(file));
+    let index = semantic_index(db, ProgramFile::new(db, file, env.program(db)));
     let Some(file_scope_id) = index.try_expression_scope_id(&ast::ExprRef::from(call)) else {
         return ImplicitContextArguments::default();
     };
-    let scope = file_scope_id.to_scope_id(db, db.program_file(file));
+    let scope = file_scope_id.to_scope_id(db, ProgramFile::new(db, file, env.program(db)));
 
     let fillable =
         overload_fillable_context_parameters(db, env, scope, call.range().start(), &signatures);
@@ -538,10 +539,13 @@ fn implicit_context_arguments_for<'db>(
         } = resolution
         {
             let declaration = match binding {
-                CandidateBinding::Written(definition) => Some(definition.focus_range(
-                    db,
-                    &parsed_module(db, db.program_file(file).python_file(db)).load(db),
-                )),
+                CandidateBinding::Written(definition) => Some(
+                    definition.focus_range(
+                        db,
+                        &parsed_module(db, crate::types::context::chosen_python_file(db, file))
+                            .load(db),
+                    ),
+                ),
                 CandidateBinding::BlockArgument(_) | CandidateBinding::BlockReceiver(_) => None,
             };
             let is_module_private = match binding {

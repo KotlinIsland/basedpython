@@ -31,9 +31,127 @@ pub struct Program<'db> {
     /// can leak into the other and salsa caches both. see [`crate::assumptions`]
     #[returns(copy)]
     pub assumptions: Option<Assumptions<'db>>,
+
+    /// which of the readings django's class-creation-time values are read in this is, when it is
+    /// one of them
+    ///
+    /// `None` for every other program. django decides what it adds to a model from values it
+    /// evaluates while each class statement runs, and such a value sees only what the classes
+    /// created before it contributed: a creation reading is the program as one of those values
+    /// sees it. a separate identity for the same reason as [`Self::assumptions`]: what a reading
+    /// infers never leaks into another. see [`CreationReading`]
+    #[returns(copy)]
+    pub creation: Option<CreationReading>,
+}
+
+/// a reading of the program in which what django adds to a model is known only for the classes
+/// whose creation has certainly completed
+///
+/// the files of every creation reading are those of [`CreationReading::Lazy`]: a
+/// [`crate::ProgramFile`] made for an [`CreationReading::At`] program belongs to the `Lazy` one, so
+/// the readings share their semantic indexes and their classes, and differ only in the answers that
+/// are keyed by the program a type operation runs under
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, get_size2::GetSize)]
+pub enum CreationReading {
+    /// what may run at any time, such as a function body: no class is known to be created
+    Lazy,
+    /// what the module `file` runs while executing its statement that starts at `offset`: the
+    /// classes known to be created are those python has certainly run the statements of by then
+    At { file: File, offset: u32 },
 }
 
 impl get_size2::GetSize for Program<'_> {}
+
+thread_local! {
+    /// how many computations of the creation readings are under way on this thread
+    static CREATION_COMPUTATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// a computation under way in the reading of a program, for as long as it lives
+///
+/// a computation of a creation reading must never reach the ordinary reading: that reading answers
+/// what django adds to a model from the creation readings, so a query of it can wait on the very
+/// computation that reached it. each inference enters its reading through one of these, as does
+/// each query that works out what django adds from the creation readings, and in a build with
+/// debug assertions two things fail while a computation of a creation reading is under way on the
+/// thread: entering a computation of the ordinary reading, and making a [`ProgramFile`] of a
+/// program that is not a creation reading, which is how any query of the ordinary reading is
+/// reached
+///
+/// what this sees is what runs on this thread: a query whose answer salsa already holds, or that
+/// another thread computes while this one waits on it, runs nothing here, so a route of that kind
+/// fails only in a run that happens to compute it below a creation reading
+pub struct ReadingGuard {
+    creation: bool,
+}
+
+impl ReadingGuard {
+    /// enters a computation in the reading of `program`
+    pub fn enter(db: &dyn Db, program: Program<'_>) -> Self {
+        let creation = program.creation(db).is_some();
+        if creation {
+            CREATION_COMPUTATIONS.with(|depth| depth.set(depth.get() + 1));
+        } else {
+            assert_outside_creation_reading();
+        }
+        Self { creation }
+    }
+}
+
+impl Drop for ReadingGuard {
+    fn drop(&mut self) {
+        if self.creation {
+            CREATION_COMPUTATIONS.with(|depth| depth.set(depth.get() - 1));
+        }
+    }
+}
+
+/// names the program the database chooses for a file, from inside a creation reading
+///
+/// the database answers which program a file is read in only with a [`ProgramFile`] of the
+/// ordinary reading. a creation reading reads the file in the same program, in its own reading,
+/// so it asks the database through this, which reads nothing of the program file it is given but
+/// its program
+pub fn chosen_program<'db>(
+    db: &'db dyn Db,
+    choose: impl FnOnce() -> ProgramFile<'db>,
+) -> Program<'db> {
+    let _suspended = SuspendedCreationComputations::new();
+    choose().program(db)
+}
+
+/// the creation computations under way on this thread, set aside for as long as this lives
+///
+/// the count comes back when this is dropped, also when what runs meanwhile unwinds, as salsa's
+/// cancellation does through every query under way: the [`ReadingGuard`]s dropped by that unwind
+/// count down from the depth they counted up from
+struct SuspendedCreationComputations {
+    depth: u32,
+}
+
+impl SuspendedCreationComputations {
+    fn new() -> Self {
+        Self {
+            depth: CREATION_COMPUTATIONS.with(|depth| depth.replace(0)),
+        }
+    }
+}
+
+impl Drop for SuspendedCreationComputations {
+    fn drop(&mut self) {
+        CREATION_COMPUTATIONS.with(|depth| depth.set(self.depth));
+    }
+}
+
+/// fails, in a build with debug assertions, where the ordinary reading is reached below a
+/// computation of a creation reading (see [`ReadingGuard`])
+pub fn assert_outside_creation_reading() {
+    debug_assert_eq!(
+        CREATION_COMPUTATIONS.with(std::cell::Cell::get),
+        0,
+        "the ordinary reading was reached from inside a creation reading"
+    );
+}
 
 impl<'db> Program<'db> {
     /// Creates a program from settings whose search roots have already been registered.
@@ -47,7 +165,7 @@ impl<'db> Program<'db> {
 
         let resolver_environment =
             ResolverEnvironment::new(db, python_version.version, search_paths);
-        Program::new(db, python_platform, resolver_environment, None)
+        Program::new(db, python_platform, resolver_environment, None, None)
     }
 
     /// the same program, reading the source as a debugger found it at one line
@@ -62,6 +180,7 @@ impl<'db> Program<'db> {
             self.python_platform(db).clone(),
             self.resolver_environment(db),
             Some(assumptions),
+            self.creation(db),
         )
     }
 
@@ -75,7 +194,34 @@ impl<'db> Program<'db> {
             self.python_platform(db).clone(),
             resolver_environment,
             self.assumptions(db),
+            self.creation(db),
         )
+    }
+
+    /// the same program read as django's class-creation-time values see it, or the ordinary
+    /// reading with `None`
+    #[must_use]
+    pub fn with_creation(self, db: &'db dyn Db, creation: Option<CreationReading>) -> Self {
+        if self.creation(db) == creation {
+            return self;
+        }
+        Program::new(
+            db,
+            self.python_platform(db).clone(),
+            self.resolver_environment(db),
+            self.assumptions(db),
+            creation,
+        )
+    }
+
+    /// the program whose files this one reads: every creation reading reads those of the `Lazy`
+    /// one
+    #[must_use]
+    pub fn file_program(self, db: &'db dyn Db) -> Self {
+        match self.creation(db) {
+            Some(CreationReading::At { .. }) => self.with_creation(db, Some(CreationReading::Lazy)),
+            None | Some(CreationReading::Lazy) => self,
+        }
     }
 
     pub fn python_version(self, db: &'db dyn Db) -> PythonVersion {
@@ -144,3 +290,31 @@ impl fmt::Display for PythonEnvironmentError {
 }
 
 impl std::error::Error for PythonEnvironmentError {}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+    use crate::db::TestProgramDb;
+    use crate::db::tests::TestDbBuilder;
+
+    #[test]
+    fn creation_computations_survive_an_unwind_while_a_program_is_chosen() {
+        let db = TestDbBuilder::new().build().unwrap();
+        let reading = db.program().with_creation(&db, Some(CreationReading::Lazy));
+        let computation = ReadingGuard::enter(&db, reading);
+
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            chosen_program(&db, || panic!("cancelled while choosing a program"))
+        }));
+        assert!(unwound.is_err());
+
+        // the creation computation is still under way, so the ordinary reading is out of reach
+        let reached = catch_unwind(assert_outside_creation_reading);
+        assert_eq!(reached.is_err(), cfg!(debug_assertions));
+
+        drop(computation);
+        assert_outside_creation_reading();
+    }
+}

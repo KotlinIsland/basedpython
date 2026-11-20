@@ -489,7 +489,7 @@ fn target<'db>(
             if literal.is_known(db, KnownClass::Object) {
                 return None;
             }
-            class_target(db, file, literal)
+            class_target(db, env, file, literal)
         }
         Type::Union(union) => {
             let mut parts: Vec<CheckTarget> = Vec::new();
@@ -508,11 +508,11 @@ fn target<'db>(
             }
         }
         // a TypedDict inhabitant is a plain dict at runtime
-        Type::TypedDict(_) => builtin_target(db, file, "dict"),
+        Type::TypedDict(_) => builtin_target(db, env, file, "dict"),
         // a class literal can only be the class
-        Type::ClassLiteral(_) => builtin_target(db, file, "type"),
+        Type::ClassLiteral(_) => builtin_target(db, env, file, "type"),
         Type::GenericAlias(_) | Type::SubclassOf(_) => Some(CheckTarget::ClassValue),
-        Type::TypeIs(_) | Type::TypeGuard(_) => builtin_target(db, file, "bool"),
+        Type::TypeIs(_) | Type::TypeGuard(_) => builtin_target(db, env, file, "bool"),
         Type::TypeAlias(alias) => target(db, env, file, alias.value_type(db), depth + 1),
         // a literal the source declared (`cast(1 | 2, v)`, `-> 1`) is kept exact by promotion,
         // and is checked against its class as an inferred one is
@@ -530,11 +530,12 @@ fn target<'db>(
 /// where the check runs is the site's to ask ([`RuntimeSpelling::unbound_read`])
 fn class_target<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     file: File,
     literal: ClassLiteral<'db>,
 ) -> Option<CheckTarget> {
     let name = literal.name(db);
-    match explicit_global_symbol(db, db.program_file(file), name).place {
+    match explicit_global_symbol(db, env.program_file_of(db, file), name).place {
         Place::Defined(defined) if defined.ty == Type::ClassLiteral(literal) => {
             Some(CheckTarget::Class(RuntimeSpelling::global(db, file, name)))
         }
@@ -552,8 +553,13 @@ fn class_is_builtin<'db>(db: &'db dyn Db, literal: ClassLiteral<'db>) -> bool {
 
 /// a builtin referenced by bare name is only trustworthy when the module
 /// does not rebind that name
-fn builtin_target(db: &dyn Db, file: File, name: &str) -> Option<CheckTarget> {
-    match explicit_global_symbol(db, db.program_file(file), name).place {
+fn builtin_target<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: File,
+    name: &str,
+) -> Option<CheckTarget> {
+    match explicit_global_symbol(db, env.program_file_of(db, file), name).place {
         Place::Undefined => Some(CheckTarget::Class(RuntimeSpelling::text(name))),
         Place::Defined(_) => None,
     }

@@ -31,7 +31,7 @@ use ruff_python_ast::name::Name;
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{ModuleName, resolve_module};
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_core::{global_scope, place_table, semantic_index};
+use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index};
 
 use crate::Db;
 use crate::place::{builtins_symbol, global_symbol};
@@ -68,7 +68,7 @@ fn prelude_file(db: &dyn Db, from_file: File) -> Option<File> {
         db,
         ImportingFile::File(
             from_file,
-            db.program_file(from_file).resolver_environment(db),
+            crate::types::context::chosen_resolver_environment(db, from_file),
         ),
         &name,
     )?
@@ -98,13 +98,16 @@ pub(crate) fn is_prelude_extension(
     cycle_initial = |_, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size
 )]
-pub(crate) fn extensions_in_module(db: &dyn Db, file: File) -> Box<[StaticClassLiteral<'_>]> {
+pub(crate) fn extensions_in_module<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Box<[StaticClassLiteral<'db>]> {
     // only basedpython files declare extensions. a `.py` file containing an
     // `extension` block already has a parse error; don't serve its members
-    if !file.source_type(db).is_basedpython() {
+    if !file.file(db).source_type(db).is_basedpython() {
         return Box::default();
     }
-    let global = global_scope(db, db.program_file(file));
+    let global = global_scope(db, file);
     let mut extensions = Vec::new();
     for symbol in place_table(db, global).symbols() {
         if !symbol.name().starts_with(EXTENSION_SYMBOL_PREFIX) {
@@ -139,20 +142,26 @@ pub(crate) fn extensions_in_module(db: &dyn Db, file: File) -> Box<[StaticClassL
     cycle_initial = |_, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size
 )]
-pub(crate) fn applicable_extensions(db: &dyn Db, file: File) -> Box<[StaticClassLiteral<'_>]> {
+pub(crate) fn applicable_extensions<'db>(
+    db: &'db dyn Db,
+    program_file: ProgramFile<'db>,
+) -> Box<[StaticClassLiteral<'db>]> {
+    let file = program_file.file(db);
     if !file.source_type(db).is_basedpython() {
         return Box::default();
     }
-    let mut extensions: Vec<StaticClassLiteral<'_>> = extensions_in_module(db, file).to_vec();
+    let program = program_file.program(db);
+    let mut extensions: Vec<StaticClassLiteral<'_>> =
+        extensions_in_module(db, program_file).to_vec();
     // `imported_modules` deliberately records only `import mod` (see its docs),
     // so the `from mod import X` forms are collected from the file's own statements
-    let imported = semantic_index(db, db.program_file(file))
+    let imported = semantic_index(db, program_file)
         .imported_modules()
         .chain(crate::types::conversions::from_imported_modules(db, file));
     for module_name in imported {
         let Some(module) = resolve_module(
             db,
-            ImportingFile::File(file, db.program_file(file).resolver_environment(db)),
+            ImportingFile::File(file, program_file.resolver_environment(db)),
             module_name,
         ) else {
             continue;
@@ -163,7 +172,7 @@ pub(crate) fn applicable_extensions(db: &dyn Db, file: File) -> Box<[StaticClass
         if module_file == file {
             continue;
         }
-        for &extension in extensions_in_module(db, module_file) {
+        for &extension in extensions_in_module(db, ProgramFile::new(db, module_file, program)) {
             if !extensions.contains(&extension) {
                 extensions.push(extension);
             }
@@ -174,7 +183,7 @@ pub(crate) fn applicable_extensions(db: &dyn Db, file: File) -> Box<[StaticClass
     if let Some(prelude) = prelude_file(db, file)
         && prelude != file
     {
-        for &extension in extensions_in_module(db, prelude) {
+        for &extension in extensions_in_module(db, ProgramFile::new(db, prelude, program)) {
             if !extensions.contains(&extension) {
                 extensions.push(extension);
             }
@@ -239,7 +248,13 @@ pub(crate) fn extension_granting_imports(db: &dyn Db, file: File) -> Box<[Extens
                 else {
                     continue;
                 };
-                if module != file && !extensions_in_module(db, module).is_empty() {
+                if module != file
+                    && !extensions_in_module(
+                        db,
+                        ProgramFile::new(db, module, program_file.program(db)),
+                    )
+                    .is_empty()
+                {
                     grants.push(ExtensionGrant {
                         module,
                         import: definition,
@@ -259,7 +274,10 @@ pub(crate) fn extension_granting_imports(db: &dyn Db, file: File) -> Box<[Extens
 /// prelude puts three classes here and a file rarely adds more, so the answer is
 /// a short list rather than a set
 #[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
-pub(crate) fn conversion_extension_targets(db: &dyn Db, file: File) -> Box<[ClassLiteral<'_>]> {
+pub(crate) fn conversion_extension_targets<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Box<[ClassLiteral<'db>]> {
     let mut targets: Vec<ClassLiteral<'_>> = Vec::new();
     for &extension in applicable_extensions(db, file) {
         let Some(target) = extended_class(db, extension) else {
@@ -290,7 +308,7 @@ pub(crate) fn conversion_extension_targets(db: &dyn Db, file: File) -> Box<[Clas
 #[salsa::tracked(returns(copy), heap_size = ruff_memory_usage::heap_size)]
 pub(crate) fn extension_converts_class<'db>(
     db: &'db dyn Db,
-    file: File,
+    file: ProgramFile<'db>,
     class: StaticClassLiteral<'db>,
 ) -> bool {
     let converting = conversion_extension_targets(db, file);
@@ -316,8 +334,7 @@ pub(crate) fn extended_class<'db>(
 ) -> Option<ClassLiteral<'db>> {
     let env = &ProgramEnvironment::from_file(extension.program_file(db));
     let name = extension.name(db);
-    let file = extension.file(db);
-    let resolved = global_symbol(db, db.program_file(file), name)
+    let resolved = global_symbol(db, extension.program_file(db), name)
         .place
         .ignore_possibly_undefined()
         .or_else(|| {
@@ -419,7 +436,7 @@ fn backing_function_name<'db>(
     extension: StaticClassLiteral<'db>,
     member: &str,
 ) -> String {
-    if let Some((_, _, name)) = backing_function_names(db, extension.file(db))
+    if let Some((_, _, name)) = backing_function_names(db, extension.program_file(db))
         .iter()
         .find(|(candidate, name, _)| *candidate == extension && name == member)
     {
@@ -428,7 +445,7 @@ fn backing_function_name<'db>(
     // a member the extension's body does not bind has no backing function, and is named
     // as the first candidate for it would be
     let target = extension.name(db);
-    let ordinal = extensions_in_module(db, extension.file(db))
+    let ordinal = extensions_in_module(db, extension.program_file(db))
         .iter()
         .filter(|candidate| candidate.name(db) == target)
         .position(|candidate| *candidate == extension)
@@ -455,15 +472,15 @@ fn backing_function_candidate(target: &str, ordinal: usize, member: &str) -> Str
 /// `_by_ext2__list__second`. the reverse transform reads past the ordinal, so it still finds
 /// the target and the member
 #[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
-fn backing_function_names(
-    db: &dyn Db,
-    file: File,
-) -> Box<[(StaticClassLiteral<'_>, Name, String)]> {
+fn backing_function_names<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Box<[(StaticClassLiteral<'db>, Name, String)]> {
     let extensions = extensions_in_module(db, file);
     if extensions.is_empty() {
         return Box::default();
     }
-    let source = source_text(db, file);
+    let source = source_text(db, file.file(db));
     let written = WrittenNames::new(source.as_str());
     let mut ordinals: FxHashMap<&Name, usize> = FxHashMap::default();
     let mut taken: FxHashSet<String> = FxHashSet::default();
@@ -502,11 +519,11 @@ fn backing_function_names(
 /// `…2`, `…3`, … that the module spells nowhere, that none of its own backing functions is
 /// declared under, and that no function imported before it has taken
 #[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
-fn imported_backing_function_names(
-    db: &dyn Db,
-    file: File,
-) -> Box<[(StaticClassLiteral<'_>, Name, String)]> {
-    let source = source_text(db, file);
+fn imported_backing_function_names<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Box<[(StaticClassLiteral<'db>, Name, String)]> {
+    let source = source_text(db, file.file(db));
     let written = WrittenNames::new(source.as_str());
     let mut taken: FxHashSet<String> = backing_function_names(db, file)
         .iter()
@@ -514,7 +531,7 @@ fn imported_backing_function_names(
         .collect();
     let mut aliases: Vec<(StaticClassLiteral<'_>, Name, String)> = Vec::new();
     for &extension in applicable_extensions(db, file) {
-        let declaring = extension.file(db);
+        let declaring = extension.program_file(db);
         if declaring == file {
             continue;
         }
@@ -551,7 +568,7 @@ pub(crate) fn backing_function_reference<'db>(
     let module = imported_module_spelling(db, from_file, declaring)?;
     // a member the extension's body does not bind has no backing function to import, and
     // keeps the name it would have been declared under
-    let alias = imported_backing_function_names(db, from_file)
+    let alias = imported_backing_function_names(db, db.program_file(from_file))
         .iter()
         .find(|(candidate, candidate_member, _)| {
             *candidate == extension && candidate_member == member
@@ -570,6 +587,7 @@ pub(crate) fn backing_function_reference<'db>(
 /// every name `file` binds a backing function under once lowered: the ones its extensions
 /// declare, then the ones it imports from the modules declaring the others
 pub fn extension_backing_functions(db: &dyn Db, file: File) -> impl Iterator<Item = &str> {
+    let file = db.program_file(file);
     backing_function_names(db, file)
         .iter()
         .chain(imported_backing_function_names(db, file))
@@ -681,7 +699,7 @@ pub(crate) fn resolve_extension_members<'db>(
     receiver: Type<'db>,
     name: &str,
 ) -> Vec<ExtensionMemberResolution<'db>> {
-    let candidates = applicable_extensions(db, file);
+    let candidates = applicable_extensions(db, ProgramFile::new(db, file, env.program(db)));
     if candidates.is_empty() {
         return Vec::new();
     }

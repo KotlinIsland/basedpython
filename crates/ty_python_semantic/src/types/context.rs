@@ -29,11 +29,13 @@ use crate::{
     lint::{LintId, LintMetadata},
     suppression::suppressions,
 };
-use ty_module_resolver::ResolverEnvironment;
+use ty_module_resolver::{ResolverEnvironment, ResolverFile};
 use ty_python_core::definition::Definition;
 use ty_python_core::scope::{FileScopeId, ScopeId};
 use ty_python_core::symbol::ScopedSymbolId;
-use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index};
+use ty_python_core::{
+    ProgramFile, ReadingGuard, chosen_program, global_scope, place_table, semantic_index,
+};
 
 /// The lazily resolved program used by a semantic operation.
 #[derive(Clone)]
@@ -116,6 +118,44 @@ impl<'db> ProgramEnvironment<'db> {
     pub(crate) fn resolver_environment(&self, db: &'db dyn Db) -> ResolverEnvironment<'db> {
         self.program(db).resolver_environment(db)
     }
+
+    /// `file` in the program [`Db::program_file`] reads it in, as this environment's reading
+    /// reads it
+    ///
+    /// a creation reading never names a file of the ordinary reading (see [`ReadingGuard`]), so
+    /// it reads the file in the same program, in its own reading
+    pub(crate) fn program_file_of(&self, db: &'db dyn Db, file: File) -> ProgramFile<'db> {
+        let reading = self.program(db).creation(db);
+        if reading.is_none() {
+            return db.program_file(file);
+        }
+        let program = chosen_program(db, || db.program_file(file));
+        ProgramFile::new(db, file, program.with_creation(db, reading))
+    }
+}
+
+/// the parser's key of `file` in the program [`Db::program_file`] reads it in
+///
+/// what parsing a file gives depends on nothing of a reading, so this names no program file:
+/// a creation reading may ask it as the ordinary reading does
+pub(crate) fn chosen_python_file(db: &dyn Db, file: File) -> PythonFile<'_> {
+    PythonFile::new(
+        db,
+        file,
+        chosen_program(db, || db.program_file(file)).python_version(db),
+    )
+}
+
+/// the resolver's key of `file` in the program [`Db::program_file`] reads it in, which like
+/// [`chosen_python_file`] names no program file
+pub(crate) fn chosen_resolver_file(db: &dyn Db, file: File) -> ResolverFile<'_> {
+    ResolverFile::new(db, file, chosen_resolver_environment(db, file))
+}
+
+/// the environment the program [`Db::program_file`] reads `file` in resolves modules in, which
+/// like [`chosen_python_file`] names no program file
+pub(crate) fn chosen_resolver_environment(db: &dyn Db, file: File) -> ResolverEnvironment<'_> {
+    chosen_program(db, || db.program_file(file)).resolver_environment(db)
 }
 
 #[derive(Clone, Copy)]
@@ -151,8 +191,12 @@ pub(crate) struct InferContext<'db, 'ast> {
     module: &'ast ParsedModuleRef,
     diagnostics: std::cell::RefCell<TypeCheckDiagnostics>,
     diagnostics_suppressed: bool,
+    /// whether this inference belongs to one of the creation readings, whose diagnostics no
+    /// check reports: the ordinary reading reports on every statement
+    in_creation_reading: bool,
     /// This field tracks various flags that control how type inference should behave in the current context.
     pub(crate) inference_flags: InferenceFlags,
+    _reading: ReadingGuard,
     bomb: DebugDropBomb,
 }
 
@@ -167,8 +211,12 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
     ) -> Self {
         debug_assert_eq!(scope.program_file(db), program_file);
         debug_assert_eq!(program_file.file(db), file);
-        debug_assert_eq!(program_environment.program(db), scope.program(db));
+        debug_assert_eq!(
+            program_environment.program(db).file_program(db),
+            scope.program(db)
+        );
 
+        let program = program_environment.program(db);
         Self {
             db,
             program_environment,
@@ -178,7 +226,9 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
             program_file,
             diagnostics: std::cell::RefCell::new(TypeCheckDiagnostics::default()),
             diagnostics_suppressed: false,
+            in_creation_reading: program.creation(db).is_some(),
             inference_flags: InferenceFlags::empty(),
+            _reading: ReadingGuard::enter(db, program),
             bomb: DebugDropBomb::new(
                 "`InferContext` needs to be explicitly consumed by calling `::finish` to prevent accidental loss of diagnostics.",
             ),
@@ -244,9 +294,16 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
         self.diagnostics.get_mut().extend(other);
     }
 
+    /// whether this inference reads a creation reading, which reports nothing: only the
+    /// ordinary reading's diagnostics are the program's
+    pub(super) fn in_creation_reading(&self) -> bool {
+        self.in_creation_reading
+    }
+
     /// Whether diagnostics inferred separately for a referenced alias should be collected.
     pub(super) fn should_collect_diagnostics(&self) -> bool {
         !self.diagnostics_suppressed
+            && !self.in_creation_reading
             && self.db().should_check_file(self.file())
             && !self.is_in_no_type_check()
     }
@@ -292,7 +349,9 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
     /// basedpython: records a site whose module-level names are checked once the file is
     /// inferred, reported there only if this inference may report diagnostics
     pub(crate) fn record_runtime_read_check(&self, site: RuntimeReadSite) {
-        let reports = !self.diagnostics_suppressed && !self.is_in_no_type_check();
+        let reports = !self.diagnostics_suppressed
+            && !self.in_creation_reading
+            && !self.is_in_no_type_check();
         self.diagnostics
             .borrow_mut()
             .record_runtime_read_check(RuntimeReadCheck { site, reports });
@@ -656,7 +715,7 @@ impl<'db, 'ctx> LintDiagnosticGuardBuilder<'db, 'ctx> {
         ctx: &'ctx InferContext<'db, 'ctx>,
         lint: LintId,
     ) -> Option<(Severity, LintSource)> {
-        if ctx.diagnostics_suppressed {
+        if ctx.diagnostics_suppressed || ctx.in_creation_reading {
             return None;
         }
 
@@ -784,7 +843,7 @@ impl<'db, 'ctx> DiagnosticGuardBuilder<'db, 'ctx> {
         id: DiagnosticId,
         severity: Severity,
     ) -> Option<DiagnosticGuardBuilder<'db, 'ctx>> {
-        if ctx.diagnostics_suppressed {
+        if ctx.diagnostics_suppressed || ctx.in_creation_reading {
             return None;
         }
 

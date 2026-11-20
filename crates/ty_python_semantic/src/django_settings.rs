@@ -25,6 +25,7 @@ use crate::place::{ModuleGlobals, imported_symbol};
 use crate::types::ProgramEnvironment;
 use crate::types::{ClassType, Type};
 use ty_module_resolver::ImportingFile;
+use ty_python_core::ProgramFile;
 
 /// the environment variable a project names its settings module with
 const SETTINGS_MODULE_VARIABLE: &str = "DJANGO_SETTINGS_MODULE";
@@ -87,7 +88,7 @@ pub fn settings_file(db: &dyn Db, namings: &[SettingsNaming]) -> Option<File> {
         db,
         ImportingFile::File(
             naming.file,
-            db.program_file(naming.file).resolver_environment(db),
+            crate::types::context::chosen_resolver_environment(db, naming.file),
         ),
         &ModuleName::new(&naming.module)?,
     )?
@@ -122,7 +123,7 @@ pub fn settings_module_in_file(db: &dyn Db, file: File) -> Option<CompactString>
         return None;
     }
 
-    let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let parsed = parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
     let mut visitor = SettingsModuleVisitor { found: None };
     visitor.visit_body(parsed.suite());
 
@@ -206,7 +207,7 @@ pub(crate) fn settings_member<'db>(
     let member = imported_symbol(
         db,
         env,
-        ModuleGlobals::File(db.program_file(module)),
+        ModuleGlobals::File(ProgramFile::new(db, module, env.program(db))),
         name,
         None,
     )

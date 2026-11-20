@@ -32,7 +32,7 @@ use ruff_db::source::source_text;
 use ruff_python_ast as ast;
 use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::{ModuleName, file_to_module, resolve_module};
-use ty_python_core::semantic_index;
+use ty_python_core::{ProgramFile, semantic_index};
 
 use crate::Db;
 use crate::place::builtins_symbol;
@@ -548,7 +548,11 @@ pub(crate) fn may_convert<'db>(
         {
             Some(ClassLiteral::Static(literal)) => {
                 *class_declares_conversion(db, literal)
-                    || extensions::extension_converts_class(db, file, literal)
+                    || extensions::extension_converts_class(
+                        db,
+                        ProgramFile::new(db, file, env.program(db)),
+                        literal,
+                    )
             }
             // a synthesized class, or a type with no class at all: not worth
             // classifying cheaply, so let the full check decide
@@ -646,7 +650,7 @@ impl ImportSpelling<'_> {
             db,
             ImportingFile::File(
                 self.from_file,
-                db.program_file(self.from_file).resolver_environment(db),
+                crate::types::context::chosen_resolver_environment(db, self.from_file),
             ),
             name,
         ) else {
@@ -696,7 +700,7 @@ impl<'ast> ast::visitor::Visitor<'ast> for ImportSpelling<'_> {
                     db,
                     ImportingFile::File(
                         self.from_file,
-                        db.program_file(self.from_file).resolver_environment(db),
+                        crate::types::context::chosen_resolver_environment(db, self.from_file),
                     ),
                     import,
                 ) {
@@ -739,9 +743,12 @@ pub(crate) fn imported_module_spelling(
     from_file: File,
     target: File,
 ) -> Option<String> {
-    let module =
-        ruff_db::parsed::parsed_module(db, db.program_file(from_file).python_file(db)).load(db);
-    let target_name = file_to_module(db, db.program_file(target).resolver_file(db))
+    let module = ruff_db::parsed::parsed_module(
+        db,
+        crate::types::context::chosen_python_file(db, from_file),
+    )
+    .load(db);
+    let target_name = file_to_module(db, crate::types::context::chosen_resolver_file(db, target))
         .map(|module| module.name(db).clone());
     let mut spelling = ImportSpelling {
         db,
@@ -781,9 +788,7 @@ pub(crate) fn from_imported_modules(db: &dyn Db, file: File) -> Box<[ModuleName]
                     self.db,
                     ImportingFile::File(
                         self.file,
-                        self.db
-                            .program_file(self.file)
-                            .resolver_environment(self.db),
+                        crate::types::context::chosen_resolver_environment(self.db, self.file),
                     ),
                     import,
                 )
@@ -795,7 +800,9 @@ pub(crate) fn from_imported_modules(db: &dyn Db, file: File) -> Box<[ModuleName]
         }
     }
 
-    let module = ruff_db::parsed::parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let module =
+        ruff_db::parsed::parsed_module(db, crate::types::context::chosen_python_file(db, file))
+            .load(db);
     let mut collector = Collector {
         db,
         file,
@@ -817,10 +824,10 @@ pub(crate) fn from_imported_modules(db: &dyn Db, file: File) -> Box<[ModuleName]
 /// never be handed a target the checker did not use.
 pub(crate) fn function_declared_return_type<'db>(
     db: &'db dyn Db,
-    file: File,
+    file: ProgramFile<'db>,
     function: &ast::StmtFunctionDef,
 ) -> Option<Type<'db>> {
-    let index = semantic_index(db, db.program_file(file));
+    let index = semantic_index(db, file);
     let definition = index.expect_single_definition(function);
     let Type::FunctionLiteral(literal) = crate::types::binding_type(db, definition) else {
         return None;
@@ -1375,7 +1382,7 @@ pub(crate) fn class_reference<'db>(
     // a builtin needs no import — the name is already there — but it can still
     // be shadowed by a local, which would send the emitted call elsewhere
     if literal.file(db) != from_file && is_builtin_class(db, env, literal) {
-        return if name_is_shadowed_at(db, from_file, model, anchor, &name) {
+        return if name_is_shadowed_at(db, model, anchor, &name) {
             Err(format!(
                 "the conversion this value needs goes through the builtin `{name}`, which is \
                  shadowed by a binding in an enclosing scope; rename that binding, or convert \
@@ -1388,7 +1395,7 @@ pub(crate) fn class_reference<'db>(
     if literal.file(db) == from_file {
         // the class is right here, so the bare name is the spelling — unless a
         // scope between the site and the module binds it to something else
-        if name_is_shadowed_at(db, from_file, model, anchor, &name) {
+        if name_is_shadowed_at(db, model, anchor, &name) {
             return Err(format!(
                 "the conversion this value needs goes through `{name}`, which is shadowed by \
                  a binding in an enclosing scope; rename that binding, or convert the value \
@@ -1440,7 +1447,6 @@ fn is_builtin_class<'db>(
 /// counts, whether or not control reaches it before the site
 fn name_is_shadowed_at<'db>(
     db: &'db dyn Db,
-    file: File,
     model: &crate::SemanticModel<'db>,
     anchor: &ast::Expr,
     name: &str,
@@ -1448,7 +1454,7 @@ fn name_is_shadowed_at<'db>(
     let Some(scope) = model.scope(ast::AnyNodeRef::from(anchor)) else {
         return false;
     };
-    let index = semantic_index(db, db.program_file(file));
+    let index = semantic_index(db, model.program_file());
     index.ancestor_scopes(scope).any(|(id, _)| {
         // a scope's place table holds every name the scope *mentions*, so
         // merely naming the class — which the annotation of the very assignment

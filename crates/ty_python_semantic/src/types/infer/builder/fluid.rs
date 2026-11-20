@@ -51,8 +51,7 @@ use crate::types::any_over_type;
 use crate::types::binding_type;
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::generics::{GenericContext, SpecializationBuilder};
-use crate::types::infer::{InferenceRegion, infer_expression_types, infer_statement_types};
-use crate::types::infer_definition_types;
+use crate::types::infer::{InferenceRegion, infer_expression_types_in, infer_statement_types};
 use crate::types::{
     KnownFunction, RestrictedType, Specialization, StaticClassLiteral, Type, TypeContext,
     TypeVarVariance,
@@ -1283,10 +1282,15 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         // on the standalone inference of the assigned value; constructor-call
         // candidates store them on the definition inference of the assignment.
         let (creation, timeline) = if let Some(expression) = self.index.try_expression(value) {
-            let inference = infer_expression_types(db, expression, TypeContext::default());
+            let inference = infer_expression_types_in(
+                db,
+                self.program_environment(),
+                expression,
+                TypeContext::default(),
+            );
             (inference.fluid_creation(), inference.fluid_timeline())
         } else {
-            let inference = infer_definition_types(db, candidate_def);
+            let inference = self.definition_inference(candidate_def);
             (inference.fluid_creation(), inference.fluid_timeline())
         };
         let Some(creation) = creation else {

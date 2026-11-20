@@ -297,7 +297,8 @@ Derived as Derived, Ambient as Ambient, composable as composable
     /// the inferred type of the value of the last assignment in `/src/main.py`
     fn last_assigned_type(db: &TestDb) -> Type<'_> {
         let file = system_path_to_file(db, "/src/main.py").expect("main.py should exist");
-        let module = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+        let module =
+            parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
         let model = SemanticModel::new(db, crate::Db::program_file(db, file));
         let assignment = module
             .suite()
@@ -314,7 +315,8 @@ Derived as Derived, Ambient as Ambient, composable as composable
     /// the function type of the last top-level `def` in `/src/main.py`
     fn last_function_type(db: &TestDb) -> FunctionType<'_> {
         let file = system_path_to_file(db, "/src/main.py").expect("main.py should exist");
-        let module = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+        let module =
+            parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
         let index = semantic_index(db, db.program_file(file));
         let function_node = module
             .suite()

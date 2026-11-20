@@ -255,7 +255,10 @@ pub fn import_standing<'db>(
         return ImportStanding::Unknown;
     };
 
-    let index = distribution_index(db, db.program_file(file).resolver_environment(db));
+    let index = distribution_index(
+        db,
+        crate::types::context::chosen_resolver_environment(db, file),
+    );
     if index.is_empty() {
         // nothing in the environment could be attributed to a distribution, so
         // an import being unattributable says nothing about the import
@@ -366,11 +369,11 @@ pub(crate) fn installed_because<'db>(
         .flat_map(|group| group.requirements.iter())
         .collect();
 
-    requirement_index(db, db.program_file(file).resolver_environment(db)).path_from(
-        &declared,
-        distribution,
-        |_, _| true,
+    requirement_index(
+        db,
+        crate::types::context::chosen_resolver_environment(db, file),
     )
+    .path_from(&declared, distribution, |_, _| true)
 }
 
 /// Whether a dependency of this project hands `distribution` out on purpose.
@@ -407,7 +410,7 @@ fn is_exported_to(
         return false;
     }
 
-    let resolver_environment = db.program_file(file).resolver_environment(db);
+    let resolver_environment = crate::types::context::chosen_resolver_environment(db, file);
     let exports = export_index(db, resolver_environment);
 
     requirement_index(db, resolver_environment)
@@ -424,9 +427,10 @@ fn is_shipped(
     manifest: &DependencyManifest,
     shipped_modules: Option<&[Box<str>]>,
 ) -> bool {
-    let Some(module) =
-        ty_module_resolver::file_to_module(db, db.program_file(file).resolver_file(db))
-    else {
+    let Some(module) = ty_module_resolver::file_to_module(
+        db,
+        crate::types::context::chosen_resolver_file(db, file),
+    ) else {
         return false;
     };
     let Some(search_path) = module.search_path(db) else {

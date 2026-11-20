@@ -16,7 +16,7 @@ use crate::place_load::{
     PlaceLoadSourceKind, resolve_place_load,
 };
 use crate::reachability::{
-    NarrowingProjector, ReachabilityEvaluationCache, evaluate_reachability,
+    NarrowingProjector, ReachabilityConstraintsExtension, ReachabilityEvaluationCache,
     evaluate_reachability_with_cache,
 };
 use crate::types::check_order::InferredInCheckOrder;
@@ -653,7 +653,7 @@ pub(crate) fn runtime_binding<'db>(
                 return RuntimeBinding::Unbound;
             };
             let use_def = use_def_map(db, global);
-            match tally_bindings(db, index, use_def.end_of_scope_symbol_bindings(symbol))
+            match tally_bindings(db, env, index, use_def.end_of_scope_symbol_bindings(symbol))
                 .runtime_binding()
             {
                 RuntimeBinding::Bound => {}
@@ -669,6 +669,7 @@ pub(crate) fn runtime_binding<'db>(
                 };
                 evaluate_reachability_with_cache(
                     db,
+                    env,
                     None,
                     reachability_constraints,
                     predicates,
@@ -1081,14 +1082,9 @@ impl<'db> TypeCheckingReader<'db> {
                     let reachability_constraints = bindings.reachability_constraints();
                     let definitions: Vec<Definition<'db>> = bindings
                         .filter(|binding| {
-                            !evaluate_reachability_with_cache(
-                                db,
-                                None,
-                                reachability_constraints,
-                                predicates,
-                                binding.reachability_constraint,
-                            )
-                            .is_always_false()
+                            !reachability_constraints
+                                .evaluate(db, predicates, binding.reachability_constraint)
+                                .is_always_false()
                         })
                         .filter_map(|binding| match binding.binding {
                             DefinitionState::Defined(definition) => Some(definition),
@@ -1251,7 +1247,7 @@ pub(crate) fn imported_symbol<'db>(
 ) -> PlaceAndQualifiers<'db> {
     let file = match globals {
         ModuleGlobals::File(file) => {
-            debug_assert_eq!(file.program(db), env.program(db));
+            debug_assert_eq!(file.program(db), env.program(db).file_program(db));
             Some(file)
         }
         ModuleGlobals::DirectoryPackage | ModuleGlobals::NamespacePackage => None,
@@ -1788,6 +1784,7 @@ impl<'db> PlaceFromDeclarationsResult<'db> {
 
             let static_reachability = evaluate_reachability_with_cache(
                 db,
+                env,
                 reachability_cache,
                 reachability_constraints,
                 predicates,
@@ -2426,7 +2423,12 @@ enum DeclarationsBoundnessEvaluator<'map, 'db> {
 }
 
 impl<'db> DeclarationsBoundnessEvaluator<'_, 'db> {
-    fn evaluate(self, db: &'db dyn Db, all_declarations_definitely_reachable: bool) -> Definedness {
+    fn evaluate(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        all_declarations_definitely_reachable: bool,
+    ) -> Definedness {
         match self {
             DeclarationsBoundnessEvaluator::AssumeBound => {
                 if all_declarations_definitely_reachable {
@@ -2457,6 +2459,7 @@ impl<'db> DeclarationsBoundnessEvaluator<'_, 'db> {
                     {
                         evaluate_reachability_with_cache(
                             db,
+                            env,
                             reachability_cache,
                             reachability_constraints,
                             predicates,
@@ -2573,6 +2576,7 @@ fn source_declaration<'db>(
                 };
                 if evaluate_reachability_with_cache(
                     db,
+                    env,
                     None,
                     reachability_constraints,
                     predicates,
@@ -2793,17 +2797,21 @@ fn runtime_tally<'db>(
     source: PlaceLoadSource<'db>,
 ) -> BindingTally {
     match source.kind {
-        PlaceLoadSourceKind::Bindings(bindings) => tally_bindings(db, index, bindings),
+        PlaceLoadSourceKind::Bindings(bindings) => tally_bindings(db, env, index, bindings),
         // a lazy scope reads the owner's value when it runs, by which point the owner has made
         // every binding it is going to
-        PlaceLoadSourceKind::DefinitionsFromOwningScope { scope, id } => {
-            tally_bindings(db, index, use_def_map(db, scope).end_of_scope_bindings(id))
-        }
+        PlaceLoadSourceKind::DefinitionsFromOwningScope { scope, id } => tally_bindings(
+            db,
+            env,
+            index,
+            use_def_map(db, scope).end_of_scope_bindings(id),
+        ),
         PlaceLoadSourceKind::Implicit(ImplicitPlaceLoad::ExplicitGlobalSymbol { file, name }) => {
             let global = global_scope(db, file);
             match place_table(db, global).symbol_id(&name) {
                 Some(symbol) => tally_bindings(
                     db,
+                    env,
                     index,
                     use_def_map(db, global).end_of_scope_symbol_bindings(symbol),
                 ),
@@ -2837,6 +2845,7 @@ fn defined_if(place: PlaceAndQualifiers<'_>) -> BindingTally {
 
 fn tally_bindings<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     index: &'db SemanticIndex<'db>,
     bindings: BindingWithConstraintsIterator<'_, 'db>,
 ) -> BindingTally {
@@ -2847,6 +2856,7 @@ fn tally_bindings<'db>(
     for binding in bindings {
         if evaluate_reachability_with_cache(
             db,
+            env,
             None,
             reachability_constraints,
             predicates,
@@ -2871,7 +2881,7 @@ fn tally_bindings<'db>(
     if !tally.runs
         && let Some((scope, place)) = checker_only_place
     {
-        tally.runs = binds_where_the_checker_does_not_look(db, index, scope, place);
+        tally.runs = binds_where_the_checker_does_not_look(db, env, index, scope, place);
     }
     tally
 }
@@ -2882,6 +2892,7 @@ fn tally_bindings<'db>(
 /// checker sees reach nothing, and one the program makes
 fn binds_where_the_checker_does_not_look<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     index: &'db SemanticIndex<'db>,
     scope: FileScopeId,
     place: ScopedPlaceId,
@@ -2896,6 +2907,7 @@ fn binds_where_the_checker_does_not_look<'db>(
         !made_only_for_the_checker(db, definition)
             || evaluate_reachability_with_cache(
                 db,
+                env,
                 None,
                 reachability_constraints,
                 predicates,
@@ -2995,7 +3007,8 @@ fn symbol_impl<'db>(
 #[salsa::tracked(
     returns(clone),
     cycle_initial=|db, _, definition: Definition<'db>| {
-        loop_header_reachability_impl(db, definition, Some(&mut FxHashMap::default()))
+        let env = ProgramEnvironment::from_definition(definition);
+        loop_header_reachability_impl(db, &env, definition, Some(&mut FxHashMap::default()))
     },
     cycle_fn=loop_header_reachability_cycle_recover,
     heap_size = ruff_memory_usage::heap_size,
@@ -3004,7 +3017,54 @@ pub(crate) fn loop_header_reachability<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
 ) -> LoopHeaderReachability<'db> {
-    loop_header_reachability_impl(db, definition, None)
+    let env = ProgramEnvironment::from_definition(definition);
+    loop_header_reachability_impl(db, &env, definition, None)
+}
+
+/// [`loop_header_reachability`] in the creation reading the loop header's region is read in
+#[salsa::tracked(
+    returns(clone),
+    cycle_initial=|db, _, definition: Definition<'db>| {
+        let env = creation_definition_env(db, definition);
+        loop_header_reachability_impl(db, &env, definition, Some(&mut FxHashMap::default()))
+    },
+    cycle_fn=loop_header_reachability_cycle_recover,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn creation_loop_header_reachability<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> LoopHeaderReachability<'db> {
+    let env = creation_definition_env(db, definition);
+    loop_header_reachability_impl(db, &env, definition, None)
+}
+
+/// the environment of the creation reading `definition`'s region is read in
+fn creation_definition_env<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> ProgramEnvironment<'db> {
+    crate::types::creation::reading_env(
+        db,
+        definition.program(db),
+        crate::types::creation::definition_reading(db, definition),
+    )
+}
+
+/// [`loop_header_reachability`] as the reading of `env` reads it, see
+/// [`crate::types::creation::reads_own`]
+pub(crate) fn loop_header_reachability_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+) -> LoopHeaderReachability<'db> {
+    if crate::types::creation::reads_own(db, env, || {
+        crate::types::creation::definition_reading(db, definition)
+    }) {
+        creation_loop_header_reachability(db, definition)
+    } else {
+        loop_header_reachability(db, definition)
+    }
 }
 
 fn loop_header_reachability_cycle_recover<'db>(
@@ -3019,6 +3079,7 @@ fn loop_header_reachability_cycle_recover<'db>(
 
 fn loop_header_reachability_impl<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     definition: Definition<'db>,
     mut cycle_initial_cache: Option<&mut FxHashMap<Definition<'db>, Truthiness>>,
 ) -> LoopHeaderReachability<'db> {
@@ -3045,7 +3106,14 @@ fn loop_header_reachability_impl<'db>(
         let reachability = if cycle_initial_cache.is_some() {
             Truthiness::Ambiguous
         } else if use_exact_reachability {
-            evaluate_reachability(db, use_def, live_binding.reachability_constraint())
+            evaluate_reachability_with_cache(
+                db,
+                env,
+                None,
+                use_def.reachability_constraints(),
+                use_def.predicates(),
+                live_binding.reachability_constraint(),
+            )
         } else if live_binding.reachability_constraint()
             == ScopedReachabilityConstraintId::ALWAYS_FALSE
         {
@@ -3079,13 +3147,13 @@ fn loop_header_reachability_impl<'db>(
                             // can be reached through several containing headers.
                             cache.get(&def).copied().unwrap_or_else(|| {
                                 let deleted_reachability =
-                                    loop_header_reachability_impl(db, def, Some(cache))
+                                    loop_header_reachability_impl(db, env, def, Some(cache))
                                         .deleted_reachability;
                                 cache.insert(def, deleted_reachability);
                                 deleted_reachability
                             })
                         } else {
-                            loop_header_reachability(db, def).deleted_reachability
+                            loop_header_reachability_in(db, env, def).deleted_reachability
                         };
                     // This binding is reachable, but a conditional loop-back path can make a
                     // definitely reachable nested deletion only possibly reachable here.
@@ -3213,6 +3281,7 @@ fn place_from_bindings_impl<'db>(
         unbound_reachability_constraint.map(|reachability_constraint| {
             evaluate_reachability_with_cache(
                 db,
+                env,
                 reachability_cache,
                 reachability_constraints,
                 predicates,
@@ -3251,6 +3320,7 @@ fn place_from_bindings_impl<'db>(
                     deleted_reachability = deleted_reachability.or_else(|| {
                         evaluate_reachability_with_cache(
                             db,
+                            env,
                             reachability_cache,
                             reachability_constraints,
                             predicates,
@@ -3267,6 +3337,7 @@ fn place_from_bindings_impl<'db>(
 
             let static_reachability = evaluate_reachability_with_cache(
                 db,
+                env,
                 reachability_cache,
                 reachability_constraints,
                 predicates,
@@ -3332,7 +3403,7 @@ fn place_from_bindings_impl<'db>(
             // like all other bindings, so that it can participate in fixpoint iteration.
             let binding_kind = binding.kind(db);
             if binding_kind.is_loop_header() {
-                let loop_header = loop_header_reachability(db, binding);
+                let loop_header = loop_header_reachability_in(db, env, binding);
                 deleted_reachability = deleted_reachability.or(loop_header.deleted_reachability);
                 // If all the bindings in the loop are in statically false branches, it might be
                 // that none of them loop-back. In that case short-circuit, so that we don't
@@ -3350,7 +3421,7 @@ fn place_from_bindings_impl<'db>(
 
             first_definition.get_or_insert(binding);
             provenance = provenance.or(Provenance::SingleDefinition(binding));
-            let binding_ty = binding_type(db, binding);
+            let binding_ty = crate::types::creation::binding_type_in(db, env, binding);
             let narrowed = match narrowing_constraint.constraint() {
                 ScopedNarrowingConstraint::ALWAYS_TRUE => binding_ty,
                 ScopedNarrowingConstraint::ALWAYS_FALSE => Type::Never,
@@ -3642,6 +3713,7 @@ fn place_from_declarations_impl<'db>(
 
         let static_reachability = evaluate_reachability_with_cache(
             db,
+            env,
             reachability_cache,
             reachability_constraints,
             predicates,
@@ -3674,7 +3746,8 @@ fn place_from_declarations_impl<'db>(
             (first, None)
         };
 
-        let boundness = boundness_evaluator.evaluate(db, all_declarations_definitely_reachable);
+        let boundness =
+            boundness_evaluator.evaluate(db, env, all_declarations_definitely_reachable);
 
         let place_and_quals = Place::Defined(
             DefinedPlace::new(declared.inner_type())

@@ -151,8 +151,7 @@ pub(crate) fn resolve_in_context<'db>(
     let Search::Found(member) = search(db, env, target, name) else {
         return None;
     };
-    nameable_through(db, file, scope, member.enum_class)
-        .map(|binding| member.named_through(binding))
+    nameable_through(db, scope, member.enum_class).map(|binding| member.named_through(binding))
 }
 
 /// the member a bare `case A:` names, or `None` when it is the capture python
@@ -173,12 +172,11 @@ pub(crate) fn resolve_case_name<'db>(
     if claimed_by_lexical_scope_outside_case_names(db, env, file, scope, name) {
         return None;
     }
-    let subject_ty = pattern_subject_type(db, kind.subject);
+    let subject_ty = pattern_subject_type(db, env, kind.subject);
     let Search::Found(member) = search(db, env, subject_ty, name) else {
         return None;
     };
-    nameable_through(db, file, scope, member.enum_class)
-        .map(|binding| member.named_through(binding))
+    nameable_through(db, scope, member.enum_class).map(|binding| member.named_through(binding))
 }
 
 /// the type a bare `case A:` matches, or `None` when the name is an ordinary
@@ -214,14 +212,14 @@ pub(crate) fn explain_case_name_miss<'db>(
     let scope = kind.scope;
     let file = scope.file(db);
     let name = kind.name.as_str();
-    match search(db, env, pattern_subject_type(db, kind.subject), name) {
+    match search(db, env, pattern_subject_type(db, env, kind.subject), name) {
         Search::Ambiguous(first, second) => Some(Miss::Ambiguous(first, second)),
         Search::Found(member)
             if claimed_by_lexical_scope_outside_case_names(db, env, file, scope, name) =>
         {
             Some(Miss::Shadowed(member.enum_class))
         }
-        Search::Found(member) if nameable_through(db, file, scope, member.enum_class).is_none() => {
+        Search::Found(member) if nameable_through(db, scope, member.enum_class).is_none() => {
             Some(Miss::Unnameable(member.enum_class))
         }
         Search::Found(_) | Search::Nothing => None,
@@ -242,7 +240,7 @@ pub(crate) fn explain_miss<'db>(
         Search::Found(member) if claimed_by_lexical_scope(db, env, file, scope, name) => {
             Some(Miss::Shadowed(member.enum_class))
         }
-        Search::Found(member) if nameable_through(db, file, scope, member.enum_class).is_none() => {
+        Search::Found(member) if nameable_through(db, scope, member.enum_class).is_none() => {
             Some(Miss::Unnameable(member.enum_class))
         }
         Search::Found(_) | Search::Nothing => None,
@@ -325,14 +323,14 @@ fn is_variant_class<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
 /// must therefore not resolve here either
 fn nameable_through<'db>(
     db: &'db dyn Db,
-    file: File,
     scope: ScopeId<'db>,
     enum_class: ClassLiteral<'db>,
 ) -> Option<(FileScopeId, ScopedSymbolId)> {
     let name = enum_class.name(db);
-    let index = semantic_index(db, db.program_file(file));
+    let program_file = scope.program_file(db);
+    let index = semantic_index(db, program_file);
     for (ancestor_id, _) in index.visible_ancestor_scopes(scope.file_scope_id(db)) {
-        let ancestor_scope = ancestor_id.to_scope_id(db, db.program_file(file));
+        let ancestor_scope = ancestor_id.to_scope_id(db, program_file);
         let table = place_table(db, ancestor_scope);
         let Some(symbol_id) = table.symbol_id(name) else {
             continue;
@@ -408,7 +406,7 @@ pub(crate) fn enum_class_for_unbound_name<'db>(
     if !declares_member(db, env, enum_class, name) {
         return None;
     }
-    nameable_through(db, file, scope, enum_class).map(|_| enum_class)
+    nameable_through(db, scope, enum_class).map(|_| enum_class)
 }
 
 /// the enum an already-resolved member type belongs to

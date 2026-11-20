@@ -2,15 +2,16 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry as BTreeEntry, hash_map::Entry};
 
-use crate::place::loop_header_reachability;
+use crate::place::loop_header_reachability_in;
 use crate::reachability::{
-    PatternSubjectExpansion, binding_reachability, narrow_type_by_constraint,
+    PatternSubjectExpansion, evaluate_reachability_with_cache, narrow_type_by_constraint,
     type_narrowed_by_previous_patterns,
 };
 use crate::subscript::PyIndex;
 use crate::types::context_sensitive::case_name_pattern_type;
+use crate::types::creation;
 use crate::types::function::KnownFunction;
-use crate::types::infer::{ExpressionInference, infer_same_file_expression_type};
+use crate::types::infer::{ExpressionInference, infer_same_file_expression_type_in};
 use crate::types::inferred_narrowing::variable_scope_of;
 use crate::types::iteration::extract_literal_container_element_types;
 use crate::types::match_pattern::PatternCacheKey;
@@ -27,9 +28,9 @@ use crate::types::{
     CallableType, ClassBase, ClassLiteral, ClassPatternPositionalSource, ClassType, CycleDetector,
     IntersectionBuilder, IntersectionType, KnownClass, KnownInstanceType, LiteralValueTypeKind,
     Parameter, Parameters, Signature, SpecialFormType, SubclassOfInner, SubclassOfType, Truthiness,
-    Type, TypeContext, TypeVarBoundOrConstraints, UnfoldResult, UnionBuilder, binding_type,
+    Type, TypeContext, TypeVarBoundOrConstraints, UnfoldResult, UnionBuilder,
     class_pattern_positional_sources, definite_match_pattern_type_for_subject,
-    exact_sequence_pattern_type, infer_expression_types, mapping_pattern_type,
+    exact_sequence_pattern_type, infer_expression_types_in, mapping_pattern_type,
     pattern_binding_fallthrough_type, sequence_pattern_type_builder, singleton_pattern_type,
     starred_sequence_pattern_type, typed_dict_matches_class_pattern,
 };
@@ -46,7 +47,10 @@ use ty_python_core::predicate::{
 };
 use ty_python_core::scope::ScopeId;
 use ty_python_core::symbol::Symbol;
-use ty_python_core::{ExpressionNodeKey, NarrowingEvaluator, place_table, semantic_index};
+use ty_python_core::{
+    BindingWithConstraints, ExpressionNodeKey, NarrowingEvaluator, UseDefMap, place_table,
+    semantic_index,
+};
 
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast::helpers::any_over_expr;
@@ -98,30 +102,53 @@ pub(crate) fn infer_narrowing_constraints<'db>(
 ) {
     let constraints = match predicate.node {
         PredicateNode::Expression { expression, .. } | PredicateNode::Condition(expression) => {
-            let constraints = all_narrowing_constraints_for_expression(db, expression);
+            let constraints = if reads_own_expression(db, env, expression) {
+                creation_all_narrowing_constraints_for_expression(db, expression)
+            } else {
+                all_narrowing_constraints_for_expression(db, expression)
+            };
             (constraints.get(place, true), constraints.get(place, false))
         }
         PredicateNode::Pattern(pattern) => {
-            let positive = all_narrowing_constraints_for_pattern(db, pattern)
-                .and_then(|constraints| constraints.get(&place).cloned());
-            let negative = all_negative_narrowing_constraints_for_pattern(db, pattern)
-                .and_then(|constraints| constraints.get(&place).cloned());
-            (positive, negative)
+            let (positive, negative) = if reads_own_pattern(db, env, pattern) {
+                (
+                    creation_all_narrowing_constraints_for_pattern(db, pattern),
+                    creation_all_negative_narrowing_constraints_for_pattern(db, pattern),
+                )
+            } else {
+                (
+                    all_narrowing_constraints_for_pattern(db, pattern),
+                    all_negative_narrowing_constraints_for_pattern(db, pattern),
+                )
+            };
+            (
+                positive.and_then(|constraints| constraints.get(&place).cloned()),
+                negative.and_then(|constraints| constraints.get(&place).cloned()),
+            )
         }
         PredicateNode::SubjectElementPattern(subject_element) => {
-            let positive = all_narrowing_constraints_for_subject_element_pattern(
-                db,
-                subject_element.pattern,
-                subject_element.target,
+            let (pattern, target) = (subject_element.pattern, subject_element.target);
+            let positive = if reads_own_pattern(db, env, pattern) {
+                creation_all_narrowing_constraints_for_subject_element_pattern(db, pattern, target)
+            } else {
+                all_narrowing_constraints_for_subject_element_pattern(db, pattern, target)
+            };
+            (
+                positive.and_then(|constraints| constraints.get(&place).cloned()),
+                None,
             )
-            .and_then(|constraints| constraints.get(&place).cloned());
-            (positive, None)
         }
         // basedpython: a call to a function declared `-> asserts x` narrows the place it
         // names for everything that follows the call statement, which is exactly the reach
         // of this predicate
         PredicateNode::AssertsCall(call) => {
-            let narrowed = asserts_guard_targets(db, call.callable(db), call.call_expr(db))
+            let (callable, call_expr) = (call.callable(db), call.call_expr(db));
+            let targets = if reads_own_expression(db, env, call_expr) {
+                creation_asserts_guard_targets(db, callable, call_expr)
+            } else {
+                asserts_guard_targets(db, callable, call_expr)
+            };
+            let narrowed = targets
                 .iter()
                 .filter(|(target, _)| *target == place)
                 .map(|(_, ty)| *ty)
@@ -161,12 +188,69 @@ fn all_narrowing_constraints_for_pattern<'db>(
     db: &'db dyn Db,
     pattern: PatternPredicate<'db>,
 ) -> Option<FrozenNarrowingConstraints<'db>> {
-    let program_file = pattern.program_file(db);
-    let python_file = program_file.python_file(db);
-    let env = ProgramEnvironment::from_file(program_file);
-    let module = parsed_module(db, python_file).load(db);
-    NarrowingConstraintsBuilder::new(db, &env, &module, PredicateNode::Pattern(pattern), true)
-        .finish()
+    let env = ProgramEnvironment::from_file(pattern.program_file(db));
+    pattern_narrowing_constraints(db, &env, pattern, true)
+}
+
+/// [`all_narrowing_constraints_for_pattern`] in the creation reading `pattern` is matched in
+#[salsa::tracked(
+    returns(as_ref),
+    cycle_initial=|_, _, _| None,
+    heap_size=ruff_memory_usage::heap_size,
+)]
+fn creation_all_narrowing_constraints_for_pattern<'db>(
+    db: &'db dyn Db,
+    pattern: PatternPredicate<'db>,
+) -> Option<FrozenNarrowingConstraints<'db>> {
+    pattern_narrowing_constraints(db, &creation_pattern_env(db, pattern), pattern, true)
+}
+
+fn pattern_narrowing_constraints<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    pattern: PatternPredicate<'db>,
+    is_positive: bool,
+) -> Option<FrozenNarrowingConstraints<'db>> {
+    let module = parsed_module(db, pattern.program_file(db).python_file(db)).load(db);
+    NarrowingConstraintsBuilder::new(
+        db,
+        env,
+        &module,
+        PredicateNode::Pattern(pattern),
+        is_positive,
+    )
+    .finish()
+}
+
+/// whether the reading of `env` reads `expression` in the creation reading of its region, see
+/// [`creation::reads_own`]
+fn reads_own_expression<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    expression: Expression<'db>,
+) -> bool {
+    creation::reads_own(db, env, || creation::expression_reading(db, expression))
+}
+
+/// whether the reading of `env` reads `pattern` in the creation reading it is matched in
+fn reads_own_pattern<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    pattern: PatternPredicate<'db>,
+) -> bool {
+    creation::reads_own(db, env, || creation::pattern_reading(db, pattern))
+}
+
+/// the environment of the creation reading `pattern` is matched in
+fn creation_pattern_env<'db>(
+    db: &'db dyn Db,
+    pattern: PatternPredicate<'db>,
+) -> ProgramEnvironment<'db> {
+    creation::reading_env(
+        db,
+        pattern.scope(db).program(db),
+        creation::pattern_reading(db, pattern),
+    )
 }
 
 /// basedpython: the places a statement-level call asserts, and what it narrows each to.
@@ -197,10 +281,38 @@ fn asserts_guard_targets<'db>(
     callable: Expression<'db>,
     call_expr: Expression<'db>,
 ) -> Box<[(ScopedPlaceId, Type<'db>)]> {
-    let env = &ProgramEnvironment::from_scope(callable.scope(db));
+    let env = ProgramEnvironment::from_scope(callable.scope(db));
+    asserts_guard_targets_with(db, &env, callable, call_expr)
+}
+
+/// [`asserts_guard_targets`] in the creation reading the call is made in
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=|_, _, _, _| Box::default(),
+    heap_size=ruff_memory_usage::heap_size,
+)]
+fn creation_asserts_guard_targets<'db>(
+    db: &'db dyn Db,
+    callable: Expression<'db>,
+    call_expr: Expression<'db>,
+) -> Box<[(ScopedPlaceId, Type<'db>)]> {
+    let env = creation::reading_env(
+        db,
+        callable.program(db),
+        creation::expression_reading(db, call_expr),
+    );
+    asserts_guard_targets_with(db, &env, callable, call_expr)
+}
+
+fn asserts_guard_targets_with<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callable: Expression<'db>,
+    call_expr: Expression<'db>,
+) -> Box<[(ScopedPlaceId, Type<'db>)]> {
     let scope = callable.scope(db);
 
-    let callee_ty = infer_same_file_expression_type(db, callable, TypeContext::default());
+    let callee_ty = infer_same_file_expression_type_in(db, env, callable, TypeContext::default());
     if matches!(callee_ty, Type::Dynamic(_)) {
         return Box::default();
     }
@@ -317,17 +429,42 @@ fn all_narrowing_constraints_for_expression<'db>(
     db: &'db dyn Db,
     expression: Expression<'db>,
 ) -> ExpressionNarrowingConstraints<'db> {
-    let program_file = expression.program_file(db);
-    let python_file = program_file.python_file(db);
-    let env = ProgramEnvironment::from_file(program_file);
-    let module = parsed_module(db, python_file).load(db);
+    let env = ProgramEnvironment::from_file(expression.program_file(db));
+    expression_narrowing_constraints(db, &env, expression)
+}
+
+/// [`all_narrowing_constraints_for_expression`] in the creation reading of the region
+/// `expression` is in
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=|_, _, _| ExpressionNarrowingConstraints::Inferred { positive: None, negative: None },
+    heap_size=ruff_memory_usage::heap_size,
+)]
+fn creation_all_narrowing_constraints_for_expression<'db>(
+    db: &'db dyn Db,
+    expression: Expression<'db>,
+) -> ExpressionNarrowingConstraints<'db> {
+    let env = creation::reading_env(
+        db,
+        expression.program(db),
+        creation::expression_reading(db, expression),
+    );
+    expression_narrowing_constraints(db, &env, expression)
+}
+
+fn expression_narrowing_constraints<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    expression: Expression<'db>,
+) -> ExpressionNarrowingConstraints<'db> {
+    let module = parsed_module(db, expression.program_file(db).python_file(db)).load(db);
     let predicate = PredicateNode::Expression {
         expression,
         truthiness_from_type: false,
     };
-    let mut positive = NarrowingConstraintsBuilder::new(db, &env, &module, predicate, true);
+    let mut positive = NarrowingConstraintsBuilder::new(db, env, &module, predicate, true);
     let positive_constraints = positive.finish();
-    let mut negative = NarrowingConstraintsBuilder::new(db, &env, &module, predicate, false);
+    let mut negative = NarrowingConstraintsBuilder::new(db, env, &module, predicate, false);
     let negative_constraints = negative.finish();
 
     if positive.is_provisional || negative.is_provisional {
@@ -349,12 +486,22 @@ fn all_negative_narrowing_constraints_for_pattern<'db>(
     db: &'db dyn Db,
     pattern: PatternPredicate<'db>,
 ) -> Option<FrozenNarrowingConstraints<'db>> {
-    let program_file = pattern.program_file(db);
-    let python_file = program_file.python_file(db);
-    let env = ProgramEnvironment::from_file(program_file);
-    let module = parsed_module(db, python_file).load(db);
-    NarrowingConstraintsBuilder::new(db, &env, &module, PredicateNode::Pattern(pattern), false)
-        .finish()
+    let env = ProgramEnvironment::from_file(pattern.program_file(db));
+    pattern_narrowing_constraints(db, &env, pattern, false)
+}
+
+/// [`all_negative_narrowing_constraints_for_pattern`] in the creation reading `pattern` is
+/// matched in
+#[salsa::tracked(
+    returns(as_ref),
+    cycle_initial=|_, _, _| None,
+    heap_size=ruff_memory_usage::heap_size,
+)]
+fn creation_all_negative_narrowing_constraints_for_pattern<'db>(
+    db: &'db dyn Db,
+    pattern: PatternPredicate<'db>,
+) -> Option<FrozenNarrowingConstraints<'db>> {
+    pattern_narrowing_constraints(db, &creation_pattern_env(db, pattern), pattern, false)
 }
 
 #[salsa::tracked(
@@ -367,13 +514,35 @@ fn all_narrowing_constraints_for_subject_element_pattern<'db>(
     pattern: PatternPredicate<'db>,
     target: ExpressionNodeKey,
 ) -> Option<FrozenNarrowingConstraints<'db>> {
-    let program_file = pattern.program_file(db);
-    let python_file = program_file.python_file(db);
-    let env = ProgramEnvironment::from_file(program_file);
-    let module = parsed_module(db, python_file).load(db);
+    let env = ProgramEnvironment::from_file(pattern.program_file(db));
+    subject_element_narrowing_constraints(db, &env, pattern, target)
+}
+
+/// [`all_narrowing_constraints_for_subject_element_pattern`] in the creation reading `pattern`
+/// is matched in
+#[salsa::tracked(
+    returns(as_ref),
+    cycle_initial=|_, _, _, _| None,
+    heap_size=ruff_memory_usage::heap_size,
+)]
+fn creation_all_narrowing_constraints_for_subject_element_pattern<'db>(
+    db: &'db dyn Db,
+    pattern: PatternPredicate<'db>,
+    target: ExpressionNodeKey,
+) -> Option<FrozenNarrowingConstraints<'db>> {
+    subject_element_narrowing_constraints(db, &creation_pattern_env(db, pattern), pattern, target)
+}
+
+fn subject_element_narrowing_constraints<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    pattern: PatternPredicate<'db>,
+    target: ExpressionNodeKey,
+) -> Option<FrozenNarrowingConstraints<'db>> {
+    let module = parsed_module(db, pattern.program_file(db).python_file(db)).load(db);
     NarrowingConstraintsBuilder::new(
         db,
-        &env,
+        env,
         &module,
         PredicateNode::SubjectElementPattern(SubjectElementPatternPredicate { pattern, target }),
         true,
@@ -639,16 +808,30 @@ struct PatternSuccessAnalyzer<'db, 'pattern> {
 /// The type of the value a pattern is matched against.
 pub(crate) fn pattern_subject_type<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     subject: PatternSubject<'db>,
 ) -> Type<'db> {
     match subject {
         PatternSubject::Expression(expression) => {
-            infer_same_file_expression_type(db, expression, TypeContext::default())
+            infer_same_file_expression_type_in(db, env, expression, TypeContext::default())
         }
         // basedpython: a destructuring binder holds the value already, so its
         // type is whatever the binder was bound to — the loop's element type, the
         // `with` item's bound type, the parameter's declared type
-        PatternSubject::Binder(definition) => crate::types::binding_type(db, definition),
+        PatternSubject::Binder(definition) => creation::binding_type_in(db, env, definition),
+    }
+}
+
+/// [`pattern_success_types`] as the reading of `env` reads it, see [`creation::reads_own`]
+pub(crate) fn pattern_success_types_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    pattern: PatternPredicate<'db>,
+) -> &'db PatternSuccessTypes<'db> {
+    if reads_own_pattern(db, env, pattern) {
+        creation_pattern_success_types(db, pattern)
+    } else {
+        pattern_success_types(db, pattern)
     }
 }
 
@@ -668,15 +851,39 @@ pub(crate) fn pattern_success_types<'db>(
     // basedpython: a destructuring binder's subject is a definition rather than an expression,
     // so the environment comes from the pattern's own scope
     let env = ProgramEnvironment::from_scope(pattern.scope(db));
+    pattern_success_types_with(db, &env, pattern)
+}
+
+/// [`pattern_success_types`] in the creation reading `pattern` is matched in
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=|_, id, _| PatternSuccessTypes::cycle_initial(Type::divergent(id)),
+    cycle_fn=|db: &'db dyn Db, cycle, previous: &PatternSuccessTypes<'db>, result: PatternSuccessTypes<'db>, pattern: PatternPredicate<'db>| {
+        result.cycle_normalized(db, &creation_pattern_env(db, pattern), previous, cycle)
+    },
+    heap_size=ruff_memory_usage::heap_size
+)]
+fn creation_pattern_success_types<'db>(
+    db: &'db dyn Db,
+    pattern: PatternPredicate<'db>,
+) -> PatternSuccessTypes<'db> {
+    pattern_success_types_with(db, &creation_pattern_env(db, pattern), pattern)
+}
+
+fn pattern_success_types_with<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    pattern: PatternPredicate<'db>,
+) -> PatternSuccessTypes<'db> {
     let incoming_subject_ty =
-        type_narrowed_by_previous_patterns(db, pattern, PatternSubjectExpansion::Raw);
-    let mut analyzer = PatternSuccessAnalyzer::new(db, pattern.scope(db));
+        type_narrowed_by_previous_patterns(db, env, pattern, PatternSubjectExpansion::Raw);
+    let mut analyzer = PatternSuccessAnalyzer::new(db, env.clone(), pattern.scope(db));
     let result = analyzer.analyze_successful_pattern(pattern.kind(db), incoming_subject_ty);
     PatternSuccessTypes {
         bindings: result
             .bindings
             .into_iter()
-            .map(|(place, binding)| (place, binding.ty(db, &env)))
+            .map(|(place, binding)| (place, binding.ty(db, env)))
             .collect(),
         missing_binding_ty: if result.matched_subject_ty.is_never() {
             Type::Never
@@ -1807,7 +2014,7 @@ fn necessary_match_pattern_type<'db>(
         PatternPredicateKind::Class(kind) => positive_class_pattern_type(
             db,
             env,
-            infer_same_file_expression_type(db, kind.class, TypeContext::default()),
+            infer_same_file_expression_type_in(db, env, kind.class, TypeContext::default()),
             false,
         )
         .unwrap_or_else(Type::object),
@@ -1930,6 +2137,22 @@ struct NarrowingConstraintsBuilder<'db, 'ast> {
 }
 
 impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
+    /// the reachability of `binding`, as the reading of this builder reads it
+    fn binding_reachability(
+        &self,
+        use_def: &UseDefMap<'db>,
+        binding: &BindingWithConstraints<'_, 'db>,
+    ) -> Truthiness {
+        evaluate_reachability_with_cache(
+            self.db,
+            &self.env,
+            None,
+            use_def.reachability_constraints(),
+            use_def.predicates(),
+            binding.reachability_constraint,
+        )
+    }
+
     fn new(
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -2013,7 +2236,8 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             }
             ast::Expr::Attribute(attribute) => {
                 let constraints = self.evaluate_simple_expr(expression_node, is_positive);
-                let inference = infer_expression_types(db, expression, TypeContext::default());
+                let inference =
+                    infer_expression_types_in(db, &self.env, expression, TypeContext::default());
                 let nominal_constraints = self
                     .narrow_nominal_attribute_by_truthiness(
                         inference.expression_type(&*attribute.value),
@@ -2029,7 +2253,8 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             }
             ast::Expr::Subscript(subscript) => {
                 let constraints = self.evaluate_simple_expr(expression_node, is_positive);
-                let inference = infer_expression_types(db, expression, TypeContext::default());
+                let inference =
+                    infer_expression_types_in(db, &self.env, expression, TypeContext::default());
                 let subscript_constraints = self
                     .narrow_typeddict_subscript_by_truthiness(
                         inference.expression_type(&*subscript.value),
@@ -2092,10 +2317,14 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             .all(|binding| {
                 let Some(definition) = binding.binding.definition() else {
                     return unbound_is_terminal
-                        || binding_reachability(db, use_def, &binding).is_always_false();
+                        || self
+                            .binding_reachability(use_def, &binding)
+                            .is_always_false();
                 };
                 if self.binding_assigns_alias(definition, alias_key, unbound_is_terminal)
-                    || binding_reachability(db, use_def, &binding).is_always_false()
+                    || self
+                        .binding_reachability(use_def, &binding)
+                        .is_always_false()
                 {
                     return true;
                 }
@@ -2109,7 +2338,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                 let ty = binding.narrowing_constraint.narrow(
                     db,
                     &self.env,
-                    binding_type(db, definition),
+                    creation::binding_type_in(db, &self.env, definition),
                     definition.place(db),
                 );
                 !ty.bool(db, &self.env).negate_if(!is_positive).may_be_true()
@@ -2125,7 +2354,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
         let db = self.db;
         match definition.kind(db) {
             DefinitionKind::LoopHeader(_) => {
-                let loop_header = loop_header_reachability(db, definition);
+                let loop_header = loop_header_reachability_in(db, &self.env, definition);
                 (unbound_is_terminal || loop_header.deleted_reachability.is_always_false())
                     && loop_header.reachable_bindings.iter().all(|binding| {
                         self.binding_assigns_alias(binding.definition, alias, unbound_is_terminal)
@@ -2172,9 +2401,10 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
         is_positive: bool,
     ) -> Option<NarrowingConstraints<'db>> {
         let db = self.db;
-        let test_truthiness = infer_expression_types(db, expression, TypeContext::default())
-            .expression_type(&expr_if.test)
-            .bool(db, &self.env);
+        let test_truthiness =
+            infer_expression_types_in(db, &self.env, expression, TypeContext::default())
+                .expression_type(&expr_if.test)
+                .bool(db, &self.env);
 
         match test_truthiness {
             Truthiness::Uninhabited => None,
@@ -2276,7 +2506,8 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             return expression_constraints;
         };
         let place = self.expect_place(&subject_place);
-        let subject_ty = infer_same_file_expression_type(db, subject, TypeContext::default());
+        let subject_ty =
+            infer_same_file_expression_type_in(db, &self.env, subject, TypeContext::default());
         let mut constraints = expression_constraints.unwrap_or_default();
         constraints.remove(&place);
         if let Some(subject_constraint) = self.positive_subject_constraint(kind, subject_ty) {
@@ -2341,7 +2572,12 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
         let db = self.db;
         match pattern {
             PatternPredicateKind::Value(value) => {
-                let value_ty = infer_same_file_expression_type(db, *value, TypeContext::default());
+                let value_ty = infer_same_file_expression_type_in(
+                    db,
+                    &self.env,
+                    *value,
+                    TypeContext::default(),
+                );
                 self.evaluate_expr_compare_op(
                     subject_ty,
                     value_ty,
@@ -2383,8 +2619,9 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                 Some(constraint)
             }
             _ => {
-                let matched_subject_ty = PatternSuccessAnalyzer::new(db, self.scope())
-                    .matched_subject_type(pattern, subject_ty);
+                let matched_subject_ty =
+                    PatternSuccessAnalyzer::new(db, self.env.clone(), self.scope())
+                        .matched_subject_type(pattern, subject_ty);
                 (!matched_subject_ty.is_equivalent_to(db, &self.env, subject_ty))
                     .then(|| NarrowingConstraint::intersection(matched_subject_ty))
             }
@@ -2393,10 +2630,10 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
 }
 
 impl<'db, 'pattern> PatternSuccessAnalyzer<'db, 'pattern> {
-    fn new(db: &'db dyn Db, scope: ScopeId<'db>) -> Self {
+    fn new(db: &'db dyn Db, env: ProgramEnvironment<'db>, scope: ScopeId<'db>) -> Self {
         Self {
             db,
-            env: ProgramEnvironment::from_scope(scope),
+            env,
             scope,
             successful_patterns: FxHashMap::default(),
             matched_subjects: FxHashMap::default(),
@@ -2527,8 +2764,12 @@ impl<'db, 'pattern> PatternSuccessAnalyzer<'db, 'pattern> {
                 }
             }
             PatternPredicateKind::Value(value) => {
-                let value_ty =
-                    infer_same_file_expression_type(self.db, *value, TypeContext::default());
+                let value_ty = infer_same_file_expression_type_in(
+                    self.db,
+                    &self.env,
+                    *value,
+                    TypeContext::default(),
+                );
                 let matched_subject_ty =
                     self.match_value_pattern_subject_type(value_ty, subject_ty);
                 PatternSuccessResult {
@@ -2621,8 +2862,12 @@ impl<'db, 'pattern> PatternSuccessAnalyzer<'db, 'pattern> {
             }
             PatternPredicateKind::As(None, _) | PatternPredicateKind::Star(_) => subject_ty,
             PatternPredicateKind::Value(value) => {
-                let value_ty =
-                    infer_same_file_expression_type(self.db, *value, TypeContext::default());
+                let value_ty = infer_same_file_expression_type_in(
+                    self.db,
+                    &self.env,
+                    *value,
+                    TypeContext::default(),
+                );
                 self.match_value_pattern_subject_type(value_ty, subject_ty)
             }
             PatternPredicateKind::CaseName(case_name) => {
@@ -2999,8 +3244,9 @@ impl<'db, 'pattern> PatternSuccessAnalyzer<'db, 'pattern> {
         kind: &ClassPatternPredicateKind<'db>,
     ) -> SmallVec<[ClassPatternContext<'db>; 2]> {
         let db = self.db;
-        let class_expr_ty = infer_same_file_expression_type(db, kind.class, TypeContext::default())
-            .resolve_type_alias(db);
+        let class_expr_ty =
+            infer_same_file_expression_type_in(db, &self.env, kind.class, TypeContext::default())
+                .resolve_type_alias(db);
         let use_generic_filtering = self.use_generic_filtering();
         let context = |class_expr_ty: Type<'db>| {
             let class = class_expr_ty.as_class_literal();
@@ -3269,7 +3515,9 @@ impl<'db, 'pattern> PatternSuccessAnalyzer<'db, 'pattern> {
         let db = self.db;
         kind.entries
             .iter()
-            .map(|entry| infer_same_file_expression_type(db, entry.key, TypeContext::default()))
+            .map(|entry| {
+                infer_same_file_expression_type_in(db, &self.env, entry.key, TypeContext::default())
+            })
             .collect()
     }
 
@@ -4445,7 +4693,8 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             return None;
         }
 
-        let inference = infer_expression_types(db, expression, TypeContext::default());
+        let inference =
+            infer_expression_types_in(db, &self.env, expression, TypeContext::default());
 
         let mut constraints = NarrowingConstraints::default();
 
@@ -4927,7 +5176,8 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         is_positive: bool,
     ) -> Option<NarrowingConstraints<'db>> {
         let db = self.db;
-        let inference = infer_expression_types(db, expression, TypeContext::default());
+        let inference =
+            infer_expression_types_in(db, &self.env, expression, TypeContext::default());
 
         // During loop inference, even the callee can temporarily be `Divergent`. Treating that
         // as a call with no narrowing would expose unguarded alternatives to the loop body. For
@@ -5287,7 +5537,8 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         let db = self.db;
         let subject_place = PlaceExpr::try_from_expr(subject.node_ref(db).node(self.module))?;
         let place = self.expect_place(&subject_place);
-        let subject_ty = infer_same_file_expression_type(db, subject, TypeContext::default());
+        let subject_ty =
+            infer_same_file_expression_type_in(db, &self.env, subject, TypeContext::default());
         let definitely_matched =
             definite_match_pattern_type_for_subject(db, &self.env, pattern, subject_ty);
         if definitely_matched.is_never() {
@@ -5325,7 +5576,8 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             return PatternNarrowingResult::Possible(None);
         };
 
-        let subject_ty = infer_same_file_expression_type(db, subject, TypeContext::default());
+        let subject_ty =
+            infer_same_file_expression_type_in(db, &self.env, subject, TypeContext::default());
         let narrowed_ty = pattern_binding_fallthrough_type(db, &self.env, pattern, subject_ty);
         if narrowed_ty == subject_ty {
             return PatternNarrowingResult::Possible(None);
@@ -5445,8 +5697,9 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         let Some(subject) = PlaceExpr::try_from_expr(subject_expr) else {
             return PatternNarrowingResult::Possible(None);
         };
-        let subject_ty = infer_expression_types(db, subject_expression, TypeContext::default())
-            .expression_type(subject_expr);
+        let subject_ty =
+            infer_expression_types_in(db, &self.env, subject_expression, TypeContext::default())
+                .expression_type(subject_expr);
         let Some(constraint) = self.positive_subject_constraint(pattern, subject_ty) else {
             return PatternNarrowingResult::Possible(None);
         };
@@ -5474,7 +5727,8 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         value: Expression<'db>,
         is_positive: bool,
     ) -> Option<NarrowingConstraints<'db>> {
-        let value_ty = infer_same_file_expression_type(self.db, value, TypeContext::default());
+        let value_ty =
+            infer_same_file_expression_type_in(self.db, &self.env, value, TypeContext::default());
         self.evaluate_match_pattern_value_type(subject, value_ty, is_positive)
     }
 
@@ -5493,7 +5747,8 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             let subject = PlaceExpr::try_from_expr(subject_node)?;
             self.expect_place(&subject)
         };
-        let subject_ty = infer_same_file_expression_type(db, subject, TypeContext::default());
+        let subject_ty =
+            infer_same_file_expression_type_in(db, &self.env, subject, TypeContext::default());
 
         let mut constraints = self
             .evaluate_expr_compare_op(
@@ -5521,7 +5776,8 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         //
         // Like in the `if` statement case, we're constraining `union` itself, not `union["tag"]`.
         if let ast::Expr::Subscript(subscript) = subject_node {
-            let inference = infer_expression_types(db, subject, TypeContext::default());
+            let inference =
+                infer_expression_types_in(db, &self.env, subject, TypeContext::default());
             if let Some((place, constraint)) = self.narrow_typeddict_subscript(
                 inference.expression_type(&*subscript.value),
                 &subscript.value,
@@ -5544,7 +5800,8 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                 constraints.insert(place, constraint);
             }
         } else if let ast::Expr::Attribute(attribute) = subject_node {
-            let inference = infer_expression_types(db, subject, TypeContext::default());
+            let inference =
+                infer_expression_types_in(db, &self.env, subject, TypeContext::default());
             if let Some((place, constraint)) = self.narrow_nominal_attribute(
                 inference.expression_type(&*attribute.value),
                 &attribute.value,
@@ -5567,7 +5824,8 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         is_positive: bool,
     ) -> Option<NarrowingConstraints<'db>> {
         let db = self.db;
-        let inference = infer_expression_types(db, expression, TypeContext::default());
+        let inference =
+            infer_expression_types_in(db, &self.env, expression, TypeContext::default());
         let env = self.env.clone();
         let sub_constraints = expr_bool_op
             .values

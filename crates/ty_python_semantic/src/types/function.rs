@@ -1933,7 +1933,7 @@ impl<'db> OverloadLiteral<'db> {
         let base = self.overridden_method(db, env)?;
         let base = base.literal(db).last_definition;
         let definition = base.definition(db);
-        let index = semantic_index(db, db.program_file(definition.file(db)));
+        let index = semantic_index(db, definition.program_file(db));
         let class = index
             .scope(definition.scope(db).file_scope_id(db))
             .node()
@@ -2090,7 +2090,7 @@ impl<'db> OverloadLiteral<'db> {
         env: &ProgramEnvironment<'db>,
     ) -> Option<Vec<(Signature<'db>, bool)>> {
         let definition = self.definition(db);
-        let index = semantic_index(db, db.program_file(definition.file(db)));
+        let index = semantic_index(db, definition.program_file(db));
         let class_node = index
             .scope(definition.scope(db).file_scope_id(db))
             .node()
@@ -2128,8 +2128,7 @@ impl<'db> OverloadLiteral<'db> {
         env: &ProgramEnvironment<'db>,
     ) -> Option<FunctionType<'db>> {
         let definition = self.definition(db);
-        let file = definition.file(db);
-        let index = semantic_index(db, db.program_file(file));
+        let index = semantic_index(db, definition.program_file(db));
 
         let class_scope_id = definition.scope(db);
         let class_scope = index.scope(class_scope_id.file_scope_id(db));

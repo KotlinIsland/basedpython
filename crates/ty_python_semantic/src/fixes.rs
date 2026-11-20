@@ -130,7 +130,7 @@ where
             continue;
         };
 
-        let python_file = db.program_file(file).python_file(db);
+        let python_file = crate::types::context::chosen_python_file(db, file);
         let parsed = parsed_module(db, python_file);
         if parsed.load(db).has_syntax_errors() {
             tracing::warn!("Skipping file `{path}` with syntax errors");
@@ -773,7 +773,7 @@ where
 
                     let db = &*db;
 
-                    let python_file = db.program_file(file.file).python_file(db);
+                    let python_file = crate::types::context::chosen_python_file(db, file.file);
                     let parsed = parsed_module(db, python_file);
                     let parsed = parsed.load(db);
 

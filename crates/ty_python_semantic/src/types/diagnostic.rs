@@ -5826,7 +5826,7 @@ pub(super) fn report_invalid_assignment<'db>(
     if let Some(value_node) = value_node
         && is_conversion_site(definition_kind, target_node)
     {
-        let model = crate::SemanticModel::new(context.db(), db.program_file(context.file()));
+        let model = crate::SemanticModel::new(context.db(), context.program_file());
         let conversions = crate::types::conversions::value_conversions(
             context.db(),
             env,

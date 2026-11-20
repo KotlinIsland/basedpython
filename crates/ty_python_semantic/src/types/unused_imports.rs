@@ -303,7 +303,7 @@ impl<'db> Uses<'db> {
         // an extension resolves the type it names in its module's globals, as a whole —
         // see `extended_class`
         module_names.extend(
-            extensions_in_module(db, source_file)
+            extensions_in_module(db, db.program_file(source_file))
                 .iter()
                 .map(|extension| extension.name(db).clone()),
         );

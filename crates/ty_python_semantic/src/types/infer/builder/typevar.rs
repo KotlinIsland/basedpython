@@ -1,5 +1,5 @@
 use crate::{
-    reachability::is_reachable,
+    reachability::evaluate_reachability_with_cache,
     types::{
         BindingContext, KnownClass, KnownInstanceType, LintDiagnosticGuard, Truthiness, Type,
         TypeContext, TypeVarBoundOrConstraints, TypeVarKind, TypeVarVariance,
@@ -2001,7 +2001,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     )
                 }))
                 .filter(|(order, _, _)| *order < before)
-                .filter(|(_, _, reachability)| is_reachable(db, use_def, *reachability))
+                .filter(|(_, _, reachability)| {
+                    evaluate_reachability_with_cache(
+                        db,
+                        self.program_environment(),
+                        Some(self.reachability_cache()),
+                        use_def.reachability_constraints(),
+                        use_def.predicates(),
+                        *reachability,
+                    )
+                    .may_be_true()
+                })
                 .filter_map(|(order, definition, _)| {
                     definition
                         .definition()

@@ -26,7 +26,7 @@ use ruff_python_ast::{self as ast};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{KnownModule, ModuleName, file_to_module, resolve_module_confident};
 use ty_python_core::definition::Definition;
-use ty_python_core::semantic_index;
+use ty_python_core::{ProgramFile, semantic_index};
 
 use crate::Db;
 use crate::place::known_module_symbol;
@@ -119,12 +119,12 @@ fn is_pytest_fixture<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
     cycle_initial = |_, _, _| FxHashMap::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(in crate::types) fn module_fixtures(
-    db: &dyn Db,
-    file: File,
-) -> FxHashMap<Name, FunctionType<'_>> {
-    let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
-    let index = semantic_index(db, db.program_file(file));
+pub(in crate::types) fn module_fixtures<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> FxHashMap<Name, FunctionType<'db>> {
+    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    let index = semantic_index(db, file);
 
     let mut fixtures = FxHashMap::default();
     for statement in parsed.suite() {
@@ -187,11 +187,11 @@ pub(in crate::types) fn resolve_fixture<'db>(
     file: File,
     name: &str,
 ) -> Option<ResolvedFixture<'db>> {
-    if let Some(function) = module_fixtures(db, file).get(name) {
+    if let Some(function) = module_fixtures(db, env.program_file_of(db, file)).get(name) {
         return Some(resolved_from_function(db, env, *function));
     }
     for conftest in conftest_chain(db, file) {
-        if let Some(function) = module_fixtures(db, *conftest).get(name) {
+        if let Some(function) = module_fixtures(db, env.program_file_of(db, *conftest)).get(name) {
             return Some(resolved_from_function(db, env, *function));
         }
     }
@@ -252,7 +252,7 @@ fn resolve_builtin_fixture<'db>(
         env.resolver_environment(db),
         &ModuleName::new(module_name)?,
     )?;
-    let function = module_fixtures(db, module.file(db)?).get(name)?;
+    let function = module_fixtures(db, env.program_file_of(db, module.file(db)?)).get(name)?;
     Some(resolved_from_function(db, env, *function))
 }
 

@@ -451,7 +451,7 @@ fn typevar_function_scope<'db>(
     let DefinitionKind::Function(function) = definition.kind(db) else {
         return None;
     };
-    let file = db.program_file(definition.file(db));
+    let file = definition.program_file(db);
     let module = parsed_module(db, file.python_file(db)).load(db);
     Some(
         semantic_index(db, file)
@@ -977,7 +977,7 @@ fn spell_type<'db>(
             " | ",
         )),
         Type::NewTypeInstance(newtype) => Some(
-            spell_new_type_name(db, file, newtype, cells)?
+            spell_new_type_name(db, env, file, newtype, cells)?
                 .telling(told_classes_of_type(db, env, ty)),
         ),
         _ => None,
@@ -988,6 +988,7 @@ fn spell_type<'db>(
 /// a `NewType` having no module path a class would be found by
 fn spell_new_type_name<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     file: File,
     newtype: NewType<'db>,
     cells: TypeParamCells<'_, 'db>,
@@ -1015,7 +1016,7 @@ fn spell_new_type_name<'db>(
             }
         });
     }
-    let global = global_symbol(db, db.program_file(file), name)
+    let global = global_symbol(db, env.program_file_of(db, file), name)
         .place
         .ignore_possibly_undefined()?;
     holds_it(global).then(|| RuntimeSpelling::global(db, file, name))
@@ -1360,7 +1361,7 @@ fn spell_target_at<'db>(
     class: ClassType<'db>,
     written: WrittenTarget<'_, 'db>,
 ) -> Option<RuntimeSpelling> {
-    let (written_in, scope) = written.scope(db, file)?;
+    let (written_in, scope) = written.scope(db, env, file)?;
     let cells = TypeParamCells::WrittenIn {
         file: written_in,
         scope,
@@ -1459,8 +1460,11 @@ fn runtime_subscript<'db>(
     // the pep 695 conversion drops a `Generic[…]` or `Protocol[…]` base, but `Generic` is
     // still what a protocol, and every generic class `typing` defines, is built on
     if origin.is_protocol(db)
-        || file_to_module(db, db.program_file(origin.file(db)).resolver_file(db))
-            .is_some_and(|module| module.is_known(db, KnownModule::Typing))
+        || file_to_module(
+            db,
+            crate::types::context::chosen_resolver_file(db, origin.file(db)),
+        )
+        .is_some_and(|module| module.is_known(db, KnownModule::Typing))
     {
         return RuntimeSubscript::Supported;
     }
@@ -1560,14 +1564,15 @@ pub(crate) fn class_subscript_is_refused<'db>(
             && match runtime_subscript(db, env, origin) {
                 RuntimeSubscript::Supported => false,
                 RuntimeSubscript::Unsupported => true,
-                RuntimeSubscript::Unknown => {
-                    file_to_module(db, db.program_file(origin.file(db)).resolver_file(db))
-                        .is_some_and(|module| {
-                            module
-                                .search_path(db)
-                                .is_some_and(SearchPath::is_standard_library)
-                        })
-                }
+                RuntimeSubscript::Unknown => file_to_module(
+                    db,
+                    crate::types::context::chosen_resolver_file(db, origin.file(db)),
+                )
+                .is_some_and(|module| {
+                    module
+                        .search_path(db)
+                        .is_some_and(SearchPath::is_standard_library)
+                }),
             }
     })
 }
@@ -1725,13 +1730,15 @@ pub(crate) fn constructor_specialization<'db>(
     }
     // nothing in the standard library reads its type arguments, so a call of one of its classes
     // reads as written. a stub of anything else can sit over a class that does
-    if file_to_module(db, db.program_file(origin.file(db)).resolver_file(db)).is_some_and(
-        |module| {
-            module
-                .search_path(db)
-                .is_some_and(SearchPath::is_standard_library)
-        },
-    ) {
+    if file_to_module(
+        db,
+        crate::types::context::chosen_resolver_file(db, origin.file(db)),
+    )
+    .is_some_and(|module| {
+        module
+            .search_path(db)
+            .is_some_and(SearchPath::is_standard_library)
+    }) {
         return Err(ReifiedInferenceError::NoBinding);
     }
     // the specialization is written as a subscript of the class where it is called, and a class
@@ -1792,7 +1799,7 @@ fn spell_class_literal<'db>(
     literal: ClassLiteral<'db>,
 ) -> Option<RuntimeSpelling> {
     let name = literal.name(db);
-    if let Some(global) = global_symbol(db, db.program_file(file), name)
+    if let Some(global) = global_symbol(db, ProgramFile::new(db, file, env.program(db)), name)
         .place
         .ignore_possibly_undefined()
     {
@@ -2949,9 +2956,14 @@ impl<'a, 'db> WrittenTarget<'a, 'db> {
     }
 
     /// the code the test is written in, once it is inferred
-    fn scope(self, db: &'db dyn Db, file: File) -> Option<(ProgramFile<'db>, FileScopeId)> {
+    fn scope(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        file: File,
+    ) -> Option<(ProgramFile<'db>, FileScopeId)> {
         self.inferred?;
-        let program_file = db.program_file(file);
+        let program_file = env.program_file_of(db, file);
         let scope = semantic_index(db, program_file).try_expression_scope_id(self.node?)?;
         Some((program_file, scope))
     }
@@ -3143,7 +3155,7 @@ fn class_target_plan<'db>(
             match written_or_spelled(db, env, written, false, || {
                 spell_class_literal(db, env, file, ClassLiteral::Static(alias.origin(db))).or_else(
                     || {
-                        let (written_in, scope) = written?.scope(db, file)?;
+                        let (written_in, scope) = written?.scope(db, env, file)?;
                         let cells = TypeParamCells::WrittenIn {
                             file: written_in,
                             scope,
@@ -3167,7 +3179,9 @@ fn class_target_plan<'db>(
             // an interface something visibly conforms to is answered by the
             // registry rather than by the class hierarchy, so it is checkable
             // even though a conforming type is not a subclass
-            if let Some((members, declared_in)) = conformance_members(db, file, class) {
+            if let Some((members, declared_in)) =
+                conformance_members(db, ProgramFile::new(db, file, env.program(db)), class)
+            {
                 return match written_or_spelled(db, env, written, false, || {
                     spell_class(db, env, file, class)
                         .or_else(|| spell_target_at(db, env, file, class, written?))
@@ -3215,7 +3229,7 @@ fn class_target_plan<'db>(
 /// `None` when it is not a conformance interface.
 fn conformance_members<'db>(
     db: &'db dyn Db,
-    file: File,
+    file: ProgramFile<'db>,
     class: ClassType<'db>,
 ) -> Option<(Vec<String>, Vec<File>)> {
     let mut declared_in: Vec<File> = Vec::new();
@@ -3744,7 +3758,8 @@ fn is_reified_function_typevar<'db>(
         return false;
     };
     let def_file = definition.file(db);
-    let module = parsed_module(db, db.program_file(def_file).python_file(db)).load(db);
+    let module =
+        parsed_module(db, crate::types::context::chosen_python_file(db, def_file)).load(db);
     let ty_python_core::definition::DefinitionKind::Function(function) = definition.kind(db) else {
         return false;
     };

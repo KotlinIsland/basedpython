@@ -188,7 +188,7 @@ pub(crate) fn enclosing_block<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
 ) -> Option<(ScopeId<'db>, BlockCallee<'db>)> {
-    let program_file = db.program_file(scope.file(db));
+    let program_file = scope.program_file(db);
     let index = semantic_index(db, program_file);
     for (ancestor_id, ancestor) in index.visible_ancestor_scopes(scope.file_scope_id(db)) {
         match ancestor.kind() {

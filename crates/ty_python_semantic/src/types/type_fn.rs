@@ -47,6 +47,7 @@ use crate::types::literal::LiteralValueTypeKind;
 use crate::types::tuple::TupleType;
 use crate::types::{ClassBase, KnownClass, Type, UnionType};
 use ty_module_resolver::{ModuleName, SearchPath, file_to_module, resolve_module_confident};
+use ty_python_core::ProgramFile;
 
 /// The result of applying a `type def`.
 #[derive(Clone, Debug, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
@@ -94,7 +95,7 @@ pub(crate) fn evaluate_type_fn<'db>(
         return TypeFnOutcome::Failed(refusal);
     }
 
-    let module = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let module = parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
 
     let Some(source) = type_fn_python_source(db, function, file, &module) else {
         return TypeFnOutcome::Failed("`type def` has no body to execute".to_string());
@@ -144,7 +145,7 @@ fn execution_is_permitted(db: &dyn Db, file: File) -> Result<(), String> {
         );
     }
 
-    let is_first_party = file_to_module(db, db.program_file(file).resolver_file(db))
+    let is_first_party = file_to_module(db, crate::types::context::chosen_resolver_file(db, file))
         .and_then(|module| module.search_path(db).map(SearchPath::is_first_party))
         .unwrap_or(false);
 
@@ -548,7 +549,7 @@ fn resolve_qualified_name<'db>(
             imported_symbol(
                 db,
                 env,
-                ModuleGlobals::File(db.program_file(module.file(db)?)),
+                ModuleGlobals::File(ProgramFile::new(db, module.file(db)?, env.program(db))),
                 name,
                 None,
             )

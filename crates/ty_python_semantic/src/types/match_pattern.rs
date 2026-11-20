@@ -23,8 +23,8 @@ use crate::types::visitor::any_over_type;
 use crate::types::{
     CallableType, ClassBase, ClassLiteral, EnumLiteralType, IntersectionBuilder, KnownClass,
     Parameter, Parameters, Signature, SpecialFormType, Type, TypeContext,
-    TypeVarBoundOrConstraints, TypedDictType, UnionType, binding_type, equality_truthiness,
-    infer_same_file_expression_type,
+    TypeVarBoundOrConstraints, TypedDictType, UnionType, equality_truthiness,
+    infer_same_file_expression_type_in,
 };
 
 /// Identifies a pattern by its address and subject type without hashing the pattern subtree.
@@ -410,9 +410,9 @@ fn class_match_args_type<'db>(
             positional_source_type: if origin.is_declared() {
                 ty
             } else {
-                provenance
-                    .definition()
-                    .map_or(ty, |definition| binding_type(db, definition))
+                provenance.definition().map_or(ty, |definition| {
+                    crate::types::creation::binding_type_in(db, env, definition)
+                })
             },
         },
         Place::Defined(_) => ClassMatchArgs::PossiblyUndefined,
@@ -621,7 +621,8 @@ fn mapping_pattern_is_exhaustive<'pattern, 'db>(
 ) -> bool {
     typed_dict_pattern_domain_satisfies(db, env, subject_ty, &mut |typed_dict| {
         kind.entries.iter().all(|entry| {
-            let key_ty = infer_same_file_expression_type(db, entry.key, TypeContext::default());
+            let key_ty =
+                infer_same_file_expression_type_in(db, env, entry.key, TypeContext::default());
             let Some(key) = key_ty.as_string_literal() else {
                 return false;
             };
@@ -815,7 +816,8 @@ fn definite_match_pattern_type_for_subject_impl<'pattern, 'db>(
 
     match kind {
         PatternPredicateKind::Value(value) => {
-            let value_ty = infer_same_file_expression_type(db, *value, TypeContext::default());
+            let value_ty =
+                infer_same_file_expression_type_in(db, env, *value, TypeContext::default());
             if equality_truthiness(
                 db,
                 env,
@@ -830,7 +832,8 @@ fn definite_match_pattern_type_for_subject_impl<'pattern, 'db>(
             }
         }
         PatternPredicateKind::Class(kind) => {
-            let class_ty = infer_same_file_expression_type(db, kind.class, TypeContext::default());
+            let class_ty =
+                infer_same_file_expression_type_in(db, env, kind.class, TypeContext::default());
             match class_ty {
                 Type::ClassLiteral(class) => {
                     if class_pattern_is_exhaustive(db, env, class, resolved_subject_ty, kind, cache)
@@ -950,7 +953,7 @@ fn pattern_fallthrough_type<'db>(
     }
 
     if let PatternPredicateKind::Value(value) = kind {
-        let value_ty = infer_same_file_expression_type(db, *value, TypeContext::default());
+        let value_ty = infer_same_file_expression_type_in(db, env, *value, TypeContext::default());
         // A subject confined to the same enum cannot contain cross-type values that compare equal
         // to the pattern, so direct subtraction avoids repeated equality evaluation in large enum
         // matches. This includes narrowed intersections containing `Self` or another type variable
@@ -1271,7 +1274,7 @@ fn subject_independent_definite_match_pattern_type<'db>(
 ) -> Option<Type<'db>> {
     match kind {
         PatternPredicateKind::Class(kind) => {
-            match infer_same_file_expression_type(db, kind.class, TypeContext::default()) {
+            match infer_same_file_expression_type_in(db, env, kind.class, TypeContext::default()) {
                 Type::ClassLiteral(class) if kind.is_empty() => {
                     let class_instance_ty =
                         Type::instance(db, env, class.unknown_specialization(db))
@@ -1326,7 +1329,7 @@ pub(crate) fn definite_match_pattern_type<'db>(
     match kind {
         PatternPredicateKind::Singleton(singleton) => singleton_pattern_type(db, env, *singleton),
         PatternPredicateKind::Value(value) => {
-            let ty = infer_same_file_expression_type(db, *value, TypeContext::default());
+            let ty = infer_same_file_expression_type_in(db, env, *value, TypeContext::default());
             // Only return the type if it's guaranteed to match itself.
             // Otherwise, we can't definitively exclude it from subsequent patterns.
             let policy = ComparisonSoundnessPolicy::from_analysis_settings(
@@ -1339,7 +1342,7 @@ pub(crate) fn definite_match_pattern_type<'db>(
             }
         }
         PatternPredicateKind::Class(kind) => {
-            match infer_same_file_expression_type(db, kind.class, TypeContext::default()) {
+            match infer_same_file_expression_type_in(db, env, kind.class, TypeContext::default()) {
                 Type::ClassLiteral(class) if kind.is_empty() => {
                     Type::instance(db, env, class.unknown_specialization(db))
                         .top_materialization(db, env)

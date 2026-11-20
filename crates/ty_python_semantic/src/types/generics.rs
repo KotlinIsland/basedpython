@@ -655,7 +655,7 @@ impl<'db> GenericContext<'db> {
     /// contains type variables from both contexts.
     pub(crate) fn merge(self, db: &'db dyn Db, other: Self) -> Self {
         let program = self.program(db);
-        debug_assert_eq!(program, other.program(db));
+        debug_assert_eq!(program.file_program(db), other.program(db).file_program(db));
         // basedpython: the split carries over when the variables put around a separated list
         // fall outside every section they could change: in front of it, or after one with no
         // keyword-only section

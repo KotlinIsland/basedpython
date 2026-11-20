@@ -39,6 +39,7 @@ use crate::types::call::{Argument, CallArguments};
 use crate::types::name_fallback::claimed_by_name_resolution;
 use crate::types::signatures::{Parameters, Signature};
 use crate::types::{Type, UnionType};
+use ty_python_core::ProgramFile;
 
 /// the single signature of `ty` when it is a callable that declares a receiver
 fn receiver_signature<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<&'db Signature<'db>> {
@@ -123,9 +124,10 @@ pub(crate) fn resolve_receiver_attribute_in_scope<'db>(
     receiver_ty: Type<'db>,
     name: &str,
 ) -> Option<(ScopeId<'db>, Type<'db>)> {
-    let index = semantic_index(db, db.program_file(file));
+    let index = semantic_index(db, ProgramFile::new(db, file, env.program(db)));
     for (ancestor_id, _) in index.visible_ancestor_scopes(scope.file_scope_id(db)) {
-        let ancestor_scope = ancestor_id.to_scope_id(db, db.program_file(file));
+        let ancestor_scope =
+            ancestor_id.to_scope_id(db, ProgramFile::new(db, file, env.program(db)));
         let Some(place) = place_table(db, ancestor_scope).symbol_by_name(name) else {
             continue;
         };
@@ -137,7 +139,7 @@ pub(crate) fn resolve_receiver_attribute_in_scope<'db>(
         // does, so a later rebinding in the same scope does not displace it. a
         // scope that neither declares nor imports the name holds some other value,
         // which shadows an outer receiver callable rather than deferring to it
-        if !place.is_declared() && !is_imported(db, file, ancestor_scope, name) {
+        if !place.is_declared() && !is_imported(db, ancestor_scope, name) {
             return None;
         }
         let declared = symbol(
@@ -155,8 +157,8 @@ pub(crate) fn resolve_receiver_attribute_in_scope<'db>(
 }
 
 /// whether some reachable binding of `name` in `scope` is an import
-fn is_imported<'db>(db: &'db dyn Db, file: File, scope: ScopeId<'db>, name: &str) -> bool {
-    let index = semantic_index(db, db.program_file(file));
+fn is_imported<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: &str) -> bool {
+    let index = semantic_index(db, scope.program_file(db));
     let file_scope = scope.file_scope_id(db);
     let Some(symbol) = index.place_table(file_scope).symbol_id(name) else {
         return false;
@@ -294,7 +296,7 @@ pub(crate) fn implicit_receiver_name<'db>(
 ) -> Option<ImplicitReceiverName<'db>> {
     let (block_scope, callee_ty) = crate::types::trailing_lambda::enclosing_block(db, scope)?;
     let receiver = crate::types::trailing_lambda::trailing_lambda_receiver_type(db, callee_ty)?;
-    if bound_within_block(db, file, scope, block_scope, name) {
+    if bound_within_block(db, scope, block_scope, name) {
         return None;
     }
     let resolved = receiver_name(db, env, file, receiver, name)?;
@@ -304,7 +306,7 @@ pub(crate) fn implicit_receiver_name<'db>(
     // is a function rather than state, so neither is something an assignment
     // could have meant, and the assignment is an ordinary block local after all
     if !matches!(resolved, ImplicitReceiverName::Member(_))
-        && assigned_within_block(db, file, scope, block_scope, name)
+        && assigned_within_block(db, scope, block_scope, name)
     {
         return None;
     }
@@ -386,15 +388,14 @@ pub(crate) fn shadowed_receiver_member<'db>(
 /// asked about on its own
 fn assigned_within_block(
     db: &dyn Db,
-    file: File,
     scope: ScopeId<'_>,
     block_scope: ScopeId<'_>,
     name: &str,
 ) -> bool {
-    let index = semantic_index(db, db.program_file(file));
+    let index = semantic_index(db, scope.program_file(db));
     let block_scope = block_scope.file_scope_id(db);
     for (ancestor_id, _) in index.visible_ancestor_scopes(scope.file_scope_id(db)) {
-        let ancestor_scope = ancestor_id.to_scope_id(db, db.program_file(file));
+        let ancestor_scope = ancestor_id.to_scope_id(db, scope.program_file(db));
         if place_table(db, ancestor_scope)
             .symbol_by_name(name)
             .is_some_and(ty_python_core::symbol::Symbol::is_bound_by_block_assignment)
@@ -419,15 +420,14 @@ fn assigned_within_block(
 /// count: a declaration is how the block asks for a name of its own
 fn bound_within_block(
     db: &dyn Db,
-    file: File,
     scope: ScopeId<'_>,
     block_scope: ScopeId<'_>,
     name: &str,
 ) -> bool {
-    let index = semantic_index(db, db.program_file(file));
+    let index = semantic_index(db, scope.program_file(db));
     let block_scope = block_scope.file_scope_id(db);
     for (ancestor_id, _) in index.visible_ancestor_scopes(scope.file_scope_id(db)) {
-        let ancestor_scope = ancestor_id.to_scope_id(db, db.program_file(file));
+        let ancestor_scope = ancestor_id.to_scope_id(db, scope.program_file(db));
         if place_table(db, ancestor_scope)
             .symbol_by_name(name)
             .is_some_and(|symbol| {
@@ -498,7 +498,7 @@ fn block_scope_call_arguments<'db>(
         shapes: FxHashMap::default(),
     };
     let file = scope.file(db);
-    let module = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let module = parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
     if let Some(function) = scope.node(db).as_function() {
         for statement in &function.node(&module).body {
             collector.visit_stmt(statement);

@@ -41,7 +41,7 @@ use crate::types::{
     bind_typevar, binding_type, definition_expression_type,
 };
 use ty_python_core::definition::Definition;
-use ty_python_core::semantic_index;
+use ty_python_core::{ProgramFile, semantic_index};
 
 /// basedpython: the type an application of `alias` denotes, if `alias` is a match type.
 ///
@@ -141,7 +141,7 @@ fn evaluate_match_type_cached<'db>(
     let env = &ProgramEnvironment::from_scope(alias.rhs_scope(db));
     let scope = alias.rhs_scope(db);
     let file = scope.file(db);
-    let module = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let module = parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
     let node = scope.node(db).expect_type_alias().node(&module);
 
     let definition = alias.definition(db);
@@ -369,7 +369,7 @@ fn match_pattern<'db>(
             let Some(name) = name else {
                 return PatternMatch::Matched;
             };
-            let Some(typevar) = capture_typevar(db, file, name) else {
+            let Some(typevar) = capture_typevar(db, env, file, name) else {
                 return PatternMatch::Undecidable;
             };
             bindings.push(db, typevar, subject)
@@ -518,7 +518,7 @@ fn match_sequence<'db>(
     let Some(name) = name else {
         return PatternMatch::Matched;
     };
-    let Some(typevar) = capture_typevar(db, file, name) else {
+    let Some(typevar) = capture_typevar(db, env, file, name) else {
         return PatternMatch::Undecidable;
     };
     bindings.push(
@@ -580,10 +580,11 @@ pub(crate) fn literal_pattern_type<'db>(db: &'db dyn Db, value: &ast::Expr) -> O
 /// what binds it — so substituting it here is what turns the symbolic body into a type.
 fn capture_typevar<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     file: ruff_db::files::File,
     name: &ast::Identifier,
 ) -> Option<BoundTypeVarInstance<'db>> {
-    let index = semantic_index(db, db.program_file(file));
+    let index = semantic_index(db, ProgramFile::new(db, file, env.program(db)));
     let definition = index.try_definition(name)?;
     let Type::KnownInstance(KnownInstanceType::TypeVar(typevar)) = binding_type(db, definition)
     else {

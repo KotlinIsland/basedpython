@@ -35,23 +35,24 @@ use super::{
     DefinitionInferenceExtra, DefinitionTypes, ExpressionInference, ExpressionInferenceExtra,
     FrozenMap, FrozenSet, FrozenValueMap, FunctionDecoratorInference, InferenceRegion,
     OtherDefinitionInferenceExtra, ScopeInference, ScopeInferenceExtra, function_known_decorators,
-    infer_deferred_types, infer_definition_types, infer_expression_types, infer_unpack_types,
+    infer_deferred_types, infer_definition_types_in, infer_expression_types_in,
+    infer_unpack_types_in,
 };
 use crate::diagnostic::format_enumeration;
 use crate::place::{
     ConsideredDefinitions, DefinedPlace, Definedness, LookupError, Place, PlaceAndQualifiers,
     RequiresExplicitReExport, TypeOrigin, declared_type_at_load, loop_header_reachability,
-    module_type_implicit_global_declaration, module_type_implicit_global_symbol, place_by_id,
-    place_from_bindings_with_reachability_cache, place_from_declarations_with_reachability_cache,
-    typing_extensions_symbol,
+    loop_header_reachability_in, module_type_implicit_global_declaration,
+    module_type_implicit_global_symbol, place_by_id, place_from_bindings_with_reachability_cache,
+    place_from_declarations_with_reachability_cache, typing_extensions_symbol,
 };
 use crate::place_load::{
     ImplicitPlaceLoad, PlaceExprPrefixLoad, PlaceExprPrefixLoads, PlaceLoadFailure, PlaceLoadMode,
     PlaceLoadResolutionStep, PlaceLoadSource, PlaceLoadSourceKind, resolve_place_load,
 };
 use crate::reachability::{
-    ReachabilityEvaluationCache, analyze_pattern_predicate, evaluate_reachability,
-    evaluate_reachability_with_cache, is_reachable,
+    ReachabilityEvaluationCache, analyze_pattern_predicate_in, evaluate_reachability_with_cache,
+    is_reachable,
 };
 use crate::subscript::PyIndex;
 use crate::types::abstract_methods::AbstractMethods;
@@ -142,7 +143,7 @@ use crate::types::match_type::literal_pattern_type;
 use crate::types::member::inherited_class_body_declaration;
 use crate::types::narrow::NarrowingEvaluatorExtension;
 use crate::types::narrow::{
-    argument_tested_by_known_function, pattern_subject_type, pattern_success_types,
+    argument_tested_by_known_function, pattern_subject_type, pattern_success_types_in,
 };
 use crate::types::newtype::NewType;
 use crate::types::operator_domain::OperandRejection;
@@ -215,6 +216,7 @@ use ty_python_core::place::{PlaceExpr, PlaceExprRef};
 use ty_python_core::predicate::PatternPredicate;
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, NodeWithScopeRef, ScopeId, ScopeKind};
 use ty_python_core::symbol::ScopedSymbolId;
+use ty_python_core::unpack::Unpack;
 use ty_python_core::{
     ApplicableConstraints, EvaluationMode, ProgramFile, SemanticIndex, Truthiness,
     unpack::UnpackPosition,
@@ -355,7 +357,7 @@ const NUM_FIELD_SPECIFIERS_INLINE: usize = 1;
 /// a single AST node and are called as part of this AST visit.
 ///
 /// When the visit encounters a node which creates a [`Definition`], we look up the definition in
-/// the semantic index and call the [`infer_definition_types()`] query on it, which creates another
+/// the semantic index and call the [`infer_definition_types()`](super::infer_definition_types) query on it, which creates another
 /// [`TypeInferenceBuilder`] just for that definition, and we merge the returned inference result
 /// into the one we are currently building for the entire scope. Using the query in this way
 /// ensures that if we first infer types for some scattered definitions in a scope, and later for
@@ -371,14 +373,14 @@ const NUM_FIELD_SPECIFIERS_INLINE: usize = 1;
 /// [`infer_function_definition`](TypeInferenceBuilder::infer_function_definition), which takes
 /// both the node and the [`Definition`] id. The former is called as part of walking the AST, and
 /// it just looks up the [`Definition`] for that function in the semantic index and calls
-/// [`infer_definition_types()`] on it, which will create a new [`TypeInferenceBuilder`] with
+/// [`infer_definition_types()`](super::infer_definition_types) on it, which will create a new [`TypeInferenceBuilder`] with
 /// [`InferenceRegion::Definition`], and in that builder
 /// [`infer_region_definition`](TypeInferenceBuilder::infer_region_definition) will call
 /// [`infer_function_definition`](TypeInferenceBuilder::infer_function_definition) to actually
 /// infer a type for the definition.
 ///
 /// Similarly, when we encounter a standalone-inferable expression (right-hand side of an
-/// assignment, type narrowing guard), we use the [`infer_expression_types()`] query to ensure we
+/// assignment, type narrowing guard), we use the [`infer_expression_types()`](super::infer_expression_types) query to ensure we
 /// don't infer its types more than once.
 pub(super) struct TypeInferenceBuilder<'db, 'ast> {
     context: InferContext<'db, 'ast>,
@@ -2850,7 +2852,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     fn function_type(&self, function: &ast::StmtFunctionDef) -> Option<FunctionType<'db>> {
         let definition = self.index.expect_single_definition(function);
-        infer_definition_types(self.db(), definition).function_type(definition)
+        self.definition_inference(definition)
+            .function_type(definition)
     }
 
     fn current_function_type(&self) -> Option<FunctionType<'db>> {
@@ -2963,7 +2966,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     fn infer_definition(&mut self, node: impl Into<DefinitionNodeKey> + std::fmt::Debug + Copy) {
         let definition = self.index.expect_single_definition(node);
-        let result = infer_definition_types(self.db(), definition);
+        let result = self.definition_inference(definition);
         self.extend_definition(definition, result);
     }
 
@@ -3081,11 +3084,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return;
         }
 
-        if analyze_pattern_predicate(self.db(), destructure.predicate).is_always_true() {
+        if analyze_pattern_predicate_in(self.db(), env, destructure.predicate).is_always_true() {
             return;
         }
 
-        let subject_ty = pattern_subject_type(self.db(), destructure.predicate.subject(self.db()));
+        let subject_ty =
+            pattern_subject_type(self.db(), env, destructure.predicate.subject(self.db()));
 
         // a gradual subject cannot be shown to match *or* not to match, and code
         // that never said what it holds is not what this check is for. `Unknown`
@@ -3208,7 +3212,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let target_ty = match with_item.target_kind() {
             TargetKind::Sequence(unpack_position, unpack) => {
-                let unpacked = infer_unpack_types(self.db(), unpack);
+                let unpacked = self.unpack_types(unpack);
                 if unpack_position == UnpackPosition::First {
                     self.context.extend(unpacked.diagnostics());
                 }
@@ -3445,7 +3449,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         const MAX_EXACT_LOOP_HEADER_REACHABILITY_NODES: usize = 4096;
         let db = self.db();
 
-        let loop_header = loop_header_reachability(self.db(), definition);
+        let loop_header =
+            loop_header_reachability_in(self.db(), self.program_environment(), definition);
         let use_def = self
             .index
             .use_def_map(self.scope().file_scope_id(self.db()));
@@ -3627,8 +3632,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         predicate: PatternPredicate<'db>,
         definition: Definition<'db>,
     ) {
-        let ty =
-            pattern_success_types(self.db(), predicate).binding_type(definition.place(self.db()));
+        let ty = pattern_success_types_in(self.db(), self.program_environment(), predicate)
+            .binding_type(definition.place(self.db()));
         self.add_binding(pattern.into(), definition)
             .insert(self, ty);
     }
@@ -3944,7 +3949,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         if !matches!(self.region, InferenceRegion::Scope(..)) {
             // The statement owns every binding created while evaluating its shared value,
             // including assignment expressions in lambda defaults.
-            let inference = infer_expression_types(self.db(), shared_value, TypeContext::default());
+            let inference = self.standalone_expression_types(shared_value, TypeContext::default());
             if let Some(extra) = &inference.extra {
                 self.bindings.extend(extra.bindings.iter().copied());
             }
@@ -3955,15 +3960,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
             if let Some(unpack) = self.index.try_unpack(target) {
                 let inference =
-                    infer_expression_types(self.db(), shared_value, TypeContext::default());
+                    self.standalone_expression_types(shared_value, TypeContext::default());
                 self.extend_expression_without_bindings(inference);
 
-                let unpacked = infer_unpack_types(self.db(), unpack);
+                let unpacked = self.unpack_types(unpack);
                 self.context.extend(unpacked.diagnostics());
                 self.infer_unpacked_assignment_target(target, value, unpacked);
             } else {
                 self.infer_target(target, value, &|builder, tcx| {
-                    let inference = infer_expression_types(builder.db(), shared_value, tcx);
+                    let inference = builder.standalone_expression_types(shared_value, tcx);
                     builder.extend_expression_without_bindings(inference);
                     inference.expression_type(value.as_ref())
                 });
@@ -4607,7 +4612,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             declaring
                 .filter(|model| {
                     django::is_model(db, *model)
-                        && django::is_registered_model(db, *model) == Some(true)
+                        && django::is_registered_model(db, env, *model) == Some(true)
                 })
                 .map(|model| (model, django::FieldListKind::Ordering))
         } else if let Some((meta, declaring)) = meta.zip(declaring)
@@ -4664,7 +4669,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             Some(unpack) => {
                 // The assignment statement owns unpacking diagnostics so that targets without a
                 // name definition are still checked, and each diagnostic is reported only once.
-                let unpacked = infer_unpack_types(self.db(), unpack);
+                let unpacked = self.unpack_types(unpack);
                 unpacked.expression_type(target)
             }
             None => {
@@ -4676,7 +4681,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
                 let value_ty = if let Some(standalone_expression) = self.index.try_expression(value)
                 {
-                    let inference = infer_expression_types(self.db(), standalone_expression, tcx);
+                    let inference = self.standalone_expression_types(standalone_expression, tcx);
                     match assignment.owner() {
                         BindingsOwner::Definition => {
                             self.extend_expression(inference);
@@ -6691,7 +6696,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         assignment: Definition<'db>,
         definition: Definition<'db>,
     ) {
-        let value_ty = infer_definition_types(self.db(), assignment).expression_type(value);
+        let value_ty = self.definition_inference(assignment).expression_type(value);
         self.add_binding(key.into(), definition)
             .insert(self, value_ty);
     }
@@ -6777,7 +6782,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let loop_var_value_type = match for_stmt.target_kind() {
             TargetKind::Sequence(unpack_position, unpack) => {
-                let unpacked = infer_unpack_types(self.db(), unpack);
+                let unpacked = self.unpack_types(unpack);
                 if unpack_position == UnpackPosition::First {
                     self.context.extend(unpacked.diagnostics());
                 }
@@ -8232,6 +8237,27 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         ty
     }
 
+    /// the inference of the standalone `expression` of this region, in the reading this region is
+    /// read in: a creation reading of a statement reads the standalone expressions of its own
+    /// regions in that same reading
+    fn standalone_expression_types(
+        &self,
+        expression: Expression<'db>,
+        tcx: TypeContext<'db>,
+    ) -> &'db ExpressionInference<'db> {
+        infer_expression_types_in(self.db(), self.program_environment(), expression, tcx)
+    }
+
+    /// the inference of `definition`, as the reading this region is read in reads it
+    fn definition_inference(&self, definition: Definition<'db>) -> &'db DefinitionInference<'db> {
+        infer_definition_types_in(self.db(), self.program_environment(), definition)
+    }
+
+    /// the unpacking `unpack`, as the reading this region is read in reads it
+    fn unpack_types(&self, unpack: Unpack<'db>) -> &'db UnpackResult<'db> {
+        infer_unpack_types_in(self.db(), self.program_environment(), unpack)
+    }
+
     #[track_caller]
     fn infer_standalone_expression(
         &mut self,
@@ -8248,7 +8274,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         standalone_expression: Expression<'db>,
         tcx: TypeContext<'db>,
     ) -> Type<'db> {
-        let types = infer_expression_types(self.db(), standalone_expression, tcx);
+        let types = self.standalone_expression_types(standalone_expression, tcx);
         self.extend_expression(types);
 
         // Instead of calling `self.expression_type(expr)` after extending here, we get
@@ -9194,7 +9220,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let truncated = hasher.finish() as u32;
         let class_name = Name::new(format!("_TypedDict_{truncated:08x}"));
 
-        let module_scope = global_scope(db, db.program_file(self.file()));
+        let module_scope = global_scope(db, self.program_file());
         let anchor = DynamicTypedDictAnchor::Synthesized {
             scope: module_scope,
             range: dict.range(),
@@ -9361,7 +9387,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // Anchor at the module-scope so structural identity (driven entirely
         // by `spec`) determines the synthesized class. Different shapes produce
         // different specs; identical shapes unify across the file.
-        let module_scope = global_scope(db, db.program_file(self.file()));
+        let module_scope = global_scope(db, self.program_file());
         let anchor = DynamicNamedTupleAnchor::Anonymous {
             scope: module_scope,
             spec,
@@ -10934,7 +10960,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             //  `[... for a.x in not_iterable]
             let (iterable_type, element_type) = if is_first {
                 let result =
-                    infer_expression_types(builder.db(), builder.index.expression(iter), tcx);
+                    builder.standalone_expression_types(builder.index.expression(iter), tcx);
                 (
                     result.expression_type(iter),
                     builder
@@ -10982,7 +11008,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let mut infer_iterable_type = || {
             let expression = self.index.expression(iterable);
-            let result = infer_expression_types(self.db(), expression, TypeContext::default());
+            let result = self.standalone_expression_types(expression, TypeContext::default());
             let iterable_type = result.expression_type(iterable);
             let element_type = if comprehension.is_async() {
                 None
@@ -11005,7 +11031,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let target_type = match comprehension.target_kind() {
             TargetKind::Sequence(unpack_position, unpack) => {
-                let unpacked = infer_unpack_types(self.db(), unpack);
+                let unpacked = self.unpack_types(unpack);
                 if unpack_position == UnpackPosition::First {
                     self.context.extend(unpacked.diagnostics());
                 }
@@ -11053,7 +11079,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // See https://peps.python.org/pep-0572/#differences-between-assignment-expressions-and-assignment-statements
         if named.target.is_name_expr() && !self.in_string_annotation() {
             let definition = self.index.expect_single_definition(named);
-            let result = infer_definition_types(self.db(), definition);
+            let result = self.definition_inference(definition);
             self.extend_definition(definition, result);
             result.binding_type(definition)
         } else {
@@ -11136,8 +11162,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let db = self.db();
         let file_scope_id = self.scope().file_scope_id(db);
         let use_def = self.index.use_def_map(file_scope_id);
-        let use_id =
-            ast::ExprRef::Statement(statement).scoped_use_id(db, db.program_file(self.file()));
+        let use_id = ast::ExprRef::Statement(statement).scoped_use_id(db, self.program_file());
         let place = place_from_bindings_with_reachability_cache(
             db,
             env,
@@ -11158,8 +11183,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // is `Never` rather than a value that went missing
             Place::Undefined
                 if !use_def.bindings_at_use(use_id).any(|binding| {
-                    evaluate_reachability(db, use_def, binding.reachability_constraint)
-                        .may_be_true()
+                    evaluate_reachability_with_cache(
+                        db,
+                        self.program_environment(),
+                        Some(self.reachability_cache()),
+                        use_def.reachability_constraints(),
+                        use_def.predicates(),
+                        binding.reachability_constraint,
+                    )
+                    .may_be_true()
                 }) =>
             {
                 Type::Never
@@ -14181,6 +14213,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     for binding in bindings {
                         let static_reachability = evaluate_reachability_with_cache(
                             db,
+                            env,
                             Some(self.reachability_cache()),
                             reachability_constraints,
                             predicates,
@@ -14274,7 +14307,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let db = self.db();
         let env = self.program_environment();
-        let header = loop_header_reachability(db, definition);
+        let header = loop_header_reachability_in(db, env, definition);
         let use_def = self.index.use_def_map(definition.file_scope(db));
         let place = definition.place(db);
         let mut union = UnionBuilder::new(db, env);

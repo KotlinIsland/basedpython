@@ -54,6 +54,7 @@ use salsa::plumbing::AsId;
 use std::borrow::Cow;
 pub(super) use ty_python_core::frozen::{FrozenMap, FrozenSet, FrozenValueMap};
 
+use crate::types::creation;
 use crate::types::diagnostic::TypeCheckDiagnostics;
 use crate::types::exceptions::CallSolution;
 use crate::types::function::{FunctionDecorators, FunctionType};
@@ -244,6 +245,49 @@ fn normalize_collection_use_constraints<'db>(
             .collect();
         types.shrink_to_fit();
     }
+}
+
+/// [`infer_definition_types`] as the definition's region is read while its module runs the
+/// statement that evaluates it: in the creation reading of that statement, where what django
+/// adds to a model is known only for the models created before it (see
+/// [`crate::types::creation`])
+///
+/// only the creation readings themselves read through this query, so an ordinary query never
+/// depends on what it answers
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=|db, id, definition: Definition<'db>| {
+        DefinitionInference::cycle_initial(db, definition, Type::divergent(id))
+    },
+    cycle_fn=|db: &'db dyn Db, cycle, previous: &DefinitionInference<'db>, inference: DefinitionInference<'db>, definition: Definition<'db>| {
+        inference.cycle_normalized(db, previous, cycle, definition)
+    },
+    heap_size=ruff_memory_usage::heap_size
+)]
+pub(crate) fn infer_creation_definition_types<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> DefinitionInference<'db> {
+    let program_file = definition.program_file(db);
+    let python_file = program_file.python_file(db);
+    let module = parsed_module(db, python_file).load(db);
+    let index = semantic_index(db, program_file);
+    let env = ProgramEnvironment::from_program(creation::reading_program(
+        db,
+        program_file.program(db),
+        creation::definition_reading(db, definition),
+    ));
+
+    TypeInferenceBuilder::new(
+        db,
+        &env,
+        InferenceRegion::Definition(definition),
+        python_file.file(db),
+        program_file,
+        index,
+        &module,
+    )
+    .finish_definition(definition)
 }
 
 /// Infer all types for a [`Definition`] (including sub-expressions).
@@ -637,6 +681,59 @@ pub(super) fn infer_expression_types_impl<'db>(
     .finish_expression()
 }
 
+/// the inference of `expression` in the creation reading its region is read in
+fn infer_creation_expression_types<'db>(
+    db: &'db dyn Db,
+    expression: Expression<'db>,
+    tcx: TypeContext<'db>,
+) -> &'db ExpressionInference<'db> {
+    infer_creation_expression_types_impl(db, InferExpression::new(db, expression, tcx))
+}
+
+/// [`infer_expression_types`] in the creation reading the expression's region is read in, as
+/// [`infer_creation_definition_types`] reads a definition
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=expression_cycle_initial,
+    cycle_fn=|db, cycle, previous: &ExpressionInference<'db>, inference: ExpressionInference<'db>, input: InferExpression<'db>| {
+        let (expression, _) = input.into_inner(db);
+        let env = ProgramEnvironment::from_program(creation::reading_program(
+            db,
+            expression.program(db),
+            creation::expression_reading(db, expression),
+        ));
+        inference.cycle_normalized(db, &env, previous, cycle)
+    },
+    heap_size=ruff_memory_usage::heap_size
+)]
+pub(super) fn infer_creation_expression_types_impl<'db>(
+    db: &'db dyn Db,
+    input: InferExpression<'db>,
+) -> ExpressionInference<'db> {
+    let (expression, tcx) = input.into_inner(db);
+
+    let program_file = expression.program_file(db);
+    let python_file = program_file.python_file(db);
+    let module = parsed_module(db, python_file).load(db);
+    let index = semantic_index(db, program_file);
+    let env = ProgramEnvironment::from_program(creation::reading_program(
+        db,
+        program_file.program(db),
+        creation::expression_reading(db, expression),
+    ));
+
+    TypeInferenceBuilder::new(
+        db,
+        &env,
+        InferenceRegion::Expression(expression, tcx),
+        python_file.file(db),
+        program_file,
+        index,
+        &module,
+    )
+    .finish_expression()
+}
+
 fn expression_cycle_initial<'db>(
     db: &'db dyn Db,
     id: salsa::Id,
@@ -647,26 +744,12 @@ fn expression_cycle_initial<'db>(
     ExpressionInference::cycle_initial(expression.scope(db), cycle_recovery)
 }
 
-/// Infers the type of an `expression` that is guaranteed to be in the same file as the calling query.
-///
-/// This is a small helper around [`infer_expression_types()`] to reduce the boilerplate.
-/// Use [`infer_expression_type()`] if it isn't guaranteed that `expression` is in the same file to
-/// avoid cross-file query dependencies.
-pub(crate) fn infer_same_file_expression_type<'db>(
-    db: &'db dyn Db,
-    expression: Expression<'db>,
-    tcx: TypeContext<'db>,
-) -> Type<'db> {
-    let inference = infer_expression_types(db, expression, tcx);
-    inference.expression_type(expression.node_ref(db))
-}
-
 /// Infers the type of an expression where the expression might come from another file.
 ///
 /// Use this over [`infer_expression_types`] if the expression might come from another file than the
 /// enclosing query to avoid cross-file query dependencies.
 ///
-/// Use [`infer_same_file_expression_type`] if it is guaranteed that  `expression` is in the same
+/// Use [`infer_same_file_expression_type_in`] if it is guaranteed that  `expression` is in the same
 /// to avoid unnecessary salsa ingredients. This is normally the case inside the `TypeInferenceBuilder`.
 pub(crate) fn infer_expression_type<'db>(
     db: &'db dyn Db,
@@ -1092,6 +1175,96 @@ pub(super) fn infer_unpack_types<'db>(db: &'db dyn Db, unpack: Unpack<'db>) -> U
     let mut unpacker = Unpacker::new(db, &env, unpack.target_scope(db), program_file, &module);
     unpacker.unpack(unpack.target(db, &module), unpack.value(db));
     unpacker.finish()
+}
+
+/// [`infer_unpack_types`] in the creation reading of the unpacking's statement, as
+/// [`infer_creation_definition_types`] reads a definition
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=|_, id, _| UnpackResult::cycle_initial(Type::divergent(id)),
+    cycle_fn=|db, cycle, previous: &UnpackResult<'db>, result: UnpackResult<'db>, unpack: Unpack<'db>| {
+        let env = ProgramEnvironment::from_program(creation::reading_program(
+            db,
+            unpack.program_file(db).program(db),
+            creation::expression_reading(db, unpack.value(db).expression()),
+        ));
+        result.cycle_normalized(db, &env, previous, cycle)
+    },
+    heap_size=ruff_memory_usage::heap_size
+)]
+pub(super) fn infer_creation_unpack_types<'db>(
+    db: &'db dyn Db,
+    unpack: Unpack<'db>,
+) -> UnpackResult<'db> {
+    let program_file = unpack.program_file(db);
+    let module = parsed_module(db, program_file.python_file(db)).load(db);
+    let env = ProgramEnvironment::from_program(creation::reading_program(
+        db,
+        program_file.program(db),
+        creation::expression_reading(db, unpack.value(db).expression()),
+    ));
+    let mut unpacker = Unpacker::new(db, &env, unpack.target_scope(db), program_file, &module);
+    unpacker.unpack(unpack.target(db, &module), unpack.value(db));
+    unpacker.finish()
+}
+
+/// the inference of the standalone `expression` as the reading of `env` reads it: a creation
+/// reading of a statement reads the regions it may in their own creation readings
+pub(crate) fn infer_expression_types_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    expression: Expression<'db>,
+    tcx: TypeContext<'db>,
+) -> &'db ExpressionInference<'db> {
+    if creation::reads_own(db, env, || creation::expression_reading(db, expression)) {
+        infer_creation_expression_types(db, expression, tcx)
+    } else {
+        infer_expression_types(db, expression, tcx)
+    }
+}
+
+/// Infers the type of an `expression` that is guaranteed to be in the same file as the calling
+/// query, as the reading of `env` reads it (see [`infer_expression_types_in`]).
+///
+/// Use [`infer_expression_type()`] if it isn't guaranteed that `expression` is in the same file to
+/// avoid cross-file query dependencies.
+pub(crate) fn infer_same_file_expression_type_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    expression: Expression<'db>,
+    tcx: TypeContext<'db>,
+) -> Type<'db> {
+    infer_expression_types_in(db, env, expression, tcx).expression_type(expression.node_ref(db))
+}
+
+/// the inference of `definition` as the reading of `env` reads it, as
+/// [`infer_expression_types_in`] reads an expression
+pub(crate) fn infer_definition_types_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+) -> &'db DefinitionInference<'db> {
+    if creation::reads_own(db, env, || creation::definition_reading(db, definition)) {
+        infer_creation_definition_types(db, definition)
+    } else {
+        infer_definition_types(db, definition)
+    }
+}
+
+/// the unpacking `unpack` as the reading of `env` reads it, as [`infer_expression_types_in`]
+/// reads an expression
+pub(super) fn infer_unpack_types_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    unpack: Unpack<'db>,
+) -> &'db UnpackResult<'db> {
+    if creation::reads_own(db, env, || {
+        creation::expression_reading(db, unpack.value(db).expression())
+    }) {
+        infer_creation_unpack_types(db, unpack)
+    } else {
+        infer_unpack_types(db, unpack)
+    }
 }
 
 /// Returns the type of the nearest enclosing class for the given scope.

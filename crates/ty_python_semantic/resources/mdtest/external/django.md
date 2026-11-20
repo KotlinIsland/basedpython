@@ -1456,10 +1456,11 @@ Campus().siteproxy_ptr_id
 
 ### A model whose abstractness depends on itself
 
-A model whose abstractness depends on itself, through a relation django registers only where the
-model is concrete, has an answer that keeps changing as it is worked out, so it can't be told: the
-model may keep its `Meta`, and its relation may be registered, so the relation's query name is not
-reported, though a name no relation has still is. One whose answer settles has that answer.
+django evaluates a model's `Meta` while its class statement runs, before it registers the model's
+relations, so the value can't see the accessor the model's own relation adds: at runtime, reading it
+raises. Whether such a model is abstract can't be told, so it may keep its `Meta`, and its relation
+may be registered: the relation's query name is not reported, though a name no relation has still
+is.
 
 ```py
 from django.db import models
@@ -1486,14 +1487,13 @@ def _():
     # error: [invalid-field-lookup] "Model `Club` has no field `membr` (in lookup `membr__id`)"
     Club.objects.filter(membr__id=1)
 
-    # error: [unresolved-attribute] "Class `Guest` has no attribute `Meta`"
-    Guest.Meta
+    Guest.Meta  # no diagnostic
 ```
 
 ### A self-dependent abstractness read at module level
 
-Read first at module level rather than in a function, the answer is the same. Since whether `Club`
-has the accessor is what can't be told, the accessor reads as `Unknown` too.
+Read first at module level rather than in a function, the answer is the same. An accessor django may
+add reads as what it would be.
 
 ```py
 from django.db import models
@@ -1508,7 +1508,7 @@ class Member(models.Model):
         abstract = Club.member_set is not None
 
 Club.objects.filter(member__id=1)  # no diagnostic
-reveal_type(Club().member_set)  # revealed: RelatedManager[Member] | Unknown
+reveal_type(Club().member_set)  # revealed: RelatedManager[Member]
 ```
 
 ### A self-dependent abstractness after a module-level call
@@ -1570,6 +1570,11 @@ Club.objects.filter(member__id=1)  # no diagnostic
 
 ### Models whose abstractness depends on each other
 
+`Member`'s `Meta` reads an accessor of a model created after it, which it can't see, so whether
+`Member` is abstract can't be told. `Guest`'s reads `Member`'s accessor, which django may have added
+by then: where it has, `Guest` is abstract, and where it hasn't, reading it raises, so `Guest` is
+abstract wherever it is made at all, and `Club` gets no accessor from it.
+
 ```py
 from django.db import models
 
@@ -1580,6 +1585,7 @@ class Member(models.Model):
     club = models.ForeignKey(Club, on_delete=models.CASCADE)
 
     class Meta:
+        # error: [unresolved-attribute] "Class `Club` has no attribute `guest_set`"
         abstract = Club.guest_set is not None
 
 class Guest(models.Model):
@@ -1588,7 +1594,10 @@ class Guest(models.Model):
     class Meta:
         abstract = Club.member_set is not None
 
-Club.objects.filter(member__id=1, guest__id=1)  # no diagnostic
+Club.objects.filter(member__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Club` has no field `guest` (in lookup `guest__id`)"
+Club.objects.filter(guest__id=1)
 ```
 
 ### A model whose abstractness depends on its parent link
@@ -1628,6 +1637,780 @@ class Member(models.Model):
         del Meta
 
 Club.objects.filter(member__id=1)  # no diagnostic
+```
+
+### What a value read while a class statement runs sees
+
+A value django reads while a class statement runs, an option of its `Meta` or an argument of one of
+its fields, sees what the classes created before it added: the accessor of a relation declared
+earlier in the module is there, and that of one declared later is not.
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=100)
+
+class Before(models.Model):
+    class Meta:
+        abstract = Club.late is None
+
+class Late(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="late")
+
+class After(models.Model):
+    class Meta:
+        abstract = Club.late is None
+
+def _():
+    Before.Meta  # no diagnostic
+
+    # error: [unresolved-attribute] "Class `After` has no attribute `Meta`"
+    After.Meta
+```
+
+### Related names that read the accessors of earlier relations
+
+Each related name here reads the accessor the relation before it adds, so each relation is named
+after the one before it, as django names it.
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=100)
+
+class First(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r1")
+
+class Second(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r2" if Club.r1 is not None else "no2")
+
+class Third(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r3" if Club.r2 is not None else "no3")
+
+class Fourth(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r4" if Club.r3 is not None else "no4")
+
+class Fifth(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r5" if Club.r4 is not None else "no5")
+
+class Sixth(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r6" if Club.r5 is not None else "no6")
+
+def _():
+    Club.objects.filter(r1__id=1, r2__id=1, r3__id=1, r4__id=1, r5__id=1, r6__id=1)  # no diagnostic
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `no2` (in lookup `no2__id`)"
+    Club.objects.filter(no2__id=1)
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `no6` (in lookup `no6__id`)"
+    Club.objects.filter(no6__id=1)
+```
+
+### A proxy model whose `Meta` reads its own parent link
+
+```py
+from django.db import models
+
+class Place(models.Model):
+    name = models.CharField(max_length=100)
+
+class Restaurant(Place):
+    class Meta:
+        proxy = Place.restaurant is not None
+
+Restaurant.objects.all()  # no diagnostic
+Place.objects.filter(restaurant__id=1)  # no diagnostic
+```
+
+### A value that calls a function returning a later model
+
+A function may run at any time, so in its body what django adds to a model is not known: here, while
+`Restaurant`'s `Meta` is read, the `Pizzeria` the function makes has no parameters django gives it.
+
+```py
+from django.db import models
+
+class Place(models.Model):
+    name = models.CharField(max_length=100)
+
+def make():
+    return Pizzeria()
+
+class Restaurant(Place):
+    class Meta:
+        abstract = make() is None
+
+class Pizzeria(Restaurant):
+    pass
+
+Pizzeria(restaurant_ptr=None)  # no diagnostic
+Place.objects.filter(restaurant__id=1)  # no diagnostic
+```
+
+### Values that read a model of another module
+
+A model of a module the current one imports, which imports nothing that imports the current one, is
+created before any of the current module's statements runs, so a value read there sees all that
+django added to it.
+
+`app/__init__.py`:
+
+```py
+```
+
+`app/base.py`:
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=100)
+
+class Membership(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="members")
+
+class Timestamped(models.Model):
+    class Meta:
+        abstract = True
+        ordering = ["id"]
+```
+
+`app/models.py`:
+
+```py
+from django.db import models
+from app.base import Club, Timestamped
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Post(Timestamped):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="posts" if Club.members is not None else "no")
+
+    class Meta(Timestamped.Meta):
+        pass
+
+def _():
+    Author.objects.filter(posts__id=1)  # no diagnostic
+    Post.Meta  # no diagnostic
+
+    # error: [invalid-field-lookup] "Model `Author` has no field `no` (in lookup `no__id`)"
+    Author.objects.filter(no__id=1)
+```
+
+### Values that read a model of a module in an import cycle
+
+Either module of an import cycle may be the first one executed, so neither is known to be created
+before the other: a value that reads what django added to a model of the other one can't be told.
+
+`shop/__init__.py`:
+
+```py
+```
+
+`shop/catalog.py`:
+
+```py
+from django.db import models
+import shop.orders
+
+class Product(models.Model):
+    name = models.CharField(max_length=100)
+
+class Variant(models.Model):
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="variants")
+```
+
+`shop/orders.py`:
+
+```py
+from django.db import models
+from shop.catalog import Product
+
+class Customer(models.Model):
+    name = models.CharField(max_length=100)
+
+class Order(models.Model):
+    customer = models.ForeignKey(
+        Customer,
+        on_delete=models.CASCADE,
+        related_name="orders" if Product.variants is not None else "no",
+    )
+
+def _():
+    Customer.objects.filter(orders__id=1)  # no diagnostic
+    Customer.objects.filter(no__id=1)  # no diagnostic
+```
+
+### An import cycle through the `else` of a `let`
+
+The `else` of a `let` runs when its pattern doesn't match, so an import in it is one importing the
+module may run, as one in any other branch is: the two modules here are an import cycle.
+
+`market/__init__.py`:
+
+```py
+```
+
+`market/catalog.by`:
+
+```by
+from django.db import models
+
+let int(_count) := 1 else:
+    import market.orders
+    raise TypeError
+
+class Product(models.Model):
+    name = models.CharField(max_length=100)
+
+class Variant(models.Model):
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="variants")
+```
+
+`market/orders.py`:
+
+```py
+from django.db import models
+from market.catalog import Product
+
+class Customer(models.Model):
+    name = models.CharField(max_length=100)
+
+class Order(models.Model):
+    customer = models.ForeignKey(
+        Customer,
+        on_delete=models.CASCADE,
+        related_name="orders" if Product.variants is not None else "no",
+    )
+
+def _():
+    Customer.objects.filter(orders__id=1)  # no diagnostic
+    Customer.objects.filter(no__id=1)  # no diagnostic
+```
+
+### A model in a package whose `__init__` imports it
+
+A package's `__init__` is already being imported when the modules it imports run, so importing the
+package again from one of them runs nothing: the modules of a package are not an import cycle for
+that.
+
+`app/__init__.py`:
+
+```py
+```
+
+`app/models/__init__.py`:
+
+```py
+from .base import *
+from .club import *
+```
+
+`app/models/base.py`:
+
+```py
+from django.db import models
+
+class Stamped(models.Model):
+    status = models.CharField(max_length=1)
+
+    class Meta:
+        abstract = True
+        ordering = ["status"]
+```
+
+`app/models/club.py`:
+
+```py
+from django.db import models
+from .base import Stamped
+
+class Club(Stamped):
+    name = models.CharField(max_length=10)
+
+    class Meta(Stamped.Meta):
+        ordering = ["name"]
+
+def _():
+    Club.objects.filter(status="a")  # no diagnostic
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `statuz`"
+    Club.objects.filter(statuz="a")
+```
+
+### Imports that don't run when their module is imported
+
+An import in a function body runs when the function is called, and one under `if TYPE_CHECKING:`
+never runs, so neither makes the module importing them run after the module they name.
+
+`app/__init__.py`:
+
+```py
+```
+
+`app/base.py`:
+
+```py
+from typing import TYPE_CHECKING
+
+from django.db import models
+
+if TYPE_CHECKING:
+    from app.models import Club
+
+class Stamped(models.Model):
+    created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        abstract = True
+        ordering = ["created"]
+
+def latest_club() -> "Club | None":
+    from app.models import Club
+
+    return Club.objects.first()
+```
+
+`app/models.py`:
+
+```py
+from django.db import models
+from app.base import Stamped
+
+class Club(Stamped):
+    name = models.CharField(max_length=10)
+
+    class Meta(Stamped.Meta):
+        ordering = ["name"]
+
+class Member(Stamped):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE)
+
+def _():
+    Club.objects.filter(created__isnull=False, member__id=1)  # no diagnostic
+```
+
+### A `Meta` inheriting one whose model's abstractness can't be told
+
+`Stamped` is made by a module in an import cycle with the one making `Club`, so whether `Club`'s
+`Meta` inherits an abstract one, and so whether `Club` is abstract and keeps its `Meta`, can't be
+told: the `Meta` overrides nothing that can be reported.
+
+`cyc/__init__.py`:
+
+```py
+```
+
+`cyc/base.py`:
+
+```py
+from django.db import models
+import cyc.models
+
+class Stamped(models.Model):
+    class Meta:
+        abstract = True
+        ordering = ["id"]
+```
+
+`cyc/models.py`:
+
+```py
+from django.db import models
+from cyc.base import Stamped
+
+class Club(Stamped):
+    name = models.CharField(max_length=10)
+
+    class Meta(Stamped.Meta):
+        ordering = ["name"]
+```
+
+### Models made by one compound statement
+
+The statements of a block run in order, so a model made earlier in the same `try:` or `if` block is
+created before a later one in it.
+
+```py
+import sys
+from django.db import models
+
+try:
+    class Club(models.Model):
+        name = models.CharField(max_length=10)
+
+    class Member(models.Model):
+        club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="members")
+
+except ImportError:
+    pass
+
+if sys.version_info >= (3, 8):
+    class Shelf(models.Model):
+        name = models.CharField(max_length=10)
+
+    class Book(models.Model):
+        shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE)
+
+def _():
+    Club().members  # no diagnostic
+    Shelf().book_set  # no diagnostic
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `membrs` (in lookup `membrs__id`)"
+    Club.objects.filter(membrs__id=1)
+```
+
+### Models a block certainly made
+
+The `else` of a `try` runs only once its body has run to its end, so the models the body makes are
+created there. A branch of an `if` whose tests literals decide is taken whatever the program, as the
+body of `if True:` is, so once the `if` has run, so have all of that branch's statements.
+
+```py
+from django.db import models
+
+try:
+    class Club(models.Model):
+        name = models.CharField(max_length=10)
+
+    class Guest(models.Model):
+        club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="guests")
+
+except ImportError:
+    raise
+else:
+    class Member(models.Model):
+        club = models.ForeignKey(
+            Club,
+            on_delete=models.CASCADE,
+            related_name="members" if Club.guests is not None else "no",
+        )
+
+if True:
+    class Shelf(models.Model):
+        name = models.CharField(max_length=10)
+
+    class Book(models.Model):
+        shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="books")
+
+class Lamp(models.Model):
+    shelf = models.ForeignKey(
+        Shelf,
+        on_delete=models.CASCADE,
+        related_name="lamps" if Shelf.books is not None else "no",
+    )
+
+def _():
+    Club.objects.filter(members__id=1)  # no diagnostic
+    Shelf.objects.filter(lamps__id=1)  # no diagnostic
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `no` (in lookup `no__id`)"
+    Club.objects.filter(no__id=1)
+
+    # error: [invalid-field-lookup] "Model `Shelf` has no field `no` (in lookup `no__id`)"
+    Shelf.objects.filter(no__id=1)
+```
+
+### Branches a literal test decides
+
+A test whose literals decide it without types takes the same branch whatever the program: `if 0:`
+takes its `else`, and `None`, `""` and `b""` are false as `0` is, so a later `elif 1:` is taken. A
+test only types decide, as `flag` here, leaves every later branch undecided, and the body of a loop
+may stop at any statement, even under `while True:`: which accessors `Shelf` has by `Reader` can't
+be told.
+
+```py
+from django.db import models
+
+def get_flag() -> bool:
+    return True
+
+flag = get_flag()
+
+class Club(models.Model):
+    name = models.CharField(max_length=10)
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+
+if 0:
+    pass
+else:
+    class A(models.Model):
+        club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="a_set")
+
+if None:
+    pass
+elif "":  # error: [redundant-condition]
+    pass
+elif b"":  # error: [redundant-condition]
+    pass
+else:
+    class B(models.Model):
+        club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="b_set")
+
+if 0:
+    pass
+elif 1:
+    class C(models.Model):
+        club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="c_set")
+
+if flag:
+    pass
+elif True:
+    class D(models.Model):
+        shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="d_set")
+
+while True:
+    class E(models.Model):
+        shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="e_set")
+
+    break
+
+class Reader(models.Model):
+    a = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="ra" if Club.a_set is not None else "na")
+    b = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="rb" if Club.b_set is not None else "nb")
+    c = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="rc" if Club.c_set is not None else "nc")
+    d = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="rd" if Shelf.d_set is not None else "nd")
+    e = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="re" if Shelf.e_set is not None else "ne")
+
+def _():
+    Club.objects.filter(ra__id=1, rb__id=1, rc__id=1)  # no diagnostic
+    Shelf.objects.filter(nd__id=1, ne__id=1)  # no diagnostic
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `na` (in lookup `na__id`)"
+    Club.objects.filter(na__id=1)
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `nb` (in lookup `nb__id`)"
+    Club.objects.filter(nb__id=1)
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `nc` (in lookup `nc__id`)"
+    Club.objects.filter(nc__id=1)
+```
+
+### Many models created before a value
+
+A value sees what each model created before it added however many there are: `Reader` is the
+sixteenth model of the module after `Club` and `Later` the seventeenth, and each sees the accessor
+of the first model, the eighth and the last one before it.
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=10)
+
+class M1(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r1")
+
+class M2(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r2")
+
+class M3(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r3")
+
+class M4(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r4")
+
+class M5(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r5")
+
+class M6(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r6")
+
+class M7(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r7")
+
+class M8(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r8")
+
+class M9(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r9")
+
+class M10(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r10")
+
+class M11(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r11")
+
+class M12(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r12")
+
+class M13(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r13")
+
+class M14(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r14")
+
+class M15(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="r15")
+
+class Reader(models.Model):
+    first = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="f" if Club.r1 is not None else "no1")
+    eighth = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="g" if Club.r8 is not None else "no8")
+    last = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="h" if Club.r15 is not None else "no15")
+
+class Later(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="k" if Club.h is not None else "no16")
+
+def _():
+    Club.objects.filter(f__id=1, g__id=1, h__id=1, k__id=1)  # no diagnostic
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `no1` (in lookup `no1__id`)"
+    Club.objects.filter(no1__id=1)
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `no8` (in lookup `no8__id`)"
+    Club.objects.filter(no8__id=1)
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `no15` (in lookup `no15__id`)"
+    Club.objects.filter(no15__id=1)
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `no16` (in lookup `no16__id`)"
+    Club.objects.filter(no16__id=1)
+```
+
+### A relation to a model made in a block that may not have run to its end
+
+A `try:` body may stop at any statement, so `Club` is not known to be created when `Member` is made:
+which model `Member`'s relation is registered on can't be told there, and `Club` may still have the
+accessor.
+
+```py
+from django.db import models
+
+try:
+    class Club(models.Model):
+        name = models.CharField(max_length=10)
+
+except ImportError:
+    raise
+
+class Member(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="members")
+
+def _():
+    Club().members  # no diagnostic
+```
+
+### A mistyped `Meta` option
+
+An option's annotation is checked as any other: the error is reported once.
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=10)
+
+    class Meta:
+        # error: [invalid-assignment] "Object of type `None` is not assignable to `bool`"
+        abstract: bool = None
+        ordering = ["name"]
+```
+
+### An option unpacked from a tuple
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=10)
+
+class Member(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="members")
+
+class Kid(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="kids")
+
+    class Meta:
+        abstract, verbose_name = Club.members is not None, "kid"
+
+def _():
+    # error: [unresolved-attribute] "Object of type `Club` has no attribute `kids`"
+    Club().kids
+```
+
+### An option bound in a branch or by a pattern
+
+An option bound in the branches of an `if`, or by the capture of a `match` case, is read as the
+class statement runs too: the test and the subject see the accessor `Club`'s earlier relation added,
+so both models are abstract, and their relations are not registered on `Club`.
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=10)
+
+class Guest(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE)
+
+class Member(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE)
+
+    class Meta:
+        if Club.guest_set is not None:
+            abstract = True
+        else:
+            abstract = False
+
+class Visitor(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE)
+
+    class Meta:
+        match Club.guest_set is not None:
+            case abstract:
+                pass
+
+def _():
+    Club.objects.filter(guest__id=1)  # no diagnostic
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `member` (in lookup `member__id`)"
+    Club.objects.filter(member__id=1)
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `visitor` (in lookup `visitor__id`)"
+    Club.objects.filter(visitor__id=1)
+```
+
+The pattern of a `.by` `let` binds an option the same way, with an `else` or without one.
+
+`shelves.by`:
+
+```by
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+
+class Book(models.Model):
+    shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE)
+
+class Lamp(models.Model):
+    shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE)
+
+    class Meta:
+        # error: [non-overlapping-type-test]
+        let (abstract, _label) := (Shelf.book_set is not None, "lamp")
+
+class Rug(models.Model):
+    shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE)
+
+    class Meta:
+        # error: [non-overlapping-type-test]
+        let bool(abstract) := Shelf.book_set is not None else:
+            raise TypeError
+
+def _():
+    Shelf.objects.filter(book__id=1)  # no diagnostic
+
+    # error: [invalid-field-lookup] "Model `Shelf` has no field `lamp` (in lookup `lamp__id`)"
+    Shelf.objects.filter(lamp__id=1)
+
+    # error: [invalid-field-lookup] "Model `Shelf` has no field `rug` (in lookup `rug__id`)"
+    Shelf.objects.filter(rug__id=1)
 ```
 
 ### A custom user model
@@ -1690,6 +2473,57 @@ Guest(abstractbaseuser_ptr_id=1)
 
 # error: [invalid-field-lookup] "Model `Guest` has no field `permissionsmixin_ptr`"
 Guest.objects.filter(permissionsmixin_ptr=1)
+```
+
+### A stub `Meta` whose class inherits `abstract`
+
+What a stub leaves unsaid is read from the class it describes, and that class finds a name its body
+doesn't bind on its own bases, not on those the stub gives. Here the runtime `Base.Meta` inherits
+`abstract = True` from a mixin a model may also take as its `Meta`, which would reset it, so whether
+`Base` is abstract can't be told: whether it keeps its `Meta` is not reported, and neither is a link
+to it.
+
+`lib/models.pyi`:
+
+```pyi
+from typing import ClassVar
+from django.db import models
+
+class Base(models.Model):
+    title: models.CharField[str, str]
+
+    class Meta:
+        abstract: ClassVar[bool]
+```
+
+`lib/models.py`:
+
+```py
+from django.db import models
+
+class _AbstractMeta:
+    abstract = True
+
+class Base(models.Model):
+    title = models.CharField(max_length=10)
+
+    class Meta(_AbstractMeta):
+        pass
+```
+
+```py
+from django.db import models
+from lib.models import Base
+
+class Kid(Base):
+    class Meta(Base.Meta):  # no diagnostic
+        ordering = ["title"]
+
+class Lid(Base):
+    pass
+
+def _(lid: Lid):
+    reveal_type(lid.base_ptr)  # revealed: Unknown
 ```
 
 ### A relation whose target can't be resolved
@@ -1822,23 +2656,24 @@ class Shop(models.Model):
 Shop.Meta
 ```
 
-A model whose abstractness can't be told may keep its `Meta`, so that `Meta` is checked too: one
-whose `Meta` inherits `abstract = True` from a class that may have been the `Meta` of another
-abstract model, and reset there, or one whose `abstract` has no known truth value.
+A model whose abstractness can't be told may or may not keep its `Meta`, so whether that `Meta`
+overrides anything can't be told either, and nothing is reported: one whose `Meta` inherits
+`abstract = True` from a class that may have been the `Meta` of another abstract model, and reset
+there, or one whose `abstract` has no known truth value.
 
 ```py
 class AbstractMeta:
     abstract = True
 
 class Draft(Stamped):
-    class Meta(AbstractMeta):  # error: [invalid-attribute-override]
+    class Meta(AbstractMeta):  # no diagnostic
         ordering = ["created"]
 
 def is_abstract() -> bool:
     return True
 
 class Undecided(Stamped):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # no diagnostic
         abstract = is_abstract()
 ```
 
@@ -1859,6 +2694,38 @@ class Lid(Base):
 
     class Meta:  # no diagnostic
         ordering = ["size"]
+```
+
+## A type test in an option of a `.by` model
+
+A type test such as `is` or `cast!` in an option is read as the class statement runs, as every
+option is. Whether `make()` gives an `int` can't be told, so neither model is known to be abstract
+or concrete, and the accessors their relations may add are not reported.
+
+```by
+from django.db import models
+
+def make() -> object:
+    return 1
+
+class Club(models.Model):
+    name = models.CharField(max_length=10)
+
+class Member(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="members")
+
+    class Meta:
+        abstract = make() is int
+
+class Kid(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="kids")
+
+    class Meta:
+        abstract = (make() cast! int) == 0
+
+def _():
+    Club().members  # no diagnostic
+    Club().kids  # no diagnostic
 ```
 
 ## Model `Meta.ordering`

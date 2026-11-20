@@ -41,6 +41,7 @@ use crate::place::{
     builtins_symbol, is_basedpython_implicit_typing_name, module_type_implicit_global_symbol,
 };
 use crate::types::ProgramEnvironment;
+use ty_python_core::ProgramFile;
 
 /// whether an ordinary lexical lookup owns `name`: a binding or a declaration
 /// anywhere in the visible scope chain, or a builtin
@@ -88,9 +89,10 @@ fn claimed_by_lexical_scope_impl(
     name: &str,
     ignore_case_name_bindings: bool,
 ) -> bool {
-    let index = semantic_index(db, db.program_file(file));
+    let program_file = ProgramFile::new(db, file, env.program(db));
+    let index = semantic_index(db, program_file);
     for (ancestor_id, _) in index.visible_ancestor_scopes(scope.file_scope_id(db)) {
-        let ancestor_scope = ancestor_id.to_scope_id(db, db.program_file(file));
+        let ancestor_scope = ancestor_id.to_scope_id(db, program_file);
         if place_table(db, ancestor_scope)
             .symbol_by_name(name)
             .is_some_and(|symbol| {
@@ -126,7 +128,7 @@ pub(crate) fn claimed_by_name_resolution(
     claimed_by_lexical_scope(db, env, file, scope, name)
         // states the intent directly rather than leaning on the fact that the
         // builtins lookup above happens to fall back to `types.ModuleType` too
-        || !module_type_implicit_global_symbol(db, db.program_file(file), name)
+        || !module_type_implicit_global_symbol(db, ProgramFile::new(db, file, env.program(db)), name)
             .place
             .is_undefined()
         || is_basedpython_implicit_typing_name(name)

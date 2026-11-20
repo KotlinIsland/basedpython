@@ -655,7 +655,7 @@ impl<'db> AssignmentAttributeWriteEvaluator<'_, 'db, '_, '_> {
         // declared, and a conversion dunder materializes the call. both sides ask
         // `value_conversions`, so neither can accept what the other cannot
         let file = self.builder.file();
-        let model = crate::SemanticModel::new(db, db.program_file(file));
+        let model = crate::SemanticModel::new(db, self.builder.program_file());
         // the transpiler recovers the target type by looking the attribute up on the
         // object. accept a conversion only when that agrees with the type actually
         // being enforced here — for a descriptor or property the two can differ, and

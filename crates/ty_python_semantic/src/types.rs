@@ -46,8 +46,9 @@ pub use self::diagnostic::{
 pub(crate) use self::infer::{
     ArgumentContextOrigin, InferredDeclaration, TruthinessAnalyzer, TypeContext,
     TypeExpressionFlags, infer_complete_scope_types, infer_deferred_types, infer_definition_types,
-    infer_expression_type, infer_expression_types, infer_same_file_expression_type,
-    infer_scope_types, is_discarded_dict_key_assignment, original_class_type,
+    infer_expression_type, infer_expression_types, infer_expression_types_in,
+    infer_same_file_expression_type_in, infer_scope_types, is_discarded_dict_key_assignment,
+    original_class_type,
 };
 use self::infer::{
     implicit_alias_parameters, infer_function_default_types, infer_implicit_alias_type,
@@ -197,6 +198,7 @@ mod context_manager;
 pub mod context_params;
 pub(crate) mod context_sensitive;
 pub(crate) mod conversions;
+pub(crate) mod creation;
 mod cyclic;
 pub(crate) mod dedicated;
 mod deferred;
@@ -440,7 +442,7 @@ fn report_external(
         return;
     }
 
-    let suppressions = suppressions(db, db.program_file(file).python_file(db));
+    let suppressions = suppressions(db, crate::types::context::chosen_python_file(db, file));
 
     for diagnostic in external {
         let suppression = diagnostic

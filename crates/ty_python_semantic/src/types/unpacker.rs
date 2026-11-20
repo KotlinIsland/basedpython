@@ -12,6 +12,7 @@ use ruff_text_size::Ranged;
 
 use crate::Db;
 use crate::types::dict::dict_literal_key_value_types;
+use crate::types::infer::infer_expression_types_in;
 use crate::types::infer::{ExpressionInference, FrozenMap};
 use crate::types::tuple::promotion::TupleSizePromotionConstraints;
 use crate::types::tuple::{
@@ -20,7 +21,7 @@ use crate::types::tuple::{
 };
 use crate::types::{
     KnownClass, Type, TypeCheckDiagnostics, TypeContext, UnionBuilder, UnionType,
-    infer_expression_types, report_iteration_over_character,
+    report_iteration_over_character,
 };
 use ty_python_core::ExpressionNodeKey;
 use ty_python_core::ProgramFile;
@@ -88,8 +89,9 @@ impl<'db, 'ast> Unpacker<'db, 'ast> {
             "Unpacking target must be a list or tuple expression"
         );
 
-        let value_inference = infer_expression_types(
+        let value_inference = infer_expression_types_in(
             self.context.db(),
+            self.context.program_environment(),
             value.expression(),
             TypeContext::default(),
         );

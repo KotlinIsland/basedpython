@@ -67,6 +67,10 @@ impl get_size2::GetSize for ProgramFile<'_> {}
 
 impl<'db> ProgramFile<'db> {
     pub fn new(db: &'db dyn Db, file: File, program: Program<'db>) -> Self {
+        if program.creation(db).is_none() {
+            crate::program::assert_outside_creation_reading();
+        }
+        let program = program.file_program(db);
         let python_file = PythonFile::new(db, file, program.python_version(db));
         Self::new_internal(db, python_file, program)
     }

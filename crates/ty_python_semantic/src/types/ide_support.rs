@@ -3545,7 +3545,11 @@ pub fn inherited_parameter_source(
     if !overloads.is_empty() && implementation.is_some() {
         return Some(ParameterTypeSource::Overloads(function.name(db).clone()));
     }
-    let module = parsed_module(db, db.program_file(model.file()).python_file(db)).load(db);
+    let module = parsed_module(
+        db,
+        crate::types::context::chosen_python_file(db, model.file()),
+    )
+    .load(db);
     let function_node = definition.scope(db).node(db).as_function()?.node(&module);
     overridden_member_name(model, function_node).map(ParameterTypeSource::Method)
 }
@@ -3866,7 +3870,7 @@ pub fn extension_members<'db>(
         .erase_restriction(db)
         .nominal_class(db, env)
         .or_else(|| receiver.to_class_type(db));
-    for &extension in applicable_extensions(db, file) {
+    for &extension in applicable_extensions(db, ProgramFile::new(db, file, env.program(db))) {
         if let Some(receiver_class) = receiver_class
             && !extension_can_apply(db, env, file, extension, receiver_class)
         {
@@ -4826,7 +4830,11 @@ fn declared_parameter<'s, 'db>(
     parameter: &ast::Parameter,
 ) -> Option<&'s Parameter<'db>> {
     let db = model.db();
-    let module = parsed_module(db, db.program_file(model.file()).python_file(db)).load(db);
+    let module = parsed_module(
+        db,
+        crate::types::context::chosen_python_file(db, model.file()),
+    )
+    .load(db);
     let function = definition.scope(db).node(db).as_function()?.node(&module);
     let position = function
         .parameters

@@ -485,7 +485,7 @@ fn is_basedpython_source(db: &dyn Db, file: File) -> bool {
 
 /// whether the author wrote the name at `range` in `file`, rather than the parser
 fn written_by_author(db: &dyn Db, file: File, range: TextRange, name: &str) -> bool {
-    let module = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let module = parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
     module
         .generated_names()
         .get(range, Name::new(name))

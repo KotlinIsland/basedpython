@@ -49,6 +49,7 @@ use crate::types::extensions::{
     extensions_in_module, own_member,
 };
 use ty_module_resolver::ImportingFile;
+use ty_python_core::ProgramFile;
 
 /// the protocols (or abstract classes) a conformance extension declares its
 /// target conforms to — the extension's explicit bases, which is exactly where
@@ -80,11 +81,11 @@ pub(crate) fn declared_conformances<'db>(
     cycle_initial = |_, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size
 )]
-pub(crate) fn visible_conformances(
-    db: &dyn Db,
-    file: File,
-) -> Box<[(StaticClassLiteral<'_>, ClassType<'_>)]> {
-    if !file.source_type(db).is_basedpython() {
+pub(crate) fn visible_conformances<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Box<[(StaticClassLiteral<'db>, ClassType<'db>)]> {
+    if !file.file(db).source_type(db).is_basedpython() {
         return Box::default();
     }
     let mut conformances = Vec::new();
@@ -107,7 +108,7 @@ pub fn declares_conformances(db: &dyn Db, file: File) -> bool {
     if !file.source_type(db).is_basedpython() {
         return false;
     }
-    extensions_in_module(db, file)
+    extensions_in_module(db, db.program_file(file))
         .iter()
         .any(|&extension| !declared_conformances(db, extension).is_empty())
 }
@@ -129,7 +130,10 @@ pub(crate) fn eagerly_imported_modules(db: &dyn Db, file: File) -> Vec<String> {
     for module_name in imported_module_names(db, file) {
         let Some(target) = resolve_module(
             db,
-            ImportingFile::File(file, db.program_file(file).resolver_environment(db)),
+            ImportingFile::File(
+                file,
+                crate::types::context::chosen_resolver_environment(db, file),
+            ),
             &module_name,
         )
         .and_then(|m| m.file(db)) else {
@@ -169,7 +173,9 @@ pub(crate) fn conformance_for<'db>(
     receiver_class: ClassType<'db>,
     protocol: ClassLiteral<'db>,
 ) -> Option<(StaticClassLiteral<'db>, ClassType<'db>)> {
-    for &(extension, declared) in visible_conformances(db, file) {
+    for &(extension, declared) in
+        visible_conformances(db, ProgramFile::new(db, file, env.program(db)))
+    {
         if declared.class_literal(db) != protocol {
             continue;
         }
@@ -199,7 +205,7 @@ pub(crate) fn repair_with_conformance<'db>(
     if !file.source_type(db).is_basedpython() {
         return None;
     }
-    let conformances = visible_conformances(db, file);
+    let conformances = visible_conformances(db, ProgramFile::new(db, file, env.program(db)));
     if conformances.is_empty() {
         return None;
     }
@@ -285,7 +291,12 @@ pub(crate) fn witness_table<'db>(
         let supplier = if own_member(db, conformance, name).is_some() {
             Some(conformance)
         } else {
-            protocol_extension_supplying(db, from_file, protocol.class_literal(db), name)
+            protocol_extension_supplying(
+                db,
+                db.program_file(from_file),
+                protocol.class_literal(db),
+                name,
+            )
         };
         let Some(supplier) = supplier else {
             continue;
@@ -309,7 +320,7 @@ pub(crate) fn witness_table<'db>(
 /// `name`, if any
 fn protocol_extension_supplying<'db>(
     db: &'db dyn Db,
-    file: File,
+    file: ProgramFile<'db>,
     protocol: ClassLiteral<'db>,
     name: &str,
 ) -> Option<StaticClassLiteral<'db>> {
@@ -532,7 +543,7 @@ pub(crate) fn validate_conformance_declaration<'db>(
             let supplied_here = own_member(db, extension, name).is_some()
                 || protocol_extension_supplying(
                     db,
-                    extension.file(db),
+                    extension.program_file(db),
                     interface.class_literal(db),
                     name,
                 )
@@ -602,7 +613,7 @@ pub(crate) fn validate_conformance_declaration<'db>(
             if own_member(db, extension, name).is_none()
                 && let Some(default) = protocol_extension_supplying(
                     db,
-                    extension.file(db),
+                    extension.program_file(db),
                     interface.class_literal(db),
                     name,
                 )
@@ -622,7 +633,7 @@ pub(crate) fn validate_conformance_declaration<'db>(
                 own_member(db, extension, name).is_none()
                     && protocol_extension_supplying(
                         db,
-                        extension.file(db),
+                        extension.program_file(db),
                         interface.class_literal(db),
                         name,
                     )
@@ -707,7 +718,7 @@ fn conflicting_conformance<'db>(
     interface: ClassType<'db>,
 ) -> Option<StaticClassLiteral<'db>> {
     let mut seen_self = false;
-    for &(candidate, declared) in visible_conformances(db, extension.file(db)) {
+    for &(candidate, declared) in visible_conformances(db, extension.program_file(db)) {
         if candidate == extension {
             seen_self = true;
             continue;
