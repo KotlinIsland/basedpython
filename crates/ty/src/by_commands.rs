@@ -378,7 +378,7 @@ pub(crate) fn stage_run(
         .collect();
     write_project_module(&mut staging, &root, &carried)?;
     let mirror = Mirror::of(&staging, &roots, &root);
-    staging.finish()?;
+    staging.finish(&roots, &root)?;
     Ok(Ok(StagedRun {
         cwd,
         project,
@@ -1267,7 +1267,7 @@ pub(crate) fn cmd_build(
     if print_manifest {
         print_build_manifest(&staging, &roots, &root, &requirements)?;
     }
-    staging.finish()?;
+    staging.finish(&roots, &root)?;
 
     let status = status?;
     if !matches!(status, ExitStatus::Success) {
@@ -1802,7 +1802,7 @@ pub(crate) fn cmd_compile(
     // actually on disk. a manifest left describing the run before would have the
     // *next* run prune against a tree that no longer exists, leaving behind files
     // no source produces — an importable module nobody wrote
-    staging.finish()?;
+    staging.finish(&roots, &root)?;
 
     compiling?;
     // the transpile's verdict is answered after the tree is finished, the way

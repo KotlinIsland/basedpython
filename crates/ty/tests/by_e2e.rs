@@ -1234,6 +1234,110 @@ fn run_finds_a_uv_workspace_member_in_src_layout() {
     );
 }
 
+/// a module two module roots provide is refused by `by run` and `by build`, which lay every root
+/// out in one directory, where python imports the package of the name while `by check` checks the
+/// module of the root it searches first: the program would run another module than the one checked
+#[test]
+fn run_and_build_refuse_a_module_two_module_roots_provide() {
+    let dir = Scratch::new("by_cli_two_roots_one_module");
+    for (path, source) in [
+        (
+            "pyproject.toml",
+            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
+        ),
+        ("src/x.by", "def fx() -> str:\n    return \"src\"\n"),
+        ("x/__init__.by", "def fx() -> int:\n    return 1\n"),
+        ("main.by", "from x import fx\n\nprint(fx().upper())\n"),
+    ] {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(args)
+            .current_dir(&*dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+    let refused = |output: &std::process::Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        !output.status.success()
+            && stderr.contains("both provide the module `x`")
+            && stderr.contains(&format!("{}`", Path::new("src").join("x.by").display()))
+            && stderr.contains(&format!(
+                "{}`",
+                Path::new("x").join("__init__.by").display()
+            ))
+    };
+
+    let ran = by(&["run", "main"]);
+    assert!(refused(&ran), "`by run` refuses the module\n{ran:?}");
+    assert!(
+        ran.stdout.is_empty() && !String::from_utf8_lossy(&ran.stderr).contains("AttributeError"),
+        "nothing ran\n{ran:?}"
+    );
+    let built = by(&["build"]);
+    assert!(refused(&built), "`by build` refuses the module\n{built:?}");
+}
+
+/// a module of the workspace root and a package of a uv workspace member's `src` of one name are
+/// refused as the module of two roots of one project are
+#[cfg(feature = "test-uv")]
+#[test]
+fn run_refuses_a_module_the_workspace_root_and_a_member_both_provide() {
+    let dir = Scratch::new("by_cli_run_uv_member_shadowed");
+    for (path, source) in [
+        (
+            "pyproject.toml",
+            "[project]\nname = \"w\"\nversion = \"0.1.0\"\nrequires-python = \">=3.13\"\n\
+             [tool.uv.workspace]\nmembers = [\"pkgs/*\"]\n[tool.ty]\n",
+        ),
+        ("m.by", "def fm() -> str:\n    return \"root\"\n"),
+        (
+            "pkgs/m/pyproject.toml",
+            "[project]\nname = \"m\"\nversion = \"0.1.0\"\nrequires-python = \">=3.13\"\n",
+        ),
+        (
+            "pkgs/m/src/m/__init__.by",
+            "def fm() -> int:\n    return 1\n",
+        ),
+        ("main2.by", "from m import fm\n\nprint(fm().upper())\n"),
+    ] {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    let mut command = by_command();
+    without_user_configuration(command.env_clear());
+    let ran = command
+        .envs(ty_project::uv_test_env_vars())
+        .envs(std::env::var_os(EnvVars::PYTHON).map(|python| (EnvVars::PYTHON, python)))
+        .env("UV", "uv")
+        .env("UV_CACHE_DIR", dir.join("cache"))
+        .env("UV_OFFLINE", "1")
+        .env("UV_PYTHON_DOWNLOADS", "never")
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .env(EnvVars::TY_UV, "1")
+        .args(["run", "main2"])
+        .current_dir(&*dir)
+        .output()
+        .expect("failed to spawn by");
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert!(
+        !ran.status.success()
+            && stderr.contains("both provide the module `m`")
+            && stderr.contains(&format!("{}m.by`", std::path::MAIN_SEPARATOR))
+            && stderr.contains(&format!(
+                "{}`",
+                Path::new("src").join("m").join("__init__.by").display()
+            )),
+        "`by run` refuses the module\n{ran:?}"
+    );
+    assert!(ran.stdout.is_empty(), "nothing ran\n{ran:?}");
+}
+
 /// write a project of package members under `dir`, each answering with its own
 /// dotted name
 fn write_package_project(dir: &std::path::Path) {
@@ -11196,10 +11300,11 @@ fn build_writes_the_initializer_of_a_package_without_one() {
     );
 }
 
-/// two module roots holding a directory of the same name build into one directory, which has
-/// the initializer either of them brought, and is given one only when neither did
+/// two module roots holding a directory of the same name would build into one directory, a package
+/// holding the modules of both, while `by check` reads the package of the root it searches first:
+/// the build refuses it rather than write an initializer for the one that has none
 #[test]
-fn build_writes_no_initializer_where_another_root_brings_one() {
+fn build_refuses_a_directory_package_another_root_brings_a_package_of() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
@@ -11223,14 +11328,19 @@ fn build_writes_no_initializer_where_another_root_brings_one() {
         .output()
         .expect("failed to spawn by");
 
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "by build failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        fs::read_to_string(dir.path().join("build/app/__init__.py")).ok(),
-        Some("V = 'lib init'\n".to_owned())
+        !output.status.success()
+            && stderr.contains("both provide the module `app`")
+            && stderr.contains(&format!(
+                "{}`",
+                Path::new("lib").join("app").join("__init__.py").display()
+            ))
+            && stderr.contains(&format!(
+                "{}`",
+                Path::new("src").join("app").join("Consts.by").display()
+            )),
+        "by build refuses the package:\n{stderr}"
     );
 }
 

@@ -42,8 +42,9 @@ fn is_directory_package(db: &ProjectDatabase, directory: &SystemPath) -> bool {
 /// every file the staging laid out from a source lands at the source's path below its module
 /// root, so each directory between the file and the top of the tree is the build's copy of the
 /// matching directory of the project. two module roots holding a directory of the same name lay
-/// both out into one, which is a package when either is, and already has an initializer when
-/// either brought one
+/// both out into one, which is given no initializer when either brought one, so that
+/// [`Staging::finish`] refuses the name the two provide rather than this reporting a collision of
+/// initializers
 pub fn stage_package_initializers(
     db: &ProjectDatabase,
     staging: &mut Staging,

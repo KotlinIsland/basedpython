@@ -256,8 +256,54 @@ impl Staging {
     }
 
     /// Delete what the previous build wrote and this one did not, then record
-    /// what this one wrote.
-    pub fn finish(self) -> anyhow::Result<()> {
+    /// what this one wrote, which was placed by the module roots `roots` of the project
+    /// rooted at `root`.
+    ///
+    /// The tree is recorded whatever it holds, so that the next build prunes it, and then
+    /// refused where two places it was laid out from provide one module ([`shadowed_module`]).
+    pub fn finish(self, roots: &[PathBuf], root: &Path) -> anyhow::Result<()> {
+        let shadowed = shadowed_module(&self.provided_modules(roots, root));
+        self.write_manifest()?;
+        match shadowed {
+            Some(shadowed) => Err(anyhow::anyhow!("{shadowed}")),
+            None => Ok(()),
+        }
+    }
+
+    /// every module file in the tree that a project file or directory produced, with the
+    /// directory it was placed relative to ([`placement_base`]) and the project path that
+    /// produced it: a written or recorded file's source, and an initializer's package
+    /// directory. what the build writes of its own accord comes from no place in the project
+    fn provided_modules<'a>(
+        &'a self,
+        roots: &'a [PathBuf],
+        root: &'a Path,
+    ) -> Vec<ProvidedModule<'a>> {
+        let from_sources = self.laid_out();
+        let from_directories = self
+            .initializers
+            .iter()
+            .map(|(destination, directory)| (destination.as_path(), directory.as_path()));
+        from_sources
+            .chain(from_directories)
+            .filter_map(|(destination, source)| {
+                let components = destination
+                    .components()
+                    .map(|component| component.as_os_str().to_str())
+                    .collect::<Option<Vec<_>>>()?;
+                let (file, directories) = components.split_last()?;
+                let mut path = directories.to_vec();
+                path.push(module_name(file)?);
+                Some(ProvidedModule {
+                    path,
+                    base: placement_base(roots, root, source),
+                    source,
+                })
+            })
+            .collect()
+    }
+
+    fn write_manifest(self) -> anyhow::Result<()> {
         let manifest = self.out.join(MANIFEST_FILENAME);
         let previous = read_manifest(&manifest);
         let current: BTreeSet<&Path> = self
@@ -300,6 +346,132 @@ impl Staging {
         fs::write(&manifest, rendered)
             .with_context(|| format!("could not write {}", manifest.display()))
     }
+}
+
+/// A module file in the output tree, by the dotted path python imports it under, the last
+/// component being `__init__` for a package's initializer.
+struct ProvidedModule<'a> {
+    path: Vec<&'a str>,
+    /// the directory the file was placed relative to, `None` for one below no place in the
+    /// project, whose whole path was kept
+    base: Option<&'a Path>,
+    /// the project file or directory that produced it
+    source: &'a Path,
+}
+
+/// How a module name was provided from one place in the project, at one level of the tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Provision {
+    /// a module file of that name
+    Module,
+    /// a directory of that name with an initializer: a regular package
+    Package,
+    /// a directory of that name holding modules but no initializer: a portion of a namespace
+    /// package
+    Portion,
+}
+
+/// Two places the tree was laid out from that provide one module: the first module, in
+/// dotted path order, that the tree does not hold as `by check` resolves it.
+///
+/// The tree lays every module root out in one directory, and python reads that directory as
+/// one: of a module and a package of one name it imports the package, and two packages of one
+/// name are one package, holding the modules of both. `by check` instead takes a name from
+/// the first module root that has it. The two agree only where every place provides a name as
+/// a portion of a namespace package, which python and `by check` both make of every portion
+/// there is, and then only if the same holds for each name inside it. Files that are no module
+/// do not take part: a directory of data is no package
+fn shadowed_module(modules: &[ProvidedModule<'_>]) -> Option<String> {
+    shadowed_below(&modules.iter().collect::<Vec<_>>(), 0)
+}
+
+/// [`shadowed_module`] of `modules`, the modules inside one directory of the tree, at `depth`
+fn shadowed_below(modules: &[&ProvidedModule<'_>], depth: usize) -> Option<String> {
+    let mut by_name: BTreeMap<&str, Vec<&ProvidedModule<'_>>> = BTreeMap::new();
+    for module in modules {
+        if let Some(name) = module.path.get(depth) {
+            by_name.entry(name).or_default().push(module);
+        }
+    }
+    for named in by_name.into_values() {
+        // each place providing the name, with how it provides it and a file that shows it
+        let mut provisions: BTreeMap<Option<&Path>, (Provision, &Path)> = BTreeMap::new();
+        for module in &named {
+            let provision = match module.path.len() - depth {
+                1 => Provision::Module,
+                2 if module.path[depth + 1] == "__init__" => Provision::Package,
+                _ => Provision::Portion,
+            };
+            provisions
+                .entry(module.base)
+                .and_modify(|(held, shown)| {
+                    if provision != Provision::Portion && *held == Provision::Portion {
+                        *held = provision;
+                        *shown = module.source;
+                    }
+                })
+                .or_insert((provision, module.source));
+        }
+        if provisions.len() < 2 {
+            continue;
+        }
+        if provisions
+            .values()
+            .all(|(provision, _)| *provision == Provision::Portion)
+        {
+            if let Some(shadowed) = shadowed_below(&named, depth + 1) {
+                return Some(shadowed);
+            }
+            continue;
+        }
+        let mut shown = provisions.iter();
+        let (Some((first_base, (_, first))), Some((second_base, (_, second)))) =
+            (shown.next(), shown.next())
+        else {
+            continue;
+        };
+        let module = named[0].path[..=depth].join(".");
+        return Some(format!(
+            "`{}` and `{}` both provide the module `{module}`, from {} and {} — the build lays \
+             both out in one directory, where python would not import the `{module}` that \
+             `by check` checks, so one of them has to be renamed or kept out of the build with \
+             `build.exclude`",
+            first.display(),
+            second.display(),
+            place(*first_base),
+            place(*second_base),
+        ));
+    }
+    None
+}
+
+/// how [`shadowed_module`] names the place a module was laid out from
+fn place(base: Option<&Path>) -> String {
+    base.map_or_else(
+        || "outside the project".to_owned(),
+        |base| format!("`{}`", base.display()),
+    )
+}
+
+/// the name python imports a module file `file` under, `None` for a file that is no module
+///
+/// python finds a module `name` in a directory as `name` followed by a suffix it knows: a source
+/// or bytecode suffix, or one of the platform's extension suffixes (`.cpython-313-darwin.so`,
+/// `.abi3.so`, `.pyd`), any of which ends in `.so` or `.pyd`. a stub and a basedpython source are
+/// what `by check` and a downstream basedpython project find a module as
+fn module_name(file: &str) -> Option<&str> {
+    let name = [".py", ".pyi", ".pyc", ".by", ".byi"]
+        .into_iter()
+        .find_map(|suffix| file.strip_suffix(suffix))
+        .filter(|stem| !stem.contains('.'))
+        .or_else(|| {
+            [".so", ".pyd"]
+                .into_iter()
+                .any(|suffix| file.ends_with(suffix))
+                .then(|| file.split('.').next())
+                .flatten()
+        })?;
+    (!name.is_empty()).then_some(name)
 }
 
 /// How a collision names the thing that wanted the destination.
@@ -512,14 +684,14 @@ mod tests {
         first
             .write(Path::new("pkg/gone.py"), None, "x = 1\n")
             .expect("write");
-        first.finish().expect("finish");
+        first.finish(&[], directory.path()).expect("finish");
         assert!(directory.path().join("pkg/gone.py").exists());
 
         let mut second = Staging::new(directory.path());
         second
             .write(Path::new("kept.py"), None, "x = 1\n")
             .expect("write");
-        second.finish().expect("finish");
+        second.finish(&[], directory.path()).expect("finish");
 
         assert!(directory.path().join("kept.py").exists());
         assert!(
@@ -544,9 +716,11 @@ mod tests {
         staging
             .write(Path::new("mine.py"), None, "x = 1\n")
             .expect("write");
-        staging.finish().expect("finish");
+        staging.finish(&[], directory.path()).expect("finish");
 
-        Staging::new(directory.path()).finish().expect("finish");
+        Staging::new(directory.path())
+            .finish(&[], directory.path())
+            .expect("finish");
 
         assert!(directory.path().join("theirs.txt").exists());
         assert!(!directory.path().join("mine.py").exists());
@@ -571,7 +745,7 @@ mod tests {
             ),
             "a tree being written is an output before the build finishes"
         );
-        staging.finish().expect("finish");
+        staging.finish(&[], directory.path()).expect("finish");
         assert!(read_manifest(&out.join(MANIFEST_FILENAME)).contains(Path::new("a.py")));
     }
 
@@ -603,7 +777,7 @@ mod tests {
         first
             .write(Path::new("gone.py"), None, "x = 1\n")
             .expect("write");
-        first.finish().expect("finish");
+        first.finish(&[], directory.path()).expect("finish");
 
         let mut second = Staging::new(directory.path());
         second
@@ -613,7 +787,7 @@ mod tests {
             read_manifest(&directory.path().join(MANIFEST_FILENAME)).contains(Path::new("gone.py")),
             "the previous build's record survives until this one replaces it"
         );
-        second.finish().expect("finish");
+        second.finish(&[], directory.path()).expect("finish");
         assert!(!directory.path().join("gone.py").exists());
     }
 
@@ -624,7 +798,7 @@ mod tests {
         staging
             .write(&PathBuf::from("pkg").join("deep").join("a.py"), None, "")
             .expect("write");
-        staging.finish().expect("finish");
+        staging.finish(&[], directory.path()).expect("finish");
 
         let manifest = read_manifest(&directory.path().join(MANIFEST_FILENAME));
         assert!(manifest.contains(&PathBuf::from("pkg").join("deep").join("a.py")));
@@ -633,5 +807,136 @@ mod tests {
             rendered.contains("pkg/deep/a.py"),
             "the manifest is written with `/` separators:\n{rendered}"
         );
+    }
+
+    /// `files` written into a tree, each `(destination, source)`, finished as a project at `/p`
+    /// with the module roots `/p/src` and `/p` would be: what the finish refuses, if anything
+    fn shadowing(files: &[(&str, &str)]) -> Option<String> {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut staging = Staging::new(directory.path());
+        for (destination, source) in files {
+            match source.strip_suffix('/') {
+                Some(package) => staging
+                    .write_initializer(Path::new(destination), Path::new(package))
+                    .expect("write"),
+                None => staging
+                    .write(Path::new(destination), Some(Path::new(source)), "")
+                    .expect("write"),
+            }
+        }
+        let refused = staging
+            .finish(&roots(&["/p/src", "/p"]), Path::new("/p"))
+            .err()
+            .map(|error| error.to_string());
+        assert!(
+            read_manifest(&directory.path().join(MANIFEST_FILENAME))
+                .contains(Path::new(files[0].0)),
+            "a refused tree is recorded all the same, so the next build takes it back"
+        );
+        refused
+    }
+
+    /// a module and a package of one name from two module roots: python imports the package
+    /// from the one directory the tree lays both out in, while `by check` takes the module
+    /// from the root searched first
+    #[test]
+    fn a_module_and_a_package_of_one_name_from_two_roots_are_refused() {
+        let refused = shadowing(&[
+            ("x.py", "/p/src/x.by"),
+            ("x/__init__.py", "/p/x/__init__.by"),
+        ])
+        .expect("refused");
+        assert_eq!(
+            refused,
+            "`/p/x/__init__.by` and `/p/src/x.by` both provide the module `x`, from `/p` and \
+             `/p/src` — the build lays both out in one directory, where python would not import \
+             the `x` that `by check` checks, so one of them has to be renamed or kept out of the \
+             build with `build.exclude`"
+        );
+    }
+
+    /// two packages of one name from two module roots are one package to python, holding the
+    /// modules of both, and the first root's alone to `by check`. a package the build writes
+    /// the initializer of counts as one written by hand
+    #[test]
+    fn two_packages_of_one_name_from_two_roots_are_refused() {
+        let refused = shadowing(&[
+            ("common/__init__.py", "/p/src/common/"),
+            ("common/a.py", "/p/src/common/a.by"),
+            ("common/b.py", "/p/common/b.py"),
+        ])
+        .expect("refused");
+        assert!(refused.contains("the module `common`"), "{refused}");
+    }
+
+    /// an extension module is a module of its name whatever its platform suffix, and python
+    /// prefers it to a source module beside it
+    #[test]
+    fn an_extension_module_and_a_source_module_from_two_roots_are_refused() {
+        let refused = shadowing(&[
+            ("x.cpython-313-darwin.so", "/p/src/x.by"),
+            ("x.py", "/p/x.py"),
+        ])
+        .expect("refused");
+        assert!(refused.contains("the module `x`"), "{refused}");
+    }
+
+    /// portions of a namespace package are one package to python and to `by check` alike, so
+    /// they meet in the tree as they meet in the project, unless a name inside them is
+    /// provided twice
+    #[test]
+    fn namespace_portions_from_two_roots_meet_unless_a_name_inside_is_shadowed() {
+        assert_eq!(
+            shadowing(&[("ns/a.py", "/p/src/ns/a.by"), ("ns/b.py", "/p/ns/b.py")]),
+            None
+        );
+        let refused = shadowing(&[
+            ("ns/a.py", "/p/src/ns/a.by"),
+            ("ns/a/__init__.py", "/p/ns/a/__init__.py"),
+        ])
+        .expect("refused");
+        assert!(refused.contains("the module `ns.a`"), "{refused}");
+    }
+
+    /// a file that is no module provides no module name, so a directory of data beside a
+    /// module of its name shadows nothing
+    #[test]
+    fn data_files_provide_no_module() {
+        assert_eq!(
+            shadowing(&[
+                ("x.py", "/p/src/x.by"),
+                ("x/table.json", "/p/x/table.json"),
+                ("x/x.tar.gz", "/p/x/x.tar.gz"),
+            ]),
+            None
+        );
+    }
+
+    /// one module root providing a name twice is python's own layout, which `by check` reads
+    /// as python does
+    #[test]
+    fn one_root_providing_a_name_twice_is_its_own_layout() {
+        assert_eq!(
+            shadowing(&[
+                ("x.py", "/p/src/x.by"),
+                ("x/__init__.py", "/p/src/x/__init__.by"),
+                ("x.pyi", "/p/src/x.byi"),
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_module_is_named_as_python_imports_it() {
+        assert_eq!(module_name("a.py"), Some("a"));
+        assert_eq!(module_name("a.pyi"), Some("a"));
+        assert_eq!(module_name("a.by"), Some("a"));
+        assert_eq!(module_name("a.cpython-313-darwin.so"), Some("a"));
+        assert_eq!(module_name("a.cp313-win_amd64.pyd"), Some("a"));
+        assert_eq!(module_name("a.abi3.so"), Some("a"));
+        assert_eq!(module_name("a.b.py"), None);
+        assert_eq!(module_name("a.json"), None);
+        assert_eq!(module_name("py.typed"), None);
+        assert_eq!(module_name(".py"), None);
     }
 }

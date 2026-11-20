@@ -1327,8 +1327,9 @@ mod tests {
         staging
             .write(Path::new(BY_SOURCEMAP_FILENAME), None, "RESTAGED = {}\n")
             .expect("write");
-        let mirror = Mirror::of(&staging, &[project.path().to_path_buf()], project.path());
-        staging.finish().expect("finish");
+        let roots = [project.path().to_path_buf()];
+        let mirror = Mirror::of(&staging, &roots, project.path());
+        staging.finish(&roots, project.path()).expect("finish");
         let inventory = mirror.inventory(tree.path()).expect("inventory");
         (project, tree, inventory)
     }
@@ -1950,7 +1951,7 @@ mod tests {
         } else {
             mirror
         };
-        staging.finish().expect("finish");
+        staging.finish(&roots, project.path()).expect("finish");
         let inventory = mirror.inventory(tree.path()).expect("inventory");
         (project, tree, inventory)
     }
