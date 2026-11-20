@@ -4798,6 +4798,79 @@ fn run_in_place_child_process_imports_a_by_module() {
     );
 }
 
+/// a python the program starts has python's own `sys.path`, with the project's module roots after
+/// the standard library: it imports the project's modules from any directory, and a module of the
+/// project named as one of the standard library's is not the one it imports, as it is not for
+/// python, and no `sitecustomize` of the project's runs, as none runs in the program
+#[test]
+fn run_in_place_a_child_has_the_module_roots_after_the_standard_library() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("helper.by"), "NAME: str = \"helper\"\n").unwrap();
+    fs::write(dir.path().join("shlex.py"), "SHADOW = True\n").unwrap();
+    fs::write(
+        dir.path().join("sitecustomize.py"),
+        "import sys\n\nsys.stderr.write('the project sitecustomize ran\\n')\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import subprocess\n\
+         import sys\n\
+         \n\
+         import shlex\n\
+         \n\
+         code = \"import helper, shlex; print(helper.NAME, hasattr(shlex, 'SHADOW'))\"\n\
+         result = subprocess.run([sys.executable, \"-c\", code], cwd=sys.argv[1], capture_output=True, text=True)\n\
+         print(hasattr(shlex, \"SHADOW\"), result.stdout.strip(), result.stderr.strip())\n",
+    )
+    .unwrap();
+
+    let output = in_place(dir.path(), cache.path())
+        .arg("main")
+        .arg(elsewhere.path())
+        .output()
+        .expect("failed to spawn by");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "True helper False \n", "{stderr}");
+}
+
+/// a file run by its path imports a module of a module root other than its own directory, as the
+/// checker reads the import, and as the pythons it starts do
+#[test]
+fn run_in_place_a_script_imports_from_every_module_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"site\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("src/app")).unwrap();
+    fs::write(dir.path().join("src/app/__init__.by"), "X: int = 1\n").unwrap();
+    fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    fs::write(
+        dir.path().join("scripts/tool.by"),
+        "import subprocess\n\
+         import sys\n\
+         \n\
+         import app\n\
+         \n\
+         child = subprocess.run([sys.executable, \"-c\", \"import app; print(app.X)\"], capture_output=True, text=True)\n\
+         print(app.X, child.stdout.strip(), child.stderr.strip())\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["scripts/tool.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "1 1 \n", "{stderr}");
+}
+
 /// `multiprocessing`'s spawn starts each worker with the program's interpreter, which imports the
 /// program's `__main__` again: a module by its name, and a script by its path, which is a `.by`
 /// that runs as the program's modules do, at its lines, rather than as python. either way the

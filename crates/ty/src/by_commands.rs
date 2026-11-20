@@ -3514,15 +3514,20 @@ def _install():
     _load("_by_runner", os.path.join(_RUN, "_by_runner.py")).install_in_child()
 
 
-def _chain():
-    # the next `sitecustomize` on `sys.path` after this directory. one ahead of it would have been
-    # imported in place of this one, and has run already
+def _after_boot():
+    # the entries of `sys.path` after this directory, as python's `site` made them, before the
+    # import support puts the project's module roots among them
+    here = os.path.realpath(_BOOT)
+    real = [os.path.realpath(entry or os.curdir) for entry in sys.path]
+    return sys.path[real.index(here) + 1 :] if here in real else []
+
+
+def _chain(after):
+    # the next `sitecustomize` on `sys.path` after this directory, `after`. one ahead of it would
+    # have been imported in place of this one, and has run already
     import importlib.machinery
     import importlib.util
 
-    here = os.path.realpath(_BOOT)
-    real = [os.path.realpath(entry or os.curdir) for entry in sys.path]
-    after = sys.path[real.index(here) + 1 :] if here in real else []
     spec = importlib.machinery.PathFinder.find_spec("sitecustomize", after)
     if spec is None or spec.loader is None:
         return
@@ -3538,11 +3543,12 @@ def boot():
     if _BOOTED:
         return
     _BOOTED = True
+    after = _after_boot()
     try:
         if sys.version_info[:2] >= _MIN_VERSION:
             _install()
     finally:
-        _chain()
+        _chain(after)
 "#;
 
 /// the line [`BY_RUNNER_SRC`] holds for the runtime's definitions, which [`runner_source`] fills in
@@ -4667,24 +4673,55 @@ def _install_finders():
 
 def _install_in_place(search_path):
     """Run the program in place: with `search_path`, the project's own directories, at the head
-    of `sys.path` where python put this file's, and its `.by` modules found in them, by it and by
+    of `sys.path` where python put this file's, the project's module roots where the environment's
+    packages begin (see `_add_module_roots`), and its `.by` modules found in them, by it and by
     every python it starts.
 
     A python the program starts gets the import support through the `sitecustomize` in the run
-    directory's `boot`, which is at the head of its `PYTHONPATH`, followed by the project's module
-    roots, the module tree a module of the program runs with: each of the program's processes
-    imports its modules as the checker reads them. A python started with `-E`, `-I` or `-S`, or
-    with an environment that leaves `PYTHONPATH` out, gets what python gives it of `PYTHONPATH`:
-    `-S` keeps the module roots, and the others nothing."""
+    directory's `boot`, which is at the head of its `PYTHONPATH`, and the module roots where the
+    program has them, after what python puts on its `sys.path` for how it was started. A python
+    started with `-E`, `-I` or `-S`, or with an environment that leaves `PYTHONPATH` out, runs no
+    `sitecustomize` of the run's, and gets nothing of the program's."""
     # the directory holding this file, which python put first, holds none of the program's
     if sys.path and os.path.realpath(sys.path[0] or os.getcwd()) == _RUN_DIR:
         sys.path_importer_cache.pop(sys.path.pop(0), None)
     sys.path[0:0] = search_path
+    _add_module_roots()
     inherited = os.environ.get("PYTHONPATH")
     os.environ["PYTHONPATH"] = os.pathsep.join(
-        [os.path.join(_RUN_DIR, "boot"), *ROOTS, *([inherited] if inherited else [])]
+        [os.path.join(_RUN_DIR, "boot"), *([inherited] if inherited else [])]
     )
     _install_finders()
+
+
+def _add_module_roots():
+    """Put each of the project's module roots that `sys.path` does not hold where the
+    environment's packages begin: after the standard library, ahead of which python puts no
+    directory of a program but the one at the head of `sys.path` for how it was started, a
+    script's own or the working directory, and ahead of the packages installed into the
+    environment, which the checker reads a module of the project ahead of. So every process of the
+    program imports the project's modules from wherever it runs, as the checker reads them, and a
+    module named as one of the standard library's is the project's only where python would make it
+    so."""
+    import site
+
+    real = {os.path.realpath(entry or os.getcwd()) for entry in sys.path}
+    roots = [root for root in ROOTS if os.path.realpath(root) not in real]
+    if not roots:
+        return
+    installed = set(site.getsitepackages())
+    if site.ENABLE_USER_SITE:
+        installed.add(site.getusersitepackages())
+    installed = {os.path.realpath(directory) for directory in installed}
+    at = next(
+        (
+            index
+            for index, entry in enumerate(sys.path)
+            if os.path.realpath(entry or os.getcwd()) in installed
+        ),
+        len(sys.path),
+    )
+    sys.path[at:at] = roots
 
 
 def install_in_child():
@@ -4694,6 +4731,7 @@ def install_in_child():
     program, and nothing else of it changes: its `sys.path` is python's, and an exception it does
     not catch is reported by python, which names a `.by` module's frames at its lines already."""
     sys.meta_path.insert(0, _ByFinder())
+    _add_module_roots()
     _install_finders()
 
 
