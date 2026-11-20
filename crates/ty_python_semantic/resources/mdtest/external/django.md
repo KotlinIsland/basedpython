@@ -1032,6 +1032,52 @@ reveal_type(Author.objects.get(pk=1).entry_set)  # revealed: RelatedManager[Entr
 Author.objects.filter(entry__author_rf=1)
 ```
 
+### A model made abstract by its `Meta`'s bases
+
+django reads `abstract` off a model's `Meta` as an attribute, so a `Meta` inheriting
+`abstract = True` makes the model abstract, and the relations it declares belong only to the
+concrete models inheriting it.
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class AbstractMeta:
+    abstract = True
+
+class Draft(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta(AbstractMeta):
+        pass
+
+class Final(Draft):
+    pass
+
+Author.objects.filter(final__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Author` has no field `draft` (in lookup `draft__id`)"
+Author.objects.filter(draft__id=1)
+```
+
+A model whose abstractness can't be told may declare its relations or not, so their names are not
+reported.
+
+```py
+def is_abstract() -> bool:
+    return True
+
+class Undecided(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = is_abstract()
+
+Author.objects.filter(undecided__id=1)  # no diagnostic
+```
+
 ### A relation whose target can't be resolved
 
 A relation to a model named by a string may point at any model of its module, so its query name is
@@ -1093,6 +1139,26 @@ its options from, so a `Meta` there is checked as any nested class replacing an 
 class Archived(Stamped):
     class Meta:  # error: [invalid-attribute-override]
         abstract = True
+```
+
+django reads `abstract` off the `Meta` as an attribute, through that `Meta`'s own bases, for its
+truth value. A model whose abstractness can't be told may keep its `Meta`, so that `Meta` is checked
+too.
+
+```py
+class AbstractMeta:
+    abstract = True
+
+class Draft(Stamped):
+    class Meta(AbstractMeta):  # error: [invalid-attribute-override]
+        ordering = ["created"]
+
+def is_abstract() -> bool:
+    return True
+
+class Undecided(Stamped):
+    class Meta:  # error: [invalid-attribute-override]
+        abstract = is_abstract()
 ```
 
 ## A concrete model's `Meta` in a `.by` file

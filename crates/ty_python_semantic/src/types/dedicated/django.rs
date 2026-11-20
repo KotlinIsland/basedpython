@@ -21,7 +21,7 @@ use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::ScopeId;
 use ty_python_core::{ProgramFile, Truthiness, global_scope, place_table, use_def_map};
 
-use crate::place::{Place, known_module_symbol};
+use crate::place::{Place, known_module_symbol, place_from_bindings};
 use crate::types::ProgramEnvironment;
 use crate::types::call::{Argument, CallArguments};
 use crate::types::class::{CodeGeneratorKind, Field, FieldKind};
@@ -629,22 +629,80 @@ fn is_django_module(db: &dyn Db, file: File) -> bool {
     })
 }
 
-/// `class` declares `Meta.abstract = True` in its own body
+/// whether `class` is an abstract model, `None` when that can't be told
+///
+/// django's `ModelBase` pops the `Meta` the class body binds and reads
+/// `getattr(attr_meta, "abstract", False)` for its truth value: an inherited
+/// `Meta` does not count, but the popped one's own bases do
 #[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
-pub(in crate::types) fn is_abstract_model<'db>(
+pub(in crate::types) fn model_abstractness<'db>(
     db: &'db dyn Db,
     class: StaticClassLiteral<'db>,
-) -> bool {
-    let Some(meta) = class_member(db, class.body_scope(db), "Meta")
-        .ignore_possibly_undefined()
-        .and_then(Type::as_class_literal)
-        .and_then(ClassLiteral::as_static)
-    else {
-        return false;
+) -> Option<bool> {
+    let env = &ProgramEnvironment::from_file(class.program_file(db));
+    let meta = match end_of_body_binding(db, env, class, "Meta") {
+        EndOfBodyBinding::Unbound => return Some(false),
+        EndOfBodyBinding::Bound(meta) => meta,
+        EndOfBodyBinding::PossiblyUnbound => return None,
     };
-    class_member(db, meta.body_scope(db), "abstract")
-        .ignore_possibly_undefined()
-        .is_some_and(|ty| ty == Type::bool_literal(true))
+    // a `Meta` that is not a class, or whose metaclass is not `type`, may
+    // answer `getattr` however it likes
+    let meta = meta.as_class_literal()?.as_static()?;
+    if meta.metaclass(db) != KnownClass::Type.to_class_literal(db, env) {
+        return None;
+    }
+    for base in meta.iter_mro(db, None) {
+        let base = match base {
+            ClassBase::Class(base) => base.class_literal(db).as_static()?,
+            ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => continue,
+            _ => return None,
+        };
+        match end_of_body_binding(db, env, base, "abstract") {
+            EndOfBodyBinding::Unbound => {}
+            EndOfBodyBinding::Bound(abstract_value) => {
+                return match abstract_value.bool(db, env) {
+                    Truthiness::AlwaysTrue => Some(true),
+                    Truthiness::AlwaysFalse => Some(false),
+                    Truthiness::Ambiguous | Truthiness::Uninhabited => None,
+                };
+            }
+            EndOfBodyBinding::PossiblyUnbound => return None,
+        }
+    }
+    Some(false)
+}
+
+/// `class` is certainly an abstract model
+fn is_abstract_model<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> bool {
+    model_abstractness(db, class) == Some(true)
+}
+
+/// what a class body binds a name to at its end, read from its bindings alone,
+/// so that a declaration a base makes doesn't stand in for the value
+enum EndOfBodyBinding<'db> {
+    Unbound,
+    Bound(Type<'db>),
+    PossiblyUnbound,
+}
+
+fn end_of_body_binding<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+) -> EndOfBodyBinding<'db> {
+    let body_scope = class.body_scope(db);
+    let Some(symbol) = place_table(db, body_scope).symbol_id(name) else {
+        return EndOfBodyBinding::Unbound;
+    };
+    let bindings = use_def_map(db, body_scope).end_of_scope_symbol_bindings(symbol);
+    match place_from_bindings(db, env, bindings).place {
+        Place::Undefined => EndOfBodyBinding::Unbound,
+        Place::Defined(defined) if defined.is_definitely_defined() => {
+            EndOfBodyBinding::Bound(defined.ty)
+        }
+        Place::Defined(_) => EndOfBodyBinding::PossiblyUnbound,
+    }
 }
 
 /// the `_GT` (instance read) side of a pinned field instance type
@@ -1003,9 +1061,15 @@ pub(in crate::types) struct DeclaredRelation<'db> {
 
 /// the class bodies whose fields django gives `model` as its own: its own body
 /// and those of the abstract models it inherits from, up to its first concrete
-/// parent, which keeps its own fields
-fn own_field_scopes<'db>(db: &'db dyn Db, model: StaticClassLiteral<'db>) -> Vec<ScopeId<'db>> {
+/// parent, which keeps its own fields. a model whose abstractness can't be told
+/// is taken as abstract, and the second element says whether none was met: the
+/// fields of the bodies from one on may belong to a parent instead
+fn own_field_scopes<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+) -> (Vec<ScopeId<'db>>, bool) {
     let mut scopes = vec![model.body_scope(db)];
+    let mut certain = true;
     for base in model
         .iter_mro(db, None)
         .skip(1)
@@ -1019,12 +1083,14 @@ fn own_field_scopes<'db>(db: &'db dyn Db, model: StaticClassLiteral<'db>) -> Vec
             // django collects fields only from models
             continue;
         }
-        if !is_abstract_model(db, base) {
-            break;
+        match model_abstractness(db, base) {
+            Some(true) => {}
+            Some(false) => break,
+            None => certain = false,
         }
         scopes.push(base.body_scope(db));
     }
-    scopes
+    (scopes, certain)
 }
 
 /// an option of a model's `Meta`
@@ -1046,21 +1112,36 @@ fn meta_option<'db>(
     model: StaticClassLiteral<'db>,
     option: &str,
 ) -> MetaOption<'db> {
-    let Some(holder) = model
+    let mut holder = None;
+    for base in model
         .iter_mro(db, None)
         .filter_map(ClassBase::into_class)
         .filter_map(|base| base.class_literal(db).as_static())
-        .filter(|base| {
-            *base == model
-                || !is_model(db, *base)
-                || is_abstract_model(db, *base) && !base.is_known(db, KnownClass::DjangoModel)
-        })
-        .find(|base| {
-            place_table(db, base.body_scope(db))
-                .symbol_id("Meta")
-                .is_some()
-        })
-    else {
+    {
+        if place_table(db, base.body_scope(db))
+            .symbol_id("Meta")
+            .is_none()
+        {
+            continue;
+        }
+        let keeps_meta = if base == model || !is_model(db, base) {
+            Some(true)
+        } else if base.is_known(db, KnownClass::DjangoModel) {
+            Some(false)
+        } else {
+            model_abstractness(db, base)
+        };
+        match keeps_meta {
+            Some(true) => {
+                holder = Some(base);
+                break;
+            }
+            Some(false) => {}
+            // whether the model keeps this `Meta` for the next to inherit can't be told
+            None => return MetaOption::Unreadable,
+        }
+    }
+    let Some(holder) = holder else {
         return MetaOption::Unset;
     };
     let Some(meta) = own_body_binding(db, holder, "Meta")
@@ -1121,7 +1202,7 @@ fn concrete_model<'db>(
         if base.is_known(db, KnownClass::DjangoModel) {
             return None;
         }
-        if !is_model(db, base) || is_abstract_model(db, base) {
+        if !is_model(db, base) || model_abstractness(db, base)? {
             continue;
         }
         if !is_proxy_model(db, base)? {
@@ -1165,13 +1246,17 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
 
     let mut relations = Vec::new();
     for source in sources {
-        if !is_model(db, source)
-            || source.is_known(db, KnownClass::DjangoModel)
-            || is_abstract_model(db, source)
-        {
+        if !is_model(db, source) || source.is_known(db, KnownClass::DjangoModel) {
             continue;
         }
-        let own_scopes = own_field_scopes(db, source);
+        let abstractness = model_abstractness(db, source);
+        if abstractness == Some(true) {
+            continue;
+        }
+        let (own_scopes, own_scopes_certain) = own_field_scopes(db, source);
+        // where an abstract model may be concrete, the relations it, or a model
+        // it inherits from, declares may belong to another model, or to none
+        let certain_source = abstractness.is_some() && own_scopes_certain;
         let class_name = source.name(db).to_lowercase();
         let source_instance = Type::instance(db, env, source.default_specialization(db));
         let mut default_related = None;
@@ -1310,8 +1395,8 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
 
             relations.push(DeclaredRelation {
                 source,
-                target,
-                accessor,
+                target: target.filter(|_| certain_source),
+                accessor: accessor.filter(|_| certain_source),
                 query_name,
                 parent_link: *parent_link,
             });
@@ -1328,18 +1413,23 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
             let Some(base) = base.as_class_literal().and_then(ClassLiteral::as_static) else {
                 continue;
             };
-            if !is_model(db, base)
-                || base.is_known(db, KnownClass::DjangoModel)
-                || is_abstract_model(db, base)
-            {
+            if !is_model(db, base) || base.is_known(db, KnownClass::DjangoModel) {
+                continue;
+            }
+            let base_abstractness = model_abstractness(db, base);
+            if base_abstractness == Some(true) {
                 continue;
             }
             let parent = concrete_model(db, base);
             if parent.is_some() && explicit_parent_links.contains(&parent) {
                 continue;
             }
-            // an explicit link whose target can't be told may be this one
-            let certain = is_proxy.is_some() && !explicit_parent_links.contains(&None);
+            // an explicit link whose target can't be told may be this one, and a
+            // base that may be abstract may not be linked at all
+            let certain = certain_source
+                && base_abstractness.is_some()
+                && is_proxy.is_some()
+                && !explicit_parent_links.contains(&None);
             let related_name = default_related
                 .get_or_insert_with(|| default_related_name(db, source))
                 .related_name(&class_name, true);
@@ -2730,7 +2820,8 @@ fn drf_serializer_model<'db>(
 ///
 /// - django's `ModelBase` pops a model's `Meta` and reads its options from it.
 ///   only an abstract model gets its `Meta` back as an attribute, so that the
-///   models inheriting from it can inherit its options
+///   models inheriting from it can inherit its options; one whose abstractness
+///   can't be told may keep it
 /// - drf's `SerializerMetaclass` moves every `Field` instance into the class's
 ///   `_declared_fields`
 pub(in crate::types) fn metaclass_consumes<'db>(
@@ -2748,7 +2839,7 @@ pub(in crate::types) fn metaclass_consumes<'db>(
         return false;
     };
     if name == "Meta" && has_base_named(db, metaclass, "django.db.models.base", "ModelBase") {
-        return !is_abstract_model(db, class);
+        return model_abstractness(db, class) == Some(false);
     }
     has_base_named(
         db,
