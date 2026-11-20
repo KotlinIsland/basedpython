@@ -24,6 +24,7 @@ use ruff_db::system::{SystemPath, SystemPathBuf};
 use ty_project::{Db as _, ProjectDatabase};
 use ty_static::EnvVars;
 
+use crate::emit::check_running;
 use crate::project::{PinnedVariables, build_recorded_run_project_db};
 use crate::record::{BuildRecord, build_identity};
 use crate::restage::{render_diagnostics, transpile_for_running};
@@ -305,35 +306,68 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         .iter()
         .map(|module| canonical(module))
         .collect();
+    // each file refused for what it is, or the source it is to be transpiled from
+    let asked: Vec<Result<(&PathBuf, &(PathBuf, ruff_db::files::File)), Retranspile>> = files
+        .iter()
+        .map(|file| {
+            let wanted = canonical(file);
+            // a `.by` the program was not transpiled with, one added since, is not a module the
+            // program imports out of the map, and a transpile of it would be used by nothing
+            if !modules.contains(&wanted) {
+                return Err(refuse(
+                    file,
+                    format!(
+                        "`{}` is not one of the modules the program was transpiled with",
+                        file.display()
+                    ),
+                    Vec::new(),
+                ));
+            }
+            sources
+                .iter()
+                .find(|(path, _)| {
+                    *path == wanted || dunce::canonicalize(path).is_ok_and(|path| path == wanted)
+                })
+                .map(|source| (file, source))
+                .ok_or_else(|| {
+                    refuse(
+                        file,
+                        format!(
+                            "`{}` is not one of the project's `.by` sources",
+                            file.display()
+                        ),
+                        Vec::new(),
+                    )
+                })
+        })
+        .collect();
+    // the program as `by run` would check it now, every module as it is: a module that checks on
+    // its own can still break one that imports it, which the program would then run
+    let blocking = if asked.iter().any(Result::is_ok) {
+        render_diagnostics(&*db, &check_running(&db, &sources))
+    } else {
+        Vec::new()
+    };
     let mut outcomes = Vec::with_capacity(files.len());
-    for file in files {
-        let wanted = canonical(file);
-        // a `.by` the program was not transpiled with, one added since, is not a module the
-        // program imports out of the map, and a transpile of it would be used by nothing
-        if !modules.contains(&wanted) {
+    for asked in asked {
+        let (file, source) = match asked {
+            Ok(wanted) => wanted,
+            Err(refused) => {
+                outcomes.push(refused);
+                continue;
+            }
+        };
+        if !blocking.is_empty() {
             outcomes.push(refuse(
                 file,
                 format!(
-                    "`{}` is not one of the modules the program was transpiled with",
+                    "the program does not check with `{}` as it is now",
                     file.display()
                 ),
-                Vec::new(),
+                blocking.clone(),
             ));
             continue;
         }
-        let Some(source) = sources.iter().find(|(path, _)| {
-            *path == wanted || dunce::canonicalize(path).is_ok_and(|path| path == wanted)
-        }) else {
-            outcomes.push(refuse(
-                file,
-                format!(
-                    "`{}` is not one of the project's `.by` sources",
-                    file.display()
-                ),
-                Vec::new(),
-            ));
-            continue;
-        };
         match transpile_for_running(&db, source, &record.build, &config, &rebuilder, &copies)? {
             Ok((entry, python)) => {
                 let entry = run.store_retranspiled(entry, &python)?;

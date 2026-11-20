@@ -4965,6 +4965,48 @@ fn run_in_place_a_reload_of_an_edit_that_does_not_check_runs_the_last_transpile(
     assert!(stderr.contains("no_such_name"), "{stderr}");
 }
 
+/// a `.by` saved so that it checks on its own but breaks a module that imports it is not
+/// transpiled again either: the program as `by run` would check it now does not check, so a reload
+/// runs what was transpiled before, and says which module it breaks
+#[test]
+fn run_in_place_a_reload_of_an_edit_that_breaks_an_importer_runs_the_last_transpile() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("helper.by"),
+        "def value() -> int:\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import importlib\n\
+         \n\
+         import helper\n\
+         \n\
+         \n\
+         def total() -> int:\n    \
+             return helper.value() + 1\n\
+         \n\
+         \n\
+         print(total())\n\
+         with open(helper.__file__ ?? \"\", \"w\") as handle:\n    \
+             handle.write(\"def value() -> str:\\n    return 'two'\\n\")\n\
+         importlib.reload(helper)\n\
+         print(total())\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "2\n2\n", "{stderr}");
+    assert!(
+        stderr.contains("could not be transpiled again") && stderr.contains("main.by:7"),
+        "{stderr}"
+    );
+}
+
 /// a project run in place whose `helper.by` reads `base` from `extra`, a module the program finds
 /// only through the environment variables `env` it is started with: `main.py` prints
 /// `helper.value()` and then the directory the program runs out of. `dir` holds the project in

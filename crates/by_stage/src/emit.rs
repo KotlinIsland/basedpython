@@ -148,59 +148,13 @@ pub fn check_and_transpile(
         root,
     } = emit;
     let gate = *gate;
-    let mut all_diagnostics: Vec<Diagnostic> = Vec::new();
-    let mut unusable: Vec<ruff_db::files::File> = Vec::new();
-
-    // the same fan-out `by check` uses. two separate wins, and it took measuring
-    // several variants to tell them apart: the fan-out is worth about half the
-    // wall time, and the rest — a 10x drop in *total* cpu — comes from
-    // `map_with_db` handing each rayon job its own `Db` clone. a serial loop that
-    // only recreates the handle per file gets that second win too (37.5s wall /
-    // 16.6s cpu, against this version's 17.8s / 23.1s), so the saving is the fresh
-    // handle rather than the parallelism.
-    //
-    // *why* a fresh handle is cheaper is not established. a salsa clone shares its
-    // memo tables, so the only per-handle state is `ZalsaLocal`; the cost that
-    // disappears is real re-inference rather than bookkeeping, and one file in the
-    // project accounts for nearly all of it. what is ruled out: this is not a
-    // general tax on holding a handle. `by check` over the same project on a single
-    // serial handle is 9.7s of cpu for every file, with no sign of the effect, so
-    // whatever this is belongs to what a *build* does — checking and transpiling
-    // through the same handle while type-aware passes build databases of their own.
-    //
-    // deliberately without `with_min_len`, which the neighbouring `map_with_db`
-    // callers use to cut database-cloning overhead: here the cloning *is* the win.
-    // batching files into fewer jobs measured 4.5x slower, and cloning only every
-    // 32 files gives the saving up entirely — so anything that reduces the number
-    // of clones silently undoes this
-    //
-    // ignoring the check mode, because these files are what the output is made of:
-    // a language server whose mode reports diagnostics only for open files still
-    // has to refuse a closed one that does not check, before its bytes are written
-    // into a tree a program is running out of
-    let checked: Vec<Vec<Diagnostic>> = handles
-        .par_iter()
-        .map_with_db(db, |db, (_, file)| {
-            ty_project::check_file_ignoring_check_mode(db, *file)
-        })
-        .collect();
-    for ((_, file), diags) in handles.iter().zip(checked) {
-        if diags.iter().any(is_unusable_source) {
-            unusable.push(*file);
-        }
-        all_diagnostics.extend(diags);
-    }
+    let (mut all_diagnostics, unusable) = check_all(db, handles);
     // running a program is all-or-nothing: a module that does not check would
     // be imported by one that does. producing artifacts is not — a file mid-edit
     // must not take down the build of every unrelated module, which is exactly
     // when a code generator or a test runner is reached for
     let blocked = match gate {
-        CheckGate::AllErrors => {
-            !unusable.is_empty()
-                || all_diagnostics
-                    .iter()
-                    .any(|d| d.severity() >= Severity::Error)
-        }
+        CheckGate::AllErrors => blocks_running(&all_diagnostics, &unusable),
         CheckGate::ParseErrorsOnly => false,
     };
 
@@ -317,6 +271,80 @@ pub fn check_and_transpile(
         diagnostics: all_diagnostics,
         blocked: false,
     })
+}
+
+/// every diagnostic the check of `handles` reports, and the files among them that cannot be
+/// transpiled at all
+fn check_all(
+    db: &ProjectDatabase,
+    handles: &[(PathBuf, ruff_db::files::File)],
+) -> (Vec<Diagnostic>, Vec<ruff_db::files::File>) {
+    // the same fan-out `by check` uses. two separate wins, and it took measuring
+    // several variants to tell them apart: the fan-out is worth about half the
+    // wall time, and the rest — a 10x drop in *total* cpu — comes from
+    // `map_with_db` handing each rayon job its own `Db` clone. a serial loop that
+    // only recreates the handle per file gets that second win too (37.5s wall /
+    // 16.6s cpu, against this version's 17.8s / 23.1s), so the saving is the fresh
+    // handle rather than the parallelism.
+    //
+    // *why* a fresh handle is cheaper is not established. a salsa clone shares its
+    // memo tables, so the only per-handle state is `ZalsaLocal`; the cost that
+    // disappears is real re-inference rather than bookkeeping, and one file in the
+    // project accounts for nearly all of it. what is ruled out: this is not a
+    // general tax on holding a handle. `by check` over the same project on a single
+    // serial handle is 9.7s of cpu for every file, with no sign of the effect, so
+    // whatever this is belongs to what a *build* does — checking and transpiling
+    // through the same handle while type-aware passes build databases of their own.
+    //
+    // deliberately without `with_min_len`, which the neighbouring `map_with_db`
+    // callers use to cut database-cloning overhead: here the cloning *is* the win.
+    // batching files into fewer jobs measured 4.5x slower, and cloning only every
+    // 32 files gives the saving up entirely — so anything that reduces the number
+    // of clones silently undoes this
+    //
+    // ignoring the check mode, because these files are what the output is made of:
+    // a language server whose mode reports diagnostics only for open files still
+    // has to refuse a closed one that does not check, before its bytes are written
+    // into a tree a program is running out of
+    let checked: Vec<Vec<Diagnostic>> = handles
+        .par_iter()
+        .map_with_db(db, |db, (_, file)| {
+            ty_project::check_file_ignoring_check_mode(db, *file)
+        })
+        .collect();
+    let mut all_diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut unusable: Vec<ruff_db::files::File> = Vec::new();
+    for ((_, file), diags) in handles.iter().zip(checked) {
+        if diags.iter().any(is_unusable_source) {
+            unusable.push(*file);
+        }
+        all_diagnostics.extend(diags);
+    }
+    (all_diagnostics, unusable)
+}
+
+/// whether what a check reported keeps a program from running: an error, or a file that cannot
+/// be transpiled
+fn blocks_running(diagnostics: &[Diagnostic], unusable: &[ruff_db::files::File]) -> bool {
+    !unusable.is_empty() || diagnostics.iter().any(|d| d.severity() >= Severity::Error)
+}
+
+/// what keeps `by run` from running a program made of `handles`, checked as
+/// [`check_and_transpile`] checks them under [`CheckGate::AllErrors`]: every diagnostic of a
+/// program that does not check, and nothing of one that does
+///
+/// a module put into a program that is running already is that program continuing, so it is let
+/// in only when the whole program, as it is with the module, would run
+pub fn check_running(
+    db: &ProjectDatabase,
+    handles: &[(PathBuf, ruff_db::files::File)],
+) -> Vec<Diagnostic> {
+    let (diagnostics, unusable) = check_all(db, handles);
+    if blocks_running(&diagnostics, &unusable) {
+        diagnostics
+    } else {
+        Vec::new()
+    }
 }
 
 /// Run `transpile` over every job in parallel, and hand each job back with what
