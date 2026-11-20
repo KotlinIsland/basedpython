@@ -134,6 +134,10 @@ pub fn fill_discovered(
     supply("PYTHON_VERSION", target_version.map(str::to_owned));
 }
 
+/// The stamps [`fill_discovered`] reads off the clock: they say when a transpile was made rather
+/// than what it was made from, so a transpile kept and used again keeps the moment it was made.
+pub const CLOCK_STAMPS: &[&str] = &["BUILT_AT"];
+
 /// The stamps an enclosing release settled, when this build is one of several
 /// inside one.
 ///

@@ -4764,9 +4764,28 @@ def install_in_child():
     _install_finders()
 
 
-# each `.by` and the digest of what it held that `by` could not transpile again, which is said once
-# for each and not asked again
-_UNTRANSPILABLE = set()
+# each `.by` and the digest of what it held that `by` could not transpile, with why: said once for
+# each, as its module is loaded, and not asked again
+_UNTRANSPILABLE = {}
+# those of them whose module was loaded, and why said
+_SAID = set()
+
+
+def _held(by_path):
+    # the digest of what the file at `by_path` holds, `None` for one that cannot be read
+    import hashlib
+
+    try:
+        with open(by_path, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _matches(key, by_path):
+    # whether the `.by` at `by_path` is still what the entry `key` was transpiled from
+    digests = DIGESTS.get(key)
+    return key not in _STALE and digests is not None and _digest_matches(by_path, digests["by"])
 
 
 def _current_key(by_path):
@@ -4774,8 +4793,7 @@ def _current_key(by_path):
     loaded: the one its transpile has, or, for a `.by` saved since, the one `by` transpiles it
     into now."""
     key = _BY_SOURCES[_by_key(by_path)]
-    digests = DIGESTS.get(key)
-    if key not in _STALE and digests is not None and _digest_matches(by_path, digests["by"]):
+    if _matches(key, by_path):
         return key
     return _retranspiled(by_path, key)
 
@@ -4788,55 +4806,76 @@ def _retranspiled(by_path, key):
     `by` checks the program with the module as `by run` checks it, and a module the program does
     not check with is not transpiled: `key` is answered, the transpile the module had, now stale,
     and why is said once for what the `.by` holds. `by` is the one that transpiled the program, and
-    it checks the program in the environment the run recorded, whatever this one has become."""
-    import hashlib
+    it checks the program in the environment the run recorded, whatever this one has become.
 
-    try:
-        with open(by_path, "rb") as handle:
-            held = hashlib.sha256(handle.read()).hexdigest()
-    except OSError:
-        held = None
-    attempt = (_by_key(by_path), held)
-    if attempt in _UNTRANSPILABLE:
+    Every other module of the map saved since is asked about with this one: `by` checks the
+    program once for all of them, and a python started anew for the program, as django's
+    autoreloader starts one for each save, loads each of them in turn."""
+    real = _by_key(by_path)
+    attempt = (real, _held(by_path))
+    if attempt not in _UNTRANSPILABLE:
+        asked = [attempt]
         if key is not None:
-            _STALE.add(key)
+            for other, other_key in list(_BY_SOURCES.items()):
+                if other == real or other_key in _STALE or _matches(other_key, other):
+                    continue
+                saved = (other, _held(other))
+                if saved not in _UNTRANSPILABLE:
+                    asked.append(saved)
+        _ask_by(asked)
+        new = _BY_SOURCES.get(real)
+        if new is not None and new != key:
+            return new
+    failure = _UNTRANSPILABLE.get(attempt, "")
+    if key is not None:
+        _STALE.add(key)
+    if attempt in _SAID:
         return key
-    import subprocess
-
-    try:
-        result = subprocess.run(
-            [BY, "retranspile", _RUN_DIR, by_path],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-        )
-    except OSError as error:
-        answer, failure = None, f"`{BY}` could not be run: {error}"
-    else:
-        answer, failure = _retranspile_answer(result)
-    if answer is not None and "key" in answer:
-        new = answer["key"]
-        SOURCEMAP[new] = (answer["byPath"], answer["lines"])
-        DIGESTS[new] = answer["digests"]
-        COLUMNS[new] = answer["columns"]
-        _BY_MAP[os.path.realpath(new)] = (new, SOURCEMAP[new])
-        _BY_SOURCES[_by_key(answer["byPath"])] = new
-        _BY_PACKAGES.update(map(_by_key, answer["packages"]))
-        return new
-    if answer is not None:
-        failure = answer["refused"] + "".join("\n  " + line for line in answer["diagnostics"])
-    _UNTRANSPILABLE.add(attempt)
+    _SAID.add(attempt)
     if key is None:
         sys.stderr.write(
             f"note: {by_path} was added since the program started, and could not be transpiled, "
             f"so it is not imported: {failure}\n"
         )
         return None
-    _STALE.add(key)
     sys.stderr.write(
         f"note: {by_path} was saved since the program started, and could not be transpiled "
         f"again, so what was transpiled before runs, and no frame names a line of it: {failure}\n"
     )
     return key
+
+
+def _ask_by(asked):
+    """Have `by` transpile the `.by` modules `asked`, each a path and the digest of what it held,
+    as the run transpiled the rest, and add each it transpiled to the map: why it transpiled none
+    of the others is kept for what each held."""
+    import subprocess
+
+    paths = [path for path, _ in asked]
+    try:
+        result = subprocess.run(
+            [BY, "retranspile", _RUN_DIR, *paths],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+        )
+    except OSError as error:
+        answers, failure = None, f"`{BY}` could not be run: {error}"
+    else:
+        answers, failure = _retranspile_answers(result, len(paths))
+    for index, attempt in enumerate(asked):
+        answer = answers[index] if answers is not None else None
+        if answer is not None and "key" in answer:
+            new = answer["key"]
+            SOURCEMAP[new] = (answer["byPath"], answer["lines"])
+            DIGESTS[new] = answer["digests"]
+            COLUMNS[new] = answer["columns"]
+            _BY_MAP[os.path.realpath(new)] = (new, SOURCEMAP[new])
+            _BY_SOURCES[_by_key(answer["byPath"])] = new
+            _BY_PACKAGES.update(map(_by_key, answer["packages"]))
+            continue
+        if answer is not None:
+            failure = answer["refused"] + "".join("\n  " + line for line in answer["diagnostics"])
+        _UNTRANSPILABLE[attempt] = failure
 
 
 def _added(by_path):
@@ -4871,23 +4910,23 @@ def _added_package(directory):
     except OSError:
         pass
     else:
-        answer, _ = _retranspile_answer(result)
-        package = answer is not None and answer.get("package") is True
+        answers, _ = _retranspile_answers(result, 1)
+        package = answers is not None and answers[0].get("package") is True
     _DIRECTORIES[directory] = package
     if package:
         _BY_PACKAGES.add(directory)
     return package
 
 
-def _retranspile_answer(result):
-    # what `by retranspile` answered for the one module it was asked about, or why it answered
-    # nothing
+def _retranspile_answers(result, count):
+    # what `by retranspile` answered for each of the `count` files it was asked about, or why it
+    # answered nothing
     import json
 
     lines = result.stdout.decode("utf-8", "replace").splitlines()
-    if len(lines) == 1:
+    if len(lines) == count:
         try:
-            return json.loads(lines[0]), None
+            return [json.loads(line) for line in lines], None
         except ValueError:
             pass
     stderr = result.stderr.decode("utf-8", "replace").strip()

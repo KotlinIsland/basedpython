@@ -24,7 +24,9 @@
 //!   that needs what an earlier run needed runs out of the earlier run's directory. its
 //!   `retranspiled/` holds, named as the objects are, the transpile of each `.by` module saved while
 //!   a program runs out of it, which the program has `by` make when it imports the module, and
-//!   beside each, with `.json` for `.py`, the answer `by retranspile` gave for it
+//!   beside each, with `.json` for `.py`, the answer `by retranspile` gave for it. its
+//!   `_by_check.json` holds what the last check of the program as it was to come to found, which
+//!   answers whatever asks while nothing that check read has changed
 //! - `runs/<digest>/boot/`: what puts the import support in each python the program starts: a
 //!   `sitecustomize` that loads the runner out of the run directory
 //! - `locks/<digest>`: a lock on each run directory, held shared by the `by` that runs a program
@@ -92,6 +94,10 @@ const TMP: &str = "tmp";
 /// the directory of a run directory holding the modules transpiled again while a program ran out of
 /// it
 const RETRANSPILED: &str = "retranspiled";
+
+/// the file of a run directory holding what the last check of the program as it was to come to
+/// found, see [`RunDirectory::store_check`]
+const CHECK: &str = "_by_check.json";
 
 /// the file of a run directory listing the objects its map names, one a line, relative to
 /// `objects/`
@@ -312,6 +318,19 @@ impl RunDirectory {
     /// the run directory
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// what the last check of the program as it was to come to found, as
+    /// [`Self::store_check`] stored it
+    pub fn check(&self) -> Option<String> {
+        fs::read_to_string(self.dir.join(CHECK)).ok()
+    }
+
+    /// `check`, what a check of the program as it was to come to found, written whole in the run
+    /// directory, in place of the one there: a check of the program as it is now replaces one of
+    /// the program as it was
+    pub fn store_check(&self, check: &str) -> anyhow::Result<()> {
+        write_file(&self.project, &self.dir.join(CHECK), check.as_bytes())
     }
 
     /// `python`, the module `entry` describes, stored in the run directory's `retranspiled/`, and

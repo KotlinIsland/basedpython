@@ -5402,6 +5402,44 @@ fn retranspile_records_its_answer_beside_the_transpile() {
     assert_eq!(recorded.len(), 1, "{recorded:?}");
 }
 
+/// what `by retranspile` found is kept in the run directory, and answers whatever asks while
+/// everything it read is as it was: asked again, it checks nothing. a file the check read changed
+/// since, though no module was saved, and a source added since, each make it check again
+#[test]
+fn retranspile_answers_from_an_earlier_check_while_nothing_it_read_has_changed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (project, run) = run_in_place_with_python_path(dir.path());
+    fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
+    let check = run.join("_by_check.json");
+    let refused = |answers: &[serde_json::Value]| {
+        answers[0]["diagnostics"]
+            .as_array()
+            .is_some_and(|lines| lines.iter().any(|line| line == "kept"))
+    };
+    // what an earlier check found, marked so an answer read from it can be told apart from one
+    // checked again
+    let keep_marked = || {
+        let mut kept: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&check).unwrap()).unwrap();
+        kept["blocking"] = serde_json::json!(["kept"]);
+        fs::write(&check, kept.to_string()).unwrap();
+    };
+
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+    keep_marked();
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(refused(&answers), "{answers:?}");
+
+    fs::write(dir.path().join("extra/extra.py"), "base = 50\n").unwrap();
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+    keep_marked();
+    fs::write(project.join("other.by"), "x: int = 1\n").unwrap();
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+}
+
 /// the answer for a module the program had `by` transpile again itself, on a reload, is in the run
 /// directory beside the transpile, for whatever reads the run directory to learn of it
 #[test]

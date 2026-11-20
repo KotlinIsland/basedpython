@@ -17,12 +17,16 @@
 //!
 //! what the run was transpiled with is in the run directory's [`RUN_RECORD_FILENAME`]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use by_transforms::config::Config;
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use ruff_db::Db as _;
+use ruff_db::system::FileType;
 use ruff_db::system::{SystemPath, SystemPathBuf};
+use sha2::{Digest, Sha256};
 use ty_project::{Db as _, ProjectDatabase};
 use ty_static::EnvVars;
 
@@ -33,8 +37,8 @@ use crate::record::{BuildRecord, build_identity};
 use crate::restage::{render_diagnostics, transpile_for_running};
 use crate::run_cache::RunDirectory;
 use crate::runtime::RuntimeLayout;
-use crate::sourcemap::{pack_columns, pack_line_map};
-use crate::stamps::fill_discovered;
+use crate::sourcemap::{content_digest, pack_columns, pack_line_map};
+use crate::stamps::{CLOCK_STAMPS, fill_discovered};
 
 /// the file of a run directory recording what its modules were transpiled with
 pub const RUN_RECORD_FILENAME: &str = "_by_run.json";
@@ -138,7 +142,7 @@ impl RunRecord {
 }
 
 /// one `.by` module transpiled again, as the map's tables spell its entry
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Retranspiled {
     /// the file asked about, as it was named
@@ -170,7 +174,7 @@ pub struct Directory {
     package: bool,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Digests {
     by: String,
     py: String,
@@ -219,6 +223,107 @@ impl Retranspile {
         line.push('\n');
         Ok(line)
     }
+}
+
+/// what `retranspile` found the program as it was to come to: what the check read, what it
+/// reported, and each module it transpiled, kept in the run directory for whatever asks while all
+/// of that is as it was
+///
+/// the check and the transpiles read nothing but the files they looked up, the stamps, the record of
+/// the run and this build of `by`, which the run directory is made by. so while every path the db
+/// looked up holds what it held, and the project's sources and stamps are the ones they were,
+/// checking the program again would find what this one found, and transpiling a module again would
+/// write what it wrote
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Check {
+    /// the project's `.by` sources the program was checked as
+    sources: Vec<PathBuf>,
+    /// the stamps the modules were transpiled with but those read off the clock, which the
+    /// project as it was gave: its commit, among them
+    stamps: BTreeMap<String, String>,
+    /// every path the db looked up, with what it found there, as [`found_by`] spells it
+    inputs: Vec<(PathBuf, String)>,
+    /// the errors that kept the program from running, one line each, none when it checked
+    blocking: Vec<String>,
+    /// each module transpiled, by its `.by` as the map names it
+    answers: BTreeMap<PathBuf, Retranspiled>,
+}
+
+impl Check {
+    /// whether every path the check looked up still holds what it held
+    fn holds(&self) -> bool {
+        self.inputs
+            .par_iter()
+            .all(|(path, found)| found_now(path).as_deref() == Some(found.as_str()))
+    }
+}
+
+/// what the db found at the path `file` was looked up by, spelled as [`found_now`] spells what is
+/// there: the digest of a file's text, the names in a directory, or nothing. `None` for a file
+/// whose text was not what the file holds: one an editor holds unsaved, or a notebook
+fn found_by(db: &ProjectDatabase, file: ruff_db::files::File) -> Option<(PathBuf, String)> {
+    let path = file.path(db).as_system_path()?;
+    let found = if let Ok(listing) = ruff_db::files::directory_listing(db, path) {
+        listing_digest(
+            listing
+                .iter()
+                .map(|(name, file_type)| (name.to_owned(), file_type)),
+        )
+    } else if file.exists(db) {
+        let text = ruff_db::source::source_text(db, file);
+        if text.read_error().is_some() || text.is_notebook() {
+            return None;
+        }
+        format!("file {}", content_digest(text.as_str().as_bytes()))
+    } else {
+        "nothing".to_owned()
+    };
+    Some((path.as_std_path().to_path_buf(), found))
+}
+
+/// what is at `path` now, spelled as [`found_by`] spells it, or `None` when it cannot be read
+fn found_now(path: &Path) -> Option<String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            let mut entries = Vec::new();
+            for entry in std::fs::read_dir(path).ok()? {
+                let entry = entry.ok()?;
+                let file_type = entry.file_type().ok()?;
+                let file_type = if file_type.is_symlink() {
+                    FileType::Symlink
+                } else if file_type.is_dir() {
+                    FileType::Directory
+                } else {
+                    FileType::File
+                };
+                entries.push((entry.file_name().into_string().ok()?, file_type));
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Some(listing_digest(entries.into_iter()))
+        }
+        Ok(_) => Some(format!(
+            "file {}",
+            content_digest(&std::fs::read(path).ok()?)
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some("nothing".to_owned()),
+        Err(_) => None,
+    }
+}
+
+/// a directory's entries, as [`found_by`] and [`found_now`] spell them
+fn listing_digest(entries: impl Iterator<Item = (String, FileType)>) -> String {
+    let mut digest = Sha256::new();
+    for (name, file_type) in entries {
+        let kind = match file_type {
+            FileType::File => b'f',
+            FileType::Directory => b'd',
+            FileType::Symlink => b'l',
+        };
+        digest.update(name.as_bytes());
+        digest.update([0, kind, 0]);
+    }
+    format!("directory {:x}", digest.finalize())
 }
 
 /// transpile `files`, `.by` modules of the program running out of the run directory `run`, again,
@@ -345,13 +450,36 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                 }),
         );
     }
-    // the program as `by run` would check it now, every module as it is: a module that checks on
-    // its own can still break one that imports it, which the program would then run
-    let blocking = if asked.iter().any(Result::is_ok) {
-        render_diagnostics(&*db, &check_running(&db, &sources))
-    } else {
-        Vec::new()
+    let source_paths: Vec<PathBuf> = sources.iter().map(|(path, _)| path.clone()).collect();
+    let stamps: BTreeMap<String, String> = config
+        .stamps
+        .iter()
+        .filter(|(name, _)| !CLOCK_STAMPS.contains(&name.as_str()))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    // what an earlier check found, while the program is as it was then: every process of the
+    // program asks of each module saved, and the answer does not change while nothing it read does
+    let earlier = run
+        .check()
+        .and_then(|text| serde_json::from_str::<Check>(&text).ok())
+        .filter(|check| check.sources == source_paths && check.stamps == stamps && check.holds());
+    let wanted_any = asked.iter().any(Result::is_ok);
+    let fresh = earlier.is_none();
+    let mut check = match earlier {
+        Some(check) => check,
+        // the program as `by run` would check it now, every module as it is: a module that
+        // checks on its own can still break one that imports it, which the program would run
+        None if wanted_any => Check {
+            sources: source_paths,
+            stamps,
+            inputs: Vec::new(),
+            blocking: render_diagnostics(&*db, &check_running(&db, &sources)),
+            answers: BTreeMap::new(),
+        },
+        None => return Ok(asked.into_iter().filter_map(Result::err).collect()),
     };
+    let blocking = check.blocking.clone();
+    let mut added = false;
     let mut outcomes = Vec::with_capacity(files.len());
     for asked in asked {
         let (file, source) = match asked {
@@ -370,6 +498,14 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                 ),
                 blocking.clone(),
             ));
+            continue;
+        }
+        let by_path = resolved_directory(&source.0);
+        if let Some(answer) = check.answers.get(&by_path) {
+            outcomes.push(Retranspile::Transpiled(Retranspiled {
+                source: file.clone(),
+                ..answer.clone()
+            }));
             continue;
         }
         match transpile_for_running(&db, source, &record.build, &config, &rebuilder, &copies)? {
@@ -395,6 +531,10 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                     by_path: entry.by_path,
                 });
                 run.store_retranspiled_answer(&transpile, &answer.render()?)?;
+                if let Retranspile::Transpiled(transpiled) = &answer {
+                    check.answers.insert(by_path, transpiled.clone());
+                    added = true;
+                }
                 outcomes.push(answer);
             }
             Err(diagnostics) => outcomes.push(refuse(
@@ -403,6 +543,23 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                 render_diagnostics(&*db, &diagnostics),
             )),
         }
+    }
+    if fresh {
+        // everything the check and the transpiles looked up, which the db holds by now
+        let inputs: Option<Vec<(PathBuf, String)>> = db
+            .files()
+            .system_files()
+            .into_iter()
+            .map(|file| found_by(&db, file))
+            .collect();
+        // a check that read a file as something it does not hold is no answer for later
+        match inputs {
+            Some(inputs) => check.inputs = inputs,
+            None => return Ok(outcomes),
+        }
+    }
+    if fresh || added {
+        run.store_check(&serde_json::to_string(&check).context("could not render a check")?)?;
     }
     Ok(outcomes)
 }
@@ -428,7 +585,9 @@ mod tests {
                 Retranspile::Transpiled(transpiled) => {
                     format!("transpiled {}", transpiled.key.display())
                 }
-                Retranspile::Directory(_) => "a directory answered".to_owned(),
+                Retranspile::Directory(directory) => {
+                    format!("directory {}", directory.source.display())
+                }
             })
             .collect();
         assert_eq!(

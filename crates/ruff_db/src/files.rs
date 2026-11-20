@@ -164,6 +164,16 @@ impl Files {
             })
     }
 
+    /// Every file looked up by a system path so far: one the file system had, a directory, or a
+    /// path it had nothing at, which a query that asked whether it exists depends on all the same.
+    pub fn system_files(&self) -> Vec<File> {
+        self.inner
+            .system_by_path
+            .iter()
+            .map(|entry| *entry.value())
+            .collect()
+    }
+
     /// Tries to look up the file for the given system path, returns `None` if no such file exists yet
     pub fn try_system(&self, db: &dyn Db, path: &SystemPath) -> Option<File> {
         // As in `system`, path equality normalizes redundant separators and `.`, but not `..`.
