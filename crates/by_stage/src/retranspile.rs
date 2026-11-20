@@ -9,10 +9,10 @@
 //! project as it is now, through the gate `by run` uses, which checks the whole program. a `.by`
 //! added since the run started is transpiled the same way, as the program first imports it. the
 //! transpile goes into the run directory (see
-//! [`crate::run_cache::RunDirectory::store_retranspiled`]), and what the program needs to import
+//! `run_cache::RunDirectory::store_retranspiled`), and what the program needs to import
 //! it, where it is and its `.by` lines, is answered as the map's tables spell an entry. the answer
 //! is written beside the transpile too (see
-//! [`crate::run_cache::RunDirectory::store_retranspiled_answer`]), for whatever else reads the run
+//! `run_cache::RunDirectory::store_retranspiled_answer`), for whatever else reads the run
 //! directory to learn of a transpile the program asked for itself
 //!
 //! what the run was transpiled with is in the run directory's [`RUN_RECORD_FILENAME`]
@@ -226,7 +226,7 @@ impl Retranspile {
     }
 
     /// the answer as `by retranspile` prints it, a line of json, and as the run directory records
-    /// it beside the transpile, see [`RunDirectory::store_retranspiled_answer`]
+    /// it beside the transpile, see `RunDirectory::store_retranspiled_answer`
     pub fn render(&self) -> anyhow::Result<String> {
         let mut line =
             serde_json::to_string(self).context("could not render a module transpiled again")?;
