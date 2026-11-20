@@ -5801,6 +5801,7 @@ fn run_in_place_imports_a_module_the_project_s_files_leave_out() {
     fs::write(
         dir.path().join("main.by"),
         "import importlib\n\
+         import os\n\
          import subprocess\n\
          import sys\n\
          \n\
@@ -5814,7 +5815,14 @@ fn run_in_place_imports_a_module_the_project_s_files_leave_out() {
          with open(lib.ext.__file__ ?? \"\", \"w\") as ext:\n    \
              ext.write(\"def f() -> int:\\n    return 3\\n\")\n\
          importlib.reload(lib.ext)\n\
-         print(lib.ext.f())\n",
+         print(lib.ext.f())\n\
+         outside = os.path.dirname(os.path.dirname(os.path.realpath(lib.__file__ ?? \"\")))\n\
+         os.makedirs(os.path.join(outside, \"late\"))\n\
+         with open(os.path.join(outside, \"late\", \"__init__.by\"), \"w\") as late:\n    \
+             late.write(\"NAME: str = 'late'\\n\")\n\
+         os.symlink(os.path.join(outside, \"late\"), \"late\")\n\
+         importlib.invalidate_caches()\n\
+         print(importlib.import_module(\"late\").NAME)\n",
     )
     .unwrap();
 
@@ -5822,7 +5830,7 @@ fn run_in_place_imports_a_module_the_project_s_files_leave_out() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(stdout, "1 2 tool 2 tool \n3\n", "{stderr}");
+    assert_eq!(stdout, "1 2 tool 2 tool \n3\nlate\n", "{stderr}");
 }
 
 /// a virtual environment kept in the project is the environment's, not the project's: no module

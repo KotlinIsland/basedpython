@@ -4827,9 +4827,10 @@ class _ByDirectoryFinder(importlib.machinery.FileFinder):
         # changed: what is in it is then known without looking again
         spec = super().find_spec(fullname, target)
         listed = self._path_cache
-        initializer = _by_key(os.path.join(real_package_dir, "__init__.by"))
-        if initializer in _BY_SOURCES or (
-            tail in listed and os.path.isfile(initializer) and _added(initializer)
+        # the map keeps it with its directory's links resolved, and `by` is asked about it as found
+        found = os.path.join(real_package_dir, "__init__.by")
+        if _by_key(found) in _BY_SOURCES or (
+            tail in listed and os.path.isfile(found) and _added(found)
         ):
             return _by_module_spec(fullname, os.path.join(package_dir, "__init__.by"), package_dir)
         if spec is not None and spec.loader is not None and spec.submodule_search_locations:
