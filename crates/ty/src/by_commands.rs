@@ -370,7 +370,7 @@ pub(crate) fn stage_in_place(
         interpreter,
         config,
         db,
-        handles,
+        mut handles,
         rebuilder,
         root,
         roots,
@@ -416,7 +416,6 @@ pub(crate) fn stage_in_place(
     // does not parse is not transpiled, and raises the `SyntaxError` python raises for it when the
     // program imports it, which a program that never does, as one importing it only for the
     // checker, never meets. each of them can import another
-    let mut handles = handles;
     let mut unparsed = BTreeMap::new();
     loop {
         let beside = by_stage::project::imported_modules_beside(&db, &handles);
@@ -5601,22 +5600,23 @@ def _add_module_roots(head):
     put there, and the checker reads where python reads them, a virtual environment's kept in the
     project among them."""
     start = _BOOT.installation_start(head)
-    ahead = {os.path.realpath(entry or os.getcwd()) for entry in sys.path[:start]}
+    real = [os.path.realpath(entry or os.getcwd()) for entry in sys.path]
+    ahead = set(real[:start])
+    own = {path: os.path.realpath(path) for path in (*EXTRA_PATHS, *ROOTS)}
 
     def missing(paths):
         added = []
         for path in paths:
-            real = os.path.realpath(path)
-            if real not in ahead:
-                ahead.add(real)
+            if own[path] not in ahead:
+                ahead.add(own[path])
                 added.append(path)
         return added
 
     extra = missing(EXTRA_PATHS)
     roots = missing(ROOTS)
-    moved = {os.path.realpath(path) for path in (*EXTRA_PATHS, *ROOTS)}
+    moved = set(own.values())
     installation = [
-        entry for entry in sys.path[start:] if os.path.realpath(entry or os.getcwd()) not in moved
+        entry for entry, found in zip(sys.path[start:], real[start:]) if found not in moved
     ]
     sys.path[:] = [*sys.path[:head], *extra, *sys.path[head:start], *roots, *installation]
     global _INSTALLATION
