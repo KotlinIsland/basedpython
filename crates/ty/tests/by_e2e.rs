@@ -5007,6 +5007,51 @@ fn run_in_place_a_restarted_child_serves_a_saved_edit() {
     assert_eq!(stdout, "first\nedited\n", "{stderr}");
 }
 
+/// a `.by` added while the program runs is imported as a module of the program, by the program and
+/// by a python it starts, as django's autoreloader starts one for a view file just written: `by`
+/// transpiles it as the run transpiled the rest. a directory made for one below a package root is
+/// a package, as the checker reads it
+#[test]
+fn run_in_place_imports_a_module_added_while_it_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"site\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/site.by"), "NAME: str = \"site\"\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import importlib\n\
+         import pathlib\n\
+         import subprocess\n\
+         import sys\n\
+         \n\
+         here = pathlib.Path(__file__ ?? \"\").parent / \"src\"\n\
+         (here / \"views.by\").write_text(\"def hello() -> str:\\n    return 'hello'\\n\")\n\
+         (here / \"urls.by\").write_text(\"from views import hello\\n\\ndef page() -> str:\\n    return hello()\\n\")\n\
+         (here / \"blog\").mkdir()\n\
+         (here / \"blog\" / \"posts.by\").write_text(\"TITLE: str = 'post'\\n\")\n\
+         importlib.invalidate_caches()\n\
+         urls = importlib.import_module(\"urls\")\n\
+         posts = importlib.import_module(\"blog.posts\")\n\
+         blog = sys.modules[\"blog\"]\n\
+         print(urls.page(), posts.TITLE, type(blog.__path__).__name__)\n\
+         code = \"import urls, blog.posts; print(urls.page(), blog.posts.TITLE)\"\n\
+         child = subprocess.run([sys.executable, \"-c\", code], capture_output=True, text=True)\n\
+         print(child.stdout.strip(), child.stderr.strip())\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "hello post list\nhello post \n", "{stderr}");
+}
+
 /// the contents of `helper.by` for the reloading tests: `value` answers `value`, and `boom` raises
 /// on the line after `gap` empty lines below it
 fn reloaded_helper(value: u32, gap: usize) -> String {
@@ -5234,27 +5279,35 @@ fn retranspile_answers(output: &std::process::Output) -> Vec<serde_json::Value> 
         .collect()
 }
 
-/// each file is answered on its own: a `.by` added to the project since the run started is not a
-/// module the program imports out of the map, and is refused beside a module that is transpiled
-/// again. a directory no run made is no run directory, and refuses every file
+/// each file is answered on its own: a `.by` added to the project since the run started is
+/// transpiled as the run transpiled the rest, beside a module transpiled again, and one that is
+/// none of the project's sources is refused. a directory no run made is no run directory, and
+/// refuses every file
 #[test]
-fn retranspile_refuses_a_file_that_is_not_a_module_of_the_run() {
+fn retranspile_refuses_a_file_that_is_not_one_of_the_project_s_sources() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (project, run) = run_in_place_with_python_path(dir.path());
     fs::write(project.join("added.by"), "x: int = 1\n").unwrap();
+    fs::create_dir_all(project.join(".hidden")).unwrap();
+    fs::write(project.join(".hidden/copy.by"), "x: int = 1\n").unwrap();
 
-    let output = retranspile(&project, &run, &["added.by", "helper.by"]);
+    let output = retranspile(
+        &project,
+        &run,
+        &[".hidden/copy.by", "added.by", "helper.by"],
+    );
     assert!(!output.status.success());
     let answers = retranspile_answers(&output);
-    assert_eq!(answers.len(), 2, "{answers:?}");
-    assert_eq!(answers[0]["source"], "added.by", "{answers:?}");
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(answers[0]["source"], ".hidden/copy.by", "{answers:?}");
     assert!(
         answers[0]["refused"]
             .as_str()
-            .is_some_and(|refused| refused.contains("not one of the modules")),
+            .is_some_and(|refused| refused.contains("not one of the project's `.by` sources")),
         "{answers:?}"
     );
     assert!(answers[1]["key"].is_string(), "{answers:?}");
+    assert!(answers[2]["key"].is_string(), "{answers:?}");
 
     let nothing = dir.path().join("nothing");
     fs::create_dir_all(&nothing).unwrap();
@@ -5277,9 +5330,10 @@ fn retranspile_records_its_answer_beside_the_transpile() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (project, run) = run_in_place_with_python_path(dir.path());
     fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
-    fs::write(project.join("added.by"), "x: int = 1\n").unwrap();
+    fs::create_dir_all(project.join(".hidden")).unwrap();
+    fs::write(project.join(".hidden/copy.by"), "x: int = 1\n").unwrap();
 
-    let output = retranspile(&project, &run, &["helper.by", "added.by"]);
+    let output = retranspile(&project, &run, &["helper.by", ".hidden/copy.by"]);
     let answers = retranspile_answers(&output);
     let key = answers[0]["key"]
         .as_str()
@@ -5422,16 +5476,17 @@ fn ask_by_server(dir: &Path, method: &str, params: &serde_json::Value) -> serde_
 
 /// the language server's `by/retranspile` answers what `by retranspile` answers, from the same
 /// run directory, whatever environment the server was started in: a saved module transpiled
-/// again, its answer recorded beside the transpile, and a `.by` added since refused as no module
-/// of the run
+/// again, its answer recorded beside the transpile, and a `.by` that is none of the project's
+/// sources refused
 #[test]
 fn the_server_retranspiles_a_module_of_a_program_run_in_place_as_by_retranspile_does() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (project, run) = run_in_place_with_python_path(dir.path());
     fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
-    fs::write(project.join("added.by"), "x: int = 1\n").unwrap();
+    fs::create_dir_all(project.join(".hidden")).unwrap();
+    fs::write(project.join(".hidden/copy.by"), "x: int = 1\n").unwrap();
     let helper = canonical(&project.join("helper.by"));
-    let added = canonical(&project.join("added.by"));
+    let hidden = canonical(&project.join(".hidden/copy.by"));
     // a temporary directory's path holds nothing a uri escapes
     let uri = |path: &str| {
         if cfg!(windows) {
@@ -5445,12 +5500,12 @@ fn the_server_retranspiles_a_module_of_a_program_run_in_place_as_by_retranspile_
         &project,
         "by/retranspile",
         &serde_json::json!({
-            "textDocuments": [{"uri": uri(&helper)}, {"uri": uri(&added)}],
+            "textDocuments": [{"uri": uri(&helper)}, {"uri": uri(&hidden)}],
             "runDirectory": run,
         }),
     );
 
-    let printed = retranspile_answers(&retranspile(&project, &run, &[&helper, &added]));
+    let printed = retranspile_answers(&retranspile(&project, &run, &[&helper, &hidden]));
     assert_eq!(answers, serde_json::Value::Array(printed), "{answers}");
     let key = answers[0]["key"]
         .as_str()
@@ -5466,7 +5521,7 @@ fn the_server_retranspiles_a_module_of_a_program_run_in_place_as_by_retranspile_
     assert!(
         answers[1]["refused"]
             .as_str()
-            .is_some_and(|refused| refused.contains("not one of the modules")),
+            .is_some_and(|refused| refused.contains("not one of the project's `.by` sources")),
         "{answers}"
     );
 }

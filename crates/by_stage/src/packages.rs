@@ -26,10 +26,17 @@ pub(crate) fn is_package(db: &ProjectDatabase, directory: &Path) -> bool {
     PACKAGE_INITIALIZERS
         .iter()
         .any(|initializer| system.is_file(&directory.join(initializer)))
-        || is_directory_package(db, directory)
+        || is_directory_package_at(db, directory)
 }
 
-fn is_directory_package(db: &ProjectDatabase, directory: &SystemPath) -> bool {
+/// whether the project directory `directory` is a package without an initializer of its own, as
+/// the checker reads it, which the build writes one for
+pub(crate) fn is_directory_package(db: &ProjectDatabase, directory: &Path) -> bool {
+    SystemPath::from_std_path(directory)
+        .is_some_and(|directory| is_directory_package_at(db, directory))
+}
+
+fn is_directory_package_at(db: &ProjectDatabase, directory: &SystemPath) -> bool {
     ty_module_resolver::is_directory_package_at(
         db,
         db.project().program(db).resolver_environment(db),
@@ -75,7 +82,7 @@ pub fn stage_package_initializers(
         .filter_map(|(built, projects)| {
             let package = projects.into_iter().find(|project| {
                 SystemPath::from_std_path(project)
-                    .is_some_and(|project| is_directory_package(db, project))
+                    .is_some_and(|project| is_directory_package_at(db, project))
             })?;
             Some((built, package))
         })
@@ -106,7 +113,7 @@ pub fn directory_packages<'a>(
                 break;
             }
             if SystemPath::from_std_path(directory)
-                .is_some_and(|directory| is_directory_package(db, directory))
+                .is_some_and(|directory| is_directory_package_at(db, directory))
             {
                 packages.insert(directory.to_path_buf());
             }

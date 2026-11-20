@@ -1,20 +1,22 @@
-//! transpiling again the `.by` modules of a program `by run` runs that were saved
-//! after the run transpiled them
+//! transpiling again the `.by` modules of a program `by run` runs that were saved after the run
+//! transpiled them, or added since
 //!
 //! a program run in place imports each `.by` module from its transpile in the run cache, and a
 //! `.by` saved while the program runs is no longer what that transpile was made from. the program
 //! — the process `by run` started, or any python that one started in turn — finds that out as it
 //! imports the module, and has `by retranspile` transpile it again as the run transpiled the rest:
 //! with the run's configuration, in the run's environment whatever environment asks, out of the
-//! project as it is now, through the gate `by run` uses. the transpile goes into the run directory
-//! (see [`crate::run_cache::RunDirectory::store_retranspiled`]), and what the program needs to import it, where
-//! it is and its `.by` lines, is answered as the map's tables spell an entry. the answer is
-//! written beside the transpile too (see [`crate::run_cache::RunDirectory::store_retranspiled_answer`]), for
-//! whatever else reads the run directory to learn of a transpile the program asked for itself
+//! project as it is now, through the gate `by run` uses, which checks the whole program. a `.by`
+//! added since the run started is transpiled the same way, as the program first imports it. the
+//! transpile goes into the run directory (see
+//! [`crate::run_cache::RunDirectory::store_retranspiled`]), and what the program needs to import
+//! it, where it is and its `.by` lines, is answered as the map's tables spell an entry. the answer
+//! is written beside the transpile too (see
+//! [`crate::run_cache::RunDirectory::store_retranspiled_answer`]), for whatever else reads the run
+//! directory to learn of a transpile the program asked for itself
 //!
 //! what the run was transpiled with is in the run directory's [`RUN_RECORD_FILENAME`]
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -25,6 +27,7 @@ use ty_project::{Db as _, ProjectDatabase};
 use ty_static::EnvVars;
 
 use crate::emit::check_running;
+use crate::packages::{directory_packages, is_directory_package};
 use crate::project::{PinnedVariables, build_recorded_run_project_db, resolved_directory};
 use crate::record::{BuildRecord, build_identity};
 use crate::restage::{render_diagnostics, transpile_for_running};
@@ -52,23 +55,18 @@ pub struct RunRecord {
     /// it was checked with none: a module transpiled again is checked with them, not with the
     /// `PYTHONPATH` of whatever asks
     python_path: Option<Vec<PathBuf>>,
-    /// the `.by` modules the program was transpiled with, as the map names them: the only ones
-    /// it can import a transpile of
-    modules: BTreeSet<PathBuf>,
 }
 
 impl RunRecord {
     /// the record of a run of the project rooted at `root`, with the module roots `roots`, its
     /// runtime laid out as `runtime`, transpiled with `config`, and checked in `checked`, the db
-    /// whose environment and `PYTHONPATH` it records, whose `.by` modules are `modules`, as the
-    /// map names them
+    /// whose environment and `PYTHONPATH` it records
     pub fn new(
         root: &Path,
         roots: &[PathBuf],
         runtime: &RuntimeLayout,
         config: &Config,
         checked: &ProjectDatabase,
-        modules: impl IntoIterator<Item = PathBuf>,
     ) -> anyhow::Result<Self> {
         let environment = checked
             .project()
@@ -93,7 +91,6 @@ impl RunRecord {
             build: BuildRecord::new(root, roots, false, runtime, config)?,
             environment,
             python_path,
-            modules: modules.into_iter().collect(),
         })
     }
 
@@ -156,6 +153,21 @@ pub struct Retranspiled {
     columns: String,
     /// the entry of `DIGESTS`: the digests of the `.by` that was read and the python written
     digests: Digests,
+    /// the directories above the module that the checker reads as packages without an
+    /// initializer, which the program imports as packages: a module added since the run started
+    /// can be in one the run did not know of
+    packages: Vec<PathBuf>,
+}
+
+/// a directory asked about, and whether the checker reads it as a package without an initializer,
+/// which the program imports as a package rather than as python's namespace package: one made
+/// since the run started, which holds a module added since, is one the run did not know of
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Directory {
+    /// the directory asked about, as it was named
+    source: PathBuf,
+    package: bool,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -180,6 +192,7 @@ pub struct Refusal {
 #[serde(untagged)]
 pub enum Retranspile {
     Transpiled(Retranspiled),
+    Directory(Directory),
     Refused(Refusal),
 }
 
@@ -209,10 +222,12 @@ impl Retranspile {
 }
 
 /// transpile `files`, `.by` modules of the program running out of the run directory `run`, again,
-/// into `run`, as the run transpiled them: each is refused on its own, when it is not one of the
-/// modules the program was transpiled with, is no longer one of the project's sources or does not
-/// check, and every one is when `run` is not the directory of a program run in place, or this is
-/// not the build of `by` that transpiled the run, whose transpile it could not promise to reproduce
+/// into `run`, as the run transpiled them: a module saved since the run transpiled it, or added
+/// since. each is refused on its own when it is not one of the project's sources, and every one is
+/// when the program as it is now does not check, `run` is not the directory of a program run in
+/// place, or this is not the build of `by` that transpiled the run, whose transpile it could not
+/// promise to reproduce. a directory among `files` is answered with whether the program imports it
+/// as a package
 ///
 /// the run records the stamps it was given, and those `by` works out for itself out of the
 /// project are worked out again: a module transpiled again is transpiled out of the project as it
@@ -300,28 +315,20 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         .files()
         .filter_map(|copy| std::fs::read_to_string(run.dir().join(copy)).ok())
         .collect();
-    let modules: BTreeSet<PathBuf> = record
-        .modules
-        .iter()
-        .map(|module| resolved_directory(module))
-        .collect();
-    // each file refused for what it is, or the source it is to be transpiled from
-    let asked: Vec<Result<(&PathBuf, &(PathBuf, ruff_db::files::File)), Retranspile>> = files
-        .iter()
-        .map(|file| {
-            let wanted = resolved_directory(file);
-            // a `.by` the program was not transpiled with, one added since, is not a module the
-            // program imports out of the map, and a transpile of it would be used by nothing
-            if !modules.contains(&wanted) {
-                return Err(refuse(
-                    file,
-                    format!(
-                        "`{}` is not one of the modules the program was transpiled with",
-                        file.display()
-                    ),
-                    Vec::new(),
-                ));
-            }
+    // each file refused for what it is, a directory answered, or the source it is to be
+    // transpiled from
+    let mut asked: Vec<Result<(&PathBuf, &(PathBuf, ruff_db::files::File)), Retranspile>> =
+        Vec::with_capacity(files.len());
+    for file in files {
+        if file.is_dir() {
+            asked.push(Err(Retranspile::Directory(Directory {
+                source: file.clone(),
+                package: is_directory_package(&db, &resolved_directory(file)),
+            })));
+            continue;
+        }
+        let wanted = resolved_directory(file);
+        asked.push(
             sources
                 .iter()
                 .find(|(path, _)| *path == wanted || resolved_directory(path) == wanted)
@@ -335,9 +342,9 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                         ),
                         Vec::new(),
                     )
-                })
-        })
-        .collect();
+                }),
+        );
+    }
     // the program as `by run` would check it now, every module as it is: a module that checks on
     // its own can still break one that imports it, which the program would then run
     let blocking = if asked.iter().any(Result::is_ok) {
@@ -377,6 +384,13 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                         by: entry.by_digest,
                         py: entry.py_digest,
                     },
+                    packages: directory_packages(
+                        &db,
+                        &record.build.module_roots,
+                        std::iter::once(source.0.as_path()),
+                    )
+                    .into_iter()
+                    .collect(),
                     key: entry.py_path,
                     by_path: entry.by_path,
                 });
@@ -414,6 +428,7 @@ mod tests {
                 Retranspile::Transpiled(transpiled) => {
                     format!("transpiled {}", transpiled.key.display())
                 }
+                Retranspile::Directory(_) => "a directory answered".to_owned(),
             })
             .collect();
         assert_eq!(

@@ -472,7 +472,6 @@ pub(crate) fn stage_in_place(
             ..config.clone()
         },
         &db,
-        entries.iter().map(|entry| entry.by_path.clone()),
     )?
     .render()?;
     let boot = boot_module(config.min_version);
@@ -3748,7 +3747,7 @@ _OWN_DISTRIBUTIONS = []
 # the project's root, as the frames of its hand-written modules name it
 _ROOT = os.path.realpath(ROOT)
 # the directories the checker reads as packages without an initializer
-_BY_PACKAGES = frozenset(map(_by_key, PACKAGES))
+_BY_PACKAGES = set(map(_by_key, PACKAGES))
 # each `.by` module `by run --compiled` built an extension of, with the name it was built for,
 # the extension and the digest of the `.by` it was built from
 _BY_EXTENSIONS = {_by_key(by_path): built for by_path, built in EXTENSIONS.items()}
@@ -4527,6 +4526,10 @@ class _ByDirectoryFinder(importlib.machinery.FileFinder):
     that order, and a module a `.by` before python's own. `by run` has refused a project in
     which a `.by` and a `.py` are one module, so the `.by` is ahead of only an extension module,
     which the checker cannot read.
+
+    A `.by` the map has no entry for, one added since the run started, and a directory python
+    would make a namespace package of, which one added since can make a package, are asked of
+    `by`, which answers as the run would have.
     """
 
     def __init__(self, path, real):
@@ -4537,12 +4540,21 @@ class _ByDirectoryFinder(importlib.machinery.FileFinder):
         tail = fullname.rpartition(".")[2]
         package_dir = os.path.join(self.path, tail)
         real_package_dir = os.path.join(self._by_real, tail)
-        if os.path.join(real_package_dir, "__init__.by") in _BY_SOURCES:
-            return _by_module_spec(fullname, os.path.join(package_dir, "__init__.by"), package_dir)
+        # python's own answer first, which also reads the directory's entries afresh when it has
+        # changed: what is in it is then known without looking again
         spec = super().find_spec(fullname, target)
+        listed = self._path_cache
+        initializer = os.path.join(real_package_dir, "__init__.by")
+        if initializer in _BY_SOURCES or (
+            tail in listed and os.path.isfile(initializer) and _added(initializer)
+        ):
+            return _by_module_spec(fullname, os.path.join(package_dir, "__init__.by"), package_dir)
         if spec is not None and spec.loader is not None and spec.submodule_search_locations:
             return spec
-        if real_package_dir in _BY_PACKAGES:
+        is_namespace = spec is not None and spec.loader is None
+        if real_package_dir in _BY_PACKAGES or (
+            is_namespace and _added_package(real_package_dir)
+        ):
             initializer = os.path.join(package_dir, "__init__.py")
             package = importlib.util.spec_from_file_location(
                 fullname,
@@ -4552,7 +4564,8 @@ class _ByDirectoryFinder(importlib.machinery.FileFinder):
             )
             package.cached = None
             return package
-        if os.path.join(self._by_real, tail + ".by") in _BY_SOURCES:
+        module = os.path.join(self._by_real, tail + ".by")
+        if module in _BY_SOURCES or (tail + ".by" in listed and _added(module)):
             return _by_module_spec(fullname, os.path.join(self.path, tail + ".by"))
         return spec
 
@@ -4604,7 +4617,7 @@ class _ByScriptFinder:
 def _is_by_package(path, real):
     # a package the finder of a directory of a program run in place finds: one with an
     # `__init__.by`, a directory package, or one with an initializer of python's own
-    if is_package_in_place(real):
+    if is_package_in_place(real) or os.path.isfile(os.path.join(path, "__init__.by")):
         return True
     import inspect
 
@@ -4636,7 +4649,7 @@ def _iter_by_directory_modules(importer, prefix=""):
             module, is_package = name, True
         else:
             module = inspect.getmodulename(name)
-            if module is None and name.endswith(".by") and real in _BY_SOURCES:
+            if module is None and name.endswith(".by"):
                 module = name[: -len(".by")]
             is_package = False
         if not module or module == "__init__" or "." in module or module in listed:
@@ -4647,24 +4660,30 @@ def _iter_by_directory_modules(importer, prefix=""):
 
 def _install_finders():
     """Find the `.by` modules of a program run in place: a path hook in front of python's for each
-    of the project's directories holding one, and for each `.by` run as a script by its path, and
+    of the project's directories holding one, and every directory in its module roots, where one
+    can be added while the program runs, and for each `.by` run as a script by its path, and
     `pkgutil`'s listing of them."""
     import pkgutil
 
     directories = _in_place_directories()
+    roots = [os.path.join(os.path.realpath(root), "") for root in ROOTS]
+
+    def answers_for(real):
+        return real in directories or any(os.path.join(real, "").startswith(root) for root in roots)
 
     def finder(path):
         real = os.path.realpath(path or os.getcwd())
-        if real in directories:
+        if os.path.isdir(real) and answers_for(real):
             return _ByDirectoryFinder(path, real)
-        if real in _BY_SOURCES:
-            return _ByScriptFinder(path, real)
+        key = _by_key(path or os.getcwd())
+        if key in _BY_SOURCES:
+            return _ByScriptFinder(path, key)
         raise ImportError("no basedpython module is in " + repr(path))
 
     sys.path_hooks.insert(0, finder)
     # a finder python already made for a directory of the project, before there was the hook
     for entry in list(sys.path_importer_cache):
-        if isinstance(entry, str) and os.path.realpath(entry or os.getcwd()) in directories:
+        if isinstance(entry, str) and answers_for(os.path.realpath(entry or os.getcwd())):
             del sys.path_importer_cache[entry]
     # `pkgutil` lists what a finder of python's own finds, which `_ByDirectoryFinder` is one of
     # to everything that asks which kind of finder it is
@@ -4753,12 +4772,13 @@ def _current_key(by_path):
 
 def _retranspiled(by_path, key):
     """The entry `by` transpiles the `.by` at `by_path`, saved since `key` was transpiled from it,
-    into, added to the map: the module is that transpile, at the lines of the `.by` as it is now.
+    or added since the run started when `key` is `None`, into, added to the map: the module is that
+    transpile, at the lines of the `.by` as it is now.
 
-    `by` checks the module as `by run` checks the program, and one that does not check is not
-    transpiled: `key` is answered, the transpile the module had, now stale, and why is said once
-    for what the `.by` holds. `by` is the one that transpiled the program, and it checks the
-    module in the environment the run recorded, whatever this one has become."""
+    `by` checks the program with the module as `by run` checks it, and a module the program does
+    not check with is not transpiled: `key` is answered, the transpile the module had, now stale,
+    and why is said once for what the `.by` holds. `by` is the one that transpiled the program, and
+    it checks the program in the environment the run recorded, whatever this one has become."""
     import hashlib
 
     try:
@@ -4768,7 +4788,8 @@ def _retranspiled(by_path, key):
         held = None
     attempt = (_by_key(by_path), held)
     if attempt in _UNTRANSPILABLE:
-        _STALE.add(key)
+        if key is not None:
+            _STALE.add(key)
         return key
     import subprocess
 
@@ -4789,16 +4810,63 @@ def _retranspiled(by_path, key):
         COLUMNS[new] = answer["columns"]
         _BY_MAP[os.path.realpath(new)] = (new, SOURCEMAP[new])
         _BY_SOURCES[_by_key(answer["byPath"])] = new
+        _BY_PACKAGES.update(map(_by_key, answer["packages"]))
         return new
     if answer is not None:
         failure = answer["refused"] + "".join("\n  " + line for line in answer["diagnostics"])
     _UNTRANSPILABLE.add(attempt)
+    if key is None:
+        sys.stderr.write(
+            f"note: {by_path} was added since the program started, and could not be transpiled, "
+            f"so it is not imported: {failure}\n"
+        )
+        return None
     _STALE.add(key)
     sys.stderr.write(
         f"note: {by_path} was saved since the program started, and could not be transpiled "
         f"again, so what was transpiled before runs, and no frame names a line of it: {failure}\n"
     )
     return key
+
+
+def _added(by_path):
+    """Whether the `.by` at `by_path`, which the map has no entry for, is a module of the program:
+    one added since the run started, which `by` transpiles as the run transpiled the rest when it
+    is one of the project's sources and the program checks with it. A `.by` that is not is left to
+    python, which finds no module in it."""
+    return _retranspiled(by_path, None) is not None
+
+
+# each directory the program would import as python's namespace package that `by` was asked about,
+# with whether the checker reads it as a package, as the run read the directories it knew of
+_DIRECTORIES = {}
+
+
+def _added_package(directory):
+    """Whether `by` reads `directory`, which python would import as a namespace package and the
+    run knew of no module in, as a package without an initializer: a module added since the run
+    started can make it one."""
+    known = _DIRECTORIES.get(directory)
+    if known is not None:
+        return known
+    import subprocess
+
+    package = False
+    try:
+        result = subprocess.run(
+            [BY, "retranspile", _RUN_DIR, directory],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+        )
+    except OSError:
+        pass
+    else:
+        answer, _ = _retranspile_answer(result)
+        package = answer is not None and answer.get("package") is True
+    _DIRECTORIES[directory] = package
+    if package:
+        _BY_PACKAGES.add(directory)
+    return package
 
 
 def _retranspile_answer(result):
