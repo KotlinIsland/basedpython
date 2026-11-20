@@ -5157,6 +5157,85 @@ fn run_in_place_imports_a_module_added_while_it_runs() {
     assert_eq!(stdout, "hello post list\nhello post \n", "{stderr}");
 }
 
+/// a directory of the module roots holding no basedpython module, as one holding data kept beside
+/// the sources does, is a portion of python's namespace package, which a module of its name later
+/// on `sys.path`, the standard library's here, is imported ahead of: `by` is not asked about it
+#[test]
+fn run_in_place_asks_nothing_of_a_directory_holding_no_basedpython_module() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    for data in ["email", "html", "logging"] {
+        fs::create_dir(dir.path().join(data)).unwrap();
+        fs::write(dir.path().join(data).join("fixture.json"), "{}\n").unwrap();
+    }
+    fs::write(
+        dir.path().join("main.by"),
+        "import sys\n\
+         \n\
+         spawned: list[object] = []\n\
+         \n\
+         \n\
+         def watch(event: str, arguments: tuple[object, ...]) -> None:\n    \
+             if event == \"subprocess.Popen\":\n        \
+                 spawned.append(arguments[1])\n\
+         \n\
+         \n\
+         sys.addaudithook(watch)\n\
+         \n\
+         import email.message\n\
+         import html\n\
+         import logging\n\
+         \n\
+         print(email.message.__name__, html.escape(\"<\"), logging.getLogger().name, spawned)\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "email.message &lt; root []\n", "{stderr}");
+}
+
+/// a directory asked about is asked about again once a basedpython module the run had no entry for
+/// is added to it: python imported it as a namespace package while it held none, and imports it as
+/// the package the checker reads it as once it holds one
+#[test]
+fn run_in_place_asks_again_of_a_directory_a_module_was_added_to() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"site\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("src/extra")).unwrap();
+    fs::write(dir.path().join("src/extra/data.json"), "{}\n").unwrap();
+    fs::write(dir.path().join("src/site.by"), "NAME: str = \"site\"\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import importlib\n\
+         import pathlib\n\
+         import sys\n\
+         \n\
+         first = importlib.import_module(\"extra\")\n\
+         kind = type(first.__path__).__name__\n\
+         del sys.modules[\"extra\"]\n\
+         here = pathlib.Path(__file__ ?? \"\").parent / \"src\" / \"extra\"\n\
+         (here / \"late.by\").write_text(\"NAME: str = 'late'\\n\")\n\
+         importlib.invalidate_caches()\n\
+         second = importlib.import_module(\"extra\")\n\
+         print(kind, type(second.__path__).__name__)\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "_NamespacePath list\n", "{stderr}");
+}
+
 /// the import support imports nothing while it answers an import: asked about a directory named as
 /// a module it uses, `json` here, that a basedpython module was added to while the program runs, it
 /// reads what `by` answers without importing `json`, which it would be asked about again, without

@@ -4640,7 +4640,7 @@ class _ByDirectoryFinder(importlib.machinery.FileFinder):
     which the checker cannot read.
 
     A `.by` the map has no entry for, one added since the run started, and a directory python
-    would make a namespace package of, which one added since can make a package, are asked of
+    would make a namespace package of that holds one, which can make it a package, are asked of
     `by`, which answers as the run would have.
     """
 
@@ -5001,17 +5001,23 @@ def _added(by_path):
 
 
 # each directory the program would import as python's namespace package that `by` was asked about,
-# with whether the checker reads it as a package, as the run read the directories it knew of
+# with the basedpython modules below it the map had no entry for then, and whether the checker
+# reads it as a package
 _DIRECTORIES = {}
 
 
 def _added_package(directory):
-    """Whether `by` reads `directory`, which python would import as a namespace package and the
-    run knew of no module in, as a package without an initializer: a module added since the run
-    started can make it one."""
-    known = _DIRECTORIES.get(directory)
-    if known is not None:
-        return known
+    """Whether the checker reads `directory`, which python would import as a namespace package
+    and the run read as none, as a package without an initializer: one holding a basedpython
+    module, which a module added since the run started can make it. A directory holding no module
+    the map has no entry for is none, as the run read it, and `by` is asked about one only while
+    it holds one, again for each set of them."""
+    added = _unknown_modules(directory)
+    if not added:
+        return False
+    asked = _DIRECTORIES.get(directory)
+    if asked is not None and asked[0] == added:
+        return asked[1]
     package = False
     try:
         result = _STDLIB.subprocess.run(
@@ -5024,10 +5030,36 @@ def _added_package(directory):
     else:
         answers, _ = _retranspile_answers(result, 1)
         package = answers is not None and answers[0].get("package") is True
-    _DIRECTORIES[directory] = package
+    _DIRECTORIES[directory] = (added, package)
     if package:
         _BY_PACKAGES.add(directory)
     return package
+
+
+def _unknown_modules(directory):
+    """The basedpython modules and stubs the map has no entry for below `directory`, at any depth
+    through the directories whose names could be a package's, as the checker looks for the module
+    that makes a directory a package without an initializer. It looks into a few directories the
+    checker does not, a build's output among them, so it leaves out none the checker counts."""
+    found = []
+    pending = [directory]
+    while pending:
+        try:
+            entries = list(os.scandir(pending.pop()))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name.isidentifier():
+                        pending.append(entry.path)
+                elif entry.name.endswith((".by", ".byi")) and (
+                    _by_key(entry.path) not in _BY_SOURCES
+                ):
+                    found.append(entry.path)
+            except OSError:
+                continue
+    return frozenset(found)
 
 
 def _retranspile_answers(result, count):
