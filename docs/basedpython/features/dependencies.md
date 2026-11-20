@@ -38,6 +38,13 @@ import pytest  # warning: `pytest` is in dependency group `dev`
 
 the same import from `tests/` is fine. tests are not shipped
 
+which distribution a module comes from is decided by the code the import runs. `django-stubs` gives
+`django` its types, but `import django` runs what `django` installed, so `django` is what has to be
+declared, and declaring `django-stubs` in a dependency group says nothing about it. stubs only
+answer for an import when nothing in the environment installs the module itself
+
+an import that never runs is not checked: one in a `.pyi` stub, or under `if TYPE_CHECKING:`
+
 ## what ships
 
 the modules the project ships are the ones named after it: a project named `my-lib` ships `my_lib`

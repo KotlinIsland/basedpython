@@ -133,6 +133,33 @@ pub(crate) fn is_direct_dependency<'db>(
             && !metadata.is_package_file(db, importing_file, project))
 }
 
+/// The module that an import of `imported_module` from `importing_file` runs.
+///
+/// `imported_module` comes from type-checking resolution, which can prefer a stub package over
+/// the runtime implementation. For example, `import widgets` might resolve to
+/// `widgets-stubs/__init__.pyi`, installed by a separate stub distribution, while the import runs
+/// `widgets/__init__.py`. Resolve the same module name again, with stubs disabled and using
+/// `importing_file`'s Python environment. Allow runtime modules to shadow bundled backports such
+/// as `typing_extensions`.
+///
+/// Returns `None` when runtime resolution finds nothing. ty does not resolve native extension
+/// modules, so this is also the answer for an extension module that ty can resolve only through
+/// its stubs.
+pub(crate) fn runtime_module<'db>(
+    db: &'db dyn Db,
+    importing_file: ProgramFile<'db>,
+    imported_module: Module<'db>,
+) -> Option<Module<'db>> {
+    resolve_real_shadowable_module(
+        db,
+        ImportingFile::File(
+            importing_file.file(db),
+            importing_file.resolver_environment(db),
+        ),
+        imported_module.name(db),
+    )
+}
+
 /// The dependency information needed to check imports, without source ranges or lockfile details.
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub struct DependencyMetadata {
@@ -199,13 +226,9 @@ impl DependencyMetadata {
     /// Python module name or a distribution's display name. Callers compare this ID with the
     /// importing project's dependency declarations.
     ///
-    /// `imported_module` comes from type-checking resolution, which can prefer a stub package over
-    /// the runtime implementation. For example, `import widgets` might resolve to
-    /// `widgets-stubs/__init__.pyi`, installed by a separate stub distribution. The dependency
-    /// needed at runtime is the distribution providing `widgets/__init__.py`, rather than the one
-    /// providing those stubs. Resolve the same module name again, with stubs disabled and using
-    /// `importing_file`'s Python environment, then look up that module's owner in the metadata.
-    /// Allow runtime modules to shadow bundled backports such as `typing_extensions`.
+    /// The dependency needed at runtime is the distribution providing the module
+    /// [`runtime_module`] finds, rather than the one providing the stubs type-checking resolution
+    /// may have preferred.
     ///
     /// If runtime resolution fails, use `imported_module` for the ownership lookup. This allows
     /// dependency checks for native extension modules that ty can resolve only through their
@@ -219,15 +242,8 @@ impl DependencyMetadata {
         importing_file: ProgramFile<'db>,
         imported_module: Module<'db>,
     ) -> Option<&str> {
-        let runtime_module = resolve_real_shadowable_module(
-            db,
-            ImportingFile::File(
-                importing_file.file(db),
-                importing_file.resolver_environment(db),
-            ),
-            imported_module.name(db),
-        )
-        .unwrap_or(imported_module);
+        let runtime_module =
+            runtime_module(db, importing_file, imported_module).unwrap_or(imported_module);
         self.owner(db, runtime_module)
     }
 

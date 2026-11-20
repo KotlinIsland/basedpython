@@ -951,6 +951,94 @@ import sys
 from my_lib import helper
 ```
 
+## An installed backport does not make the standard library a dependency
+
+`enum34` installs a top-level `enum`, but the standard library comes first on python's path, so
+`import enum` never runs it.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+project = []
+```
+
+`/.venv/<path-to-site-packages>/enum/__init__.py`:
+
+```py
+class Enum: ...
+```
+
+`/.venv/<path-to-site-packages>/enum34-1.1.10.dist-info/RECORD`:
+
+```text
+enum/__init__.py,sha256=a,1
+```
+
+`main.py`:
+
+```py
+import enum  # no diagnostic
+```
+
+## An import that never runs is not checked
+
+Both checks are about an import failing when it runs. An import in a stub, or under `TYPE_CHECKING`,
+never does.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+project = ["requests"]
+groups = { dev = ["pytest"] }
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.py`:
+
+```py
+def fixture(): ...
+```
+
+`/.venv/<path-to-site-packages>/pytest-8.4.2.dist-info/RECORD`:
+
+```text
+pytest/__init__.py,sha256=a,1
+```
+
+`/.venv/<path-to-site-packages>/charset_normalizer/__init__.py`:
+
+```py
+def detect(): ...
+```
+
+`/.venv/<path-to-site-packages>/charset_normalizer-3.4.4.dist-info/RECORD`:
+
+```text
+charset_normalizer/__init__.py,sha256=a,1
+```
+
+`my_lib/fixtures.pyi`:
+
+```pyi
+import pytest  # no diagnostic
+import charset_normalizer  # no diagnostic
+```
+
+`my_lib/fixtures.py`:
+
+```py
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import pytest  # no diagnostic
+    import charset_normalizer  # no diagnostic
+```
+
 ## A submodule is reported against its root distribution
 
 ```toml
@@ -1030,4 +1118,516 @@ google/cloud/__init__.py,sha256=b,2
 ```py
 from google.protobuf import message
 from google.cloud import client
+```
+
+## A stub distribution answers for nothing
+
+A stub-only distribution describes a package but installs nothing an import of it runs. The import
+needs the package itself declared, so `types-requests` being only in a dependency group says nothing
+about an import of `requests` from shipped code.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+project = ["requests"]
+groups = { dev = ["types-requests"] }
+```
+
+`/.venv/<path-to-site-packages>/requests/__init__.py`:
+
+```py
+def get(): ...
+```
+
+`/.venv/<path-to-site-packages>/requests-2.32.5.dist-info/RECORD`:
+
+```text
+requests/__init__.py,sha256=a,1
+```
+
+`/.venv/<path-to-site-packages>/requests-stubs/__init__.pyi`:
+
+```pyi
+def get() -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/types_requests-2.32.4.dist-info/RECORD`:
+
+```text
+requests-stubs/__init__.pyi,sha256=b,2
+```
+
+`my_lib/client.py`:
+
+```py
+import requests  # no diagnostic
+from requests import get  # no diagnostic
+```
+
+## Declaring the stubs does not declare the package
+
+Here only the stubs are declared, and `requests` is installed because something else needed it.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+groups = { dev = ["types-requests"] }
+```
+
+`/.venv/<path-to-site-packages>/requests/__init__.py`:
+
+```py
+def get(): ...
+```
+
+`/.venv/<path-to-site-packages>/requests-2.32.5.dist-info/RECORD`:
+
+```text
+requests/__init__.py,sha256=a,1
+```
+
+`/.venv/<path-to-site-packages>/requests-stubs/__init__.pyi`:
+
+```pyi
+def get() -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/types_requests-2.32.4.dist-info/RECORD`:
+
+```text
+requests-stubs/__init__.pyi,sha256=b,2
+```
+
+`tests/test_client.py`:
+
+```py
+# error: [undeclared-dependency] "This project does not directly depend on `requests`"
+import requests
+```
+
+## An undeclared package is reported by its own name, not its stubs'
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+project = []
+```
+
+`/.venv/<path-to-site-packages>/requests/__init__.py`:
+
+```py
+def get(): ...
+```
+
+`/.venv/<path-to-site-packages>/requests-2.32.5.dist-info/RECORD`:
+
+```text
+requests/__init__.py,sha256=a,1
+```
+
+`/.venv/<path-to-site-packages>/requests-stubs/__init__.pyi`:
+
+```pyi
+def get() -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/types_requests-2.32.4.dist-info/RECORD`:
+
+```text
+requests-stubs/__init__.pyi,sha256=b,2
+```
+
+`main.py`:
+
+```py
+# error: [undeclared-dependency] "This project does not directly depend on `requests`"
+from requests import get
+```
+
+## A package with partial stubs is the same package throughout
+
+A partial stub package covers only some of a package's modules. Whether an import resolves to a stub
+or to the package's own module, it runs the package's.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+project = ["widgets"]
+groups = { dev = ["types-widgets"] }
+```
+
+`/.venv/<path-to-site-packages>/widgets/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/widgets/shapes.py`:
+
+```py
+def circle(): ...
+```
+
+`/.venv/<path-to-site-packages>/widgets/colors.py`:
+
+```py
+def red(): ...
+```
+
+`/.venv/<path-to-site-packages>/widgets-2.0.0.dist-info/RECORD`:
+
+```text
+widgets/__init__.py,sha256=a,1
+widgets/shapes.py,sha256=b,2
+widgets/colors.py,sha256=c,3
+```
+
+`/.venv/<path-to-site-packages>/widgets-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/widgets-stubs/shapes.pyi`:
+
+```pyi
+def circle() -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/widgets-stubs/py.typed`:
+
+```text
+partial
+```
+
+`/.venv/<path-to-site-packages>/types_widgets-2.0.0.dist-info/RECORD`:
+
+```text
+widgets-stubs/__init__.pyi,sha256=d,4
+widgets-stubs/shapes.pyi,sha256=e,5
+widgets-stubs/py.typed,sha256=f,6
+```
+
+`my_lib/draw.py`:
+
+```py
+from widgets.shapes import circle  # no diagnostic
+from widgets.colors import red  # no diagnostic
+```
+
+## Stubs for a namespace package answer for nothing either
+
+`types-protobuf` installs its stubs under `google-stubs`, but `google.protobuf` runs what `protobuf`
+installs.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+project = ["protobuf"]
+```
+
+`/.venv/<path-to-site-packages>/google/protobuf/__init__.py`:
+
+```py
+def message(): ...
+```
+
+`/.venv/<path-to-site-packages>/protobuf-6.33.1.dist-info/RECORD`:
+
+```text
+google/protobuf/__init__.py,sha256=a,1
+```
+
+`/.venv/<path-to-site-packages>/google-stubs/protobuf/__init__.pyi`:
+
+```pyi
+def message() -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/types_protobuf-6.32.1.dist-info/RECORD`:
+
+```text
+google-stubs/protobuf/__init__.pyi,sha256=b,2
+```
+
+`main.py`:
+
+```py
+from google.protobuf import message  # no diagnostic
+```
+
+## An extension module is attributed to the distribution that installs it
+
+ty does not resolve an extension module, so an import of `ujson` resolves only to the stubs
+`types-ujson` installs. The distribution that installs `ujson` still records it, under the name the
+import uses, and it is that distribution the import needs.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+project = ["ujson"]
+groups = { dev = ["types-ujson"] }
+```
+
+`/.venv/<path-to-site-packages>/ujson.cpython-313-darwin.so`:
+
+```text
+```
+
+`/.venv/<path-to-site-packages>/ujson-5.11.0.dist-info/RECORD`:
+
+```text
+ujson.cpython-313-darwin.so,sha256=a,1
+```
+
+`/.venv/<path-to-site-packages>/ujson-stubs/__init__.pyi`:
+
+```pyi
+def dumps(obj: object) -> str: ...
+```
+
+`/.venv/<path-to-site-packages>/types_ujson-5.10.0.dist-info/RECORD`:
+
+```text
+ujson-stubs/__init__.pyi,sha256=b,2
+```
+
+`my_lib/encode.py`:
+
+```py
+from ujson import dumps  # no diagnostic
+```
+
+## The runtime package is the one that has to be in place
+
+Declaring the stubs for everyone does not help when the package an import runs is only in a
+dependency group.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+project = ["types-pyyaml"]
+groups = { dev = ["pyyaml"] }
+```
+
+`/.venv/<path-to-site-packages>/yaml/__init__.py`:
+
+```py
+def safe_load(stream): ...
+```
+
+`/.venv/<path-to-site-packages>/PyYAML-6.0.3.dist-info/RECORD`:
+
+```text
+yaml/__init__.py,sha256=a,1
+```
+
+`/.venv/<path-to-site-packages>/yaml-stubs/__init__.pyi`:
+
+```pyi
+def safe_load(stream: str) -> object: ...
+```
+
+`/.venv/<path-to-site-packages>/types_PyYAML-6.0.12.dist-info/RECORD`:
+
+```text
+yaml-stubs/__init__.pyi,sha256=b,2
+```
+
+`my_lib/config.py`:
+
+```py
+# error: [misplaced-dependency] "`yaml` comes from `PyYAML`, which is declared in dependency group `dev`"
+import yaml
+```
+
+## Stubs with nothing behind them answer for themselves
+
+When nothing in the environment installs `yaml` at all, the stubs are the only thing that provides
+the name, and the import is attributed to them.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+groups = { dev = ["types-pyyaml"] }
+```
+
+`/.venv/<path-to-site-packages>/yaml-stubs/__init__.pyi`:
+
+```pyi
+def safe_load(stream: str) -> object: ...
+```
+
+`/.venv/<path-to-site-packages>/types_PyYAML-6.0.12.dist-info/RECORD`:
+
+```text
+yaml-stubs/__init__.pyi,sha256=a,1
+```
+
+`my_lib/config.py`:
+
+```py
+# error: [misplaced-dependency] "`yaml` comes from `types_PyYAML`, which is declared in dependency group `dev`"
+import yaml
+```
+
+## Stubs do not stand in for a package no distribution installed
+
+The package `requests` runs here was not installed from a wheel, so nothing records which
+distribution it belongs to. Its stubs belonging to `types-requests` is no evidence about it.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+project = []
+```
+
+`/.venv/<path-to-site-packages>/requests/__init__.py`:
+
+```py
+def get(): ...
+```
+
+`/.venv/<path-to-site-packages>/requests-stubs/__init__.pyi`:
+
+```pyi
+def get() -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/types_requests-2.32.4.dist-info/RECORD`:
+
+```text
+requests-stubs/__init__.pyi,sha256=b,2
+```
+
+`main.py`:
+
+```py
+import requests  # no diagnostic
+```
+
+## A dependency can hand out a package that has stubs of its own
+
+What `pandas` hands out is `numpy`, and the separate stubs describing it do not change that.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+project = ["pandas"]
+```
+
+`/.venv/<path-to-site-packages>/pandas/__init__.py`:
+
+```py
+def read_csv(): ...
+```
+
+`/.venv/<path-to-site-packages>/pandas/by.typed`:
+
+```text
+exported-dependencies = ["numpy"]
+```
+
+`/.venv/<path-to-site-packages>/pandas-2.3.3.dist-info/RECORD`:
+
+```text
+pandas/__init__.py,sha256=a,1
+pandas/by.typed,sha256=b,2
+```
+
+`/.venv/<path-to-site-packages>/pandas-2.3.3.dist-info/METADATA`:
+
+```text
+Name: pandas
+Requires-Dist: numpy>=1.26.0
+```
+
+`/.venv/<path-to-site-packages>/numpy/__init__.py`:
+
+```py
+def array(): ...
+```
+
+`/.venv/<path-to-site-packages>/numpy-2.3.4.dist-info/RECORD`:
+
+```text
+numpy/__init__.py,sha256=a,1
+```
+
+`/.venv/<path-to-site-packages>/numpy-stubs/__init__.pyi`:
+
+```pyi
+def array() -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/numpy_stubs-2.3.0.dist-info/RECORD`:
+
+```text
+numpy-stubs/__init__.pyi,sha256=c,3
+```
+
+`main.py`:
+
+```py
+import numpy  # no diagnostic
+```
+
+## An installed `typing_extensions` is a dependency like any other
+
+ty bundles stubs for `typing_extensions` with the standard library's, but the module an import of it
+runs is the one the `typing-extensions` distribution installs.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+project = []
+```
+
+`/.venv/<path-to-site-packages>/typing_extensions.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/typing_extensions-4.15.0.dist-info/RECORD`:
+
+```text
+typing_extensions.py,sha256=a,1
+```
+
+`main.py`:
+
+```py
+# error: [undeclared-dependency] "This project does not directly depend on `typing_extensions`"
+import typing_extensions
 ```

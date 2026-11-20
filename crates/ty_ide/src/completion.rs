@@ -16076,6 +16076,43 @@ dependencies = ["requests"]
         assert_snapshot!(builder.build().snapshot(), @"get() :: requests");
     }
 
+    /// The same project, where `requests` has stubs of its own in `types-requests`,
+    /// which the project does not declare.
+    fn with_undeclared_stubs(source: &str) -> CompletionTestBuilder {
+        CursorTest::builder()
+            .with_site_packages()
+            .source("pyproject.toml", DECLARED_AND_TRANSITIVE)
+            .source("main.py", source)
+            .site_packages("requests/__init__.py", "def get(): ...")
+            .site_packages(
+                "requests-2.32.5.dist-info/RECORD",
+                "requests/__init__.py,sha256=a,1\n",
+            )
+            .site_packages(
+                "requests-stubs/__init__.pyi",
+                "def get() -> None: ...\nSTUBBED_MARKER: int\n",
+            )
+            .site_packages(
+                "types_requests-2.32.4.dist-info/RECORD",
+                "requests-stubs/__init__.pyi,sha256=b,2\n",
+            )
+            .completion_test_builder()
+    }
+
+    #[test]
+    fn import_offers_a_declared_dependency_resolved_through_undeclared_stubs() {
+        let builder = with_undeclared_stubs("import <CURSOR>").filter(|c| c.name == "requests");
+        assert_snapshot!(builder.build().snapshot(), @"requests");
+    }
+
+    #[test]
+    fn auto_import_offers_a_declared_dependency_resolved_through_undeclared_stubs() {
+        let builder = with_undeclared_stubs("STUBBED_MARK<CURSOR>")
+            .module_names()
+            .filter(|c| c.name == "STUBBED_MARKER");
+        assert_snapshot!(builder.build().snapshot(), @"STUBBED_MARKER :: requests");
+    }
+
     #[test]
     fn everything_is_offered_without_a_manifest() {
         let builder = CursorTest::builder()

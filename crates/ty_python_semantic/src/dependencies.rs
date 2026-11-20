@@ -12,10 +12,13 @@
 
 use ruff_db::files::File;
 use ty_module_resolver::{
-    DistributionName, Module, distribution_index, export_index, requirement_index,
+    DistributionIndex, DistributionName, Module, SearchPath, distribution_index, export_index,
+    requirement_index,
 };
+use ty_python_core::ProgramFile;
 
 use crate::Db;
+use crate::dependency::runtime_module;
 
 /// A group of requirements a project declares.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, get_size2::GetSize)]
@@ -157,7 +160,7 @@ pub enum ImportStanding<'a> {
 /// `[project] name = "my-lib"` ships `my_lib`. A project that says nothing about
 /// its name ships nothing that can be identified, and then every group is
 /// available everywhere — under-eager, but never wrong.
-pub fn available_groups(db: &dyn Db, file: File) -> AvailableGroups<'_> {
+fn available_groups(db: &dyn Db, file: File) -> AvailableGroups<'_> {
     let Some(manifest) = db.dependency_manifest(file) else {
         return AvailableGroups::Unknown;
     };
@@ -176,7 +179,7 @@ pub fn available_groups(db: &dyn Db, file: File) -> AvailableGroups<'_> {
 
 /// The groups a file may import from, as [`available_groups`] worked them out.
 #[derive(Clone, Debug)]
-pub enum AvailableGroups<'db> {
+enum AvailableGroups<'db> {
     /// The project declares nothing, so nothing can be out of place.
     ///
     /// This is distinct from a manifest that allows every group: there, a
@@ -190,7 +193,7 @@ pub enum AvailableGroups<'db> {
 
 /// Which of a manifest's groups a file may import from.
 #[derive(Clone, Debug)]
-pub enum AllowedGroups {
+enum AllowedGroups {
     /// Every group the project declares.
     All,
     /// Only what is installed for everyone who installs the project: the main
@@ -231,7 +234,7 @@ impl<'db> AvailableGroups<'db> {
     /// however permissive the group selection: importing something only because
     /// a dependency happens to install it is wrong everywhere, not only in
     /// shipped code.
-    pub fn allows_distribution(&self, distribution: &DistributionName) -> bool {
+    fn allows_distribution(&self, distribution: &DistributionName) -> bool {
         match self {
             AvailableGroups::Unknown => true,
             AvailableGroups::Known { manifest, allowed } => manifest
@@ -259,7 +262,7 @@ pub fn import_standing<'db>(
         return ImportStanding::Unknown;
     }
 
-    let owners = index.owners_of(db, module);
+    let owners = import_owners(db, db.program_file(file), index, module);
     let [first, ..] = owners else {
         return ImportStanding::Unknown;
     };
@@ -292,6 +295,50 @@ pub fn import_standing<'db>(
         None => ImportStanding::Undeclared {
             distribution: first,
         },
+    }
+}
+
+/// The distributions that provide `module`, imported from `file`, when the import runs.
+///
+/// `module` is what type checking resolved the import to, and that prefers a stub, which can come
+/// from a distribution of its own: `django-stubs` describes `django`, but nothing `import django`
+/// runs is installed by it. So the import is resolved again as python resolves it, and it is that
+/// module's distribution that answers. When the module python runs comes from no distribution —
+/// first-party code shadowing an installed package, or a package installed without a `RECORD` —
+/// nothing answers, and the stub's distribution does not stand in for it.
+///
+/// ty resolves no extension module, so an import of one finds nothing to run. Its distribution
+/// still records it under the name the import uses: `ujson.cpython-313-darwin.so` is the module
+/// `ujson`, whether its stubs are beside it or in `types-ujson`. Only when no distribution installs
+/// that name at all is the import attributed to the distribution of the stub it resolved to, which
+/// is then the only thing in the environment that provides the name.
+///
+/// A module of the standard library is never attributed. The standard library comes before
+/// `site-packages` on python's path, so an installed distribution of the same name — a backport
+/// such as `enum34` — is never what the import runs, whether or not ty knows where the
+/// interpreter's own standard library is. Only a bundled stub ty keeps beside the standard
+/// library's, such as `typing_extensions`, describes a module that is not part of it.
+fn import_owners<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    index: &'db DistributionIndex,
+    module: Module<'db>,
+) -> &'db [DistributionName] {
+    if module
+        .search_path(db)
+        .is_some_and(SearchPath::is_standard_library)
+        && !module.is_bundled_typing_stub(db)
+    {
+        return &[];
+    }
+
+    if let Some(runtime) = runtime_module(db, file, module) {
+        return index.owners_of(db, runtime);
+    }
+
+    match index.owners_of_import_name(db, module) {
+        [] => index.owners_of(db, module),
+        owners => owners,
     }
 }
 

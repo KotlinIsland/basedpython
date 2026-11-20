@@ -21,7 +21,7 @@ use ruff_text_size::{TextRange, TextSize};
 use toml_edit::{Array, DocumentMut, Item, Table, Value};
 use ty_module_resolver::{DistributionName, ModuleName, resolve_module};
 use ty_project::Db;
-use ty_python_semantic::dependencies::{GroupName, available_groups};
+use ty_python_semantic::dependencies::{GroupName, ImportStanding, import_standing};
 
 use crate::code_action::{FileEdit, QuickFix};
 use ty_module_resolver::ImportingFile;
@@ -199,16 +199,13 @@ fn distribution_to_declare(
         ImportingFile::File(file, db.program_file(file).resolver_environment(db)),
         module_name,
     ) {
-        Some(module) => {
-            let resolver_environment = db.program_file(file).resolver_environment(db);
-            let owners = ty_module_resolver::distribution_index(db, resolver_environment)
-                .owners_of(db, module);
-            let available = available_groups(db, file);
-            owners
-                .iter()
-                .find(|owner| !available.allows_distribution(owner))
-                .cloned()
-        }
+        // the distribution the diagnostic on the import names, which is the one providing the
+        // module the import runs rather than a stub distribution describing it
+        Some(module) => match import_standing(db, file, module) {
+            ImportStanding::Undeclared { distribution }
+            | ImportStanding::Misplaced { distribution, .. } => Some(distribution.clone()),
+            ImportStanding::Available | ImportStanding::Unknown => None,
+        },
         // nothing is installed under that name, so nothing can say what
         // distribution installs it. the module's own name is the best guess
         // there is, and it is right far more often than not
@@ -376,6 +373,7 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::CursorTest;
     use ruff_text_size::Ranged;
 
     fn declared(source: &str, target: &DependencyTarget, name: &str) -> Option<String> {
@@ -678,6 +676,36 @@ dev = []
                 "[project]\nname = \"mine\"\ndependencies = [\"numpy\"]\n".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn an_import_resolved_through_stubs_is_offered_the_package_it_runs() {
+        let test = CursorTest::builder()
+            .with_site_packages()
+            .source(
+                "pyproject.toml",
+                "[project]\nname = \"mine\"\ndependencies = []\n",
+            )
+            .source("main.py", "import <CURSOR>requests\n")
+            .site_packages("requests/__init__.py", "def get(): ...")
+            .site_packages(
+                "requests-2.32.5.dist-info/RECORD",
+                "requests/__init__.py,sha256=a,1\n",
+            )
+            .site_packages("requests-stubs/__init__.pyi", "def get() -> None: ...")
+            .site_packages(
+                "types_requests-2.32.4.dist-info/RECORD",
+                "requests-stubs/__init__.pyi,sha256=b,2\n",
+            )
+            .build();
+        let range = TextRange::at(test.cursor.offset, TextSize::of("requests"));
+
+        let titles: Vec<_> = code_actions(&test.db, test.cursor.file, range)
+            .into_iter()
+            .map(|action| action.title)
+            .collect();
+
+        assert_eq!(titles, ["Declare `requests` in the project's dependencies"]);
     }
 
     #[test]

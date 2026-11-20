@@ -135,15 +135,40 @@ impl DistributionIndex {
     /// the standard library, an editable install and a namespace package all
     /// answer with nothing.
     ///
-    /// The lookup goes through the file's path rather than its module name so
-    /// that a stub-only distribution answers for the module it describes:
+    /// The lookup goes through the file's path rather than its module name, so
+    /// a module of a stub-only distribution is answered by that distribution:
     /// `types-requests` installs `requests-stubs`, and it is `requests-stubs`
-    /// that the index knows about.
+    /// that the index knows about. [`Self::owners_of_import_name`] answers for
+    /// the name instead.
     pub fn owners_of<'db>(&self, db: &'db dyn Db, module: Module<'db>) -> &[DistributionName] {
         let Some(top_level) = top_level_of(db, module) else {
             return &[];
         };
         self.owners_of_top_level(top_level)
+    }
+
+    /// The distributions that install a top-level module under the name
+    /// `module` is imported by.
+    ///
+    /// This differs from [`Self::owners_of`] for a module of a stub-only
+    /// distribution: `requests-stubs/__init__.pyi` is imported as `requests`,
+    /// and it is whatever installs `requests` that answers here. That includes
+    /// an extension module, which `RECORD` lists by its file name
+    /// (`ujson.cpython-313-darwin.so`) although nothing resolves it.
+    ///
+    /// Empty unless `module` came from a `site-packages` search path.
+    pub fn owners_of_import_name<'db>(
+        &self,
+        db: &'db dyn Db,
+        module: Module<'db>,
+    ) -> &[DistributionName] {
+        let Some(search_path) = module.search_path(db) else {
+            return &[];
+        };
+        if !search_path.is_site_packages() {
+            return &[];
+        }
+        self.owners_of_top_level(module.name(db).first_component())
     }
 
     /// Whether the index knows of any installed distribution at all.

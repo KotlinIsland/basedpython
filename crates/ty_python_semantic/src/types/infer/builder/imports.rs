@@ -662,15 +662,20 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         (!place.place.is_undefined()).then_some(place)
     }
 
-    /// Warn when a framework that needs an external PEP 561 stubs package
-    /// resolves from its untyped runtime package instead of the stubs.
     /// Report an import of a distribution this file is not entitled to import.
     ///
     /// Only ever reports about a resolved import of installed third-party code
     /// whose distribution the project's manifest has something to say about.
     /// Everything else — first-party code, the standard library, an editable
-    /// install, a project that declares nothing — is silence.
+    /// install, a project that declares nothing, an import that never runs — is
+    /// silence.
     fn check_dependency_declaration(&self, range: TextRange, module_name: &ModuleName) {
+        // what both checks guard against is an import failing when it runs, and an import in a
+        // stub or under `TYPE_CHECKING` never runs
+        if self.in_stub() || self.is_in_type_checking_block(self.scope(), range) {
+            return;
+        }
+
         let db = self.db();
 
         let Some(module) = resolve_module(
@@ -745,6 +750,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
     }
 
+    /// Warn when a framework that needs an external PEP 561 stubs package
+    /// resolves from its untyped runtime package instead of the stubs.
     fn check_framework_stubs(&self, range: TextRange, module_name: &ModuleName) {
         let db = self.db();
 

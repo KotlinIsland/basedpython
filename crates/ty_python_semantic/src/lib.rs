@@ -203,7 +203,7 @@ pub struct AnalysisSettings {
     /// derive it from whether the file is part of what the project ships.
     ///
     /// `project` names `[project].dependencies` and `*` names every group. See
-    /// [`crate::dependencies::available_groups`].
+    /// `available_groups` in [`crate::dependencies`].
     pub dependency_groups: Option<Box<[Box<str>]>>,
 
     /// The top-level modules the project ships, or `None` to derive them from
