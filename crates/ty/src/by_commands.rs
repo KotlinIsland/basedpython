@@ -2878,6 +2878,60 @@ def pytest_collect_file(file_path, parent):
     return ihook.pytest_pycollect_makemodule(module_path=file_path, parent=parent)
 
 
+class _ByDoctests:
+    """With `--doctest-modules`, the doctests of each `.by` module, collected where it is as
+    pytest's own doctest plugin collects a `.py` module's, which it looks for alone. a plugin of its
+    own, beside the module's: a file is collected by every plugin that answers for it, once by
+    each."""
+
+    def pytest_collect_file(self, file_path, parent):
+        from _pytest.doctest import DoctestModule
+
+        if (
+            not parent.config.option.doctestmodules
+            or file_path.name == "__main__.by"
+            or not _by_runner.is_by_module(file_path)
+        ):
+            return None
+        return DoctestModule.from_parent(parent, path=file_path)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collect_directory(path, parent):
+    # a directory with an `__init__.by` is a package, as one with an `__init__.py` is to pytest,
+    # which then runs the package's `setup_module` before its tests and its `teardown_module`
+    # after them
+    if (path / "__init__.py").is_file() or not _by_runner.is_by_module(path / "__init__.by"):
+        return None
+    return _ByPackage.from_parent(parent, path=path)
+
+
+class _ByPackage(pytest.Package):
+    """A package of the program whose initializer is an `__init__.by`, which pytest's own
+    `Package` reads as it reads an `__init__.py`."""
+
+    def setup(self):
+        from _pytest.python import (
+            _call_with_optional_argument,
+            _get_first_non_fixture_func,
+            importtestmodule,
+        )
+
+        init_mod = importtestmodule(self.path / "__init__.by", self.config)
+        setup_module = _get_first_non_fixture_func(init_mod, ("setUpModule", "setup_module"))
+        if setup_module is not None:
+            _call_with_optional_argument(setup_module, init_mod)
+        teardown_module = _get_first_non_fixture_func(
+            init_mod, ("tearDownModule", "teardown_module")
+        )
+        if teardown_module is not None:
+            import functools
+
+            self.addfinalizer(
+                functools.partial(_call_with_optional_argument, teardown_module, init_mod)
+            )
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_load_initial_conftests(early_config):
     # before pytest loads a `conftest`, the first of which can be a `.by`
@@ -2992,6 +3046,7 @@ class _Traceback:
 
 
 def pytest_configure(config):
+    config.pluginmanager.register(_ByDoctests(), "_by_doctests")
     reporter = os.environ.get(_REPORTER)
     if not reporter:
         return

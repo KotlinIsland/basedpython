@@ -4424,6 +4424,46 @@ fn in_place_pytest_project(dir: &Path) -> Option<String> {
     Some(python)
 }
 
+/// `--doctest-modules` collects the doctests of a `.by` module as pytest collects a `.py`
+/// module's, and a package whose initializer is an `__init__.by` runs the `setup_module` in it
+/// before its tests, as one with an `__init__.py` does
+#[test]
+fn run_in_place_pytest_collects_doctests_and_runs_a_package_s_setup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    fs::create_dir_all(dir.path().join("pkg")).unwrap();
+    fs::write(
+        dir.path().join("pkg/__init__.by"),
+        "import os\n\n\ndef setup_module() -> None:\n    os.environ[\"SET_UP\"] = \"yes\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/test_set_up.by"),
+        "import os\n\n\ndef test_set_up():\n    assert os.environ.get(\"SET_UP\") == \"yes\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/doubling.by"),
+        "def double(x: int) -> int:\n    \"\"\"\n    >>> double(2)\n    4\n    \"\"\"\n    return x * 2\n",
+    )
+    .unwrap();
+
+    let (status, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[],
+        &["--doctest-modules", "-q", "-p", "no:cacheprovider", "pkg"],
+    );
+    assert_eq!(status, Some(0), "{stdout}");
+    assert!(stdout.contains("2 passed"), "{stdout}");
+}
+
 /// `by run --in-place --python PYTHON pytest ARGS` in `dir`, with `env` set: its exit status and
 /// standard output
 fn in_place_pytest(
