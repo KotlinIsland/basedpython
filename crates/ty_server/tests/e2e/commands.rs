@@ -270,29 +270,11 @@ fn what_uv_installed_is_picked_up_when_it_finishes() -> Result<()> {
 
 /// a stand-in for `by`, and for python, that records how it was called and then says what
 /// `manage.py makemigrations` says
-///
-/// as `by`, it writes the notes `by run --notes` writes: what it wrote back to the project. with
-/// a file `refuse` beside it, it also says what `by run` says of a file it did not write back,
-/// and of the staged tree it kept for it, and still exits 0, as `by run` exits as the program did
 #[cfg(unix)]
 const MANAGE_STUB: &str = r#"#!/bin/sh
 { pwd -P; printf '%s\n' "$@"; } > "$(dirname "$0")/recorded"
-notes=
-while [ $# -gt 0 ]; do
-    if [ "$1" = --notes ]; then notes=$2; fi
-    shift
-done
 echo "Migrations for 'app':"
 echo "  app/migrations/0001_initial.py"
-if [ -n "$notes" ]; then
-    printf '%s\n' '{"level":"note","message":"wrote back app/migrations/0001_initial.py"}' > "$notes"
-    if [ -e "$(dirname "$0")/refuse" ]; then
-        printf '%s\n' \
-            '{"level":"warning","message":"not written back: app/admin.py was changed in the project while the program ran"}' \
-            '{"level":"warning","message":"kept the staged tree at /tmp/.tmpTree, which holds what was not written back"}' \
-            >> "$notes"
-    fi
-fi
 exit 0
 "#;
 
@@ -424,13 +406,12 @@ fn run_manage_command(
 
 /// python never imports a `.by` module, so in a project with a `.by` model a management
 /// command runs through `by run`, from the directory `manage.py` is in, told the environment
-/// the editor chose, which `by run` could not find for itself. what `by run` wrote back is
-/// logged, and the outcome shown is the command's own last line, with what was not written back
-/// after it, which makes it a warning. the directory `by run` wrote its notes into is gone by then
+/// the editor chose, which `by run` could not find for itself. the outcome shown is the
+/// command's own last line
 #[cfg(unix)]
 #[test]
 fn a_management_command_of_a_project_with_by_sources_runs_through_by_run() -> Result<()> {
-    let builder = manage_project("models.by")?.with_file(SystemPath::new("by/refuse"), "")?;
+    let builder = manage_project("models.by")?;
     let root = builder.file_path(SystemPath::new("src"));
     let environment = builder.file_path(SystemPath::new("env"));
     let recorded = builder.file_path(SystemPath::new("by/recorded"));
@@ -443,48 +424,25 @@ fn a_management_command_of_a_project_with_by_sources_runs_through_by_run() -> Re
     let line = format!("by run --python {environment} manage.py makemigrations app in {root}");
     assert_eq!(
         shown.message,
-        format!(
-            "{line} succeeded: app/migrations/0001_initial.py; \
-             warning: not written back: app/admin.py was changed in the project while the program ran \
-             (and 1 more in the log)"
-        )
+        format!("{line} succeeded: app/migrations/0001_initial.py")
     );
-    assert_eq!(shown.kind, lsp_types::MessageType::Warning);
+    assert_eq!(shown.kind, lsp_types::MessageType::Info);
     assert_eq!(
         logged,
         [
             format!("running {line}"),
             "Migrations for 'app':\n  app/migrations/0001_initial.py".to_string(),
-            "note: wrote back app/migrations/0001_initial.py".to_string(),
-            "warning: not written back: app/admin.py was changed in the project while the program ran".to_string(),
-            "warning: kept the staged tree at /tmp/.tmpTree, which holds what was not written back".to_string(),
             format!("{line} succeeded"),
         ]
     );
 
     let recorded = std::fs::read_to_string(recorded.as_std_path())?;
     let recorded: Vec<&str> = recorded.lines().collect();
-    let [
-        directory,
-        "run",
-        "--python",
-        python,
-        "--notes",
-        notes,
-        manage,
-        arguments @ ..,
-    ] = recorded.as_slice()
-    else {
+    let [directory, "run", "--python", python, manage, arguments @ ..] = recorded.as_slice() else {
         panic!("not a `by run` of the chosen environment: {recorded:?}");
     };
     assert_eq!(*directory, root.as_str());
     assert_eq!(*python, environment.as_str());
-    assert!(notes.ends_with("notes.jsonl"), "{notes}");
-    let notes = std::path::Path::new(notes);
-    assert!(
-        notes.parent().is_some_and(|directory| !directory.exists()),
-        "{notes:?} is left behind"
-    );
     assert_eq!(*manage, root.join("manage.py").as_str());
     assert_eq!(arguments, ["makemigrations", "app"]);
 
@@ -611,7 +569,7 @@ fn a_management_command_of_a_nested_project_runs_on_the_interpreter_by_run_finds
     );
     let recorded = std::fs::read_to_string(recorded.as_std_path())?;
     let recorded: Vec<&str> = recorded.lines().collect();
-    let [directory, "run", "--notes", _, manage, arguments @ ..] = recorded.as_slice() else {
+    let [directory, "run", manage, arguments @ ..] = recorded.as_slice() else {
         panic!("not a `by run` that finds its own interpreter: {recorded:?}");
     };
     assert_eq!(*directory, site.as_str());

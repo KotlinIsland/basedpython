@@ -48,15 +48,6 @@ impl Note {
         }
     }
 
-    /// the notes `--notes` wrote, read back
-    pub fn read_all(written: &str) -> serde_json::Result<Vec<Self>> {
-        written
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(serde_json::from_str)
-            .collect()
-    }
-
     /// the line `--notes` writes for this note, without its line ending
     pub fn to_json_line(&self) -> serde_json::Result<String> {
         serde_json::to_string(self)
@@ -88,7 +79,11 @@ mod tests {
             .map(|note| note.to_json_line().unwrap() + "\n")
             .collect();
 
-        assert_eq!(Note::read_all(&written).unwrap(), notes);
+        let read: Vec<Note> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(read, notes);
         assert_eq!(
             written.lines().next(),
             Some(r#"{"level":"warning","message":"no profile was written"}"#)

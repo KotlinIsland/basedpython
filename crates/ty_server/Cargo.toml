@@ -49,7 +49,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 shellexpand = { workspace = true }
 strum = { workspace = true }
-tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["chrono"] }
@@ -64,6 +63,7 @@ dunce = { workspace = true }
 insta = { workspace = true, features = ["filters", "json"] }
 regex = { workspace = true }
 smallvec = { workspace = true }
+tempfile = { workspace = true }
 
 [features]
 test-uv = ["ty_project/test-uv"]

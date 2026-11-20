@@ -6,7 +6,6 @@ use crate::server::api::traits::SyncRequestHandler;
 use crate::session::Session;
 use crate::session::client::Client;
 use anyhow::Context as _;
-use by_stage::run_notes::{Level, Note};
 use lsp_server::ErrorCode;
 use lsp_types::ExecuteCommandRequest;
 use lsp_types::{self as types, MessageType};
@@ -457,7 +456,7 @@ impl ManageRun {
             );
         }
 
-        let (mut process, notes) = match &runner {
+        let mut process = match &runner {
             Runner::ByRun => {
                 let by = self.by.as_ref().ok_or_else(|| {
                     anyhow::anyhow!(
@@ -465,24 +464,18 @@ impl ManageRun {
                          and this server was not started as a `by` it can run"
                     )
                 })?;
-                // what `by run` says about writing back comes after the command's own last
-                // line, so it is written to a file of its own rather than to stderr
-                let notes = tempfile::Builder::new().prefix("by-manage").tempdir()?;
                 let mut process = std::process::Command::new(by);
                 process.arg("run");
                 if let Some(chosen) = chosen {
                     process.arg("--python").arg(chosen.as_std_path());
                 }
+                process.arg(self.manage.as_std_path());
                 process
-                    .arg("--notes")
-                    .arg(notes.path().join(NOTES_FILE))
-                    .arg(self.manage.as_std_path());
-                (process, Some(notes))
             }
             Runner::Python(python) => {
                 let mut process = std::process::Command::new(python);
                 process.arg(self.manage.as_std_path());
-                (process, None)
+                process
             }
         };
         process
@@ -502,7 +495,6 @@ impl ManageRun {
 
         Ok(Plan {
             process,
-            notes,
             line: format!("{command} in {directory}"),
         })
     }
@@ -563,8 +555,6 @@ impl Runner {
 /// a management command, ready to run
 struct Plan {
     process: std::process::Command,
-    /// the directory `by run --notes` writes into, when it runs through `by run`
-    notes: Option<tempfile::TempDir>,
     /// the command line it is named by, with the directory it runs in
     line: String,
 }
@@ -586,25 +576,6 @@ impl Plan {
                     }
                 }
 
-                let notes = match &self.notes {
-                    Some(notes) => read_notes(&notes.path().join(NOTES_FILE)),
-                    None => Ok(Vec::new()),
-                };
-                // read once, the directory has served its purpose, and is gone by the time
-                // anyone is shown the outcome
-                drop(self.notes.take());
-                let notes = notes.unwrap_or_else(|error| {
-                    vec![Note::new(
-                        Level::Warning,
-                        format!(
-                            "what `by run` said once the command ended could not be read: {error}"
-                        ),
-                    )]
-                });
-                for note in &notes {
-                    log(client, message_type(note.level), note.to_string());
-                }
-
                 let failed = !output.status.success();
                 let (kind, outcome) = if failed {
                     (MessageType::Error, format!("failed ({})", output.status))
@@ -612,13 +583,7 @@ impl Plan {
                     (MessageType::Info, "succeeded".to_string())
                 };
                 log(client, kind, format!("{line} {outcome}"));
-                client.show_message(
-                    outcome_message(line, &outcome, summary.as_deref(), &notes),
-                    match notes.iter().map(|note| note.level).max() {
-                        Some(Level::Warning | Level::Error) if !failed => MessageType::Warning,
-                        _ => kind,
-                    },
-                );
+                client.show_message(outcome_message(line, &outcome, summary.as_deref()), kind);
             }
             Err(error) => {
                 let message = format!("{line} could not be started: {error}");
@@ -629,43 +594,12 @@ impl Plan {
     }
 }
 
-/// the name of the file `by run --notes` is given, in a directory of its own
-const NOTES_FILE: &str = "notes.jsonl";
-
-/// what `by run --notes` wrote. a run that ended before the program did, as one whose project
-/// does not check does, wrote none
-fn read_notes(file: &std::path::Path) -> std::io::Result<Vec<Note>> {
-    match std::fs::read_to_string(file) {
-        Ok(written) => Note::read_all(&written).map_err(std::io::Error::other),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
-    }
-}
-
-fn message_type(level: Level) -> MessageType {
-    match level {
-        Level::Note => MessageType::Info,
-        Level::Warning => MessageType::Warning,
-        Level::Error => MessageType::Error,
-    }
-}
-
-/// what a finished command is shown as: its outcome, the last line it wrote, and the first
-/// thing `by run` could not write back, which that line does not say
-fn outcome_message(line: &str, outcome: &str, summary: Option<&str>, notes: &[Note]) -> String {
-    let mut message = match summary {
+/// what a finished command is shown as: its outcome and the last line it wrote
+fn outcome_message(line: &str, outcome: &str, summary: Option<&str>) -> String {
+    match summary {
         Some(summary) => format!("{line} {outcome}: {summary}"),
         None => format!("{line} {outcome}"),
-    };
-    let mut unwritten = notes.iter().filter(|note| note.level > Level::Note);
-    if let Some(first) = unwritten.next() {
-        let _ = write!(message, "; {first}");
-        let more = unwritten.count();
-        if more > 0 {
-            let _ = write!(message, " (and {more} more in the log)");
-        }
     }
-    message
 }
 
 /// what `process` wrote, once it has finished, and the last line it wrote that says something
