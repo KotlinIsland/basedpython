@@ -649,10 +649,8 @@ pub(crate) fn is_first_party_module(db: &ProjectDatabase, file: File) -> bool {
 /// the project `by run` runs, with the `.by` sources it stages, checked against the python
 /// environment `python` as `build_project_db_for` takes one
 ///
-/// the language server builds it from the project discovered in the directory it would start
-/// `by run` in, to run a
-/// program through `by run` exactly when `by run` would run it: with no source to stage, `by run`
-/// refuses to run (`no .by files found`)
+/// a project with no `.by` source runs as python runs it: nothing of it is transpiled, and a `.by`
+/// added while it runs is transpiled as one added to any other project is
 pub fn build_run_project_db(
     project: &DiscoveredProject,
     python: Option<&SystemPath>,

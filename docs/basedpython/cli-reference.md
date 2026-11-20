@@ -35,6 +35,16 @@ runs the program as `python -m MODULE` would if python could import a `.by` modu
 the project's own directories, in the directory `by run` was run in, with each `.by` module
 imported from its transpile, which `by run` keeps outside the project
 
+a project with no `.by` source runs as python runs it: `by run manage.py migrate` in a django
+project written in python runs `python manage.py migrate`, on the interpreter `by run` finds,
+with a `.by` module added while it runs imported as in any other project. a module that is
+nowhere to be found is refused as `python -m` refuses it, once the program starts:
+
+```console
+$ by run nothere
+ImportError: No module named 'nothere'
+```
+
 a path to a `.by` or `.py` file of the project, relative to where `by run` is
 run, runs that file as `python path/to/file.py` runs one: as `__main__`, in no
 package, with its own directory at the head of `sys.path`.

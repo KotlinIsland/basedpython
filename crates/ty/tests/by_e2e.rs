@@ -3786,6 +3786,137 @@ fn run_in_place_does_not_run_a_program_that_does_not_check() {
     assert!(!stdout.contains("ran"), "the program ran:\n{stdout}");
 }
 
+/// a project whose sources are all python, as `by run` sees one: a package of the project, and a
+/// `main.py` that imports it
+fn project_with_no_basedpython_source(dir: &Path) {
+    fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname = \"site\"\nversion = \"0\"\n\n[tool.ty]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("pkg")).unwrap();
+    fs::write(dir.join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        dir.join("pkg/greet.py"),
+        "def hello() -> str:\n    return 'hello'\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.py"),
+        "import sys\n\
+         import pkg.greet\n\
+         \n\
+         print(__name__, pkg.greet.hello(), sys.argv[1:])\n",
+    )
+    .unwrap();
+}
+
+/// a project with no `.by` source runs as python runs it, by its module and by its path, since
+/// the checker reports nothing of it that `by run` would refuse
+#[test]
+fn run_in_place_runs_a_project_with_no_basedpython_source() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    project_with_no_basedpython_source(dir.path());
+
+    for target in ["main", "main.py"] {
+        let output = run_in_place(dir.path(), cache.path(), &[target, "a", "b"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{target}: by run failed:\n{stderr}"
+        );
+        assert_eq!(stdout, "__main__ hello ['a', 'b']\n", "{target}: {stderr}");
+    }
+}
+
+/// a python a program with no `.by` source starts is served as one of any other program is: it
+/// imports the project's modules wherever it runs, and a `.by` module added while the program runs,
+/// which python alone could not import, is transpiled for it and for the program alike
+#[test]
+fn run_in_place_serves_the_children_of_a_project_with_no_basedpython_source() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    project_with_no_basedpython_source(dir.path());
+    fs::write(
+        dir.path().join("main.py"),
+        "import importlib\n\
+         import pathlib\n\
+         import subprocess\n\
+         import sys\n\
+         \n\
+         here = pathlib.Path(__file__).parent\n\
+         (here / 'pkg' / 'late.by').write_text('def name(x: str | None) -> str:\\n    return x ?? \"late\"\\n')\n\
+         importlib.invalidate_caches()\n\
+         import pkg.late\n\
+         print(pkg.late.name(None))\n\
+         code = 'import pkg.greet, pkg.late; print(pkg.greet.hello(), pkg.late.name(None))'\n\
+         child = subprocess.run([sys.executable, '-c', code], cwd=sys.argv[1], capture_output=True, text=True)\n\
+         print(child.returncode, child.stdout.strip(), child.stderr.strip())\n",
+    )
+    .unwrap();
+
+    let elsewhere = elsewhere.path().display().to_string();
+    let output = run_in_place(dir.path(), cache.path(), &["main.py", &elsewhere]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "late\n0 hello late \n", "{stderr}");
+}
+
+/// a module no root of a project with no `.by` source holds is refused as `python -m` refuses it,
+/// as it is in any other project, once the program runs
+#[test]
+fn run_in_place_refuses_a_module_a_project_with_no_basedpython_source_does_not_hold() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    project_with_no_basedpython_source(dir.path());
+
+    let output = run_in_place(dir.path(), cache.path(), &["nothere"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    assert_eq!(
+        stderr, "ImportError: No module named 'nothere'\n",
+        "{stdout}"
+    );
+}
+
+/// `by run pytest` runs the tests of a project with no `.by` source as pytest runs them
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_runs_the_tests_of_a_project_with_no_basedpython_source() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    project_with_no_basedpython_source(dir.path());
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(
+        dir.path().join("tests/test_greet.py"),
+        "import pkg.greet\n\n\ndef test_hello():\n    assert pkg.greet.hello() == 'hello'\n",
+    )
+    .unwrap();
+
+    let (status, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[],
+        &["-q", "-p", "no:cacheprovider", "tests"],
+    );
+    assert_eq!(status, Some(0), "{stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}
+
 /// a run in place writes nothing into the project: its cache is in the user cache directory, and
 /// no bytecode goes beside a `.by` module, where it would be the cache of a `.py` of that name.
 /// what is new in the project afterwards is what the program wrote, and the bytecode python

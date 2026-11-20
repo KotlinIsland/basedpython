@@ -292,13 +292,6 @@ fn prepare_run(
         .map(|probe| probe.prefix);
     let (db, handles, rebuilder, root) =
         build_run_project_db(&project.discovered, checked_against.as_deref())?;
-    // a session can start in a project with no `.by` source, as python's repl starts
-    // anywhere; a program has to be somewhere. the language server asks this of the same
-    // directory, through `build_run_project_db`, before it starts `by run` there
-    if handles.is_empty() && matches!(run_target, RunTarget::Module(_)) {
-        eprintln!("no .by files found");
-        return Ok(Err(ExitStatus::Failure));
-    }
     let roots = module_roots(&db, &root);
 
     // an explicit module always wins; otherwise the project's configured entry

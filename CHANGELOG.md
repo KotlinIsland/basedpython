@@ -41,6 +41,9 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
     replaces it, and `--in-place` is taken as what `by run` and `by repl` always do
 - `by command-line-flags` prints the flags this `by` takes, for an editor that starts one on a run
     target
+- a project with no `.by` source runs as python runs it, where it was refused with
+    `no .by files found`: a django project written in python runs `by run manage.py migrate`,
+    its tests and `runserver`, and a `.by` added while it runs is imported
 
 ### django
 
