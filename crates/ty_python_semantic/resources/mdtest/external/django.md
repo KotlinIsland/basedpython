@@ -699,6 +699,78 @@ Shelf.objects.filter(spares__name="x")
 Shelf.objects.filter(item__name="x")
 ```
 
+### Related names given positionally
+
+The arguments are bound to the parameters of the field's constructor, so a related name is read
+wherever the constructor takes it.
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=100)
+
+class Item(models.Model):
+    name = models.CharField(max_length=100)
+    shelf = models.ForeignKey(Shelf, models.CASCADE, "items")
+    spare = models.OneToOneField(Shelf, models.CASCADE, "id", related_name="spare")
+
+Shelf.objects.filter(items__name="x")  # no diagnostic
+Shelf.objects.filter(spare__name="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `item` (in lookup `item__name`)"
+Shelf.objects.filter(item__name="x")
+```
+
+### A field class that inherits django's constructor
+
+A subclass of a relation field that defines no constructor of its own binds its arguments as
+django's does.
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Owner[S, G](models.ForeignKey[S, G]):
+    pass
+
+class Essay(models.Model):
+    title = models.CharField(max_length=100)
+    author = Owner(Author, models.CASCADE, "essays")
+
+Author.objects.filter(essays__title="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Author` has no field `essay` (in lookup `essay__title`)"
+Author.objects.filter(essay__title="x")
+```
+
+### A field class with a constructor of its own
+
+A field class that defines its own constructor decides which of its arguments reach django's
+`related_name`, so the relation's name can't be read from the call, and no name a lookup spans it by
+is reported.
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class OwnedBy[S, G](models.ForeignKey[S, G]):
+    def __init__(self, to, related_name, **kwargs):
+        kwargs["on_delete"] = models.CASCADE
+        super().__init__(to, related_name=related_name, **kwargs)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    author = OwnedBy(Author, "writings")
+
+Author.objects.filter(writings__title="x")  # no diagnostic
+Author.objects.filter(book__title="x")  # no diagnostic
+```
+
 ### Many-to-many and one-to-one relations
 
 ```py

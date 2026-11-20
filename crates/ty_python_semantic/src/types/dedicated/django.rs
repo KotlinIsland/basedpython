@@ -23,6 +23,7 @@ use ty_python_core::{ProgramFile, global_scope, place_table, use_def_map};
 
 use crate::place::{Place, known_module_symbol};
 use crate::types::ProgramEnvironment;
+use crate::types::call::{Argument, CallArguments};
 use crate::types::class::{CodeGeneratorKind, Field, FieldKind};
 use crate::types::function::FunctionType;
 use crate::types::list_members::all_end_of_scope_members;
@@ -458,6 +459,7 @@ pub(in crate::types) fn field_facts<'db>(
             })
             .map(|literal| literal.value(db))
     };
+    let arguments = FieldConstructorArguments::bind(db, definition, call);
     // django falls back to the attribute name for an empty `name=`
     facts.name = literal_string("name")
         .filter(|name| !name.is_empty())
@@ -473,53 +475,149 @@ pub(in crate::types) fn field_facts<'db>(
         .is_some_and(|choices| {
             !definition_expression_type(db, definition, &choices.value).is_none(db)
         });
-    // `related_name` and `related_query_name` follow the target (and `on_delete`)
-    // in the signatures of `ForeignKey` and `ManyToManyField`, so a positional
-    // argument there, or an unpacked one anywhere, may be either
-    let positional_names: &[&str] = {
-        let env = ProgramEnvironment::from_file(definition.program_file(db));
-        match instance_static_class(db, &env, definition_expression_type(db, definition, value)) {
-            Some(class) if has_base(db, class, KnownClass::DjangoOneToOneField) => &[],
-            Some(class) if has_base(db, class, KnownClass::DjangoForeignKey) => {
-                &["to", "on_delete", "related_name", "related_query_name"]
-            }
-            Some(class) if has_base(db, class, KnownClass::DjangoManyToManyField) => {
-                &["to", "related_name", "related_query_name"]
-            }
-            _ => &[],
-        }
-    };
-    let has_unpacking = call.arguments.args.iter().any(ast::Expr::is_starred_expr)
-        || call
-            .arguments
-            .keywords
-            .iter()
-            .any(|keyword| keyword.arg.is_none());
-    let string_argument = |name: &str| {
-        let value = call
-            .arguments
-            .find_keyword(name)
-            .map(|keyword| &keyword.value)
-            .or_else(|| {
-                positional_names
-                    .iter()
-                    .position(|positional| *positional == name)
-                    .and_then(|index| call.arguments.args.get(index))
-            });
-        match value {
-            None if has_unpacking => StringArgument::Dynamic,
-            None => StringArgument::Absent,
-            Some(value) => definition_expression_type(db, definition, value)
-                .as_string_literal()
-                .map_or(StringArgument::Dynamic, |literal| {
-                    StringArgument::Literal(literal.value(db).into())
-                }),
-        }
+    let string_argument = |name: &str| match arguments.get(name) {
+        BoundArgument::Absent => StringArgument::Absent,
+        BoundArgument::Given(value) => definition_expression_type(db, definition, value)
+            .as_string_literal()
+            .map_or(StringArgument::Dynamic, |literal| {
+                StringArgument::Literal(literal.value(db).into())
+            }),
+        BoundArgument::Unreadable => StringArgument::Dynamic,
     };
     facts.related_name = string_argument("related_name");
     facts.related_query_name = string_argument("related_query_name");
     facts.to_field = literal_string("to_field").map(Box::from);
     facts
+}
+
+/// an argument of a field constructor call, found by the parameter of django's
+/// own constructor it binds to
+enum BoundArgument<'a> {
+    Absent,
+    Given(&'a ast::Expr),
+    /// it may be given, but where it lands can't be read: a splat may hold it,
+    /// or the field's constructor is not django's own
+    Unreadable,
+}
+
+/// the arguments of a field constructor call, bound to the parameters of
+/// django's own constructor
+struct FieldConstructorArguments<'a> {
+    call: &'a ast::ExprCall,
+    /// the parameter each source-order argument binds to. `None` when the call
+    /// doesn't reach django's constructor as written: the field class, or a class
+    /// between it and django's, defines a constructor of its own, which decides
+    /// where an argument goes; or the call does not bind at all
+    parameters: Option<Vec<Option<Name>>>,
+    has_unpacking: bool,
+}
+
+impl<'a> FieldConstructorArguments<'a> {
+    fn bind<'db>(db: &'db dyn Db, definition: Definition<'db>, call: &'a ast::ExprCall) -> Self {
+        let has_unpacking = call.arguments.args.iter().any(ast::Expr::is_starred_expr)
+            || call
+                .arguments
+                .keywords
+                .iter()
+                .any(|keyword| keyword.arg.is_none());
+        let env = &ProgramEnvironment::from_file(definition.program_file(db));
+        let parameters = definition_expression_type(db, definition, &call.func)
+            .to_class_type(db)
+            .filter(|class| {
+                class
+                    .class_literal(db)
+                    .as_static()
+                    .is_some_and(|class| has_django_constructor(db, env, class))
+            })
+            .and_then(|class| {
+                Type::instance(db, env, class)
+                    .member(db, env, "__init__")
+                    .place
+                    .ignore_possibly_undefined()
+            })
+            .and_then(|init| {
+                let shapes =
+                    CallArguments::from_argument_shapes(call.arguments.iter_source_order().map(
+                        |argument| match argument {
+                            ast::ArgOrKeyword::Arg(ast::Expr::Starred(_)) => Argument::Variadic,
+                            ast::ArgOrKeyword::Arg(_) => Argument::Positional,
+                            ast::ArgOrKeyword::Keyword(ast::Keyword {
+                                arg: Some(name), ..
+                            }) => Argument::Keyword(name.id.as_str()),
+                            ast::ArgOrKeyword::Keyword(_) => Argument::Keywords,
+                        },
+                    ));
+                init.bindings(db, env)
+                    .match_parameters(db, env, &shapes)
+                    .plain_callee_parameter_names(db, shapes.len())
+            });
+        Self {
+            call,
+            parameters,
+            has_unpacking,
+        }
+    }
+
+    fn get(&self, name: &str) -> BoundArgument<'a> {
+        let Some(parameters) = &self.parameters else {
+            return BoundArgument::Unreadable;
+        };
+        let given = self
+            .call
+            .arguments
+            .iter_source_order()
+            .zip(parameters)
+            .find_map(|(argument, parameter)| {
+                (parameter.as_deref() == Some(name)).then_some(argument.value())
+            });
+        match given {
+            Some(value) => BoundArgument::Given(value),
+            None if self.has_unpacking => BoundArgument::Unreadable,
+            None => BoundArgument::Absent,
+        }
+    }
+}
+
+/// whether constructing `class` runs django's own constructor: the `__init__`
+/// and `__new__` it inherits come from django (or `object`), and its metaclass
+/// is `type`, so nothing of the project's stands between a call's arguments and
+/// the parameters django reads them from
+fn has_django_constructor<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+) -> bool {
+    if class.metaclass(db) != KnownClass::Type.to_class_literal(db, env) {
+        return false;
+    }
+    let defined_by_django = |name: &str| {
+        class
+            .iter_mro(db, None)
+            .find_map(|base| match base {
+                ClassBase::Class(base) => {
+                    let base = base.class_literal(db).as_static()?;
+                    place_table(db, base.body_scope(db))
+                        .symbol_id(name)
+                        .map(|_| {
+                            base.is_known(db, KnownClass::Object)
+                                || is_django_module(db, base.file(db))
+                        })
+                }
+                ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => None,
+                // a base that can't be resolved may define it
+                _ => Some(false),
+            })
+            .unwrap_or(false)
+    };
+    defined_by_django("__init__") && defined_by_django("__new__")
+}
+
+/// whether `file` belongs to the `django` package
+fn is_django_module(db: &dyn Db, file: File) -> bool {
+    file_to_module(db, db.program_file(file).resolver_file(db)).is_some_and(|module| {
+        let name = module.name(db).as_str();
+        name == "django" || name.starts_with("django.")
+    })
 }
 
 /// `class` declares `Meta.abstract = True` in its own body

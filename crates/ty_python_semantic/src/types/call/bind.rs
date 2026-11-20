@@ -1763,6 +1763,43 @@ impl<'db> Bindings<'db> {
         Some(overload_parameter_types(binding, overload, argument_count))
     }
 
+    /// basedpython: the name of the parameter each of the call's source-order arguments was
+    /// matched to, for a non-overloaded callee whose parameters all matched. an argument has
+    /// none when it matched more than one parameter (a splat), or a variadic one
+    pub(crate) fn plain_callee_parameter_names(
+        &self,
+        db: &'db dyn Db,
+        argument_count: usize,
+    ) -> Option<Vec<Option<Name>>> {
+        if !self.parameters_matched(db) {
+            return None;
+        }
+        let binding = self.single_element()?;
+        let overload = binding.overloads.iter().exactly_one().ok()?;
+        let parameters = overload.signature.parameters();
+        Some(
+            (0..argument_count)
+                .map(|index| {
+                    match overload
+                        .matched_argument_for_call_argument(binding, index)?
+                        .parameters
+                        .as_slice()
+                    {
+                        [matched] => {
+                            let parameter = &parameters[matched.index];
+                            if parameter.is_variadic() || parameter.is_keyword_variadic() {
+                                None
+                            } else {
+                                parameter.name().cloned()
+                            }
+                        }
+                        _ => None,
+                    }
+                })
+                .collect(),
+        )
+    }
+
     /// basedpython: for every callee that didn't accept the call, the callee, and where the first
     /// argument matched a parameter in each of its overloads that failed only on the types of
     /// its arguments: the overload's position in the function's overload list, and the
