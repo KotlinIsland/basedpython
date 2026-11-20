@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 
 use ruff_db::files::File;
-use ruff_db::parsed::ParsedModuleRef;
+use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 use ruff_text_size::{Ranged, TextRange};
@@ -1193,22 +1193,47 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
             else {
                 continue;
             };
+            let field_class = instance_static_class(db, env, field.declared_ty);
             let is_m2m = is_many_to_many_instance(db, env, field.declared_ty);
-            if !is_m2m && !is_relation_field_instance(db, env, field.declared_ty) {
+            let is_foreign_key = is_relation_field_instance(db, env, field.declared_ty);
+            let is_foreign_object = field_class.is_some_and(|field_class| {
+                has_base_named(
+                    db,
+                    field_class,
+                    "django.db.models.fields.related",
+                    "ForeignObject",
+                )
+            });
+            if !is_m2m && !is_foreign_key && !is_foreign_object {
                 continue;
             }
+            let is_generic_relation = field_class.is_some_and(|field_class| {
+                has_base_named(
+                    db,
+                    field_class,
+                    "django.contrib.contenttypes.fields",
+                    "GenericRelation",
+                )
+            });
 
-            // the target of a to-one field is its `_GT`; for a many-to-many
-            // field it is the first (`_To`) specialization argument, and the
-            // second (`_Through`) carries the through model
+            // the target of a foreign key is its `_GT`; for a many-to-many field
+            // it is the first (`_To`) specialization argument, and the second
+            // (`_Through`) carries the through model. any other `ForeignObject`
+            // (a `GenericRelation` among them) is specialized over no model, so
+            // its target is the `to` argument its constructor call gives
             let (target, through) = if is_m2m {
                 match m2m_target_and_through(db, env, field.declared_ty) {
                     Some((target, through)) => (Some(target), Some(through)),
                     None => (None, None),
                 }
-            } else {
+            } else if is_foreign_key {
                 let target = field_get_type(db, env, field.declared_ty)
                     .map(|target| target.filter_union(db, env, |element| !element.is_none(db)));
+                (target, None)
+            } else {
+                let target = field
+                    .first_declaration
+                    .and_then(|definition| constructor_target(db, env, definition));
                 (target, None)
             };
             // django registers a relation, and adds its accessor, on the concrete
@@ -1230,6 +1255,21 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
                 None if one_to_one => explicit_parent_links.push(None),
                 _ => {}
             }
+
+            // a `GenericRelation` builds its `GenericRel` with `related_query_name or
+            // "+"` as the related name, whatever else it is given, so without a
+            // related query name the relation is hidden
+            let related_name = if is_generic_relation {
+                match related_query_name {
+                    StringArgument::Absent => Cow::Owned(StringArgument::Literal("+".into())),
+                    StringArgument::Literal(value) if value.is_empty() => {
+                        Cow::Owned(StringArgument::Literal("+".into()))
+                    }
+                    given => Cow::Borrowed(given),
+                }
+            } else {
+                Cow::Borrowed(related_name)
+            };
 
             // the related name in effect: the field's own, or else the model's
             // `Meta.default_related_name`
@@ -1323,6 +1363,27 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
         }
     }
     relations.into_boxed_slice()
+}
+
+/// the instance type of the model the `to` argument of the field constructor
+/// call `definition` assigns names, read from the bound call
+fn constructor_target<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+) -> Option<Type<'db>> {
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let value = match definition.kind(db) {
+        DefinitionKind::Assignment(assignment) => assignment.value(&module),
+        DefinitionKind::AnnotatedAssignment(assignment) => assignment.value(&module)?,
+        _ => return None,
+    };
+    let call = value.as_call_expr()?;
+    let BoundArgument::Given(to) = FieldConstructorArguments::bind(db, definition, call).get("to")
+    else {
+        return None;
+    };
+    model_target_instance(db, env, definition_expression_type(db, definition, to))
 }
 
 /// same-module reverse accessors for `class`: the accessor each relation

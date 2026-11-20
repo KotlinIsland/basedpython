@@ -977,6 +977,61 @@ reveal_type(FancyPlace.objects.get(pk=1).voucher_set)  # revealed: RelatedManage
 Place.objects.filter(voucher__cod="x")
 ```
 
+### Generic relations
+
+A `GenericRelation` is spanned from the model it points at only under its `related_query_name`:
+without one, django hides the relation.
+
+```py
+from django.contrib.contenttypes.fields import GenericForeignKey, GenericRelation
+from django.contrib.contenttypes.models import ContentType
+from django.db import models
+
+class TaggedItem(models.Model):
+    tag = models.CharField(max_length=100)
+    content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE, related_name="+")
+    object_id = models.PositiveIntegerField()
+    content_object = GenericForeignKey("content_type", "object_id")
+
+class Bookmark(models.Model):
+    url = models.CharField(max_length=100)
+    tags = GenericRelation(TaggedItem, related_query_name="bookmark")
+
+class Note(models.Model):
+    text = models.CharField(max_length=100)
+    tags = GenericRelation(TaggedItem)
+
+TaggedItem.objects.filter(bookmark__url="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Bookmark` has no field `ulr` (in lookup `bookmark__ulr`)"
+TaggedItem.objects.filter(bookmark__ulr="x")
+
+# error: [invalid-field-lookup] "Model `TaggedItem` has no field `note` (in lookup `note__text`)"
+TaggedItem.objects.filter(note__text="x")
+```
+
+### A `ForeignObject`
+
+A `ForeignObject` names its target with its `to` argument, and is spanned from there as a foreign
+key is.
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Entry(models.Model):
+    author_ref = models.IntegerField()
+    author = models.ForeignObject(Author, on_delete=models.CASCADE, from_fields=["author_ref"], to_fields=["id"])
+
+Author.objects.filter(entry__author_ref=1)  # no diagnostic
+reveal_type(Author.objects.get(pk=1).entry_set)  # revealed: RelatedManager[Entry]
+
+# error: [invalid-field-lookup] "Model `Entry` has no field `author_rf` (in lookup `entry__author_rf`)"
+Author.objects.filter(entry__author_rf=1)
+```
+
 ### A relation whose target can't be resolved
 
 A relation to a model named by a string may point at any model of its module, so its query name is
