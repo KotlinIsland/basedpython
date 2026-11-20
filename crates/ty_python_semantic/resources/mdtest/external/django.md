@@ -1105,6 +1105,81 @@ class Undecided(models.Model):
 Author.objects.filter(undecided__id=1)  # no diagnostic
 ```
 
+### A model inheriting one whose abstractness can't be told
+
+The relations a model's own body declares are its own whatever its bases are, so they have their
+accessors and query names even where a model it inherits from may be abstract or concrete.
+
+```py
+from django.db import models
+
+def is_abstract() -> bool:
+    return True
+
+class Team(models.Model):
+    name = models.CharField(max_length=100)
+
+class Base(models.Model):
+    class Meta:
+        abstract = is_abstract()
+
+class Thing(Base):
+    team = models.ForeignKey(Team, on_delete=models.CASCADE)
+
+def _(team: Team):
+    reveal_type(team.thing_set)  # revealed: RelatedManager[Thing]
+
+Team.objects.filter(thing__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Team` has no field `thng` (in lookup `thng__id`)"
+Team.objects.filter(thng__id=1)
+```
+
+### A custom user model
+
+django-stubs declare the `abstract` of `AbstractUser`'s `Meta` with no value, so whether
+`AbstractUser` is abstract can't be told from them. A user model inheriting it is concrete all the
+same, with a `Meta` of its own or without one: an `AbstractUser.Meta` it inherits has been reset by
+django, or was never abstract. The relations declared to it, and those it declares itself, are its
+own.
+
+```py
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+
+class Member(AbstractUser):
+    nickname = models.CharField(max_length=10)
+
+    class Meta(AbstractUser.Meta):  # no diagnostic
+        verbose_name = "member"
+
+class Post(models.Model):
+    author = models.ForeignKey(Member, on_delete=models.CASCADE)
+
+def _(member: Member):
+    reveal_type(member.post_set)  # revealed: RelatedManager[Post]
+
+Member.objects.filter(post__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Member` has no field `pots` (in lookup `pots__id`)"
+Member.objects.filter(pots__id=1)
+```
+
+One with no `Meta` of its own is concrete too.
+
+```py
+class Guest(AbstractUser):
+    pass
+
+class Visit(models.Model):
+    guest = models.ForeignKey(Guest, on_delete=models.CASCADE)
+
+Guest.objects.filter(visit__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Guest` has no field `vist` (in lookup `vist__id`)"
+Guest.objects.filter(vist__id=1)
+```
+
 ### A relation whose target can't be resolved
 
 A relation to a model named by a string may point at any model of its module, so its query name is

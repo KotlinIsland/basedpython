@@ -1145,13 +1145,13 @@ pub(in crate::types) struct DeclaredRelation<'db> {
 /// the class bodies whose fields django gives `model` as its own: its own body
 /// and those of the abstract models it inherits from, up to its first concrete
 /// parent, which keeps its own fields. a model whose abstractness can't be told
-/// is taken as abstract, and the second element says whether none was met: the
+/// is taken as abstract, and each body says whether none was met before it: the
 /// fields of the bodies from one on may belong to a parent instead
 fn own_field_scopes<'db>(
     db: &'db dyn Db,
     model: StaticClassLiteral<'db>,
-) -> (Vec<ScopeId<'db>>, bool) {
-    let mut scopes = vec![model.body_scope(db)];
+) -> Vec<(ScopeId<'db>, bool)> {
+    let mut scopes = vec![(model.body_scope(db), true)];
     let mut certain = true;
     for base in model
         .iter_mro(db, None)
@@ -1171,9 +1171,9 @@ fn own_field_scopes<'db>(
             Some(false) => break,
             None => certain = false,
         }
-        scopes.push(base.body_scope(db));
+        scopes.push((base.body_scope(db), certain));
     }
-    (scopes, certain)
+    scopes
 }
 
 /// an option of a model's `Meta`
@@ -1359,22 +1359,23 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
         if abstractness == Some(true) {
             continue;
         }
-        let (own_scopes, own_scopes_certain) = own_field_scopes(db, source);
-        // where an abstract model may be concrete, the relations it, or a model
-        // it inherits from, declares may belong to another model, or to none
-        let certain_source = abstractness.is_some() && own_scopes_certain;
+        let own_scopes = own_field_scopes(db, source);
         let class_name = source.name(db).to_lowercase();
         let source_instance = Type::instance(db, env, source.default_specialization(db));
         let mut default_related = None;
         let mut explicit_parent_links = Vec::new();
 
         for field in source.fields(db, None, CodeGeneratorKind::Django).values() {
-            if !field
-                .first_declaration
-                .is_some_and(|definition| own_scopes.contains(&definition.scope(db)))
-            {
+            let Some(&(_, scope_certain)) = field.first_declaration.and_then(|definition| {
+                own_scopes
+                    .iter()
+                    .find(|(scope, _)| *scope == definition.scope(db))
+            }) else {
                 continue;
-            }
+            };
+            // where the model, or an abstract model it inherits the field from,
+            // may be concrete, the relation may belong to another model, or to none
+            let certain_source = abstractness.is_some() && scope_certain;
             let FieldKind::Django {
                 related_name,
                 related_query_name,
@@ -1441,9 +1442,10 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
             // `ModelBase` takes a one-to-one field given a truthy `parent_link` as
             // the link to its target, in place of the one it would add. one whose
             // `parent_link` can't be read may be the link to any of the parents
+            // one that may not be the model's own may be the link of another
             match parent_link {
-                Some(true) if one_to_one => explicit_parent_links.push(target),
-                None if one_to_one => explicit_parent_links.push(None),
+                Some(true) if one_to_one && certain_source => explicit_parent_links.push(target),
+                Some(true) | None if one_to_one => explicit_parent_links.push(None),
                 _ => {}
             }
 
@@ -1532,7 +1534,7 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
             }
             // an explicit link whose target can't be told may be this one, and a
             // base that may be abstract may not be linked at all
-            let certain = certain_source
+            let certain = abstractness.is_some()
                 && base_abstractness.is_some()
                 && is_proxy.is_some()
                 && !explicit_parent_links.contains(&None);
