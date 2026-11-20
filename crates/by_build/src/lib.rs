@@ -519,8 +519,8 @@ impl Prepared {
     }
 
     /// what the extension built from this with `toolchain` is a function of: the runtime
-    /// header, the C, and the compiler's command, in which the paths a build writes stand for
-    /// themselves relative to its output tree
+    /// header, the C, the compiler's command, in which the paths a build writes stand for
+    /// themselves relative to its output tree, and the compiler that command runs
     pub fn identity(&self, toolchain: &Toolchain) -> Vec<u8> {
         let command = compile_command(
             toolchain,
@@ -529,7 +529,7 @@ impl Prepared {
             Path::new("."),
         );
         let mut identity = Vec::new();
-        for part in [by_rt::BY_H, &self.c]
+        for part in [by_rt::BY_H, &self.c, &toolchain.compiler]
             .into_iter()
             .chain(command.iter().map(String::as_str))
         {
@@ -775,6 +775,28 @@ mod tests {
         let error = build_module(&module, &toolchain(), &dir).unwrap_err();
         assert!(error.to_string().contains("not well-formed"));
         assert!(!dir.exists(), "nothing is written for ill-formed IR");
+    }
+
+    /// an extension is a function of the compiler as well as of its command: two compilers one
+    /// command runs, one upgraded in place, build two extensions
+    #[test]
+    fn an_extension_s_identity_names_the_compiler() {
+        let prepared = Prepared {
+            module: lower(
+                "def f() -> int:\n    return 1\n",
+                "identity",
+                &Options::default(),
+                None,
+            )
+            .unwrap(),
+            c: String::new(),
+        };
+        let before = toolchain();
+        let upgraded = Toolchain {
+            compiler: "cc version 2".to_owned(),
+            ..toolchain()
+        };
+        assert_ne!(prepared.identity(&before), prepared.identity(&upgraded));
     }
 
     /// `frozendict` is a builtin from 3.15, past ty's newest python, so the conversion its

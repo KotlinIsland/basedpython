@@ -49,6 +49,31 @@ pub struct Toolchain {
     /// the interpreter's `major.minor`, so the embedded interpreted fallback is
     /// transpiled for the python that will actually run it
     pub version: Option<(u8, u8)>,
+    /// what the compiler `cc` names says it is when asked its version, which tells two compilers
+    /// one command runs apart: one upgraded in place, or another found first on the `PATH`
+    pub compiler: String,
+}
+
+/// what the compiler `cc` runs says when asked its version, on either stream: one that does not
+/// know `--version` names itself in its complaint, as msvc's `cl` does in its banner. nothing for
+/// one that cannot be run, which compiles nothing either
+fn compiler_version(cc: &[String]) -> String {
+    let Some((program, flags)) = cc.split_first() else {
+        return String::new();
+    };
+    Command::new(program)
+        .args(flags)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .map(|output| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// the script is run in the *target* interpreter, so the answers describe the
@@ -171,7 +196,9 @@ impl Toolchain {
             );
         }
         let text = String::from_utf8_lossy(&output.stdout);
-        Self::from_probe(python, text.trim())
+        let mut toolchain = Self::from_probe(python, text.trim())?;
+        toolchain.compiler = compiler_version(&toolchain.cc);
+        Ok(toolchain)
     }
 
     /// parse a probe result. split out so the parsing is testable without an
@@ -254,6 +281,7 @@ impl Toolchain {
             link_flags,
             link_libraries: probe.libs,
             version,
+            compiler: String::new(),
         })
     }
 

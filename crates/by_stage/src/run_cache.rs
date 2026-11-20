@@ -186,10 +186,12 @@ impl RunCache {
     /// an extension module, stored as an object named by the sha-256 of `identity`, everything it
     /// is a function of, with `suffix`, the extension's own: where it is. `build` compiles it into
     /// the empty directory it is given and answers where the extension is, and is called only when
-    /// the cache does not hold one of that name, so an extension a run built is never built again
+    /// the cache does not hold one of that name whole, so an extension a run built is never built
+    /// again
     ///
-    /// an extension is not read and compared as a transpile is: it was renamed into place whole,
-    /// and only the compiler can say what it should hold
+    /// only the compiler can say what an extension should hold, so beside it, with `.sha256`
+    /// after its name, is the digest of what was built: one that does not hold it, left part
+    /// written or damaged, is built again
     pub fn store_extension(
         &mut self,
         identity: &[u8],
@@ -201,27 +203,26 @@ impl RunCache {
         digest.update(identity);
         let digest = hex(&digest.finalize());
         let relative = format!("{}/{}{suffix}", &digest[..2], &digest[2..]);
-        let path = self.dir.join(OBJECTS).join(&relative);
-        if !path.is_file() {
+        let sealed_relative = format!("{relative}.sha256");
+        let objects = self.dir.join(OBJECTS);
+        let path = objects.join(&relative);
+        let seal = objects.join(&sealed_relative);
+        let whole = read_whole(&seal)
+            .zip(read_whole(&path))
+            .is_some_and(|(seal, held)| seal == hex(&Sha256::digest(held)).as_bytes());
+        if !whole {
             let (scratch, ()) = fresh(&self.dir, |path| fs::create_dir(path))?;
             let stored = build(&scratch).and_then(|built| {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)
-                        .with_context(|| format!("could not create {}", parent.display()))?;
-                }
-                match fs::rename(&built, &path) {
-                    // another run put one there first, held open where that refuses a rename
-                    // over it
-                    Err(_) if path.is_file() => Ok(()),
-                    renamed => {
-                        renamed.with_context(|| format!("could not write {}", path.display()))
-                    }
-                }
+                let bytes = fs::read(&built)
+                    .with_context(|| format!("could not read {}", built.display()))?;
+                write_file(&self.dir, &path, &bytes)?;
+                write_file(&self.dir, &seal, hex(&Sha256::digest(&bytes)).as_bytes())
             });
             let _ = fs::remove_dir_all(&scratch);
             stored?;
         }
         self.objects.insert(relative);
+        self.objects.insert(sealed_relative);
         Ok(path)
     }
 
@@ -535,12 +536,14 @@ fn fresh<T>(dir: &Path, make: impl Fn(&Path) -> io::Result<T>) -> anyhow::Result
     }
 }
 
-/// write `bytes` to `path` whole: to a file under `dir`'s `tmp/`, then renamed to `path`
+/// write `bytes` to `path` whole: to a file under `dir`'s `tmp/`, on the disk before it is renamed
+/// to `path`, so a crash leaves the name holding the whole file or what it held before
 fn write_file(dir: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let (temporary, mut file) = fresh(dir, |path| {
         File::options().write(true).create_new(true).open(path)
     })?;
     io::Write::write_all(&mut file, bytes)
+        .and_then(|()| file.sync_all())
         .with_context(|| format!("could not write {}", temporary.display()))?;
     drop(file);
     if let Some(parent) = path.parent() {
@@ -555,6 +558,11 @@ fn write_file(dir: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
             return Ok(());
         }
         return Err(error).with_context(|| format!("could not write {}", path.display()));
+    }
+    // the rename is on the disk once its directory is. a directory cannot be opened to be
+    // synced on windows, whose renames need nothing more
+    if let Some(parent) = path.parent() {
+        let _ = File::open(parent).and_then(|directory| directory.sync_all());
     }
     Ok(())
 }
@@ -876,6 +884,33 @@ mod tests {
 
         assert!(writing.is_file(), "what was being written went");
         assert!(run.dir().is_dir(), "the run directory went");
+    }
+
+    /// an extension the cache holds is used again only while it holds what was built: one left
+    /// part written is built again
+    #[test]
+    fn an_extension_left_part_written_is_built_again() {
+        let cache = tempfile::tempdir().unwrap();
+        let project_root = cache.path().join("project");
+        let mut run = RunCache::open(cache.path(), &project_root).unwrap();
+        let builds = std::cell::Cell::new(0);
+        let mut store = || {
+            run.store_extension(b"identity", ".so", |directory| {
+                builds.set(builds.get() + 1);
+                let built = directory.join("m.so");
+                fs::write(&built, "the whole extension").unwrap();
+                Ok(built)
+            })
+            .unwrap()
+        };
+
+        let path = store();
+        store();
+        assert_eq!(builds.get(), 1);
+        fs::write(&path, "the whole").unwrap();
+        store();
+        assert_eq!(builds.get(), 2);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "the whole extension");
     }
 
     /// a directory that holds a run's record but is not a run directory of the cache is refused
