@@ -942,6 +942,41 @@ CheapPlace.objects.filter(restaurant__seats=1)  # no diagnostic
 Place.objects.filter(cheapplace__name="x")
 ```
 
+### A relation to a proxy model
+
+django registers a relation on the concrete model of the one it points at, and adds its accessor
+there, so a relation to a proxy model is spanned from the model the proxy stands for and from each
+of its proxies.
+
+```py
+from django.db import models
+
+class Place(models.Model):
+    name = models.CharField(max_length=100)
+
+class CheapPlace(Place):
+    class Meta:
+        proxy = True
+
+class FancyPlace(Place):
+    class Meta:
+        proxy = True
+
+class Voucher(models.Model):
+    code = models.CharField(max_length=100)
+    place = models.ForeignKey(CheapPlace, on_delete=models.CASCADE)
+
+Place.objects.filter(voucher__code="x")  # no diagnostic
+CheapPlace.objects.filter(voucher__code="x")  # no diagnostic
+FancyPlace.objects.filter(voucher__code="x")  # no diagnostic
+
+reveal_type(Place.objects.get(pk=1).voucher_set)  # revealed: RelatedManager[Voucher]
+reveal_type(FancyPlace.objects.get(pk=1).voucher_set)  # revealed: RelatedManager[Voucher]
+
+# error: [invalid-field-lookup] "Model `Voucher` has no field `cod` (in lookup `voucher__cod`)"
+Place.objects.filter(voucher__cod="x")
+```
+
 ### A relation whose target can't be resolved
 
 A relation to a model named by a string may point at any model of its module, so its query name is

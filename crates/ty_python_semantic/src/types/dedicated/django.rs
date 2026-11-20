@@ -1211,9 +1211,13 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
                     .map(|target| target.filter_union(db, env, |element| !element.is_none(db)));
                 (target, None)
             };
+            // django registers a relation, and adds its accessor, on the concrete
+            // model of the one it points at: a relation to a proxy model belongs to
+            // the model the proxy stands for, and so to each of its proxies
             let target = target
                 .and_then(|target| instance_static_class(db, env, target))
-                .filter(|target| is_model(db, *target));
+                .filter(|target| is_model(db, *target))
+                .and_then(|target| concrete_model(db, target));
             let one_to_one =
                 instance_static_class(db, env, field.declared_ty).is_some_and(|field_class| {
                     has_base(db, field_class, KnownClass::DjangoOneToOneField)
