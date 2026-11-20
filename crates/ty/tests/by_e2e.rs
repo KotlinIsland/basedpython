@@ -6888,31 +6888,6 @@ fn run_pytest_reports_a_failure_at_the_by_line() {
     );
 }
 
-/// the plugin looks through a test module's values for the functions it moves to the `.by`
-/// without running any of the program's own code: an object whose `__getattr__` answers every
-/// name, as a proxy's does, is not asked for its `__dict__`
-#[test]
-fn run_pytest_runs_none_of_a_test_module_s_code_to_reline_it() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let Some(python) = pytest_project(dir.path()) else {
-        return;
-    };
-    fs::write(
-        dir.path().join("tests/test_proxy.by"),
-        "class Proxy:\n    __slots__ = ()\n\n    def __getattr__(self, name: str) -> object:\n        raise RuntimeError(f\"the plugin read {name}\")\n\n\nproxy = Proxy()\n\n\ndef test_proxy():\n    assert True\n",
-    )
-    .unwrap();
-    let stdout = run_pytest(dir.path(), &python, &[]);
-    let module = Path::new("tests")
-        .join("test_proxy.by")
-        .display()
-        .to_string();
-    assert!(
-        !stdout.contains("the plugin read") && stdout.contains(&format!("{module} .")),
-        "{stdout}"
-    );
-}
-
 /// pytest compiles a test module, and a `conftest`, itself, to rewrite its assertions.
 /// the runner compiles such a module as pytest does, and every line of it — its top
 /// level, a class body, a comprehension or a lambda there, as much as a function — runs

@@ -182,7 +182,7 @@ pub(crate) struct RunFlags<'a> {
     pub(crate) notes: Option<&'a Path>,
 }
 
-/// what a staged tree is for
+/// what a run is for
 #[derive(Clone, Copy)]
 pub(crate) enum RunTarget<'a> {
     /// `by run`'s program: the module named or the file whose path was given, or the project's
@@ -292,7 +292,7 @@ fn prepare_run(
         .map(|probe| probe.prefix);
     let (db, handles, rebuilder, root) =
         build_run_project_db(&project.discovered, checked_against.as_deref())?;
-    // a session can start in a project with nothing to stage, as python's repl starts
+    // a session can start in a project with no `.by` source, as python's repl starts
     // anywhere; a program has to be somewhere. the language server asks this of the same
     // directory, through `build_run_project_db`, before it starts `by run` there
     if handles.is_empty() && matches!(run_target, RunTarget::Module(_)) {
@@ -333,8 +333,8 @@ fn prepare_run(
     }))
 }
 
-/// what `by run --in-place` and `by repl --in-place` both start from: the project checked and
-/// transpiled into the run cache, and what runs as `__main__`
+/// what `by run` and `by repl` both start from: the project checked and transpiled into the run
+/// cache, and what runs as `__main__`
 pub(crate) struct InPlaceRun {
     /// where the command was invoked, which is where the program runs
     pub(crate) cwd: PathBuf,
@@ -382,8 +382,8 @@ pub(crate) fn stage_in_place(
     };
     let mut cache = RunCache::open(&cache_root, &root)?;
     let mut entries: Vec<TracebackEntry> = Vec::new();
-    // one copy of the runtime, beside the runner, as in a staged tree: no module of the project
-    // has a copy beside it to import
+    // one copy of the runtime, beside the runner: no module of the project has a copy beside it
+    // to import
     let mut layout = RuntimeLayout::unshipped();
     let mut requirements = by_transforms::RuntimeRequirements::default();
     let status = render_check_and_transpile(
@@ -453,14 +453,13 @@ pub(crate) fn stage_in_place(
     let runner = runner_source()?;
     let project = project_module(
         &root,
-        &BTreeMap::new(),
-        Some(&InPlaceProject {
+        &RunProject {
             packages: &packages,
             roots: &roots,
             by: &std::env::current_exe()
                 .context("could not find the `by` executable a program runs to transpile again")?,
             extensions: &extensions,
-        }),
+        },
     )?;
     // the stamps the run worked out for itself, `BUILT_AT` among them, are left out: they are
     // worked out again for a module transpiled again, which is transpiled out of the project as it
@@ -537,7 +536,7 @@ pub(crate) fn stage_in_place(
     }))
 }
 
-/// the user cache directory `by` shares with ty, which `by run --in-place` keeps its cache in
+/// the user cache directory `by` shares with ty, which `by run` keeps its cache in
 fn user_cache_dir() -> Option<PathBuf> {
     let cwd = SystemPathBuf::from_path_buf(std::env::current_dir().ok()?).ok()?;
     OsSystem::new(&cwd)
@@ -587,7 +586,7 @@ fn nothing_to_compile(entry: &Entry) {
     );
 }
 
-/// a `.by` module of a program run in place that `by run --compiled` built an extension of
+/// a `.by` module of a program that `by run --compiled` built an extension of
 struct CompiledModule {
     /// the `.by`
     by_path: PathBuf,
@@ -599,13 +598,13 @@ struct CompiledModule {
     digest: String,
 }
 
-/// the name the program run in place with `search_path` at the head of `sys.path` imports the
-/// `.by` at `by_path` as: its path below the nearest directory of `search_path` holding it,
-/// dotted. `None` when none holds it
+/// the name the program with `search_path` at the head of `sys.path` imports the `.by` at
+/// `by_path` as: its path below the nearest directory of `search_path` holding it, dotted. `None`
+/// when none holds it
 ///
 /// the nearest, since a directory of the search path is the root of a module tree rather than a
-/// package of another: a src-layout project's `src/pkg/m.by` is `pkg.m`, as a staged tree, which
-/// merges the two into one, and the checker read it, and not `src.pkg.m`
+/// package of another: a src-layout project's `src/pkg/m.by` is `pkg.m`, as a build, which merges
+/// the two into one, and the checker read it, and not `src.pkg.m`
 fn in_place_module_name(search_path: &[PathBuf], by_path: &Path) -> Option<by_ir::ModuleName> {
     let canonical = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let by_path = canonical(by_path);
@@ -618,7 +617,7 @@ fn in_place_module_name(search_path: &[PathBuf], by_path: &Path) -> Option<by_ir
 }
 
 /// build an extension of each of `entries`, a program's modules, into the run cache `cache`, for
-/// the program run in place to run `main` of with `search_path` at the head of `sys.path`: each
+/// the program to run `main` of with `search_path` at the head of `sys.path`: each
 /// under the name the program imports it as. a module that has none, and the one that runs as
 /// `__main__`, which takes a code object, run their transpiles
 fn compile_in_place(
@@ -760,7 +759,6 @@ pub(crate) fn cmd_run(
         measured.as_ref(),
         &cwd,
         run.project(),
-        &BTreeMap::new(),
         &mut code,
         &mut notes,
     );
@@ -796,14 +794,13 @@ fn measured_file(
 
 /// write the `--coverage` report, at `report` relative to `cwd`, of what the runner measured into
 /// `measured`, as [`crate::by_coverage::write_report`] writes it from what ran out of `own`, by's
-/// own directory, and the copies `carried` names. a report that could not be written fails a
-/// program that succeeded, and one the program left no measurement for is noted
+/// own directory. a report that could not be written fails a program that succeeded, and one the
+/// program left no measurement for is noted
 fn report_coverage(
     report: Option<&Path>,
     measured: Option<&(tempfile::TempDir, PathBuf)>,
     cwd: &Path,
     own: &Path,
-    carried: &BTreeMap<PathBuf, PathBuf>,
     code: &mut i32,
     notes: &mut Vec<Note>,
 ) {
@@ -811,8 +808,7 @@ fn report_coverage(
         return;
     };
     if file.is_file() {
-        if let Err(error) = crate::by_coverage::write_report(file, &cwd.join(report), own, carried)
-        {
+        if let Err(error) = crate::by_coverage::write_report(file, &cwd.join(report), own) {
             notes.push(Note::new(
                 Level::Error,
                 format!("no coverage report was written: {error:#}"),
@@ -2412,7 +2408,7 @@ fn py_source_files(root: &Path) -> Vec<PathBuf> {
 /// filename of the python entry-point shim `by run` writes into the build dir
 const BY_RUNNER_FILENAME: &str = "_by_runner.py";
 
-/// the python half of a `by repl` session, which `by repl` runs in the tree it staged
+/// the python half of a `by repl` session, which `by repl` runs out of the run's directory
 pub(crate) const BY_REPL_FILENAME: &str = "_by_repl.py";
 
 const BY_REPL_SRC: &str = r#"# generated by `by repl` — the python half of a session, see `by_repl.rs`
@@ -2759,11 +2755,10 @@ def main():
     session = _Session()
     sys.meta_path.insert(0, _by_runner._ByFinder())
     sys.excepthook = _by_runner._excepthook
-    # in place, each of the project's directories at the head of `sys.path`, in order, named as
-    # `by run` names them to the runner
+    # each of the project's directories at the head of `sys.path`, in order, named as `by run`
+    # names them to the runner
     search_path = [path for flag, path in zip(sys.argv[1::2], sys.argv[2::2]) if flag == "--path"]
-    if _by_runner.IN_PLACE:
-        _by_runner._install_in_place(search_path)
+    _by_runner._install_in_place(search_path)
     sys.argv = [""]
     main_module = _by_runner._script_main(_SCRIPT_NAMES)
     sys.modules["__main__"] = main_module
@@ -2860,10 +2855,10 @@ _by_runner.compile_like(AssertionRewritingHook, _rewritten, _rewrites)
 
 
 def pytest_collect_file(file_path, parent):
-    # a `.by` test module of a program run in place is collected where it is, as pytest
-    # collects the `.py` a build writes for it: named on the command line, or matching the
-    # project's `python_files`. its node id is the `.by`'s, `tests/test_calc.by::test_add`
-    if not _by_runner.IN_PLACE or not _by_runner.is_by_module(file_path):
+    # a `.by` test module is collected where it is, as pytest collects the `.py` a build writes
+    # for it: named on the command line, or matching the project's `python_files`. its node id
+    # is the `.by`'s, `tests/test_calc.by::test_add`
+    if not _by_runner.is_by_module(file_path):
         return None
     if not parent.session.isinitpath(file_path) and not path_matches_patterns(
         pathlib.Path(_stands_for(file_path)), parent.config.getini("python_files")
@@ -2876,9 +2871,8 @@ def pytest_collect_file(file_path, parent):
 @pytest.hookimpl(tryfirst=True)
 def pytest_load_initial_conftests(early_config):
     # before pytest loads a `conftest`, the first of which can be a `.by`
-    if _by_runner.IN_PLACE:
-        _read_packages_as_the_program_does()
-        _load_by_conftests(early_config.pluginmanager)
+    _read_packages_as_the_program_does()
+    _load_by_conftests(early_config.pluginmanager)
 
 
 def _read_packages_as_the_program_does():
@@ -2918,7 +2912,7 @@ def _load_by_conftests(pluginmanager):
     if load is None:
         if any(os.path.basename(path) == "conftest.by" for path in _by_runner._BY_SOURCES):
             raise pytest.UsageError(
-                f"`by run --in-place` loads a `conftest.by` with pytest 8 or later, and this is "
+                f"`by run` loads a `conftest.by` with pytest 8 or later, and this is "
                 f"pytest {pytest.__version__}"
             )
         return
@@ -2951,18 +2945,6 @@ def _load_by_conftests(pluginmanager):
 
     pluginmanager.consider_conftest = consider_conftest
     pluginmanager._loadconftestmodules = loadconftestmodules
-
-
-def pytest_pycollect_makeitem(collector):
-    # called for each name of a test module or class pytest collects, once the module is
-    # imported and before any of its tests runs
-    _by_runner.reline_module(collector.module)
-
-
-def pytest_plugin_registered(plugin):
-    # a `conftest.py` is a plugin, and its fixtures run in the tests
-    if isinstance(plugin, types.ModuleType):
-        _by_runner.reline_module(plugin)
 
 
 def pytest_exception_interact(node, call, report):
@@ -3033,9 +3015,8 @@ def _shown(left, right):
 class _TeamCity:
     """Reports the run as the TeamCity service messages an IDE's test runner reads.
 
-    Each test file is a suite named by the project file it was transpiled from or
-    copied out of, relative to the project, and each class collected in it a suite
-    inside it, so the tree is the project's rather than the staged tree's. A test
+    Each test file is a suite named by the project file, relative to the project, and
+    each class collected in it a suite inside it, so the tree is the project's. A test
     carries its pytest node id as `metainfo`, which is how it is run again. Every
     `locationHint` is `file://` and an absolute path, with `:` and a 1-based line
     for a class or a test, of the project file.
@@ -3138,7 +3119,7 @@ class _TeamCity:
                 path, line, _ = suite.reportinfo()
                 line = None if line is None else line + 1
                 if isinstance(suite, pytest.Class):
-                    location = self._url(*_by_runner.class_location(suite.obj, os.fspath(path), line))
+                    location = self._url(*_by_runner.project_location(os.fspath(path), line))
                 else:
                     location = self._location(path, line)
             self._message("testSuiteStarted", name=name, locationHint=location)
@@ -3276,9 +3257,10 @@ def _skip_reason(report):
 "###;
 
 /// the distribution that names `_by_pytest` as a pytest plugin. pytest loads the
-/// plugins every distribution on `sys.path` declares, and the tree is at the head
-/// of `sys.path` in the process `by run` starts, and in any python started in it:
-/// the plugin is loaded wherever pytest can import it, and nowhere it cannot.
+/// plugins every distribution `importlib.metadata` finds declares, and the runner's
+/// finder of by's own modules finds this one in the process `by run` starts, and in
+/// any python started in it: the plugin is loaded wherever pytest can import it, and
+/// nowhere it cannot.
 /// `PYTEST_DISABLE_PLUGIN_AUTOLOAD` turns it off with every other plugin, and
 /// `-p _by_pytest` turns it back on
 const BY_PYTEST_DISTRIBUTION_DIR: &str = "_by_pytest-0.dist-info";
@@ -3304,7 +3286,7 @@ from _by_sourcemap import SOURCEMAP
 
 
 class _ByModules(coverage.CoveragePlugin):
-    """The `.by` files transpiled into the tree, as files coverage.py looks for
+    """The `.by` files the run transpiled, as files coverage.py looks for
     under its `source` to report the ones that never ran, as it does a `.py`.
 
     It traces nothing: a `.by` module that runs is compiled under its `.by` path
@@ -3324,12 +3306,11 @@ def coverage_init(reg, options):
     reg.add_file_tracer(_ByModules())
 "#;
 
-/// the runner's record of the project the tree was staged from
+/// the runner's record of the project the program runs out of
 const BY_PROJECT_FILENAME: &str = "_by_project.py";
 
-/// what a program run in place, `by run --in-place`, knows of its project beside what a staged
-/// one does
-struct InPlaceProject<'a> {
+/// what a program `by run` runs knows of its project beside its root
+struct RunProject<'a> {
     /// the directories the checker reads as packages without an initializer, which the runner
     /// imports as packages whose initializer is empty
     packages: &'a BTreeSet<PathBuf>,
@@ -3342,21 +3323,10 @@ struct InPlaceProject<'a> {
     extensions: &'a [CompiledModule],
 }
 
-/// the text of `_by_project.py`: the project's root, the project file each hand-written module in
-/// the tree is a copy of, which the runner runs it as, and for a run in place, which has no tree,
-/// what [`InPlaceProject`] holds
-fn project_module(
-    root: &Path,
-    carried: &BTreeMap<PathBuf, PathBuf>,
-    in_place: Option<&InPlaceProject<'_>>,
-) -> anyhow::Result<String> {
+/// the text of `_by_project.py`: the project's root and what [`RunProject`] holds
+fn project_module(root: &Path, project: &RunProject<'_>) -> anyhow::Result<String> {
     // a json string is a python string literal, escapes included, and so is a json array of
     // strings a list literal
-    let modules: BTreeMap<String, String> = carried
-        .iter()
-        .filter(|(_, source)| source.extension() == Some(OsStr::new("py")))
-        .map(|(staged, source)| (staged.display().to_string(), source.display().to_string()))
-        .collect();
     let paths = |paths: &mut dyn Iterator<Item = &PathBuf>| -> anyhow::Result<String> {
         Ok(serde_json::to_string(
             &paths
@@ -3364,9 +3334,9 @@ fn project_module(
                 .collect::<Vec<_>>(),
         )?)
     };
-    let extensions: BTreeMap<String, [String; 3]> = in_place
-        .into_iter()
-        .flat_map(|project| project.extensions)
+    let extensions: BTreeMap<String, [String; 3]> = project
+        .extensions
+        .iter()
         .map(|module| {
             (
                 module.by_path.display().to_string(),
@@ -3378,27 +3348,21 @@ fn project_module(
             )
         })
         .collect();
-    let optional = |value: Option<String>| -> anyhow::Result<String> {
-        Ok(match value {
-            Some(value) => serde_json::to_string(&value)?,
-            None => "None".to_owned(),
-        })
-    };
+    // `IN_PLACE` is read by no part of `by`, which runs every program in place. a debugger
+    // reading the run directory, bpd, takes a project file that does not say `True` for one of a
+    // program run out of a staged tree, as an older `by` ran them
     Ok(format!(
         "# generated by `by run` — the project this program runs from\n\
          ROOT = {}\n\
-         CARRIED = {}\n\
-         IN_PLACE = {}\n\
+         IN_PLACE = True\n\
          PACKAGES = {}\n\
          ROOTS = {}\n\
          BY = {}\n\
          EXTENSIONS = {}\n",
         serde_json::to_string(&root.display().to_string())?,
-        serde_json::to_string(&modules)?,
-        if in_place.is_some() { "True" } else { "False" },
-        paths(&mut in_place.into_iter().flat_map(|project| project.packages))?,
-        paths(&mut in_place.into_iter().flat_map(|project| project.roots))?,
-        optional(in_place.map(|project| project.by.display().to_string()))?,
+        paths(&mut project.packages.iter())?,
+        paths(&mut project.roots.iter())?,
+        serde_json::to_string(&project.by.display().to_string())?,
         serde_json::to_string(&extensions)?,
     ))
 }
@@ -3416,7 +3380,7 @@ const BY_BOOT_PATH: &str = "boot/_by_boot.py";
 /// runs: a `sitecustomize` the environment has, which this runs in turn, may run this again, as one
 /// that runs what it displaced does
 const BY_SITECUSTOMIZE_SRC: &str =
-    "# generated by `by run --in-place`, see _by_boot.py beside it\nimport _by_boot\n";
+    "# generated by `by run`, see _by_boot.py beside it\nimport _by_boot\n";
 
 /// the line [`BY_BOOT_SRC`] holds for the python the run's modules were transpiled for
 const BOOT_VERSION_PLACEHOLDER: &str = "_MIN_VERSION = ()\n";
@@ -3436,7 +3400,7 @@ fn boot_module(min_version: PythonVersion) -> String {
 /// what a run's `sitecustomize` runs. it is read by every python that has the directory in its
 /// `PYTHONPATH`, which can be one the program was not transpiled for, and older than any `by`
 /// supports, so it is plain ascii and holds nothing a python 3 cannot read
-const BY_BOOT_SRC: &str = r#"# generated by `by run --in-place`. the program starts each python with the directory this is
+const BY_BOOT_SRC: &str = r#"# generated by `by run`. the program starts each python with the directory this is
 # in at the head of its PYTHONPATH, where python's `site` finds the `sitecustomize` beside it
 # first: this gives that python the import support of the run directory above it, so it imports
 # the program's `.by` modules as the program does, then runs the `sitecustomize` the environment
@@ -3496,11 +3460,11 @@ finally:
 /// the line [`BY_RUNNER_SRC`] holds for the runtime's definitions, which [`runner_source`] fills in
 const RUNTIME_LINES_PLACEHOLDER: &str = "_RUNTIME_LINES = {}\n";
 
-/// the line [`BY_RUNNER_SRC`] holds for the files of by's own python in the tree, which
+/// the line [`BY_RUNNER_SRC`] holds for the files of by's own python in the run directory, which
 /// [`runner_source`] fills in
 const MACHINERY_FILES_PLACEHOLDER: &str = "_MACHINERY_FILES = []\n";
 
-/// the line [`BY_RUNNER_SRC`] holds for the distributions of by's own in the tree, which
+/// the line [`BY_RUNNER_SRC`] holds for the distributions of by's own in the run directory, which
 /// [`runner_source`] fills in
 const OWN_DISTRIBUTIONS_PLACEHOLDER: &str = "_OWN_DISTRIBUTIONS = []\n";
 
@@ -3508,8 +3472,8 @@ const OWN_DISTRIBUTIONS_PLACEHOLDER: &str = "_OWN_DISTRIBUTIONS = []\n";
 /// which [`runner_source`] fills in
 const UNPACK_PLACEHOLDER: &str = "# the unpacking of the map's entries\n";
 
-/// the python `by` writes into the tree to run the program, none of which is the program's:
-/// what a traceback and a profile leave out
+/// the python `by` writes into the run directory to run the program, none of which is the
+/// program's: what a traceback and a profile leave out
 const MACHINERY_FILES: [&str; 4] = [
     BY_RUNNER_FILENAME,
     BY_REPL_FILENAME,
@@ -3581,7 +3545,7 @@ const BY_RUNNER_SRC: &str = r#"# generated by `by run` — runs the target modul
 # file's, which is one, before anything here binds a name. the program's `__main__` is given them
 _SCRIPT_NAMES = frozenset(globals())
 
-# every python a program run in place starts imports this as it starts, so a module only some of
+# every python a program starts imports this as it starts, so a module only some of
 # what follows needs is imported where it is needed
 import atexit
 import builtins
@@ -3596,7 +3560,7 @@ import types
 import warnings
 from importlib import _bootstrap_external
 
-from _by_project import BY, CARRIED, EXTENSIONS, IN_PLACE, PACKAGES, ROOT, ROOTS
+from _by_project import BY, EXTENSIONS, PACKAGES, ROOT, ROOTS
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
 # index the sourcemap by realpath so symlinked temp dirs (e.g. /tmp on macOS)
@@ -3629,7 +3593,7 @@ _RUNTIME_LINES = {}
 # own name for code it holds rather than reads
 _RUNTIME_FILE = "<by runtime>"
 # while the program is profiled, each code object `_relined` gave no `.by` line, by its id,
-# with the staged module and the line of it it was compiled from
+# with the transpile and the line of it it was compiled from
 _TRANSPILER_WRITTEN = None
 # the profiler measuring the program, once the program's first line has run
 _PROFILER = None
@@ -3638,37 +3602,31 @@ _PROFILER = None
 _RUNNER = os.path.realpath(__file__)
 # the start of the name `by repl` compiles an input under, `<by-input-3>`
 _SESSION_INPUT = "<by-input-"
-# the tree the project was staged into, which this file is at the top of
-_TREE = os.path.dirname(_RUNNER)
-# the names of the files of by's own python at the top of the tree, this one among them.
+# the run's directory in the run cache, which this file is at the top of
+_RUN_DIR = os.path.dirname(_RUNNER)
+# the names of the files of by's own python at the top of the run directory, this one among them.
 # `by run` fills it in
 _MACHINERY_FILES = []
 # those files, whose frames run the program and are never its own: a traceback and a profile
 # leave them out
-_MACHINERY = {os.path.realpath(os.path.join(_TREE, name)) for name in _MACHINERY_FILES}
-# by's own modules at the top of the tree, by the names the runtime's users, a plugin and the
-# runner import them as. `_ByFinder` finds them whatever `sys.path` holds: a file run by its
-# path has its own directory at the head of it, as python gives a script, not the tree
+_MACHINERY = {os.path.realpath(os.path.join(_RUN_DIR, name)) for name in _MACHINERY_FILES}
+# by's own modules at the top of the run directory, by the names the runtime's users, a plugin
+# and the runner import them as. `_ByFinder` finds them whatever `sys.path` holds, which never
+# holds the run directory
 _OWN_MODULES = {
     os.path.splitext(os.path.basename(path))[0]: path
     for path in map(os.path.realpath, BY_CODE)
-    if os.path.dirname(path) == _TREE
+    if os.path.dirname(path) == _RUN_DIR
 }
-# the directories of the distributions of by's own at the top of the tree, which `_ByFinder`
-# finds likewise. `by run` fills it in
+# the directories of the distributions of by's own at the top of the run directory, which
+# `_ByFinder` finds likewise. `by run` fills it in
 _OWN_DISTRIBUTIONS = []
-# the hand-written `.py` files carried over into the tree, each with the project
-# file it is a copy of
-_CARRIED = {
-    os.path.realpath(os.path.join(_TREE, staged)): source for staged, source in CARRIED.items()
-}
 # the project's root, as the frames of its hand-written modules name it
 _ROOT = os.path.realpath(ROOT)
-# a program run in place, `by run --in-place`, runs out of the project's own directories rather
-# than a tree. the directories the checker reads as packages without an initializer
+# the directories the checker reads as packages without an initializer
 _BY_PACKAGES = frozenset(map(os.path.realpath, PACKAGES))
-# each `.by` module of a program run in place `by run --compiled` built an extension of, with the
-# name it was built for, the extension and the digest of the `.by` it was built from
+# each `.by` module `by run --compiled` built an extension of, with the name it was built for,
+# the extension and the digest of the `.by` it was built from
 _BY_EXTENSIONS = {os.path.realpath(by_path): built for by_path, built in EXTENSIONS.items()}
 
 # entries a check has found no longer the files they were transpiled from. a `.by` can be
@@ -3749,10 +3707,9 @@ def _still_current(key, by_path, checked):
 
 
 def _is_project_file(filename):
-    # a hand-written `.py` of the project: one run in place, or a staged copy compiled under the
-    # project file's path. none of by's own files is one, and neither is code python names by
-    # no path, `<frozen importlib._bootstrap>`, which a relative path would read as a file in the
-    # working directory
+    # a hand-written `.py` of the project. none of by's own files is one, and neither is code
+    # python names by no path, `<frozen importlib._bootstrap>`, which a relative path would read
+    # as a file in the working directory
     if not os.path.isabs(filename):
         return False
     real = os.path.realpath(filename)
@@ -3778,7 +3735,7 @@ def _rewrite(frames, checked):
     # by's own frames are never the program's, whether or not one of the program's was told
     # apart above, as a hand-written `.py` run as `__main__` is not: above the program's frames
     # they are what started it, and below, what it called without knowing it, the loader the
-    # runner puts on every staged module and the standard input `by repl` reads its lines through
+    # runner puts on each `.by` module and the standard input `by repl` reads its lines through
     frames = [f for f in frames if os.path.realpath(f.filename) not in _MACHINERY]
     out = []
     for f in frames:
@@ -3853,9 +3810,9 @@ def _program_stack(stack, evalue, checked):
 
 
 def format_exception(etype, evalue, tb):
-    """The traceback python prints for an exception, with every frame of a staged
-    module at the line of the project file it stands for, and none of the frames
-    that ran before the program's first.
+    """The traceback python prints for an exception, with every frame of a module's
+    transpile at the line of the `.by` it stands for, and none of the frames that
+    ran before the program's first.
 
     It is python's own `traceback.TracebackException`, so what python prints around
     the frames is printed here too: the exceptions chained to this one, its cause or
@@ -3882,8 +3839,8 @@ def format_exception(etype, evalue, tb):
 
 def runs_transpiled_code(tb):
     """Whether a frame of `tb` runs a transpiled module's code: at the lines of its
-    `.by`, as `_by_code` compiled it, or at those of the generated python, as a loader
-    `reline_module` had yet to reach compiled it."""
+    `.by`, as `_by_code` compiled it, or at those of the generated python, as the
+    transpile of a `.by` saved since runs."""
     while tb is not None:
         filename = os.path.realpath(tb.tb_frame.f_code.co_filename)
         if filename in _BY_MAP or filename in _BY_SOURCES:
@@ -3906,37 +3863,6 @@ def _excepthook(etype, evalue, tb):
     finally:
         if profiler is not None:
             profiler.enable()
-
-
-def _project_file_of(origin):
-    # the project file a staged module stands for: the .by a staged .py was
-    # transpiled from, or the hand-written .py it is a copy of. None for anything
-    # else, such as a module from site-packages
-    if not origin:
-        return None
-    real = os.path.realpath(origin)
-    entry = _BY_MAP.get(real)
-    return _CARRIED.get(real) if entry is None else entry[1][0]
-
-
-def _project_code(origin, compile_source):
-    """The staged module at `origin` compiled by `compile_source` as the project file
-    it stands for, or `None` when it stands for none, which leaves it to be compiled
-    where it is.
-
-    A hand-written `.py` is a copy, so it is compiled from its text under the
-    project file's path: what python derives from the code object — a traceback,
-    `inspect`, what coverage.py measures — names the file the author wrote, as it
-    does for a `.by`."""
-    code = _by_code(origin, compile_source)
-    if code is not None:
-        return code
-    project_file = _CARRIED.get(os.path.realpath(origin)) if origin else None
-    if project_file is None:
-        return None
-    with open(origin, "rb") as handle:
-        source = handle.read()
-    return compile_source(source, project_file)
 
 
 def _varint(out, value):
@@ -4030,8 +3956,6 @@ def _relined_one(code, filename, by_line, width, by_span):
     # own does, rather than at line 0 when the transpiler wrote that line — an import
     # it needed — on its own. a profile names the module by it, `main.by:1(<module>)`
     first = 1 if code.co_name == "<module>" else by_line(code.co_firstlineno)
-    if code.co_name == "<module>":
-        _RELINED_WHOLE.add(filename)
     bytecode, consts = _class_first_line(code, consts, by_line)
     table = bytearray()
     if sys.version_info >= (3, 11):
@@ -4122,7 +4046,7 @@ def _relined_one(code, filename, by_line, width, by_span):
 
 
 def _by_lines(origin, compiling=False):
-    """The `.by` the staged `.py` at `origin` was transpiled from, as `_relined` takes
+    """The `.by` the transpile at `origin` was transpiled from, as `_relined` takes
     it: its path, the `.by` line of each line of the `.py` (0 for one the transpiler
     wrote on its own), the width of each `.by` line, and the `.by` location of a span of
     the `.py` whose text is the author's (see `_by_span`).
@@ -4169,7 +4093,7 @@ def _by_lines(origin, compiling=False):
 
 def _by_span(columns, generated_widths, width, line, end_line, column, end_column):
     """The `.by` location, 1-based lines and byte columns as python's own, of the span of a
-    staged `.py` from `column` of `line` to `end_column` of `end_line`, when its text is
+    transpile from `column` of `line` to `end_column` of `end_line`, when its text is
     the author's: every byte of it copied from the `.by` or a qualifier the transpiler
     wrote in front of a name (`COLUMNS` says which), and what is copied one run of the
     `.by`. `None` for any other span, which the transpiler wrote."""
@@ -4216,9 +4140,8 @@ def _by_span(columns, generated_widths, width, line, end_line, column, end_colum
 
 
 def project_location(path, line):
-    """The project file a location in the tree stands for and the line of it, 1-based:
-    a staged `.py` moves to the line of its `.by`, and a copy of a hand-written `.py`
-    to the same line of the original. A location in no staged module is its own.
+    """The project file a location stands for and the line of it, 1-based: a module's
+    transpile moves to the line of its `.by`. A location in no transpile is its own.
 
     `line` is `None`, and so is the answer's, for the file as a whole, and for a line
     the transpiler wrote on its own."""
@@ -4226,89 +4149,7 @@ def project_location(path, line):
     if lines is not None:
         by_path, by_line, _, _ = lines
         return by_path, (by_line(line) or None) if line is not None else None
-    carried = _CARRIED.get(os.path.realpath(path))
-    return (path if carried is None else carried), line
-
-
-def class_location(cls, path, line):
-    """`project_location` for the line python reports the class `cls` at. From 3.13 that is its
-    `__firstlineno__`, which relining a whole module has already moved to the `.by`, so moving
-    it again would read a `.by` line as a line of the staged `.py`. A module another loader
-    compiled ran its top level as python wrote it, see `reline_module`, and keeps the number."""
-    lines = _by_lines(path)
-    if (
-        lines is not None
-        and line is not None
-        and sys.version_info >= (3, 13)
-        and "__firstlineno__" in vars(cls)
-        and lines[0] in _RELINED_WHOLE
-    ):
-        return lines[0], line
-    return project_location(path, line)
-
-
-def reline_module(module):
-    """Every function a staged module compiled by another loader defines, moved to the
-    `.by` the module was transpiled from, as `_by_code` compiles the modules no other
-    loader stands behind. The other loader is an import hook that compiles a module itself
-    and that `compile_like` was not told how to compile like.
-
-    Only the code a test runs is reached: the module's functions, the methods of the
-    classes it defines, and what a decorator wraps, each with the functions nested in it.
-    The module's top level ran as it was imported, so an error raised while importing it
-    still names the staged `.py`.
-    """
-    if id(module) in _RELINED_MODULES:
-        return
-    _RELINED_MODULES.add(id(module))
-    mappings = {}
-    seen = set()
-
-    def mapping(origin):
-        if origin not in mappings:
-            mappings[origin] = _by_lines(origin, compiling=True)
-        return mappings[origin]
-
-    def visit(value):
-        if id(value) in seen:
-            return
-        seen.add(id(value))
-        if isinstance(value, types.FunctionType):
-            lines = mapping(value.__code__.co_filename)
-            if lines is not None:
-                value.__code__ = _relined(value.__code__, *lines)
-        elif isinstance(value, type):
-            # a class another module defines is that module's to reline
-            if value.__module__ == module.__name__:
-                for member in vars(value).values():
-                    visit(member)
-            return
-        elif isinstance(value, (staticmethod, classmethod)):
-            visit(value.__func__)
-        elif isinstance(value, property):
-            for accessor in (value.fget, value.fset, value.fdel):
-                if accessor is not None:
-                    visit(accessor)
-        # what `functools.wraps` wraps — a pytest fixture's function among them. read from
-        # the object's own `__dict__` with `object.__getattribute__`, so no `__getattr__` or
-        # `__getattribute__` of the program's runs
-        try:
-            namespace = object.__getattribute__(value, "__dict__")
-        except AttributeError:
-            return
-        if type(namespace) is dict and namespace.get("__wrapped__") is not None:
-            visit(namespace["__wrapped__"])
-
-    for value in list(vars(module).values()):
-        visit(value)
-
-
-# the `.by` files whose module code was relined, top level and class bodies included
-_RELINED_WHOLE = set()
-
-# the modules `reline_module` has seen, by `id`: a module stays in `sys.modules`, so
-# its `id` names no other module while the run lasts
-_RELINED_MODULES = set()
+    return path, line
 
 
 def _compiled(source, filename):
@@ -4317,7 +4158,7 @@ def _compiled(source, filename):
 
 
 def _by_code(origin, compile_source):
-    """The staged `.py` at `origin` compiled by `compile_source` — `_compiled`, or as
+    """The transpile at `origin` compiled by `compile_source` — `_compiled`, or as
     the loader `compile_like` names compiles it — and moved to the `.by` it was
     transpiled from.
 
@@ -4374,154 +4215,26 @@ def _by_code(origin, compile_source):
     return _relined(code, by_path, by_line, width, by_span)
 
 
-class _ByLoader:
-    """Wraps a staged module's loader to name its project file as `__file__`.
-
-    The program is run out of a directory of transpiled copies, so every path
-    python derives from a module's origin — `__file__`, and anything a tool walks
-    up from it to find — names a temporary file in a directory that is deleted
-    when the run ends. The file the module was written as, a `.by` or a
-    hand-written `.py`, is the answer to every question those paths are asked, so
-    it is what the module reports.
-
-    This is the loader of a module some other loader stands behind that
-    `compile_like` was not told how to compile like: an import hook that compiles
-    the module itself. It is left to that loader, and only its `__file__` moves; its
-    frames are rewritten to `.by` lines when they reach the excepthook, and pytest's
-    plugin, `_by_pytest`, moves its functions to the `.by` with `reline_module`
-    before a test runs. A module python's own loader would compile gets
-    `_BySourceLoader`, and one a loader `compile_like` names would, `_ByCompiledLike`.
-
-    `__file__` is set as the module is created, and `exec_module` is not wrapped:
-    the inner loader's own is the one python calls. A wrapper's frame between
-    python's import machinery and the module's code is what kept python from
-    removing that machinery's frames from a traceback raised while importing — a
-    module that failed as it was imported showed `<frozen importlib._bootstrap>`
-    three times and this file once, above the line that failed. The cost is a
-    reload, which sets `__file__` back to the staged path and is not seen here.
-    """
-
-    def __init__(self, inner, by_path):
-        self._by_inner = inner
-        self._by_path = by_path
-
-    def create_module(self, spec):
-        # python sets `__file__` on the module only when it has none
-        module = self._by_inner.create_module(spec)
-        if module is None:
-            module = types.ModuleType(spec.name)
-        module.__file__ = self._by_path
-        return module
-
-    def __getattr__(self, name):
-        return getattr(self._by_inner, name)
-
-
-class _BySourceLoader(importlib.machinery.SourceFileLoader):
-    """The loader of a staged module python's own loader would load.
-
-    It compiles the module with `_project_code`, under its project file's path —
-    and a `.by`'s lines — and names that file as `__file__`, like `_ByLoader`. It
-    is python's own source
-    loader rather than a wrapper around one, so that executing the module is
-    python's own `exec_module`, whose frames python removes from a traceback raised
-    while importing: what a failed import shows is the line that imported and the
-    line that failed, as it is for a program python runs itself.
-    """
-
-    def __init__(self, fullname, path, by_path):
-        super().__init__(fullname, path)
-        self._by_path = by_path
-
-    def get_code(self, fullname):
-        # python's `exec_module` asks for the code of the module it is about to
-        # run, which is in `sys.modules` by then — on an import and on a reload,
-        # which sets `__file__` back to the staged path just before
-        module = sys.modules.get(fullname)
-        if module is not None and getattr(module, "__loader__", None) is self:
-            module.__file__ = self._by_path
-        code = _project_code(self.get_filename(fullname), _compiled)
-        if code is not None:
-            return code
-        return super().get_code(fullname)
-
-
-class _ByCompiledLike(importlib.machinery.SourceFileLoader):
-    """The loader of a staged module a loader `compile_like` names would load, which
-    compiles the module itself — pytest's assertion rewriter.
-
-    It compiles the module with `_project_code` as that loader compiles it, so every
-    code object of a `.by` — the module's top level, a class body, a comprehension, a
-    lambda, as much as a function — is the `.by`'s, at its lines, from the moment it
-    is compiled: a debugger stops at a breakpoint on any line of it, and python
-    reports any frame of it at its `.by` line, as for a module `_BySourceLoader`
-    loads. Its `__file__` is left the staged path the other loader would have given
-    it: pytest checks that a test module it imported is the file it collected, and
-    the staged `.py` is that file.
-    """
-
-    def __init__(self, fullname, path, compile_source):
-        super().__init__(fullname, path)
-        self._by_compile_source = compile_source
-
-    def get_code(self, fullname):
-        path = self.get_filename(fullname)
-        code = _project_code(path, self._by_compile_source)
-        if code is not None:
-            return code
-        # a `.by` saved over since it was transpiled: compiled where it is, still as
-        # the other loader would compile it
-        return self._by_compile_source(self.get_data(path), path)
-
-
 class _ByFinder:
-    """Puts a loader of its own on every staged module, whoever ends up finding it, and finds
-    by's own modules and distributions wherever `sys.path` points."""
+    """Finds by's own modules and distributions wherever `sys.path` points."""
 
     def find_spec(self, fullname, path=None, target=None):
         own = _OWN_MODULES.get(fullname)
         if own is not None:
             return importlib.util.spec_from_file_location(fullname, own)
-        if IN_PLACE:
-            # a program run in place has no staged module for a loader of its own to go on
-            return None
-        for finder in sys.meta_path:
-            if finder is self:
-                continue
-            find = getattr(finder, "find_spec", None)
-            if find is None:
-                continue
-            spec = find(fullname, path, target)
-            if spec is None:
-                continue
-            by_path = _project_file_of(getattr(spec, "origin", None))
-            compiler = _COMPILERS.get(type(spec.loader))
-            if by_path is not None and type(spec.loader) is importlib.machinery.SourceFileLoader:
-                spec.loader = _BySourceLoader(spec.loader.name, spec.loader.path, by_path)
-            elif by_path is not None and compiler is not None:
-                compile_source, _ = compiler
-                loader = spec.loader
-                spec.loader = _ByCompiledLike(
-                    spec.name,
-                    spec.origin,
-                    lambda source, filename: compile_source(loader, source, filename),
-                )
-            elif by_path is not None and spec.loader is not None:
-                spec.loader = _ByLoader(spec.loader, by_path)
-            return spec
         return None
 
     def find_distributions(self, context=None):
         """The distributions of by's own that `context` asks for, on a path that does not
-        hold the tree, where python's own finder does not see them: the one that names
-        `_by_pytest` as a pytest plugin, for a program run by its path that runs pytest."""
+        hold the run directory, where python's own finder does not see them: the one that
+        names `_by_pytest` as a pytest plugin, for a program that runs pytest."""
         import importlib.metadata
         import pathlib
         import re
 
         if context is None:
             context = importlib.metadata.DistributionFinder.Context()
-        if _TREE in map(os.path.realpath, context.path):
+        if _RUN_DIR in map(os.path.realpath, context.path):
             return
         wanted = context.name
 
@@ -4529,41 +4242,33 @@ class _ByFinder:
             return re.sub(r"[-_.]+", "-", name).lower()
 
         for directory in _OWN_DISTRIBUTIONS:
-            distribution = importlib.metadata.PathDistribution(pathlib.Path(_TREE, directory))
+            distribution = importlib.metadata.PathDistribution(pathlib.Path(_RUN_DIR, directory))
             if wanted is None or normalized(distribution.name) == normalized(wanted):
                 yield distribution
 
 
 # the types of loader that compile a module themselves, each with how it compiles one and
-# whether it would compile a `.by` module of a program run in place, from `compile_like`
+# whether it would compile a `.by` module, from `compile_like`
 _COMPILERS = {}
 
 
-def compile_like(loader_type, compile_source, compiles=None):
-    """Load each staged module a loader of `loader_type` would load with
-    `_ByCompiledLike`, compiled as `compile_source(loader, source, filename)` answers
-    — the code object a loader of that type would execute — and then moved to the
-    `.by`.
+def compile_like(loader_type, compile_source, compiles):
+    """Compile a `.by` module as a loader of `loader_type` would compile it, as
+    `compile_source(loader, source, filename)` answers — the code object a loader of
+    that type would execute — and then moved to the `.by`.
 
-    Such a loader is an import hook that puts itself at the head of `sys.meta_path`,
-    as pytest's assertion rewriter does before it loads the plugin that calls this,
-    and a finder there answers ahead of `_ByFinder`. So `_ByFinder` is put back at
-    the head, where it asks every other finder in turn and sees what they answer.
-
-    A program run in place has no staged module for such a hook to find: a `.by` is found by
-    `_ByDirectoryFinder` alone. So `_ByModuleLoader` asks each finder of `loader_type` in
-    `sys.meta_path` whether it would compile the module, `compiles(finder, fullname, by_path)`,
-    and compiles it as `compile_source` answers for the first that would.
+    Such a loader is an import hook that puts itself in `sys.meta_path`, as pytest's
+    assertion rewriter does before it loads the plugin that calls this, and finds no `.by`:
+    a `.by` is found by `_ByDirectoryFinder` alone. So `_ByModuleLoader` asks each finder of
+    `loader_type` in `sys.meta_path` whether it would compile the module,
+    `compiles(finder, fullname, by_path)`, and compiles it as `compile_source` answers for the
+    first that would.
     """
     _COMPILERS[loader_type] = (compile_source, compiles)
-    ours = [finder for finder in sys.meta_path if isinstance(finder, _ByFinder)]
-    sys.meta_path[:] = ours + [
-        finder for finder in sys.meta_path if not isinstance(finder, _ByFinder)
-    ]
 
 
 class _ByModuleLoader(_bootstrap_external.FileLoader, _bootstrap_external.SourceLoader):
-    """The loader of a `.by` module of a program run in place.
+    """The loader of a `.by` module of the program.
 
     Its `path`, which python names the module's `__file__` and its spec's origin after, is the
     `.by` in the project, so what python finds beside it is the project's. Its code is the
@@ -4592,7 +4297,7 @@ class _ByModuleLoader(_bootstrap_external.FileLoader, _bootstrap_external.Source
 
 
 def _in_place_compiler(fullname, by_path):
-    """How the `.by` module `fullname` at `by_path` of a program run in place is compiled: as the
+    """How the `.by` module `fullname` at `by_path` of the program is compiled: as the
     first import hook in `sys.meta_path` that `compile_like` was told of compiles it, when one
     would, and otherwise as python's own loader compiles a module."""
     for finder in sys.meta_path:
@@ -4603,12 +4308,12 @@ def _in_place_compiler(fullname, by_path):
 
 
 def is_by_module(path):
-    """Whether `path` is a `.by` module of the program run in place."""
+    """Whether `path` is a `.by` module of the program."""
     return os.path.realpath(path) in _BY_SOURCES
 
 
 def is_package_in_place(path):
-    """Whether the program run in place imports the directory at `path` as a package of its own:
+    """Whether the program imports the directory at `path` as a package of its own:
     one with an `__init__.by`, or a directory the checker reads as a package without an
     initializer. A directory with an initializer of python's own is python's to answer for."""
     real = os.path.realpath(path)
@@ -4851,12 +4556,12 @@ def _install_in_place(search_path):
     with an environment that leaves `PYTHONPATH` out, gets what python gives it of `PYTHONPATH`:
     `-S` keeps the module roots, and the others nothing."""
     # the directory holding this file, which python put first, holds none of the program's
-    if sys.path and os.path.realpath(sys.path[0] or os.getcwd()) == _TREE:
+    if sys.path and os.path.realpath(sys.path[0] or os.getcwd()) == _RUN_DIR:
         sys.path_importer_cache.pop(sys.path.pop(0), None)
     sys.path[0:0] = search_path
     inherited = os.environ.get("PYTHONPATH")
     os.environ["PYTHONPATH"] = os.pathsep.join(
-        [os.path.join(_TREE, "boot"), *ROOTS, *([inherited] if inherited else [])]
+        [os.path.join(_RUN_DIR, "boot"), *ROOTS, *([inherited] if inherited else [])]
     )
     _install_finders()
 
@@ -4910,7 +4615,7 @@ def _retranspiled(by_path, key):
 
     try:
         result = subprocess.run(
-            [BY, "retranspile", _TREE, by_path],
+            [BY, "retranspile", _RUN_DIR, by_path],
             stdin=subprocess.DEVNULL,
             capture_output=True,
         )
@@ -4994,17 +4699,15 @@ def _run_as_main(module, profiler=None):
     """Run `module` as `__main__`, with `.by` paths for `__file__` and `argv[0]`,
     measured by `profiler` from its first line when there is one.
 
-    `runpy.run_module` fetches the entry module's code straight from its loader
-    rather than executing it through one, so the loader wrapper that fixes every
-    imported module never sees this one. Its few lines are spelled out here
-    instead, which is also the only place `sys.argv[0]` can be set: `alter_sys`
-    would otherwise overwrite it with the staged path on the way in.
+    `runpy.run_module` would run it too, but sets `sys.argv[0]` itself, on the way in.
+    Its few lines are spelled out here instead, which is the only place `sys.argv[0]`
+    can be the `.by`.
     """
     module, spec = _entry_spec(module)
     code = spec.loader.get_code(module)
     if code is None:
         raise ImportError("module " + repr(module) + " has no code to run", name=module)
-    by_path = _project_file_of(spec.origin) or spec.origin
+    by_path = spec.origin
     sys.argv[0] = by_path
     main_module = _script_main(_SCRIPT_NAMES)
     main_module.__file__ = by_path
@@ -5037,31 +4740,12 @@ def _script_module(loader, file, argv0):
     return main_module
 
 
-def _run_script(staged, file, argv0, profiler=None):
-    """Run the staged file at `staged` as python runs a script: as `__main__` in no package,
-    with its own directory at the head of `sys.path` where python put the runner's, `file`, the
-    path to it in the project as it was typed, made absolute, for `__file__`, and `argv0` for
-    `argv[0]`, measured by `profiler` from its first line when there is one."""
-    sys.path[0] = os.path.dirname(staged)
-    loader = _BySourceLoader("__main__", staged, file)
-    main_module = _script_module(loader, file, argv0)
-    if os.path.realpath(staged) in _CARRIED:
-        # a copy of a hand-written file is compiled under the path python would compile it
-        # under, which is `__file__`, the path as it was typed rather than the file it reaches
-        with open(staged, "rb") as handle:
-            code = _compiled(handle.read(), file)
-    else:
-        code = loader.get_code("__main__")
-    if profiler is not None:
-        _measure(profiler)
-    exec(code, main_module.__dict__)
-
-
-def _run_script_in_place(origin, file, argv0, profiler=None):
-    """Run the project's file at `origin` as python runs a script, in place: `_run_script`, with
-    the file's own directory at the head of `sys.path` already. a `.by` is its transpile,
-    compiled at its lines, and a `.py` its own text, compiled under `file`, as python compiles a
-    script."""
+def _run_script(origin, file, argv0, profiler=None):
+    """Run the project's file at `origin` as python runs a script: as `__main__` in no package,
+    with its own directory at the head of `sys.path` already, `file`, the path to it as it was
+    typed, made absolute, for `__file__`, and `argv0` for `argv[0]`, measured by `profiler` from
+    its first line when there is one. a `.by` is its transpile, compiled at its lines, and a
+    `.py` its own text, compiled under `file`, as python compiles a script."""
     key = _BY_SOURCES.get(os.path.realpath(origin))
     if key is None:
         loader = importlib.machinery.SourceFileLoader("__main__", file)
@@ -5073,7 +4757,7 @@ def _run_script_in_place(origin, file, argv0, profiler=None):
         main_module = _script_module(loader, file, argv0)
         code = loader.get_code("__main__")
     if profiler is not None:
-        profiler.enable()
+        _measure(profiler)
     exec(code, main_module.__dict__)
 
 
@@ -5081,8 +4765,6 @@ def _start_coverage(report):
     """Measure the program with coverage.py, and write what ran to `report` once the
     program has ended: after its other threads and its own `atexit` handlers, which
     python runs before the ones registered ahead of them."""
-    import pathlib
-
     try:
         import coverage
         from coverage.exceptions import CoverageWarning
@@ -5094,39 +4776,23 @@ def _start_coverage(report):
             f"`{sys.executable} -m pip install coverage`\n"
         )
         sys.exit(2)
-    # the project's coverage configuration names the project's files, which is what
-    # every module runs as, so it is read, and its relative paths resolved, where
-    # the project is. a program run in the tree (`--in-build`) is in the project's
-    # directory that the tree's directory is a copy of
-    here = os.getcwd()
-    try:
-        within = pathlib.PurePath(os.path.realpath(here)).relative_to(_TREE)
-    except ValueError:
-        # outside the tree, on another drive than it among them, which `os.path.relpath`
-        # raises for
-        project_dir = here
-    else:
-        project_dir = os.path.join(ROOT, within)
-    os.chdir(project_dir)
-    try:
-        # no data file: what was measured is read back below, and a `.coverage` left
-        # in the directory the program ran in would be a second, unmapped report of it
-        measurement = coverage.Coverage(data_file=None)
-        measurement.set_option(
-            "run:plugins", [*measurement.get_option("run:plugins"), "_by_coverage_plugin"]
+    # the project's coverage configuration names the project's files, which is what every
+    # module runs as, and is read, and its relative paths resolved, in the directory the program
+    # runs in, as coverage.py reads it. no data file: what was measured is read back below, and a
+    # `.coverage` left in the directory the program ran in would be a second, unmapped report of it
+    measurement = coverage.Coverage(data_file=None)
+    measurement.set_option(
+        "run:plugins", [*measurement.get_option("run:plugins"), "_by_coverage_plugin"]
+    )
+    with warnings.catch_warnings():
+        # a core that runs no plugin's tracer says so, and the plugin traces nothing: it only
+        # lists the `.by` files, which coverage.py asks it for whatever the core
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Plugin file tracers \(_by_coverage_plugin\._ByModules\) aren't supported",
+            category=CoverageWarning,
         )
-        with warnings.catch_warnings():
-            # a core that runs no plugin's tracer says so, and the plugin traces
-            # nothing: it only lists the `.by` files, which coverage.py asks it for
-            # whatever the core
-            warnings.filterwarnings(
-                "ignore",
-                message=r"Plugin file tracers \(_by_coverage_plugin\._ByModules\) aren't supported",
-                category=CoverageWarning,
-            )
-            measurement.start()
-    finally:
-        os.chdir(here)
+        measurement.start()
     atexit.register(_write_coverage, measurement, report)
 
 
@@ -5161,15 +4827,15 @@ def _write_coverage(measurement, report):
     """What ran, with every line of a transpiled module moved to its `.by` line.
 
     coverage.py records a module by the filename and lines of its code objects. one
-    `_by_code` compiled is already the `.by` with its lines, and one another loader
-    compiled — an import hook `compile_like` was not told of — is the staged `.py`
-    with its own.
+    `_by_code` compiled is already the `.by` with its lines, and one compiled at the
+    lines of its python — the transpile of a `.by` saved since, which `by` could not
+    transpile again — is its transpile with its own.
     either way the statements are the generated python's, so each module's lines are
     put back on its `.py`, analysed there, and only then moved through the sourcemap
     to the `.by`. a `.by` line is covered when any statement written for it ran.
 
-    every other file is reported as coverage.py measured it, staged copies included:
-    `by run` puts those back where they came from once the run ends.
+    every other file is reported as coverage.py measured it, and `by run` leaves out
+    what is by's own once the run ends.
     """
     import json
 
@@ -5272,7 +4938,7 @@ def _apportioned(count, shares):
 
 def _without_machinery(stats, machinery):
     """`stats`, a `pstats` table, without the functions `machinery` names: by's own, which
-    the program called without knowing it — the loader the runner puts on every staged
+    the program called without knowing it — the loader the runner puts on each `.by`
     module, and pytest's plugin.
 
     A function taken out is folded into the functions that called it: its own time is
@@ -5352,14 +5018,14 @@ def _without_machinery(stats, machinery):
 
 def _write_profile(profiler, snapshot):
     """What `profiler` measured, as the `pstats` file `cProfile` writes, with every
-    function of a staged module named by the project file and line it was written at.
+    function of a transpiled module named by the `.by` and line it was written at.
 
     A function is the file, first line and name of its code object. One `_by_code`
-    compiled is the `.by` already; one another loader compiled — an import hook
-    `compile_like` was not told of — is the staged `.py`, at the generated python's
-    lines, and moves to its `.by` here, as a staged copy of a hand-written `.py` moves
-    to the project file. The two can then name one function, and are added up as one.
-    A line the transpiler wrote on its own has no `.by` line, and is line 0.
+    compiled is the `.by` already; one compiled at the lines of its python — the
+    transpile of a `.by` saved since, which `by` could not transpile again — is its
+    transpile, at the generated python's lines, and moves to its `.by` here. The two can
+    then name one function, and are added up as one. A line the transpiler wrote on its
+    own has no `.by` line, and is line 0.
 
     The runtime's own code is the exception: a helper the transpiler wrote into a
     module, and one in a copy of the runtime written beside a package's modules, are
@@ -5379,14 +5045,14 @@ def _write_profile(profiler, snapshot):
             filename, line, name = code.co_filename, code.co_firstlineno, code.co_name
             written = _TRANSPILER_WRITTEN.get(id(code))
             if written is not None and written[0] is code:
-                # moved to the `.by`, where it has no line: the staged module's line says
-                # what it is
+                # moved to the `.by`, where it has no line: the transpile's line says what
+                # it is
                 _, filename, line = written
             runtime_line = _runtime_line(filename, line, name, parsed)
             real = os.path.realpath(filename)
             if runtime_line is not None:
                 located[id(code)] = (_RUNTIME_FILE, runtime_line, name)
-            elif real in _BY_MAP or real in _CARRIED:
+            elif real in _BY_MAP:
                 path, line = project_location(filename, line)
                 located[id(code)] = (path, line or 0, name)
             else:
@@ -5430,20 +5096,18 @@ def _write_profile(profiler, snapshot):
 
 def _runtime_line(path, line, name, parsed):
     """The line of `_by_runtime.py`, as `by` writes it, that the code named `name` starting
-    at `line` of the staged file at `path` is, when it is the runtime's: in a copy of the
-    runtime written beside a package's modules, or in one of the runtime's definitions the
-    transpiler wrote into a module. `None` for any other code. `parsed` keeps each module's
-    top-level statements once read."""
+    at `line` of the file at `path` is, when it is the runtime's: in the run directory's copy
+    of the runtime, or in one of the runtime's definitions the transpiler wrote into a module.
+    `None` for any other code. `parsed` keeps each module's top-level statements once read."""
     import ast
     import pathlib
 
     real = os.path.realpath(path)
     # `is_relative_to` rather than `os.path.commonpath`, which raises for a path on another
-    # drive than the tree's
+    # drive than the run directory's
     if os.path.basename(real) == "_by_runtime.py" and pathlib.PurePath(real).is_relative_to(
-        _TREE
+        _RUN_DIR
     ):
-        # no project file can take this name in the tree, which the staging refuses
         return line
     entry = _BY_MAP.get(real)
     # a module's own code starts at its first line, which can be a definition of the
@@ -5497,8 +5161,8 @@ def _runtime_line(path, line, name, parsed):
     return None
 
 def main():
-    # the plugins `by run` puts in the tree reach this module by name; it is running
-    # as `__main__`, which the program's own module takes over below
+    # the plugins `by run` puts beside this module reach it by name; it is running as
+    # `__main__`, which the program's own module takes over below
     sys.modules["_by_runner"] = sys.modules[__name__]
     sys.excepthook = _excepthook
     sys.meta_path.insert(0, _ByFinder())
@@ -5507,7 +5171,7 @@ def main():
     # its path in the module's place, with its `__file__` and `argv[0]` after it, and the
     # program's arguments after those
     written = {}
-    # in place, each of the project's directories at the head of `sys.path`, in order
+    # each of the project's directories at the head of `sys.path`, in order
     search_path = []
     while sys.argv[1] in ("--coverage", "--profile", "--path"):
         if sys.argv[1] == "--path":
@@ -5515,8 +5179,7 @@ def main():
         else:
             written[sys.argv[1]] = sys.argv[2]
         del sys.argv[1:3]
-    if IN_PLACE:
-        _install_in_place(search_path)
+    _install_in_place(search_path)
     script = None
     if sys.argv[1] == "--script":
         script, script_file, script_argv0 = sys.argv[2:5]
@@ -5536,10 +5199,8 @@ def main():
     # it here had it see a `SystemExit` the runner raised in a frame of its own
     if script is None:
         _run_as_main(module, profiler)
-    elif IN_PLACE:
-        _run_script_in_place(script, script_file, script_argv0, profiler)
     else:
-        _run_script(os.path.join(_TREE, script), script_file, script_argv0, profiler)
+        _run_script(script, script_file, script_argv0, profiler)
 
 
 if __name__ == "__main__":
