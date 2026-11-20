@@ -556,6 +556,15 @@ pytest's own rules about the `.py` a build writes for each, at its path with `.p
     `resolve_package_path` with its own rule, under which a directory the program
     imports as a package (`is_package_in_place`) is one too, as the build's
     `__init__.py` makes it one
+- under `--import-mode=importlib` pytest imports a module itself, and each package
+    holding it first: by the spec a finder of `sys.meta_path` answers for its path, or
+    the one `spec_from_file_location` makes of the file by its suffix, which knows no
+    `.by`. while pytest imports a module of the program, the plugin puts a finder at the
+    head of `sys.meta_path` that answers its name with the program's spec of it
+    (`module_spec_at`). pytest imports a package by its `__init__.py`, and one without by
+    its directory, a namespace package's: the plugin has it import a package of the
+    program by its directory, its `__init__.by` among them, and takes the program's spec
+    of the package as the directory's (`package_directory`)
 - pytest looks for a `conftest.py` alone. the plugin wraps the plugin manager's
     `_loadconftestmodules`: after pytest's own search of a directory and its parents,
     it imports each `conftest.by` among them with pytest's `_importconftest`, and puts

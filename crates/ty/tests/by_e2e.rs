@@ -4643,6 +4643,56 @@ fn run_in_place_pytest_collects_doctests_and_runs_a_package_s_setup() {
     }
 }
 
+/// in each of pytest's import modes, a test module imports the packages holding it out of their
+/// `__init__.by`, as it imports them out of an `__init__.py`: pytest imports them itself under
+/// `--import-mode=importlib`, and runs a package's `setup_module` before its tests
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_imports_the_packages_holding_a_test_module_in_each_import_mode() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    fs::create_dir_all(dir.path().join("pkg/sub")).unwrap();
+    fs::write(dir.path().join("pkg/__init__.by"), "X = 1\n").unwrap();
+    fs::write(
+        dir.path().join("pkg/sub/__init__.by"),
+        "import os\n\n\ndef setup_module() -> None:\n    os.environ[\"SET_UP\"] = \"yes\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/sub/test_set_up.by"),
+        "import os\nimport sys\n\nimport pkg\n\n\ndef test_set_up():\n    \
+         assert os.environ.get(\"SET_UP\") == \"yes\"\n    assert pkg.X == 1\n    \
+         assert hasattr(sys.modules[\"pkg.sub\"], \"setup_module\")\n",
+    )
+    .unwrap();
+
+    for mode in ["prepend", "append", "importlib"] {
+        let (status, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[],
+            &[
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                &format!("--import-mode={mode}"),
+                "pkg",
+            ],
+        );
+        assert_eq!(status, Some(0), "{mode}: {stdout}");
+        assert!(stdout.contains("1 passed"), "{mode}: {stdout}");
+    }
+}
+
 /// a doctest of a `.by` module that fails is reported at the `.by` line of its example, whose
 /// docstring's value starts on the line after its quotes, as a dedented string's does
 #[test]

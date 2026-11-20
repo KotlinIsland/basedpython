@@ -2987,41 +2987,6 @@ class _ByPackages:
         return _ByPackage.from_parent(parent, path=path)
 
 
-class _ByPackageFinder:
-    """The finder pytest's `importlib` import mode asks for a package of the program whose
-    initializer is an `__init__.by`.
-
-    pytest asks each finder of `sys.meta_path` for a module in the directory of the file it
-    imports, which for a package's initializer is the package's own directory:
-    `find_spec("pkg", [".../pkg"])`. python's finders look for `pkg` in it, and pytest then
-    makes a spec of the file by its suffix, which it has none for when it is a `.by`. this answers
-    for the package the program imports by that name whose directory that is, and for nothing
-    else."""
-
-    def find_spec(self, fullname, path=None, target=None):
-        if path is None or len(path) != 1:
-            return None
-        directory = os.path.realpath(path[0])
-        initializer = os.path.join(path[0], "__init__.by")
-        if not _by_runner.is_by_module(initializer) or _package_name(directory) != fullname:
-            return None
-        return _by_runner._by_module_spec(fullname, initializer, path[0])
-
-
-def _package_name(directory):
-    # the name the program imports the package at `directory` by: its path below the deepest of
-    # the project's extra paths and module roots holding it
-    roots = sorted(
-        (os.path.realpath(root) for root in (*_by_runner.EXTRA_PATHS, *_by_runner.ROOTS)),
-        key=lambda root: len(root.split(os.sep)),
-        reverse=True,
-    )
-    for root in roots:
-        if directory.startswith(os.path.join(root, "")):
-            return os.path.relpath(directory, root).replace(os.sep, ".")
-    return None
-
-
 class _ByPackage(pytest.Package):
     """A package of the program whose initializer is an `__init__.by`, which pytest's own
     `Package` reads as it reads an `__init__.py`."""
@@ -3052,6 +3017,7 @@ class _ByPackage(pytest.Package):
 def pytest_load_initial_conftests(early_config):
     # before pytest loads a `conftest`, the first of which can be a `.by`
     _read_packages_as_the_program_does()
+    _import_packages_as_the_program_does()
     _load_by_conftests(early_config.pluginmanager)
 
 
@@ -3080,6 +3046,77 @@ def _read_packages_as_the_program_does():
 
     _pytest.pathlib.resolve_package_path = resolve_package_path
     _pytest.config.resolve_package_path = resolve_package_path
+
+
+def _import_packages_as_the_program_does():
+    """Has pytest's `importlib` import mode import a module of the program run in place as the
+    program imports it, as it imports a `.py` one.
+
+    pytest imports a module by the spec a finder of `sys.meta_path` answers for its path, or by
+    the one it makes of the file by its suffix, which it has none for when it is a `.by`. While it
+    imports a module of the program, a finder at the head of `sys.meta_path` answers its name with
+    the program's spec of it.
+
+    pytest imports a package by its `__init__.py`, and one without by its directory, a namespace
+    package. A package of the program is imported by its directory, its `__init__.by` among them,
+    which pytest would read as a module in the package's directory, and the program's spec of it
+    stands for the directory as a namespace package's does."""
+    import _pytest.pathlib
+
+    import_path = _pytest.pathlib.import_path
+    import_module_using_spec = getattr(_pytest.pathlib, "_import_module_using_spec", None)
+    matches = getattr(_pytest.pathlib, "spec_matches_module_path", None)
+
+    def by_import_path(path, *, mode=_pytest.pathlib.ImportMode.prepend, **options):
+        path = pathlib.Path(path)
+        if (
+            _pytest.pathlib.ImportMode(mode) is _pytest.pathlib.ImportMode.importlib
+            and path.name == "__init__.by"
+            and _by_runner.is_by_module(path)
+        ):
+            path = path.parent
+        return import_path(path, mode=mode, **options)
+
+    def by_import_module_using_spec(module_name, module_path, *location, **options):
+        spec = _by_runner.module_spec_at(module_name, module_path)
+        if spec is None:
+            return import_module_using_spec(module_name, module_path, *location, **options)
+        finder = _ModuleAt(spec)
+        sys.meta_path.insert(0, finder)
+        try:
+            return import_module_using_spec(module_name, module_path, *location, **options)
+        finally:
+            sys.meta_path.remove(finder)
+
+    def spec_matches_module_path(module_spec, module_path):
+        directory = _by_runner.package_directory(module_spec)
+        if directory is not None:
+            return pathlib.Path(directory) == module_path
+        return matches(module_spec, module_path)
+
+    # each module of pytest's that imports a package's initializer by its path: a test module,
+    # and a doctest module, through `importtestmodule` from pytest 8.1
+    for name in ("_pytest.pathlib", "_pytest.python", "_pytest.doctest"):
+        module = sys.modules.get(name)
+        if getattr(module, "import_path", None) is import_path:
+            module.import_path = by_import_path
+    # pytest 8.0 imports a module in `import_path` itself, and looks for it in the directory
+    # it is in, which python's finders answer for a `.by` as they do for a `.py`
+    if import_module_using_spec is not None:
+        _pytest.pathlib._import_module_using_spec = by_import_module_using_spec
+    if matches is not None:
+        _pytest.pathlib.spec_matches_module_path = spec_matches_module_path
+
+
+class _ModuleAt:
+    """A finder that answers the name of the module of the program pytest is importing with the
+    program's spec of it, and no other name."""
+
+    def __init__(self, spec):
+        self._spec = spec
+
+    def find_spec(self, fullname, path=None, target=None):
+        return self._spec if fullname == self._spec.name else None
 
 
 def _load_by_conftests(pluginmanager):
@@ -3169,8 +3206,6 @@ def pytest_configure(config):
         )
     config.pluginmanager.register(_ByDoctests(), "_by_doctests")
     config.pluginmanager.register(_ByPackages(), "_by_packages")
-    if not any(isinstance(finder, _ByPackageFinder) for finder in sys.meta_path):
-        sys.meta_path.append(_ByPackageFinder())
     reporter = os.environ.get(_REPORTER)
     if not reporter:
         return
@@ -4741,6 +4776,19 @@ def is_by_module(path):
     return _by_key(path) in _BY_SOURCES
 
 
+def package_directory(spec):
+    """The directory of the package of the program run in place that `spec` is the spec of, which
+    the program imports out of its `__init__.by` or as a directory the checker reads as a package
+    without an initializer, and `None` for a spec of any other module."""
+    if (
+        spec is None
+        or not spec.submodule_search_locations
+        or not isinstance(spec.loader, (_ByModuleLoader, _ByDirectoryPackageLoader))
+    ):
+        return None
+    return os.path.dirname(spec.origin)
+
+
 def is_package_in_place(path):
     """Whether the program imports the directory at `path` as a package of its own:
     one with an `__init__.by`, or a directory the checker reads as a package without an
@@ -4821,6 +4869,33 @@ def _by_module_spec(fullname, path, package_dir=None):
     return spec
 
 
+def _directory_package_spec(fullname, package_dir):
+    # the spec of a directory the checker reads as a package without an initializer
+    initializer = os.path.join(package_dir, "__init__.py")
+    spec = importlib.util.spec_from_file_location(
+        fullname,
+        initializer,
+        loader=_ByDirectoryPackageLoader(fullname, initializer),
+        submodule_search_locations=[package_dir],
+    )
+    spec.cached = None
+    return spec
+
+
+def module_spec_at(fullname, path):
+    """The spec of the module of the program run in place at `path`, imported as `fullname`: a
+    `.by` module, or a package of the program by its directory. `None` for any other path."""
+    path = os.fspath(path)
+    if is_by_module(path):
+        return _by_module_spec(fullname, path)
+    if not os.path.isdir(path) or not is_package_in_place(path):
+        return None
+    initializer = os.path.join(path, "__init__.by")
+    if is_by_module(initializer):
+        return _by_module_spec(fullname, initializer, path)
+    return _directory_package_spec(fullname, path)
+
+
 class _ByDirectoryFinder(importlib.machinery.FileFinder):
     """Python's own finder for a directory of a program run in place, which also finds the `.by`
     modules in it and the packages the checker reads without an initializer.
@@ -4860,15 +4935,7 @@ class _ByDirectoryFinder(importlib.machinery.FileFinder):
         if real_package_dir in _BY_PACKAGES or (
             is_namespace and _added_package(real_package_dir)
         ):
-            initializer = os.path.join(package_dir, "__init__.py")
-            package = importlib.util.spec_from_file_location(
-                fullname,
-                initializer,
-                loader=_ByDirectoryPackageLoader(fullname, initializer),
-                submodule_search_locations=[package_dir],
-            )
-            package.cached = None
-            return package
+            return _directory_package_spec(fullname, package_dir)
         module = os.path.join(self._by_real, tail + ".by")
         if module in _BY_SOURCES or (tail + ".by" in listed and _added(module)):
             return _by_module_spec(fullname, os.path.join(self.path, tail + ".by"))
