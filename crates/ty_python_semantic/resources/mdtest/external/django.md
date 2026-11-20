@@ -1132,6 +1132,19 @@ class Restaurant(Place):
         ordering = ["-id"]
 ```
 
+Reading `Meta` off a concrete model finds what its bases leave: an abstract model's `Meta`, whose
+`abstract` django has reset, or nothing at all.
+
+```py
+reveal_type(Shelf.Meta.abstract)  # revealed: bool
+
+# error: [unresolved-attribute] "Class `Restaurant` has no attribute `Meta`"
+Restaurant.Meta
+
+# error: [unresolved-attribute] "Class `Place` has no attribute `Meta`"
+Place.Meta
+```
+
 An abstract model gets its `Meta` back as an attribute, for the models inheriting from it to inherit
 its options from, so a `Meta` there is checked as any nested class replacing an inherited one is.
 
@@ -1162,6 +1175,9 @@ class Undecided(Stamped):
 ```
 
 ## A concrete model's `Meta` in a `.by` file
+
+The models a `.by` file declares are django models too, and `ModelBase` pops their `Meta` just the
+same.
 
 ```by
 from django.db import models

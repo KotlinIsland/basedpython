@@ -163,6 +163,19 @@ class BookSerializer(serializers.Serializer[Book]):
     required = serializers.BooleanField()  # no diagnostic
 ```
 
+Reading a declared field off the serializer finds only what its bases declare under that name.
+
+```py
+class TitleSerializer(serializers.Serializer[Book]):
+    title = serializers.CharField()
+
+# error: [unresolved-attribute] "Class `TitleSerializer` has no attribute `title`"
+TitleSerializer.title
+
+# error: [unresolved-attribute] "Object of type `TitleSerializer` has no attribute `title`"
+TitleSerializer().title
+```
+
 That holds for a declared field the body annotates, and for one that may be either of two fields.
 
 ```py

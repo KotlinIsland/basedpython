@@ -1971,6 +1971,14 @@ impl<'db> StaticClassLiteral<'db> {
             return Member::unbound();
         }
 
+        // basedpython: a binding the class's metaclass takes out of the namespace before the
+        // class is created never becomes an attribute of it, so the lookup goes on to its bases
+        if let Some(ty) = member.inner.place.raw_type()
+            && django::metaclass_consumes(db, env, self, name, ty)
+        {
+            return Member::unbound();
+        }
+
         // Enum members are read-only on the class, but instances can shadow them.
         if enum_metadata(db, ClassLiteral::Static(self))
             .is_some_and(|metadata| metadata.contains_member(name))
