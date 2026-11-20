@@ -163,6 +163,19 @@ class BookSerializer(serializers.Serializer[Book]):
     required = serializers.BooleanField()  # no diagnostic
 ```
 
+That holds for a declared field the body annotates, and for one that may be either of two fields.
+
+```py
+def use_text() -> bool:
+    return True
+
+class Annotated(serializers.Serializer[Book]):
+    label: serializers.CharField = serializers.CharField()  # no diagnostic
+
+class Either(serializers.Serializer[Book]):
+    label = serializers.CharField() if use_text() else serializers.IntegerField()  # no diagnostic
+```
+
 Anything else the body assigns stays on the class, and is still checked against what a base declares
 for it.
 
@@ -177,6 +190,18 @@ class NotASerializer:
 class Plain(NotASerializer):
     # error: [invalid-assignment] "Object of type `CharField` is not assignable to `str | None`"
     label = serializers.CharField()
+
+class PlainAnnotated(NotASerializer):
+    # error: [invalid-attribute-override] "Invalid override of attribute `label`: Type `CharField` is not assignable to inherited type `str | None`"
+    label: serializers.CharField = serializers.CharField()
+```
+
+A binding that may hold something other than a field stays on the class where it does.
+
+```py
+class Mixed(serializers.Serializer[Book]):
+    # error: [invalid-assignment] "Object of type `CharField | Literal[3]` is not assignable to `str | _StrPromise | None`"
+    label = serializers.CharField() if use_text() else 3
 ```
 
 ## View filter-backend field lists

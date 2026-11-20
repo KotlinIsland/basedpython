@@ -2823,7 +2823,8 @@ fn drf_serializer_model<'db>(
 ///   models inheriting from it can inherit its options; one whose abstractness
 ///   can't be told may keep it
 /// - drf's `SerializerMetaclass` moves every `Field` instance into the class's
-///   `_declared_fields`
+///   `_declared_fields`, so a binding is consumed where every value it may
+///   hold is one
 pub(in crate::types) fn metaclass_consumes<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -2836,15 +2837,27 @@ pub(in crate::types) fn metaclass_consumes<'db>(
     if name == "Meta" && metaclass_has_base_named(db, class, "django.db.models.base", "ModelBase") {
         return model_abstractness(db, class) == Some(false);
     }
-    let Some(field) = instance_static_class(db, env, value_ty) else {
-        return false;
+    // drf moves the binding only when its value is a `Field`, so one that may
+    // hold anything else stays on the class on some path
+    let values = match value_ty {
+        Type::Union(union) => union.elements(db),
+        _ => std::slice::from_ref(&value_ty),
     };
+    if !values
+        .iter()
+        .all(|value| instance_static_class(db, env, *value).is_some())
+    {
+        return false;
+    }
     metaclass_has_base_named(
         db,
         class,
         "rest_framework.serializers",
         "SerializerMetaclass",
-    ) && has_base_named(db, field, "rest_framework.fields", "Field")
+    ) && values.iter().all(|value| {
+        instance_static_class(db, env, *value)
+            .is_some_and(|field| has_base_named(db, field, "rest_framework.fields", "Field"))
+    })
 }
 
 /// `class`'s metaclass has a base declared as `name` in the module `module`
