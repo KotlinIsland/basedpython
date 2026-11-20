@@ -4623,15 +4623,113 @@ fn run_in_place_pytest_collects_doctests_and_runs_a_package_s_setup() {
     )
     .unwrap();
 
+    for mode in ["prepend", "importlib"] {
+        let (status, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[],
+            &[
+                "--doctest-modules",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                &format!("--import-mode={mode}"),
+                "pkg",
+            ],
+        );
+        assert_eq!(status, Some(0), "{mode}: {stdout}");
+        assert!(stdout.contains("2 passed"), "{mode}: {stdout}");
+    }
+}
+
+/// a doctest of a `.by` module that fails is reported at the `.by` line of its example, whose
+/// docstring's value starts on the line after its quotes, as a dedented string's does
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_reports_a_failing_doctest_at_the_line_of_its_example() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    fs::write(
+        dir.path().join("doubling.by"),
+        "\"\"\"\n>>> 1 + 1\n3\n\"\"\"\n\n\ndef double(x: int) -> int:\n    \"\"\"\n    >>> double(2)\n    5\n    \"\"\"\n    return x * 2\n",
+    )
+    .unwrap();
+
     let (status, stdout) = in_place_pytest(
         dir.path(),
         cache.path(),
         &python,
         &[],
-        &["--doctest-modules", "-q", "-p", "no:cacheprovider", "pkg"],
+        &[
+            "--doctest-modules",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "doubling.by",
+        ],
     );
-    assert_eq!(status, Some(0), "{stdout}");
-    assert!(stdout.contains("2 passed"), "{stdout}");
+    assert_eq!(status, Some(1), "{stdout}");
+    let file = canonical(&dir.path().join("doubling.by"));
+    assert!(
+        stdout.contains(&format!("{file}:2: DocTestFailure"))
+            && stdout.contains(&format!("{file}:9: DocTestFailure")),
+        "{stdout}"
+    );
+}
+
+/// pytest older than the one by's plugin takes part in collecting a directory with is refused,
+/// saying which it needs, rather than failing inside pytest
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_refuses_a_pytest_older_than_it_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    // the version pytest says it is, read by by's plugin once the project's conftest has run
+    fs::write(
+        dir.path().join("conftest.py"),
+        "import pytest\n\npytest.version_tuple = (7, 4, 4)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("test_x.by"),
+        "def test_x() -> None:\n    assert True\n",
+    )
+    .unwrap();
+
+    let output = in_place(dir.path(), cache.path())
+        .args([
+            "--python",
+            &python,
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ])
+        .output()
+        .expect("failed to spawn by");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains("`by run` runs pytest 8.0 or later, and this is pytest"),
+        "{stderr}"
+    );
 }
 
 /// `by run --in-place --python PYTHON pytest ARGS` in `dir`, with `env` set: its exit status and

@@ -217,10 +217,11 @@ assertions are rewritten as pytest rewrites them, and a failure is reported at t
 for the tests in its directory and below, and a test module or a `conftest` is imported
 by the name a build gives it: a directory the checker reads as a package is a package
 to pytest too. pytest-xdist's workers are pythons the program starts, so they run the
-tests as it would. loading a `conftest.by` needs pytest 8 or later. a directory with an
-`__init__.by` is collected as a package, whose `setup_module` runs before its tests and
-`teardown_module` after them, and `--doctest-modules` collects the doctests of each
-`.by` module as it does a `.py` module's
+tests as it would. a directory with an `__init__.by` is collected as a package, whose
+`setup_module` runs before its tests and `teardown_module` after them, in each of
+pytest's import modes, and `--doctest-modules` collects the doctests of each `.by`
+module as it does a `.py` module's, a failing example reported at its `.by` line.
+running pytest needs pytest 8.0 or later: an older one is refused, saying so
 
 `--in-build`, which ran a program in a staged copy of the project so that a test runner
 given the project's files could find them, is refused, saying so: pytest collects the

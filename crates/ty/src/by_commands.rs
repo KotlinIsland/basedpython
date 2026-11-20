@@ -2822,6 +2822,7 @@ import types
 
 import pytest
 from _pytest.assertion.rewrite import AssertionRewritingHook, assertstate_key, rewrite_asserts
+from _pytest.doctest import DoctestModule
 from _pytest.pathlib import absolutepath
 from _pytest.python import path_matches_patterns
 
@@ -2876,6 +2877,10 @@ def pytest_collect_file(file_path, parent):
     return ihook.pytest_pycollect_makemodule(module_path=file_path, parent=parent)
 
 
+# the oldest pytest whose collection of a directory `_ByPackages` takes part in
+_OLDEST_PYTEST = (8, 0)
+
+
 class _ByDoctests:
     """With `--doctest-modules`, the doctests of each `.by` module, collected where it is as
     pytest's own doctest plugin collects a `.py` module's, which it looks for alone. a plugin of its
@@ -2883,25 +2888,97 @@ class _ByDoctests:
     each."""
 
     def pytest_collect_file(self, file_path, parent):
-        from _pytest.doctest import DoctestModule
-
         if (
             not parent.config.option.doctestmodules
             or file_path.name == "__main__.by"
             or not _by_runner.is_by_module(file_path)
         ):
             return None
-        return DoctestModule.from_parent(parent, path=file_path)
+        return _ByDoctestModule.from_parent(parent, path=file_path)
 
 
-@pytest.hookimpl(tryfirst=True)
-def pytest_collect_directory(path, parent):
-    # a directory with an `__init__.by` is a package, as one with an `__init__.py` is to pytest,
-    # which then runs the package's `setup_module` before its tests and its `teardown_module`
-    # after them
-    if (path / "__init__.py").is_file() or not _by_runner.is_by_module(path / "__init__.by"):
-        return None
-    return _ByPackage.from_parent(parent, path=path)
+class _ByDoctestModule(DoctestModule):
+    """The doctests of a `.by` module, each at the `.by` line its example is on.
+
+    pytest names an example's line by the line its docstring's quotes open on, and the line of
+    the example in the docstring's value, which starts on that line in python. A `.by` docstring
+    whose opening quotes end their line is dedented (see basedpython's dedented strings), and its
+    value starts on the line after them, as it does after quotes that continue their line."""
+
+    def collect(self):
+        for item in super().collect():
+            test = getattr(item, "dtest", None)
+            if test is not None and test.lineno is not None:
+                test.lineno += _value_offset(test)
+            yield item
+
+
+def _value_offset(test):
+    # how many lines after the line its quotes open on the value of the docstring of `test`
+    # starts: one for quotes followed by nothing but a line break, or a `\` that continues the line,
+    # which the value does not start with, and none otherwise
+    import linecache
+    import re
+
+    lines = linecache.getlines(test.filename)
+    if test.lineno >= len(lines):
+        return 0
+    # how python's doctest finds the line a docstring opens on
+    opening = re.match(r"(^|.*:)\s*\w*(\"|')", lines[test.lineno])
+    if opening is None:
+        return 0
+    quotes = opening.group(2) * 3
+    rest = lines[test.lineno][opening.end() - 1 :]
+    if not rest.startswith(quotes) or rest[3:].rstrip("\r\n") not in ("", "\\"):
+        return 0
+    return 0 if test.docstring.startswith(("\n", "\r")) else 1
+
+
+class _ByPackages:
+    """A directory with an `__init__.by` collected as a package, as one with an `__init__.py` is
+    to pytest, which then runs the package's `setup_module` before its tests and its
+    `teardown_module` after them."""
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collect_directory(self, path, parent):
+        if (path / "__init__.py").is_file() or not _by_runner.is_by_module(path / "__init__.by"):
+            return None
+        return _ByPackage.from_parent(parent, path=path)
+
+
+class _ByPackageFinder:
+    """The finder pytest's `importlib` import mode asks for a package of the program whose
+    initializer is an `__init__.by`.
+
+    pytest asks each finder of `sys.meta_path` for a module in the directory of the file it
+    imports, which for a package's initializer is the package's own directory:
+    `find_spec("pkg", [".../pkg"])`. python's finders look for `pkg` in it, and pytest then
+    makes a spec of the file by its suffix, which it has none for when it is a `.by`. this answers
+    for the package the program imports by that name whose directory that is, and for nothing
+    else."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        if path is None or len(path) != 1:
+            return None
+        directory = os.path.realpath(path[0])
+        initializer = os.path.join(path[0], "__init__.by")
+        if not _by_runner.is_by_module(initializer) or _package_name(directory) != fullname:
+            return None
+        return _by_runner._by_module_spec(fullname, initializer, path[0])
+
+
+def _package_name(directory):
+    # the name the program imports the package at `directory` by: its path below the deepest of
+    # the project's module roots holding it
+    roots = sorted(
+        (os.path.realpath(root) for root in _by_runner.ROOTS),
+        key=lambda root: len(root.split(os.sep)),
+        reverse=True,
+    )
+    for root in roots:
+        if directory.startswith(os.path.join(root, "")):
+            return os.path.relpath(directory, root).replace(os.sep, ".")
+    return None
 
 
 class _ByPackage(pytest.Package):
@@ -3044,7 +3121,15 @@ class _Traceback:
 
 
 def pytest_configure(config):
+    if getattr(pytest, "version_tuple", (0,)) < _OLDEST_PYTEST:
+        raise pytest.UsageError(
+            f"`by run` runs pytest {'.'.join(map(str, _OLDEST_PYTEST))} or later, "
+            f"and this is pytest {pytest.__version__}"
+        )
     config.pluginmanager.register(_ByDoctests(), "_by_doctests")
+    config.pluginmanager.register(_ByPackages(), "_by_packages")
+    if not any(isinstance(finder, _ByPackageFinder) for finder in sys.meta_path):
+        sys.meta_path.append(_ByPackageFinder())
     reporter = os.environ.get(_REPORTER)
     if not reporter:
         return
