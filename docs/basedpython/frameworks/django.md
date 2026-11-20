@@ -18,6 +18,7 @@ basedpython supports django models. the type checker understands django's unanno
 - foreign key fields and foreign key attnames are all constructor keywords: `Book(author_id=1)` and `Book(author=author_instance)`
 - reverse accessors: `author.book_set` resolves to `RelatedManager[Book]`
 - primary keys: `id` is auto-synthesized; `pk` is an alias
+- multi-table inheritance: a model inheriting from a concrete model has the one-to-one link django adds to it, `place_ptr` for a parent `Place`, and its `place_ptr_id` attname, as attributes, constructor keywords and lookup fields
 
 ### queries
 

@@ -943,6 +943,21 @@ Restaurant.objects.filter(review__id=1)  # no diagnostic
 Place.objects.filter(restaurant__sets=1)
 ```
 
+The link is a field of the child's, named after the parent, with the `_id` attribute every
+one-to-one field has.
+
+```py
+restaurant = Restaurant.objects.get(pk=1)
+reveal_type(restaurant.place_ptr)  # revealed: Place
+reveal_type(restaurant.place_ptr_id)  # revealed: int
+Restaurant.objects.filter(place_ptr__name="x")  # no diagnostic
+Restaurant.objects.values("place_ptr")  # no diagnostic
+Restaurant(place_ptr_id=1, seats=4)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Place` has no field `nme` (in lookup `place_ptr__nme`)"
+Restaurant.objects.filter(place_ptr__nme="x")
+```
+
 django leaves a parent's links out of the relations its children inherit from it, so a child spans
 neither its own link nor its siblings' — whether django adds the link or the child declares it with
 `parent_link=True` — and a grandchild spans neither its parent's link nor its grandparent's.
@@ -978,7 +993,21 @@ Pizzeria.objects.filter(restaurant__seats=1)
 Pizzeria.objects.filter(pizzeria__ovens=1)
 ```
 
-A link whose `parent_link` can't be read may be either, so a child does not report its name.
+A grandchild has its own link to its parent, and the link its parent has to the grandparent. A child
+that declares its link has no other.
+
+```py
+reveal_type(Pizzeria.objects.get(pk=1).restaurant_ptr)  # revealed: Restaurant
+reveal_type(Pizzeria.objects.get(pk=1).place_ptr_id)  # revealed: int
+Pizzeria.objects.filter(place_ptr__name="x")  # no diagnostic
+Cafe.objects.filter(place__name="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Cafe` has no field `place_ptr` (in lookup `place_ptr__id`)"
+Cafe.objects.filter(place_ptr__id=1)
+```
+
+A link whose `parent_link` can't be read may be either, so a child reports neither its name nor that
+of the link django would add in its place.
 
 ```py
 def is_link() -> bool:
@@ -988,6 +1017,7 @@ class Diner(Place):
     place = models.OneToOneField(Place, on_delete=models.CASCADE, parent_link=is_link(), related_name="diner_link")
 
 Restaurant.objects.filter(diner_link__id=1)  # no diagnostic
+Diner.objects.filter(place_ptr__id=1)  # no diagnostic
 ```
 
 A proxy model shares its parent's table, so django adds no link for it, and its lookups are those of
@@ -1002,6 +1032,40 @@ CheapPlace.objects.filter(restaurant__seats=1)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Place` has no field `cheapplace` (in lookup `cheapplace__name`)"
 Place.objects.filter(cheapplace__name="x")
+
+# error: [invalid-field-lookup] "Model `CheapPlace` has no field `place_ptr` (in lookup `place_ptr__id`)"
+CheapPlace.objects.filter(place_ptr__id=1)
+```
+
+### A concrete parent beside an abstract one
+
+django copies the fields of each abstract model a model inherits from directly, whichever of its
+bases comes first, so the relations an abstract base declares are the child's own beside a concrete
+parent too.
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Place(models.Model):
+    name = models.CharField(max_length=100)
+
+class Owned(models.Model):
+    owner = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="%(class)s_owned")
+
+    class Meta:
+        abstract = True
+
+class Shop(Place, Owned):
+    pass
+
+reveal_type(Author.objects.get(pk=1).shop_owned)  # revealed: RelatedManager[Shop]
+Author.objects.filter(shop_owned__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Author` has no field `place_owned` (in lookup `place_owned__id`)"
+Author.objects.filter(place_owned__id=1)
 ```
 
 ### A relation to a proxy model
@@ -1152,7 +1216,7 @@ Author.objects.filter(shared__id=1)  # no diagnostic
 ```
 
 A model whose abstractness can't be told may declare its relations or not, so their names are not
-reported.
+reported on the models they point at. On any other model they are.
 
 ```py
 def is_abstract() -> bool:
@@ -1165,6 +1229,9 @@ class Undecided(models.Model):
         abstract = is_abstract()
 
 Author.objects.filter(undecided__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Child` has no field `undecided` (in lookup `undecided__id`)"
+Child.objects.filter(undecided__id=1)
 ```
 
 A model with no `Meta` of its own takes its options from the `Meta` it inherits, `abstract` among

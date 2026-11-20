@@ -1066,9 +1066,10 @@ pub(in crate::types) fn synthesized_model_attribute<'db>(
 }
 
 /// the attributes that hold a field's value: the auto `id` primary key, the
-/// `pk` alias, one `<field>_id` attname per to-one relation field, and a field
-/// whose `name=` differs from the attribute it is assigned to, which django
-/// installs under that name instead
+/// `pk` alias, one `<field>_id` attname per to-one relation field, the parent
+/// links multi-table inheritance adds with their attnames, and a field whose
+/// `name=` differs from the attribute it is assigned to, which django installs
+/// under that name instead
 fn synthesized_field_attribute<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -1083,6 +1084,20 @@ fn synthesized_field_attribute<'db>(
         && is_renamed_field(db, field, name)
     {
         return Some(field.declared_ty);
+    }
+    match parent_link_name(db, class, name) {
+        ParentLinkName::Link(parent) => {
+            return Some(Type::instance(db, env, parent.default_specialization(db)));
+        }
+        ParentLinkName::Attname(parent) => {
+            return Some(model_pk_type(
+                db,
+                env,
+                parent.fields(db, None, CodeGeneratorKind::Django),
+            ));
+        }
+        ParentLinkName::Possible => return Some(Type::unknown()),
+        ParentLinkName::None => {}
     }
     match name {
         "pk" => Some(model_pk_type(db, env, fields)),
@@ -1300,6 +1315,15 @@ pub(in crate::types) struct DeclaredRelation<'db> {
     /// the model the relation points at. `None` when which one can't be told:
     /// a string reference, or a target that is not a model class
     target: Option<StaticClassLiteral<'db>>,
+    /// the models the relation may point at in place of `target`: for the parent
+    /// link to a base whose concrete model can't be told, those the base
+    /// inherits from
+    alternative_targets: Box<[StaticClassLiteral<'db>]>,
+    /// whether django certainly registers the relation on its target. where
+    /// the model, or an abstract model it inherits the field from, may be
+    /// abstract or concrete, the relation may belong to another model, or to
+    /// none
+    certain: bool,
     /// the reverse accessor django adds to the target and the type it reads
     /// as. `None` for a hidden relation, or one whose name can't be read
     accessor: Option<(Name, Type<'db>)>,
@@ -1312,38 +1336,65 @@ pub(in crate::types) struct DeclaredRelation<'db> {
     parent_link: Option<bool>,
 }
 
-/// the class bodies whose fields django gives `model` as its own: its own body
-/// and those of the abstract models it inherits from, up to its first concrete
-/// parent, which keeps its own fields. a model whose abstractness can't be told
-/// is taken as abstract, and each body says whether none was met before it: the
-/// fields of the bodies from one on may belong to a parent instead
+impl<'db> DeclaredRelation<'db> {
+    /// whether the relation may point at `model`. one whose target can't be told
+    /// may point at any model
+    fn may_point_at(&self, model: StaticClassLiteral<'db>) -> bool {
+        self.target
+            .is_none_or(|target| target == model || self.alternative_targets.contains(&model))
+    }
+}
+
+/// the class bodies whose fields django gives `model` as its own: its own body,
+/// and those django copies from each abstract model among its direct bases,
+/// which hold the fields that model copied in turn. a concrete parent keeps its
+/// own fields. a base whose abstractness can't be told may be either, and each
+/// body says whether it is certainly the model's own
 fn own_field_scopes<'db>(
     db: &'db dyn Db,
     model: StaticClassLiteral<'db>,
 ) -> Vec<(ScopeId<'db>, bool)> {
     let mut scopes = vec![(model.body_scope(db), true)];
-    let mut certain = true;
-    for base in model
-        .iter_mro(db, None)
-        .skip(1)
-        .filter_map(ClassBase::into_class)
-        .filter_map(|base| base.class_literal(db).as_static())
-    {
-        if base.is_known(db, KnownClass::DjangoModel) {
-            break;
-        }
-        if !is_model(db, base) {
-            // django collects fields only from models
-            continue;
-        }
-        match model_abstractness(db, base) {
-            Some(true) => {}
-            Some(false) => break,
-            None => certain = false,
-        }
-        scopes.push((base.body_scope(db), certain));
-    }
+    add_abstract_parent_scopes(db, model, true, &mut scopes);
     scopes
+}
+
+fn add_abstract_parent_scopes<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    certain: bool,
+    scopes: &mut Vec<(ScopeId<'db>, bool)>,
+) {
+    for base in direct_model_bases(db, class) {
+        let certain = match model_abstractness(db, base) {
+            Some(true) => certain,
+            Some(false) => continue,
+            None => false,
+        };
+        let scope = base.body_scope(db);
+        match scopes.iter_mut().find(|(seen, _)| *seen == scope) {
+            Some((_, seen_certain)) if *seen_certain || !certain => continue,
+            Some((_, seen_certain)) => *seen_certain = true,
+            None => scopes.push((scope, certain)),
+        }
+        add_abstract_parent_scopes(db, base, certain, scopes);
+    }
+}
+
+/// the models other than `Model` among the bases a class statement lists for
+/// `class`: those `ModelBase` takes as its parents
+fn direct_model_bases<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+) -> impl Iterator<Item = StaticClassLiteral<'db>> {
+    class.explicit_bases(db).iter().filter_map(move |base| {
+        let base = match base {
+            Type::ClassLiteral(base) => base.as_static()?,
+            Type::GenericAlias(alias) => alias.origin(db),
+            _ => return None,
+        };
+        (is_model(db, base) && !base.is_known(db, KnownClass::DjangoModel)).then_some(base)
+    })
 }
 
 /// an option of a model's `Meta`
@@ -1535,7 +1586,6 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
         let class_name = source.name(db).to_lowercase();
         let source_instance = Type::instance(db, env, source.default_specialization(db));
         let mut default_related = None;
-        let mut explicit_parent_links = Vec::new();
 
         for field in source.fields(db, None, CodeGeneratorKind::Django).values() {
             let Some(&(_, scope_certain)) = field.first_declaration.and_then(|definition| {
@@ -1545,9 +1595,7 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
             }) else {
                 continue;
             };
-            // where the model, or an abstract model it inherits the field from,
-            // may be concrete, the relation may belong to another model, or to none
-            let certain_source = abstractness.is_some() && scope_certain;
+            let certain = abstractness.is_some() && scope_certain;
             let FieldKind::Django {
                 related_name,
                 related_query_name,
@@ -1591,47 +1639,23 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
                     None => (None, None),
                 }
             } else if is_foreign_key {
-                let target = field_get_type(db, env, field.declared_ty)
-                    .map(|target| target.filter_union(db, env, |element| !element.is_none(db)));
-                (target, None)
+                (to_one_pinned_target(db, env, field), None)
             } else {
                 let target = field
                     .first_declaration
                     .and_then(|definition| constructor_target(db, env, definition));
                 (target, None)
             };
-            // a specialization left unpinned, by another argument that can't be
-            // read, still has the target its `to` argument gives
-            let as_model = |target: Type<'db>| {
-                instance_static_class(db, env, target).filter(|target| is_model(db, *target))
+            let target = if is_m2m || is_foreign_key {
+                relation_target(db, env, field, target)
+            } else {
+                target.and_then(|target| as_model(db, env, target))
             };
-            let target = target.and_then(as_model).or_else(|| {
-                if is_m2m || is_foreign_key {
-                    field
-                        .first_declaration
-                        .and_then(|definition| constructor_target(db, env, definition))
-                        .and_then(as_model)
-                } else {
-                    None
-                }
-            });
             // django registers a relation, and adds its accessor, on the concrete
             // model of the one it points at: a relation to a proxy model belongs to
             // the model the proxy stands for, and so to each of its proxies
             let target = target.and_then(|target| concrete_model(db, target));
-            let one_to_one =
-                instance_static_class(db, env, field.declared_ty).is_some_and(|field_class| {
-                    has_base(db, field_class, KnownClass::DjangoOneToOneField)
-                });
-            // `ModelBase` takes a one-to-one field given a truthy `parent_link` as
-            // the link to its target, in place of the one it would add. one whose
-            // `parent_link` can't be read may be the link to any of the parents
-            // one that may not be the model's own may be the link of another
-            match parent_link {
-                Some(true) if one_to_one && certain_source => explicit_parent_links.push(target),
-                Some(true) | None if one_to_one => explicit_parent_links.push(None),
-                _ => {}
-            }
+            let one_to_one = is_one_to_one(db, env, field);
 
             // a `GenericRelation` builds its `GenericRel` with `related_query_name or
             // "+"` as the related name, whatever else it is given, so without a
@@ -1687,41 +1711,18 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
 
             relations.push(DeclaredRelation {
                 source,
-                target: target.filter(|_| certain_source),
-                accessor: accessor.filter(|_| certain_source),
+                target,
+                alternative_targets: Box::default(),
+                certain,
+                accessor,
                 query_name,
                 parent_link: *parent_link,
             });
         }
 
-        // multi-table inheritance: django links a model to each concrete model
-        // it inherits from directly with a one-to-one field of its own, unless
-        // it declares that link itself or is a proxy
-        let is_proxy = is_proxy_model(db, source);
-        if is_proxy == Some(true) {
-            continue;
-        }
-        for base in source.explicit_bases(db) {
-            let Some(base) = base.as_class_literal().and_then(ClassLiteral::as_static) else {
-                continue;
-            };
-            if !is_model(db, base) || base.is_known(db, KnownClass::DjangoModel) {
-                continue;
-            }
-            let base_abstractness = model_abstractness(db, base);
-            if base_abstractness == Some(true) {
-                continue;
-            }
-            let parent = concrete_model(db, base);
-            if parent.is_some() && explicit_parent_links.contains(&parent) {
-                continue;
-            }
-            // an explicit link whose target can't be told may be this one, and a
-            // base that may be abstract may not be linked at all
-            let certain = abstractness.is_some()
-                && base_abstractness.is_some()
-                && is_proxy.is_some()
-                && !explicit_parent_links.contains(&None);
+        // multi-table inheritance: the link django adds is a relation of the
+        // model's to its parent
+        for link in automatic_parent_links(db, source) {
             let related_name = default_related
                 .get_or_insert_with(|| default_related_name(db, source))
                 .related_name(&class_name, true);
@@ -1735,10 +1736,10 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
             };
             relations.push(DeclaredRelation {
                 source,
-                target: parent.filter(|_| certain),
-                accessor: accessor_name
-                    .filter(|_| certain)
-                    .map(|name| (name, source_instance)),
+                target: Some(link.target),
+                alternative_targets: link.alternatives.clone(),
+                certain: link.certain,
+                accessor: accessor_name.map(|name| (name, source_instance)),
                 query_name: related_name.query_name(&class_name),
                 parent_link: Some(true),
             });
@@ -1768,6 +1769,218 @@ fn constructor_target<'db>(
     model_target_instance(db, env, definition_expression_type(db, definition, to))
 }
 
+/// `target`, the type a relation field's model is read from, as the model class
+/// it is an instance of
+fn as_model<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    target: Type<'db>,
+) -> Option<StaticClassLiteral<'db>> {
+    instance_static_class(db, env, target).filter(|target| is_model(db, *target))
+}
+
+/// the model a to-one relation field's pinned `_GT` reads as
+fn to_one_pinned_target<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    field: &Field<'db>,
+) -> Option<Type<'db>> {
+    field_get_type(db, env, field.declared_ty)
+        .map(|target| target.filter_union(db, env, |element| !element.is_none(db)))
+}
+
+/// the model a foreign key or many-to-many field points at: the one `pinned`,
+/// read from its specialization, names, or where another argument that can't
+/// be read left that unpinned, the one its `to` argument gives
+fn relation_target<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    field: &Field<'db>,
+    pinned: Option<Type<'db>>,
+) -> Option<StaticClassLiteral<'db>> {
+    pinned
+        .and_then(|target| as_model(db, env, target))
+        .or_else(|| {
+            field
+                .first_declaration
+                .and_then(|definition| constructor_target(db, env, definition))
+                .and_then(|target| as_model(db, env, target))
+        })
+}
+
+fn is_one_to_one<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, field: &Field<'db>) -> bool {
+    instance_static_class(db, env, field.declared_ty)
+        .is_some_and(|field_class| has_base(db, field_class, KnownClass::DjangoOneToOneField))
+}
+
+/// the one-to-one field `ModelBase` adds to a model to link it to a concrete
+/// model it inherits from directly, named after that model
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+struct AutomaticParentLink<'db> {
+    /// the concrete model the link points at, or where which model the base
+    /// stands for can't be told, the base
+    target: StaticClassLiteral<'db>,
+    /// the models the link may point at in place of `target`: those the base
+    /// inherits from, where which model it stands for can't be told
+    alternatives: Box<[StaticClassLiteral<'db>]>,
+    /// whether django certainly adds the link. where whether the model is a
+    /// proxy, or whether a base is abstract or which model it stands for, can't
+    /// be told, or a link the model declares may stand in for it, it may not
+    certain: bool,
+}
+
+/// the links multi-table inheritance gives `model`: one to each concrete model
+/// it inherits from directly, unless the model declares that link itself with a
+/// one-to-one field given a truthy `parent_link`. an abstract or proxy model
+/// gets none
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=|_, _, _| Box::default(),
+    heap_size=ruff_memory_usage::heap_size,
+)]
+fn automatic_parent_links<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+) -> Box<[AutomaticParentLink<'db>]> {
+    let env = &ProgramEnvironment::from_file(model.program_file(db));
+    let abstractness = model_abstractness(db, model);
+    let is_proxy = is_proxy_model(db, model);
+    if abstractness == Some(true) || is_proxy == Some(true) {
+        return Box::default();
+    }
+    // `ModelBase` reads the links a model declares from the fields it gives the
+    // model as its own. one whose `parent_link` can't be read, or which may not
+    // be the model's own, may be the link to any of its parents
+    let own_scopes = own_field_scopes(db, model);
+    let mut declared = Vec::new();
+    for field in model.fields(db, None, CodeGeneratorKind::Django).values() {
+        let Some(&(_, scope_certain)) = field.first_declaration.and_then(|definition| {
+            own_scopes
+                .iter()
+                .find(|(scope, _)| *scope == definition.scope(db))
+        }) else {
+            continue;
+        };
+        let FieldKind::Django { parent_link, .. } = &field.kind else {
+            continue;
+        };
+        if !is_one_to_one(db, env, field) {
+            continue;
+        }
+        match parent_link {
+            Some(true) if scope_certain => declared.push(
+                relation_target(db, env, field, to_one_pinned_target(db, env, field))
+                    .and_then(|target| concrete_model(db, target)),
+            ),
+            Some(true) | None => declared.push(None),
+            Some(false) => {}
+        }
+    }
+    let certain = abstractness.is_some() && is_proxy.is_some() && !declared.contains(&None);
+    let mut links = Vec::new();
+    for base in direct_model_bases(db, model) {
+        let base_abstractness = model_abstractness(db, base);
+        if base_abstractness == Some(true) {
+            continue;
+        }
+        let link = match concrete_model(db, base) {
+            Some(parent) if declared.contains(&Some(parent)) => continue,
+            Some(parent) => AutomaticParentLink {
+                target: parent,
+                alternatives: Box::default(),
+                certain: certain && base_abstractness.is_some(),
+            },
+            // the link is to the concrete model the base stands for, which may
+            // be the base or any model it inherits from
+            None => AutomaticParentLink {
+                target: base,
+                alternatives: base
+                    .iter_mro(db, None)
+                    .skip(1)
+                    .filter_map(ClassBase::into_class)
+                    .filter_map(|ancestor| ancestor.class_literal(db).as_static())
+                    .take_while(|ancestor| !ancestor.is_known(db, KnownClass::DjangoModel))
+                    .filter(|ancestor| is_model(db, *ancestor) && !is_abstract_model(db, *ancestor))
+                    .collect(),
+                certain: false,
+            },
+        };
+        links.push(link);
+    }
+    links.into_boxed_slice()
+}
+
+/// the name django gives the link to `parent`
+fn parent_link_name_of(db: &dyn Db, parent: StaticClassLiteral<'_>) -> Name {
+    Name::new(format!("{}_ptr", parent.name(db).to_lowercase()))
+}
+
+/// the names of the automatic parent links `model` has, its own and those the
+/// models it inherits from have, which are fields of its parents: each with
+/// the model it points at, or `None` where django may not add it
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=|_, _, _| FxIndexMap::default(),
+    heap_size=ruff_memory_usage::heap_size,
+)]
+fn parent_link_names<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+) -> FxIndexMap<Name, Option<StaticClassLiteral<'db>>> {
+    let mut names: FxIndexMap<Name, Option<StaticClassLiteral<'db>>> = FxIndexMap::default();
+    // a link django certainly adds outranks one it may add under the same name
+    let mut add = |name: Name, target: Option<StaticClassLiteral<'db>>| {
+        let entry = names.entry(name).or_insert(target);
+        if entry.is_none() {
+            *entry = target;
+        }
+    };
+    for link in automatic_parent_links(db, model) {
+        add(
+            parent_link_name_of(db, link.target),
+            link.certain.then_some(link.target),
+        );
+        for alternative in &link.alternatives {
+            add(parent_link_name_of(db, *alternative), None);
+        }
+    }
+    for base in direct_model_bases(db, model) {
+        for (name, target) in parent_link_names(db, base) {
+            add(name.clone(), *target);
+        }
+    }
+    names.shrink_to_fit();
+    names
+}
+
+/// what an automatic parent link `model` has is named `name`
+enum ParentLinkName<'db> {
+    /// the link to this parent
+    Link(StaticClassLiteral<'db>),
+    /// the `_id` attribute of the link to this parent
+    Attname(StaticClassLiteral<'db>),
+    /// a link django may add is named so
+    Possible,
+    None,
+}
+
+fn parent_link_name<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> ParentLinkName<'db> {
+    let names = parent_link_names(db, model);
+    if let Some(target) = names.get(name) {
+        return target.map_or(ParentLinkName::Possible, ParentLinkName::Link);
+    }
+    if let Some(link) = name.strip_suffix("_id")
+        && let Some(target) = names.get(link)
+    {
+        return target.map_or(ParentLinkName::Possible, ParentLinkName::Attname);
+    }
+    ParentLinkName::None
+}
+
 /// same-module reverse accessors for `class`: the accessor each relation
 /// declared to it in its own module adds — the related name, or `<source>_set`
 /// (bare `<source>` for one-to-one) — mapped to `RelatedManager[Source]`
@@ -1786,11 +1999,17 @@ pub(in crate::types) fn reverse_accessors<'db>(
     if class.is_known(db, KnownClass::DjangoModel) || is_abstract_model(db, class) {
         return accessors;
     }
-    for relation in module_relations(db, class.program_file(db)) {
-        if relation.target == Some(class)
-            && let Some((name, accessor_ty)) = &relation.accessor
-        {
-            accessors.insert(name.clone(), *accessor_ty);
+    // an accessor django may add is given too, where no certain one has its name
+    let relations = module_relations(db, class.program_file(db));
+    for certain in [true, false] {
+        for relation in relations {
+            if relation.certain == certain
+                && relation.target.is_some()
+                && relation.may_point_at(class)
+                && let Some((name, accessor_ty)) = &relation.accessor
+            {
+                accessors.entry(name.clone()).or_insert(*accessor_ty);
+            }
         }
     }
     accessors.shrink_to_fit();
@@ -1840,7 +2059,7 @@ fn reverse_relation<'db>(
                 .query_name
                 .as_ref()
                 .is_none_or(|query_name| query_name.matches(name));
-            if !names_it || relation.target.is_some_and(|target| target != ancestor) {
+            if !names_it || !relation.may_point_at(ancestor) {
                 continue;
             }
             let visible = match relation.parent_link {
@@ -1859,15 +2078,17 @@ fn reverse_relation<'db>(
             }
             match relation.target {
                 Some(_)
-                    if relation
-                        .query_name
-                        .as_ref()
-                        .and_then(NamePattern::as_literal)
-                        == Some(name) =>
+                    if relation.certain
+                        && relation
+                            .query_name
+                            .as_ref()
+                            .and_then(NamePattern::as_literal)
+                            == Some(name) =>
                 {
                     return ReverseRelation::Known(relation.source);
                 }
-                // a string reference may point here
+                // a string reference may point here, and a relation django may
+                // not register may be named so
                 Some(_) | None => undetermined = true,
             }
         }
@@ -1979,16 +2200,24 @@ pub(in crate::types) fn synthesized_member_names<'db>(
             names.push(Name::new(format!("get_previous_by_{name}")));
         }
     }
+    for (name, target) in parent_link_names(db, class) {
+        if target.is_some() {
+            names.push(name.clone());
+            names.push(Name::new(format!("{name}_id")));
+        }
+    }
     names.extend(reverse_accessors(db, class).keys().cloned());
     names
 }
 
 /// extra keyword parameters django's `Model.__init__` accepts beyond the
-/// field names themselves: the `pk` alias and the `<field>_id` attnames.
-/// all optional and none-able — requiredness is a `save` concern
+/// field names themselves: the `pk` alias, the `<field>_id` attnames, and the
+/// parent links with their attnames. all optional and none-able — requiredness
+/// is a `save` concern
 pub(in crate::types) fn extra_constructor_parameters<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
     fields: &FxIndexMap<Name, Field<'db>>,
 ) -> Vec<(Name, Type<'db>)> {
     let mut extras = Vec::new();
@@ -2015,6 +2244,26 @@ pub(in crate::types) fn extra_constructor_parameters<'db>(
             attname,
             UnionType::from_two_elements(db, env, attname_ty, Type::none(db, env)),
         ));
+    }
+    for (link, target) in parent_link_names(db, class) {
+        // a link django may not add is given too, taking anything
+        let (link_ty, attname_ty) = match target {
+            Some(target) => (
+                Type::instance(db, env, target.default_specialization(db)),
+                model_pk_type(db, env, target.fields(db, None, CodeGeneratorKind::Django)),
+            ),
+            None => (Type::unknown(), Type::unknown()),
+        };
+        let attname = Name::new(format!("{link}_id"));
+        for (name, ty) in [(link.clone(), link_ty), (attname, attname_ty)] {
+            if fields.contains_key(&name) || extras.iter().any(|(extra, _)| *extra == name) {
+                continue;
+            }
+            extras.push((
+                name,
+                UnionType::from_two_elements(db, env, ty, Type::none(db, env)),
+            ));
+        }
     }
     extras
 }
@@ -2173,8 +2422,26 @@ fn field_ref<'db>(
         });
     }
 
-    // synthesized names: the auto `id` and `<fk>_id` attnames. a synthesized
-    // method such as `get_<field>_display` is not a field, so no lookup names one
+    match parent_link_name(db, model, name) {
+        ParentLinkName::Link(parent) => {
+            return Some(FieldRef {
+                relation_model: Some(parent),
+                is_relation: true,
+                set_type: Type::unknown(),
+                value_type: model_pk_type(
+                    db,
+                    env,
+                    parent.fields(db, None, CodeGeneratorKind::Django),
+                ),
+                declared_type: None,
+            });
+        }
+        ParentLinkName::Attname(_) | ParentLinkName::Possible | ParentLinkName::None => {}
+    }
+
+    // synthesized names: the auto `id`, the `<fk>_id` attnames and those of the
+    // parent links. a synthesized method such as `get_<field>_display` is not a
+    // field, so no lookup names one
     if let Some(synthesized) = synthesized_field_attribute(db, env, model, fields, name) {
         return Some(FieldRef {
             relation_model: None,
@@ -2212,6 +2479,9 @@ impl<'db> LookupField<'db> {
         // django's `Options.get_field` looks among the forward fields first
         if let Some(field) = field_ref(db, env, model, name) {
             return Self::Field(field);
+        }
+        if matches!(parent_link_name(db, model, name), ParentLinkName::Possible) {
+            return Self::Undetermined;
         }
         match reverse_relation(db, model, name) {
             ReverseRelation::Known(source) => Self::Reverse { source },
@@ -2744,6 +3014,9 @@ pub(in crate::types) fn resolve_create_kwarg<'db>(
         Some(field) => FieldResolution::Resolved {
             operand: Some(field.set_type),
         },
+        None if matches!(parent_link_name(db, model, key), ParentLinkName::Possible) => {
+            FieldResolution::Resolved { operand: None }
+        }
         None => FieldResolution::Unknown {
             model: model.name(db).as_str().into(),
             segment: key.into(),
