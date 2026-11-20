@@ -380,6 +380,7 @@ pub(crate) fn stage_in_place(
         Ok(prepared) => prepared,
         Err(status) => return Ok(Err(status)),
     };
+    let search_roots = by_stage::project::search_roots(&db, &root);
     let mut cache = RunCache::open(&cache_root, &root)?;
     let mut entries: Vec<TracebackEntry> = Vec::new();
     // one copy of the runtime, beside the runner: no module of the project has a copy beside it
@@ -419,22 +420,30 @@ pub(crate) fn stage_in_place(
         .chain(layout.files())
         .collect();
     by_stage::staging::lay_out_modules(&db, &root, &roots, own.iter().cloned())?;
-    // a session that starts in no module of the project has the module tree at the head of
-    // `sys.path`, as a module run has
+    // a session that starts in no module of the project has nothing of it at the head of
+    // `sys.path`, as a module run has: the runner puts its module tree where the checker reads it
+    let ordered_roots = search_roots.in_order();
     let search_path = match &entry {
-        Some(entry) => by_stage::run_module::search_path(entry, &roots, &root),
-        None => roots.clone(),
+        Some(entry) => by_stage::run_module::search_path(entry, &ordered_roots, &root),
+        None => Vec::new(),
     };
     let extensions = match &entry {
         Some(entry) if compiled => {
             // no added context: every way `probe` fails names the interpreter
             let toolchain = by_build::Toolchain::probe(&interpreter.path)?;
+            // a module run's modules are built as named below its module tree, and a script's
+            // below the directories at the head of `sys.path` alone: one it imports through a
+            // module root runs its transpile
+            let named_below = match entry {
+                Entry::Module(_) => &ordered_roots,
+                Entry::Script(_) => &search_path,
+            };
             compile_in_place(
                 &mut cache,
                 &db,
                 &entries,
                 entry,
-                &search_path,
+                named_below,
                 &toolchain,
                 &running_compile_options(&project, config.clone()),
             )?
@@ -452,7 +461,8 @@ pub(crate) fn stage_in_place(
         &root,
         &RunProject {
             packages: &packages,
-            roots: &roots,
+            extra_paths: &search_roots.extra,
+            roots: &search_roots.first_party,
             by: &std::env::current_exe()
                 .context("could not find the `by` executable a program runs to transpile again")?,
             extensions: &extensions,
@@ -595,9 +605,8 @@ struct CompiledModule {
     digest: String,
 }
 
-/// the name the program with `search_path` at the head of `sys.path` imports the `.by` at
-/// `by_path` as: its path below the nearest directory of `search_path` holding it, dotted. `None`
-/// when none holds it
+/// the name the program with `search_path` on `sys.path` imports the `.by` at `by_path` as: its
+/// path below the nearest directory of `search_path` holding it, dotted. `None` when none holds it
 ///
 /// the nearest, since a directory of the search path is the root of a module tree rather than a
 /// package of another: a src-layout project's `src/pkg/m.by` is `pkg.m`, as a build, which merges
@@ -614,7 +623,7 @@ fn in_place_module_name(search_path: &[PathBuf], by_path: &Path) -> Option<by_ir
 }
 
 /// build an extension of each of `entries`, a program's modules, into the run cache `cache`, for
-/// the program to run `main` of with `search_path` at the head of `sys.path`: each
+/// the program to run `main` of with `search_path` on `sys.path`: each
 /// under the name the program imports it as. a module that has none, and the one that runs as
 /// `__main__`, which takes a code object, run their transpiles
 fn compile_in_place(
@@ -2969,9 +2978,9 @@ class _ByPackageFinder:
 
 def _package_name(directory):
     # the name the program imports the package at `directory` by: its path below the deepest of
-    # the project's module roots holding it
+    # the project's extra paths and module roots holding it
     roots = sorted(
-        (os.path.realpath(root) for root in _by_runner.ROOTS),
+        (os.path.realpath(root) for root in (*_by_runner.EXTRA_PATHS, *_by_runner.ROOTS)),
         key=lambda root: len(root.split(os.sep)),
         reverse=True,
     )
@@ -3462,8 +3471,11 @@ struct RunProject<'a> {
     /// the directories the checker reads as packages without an initializer, which the runner
     /// imports as packages whose initializer is empty
     packages: &'a BTreeSet<PathBuf>,
-    /// the project's module roots, longest first, which a python the program starts has on its
-    /// `sys.path`
+    /// the project's extra paths, in the order the checker reads them, which every python of the
+    /// program has on its `sys.path` where the checker reads them, see
+    /// [`by_stage::project::SearchRoots`]
+    extra_paths: &'a [PathBuf],
+    /// the project's first-party module roots, as [`RunProject::extra_paths`]
     roots: &'a [PathBuf],
     /// the `by` that transpiled the program, which transpiles a `.by` saved while it runs again
     by: &'a Path,
@@ -3504,11 +3516,13 @@ fn project_module(root: &Path, project: &RunProject<'_>) -> anyhow::Result<Strin
          ROOT = {}\n\
          IN_PLACE = True\n\
          PACKAGES = {}\n\
+         EXTRA_PATHS = {}\n\
          ROOTS = {}\n\
          BY = {}\n\
          EXTENSIONS = {}\n",
         serde_json::to_string(&root.display().to_string())?,
         paths(&mut project.packages.iter())?,
+        paths(&mut project.extra_paths.iter())?,
         paths(&mut project.roots.iter())?,
         serde_json::to_string(&project.by.display().to_string())?,
         serde_json::to_string(&extensions)?,
@@ -3891,7 +3905,7 @@ def _hold_run_directory():
 # `_by_boot`, which holds the run directory for this python
 _BOOT = _hold_run_directory()
 
-from _by_project import BY, EXTENSIONS, PACKAGES, ROOT, ROOTS
+from _by_project import BY, EXTENSIONS, EXTRA_PATHS, PACKAGES, ROOT, ROOTS
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
 # index the sourcemap by realpath so symlinked temp dirs (e.g. /tmp on macOS)
@@ -4903,18 +4917,18 @@ def _iter_by_directory_modules(importer, prefix=""):
         yield prefix + module, is_package
 
 
-def _install_finders():
+def _install_finders(installation):
     """Find the `.by` modules of a program run in place: a path hook in front of python's for each
-    of the project's directories holding one, and every directory in its module roots, where one
-    can be added while the program runs, and for each `.by` run as a script by its path, and
-    `pkgutil`'s listing of them."""
+    of the project's directories holding one, and every directory in its extra paths and module
+    roots, where one can be added while the program runs, but those of `installation`, the
+    environment's entries of `sys.path` (see `_add_module_roots`), and for each `.by` run as a
+    script by its path, and `pkgutil`'s listing of them."""
     directories = _in_place_directories()
-    roots = [os.path.join(os.path.realpath(root), "") for root in ROOTS]
+    roots = [os.path.join(os.path.realpath(root), "") for root in (*EXTRA_PATHS, *ROOTS)]
     # the environment the program runs in can be in the project, a virtual environment kept beside
-    # its sources: what is in it is the environment's, and no module of the project's
-    environment = {
-        os.path.join(os.path.realpath(prefix), "") for prefix in (sys.prefix, sys.base_prefix)
-    }
+    # its sources, and the project in the environment, checked out into its `src`: what python
+    # finds on the installation's entries is the environment's, and no module of the project's
+    environment = {os.path.join(os.path.realpath(entry or os.curdir), "") for entry in installation}
 
     def answers_for(real):
         if real in directories:
@@ -4945,60 +4959,72 @@ def _install_finders():
 
 def _install_in_place(search_path):
     """Run the program in place: with `search_path`, the project's own directories, at the head
-    of `sys.path` where python put this file's, the project's module roots where the checker reads
-    them (see `_add_module_roots`), and its `.by` modules found in them, by it and by every python
-    it starts.
+    of `sys.path` where python put this file's, the project's extra paths and module roots where
+    the checker reads them (see `_add_module_roots`), and its `.by` modules found in them, by it
+    and by every python it starts.
 
     A python the program starts gets the import support through the `sitecustomize` in the run
-    directory's `boot`, which is at the head of its `PYTHONPATH`, and the module roots where the
-    program has them, after what python puts at the head of its `sys.path` for how it was started.
-    A python started with `-E`, `-I` or `-S`, or with an environment that leaves `PYTHONPATH` out,
-    runs no `sitecustomize` of the run's, and gets nothing of the program's."""
+    directory's `boot`, which is at the head of its `PYTHONPATH`, and the extra paths and module
+    roots where the program has them, after what python puts at the head of its `sys.path` for how
+    it was started. A python started with `-E`, `-I` or `-S`, or with an environment that leaves
+    `PYTHONPATH` out, runs no `sitecustomize` of the run's, and gets nothing of the program's."""
     # the directory holding this file, which python put first, holds none of the program's
     if sys.path and os.path.realpath(sys.path[0] or os.getcwd()) == _RUN_DIR:
         sys.path_importer_cache.pop(sys.path.pop(0), None)
     sys.path[0:0] = search_path
-    _add_module_roots(len(search_path))
+    installation = _add_module_roots(len(search_path))
     inherited = os.environ.get("PYTHONPATH")
     os.environ["PYTHONPATH"] = os.pathsep.join(
         [os.path.join(_RUN_DIR, "boot"), *([inherited] if inherited else [])]
     )
-    _install_finders()
+    _install_finders(installation)
 
 
 def _add_module_roots(head):
-    """Put the project's module roots where the checker reads them: after the `head` entries at
-    the head of `sys.path` and the `PYTHONPATH`'s, which the checker reads ahead of them, and
-    ahead of the standard library and the environment's installed packages, which it reads them
-    ahead of. A root `sys.path` holds after that place, as an editable install's `.pth` file puts
-    one among the installed packages, is moved there. So every process of the program imports a
-    module of the project where the checker reads it, from wherever it runs, one named as a
-    module of the standard library's among them."""
+    """Put the project's extra paths and module roots where the checker reads them, which are the
+    directories of the project it reads ahead of the standard library: after the `head` entries
+    at the head of `sys.path`, the extra paths ahead of the `PYTHONPATH`'s entries and the module
+    roots after them, each ahead of the installation's entries, the standard library and then the
+    environment's installed packages. One `sys.path` holds ahead of the installation's entries
+    stays where it is, and one python put among them, as an editable install's `.pth` file puts a
+    module root among the installed packages, is moved. So every process of the program imports
+    a module of the project where the checker reads it, from wherever it runs, one named as a
+    module of the standard library's among them.
+
+    The installation's entries are returned, but for those moved: the environment's, which python
+    put there, and the checker reads where python reads them, a virtual environment's kept in the
+    project among them."""
     start = _installation_start(head)
     ahead = {os.path.realpath(entry or os.getcwd()) for entry in sys.path[:start]}
-    real_roots = [os.path.realpath(root) for root in ROOTS]
-    moved = []
-    for root, real in zip(ROOTS, real_roots):
-        if real not in ahead:
-            ahead.add(real)
-            moved.append(root)
-    sys.path[start:] = moved + [
-        entry
-        for entry in sys.path[start:]
-        if os.path.realpath(entry or os.getcwd()) not in real_roots
+
+    def missing(paths):
+        added = []
+        for path in paths:
+            real = os.path.realpath(path)
+            if real not in ahead:
+                ahead.add(real)
+                added.append(path)
+        return added
+
+    extra = missing(EXTRA_PATHS)
+    roots = missing(ROOTS)
+    moved = {os.path.realpath(path) for path in (*EXTRA_PATHS, *ROOTS)}
+    installation = [
+        entry for entry in sys.path[start:] if os.path.realpath(entry or os.getcwd()) not in moved
     ]
+    sys.path[:] = [*sys.path[:head], *extra, *sys.path[head:start], *roots, *installation]
+    return installation
 
 
 def install_in_child():
     """Give a python the program run in place starts its import support, as `_install_in_place`
     gives the program's own: `_by_boot` calls this as python starts, before the python runs what it
     was started for. by's own modules, which the program's import, are found as they are in the
-    program, and nothing else of it changes: its `sys.path` is python's but for the module roots,
-    and an exception it does not catch is reported by python, which names a `.by` module's frames
-    at its lines already."""
+    program, and nothing else of it changes: its `sys.path` is python's but for the extra paths and
+    module roots, and an exception it does not catch is reported by python, which names a `.by`
+    module's frames at its lines already."""
     sys.meta_path.insert(0, _ByFinder())
-    _add_module_roots(0 if getattr(sys.flags, "safe_path", False) else 1)
-    _install_finders()
+    _install_finders(_add_module_roots(0 if getattr(sys.flags, "safe_path", False) else 1))
 
 
 # each `.by` and the digest of what it held that `by` could not transpile, with why: said once for

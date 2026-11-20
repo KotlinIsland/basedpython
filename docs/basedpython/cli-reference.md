@@ -124,16 +124,21 @@ python writes its bytecode where it always does. a `.by` that is a link to anoth
 module of its own, as a `.py` that is one is to python: imported by its own name, its
 `__file__` the link
 
-a module name runs as `python -m` runs one, but with the project's module roots at the
-head of `sys.path` where python puts the working directory, and a path runs the file as
-a script, with its own directory there, followed by the directory at the same place
-below every other module root, so a script at the root of a src-layout project imports
-`src/pkg` as `pkg`, as the checker reads it. a module root not at the head of
-`sys.path` is where the checker reads it: after the `PYTHONPATH`'s entries and ahead of
-the standard library and the environment's installed packages, so a script in any
-directory imports a module of every module root as the checker reads its imports, one
-named as a module of the standard library's among them, and a module root an editable
-install's `.pth` file puts among the installed packages is moved there.
+a module name runs as `python -m` runs one, but with the project's directories on
+`sys.path` in place of the working directory, and a path runs the file as a script,
+with its own directory at the head of `sys.path`, followed by the directory at the same
+place below every other module root, so a script at the root of a src-layout project
+imports `src/pkg` as `pkg`, as the checker reads it. the project's directories are on
+`sys.path` where the checker reads them: its `environment.extra-paths` ahead of the
+`PYTHONPATH`'s entries, and its module roots after them — a module a `PYTHONPATH` entry
+and a module root both provide is refused, as a build, which lays the module roots out
+ahead of the `PYTHONPATH`, refuses it — all ahead of the standard library and the
+environment's installed packages, so a script in any directory imports
+a module of every module root as the checker reads its imports, one named as a module
+of the standard library's among them, and a module root an editable install's `.pth`
+file puts among the installed packages is moved there. the installed packages of a
+virtual environment kept in the project stay where python puts them, after the
+standard library, where the checker reads them.
 a directory the checker reads as a package without an `__init__` — one holding a
 basedpython module — is imported as a package whose `__init__` is empty, rather than as
 the namespace package python would make of it: its `__path__` is a list, and its
@@ -164,10 +169,10 @@ import support through its environment: `by run` puts a directory of its cache a
 head of the program's `PYTHONPATH`, and python's `site` imports the `sitecustomize`
 there as the child starts, which runs the environment's own `sitecustomize` after it,
 and never one of the project's, as none runs in the program. the child's `sys.path` is
-python's for how it was started, with the project's module roots where the program has
-them, where the checker reads them: ahead of the standard library, so a child imports a
-module of the project from any directory, one named as a module of the standard
-library's among them. so each process imports a module as the checker reads it, and a
+python's for how it was started, with the project's extra paths and module roots where
+the program has them, where the checker reads them: ahead of the standard library, so a
+child imports a module of the project from any directory, one named as a module of the
+standard library's among them. so each process imports a module as the checker reads it, and a
 `.by` run as a script by its path, as spawn runs the
 program's `__main__` again, runs its transpile at its lines rather than being read as
 python. python runs it as it runs a zip file by its path: the file is the entry at the
@@ -195,7 +200,7 @@ read has changed. the stamps a `build:` block reads that `by` works out for itse
 commit and `BUILT_AT` among them, are worked out again for such a module, which is
 transpiled out of the project as it is then; one given with `--stamp` is kept. a `.by`
 module added while the program runs, in any directory of the project's module roots
-but the environment's, is imported as the program first imports it, transpiled the same
+but a virtual environment's kept among them, is imported as the program first imports it, transpiled the same
 way, and a directory made for one is a package when the checker reads it as one. no
 module is transpiled again while the project holds two files that are one module, a
 `.by` added beside a `.py` of its name among them, which `by run` refuses

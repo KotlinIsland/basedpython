@@ -282,17 +282,19 @@ pub fn run_argument(
 }
 
 /// The directories at the head of `sys.path` for a program `by run` runs `entry` of, in a
-/// project rooted at `root` with the module roots `roots`, longest first: the project's own
-/// directories that a build lays out into the one directory of its output.
+/// project rooted at `root` whose directories the checker resolves an import against ahead of the
+/// standard library are `roots` (see [`crate::project::SearchRoots`]): the project's own
+/// directories that python puts at the head for how the program starts, ahead of what the checker
+/// reads, which the runner puts after them.
 ///
-/// A module runs as `python -m` runs one, with the module tree at the head of `sys.path`, which
-/// is every module root. A file runs as python runs a script, with its own directory there, and
-/// after it the directory at the same place below every other module root, which a build lays
-/// out into one with it: a `script.by` at the root of a src-layout project imports `src/pkg` as
-/// `pkg`, as the checker reads it.
+/// A module runs as `python -m` runs one, with its module tree, which is `roots`, on `sys.path`,
+/// and the runner puts them where the checker reads them, so nothing is at the head. A file runs
+/// as python runs a script, with its own directory there, and after it the directory at the same
+/// place below every other root, which a build lays out into one with it: a `script.by` at the
+/// root of a src-layout project imports `src/pkg` as `pkg`, as the checker reads it.
 pub fn search_path(entry: &Entry, roots: &[PathBuf], root: &Path) -> Vec<PathBuf> {
     match entry {
-        Entry::Module(_) => roots.to_vec(),
+        Entry::Module(_) => Vec::new(),
         Entry::Script(script) => {
             let Some(directory) = script.file.parent() else {
                 return Vec::new();

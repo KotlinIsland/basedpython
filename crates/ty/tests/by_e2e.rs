@@ -5148,6 +5148,116 @@ fn run_in_place_a_child_has_the_module_roots_ahead_of_the_standard_library() {
     assert_eq!(stdout, "True True helper True True \n", "{stderr}");
 }
 
+/// the program and every python it starts read the project's directories where the checker reads
+/// them, each ahead of the standard library: its extra paths ahead of the `PYTHONPATH`'s entries,
+/// and its module roots
+#[test]
+fn run_in_place_reads_extra_paths_python_path_and_module_roots_ahead_of_the_standard_library() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let python_path = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"ordered\"\nversion = \"0\"\n\n\
+         [tool.ty.environment]\nextra-paths = [\"lib\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("lib")).unwrap();
+    // each named as a module of the standard library's: `colorsys` in the extra path and the
+    // `PYTHONPATH`, `quopri` in the `PYTHONPATH` alone, and `sched` in the project's root
+    fs::write(dir.path().join("lib/colorsys.py"), "WHO = 'extra'\n").unwrap();
+    fs::write(
+        python_path.path().join("colorsys.py"),
+        "WHO = 'pythonpath'\n",
+    )
+    .unwrap();
+    fs::write(python_path.path().join("quopri.py"), "WHO = 'pythonpath'\n").unwrap();
+    fs::write(dir.path().join("sched.by"), "WHO: str = \"root\"\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import colorsys\n\
+         import quopri\n\
+         import sched\n\
+         import subprocess\n\
+         import sys\n\
+         \n\
+         code = \"import colorsys, quopri, sched; print(colorsys.WHO, quopri.WHO, sched.WHO)\"\n\
+         child = subprocess.run([sys.executable, \"-c\", code], cwd=sys.argv[1], capture_output=True, text=True)\n\
+         print(colorsys.WHO, quopri.WHO, sched.WHO, child.stdout.strip(), child.stderr.strip())\n",
+    )
+    .unwrap();
+
+    let output = in_place(dir.path(), cache.path())
+        .env("PYTHONPATH", python_path.path())
+        .arg("main")
+        .arg(elsewhere.path())
+        .output()
+        .expect("failed to spawn by");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        stdout, "extra pythonpath root extra pythonpath root \n",
+        "{stderr}"
+    );
+}
+
+/// a module a `PYTHONPATH` entry and a module root both provide is refused: the checker takes it
+/// from the `PYTHONPATH`, and a build, which lays the module roots out ahead of it, from the root.
+/// the check reports it as `shadowed-first-party-module`, and with that rule off, a run in place
+/// refuses it as the build does
+#[test]
+fn run_in_place_refuses_a_module_python_path_and_a_module_root_both_provide() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let python_path = tempfile::tempdir().expect("tempdir");
+    fs::write(python_path.path().join("shared.py"), "WHO = 'pythonpath'\n").unwrap();
+    fs::write(dir.path().join("shared.by"), "WHO: str = \"root\"\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import shared\n\nprint(shared.WHO)\n",
+    )
+    .unwrap();
+    let run = || {
+        in_place(dir.path(), cache.path())
+            .env("PYTHONPATH", python_path.path())
+            .arg("main")
+            .output()
+            .expect("failed to spawn by")
+    };
+
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"ordered\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    let checked = run();
+    let stderr = String::from_utf8_lossy(&checked.stderr);
+    assert!(!checked.status.success(), "the program ran:\n{stderr}");
+    assert!(checked.stdout.is_empty(), "the program ran:\n{stderr}");
+    assert!(
+        stderr.contains("Module `shared` resolves to another module once the project is built"),
+        "{stderr}"
+    );
+
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"ordered\"\nversion = \"0\"\n\n\
+         [tool.ty.rules]\nshadowed-first-party-module = \"ignore\"\n",
+    )
+    .unwrap();
+    let laid_out = run();
+    let stderr = String::from_utf8_lossy(&laid_out.stderr);
+    assert!(!laid_out.status.success(), "the program ran:\n{stderr}");
+    assert!(laid_out.stdout.is_empty(), "the program ran:\n{stderr}");
+    assert!(
+        stderr.contains("`by check` resolves the module `shared` to")
+            && stderr.contains("python imports `shared` from"),
+        "{stderr}"
+    );
+}
+
 /// a module root an editable install's `.pth` file puts among the environment's installed
 /// packages is moved ahead of them, where the checker reads it: a python the program starts imports
 /// the project's module, not one of that name the environment installed
@@ -5706,6 +5816,105 @@ fn run_in_place_leaves_a_virtual_environment_in_the_project_to_python() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "installed FileFinder\n", "{stderr}");
+}
+
+/// the installed packages of a virtual environment kept in the project are where python and the
+/// checker read them, after the standard library, in the program and in every python it starts:
+/// a module they hold named as one of the standard library's is not the one either imports
+#[cfg(unix)]
+#[test]
+fn run_in_place_reads_the_installed_packages_of_a_virtual_environment_in_the_project_after_the_standard_library()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let created = Command::new(&python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(dir.path().join(".venv"))
+        .output()
+        .expect("failed to run python");
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let installed = Command::new(dir.path().join(".venv/bin/python"))
+        .args(["-c", "import site; print(site.getsitepackages()[0])"])
+        .output()
+        .expect("failed to run python");
+    let installed = PathBuf::from(String::from_utf8_lossy(&installed.stdout).trim());
+    fs::write(installed.join("colorsys.py"), "WHO = 'installed'\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import colorsys\n\
+         import subprocess\n\
+         import sys\n\
+         \n\
+         code = \"import colorsys; print(getattr(colorsys, 'WHO', 'stdlib'))\"\n\
+         child = subprocess.run([sys.executable, \"-c\", code], cwd=sys.argv[1], capture_output=True, text=True)\n\
+         print(getattr(colorsys, \"WHO\", \"stdlib\"), child.stdout.strip(), child.stderr.strip())\n",
+    )
+    .unwrap();
+
+    let output = in_place(dir.path(), cache.path())
+        .arg("--python")
+        .arg(dir.path().join(".venv/bin/python"))
+        .arg("main")
+        .arg(elsewhere.path())
+        .output()
+        .expect("failed to spawn by");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "stdlib stdlib \n", "{stderr}");
+}
+
+/// a project checked out into the virtual environment it runs in, as pip checks out an editable
+/// install into the environment's `src`, is the project's: a module added to it while the program
+/// runs is imported, as it is anywhere else
+#[cfg(unix)]
+#[test]
+fn run_in_place_imports_a_module_added_to_a_project_in_its_virtual_environment() {
+    let environment = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let venv = environment.path().join("env");
+    let created = Command::new(&python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&venv)
+        .output()
+        .expect("failed to run python");
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let project = venv.join("src/project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("main.by"),
+        "import importlib\n\
+         import pathlib\n\
+         \n\
+         here = pathlib.Path(__file__ ?? \"\").parent\n\
+         (here / \"app\").mkdir()\n\
+         (here / \"app\" / \"views.by\").write_text(\"NAME: str = 'views'\\n\")\n\
+         importlib.invalidate_caches()\n\
+         print(importlib.import_module(\"app.views\").NAME)\n",
+    )
+    .unwrap();
+
+    let output = in_place(&project, cache.path())
+        .arg("--python")
+        .arg(venv.join("bin/python"))
+        .arg("main")
+        .output()
+        .expect("failed to spawn by");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "views\n", "{stderr}");
 }
 
 /// the contents of `helper.by` for the reloading tests: `value` answers `value`, and `boom` raises

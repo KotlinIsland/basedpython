@@ -388,22 +388,30 @@ takes the lock looks for the run directory once it holds it, so it either keeps 
 directory or finds it gone, and then imports nothing of the program's
 
 `by run` starts the runner with `--path DIR` for each of the project's directories that
-go at the head of `sys.path` (`by_stage::run_module::search_path`): every module root
-for a module, as a build's output merges them into one, and for a script its own
-directory, then the directory at the same place below each other module root, which a
-build merges into it. the runner puts them where python put its own directory, and
-each module root not among them where the checker reads it (`_add_module_roots`):
-after the entries of `PYTHONPATH`, which python puts after the one at the head of
-`sys.path` and the checker reads ahead of the module roots, and ahead of the
-installation's, the standard library and then the installed packages, which the checker
-reads them ahead of. a module root `sys.path` holds after that place, as an editable
-install's `.pth` file puts one among the installed packages, is moved there. so every
-process of the program imports a module of the project where the checker reads it, one
-named as a module of the standard library's among them. it puts a path hook in front of
-python's, which answers for every
-directory holding a `.by` module, a package with an `__init__.by` or a directory
-package, and every other directory of the module roots but those of the environment
-the program runs in, where one can be added while it runs, with a
+go at the head of `sys.path` (`by_stage::run_module::search_path`): none for a module,
+and for a script its own directory, then the directory at the same place below each
+other module root, which a build merges into it. the runner puts them where python put
+its own directory. the project's directories the checker reads ahead of the standard
+library (`by_stage::project::SearchRoots`, `_by_project.py`'s `EXTRA_PATHS` and
+`ROOTS`) go where the checker reads them (`_add_module_roots`): its extra paths, those
+of `environment.extra-paths` in the project, ahead of the entries of `PYTHONPATH`,
+which python puts after the one at the head of `sys.path`, and its module roots after
+them — a module a `PYTHONPATH` entry and a module root both provide is refused by
+`by_stage::staging::lay_out_modules`, as a build refuses it — all ahead of the
+installation's, the standard library and then the installed
+packages. one `sys.path` holds after that place, as an editable install's `.pth` file
+puts a module root among the installed packages, is moved there. what the checker
+reads after the standard library, the installed packages of a virtual environment kept
+in the project among them, stays where python puts it. so every process of the program
+imports a module of the project where the checker reads it, one named as a module of
+the standard library's among them. it puts a path hook in front of python's, which
+answers for every directory holding a `.by` module, a package with an `__init__.by` or
+a directory package, and every other directory of the extra paths and module roots but
+those below what python
+put among the installation's entries of `sys.path`, the environment's: a virtual
+environment kept in the project is the environment's, and a project checked out into
+the environment's `src` is the project's. a `.by` can be added to one of them while the
+program runs. it answers with a
 `_ByDirectoryFinder`: python's own `FileFinder`, which also finds
 
 - a package with an `__init__.by`, then one with python's own initializer, then a
@@ -456,14 +464,14 @@ before the environment's, so a child imports `boot/sitecustomize.py`, which impo
 - takes the run directory's lock shared, and keeps it for as long as the python lives,
     then loads `_by_project`, `_by_sourcemap` and the runner out of the run directory
     above it, by their paths, and calls the runner's `install_in_child`: the project's
-    module roots (`_by_project.py`'s `ROOTS`) where the checker reads them, as the
-    program has them, the path hook and `pkgutil`'s listing as the program
+    extra paths and module roots where the checker reads them, as the program has
+    them, the path hook and `pkgutil`'s listing as the program
     has them, and the finder of by's own modules. the rest of `sys.path` is python's, and
     the excepthook too, since a `.by` module's frames are at its lines already. a python
     older than the one the modules were transpiled for cannot run them and gets none of
     it
 - then runs the next `sitecustomize` on `sys.path` after `boot/` as python's `site`
-    left it, before the module roots were put among it: the environment's own, which
+    left it, before the project's directories were put among it: the environment's own, which
     this one displaced, as `sitecustomize`, and never one of the project's, as none runs
     in the program. only one after it: one ahead of it would have been imported in its
     place, and has run. `boot()` does this once in a python: a `sitecustomize` that runs
@@ -606,8 +614,8 @@ program starts finds the extensions through the same path hook
 a session is checked and transpiled into the run cache as a program is, by
 `stage_in_place`, which `by run` shares: the run directory holds `_by_repl.py`,
 the python half of a session, beside the runner, and the session starts it with the
-search path as the runner is started, `--path DIR` for each directory: every module root
-for a session that starts in no module, or in a module named, and for one that starts in a
+search path as the runner is started, `--path DIR` for each directory: none for a
+session that starts in no module, or in a module named, and for one that starts in a
 file given by its path, that file's directory and the directories after it, as for a
 script. `_by_repl.py` gives itself the import support with the runner's
 `_install_in_place`, so the session imports the project's modules where they are, and
@@ -621,7 +629,7 @@ each flag and behaviour of `by run` and `by repl`, and what a run in place makes
 | `by run` / `by repl`                                                                          | what it does                                                                                                               |
 | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | the check gate, `--min-version`, `--python`, the lowering flags (`--soundness`, `--stamp`, …) | as `by build` checks and lowers, on the interpreter the program runs on: `prepare_run`                                     |
-| `by run MODULE`, a package's `__main__`, `run.main`                                           | `python -m` semantics, the module roots at the head of `sys.path`                                                          |
+| `by run MODULE`, a package's `__main__`, `run.main`                                           | `python -m` semantics, the project's directories on `sys.path` where the checker reads them                                |
 | `by run path/to/file`                                                                         | script semantics, the file's own directory first, then the same place below each other module root                         |
 | program arguments, the working directory, the exit code, signals                              | the program's, in the directory `by run` was run in                                                                        |
 | `__file__`, `__path__`, `importlib.resources`, data files beside a module                     | the project's own                                                                                                          |

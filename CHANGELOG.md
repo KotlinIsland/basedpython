@@ -16,9 +16,10 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
     and every run still going need, and the cache of a project that has not run for 30 days is
     collected. every python running a program out of the cache keeps what it runs out of there, a
     child that outlives the program among them
-- every python the program starts imports its `.by` modules, with the project's module roots
-    where the checker reads them, ahead of the standard library, and a file run by its path imports
-    from every module root, as the checker reads it
+- every python the program starts imports its `.by` modules, with the project's extra paths and
+    module roots where the checker reads them, ahead of the standard library, and the installed
+    packages of a virtual environment kept in the project after it, and a file run by its path
+    imports from every module root, as the checker reads it
 - a `.by` saved while the program runs is transpiled again as a module is next imported from it,
     or reloaded, when the program checks with it as `by run` would check it: an edit that breaks a
     module importing it keeps the transpile it had. a `.by` added while the program runs is
