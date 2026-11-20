@@ -32,7 +32,9 @@ use ty_static::EnvVars;
 
 use crate::emit::check_running;
 use crate::packages::{directory_packages, is_directory_package};
-use crate::project::{PinnedVariables, build_recorded_run_project_db, resolved_directory};
+use crate::project::{
+    PinnedVariables, build_recorded_run_project_db, is_first_party_module, resolved_directory,
+};
 use crate::record::{BuildRecord, build_identity};
 use crate::restage::{render_diagnostics, transpile_for_running};
 use crate::run_cache::RunDirectory;
@@ -436,6 +438,23 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         .files()
         .filter_map(|copy| std::fs::read_to_string(run.dir().join(copy)).ok())
         .collect();
+    // a file the project's files leave out, behind a link or excluded, that the checker reads as a
+    // module of the program, as it reads one the program imports
+    let beside: Vec<(PathBuf, ruff_db::files::File)> = files
+        .iter()
+        .filter(|file| {
+            let wanted = resolved_directory(file);
+            !file.is_dir()
+                && !sources
+                    .iter()
+                    .any(|(path, _)| *path == wanted || resolved_directory(path) == wanted)
+        })
+        .filter_map(|file| {
+            let found =
+                ruff_db::files::system_path_to_file(&*db, SystemPath::from_std_path(file)?).ok()?;
+            is_first_party_module(&db, found).then(|| (file.clone(), found))
+        })
+        .collect();
     let mut asked: Vec<Asked<'_>> = Vec::with_capacity(files.len());
     for file in files {
         if file.is_dir() {
@@ -449,6 +468,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         asked.push(
             match sources
                 .iter()
+                .chain(&beside)
                 .find(|(path, _)| *path == wanted || resolved_directory(path) == wanted)
             {
                 Some(source) => Asked::Source(file, source),

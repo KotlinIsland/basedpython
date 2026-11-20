@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
+use ruff_db::Db as _;
+use ruff_db::files::File;
 use ruff_db::system::{OsSystem, System, SystemPath, SystemPathBuf};
 use ruff_python_ast::PythonVersion;
 use ruff_ranged_value::RangedValue;
@@ -32,6 +34,7 @@ use ty_project::metadata::options::{EnvironmentOptions, Options, Rules};
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::value::RelativePathBuf;
 use ty_project::{Db, ProjectDatabase, ProjectMetadata, UvWorkspace};
+use ty_python_semantic::Db as _;
 use ty_python_semantic::lint::Level;
 
 /// Everything needed to build a project db a second time.
@@ -600,6 +603,47 @@ pub(crate) fn project_sources(
         // the one this run was told to write to, which may not have one yet
         .filter(|(path, _)| output.is_none_or(|output| !path.starts_with(output)))
         .collect()
+}
+
+/// the `.by` modules the checker has resolved an import of the program to, in a first-party module
+/// root, that are none of `sources`, the project's files: one in a directory the project reaches
+/// through a link, which the project's files leave out, or one its configuration excludes. the
+/// checker reads each as a module of the program without reporting what is wrong in it, and python
+/// imports each, so a program runs with them transpiled
+///
+/// only what `db` has looked up is asked about: the modules of a program checked with it
+pub fn imported_modules_beside(
+    db: &ProjectDatabase,
+    sources: &[(PathBuf, File)],
+) -> Vec<(PathBuf, File)> {
+    let known: std::collections::HashSet<File> = sources.iter().map(|(_, file)| *file).collect();
+    let mut found: Vec<(PathBuf, File)> = db
+        .files()
+        .system_files()
+        .into_iter()
+        .filter(|file| !known.contains(file) && is_first_party_module(db, *file))
+        .filter_map(|file| {
+            Some((
+                file.path(db).as_system_path()?.as_std_path().to_path_buf(),
+                file,
+            ))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// whether `file` is a `.by` the checker resolves the module it names to, in a first-party module
+/// root
+pub(crate) fn is_first_party_module(db: &ProjectDatabase, file: File) -> bool {
+    file.exists(db)
+        && file
+            .path(db)
+            .as_system_path()
+            .is_some_and(|path| path.extension() == Some("by"))
+        && ty_module_resolver::file_to_module(db, db.program_file(file).resolver_file(db))
+            .and_then(|module| module.search_path(db))
+            .is_some_and(ty_module_resolver::SearchPath::is_first_party)
 }
 
 /// the project `by run` runs, with the `.by` sources it stages, checked against the python

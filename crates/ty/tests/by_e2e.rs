@@ -5770,6 +5770,61 @@ fn run_in_place_refuses_a_by_added_beside_a_py_of_one_module() {
     assert_eq!(stdout, "py py True\n", "{stderr}");
 }
 
+/// a module the program imports that the project's files leave out is a module of the program,
+/// as the checker reads it: one in a package the project reaches through a link to a directory
+/// outside it, and one its configuration excludes, which the checker reports nothing of either
+#[cfg(unix)]
+#[test]
+fn run_in_place_imports_a_module_the_project_s_files_leave_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outside = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::create_dir_all(outside.path().join("lib")).unwrap();
+    fs::write(outside.path().join("lib/__init__.by"), "X: int = 1\n").unwrap();
+    fs::write(
+        outside.path().join("lib/ext.by"),
+        "def f() -> int:\n    return 2\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.path().join("lib"), dir.path().join("lib")).unwrap();
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"site\"\nversion = \"0\"\n\n[tool.ty.src]\nexclude = [\"vendored\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("vendored")).unwrap();
+    fs::write(
+        dir.path().join("vendored/tool.by"),
+        "NAME: str = \"tool\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import importlib\n\
+         import subprocess\n\
+         import sys\n\
+         \n\
+         import lib\n\
+         import lib.ext\n\
+         import vendored.tool\n\
+         \n\
+         code = \"import lib.ext, vendored.tool; print(lib.ext.f(), vendored.tool.NAME)\"\n\
+         child = subprocess.run([sys.executable, \"-c\", code], capture_output=True, text=True)\n\
+         print(lib.X, lib.ext.f(), vendored.tool.NAME, child.stdout.strip(), child.stderr.strip())\n\
+         with open(lib.ext.__file__ ?? \"\", \"w\") as ext:\n    \
+             ext.write(\"def f() -> int:\\n    return 3\\n\")\n\
+         importlib.reload(lib.ext)\n\
+         print(lib.ext.f())\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "1 2 tool 2 tool \n3\n", "{stderr}");
+}
+
 /// a virtual environment kept in the project is the environment's, not the project's: no module
 /// added to it while the program runs is asked of `by`, and python finds what is in it
 #[cfg(unix)]

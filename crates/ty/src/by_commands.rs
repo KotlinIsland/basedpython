@@ -411,6 +411,38 @@ pub(crate) fn stage_in_place(
     if !matches!(status, ExitStatus::Success) {
         return Ok(Err(status));
     }
+    // a module the program imports that the project's files leave out is transpiled with the rest,
+    // and what is wrong in it is not reported, as the checker does not report it. each of them can
+    // import another
+    let mut handles = handles;
+    loop {
+        let beside = by_stage::project::imported_modules_beside(&db, &handles);
+        if beside.is_empty() {
+            break;
+        }
+        let emitted = by_stage::emit::check_and_transpile(
+            &db,
+            &beside,
+            &mut Emit {
+                config: &config,
+                gate: CheckGate::ParseErrorsOnly,
+                rebuilder: &rebuilder,
+                requirements: &mut requirements,
+                runtime: Some(&mut layout),
+                roots: &roots,
+                root: &root,
+            },
+            |emitted| {
+                entries.push(cache.store_module(emitted)?);
+                Ok(())
+            },
+        )?;
+        if !emitted.ok {
+            render_diagnostics(&db, &emitted.diagnostics)?;
+            return Ok(Err(ExitStatus::Failure));
+        }
+        handles.extend(beside);
+    }
     // the runner finds these by name, whatever `sys.path` holds, so a module of the project that
     // is one of them could never be imported
     let own: Vec<PathBuf> = OWN_MODULE_FILES
@@ -4693,7 +4725,7 @@ def is_package_in_place(path):
     one with an `__init__.by`, or a directory the checker reads as a package without an
     initializer. A directory with an initializer of python's own is python's to answer for."""
     real = _by_key(path)
-    return os.path.join(real, "__init__.by") in _BY_SOURCES or real in _BY_PACKAGES
+    return _by_key(os.path.join(real, "__init__.by")) in _BY_SOURCES or real in _BY_PACKAGES
 
 
 class _ByDirectoryPackageLoader(_bootstrap_external.FileLoader, _bootstrap_external.SourceLoader):
@@ -4795,7 +4827,7 @@ class _ByDirectoryFinder(importlib.machinery.FileFinder):
         # changed: what is in it is then known without looking again
         spec = super().find_spec(fullname, target)
         listed = self._path_cache
-        initializer = os.path.join(real_package_dir, "__init__.by")
+        initializer = _by_key(os.path.join(real_package_dir, "__init__.by"))
         if initializer in _BY_SOURCES or (
             tail in listed and os.path.isfile(initializer) and _added(initializer)
         ):
@@ -5075,7 +5107,9 @@ def _retranspiled(by_path, key):
     real = _by_key(by_path)
     attempt = (real, _held(by_path))
     if attempt not in _UNTRANSPILABLE:
-        asked = [attempt]
+        # each named to `by` as the module was found, which a link out of the project can make
+        # another path than the one it is kept under here
+        asked, named = [attempt], [by_path]
         if key is not None:
             for other, other_key in list(_BY_SOURCES.items()):
                 if other == real or other_key in _STALE or _matches(other_key, other):
@@ -5083,7 +5117,8 @@ def _retranspiled(by_path, key):
                 saved = (other, _held(other))
                 if saved not in _UNTRANSPILABLE:
                     asked.append(saved)
-        _ask_by(asked)
+                    named.append(SOURCEMAP[other_key][0])
+        _ask_by(asked, named)
         new = _BY_SOURCES.get(real)
         if new is not None and new != key:
             return new
@@ -5095,7 +5130,7 @@ def _retranspiled(by_path, key):
     _SAID.add(attempt)
     if key is None:
         sys.stderr.write(
-            f"note: {by_path} was added since the program started, and could not be transpiled, "
+            f"note: the program has no transpile of {by_path}, which `by` could not transpile, "
             f"so it is not imported: {failure}\n"
         )
         return None
@@ -5106,11 +5141,10 @@ def _retranspiled(by_path, key):
     return key
 
 
-def _ask_by(asked):
+def _ask_by(asked, paths):
     """Have `by` transpile the `.by` modules `asked`, each a path and the digest of what it held,
-    as the run transpiled the rest, and add each it transpiled to the map: why it transpiled none
-    of the others is kept for what each held."""
-    paths = [path for path, _ in asked]
+    named to it as `paths`, as the run transpiled the rest, and add each it transpiled to the map:
+    why it transpiled none of the others is kept for what each held."""
     try:
         result = _STDLIB.subprocess.run(
             [BY, "retranspile", _RUN_DIR, *paths],

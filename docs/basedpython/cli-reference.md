@@ -122,7 +122,11 @@ and no bytecode is written beside it, where it would be the cache of a `.py` of 
 name. a `.py` module of the project is imported by python from where it is, and
 python writes its bytecode where it always does. a `.by` that is a link to another is a
 module of its own, as a `.py` that is one is to python: imported by its own name, its
-`__file__` the link
+`__file__` the link. a `.by` module the program imports that the project's files leave
+out, one in a directory the project reaches through a link to outside it or one its
+configuration excludes, is a module of the program as the checker reads it: it is
+transpiled with the rest, and what is wrong in it is not reported, as the checker
+reports nothing of it
 
 a module name runs as `python -m` runs one, but with the project's directories on
 `sys.path` in place of the working directory, and a path runs the file as a script,
