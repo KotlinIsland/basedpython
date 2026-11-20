@@ -5136,7 +5136,7 @@ fn retranspile_refuses_a_file_that_is_not_a_module_of_the_run() {
     assert!(
         answers[0]["refused"]
             .as_str()
-            .is_some_and(|refused| refused.contains("is not the directory of a program")),
+            .is_some_and(|refused| refused.contains("is not a run directory of the run cache")),
         "{answers:?}"
     );
 }
