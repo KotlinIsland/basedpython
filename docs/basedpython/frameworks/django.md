@@ -180,12 +180,16 @@ class MyModel(models.Model):
 
 ### cross-module reverse accessors
 
-reverse accessors only work within the same module. if you define `Book` in `app/models/book.py` and `Author` in `app/models/author.py`, then `author.book_set` won't resolve, and `Author.objects.filter(book__title="x")` reports that `Author` has no field `book`. move related models to the same file, or annotate the accessor:
+reverse relations only work within the same module. if you define `Book` in `app/models/book.py` and `Author` in `app/models/author.py`, then `author.book_set` won't resolve, and `Author.objects.filter(book__title="x")` reports that `Author` has no field `book`. move related models to the same file to fix both
+
+annotating the accessor makes the accessor resolve, but not the lookup: a lookup spans a relation by its query name, which the annotation doesn't declare, so `filter(book__title="x")` is still reported
 
 ```by
+from django.db.models.fields.related_descriptors import RelatedManager
+
 class Author(models.Model):
     ...
-    book_set: RelatedManager[Book]  # explicit annotation
+    book_set: RelatedManager[Book]  # `author.book_set` resolves, `book__title` is still reported
 ```
 
 ### dynamic model construction
