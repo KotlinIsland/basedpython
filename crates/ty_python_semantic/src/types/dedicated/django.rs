@@ -2831,23 +2831,34 @@ pub(in crate::types) fn metaclass_consumes<'db>(
     name: &str,
     value_ty: Type<'db>,
 ) -> bool {
-    let Some(metaclass) = class
+    // this is asked of every member of every class, so what the binding itself
+    // says is asked first: most members are neither a `Meta` nor an instance
+    if name == "Meta" && metaclass_has_base_named(db, class, "django.db.models.base", "ModelBase") {
+        return model_abstractness(db, class) == Some(false);
+    }
+    let Some(field) = instance_static_class(db, env, value_ty) else {
+        return false;
+    };
+    metaclass_has_base_named(
+        db,
+        class,
+        "rest_framework.serializers",
+        "SerializerMetaclass",
+    ) && has_base_named(db, field, "rest_framework.fields", "Field")
+}
+
+/// `class`'s metaclass has a base declared as `name` in the module `module`
+fn metaclass_has_base_named(
+    db: &dyn Db,
+    class: StaticClassLiteral<'_>,
+    module: &str,
+    name: &str,
+) -> bool {
+    class
         .metaclass(db)
         .as_class_literal()
         .and_then(ClassLiteral::as_static)
-    else {
-        return false;
-    };
-    if name == "Meta" && has_base_named(db, metaclass, "django.db.models.base", "ModelBase") {
-        return model_abstractness(db, class) == Some(false);
-    }
-    has_base_named(
-        db,
-        metaclass,
-        "rest_framework.serializers",
-        "SerializerMetaclass",
-    ) && instance_static_class(db, env, value_ty)
-        .is_some_and(|field| has_base_named(db, field, "rest_framework.fields", "Field"))
+        .is_some_and(|metaclass| has_base_named(db, metaclass, module, name))
 }
 
 /// the serializer class a drf view's own `serializer_class` names. `None` when
