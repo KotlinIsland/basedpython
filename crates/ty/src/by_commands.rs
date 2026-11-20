@@ -2870,6 +2870,7 @@ import itertools
 import os
 import pathlib
 import pprint
+import re
 import sys
 import traceback
 import types
@@ -2952,40 +2953,114 @@ class _ByDoctests:
 
 
 class _ByDoctestModule(DoctestModule):
-    """The doctests of a `.by` module, each at the `.by` line its example is on.
+    """The doctests of a `.by` module, each example at the `.by` line it is on.
 
-    pytest names an example's line by the line its docstring's quotes open on, and the line of
-    the example in the docstring's value, which starts on that line in python. A `.by` docstring
-    whose opening quotes end their line is dedented (see basedpython's dedented strings), and its
-    value starts on the line after them, as it does after quotes that continue their line."""
+    pytest names an example's line by the line doctest found its docstring's quotes on and the
+    line of the docstring's value the example is on, which in python start on one line. A `.by`
+    docstring can be dedented (see basedpython's dedented strings), whose value starts on the
+    line after its quotes. So each example is at the `.by` line of the text its line of the value
+    starts with, which the transpile's literal python reads the value from has copied."""
 
     def collect(self):
         for item in super().collect():
             test = getattr(item, "dtest", None)
-            if test is not None and test.lineno is not None:
-                test.lineno += _value_offset(test)
+            lines = None if test is None or test.lineno is None else _value_lines(test)
+            if lines is not None:
+                for example in test.examples:
+                    line = lines[example.lineno] if example.lineno < len(lines) else None
+                    if line is not None:
+                        example.lineno = line - 1 - test.lineno
             yield item
 
 
-def _value_offset(test):
-    # how many lines after the line its quotes open on the value of the docstring of `test`
-    # starts: one for quotes followed by nothing but a line break, or a `\` that continues the line,
-    # which the value does not start with, and none otherwise
-    import linecache
-    import re
+def _value_lines(test):
+    """The `.by` line each line of the value of the docstring of `test` starts on, 1-based, `None`
+    for one that starts with no text of the `.by`'s: read off the docstring of the module's
+    transpile at the `.by` line doctest found its quotes on. `None` when the transpile holds no
+    one docstring there."""
+    transpile = _by_runner.transpile_of(test.filename)
+    if transpile is None:
+        return None
+    with open(transpile, "rb") as handle:
+        source = handle.read().decode("utf-8")
+    found = [
+        node.body[0].value
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+        and isinstance(node.body[0].value.value, str)
+        and _by_runner.project_location(transpile, node.body[0].value.lineno)[1]
+        == test.lineno + 1
+    ]
+    if len(found) != 1:
+        return None
+    literal = found[0]
+    starts = _value_starts(
+        ast.get_source_segment(source, literal), literal.lineno, literal.col_offset
+    )
+    # one literal holds a line of the value for each line break in the value
+    if starts is None or len(starts) != literal.value.count("\n") + 1:
+        return None
+    return [_by_runner.project_line(transpile, line, column) for line, column in starts]
 
-    lines = linecache.getlines(test.filename)
-    if test.lineno >= len(lines):
-        return 0
-    # how python's doctest finds the line a docstring opens on
-    opening = re.match(r"(^|.*:)\s*\w*(\"|')", lines[test.lineno])
-    if opening is None:
-        return 0
-    quotes = opening.group(2) * 3
-    rest = lines[test.lineno][opening.end() - 1 :]
-    if not rest.startswith(quotes) or rest[3:].rstrip("\r\n") not in ("", "\\"):
-        return 0
-    return 0 if test.docstring.startswith(("\n", "\r")) else 1
+
+# an escape of a python string literal that is not raw
+_ESCAPE = re.compile(
+    r"\\(?:[0-7]{1,3}|x[0-9a-fA-F]{2}|N\{[^}]*\}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)", re.DOTALL
+)
+
+
+def _value_starts(literal, line, column):
+    """Where in the source each line of the value of the python string literal `literal`, written
+    from `column` of `line` on, starts, a 1-based line and a column in bytes: where the first of
+    its text is written, after a line break written as itself or as an escape, and after a `\\`
+    that continues the line before any of it."""
+    prefix = len(literal) - len(literal.lstrip("bBfFrRtTuU"))
+    quote = literal[prefix : prefix + 3]
+    if quote not in ('"""', "'''"):
+        quote = literal[prefix : prefix + 1]
+    if not quote or len(literal) < prefix + 2 * len(quote) or not literal.endswith(quote):
+        return None
+    raw = "r" in literal[:prefix].lower()
+    opened = prefix + len(quote)
+    body = literal[opened : len(literal) - len(quote)].replace("\r\n", "\n").replace("\r", "\n")
+    column += len(literal[:opened].encode("utf-8"))
+    starts = [(line, column)]
+    # whether any of the text of the line of the value begun last is written yet
+    started = False
+    index = 0
+    while index < len(body):
+        written = body[index]
+        if written == "\\" and not raw:
+            written = _ESCAPE.match(body, index).group()
+        index += len(written)
+        if written in ("\n", "\\\n"):
+            line, column = line + 1, 0
+            if written == "\n":
+                starts.append((line, column))
+                started = False
+            elif not started:
+                starts[-1] = (line, column)
+            continue
+        column += len(written.encode("utf-8"))
+        started = True
+        if len(written) > 1 and _unescaped(written) == "\n":
+            starts.append((line, column))
+            started = False
+    return starts
+
+
+def _unescaped(escape):
+    # what python reads the escape `escape` as
+    import codecs
+    import warnings
+
+    with warnings.catch_warnings():
+        # an escape python does not know is its text, as python reads it
+        warnings.simplefilter("ignore")
+        return codecs.decode(escape.encode("latin-1", "backslashreplace"), "unicode_escape")
 
 
 class _ByPackages:
@@ -4694,6 +4769,18 @@ def _by_span(columns, generated_widths, width, line, end_line, column, end_colum
     return first_line, last_line, first_column, last_column + last_length
 
 
+def project_line(path, line, column):
+    """The line of the project file of the text at `column`, in bytes, of `line`, 1-based, of the
+    file at `path`: a module's transpile moves text copied from its `.by` to the line it was
+    copied from. `None` for text the transpiler wrote, and for a location past its line's end."""
+    lines = _by_lines(path)
+    if lines is None:
+        return line
+    _, _, _, by_span = lines
+    span = by_span(line, line, column, column + 1)
+    return None if span is None else span[0]
+
+
 def project_location(path, line):
     """The project file a location stands for and the line of it, 1-based: a module's
     transpile moves to the line of its `.by`. A location in no transpile is its own.
@@ -4887,6 +4974,12 @@ def _in_place_compiler(fullname, by_path):
 def is_by_module(path):
     """Whether `path` is a `.by` module of the program."""
     return _by_key(path) in _BY_SOURCES
+
+
+def transpile_of(path):
+    """The transpile of the `.by` module of the program at `path`, as the run made it, or `None`
+    for a path that is none."""
+    return _BY_SOURCES.get(_by_key(path))
 
 
 def package_directory(spec):

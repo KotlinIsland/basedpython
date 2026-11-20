@@ -581,6 +581,12 @@ pytest's own rules about the `.py` a build writes for each, at its path with `.p
     its directory, a namespace package's: the plugin has it import a package of the
     program by its directory, its `__init__.by` among them, and takes the program's spec
     of the package as the directory's (`package_directory`)
+- pytest names a doctest example's line by the line doctest found its docstring's
+    quotes on and the line of the docstring's value it is on, which start on one line in
+    python, and not in a dedented `.by` docstring. `_ByDoctestModule` reads the literal
+    python reads the value from in the module's transpile, finds where each line of the
+    value starts in it, and moves the example to the `.by` line of the text there, which
+    the dedent copies from the `.by` (`project_line`)
 - pytest looks for a `conftest.py` alone. the plugin wraps the plugin manager's
     `_loadconftestmodules`: after pytest's own search of a directory and its parents,
     it imports each `conftest.by` among them with pytest's `_importconftest`, and puts

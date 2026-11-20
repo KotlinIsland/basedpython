@@ -4749,8 +4749,10 @@ fn run_in_place_pytest_imports_the_packages_holding_a_test_module_in_each_import
     }
 }
 
-/// a doctest of a `.by` module that fails is reported at the `.by` line of its example, whose
-/// docstring's value starts on the line after its quotes, as a dedented string's does
+/// a doctest of a `.by` module that fails is reported at the `.by` line of its example: in a
+/// dedented docstring, whose value starts on the line after its quotes, with a blank first line
+/// or not, after a `\` continuing its quotes' line, and on the line of a line break written as
+/// an escape
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -4766,7 +4768,10 @@ fn run_in_place_pytest_reports_a_failing_doctest_at_the_line_of_its_example() {
     }
     fs::write(
         dir.path().join("doubling.by"),
-        "\"\"\"\n>>> 1 + 1\n3\n\"\"\"\n\n\ndef double(x: int) -> int:\n    \"\"\"\n    >>> double(2)\n    5\n    \"\"\"\n    return x * 2\n",
+        "\"\"\"\n>>> 1 + 1\n3\n\"\"\"\n\n\ndef double(x: int) -> int:\n    \"\"\"\n    >>> double(2)\n    5\n    \"\"\"\n    return x * 2\n\n\n\
+         def blank() -> None:\n    \"\"\"\n\n    >>> 1\n    2\n    \"\"\"\n\n\n\
+         def continued() -> None:\n    \"\"\"\\\n    >>> 1\n    2\n    \"\"\"\n\n\n\
+         def escaped() -> None:\n    \"\\n>>> 1\\n2\"\n",
     )
     .unwrap();
 
@@ -4786,8 +4791,9 @@ fn run_in_place_pytest_reports_a_failing_doctest_at_the_line_of_its_example() {
     assert_eq!(status, Some(1), "{stdout}");
     let file = canonical(&dir.path().join("doubling.by"));
     assert!(
-        stdout.contains(&format!("{file}:2: DocTestFailure"))
-            && stdout.contains(&format!("{file}:9: DocTestFailure")),
+        [2, 9, 18, 25, 31]
+            .iter()
+            .all(|line| stdout.contains(&format!("{file}:{line}: DocTestFailure"))),
         "{stdout}"
     );
 }

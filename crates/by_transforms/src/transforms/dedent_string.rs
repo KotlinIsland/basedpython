@@ -29,6 +29,7 @@ impl AstPass for DedentString<'_> {
             source: self.source,
             fields: &ctx.fstring_fields,
             edits: Vec::new(),
+            templates: Vec::new(),
             strings: Vec::new(),
             reads_text: false,
             errors: Vec::new(),
@@ -38,6 +39,7 @@ impl AstPass for DedentString<'_> {
         }
         let State {
             edits,
+            templates,
             strings,
             reads_text,
             errors,
@@ -47,6 +49,7 @@ impl AstPass for DedentString<'_> {
             ctx.runtime.insert(crate::runtime::TEXT);
         }
         ctx.text_edits.extend(edits);
+        ctx.template_edits.extend(templates);
         ctx.template_edits.extend(
             strings
                 .into_iter()
@@ -62,6 +65,8 @@ struct State<'src> {
     /// holds no line continuation
     fields: &'src FStringFields,
     edits: Vec<(TextRange, String)>,
+    /// a literal written to hold the text of the runs its dedent keeps, copied from the source
+    templates: Vec<(TextRange, Vec<Fragment>)>,
     /// a plain literal written as the string it holds, where it has no literal spelling
     strings: Vec<(TextRange, String)>,
     /// whether an edit calls [`crate::runtime::TEXT`]
@@ -86,7 +91,7 @@ impl State<'_> {
             }
             Dedent::Runs { runs, .. } => {
                 let written = dedented_literal(self.source, string, flags, &runs, literals);
-                self.edits.push((string, written));
+                self.templates.push((string, written));
             }
         }
     }
@@ -187,7 +192,7 @@ fn literal_ranges(elements: &InterpolatedStringElements) -> Vec<TextRange> {
 }
 
 /// the literal `string` written so that it holds the text of `runs`, the runs of the
-/// source its dedent keeps
+/// source its dedent keeps, each copied from where it is in the source
 ///
 /// the text is written between a quote ending in a line continuation and a line
 /// continuation before the closing quote, so the literal keeps the lines it was written
@@ -201,7 +206,7 @@ fn dedented_literal(
     flags: AnyStringFlags,
     runs: &[TextRange],
     literals: Option<Vec<TextRange>>,
-) -> String {
+) -> Vec<Fragment> {
     let quote = flags.quote_str();
     let opener = &source[TextRange::at(string.start(), flags.opener_len())];
     let mut prefix = opener[..opener.len() - quote.len()].to_owned();
@@ -211,15 +216,16 @@ fn dedented_literal(
     }
     let quote_char = flags.quote_style().as_char();
 
-    let mut content = String::new();
+    let mut fragments = vec![Fragment::Lit(format!("{prefix}{quote}\\\n"))];
     // the runs and the literal text are both in source order, so one pass over each
     // finds the literal text every character of the runs is in
     let mut literals = literals.map(|literals| literals.into_iter().peekable());
     for run in runs {
         if !raw {
-            content.push_str(&source[*run]);
+            fragments.push(Fragment::Src(*run));
             continue;
         }
+        let mut copied = run.start();
         for (index, c) in source[*run].char_indices() {
             let offset = run.start() + TextSize::try_from(index).unwrap_or_default();
             let is_literal = match &mut literals {
@@ -235,12 +241,19 @@ fn dedented_literal(
                 }
             };
             if (c == '\\' || c == quote_char) && is_literal {
-                content.push('\\');
+                if copied < offset {
+                    fragments.push(Fragment::Src(TextRange::new(copied, offset)));
+                }
+                fragments.push(Fragment::Lit("\\".to_owned()));
+                copied = offset;
             }
-            content.push(c);
+        }
+        if copied < run.end() {
+            fragments.push(Fragment::Src(TextRange::new(copied, run.end())));
         }
     }
-    format!("{prefix}{quote}\\\n{content}\\\n{quote}")
+    fragments.push(Fragment::Lit(format!("\\\n{quote}")));
+    fragments
 }
 
 #[cfg(test)]
