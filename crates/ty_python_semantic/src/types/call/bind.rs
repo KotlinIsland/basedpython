@@ -1766,7 +1766,7 @@ impl<'db> Bindings<'db> {
     /// basedpython: the name of the parameter each of the call's source-order arguments was
     /// matched to, for a non-overloaded callee whose parameters all matched. an argument has
     /// none when it matched more than one parameter (a splat), or a variadic one
-    pub(crate) fn plain_callee_parameter_names(
+    pub(in crate::types) fn plain_callee_parameter_names(
         &self,
         db: &'db dyn Db,
         argument_count: usize,
