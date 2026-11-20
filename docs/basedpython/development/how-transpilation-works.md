@@ -406,8 +406,19 @@ the program runs in, where one can be added while it runs, with a
     `_by_boot`, which every python the program starts imports
 - a `.by` the map has no entry for, added since the run started, which `by` transpiles
     as it transpiles a module saved since (see below), and a directory python would
-    make a namespace package of, which `by retranspile` answers whether the checker
-    reads as a package without an initializer
+    make a namespace package of that holds a basedpython module the map has no entry
+    for, which `by retranspile` answers whether the checker reads as a package without
+    an initializer. the checker reads a directory as one only when it holds a
+    basedpython module, and the run read each it had an entry for, so a directory
+    holding none it has no entry for is the namespace package portion python makes of it,
+    which a module of its name later on `sys.path` is imported ahead of, without asking
+
+the runner imports what the import support uses as it answers an import, `subprocess`,
+`json`, `hashlib` and `dis`, as it is loaded, from the installation's entries of
+`sys.path`, and leaves them and every module they imported out of `sys.modules`
+(`_privately`): an import made while it answers one would be answered by it again, and
+the program imports each of those names as it would were there no import support, the
+project's own module where the checker reads one
 
 the map names each `.by` with the links of its directory resolved and its own name
 kept, and the runner looks a path up the same way (`_by_key`), so a `.by` that is a
