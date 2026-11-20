@@ -551,12 +551,16 @@ fn modified(path: &Path) -> Option<SystemTime> {
         .ok()
 }
 
-/// whether a process holds the lock at `path`
-fn is_locked(path: &Path) -> bool {
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+/// the lock at `path`, held exclusively, or `None` when a process holds it, or it cannot be
+/// opened
+///
+/// a process that takes a run directory's lock looks for the run directory once it holds it, and
+/// the run directory goes only while garbage collection holds the lock: so a process either holds
+/// the lock first, and the run directory stays, or finds it gone
+fn lock_exclusively(path: &Path) -> Option<File> {
+    let file = open_lock(path).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
 }
 
 fn children(path: &Path) -> Vec<PathBuf> {
@@ -603,11 +607,15 @@ fn collect_garbage(dir: &Path) {
         let Some(name) = run.file_name().map(ToOwned::to_owned) else {
             continue;
         };
-        if index < KEPT_RUNS || is_locked(&locks.join(&name)) {
+        let held = (index >= KEPT_RUNS)
+            .then(|| lock_exclusively(&locks.join(&name)))
+            .flatten();
+        let Some(held) = held else {
             kept.push(run);
             continue;
-        }
+        };
         discard(dir, &run);
+        drop(held);
         let _ = fs::remove_file(locks.join(&name));
     }
     for lock in children(&locks) {
@@ -663,11 +671,26 @@ fn collect_abandoned_projects(parent: &Path, own: &Path, now: SystemTime) {
         if lock.try_lock().is_err() || !abandoned(&lock_path) {
             continue;
         }
-        for part in [RUNS, OBJECTS, LOCKS] {
+        // a program still running out of a run directory holds its lock, however long ago its
+        // run started, and a process that takes one once these are let go of finds its run
+        // directory gone
+        let Some(held) = children(&project.join(LOCKS))
+            .iter()
+            .map(|run_lock| lock_exclusively(run_lock))
+            .collect::<Option<Vec<File>>>()
+        else {
+            continue;
+        };
+        for part in [RUNS, OBJECTS] {
             let path = project.join(part);
             if path.exists() {
                 discard(&project, &path);
             }
+        }
+        drop(held);
+        let locks = project.join(LOCKS);
+        if locks.exists() {
+            discard(&project, &locks);
         }
         for leftover in children(&project.join(TMP)) {
             remove(&leftover);
@@ -777,8 +800,10 @@ mod tests {
         };
         let abandoned = make("abandoned-0", long_ago);
         let recent = make("recent-0", now);
+        // a program running out of a run directory holds the run's lock, and not the project's,
+        // which its run let go of once the run directory was in place
         let busy = make("busy-0", long_ago);
-        let held = open_lock(&busy.join(LOCK)).unwrap();
+        let held = open_lock(&busy.join(LOCKS).join("run")).unwrap();
         held.lock_shared().unwrap();
 
         collect_abandoned_projects(&parent, &own, now);
