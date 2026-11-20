@@ -43,7 +43,7 @@ use ruff_db::diagnostic::{Diagnostic, DisplayDiagnosticConfig, FileResolver, Sev
 use ty_project::ProjectDatabase;
 
 use crate::emit::{CheckGate, Emit, Emitted, Transpiled, check_and_transpile};
-use crate::project::{BY_SOURCES, Rebuilder, project_sources};
+use crate::project::{BY_SOURCES, Rebuilder, project_sources, resolved_directory};
 use crate::record::{BY_BUILD_FILENAME, BuildRecord, build_identity};
 use crate::sourcemap::{
     BY_SOURCEMAP_FILENAME, RewriteRefusal, TracebackEntry, content_digest, describe_module,
@@ -236,7 +236,7 @@ pub fn restage(
     let mut seen = HashSet::new();
     let files: Vec<&Path> = files
         .iter()
-        .filter(|file| seen.insert(dunce::canonicalize(file).unwrap_or_else(|_| (*file).clone())))
+        .filter(|file| seen.insert(resolved_directory(file)))
         .map(PathBuf::as_path)
         .collect();
 
@@ -275,7 +275,7 @@ pub fn restage(
         sources: project_sources(db, BY_SOURCES, &record.project_root, Some(build_directory))
             .into_iter()
             .map(|(path, file)| {
-                let resolved = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let resolved = resolved_directory(&path);
                 (path, file, resolved)
             })
             .collect(),
@@ -341,7 +341,7 @@ fn restage_transpiled(
     let db = tree.db;
     // the build's own file set, so a source the project excludes is refused here
     // rather than transpiled into a slot the build never wrote
-    let wanted = dunce::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let wanted = resolved_directory(file);
     let Some((source, source_file, _)) = tree
         .sources
         .iter()

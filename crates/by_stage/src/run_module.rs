@@ -32,7 +32,7 @@ use ty_module_resolver::{ModuleName, file_to_module, resolve_module_confident};
 use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::Db as _;
 
-use crate::project::{BY_SOURCES, module_roots, project_sources};
+use crate::project::{BY_SOURCES, module_roots, project_sources, resolved_directory};
 use crate::staging::placement_base;
 use crate::verbatim::verbatim_destination;
 
@@ -268,7 +268,7 @@ pub fn run_argument(
     let absolute = absolute_as_typed(cwd, argument);
     // canonical, as the project's files are, so a file of the project is found among them
     // however the path to it was written
-    let file = dunce::canonicalize(&absolute).unwrap_or_else(|_| absolute.clone());
+    let file = resolved_directory(&absolute);
     if !is_staged_file(db, root, roots, out, &file) {
         return Err(UnrunnableFile {
             path: PathBuf::from(argument),
@@ -331,9 +331,7 @@ fn is_staged_file(
     }
     project_sources(db, BY_SOURCES, root, None)
         .iter()
-        .any(|(source, _)| {
-            source == file || dunce::canonicalize(source).is_ok_and(|source| source == file)
-        })
+        .any(|(source, _)| source == file || resolved_directory(source) == file)
 }
 
 /// A file `by run` was given by its path that the build does not stage, so it is no file of the

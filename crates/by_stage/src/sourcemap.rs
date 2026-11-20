@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 use by_transforms::columns::{ColumnOrigin, Columns};
 
 use crate::emit::Transpiled;
+use crate::project::resolved_directory;
 use crate::record::build_identity;
 use crate::staging::Staging;
 
@@ -83,8 +84,7 @@ pub fn stage_module(
 pub(crate) fn describe_module(emitted: &Transpiled<'_>) -> TracebackEntry {
     TracebackEntry {
         py_path: PathBuf::new(),
-        by_path: dunce::canonicalize(emitted.by_path)
-            .unwrap_or_else(|_| emitted.by_path.to_path_buf()),
+        by_path: resolved_directory(emitted.by_path),
         line_map: emitted.line_map.to_vec(),
         columns: emitted.columns.to_vec(),
         by_source: emitted.by_source.to_owned(),

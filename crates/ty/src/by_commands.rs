@@ -3308,7 +3308,7 @@ class _ByModules(coverage.CoveragePlugin):
     def find_executable_files(self, src_dir):
         within = os.path.join(os.path.realpath(src_dir), "")
         for by_path, _ in SOURCEMAP.values():
-            if os.path.realpath(by_path).startswith(within):
+            if os.path.join(os.path.realpath(os.path.dirname(by_path)), "").startswith(within):
                 yield by_path
 
 
@@ -3676,9 +3676,18 @@ from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 # still match the filenames python reports in frames. the key the entry was
 # written under travels with it, because DIGESTS is keyed the unresolved way
 _BY_MAP = {os.path.realpath(py): (py, info) for py, info in SOURCEMAP.items()}
+
+
+def _by_key(path):
+    """`path`, a `.by` or a directory of the project, as the runner looks it up: its directory's
+    links resolved, and not its own. a `.by` that is a link to another is a module of its own, as
+    a `.py` that is one is to python, found by its own name, and named by it."""
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
 # the .by files themselves, which a module compiled by `_by_code` names in its frames,
 # with the key of the entry each was transpiled under
-_BY_SOURCES = {os.path.realpath(info[0]): py for py, info in SOURCEMAP.items()}
+_BY_SOURCES = {_by_key(info[0]): py for py, info in SOURCEMAP.items()}
 
 
 # the unpacking of the map's entries
@@ -3733,10 +3742,10 @@ _OWN_DISTRIBUTIONS = []
 # the project's root, as the frames of its hand-written modules name it
 _ROOT = os.path.realpath(ROOT)
 # the directories the checker reads as packages without an initializer
-_BY_PACKAGES = frozenset(map(os.path.realpath, PACKAGES))
+_BY_PACKAGES = frozenset(map(_by_key, PACKAGES))
 # each `.by` module `by run --compiled` built an extension of, with the name it was built for,
 # the extension and the digest of the `.by` it was built from
-_BY_EXTENSIONS = {os.path.realpath(by_path): built for by_path, built in EXTENSIONS.items()}
+_BY_EXTENSIONS = {_by_key(by_path): built for by_path, built in EXTENSIONS.items()}
 
 # entries a check has found no longer the files they were transpiled from. a `.by` can be
 # saved over at any moment of a run, so one that matched is checked again before a module
@@ -3833,7 +3842,7 @@ def _rewrite(frames, checked):
             i
             for i, f in enumerate(frames)
             if os.path.realpath(f.filename) in _BY_MAP
-            or os.path.realpath(f.filename) in _BY_SOURCES
+            or _by_key(f.filename) in _BY_SOURCES
             or _is_project_file(f.filename)
             or f.filename.startswith(_SESSION_INPUT)
         ),
@@ -3848,7 +3857,7 @@ def _rewrite(frames, checked):
     frames = [f for f in frames if os.path.realpath(f.filename) not in _MACHINERY]
     out = []
     for f in frames:
-        compiled_from = _BY_SOURCES.get(os.path.realpath(f.filename))
+        compiled_from = _BY_SOURCES.get(_by_key(f.filename))
         if compiled_from is not None and not _still_current(compiled_from, f.filename, checked):
             # its line is one of the file that was transpiled, which is gone. the
             # generated line it came from is named instead when it is the only one
@@ -3904,7 +3913,7 @@ def _program_stack(stack, evalue, checked):
     if (
         isinstance(evalue, SyntaxError)
         and evalue.filename is not None
-        and os.path.realpath(evalue.filename) in _BY_SOURCES
+        and _by_key(evalue.filename) in _BY_SOURCES
         and all(
             isinstance(frame, traceback.FrameSummary)
             and os.path.realpath(frame.filename) == _RUNNER
@@ -3951,8 +3960,8 @@ def runs_transpiled_code(tb):
     `.by`, as `_by_code` compiled it, or at those of the generated python, as the
     transpile of a `.by` saved since runs."""
     while tb is not None:
-        filename = os.path.realpath(tb.tb_frame.f_code.co_filename)
-        if filename in _BY_MAP or filename in _BY_SOURCES:
+        filename = tb.tb_frame.f_code.co_filename
+        if os.path.realpath(filename) in _BY_MAP or _by_key(filename) in _BY_SOURCES:
             return True
         tb = tb.tb_next
     return False
@@ -4266,7 +4275,7 @@ def _compiled(source, filename):
     return compile(source, filename, "exec", dont_inherit=True)
 
 
-def _by_code(origin, compile_source):
+def _by_code(origin, compile_source, filename):
     """The transpile at `origin` compiled by `compile_source` — `_compiled`, or as
     the loader `compile_like` names compiles it — and moved to the `.by` it was
     transpiled from.
@@ -4295,7 +4304,10 @@ def _by_code(origin, compile_source):
     lines = _by_lines(origin, compiling=True)
     if lines is None:
         return None
-    by_path, by_line, width, by_span = lines
+    _, by_line, width, by_span = lines
+    # named as the module's `__file__` is, which python names a module's code after: the path the
+    # module was found at, which a link on the way to it can make another than the map's
+    by_path = filename
     with open(origin, "rb") as handle:
         source = handle.read()
 
@@ -4393,7 +4405,7 @@ class _ByModuleLoader(_bootstrap_external.FileLoader, _bootstrap_external.Source
     def get_code(self, fullname):
         key = _current_key(self.path)
         compile_source = _in_place_compiler(fullname, self.path)
-        code = _by_code(key, compile_source)
+        code = _by_code(key, compile_source, self.path)
         if code is not None:
             return code
         # a `.by` saved over since it was transpiled, which `by` could not transpile again, as
@@ -4418,14 +4430,14 @@ def _in_place_compiler(fullname, by_path):
 
 def is_by_module(path):
     """Whether `path` is a `.by` module of the program."""
-    return os.path.realpath(path) in _BY_SOURCES
+    return _by_key(path) in _BY_SOURCES
 
 
 def is_package_in_place(path):
     """Whether the program imports the directory at `path` as a package of its own:
     one with an `__init__.by`, or a directory the checker reads as a package without an
     initializer. A directory with an initializer of python's own is python's to answer for."""
-    real = os.path.realpath(path)
+    real = _by_key(path)
     return os.path.join(real, "__init__.by") in _BY_SOURCES or real in _BY_PACKAGES
 
 
@@ -4482,7 +4494,7 @@ def _by_module_loader(fullname, path):
     its extension, when `by run --compiled` built one for that name of the `.by` as it is, and
     otherwise its transpile. A module saved since runs its transpile, which `_ByModuleLoader`
     has `by` make again, until a run builds the extension of it as it is then."""
-    built = _BY_EXTENSIONS.get(os.path.realpath(path))
+    built = _BY_EXTENSIONS.get(_by_key(path))
     if built is not None and built[0] == fullname and _digest_matches(path, built[2]):
         return _ByExtensionLoader(fullname, path, built[1])
     return _ByModuleLoader(fullname, path)
@@ -4694,7 +4706,7 @@ def _current_key(by_path):
     """The map's entry for the `.by` of a program run in place at `by_path`, as its module is
     loaded: the one its transpile has, or, for a `.by` saved since, the one `by` transpiles it
     into now."""
-    key = _BY_SOURCES[os.path.realpath(by_path)]
+    key = _BY_SOURCES[_by_key(by_path)]
     digests = DIGESTS.get(key)
     if key not in _STALE and digests is not None and _digest_matches(by_path, digests["by"]):
         return key
@@ -4716,7 +4728,7 @@ def _retranspiled(by_path, key):
             held = hashlib.sha256(handle.read()).hexdigest()
     except OSError:
         held = None
-    attempt = (os.path.realpath(by_path), held)
+    attempt = (_by_key(by_path), held)
     if attempt in _UNTRANSPILABLE:
         _STALE.add(key)
         return key
@@ -4738,7 +4750,7 @@ def _retranspiled(by_path, key):
         DIGESTS[new] = answer["digests"]
         COLUMNS[new] = answer["columns"]
         _BY_MAP[os.path.realpath(new)] = (new, SOURCEMAP[new])
-        _BY_SOURCES[os.path.realpath(answer["byPath"])] = new
+        _BY_SOURCES[_by_key(answer["byPath"])] = new
         return new
     if answer is not None:
         failure = answer["refused"] + "".join("\n  " + line for line in answer["diagnostics"])
@@ -4855,7 +4867,7 @@ def _run_script(origin, file, argv0, profiler=None):
     typed, made absolute, for `__file__`, and `argv0` for `argv[0]`, measured by `profiler` from
     its first line when there is one. a `.by` is its transpile, compiled at its lines, and a
     `.py` its own text, compiled under `file`, as python compiles a script."""
-    key = _BY_SOURCES.get(os.path.realpath(origin))
+    key = _BY_SOURCES.get(_by_key(origin))
     if key is None:
         loader = importlib.machinery.SourceFileLoader("__main__", file)
         main_module = _script_module(loader, file, argv0)
@@ -4953,7 +4965,7 @@ def _write_coverage(measurement, report):
     ran = {}
     files = {}
     for measured in data.measured_files():
-        real = os.path.realpath(measured)
+        real = _by_key(measured)
         lines = data.lines(measured) or []
         if real in _BY_SOURCES:
             key = _BY_SOURCES[real]

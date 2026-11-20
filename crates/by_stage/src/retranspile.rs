@@ -25,7 +25,7 @@ use ty_project::{Db as _, ProjectDatabase};
 use ty_static::EnvVars;
 
 use crate::emit::check_running;
-use crate::project::{PinnedVariables, build_recorded_run_project_db};
+use crate::project::{PinnedVariables, build_recorded_run_project_db, resolved_directory};
 use crate::record::{BuildRecord, build_identity};
 use crate::restage::{render_diagnostics, transpile_for_running};
 use crate::run_cache::RunDirectory;
@@ -300,17 +300,16 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         .files()
         .filter_map(|copy| std::fs::read_to_string(run.dir().join(copy)).ok())
         .collect();
-    let canonical = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let modules: BTreeSet<PathBuf> = record
         .modules
         .iter()
-        .map(|module| canonical(module))
+        .map(|module| resolved_directory(module))
         .collect();
     // each file refused for what it is, or the source it is to be transpiled from
     let asked: Vec<Result<(&PathBuf, &(PathBuf, ruff_db::files::File)), Retranspile>> = files
         .iter()
         .map(|file| {
-            let wanted = canonical(file);
+            let wanted = resolved_directory(file);
             // a `.by` the program was not transpiled with, one added since, is not a module the
             // program imports out of the map, and a transpile of it would be used by nothing
             if !modules.contains(&wanted) {
@@ -325,9 +324,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
             }
             sources
                 .iter()
-                .find(|(path, _)| {
-                    *path == wanted || dunce::canonicalize(path).is_ok_and(|path| path == wanted)
-                })
+                .find(|(path, _)| *path == wanted || resolved_directory(path) == wanted)
                 .map(|source| (file, source))
                 .ok_or_else(|| {
                     refuse(

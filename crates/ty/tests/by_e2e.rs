@@ -3426,6 +3426,62 @@ fn run_in_place_imports_a_directory_package_as_a_regular_package() {
     );
 }
 
+/// a `.by` that is a link to another is a module of its own, as a `.py` that is one is to python:
+/// imported by its own name, its `__file__` the link, and its frames named after it. a directory
+/// on `sys.path` that is a link to one of the project's names the modules found in it after the
+/// link too, in `__file__` and in a traceback alike
+#[cfg(unix)]
+#[test]
+fn run_in_place_imports_a_linked_module_by_its_own_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    fs::create_dir_all(root.join("real")).unwrap();
+    fs::write(
+        root.join("real/target.by"),
+        "def where() -> None:\n    raise RuntimeError(\"in target\")\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("real/target.by", root.join("alias.by")).unwrap();
+    std::os::unix::fs::symlink("real", root.join("linked")).unwrap();
+    fs::write(
+        root.join("main.by"),
+        "import importlib\n\
+         import sys\n\
+         import traceback\n\
+         \n\
+         import alias\n\
+         import real.target\n\
+         \n\
+         sys.path.insert(0, \"linked\")\n\
+         target = importlib.import_module(\"target\")\n\
+         \n\
+         for module in (alias, real.target, target):\n    \
+             try:\n        \
+                 module.where()\n    \
+             except RuntimeError as error:\n        \
+                 frame = traceback.extract_tb(error.__traceback__)[-1]\n        \
+                 print(module.__name__, module.__file__, frame.filename == module.__file__, frame.lineno ?? 0)\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(&root, cache.path(), &["main"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    let named = |name: &str| root.join(name).display().to_string();
+    assert_eq!(
+        stdout,
+        format!(
+            "alias {} True 2\nreal.target {} True 2\ntarget {} True 2\n",
+            named("alias.by"),
+            named("real/target.by"),
+            named("linked/target.by"),
+        ),
+        "{stderr}"
+    );
+}
+
 /// the program's frames name the `.by` files and lines it was written at, with python's carets
 /// under the part of the line that failed
 #[test]
