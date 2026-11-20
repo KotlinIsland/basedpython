@@ -1032,11 +1032,12 @@ reveal_type(Author.objects.get(pk=1).entry_set)  # revealed: RelatedManager[Entr
 Author.objects.filter(entry__author_rf=1)
 ```
 
-### A model made abstract by its `Meta`'s bases
+### A `Meta` that inherits `abstract`
 
-django reads `abstract` off a model's `Meta` as an attribute, so a `Meta` inheriting
-`abstract = True` makes the model abstract, and the relations it declares belong only to the
-concrete models inheriting it.
+django reads `abstract` off a model's `Meta` as an attribute, through that `Meta`'s own bases. Once
+it has made an abstract model, it sets `abstract = False` on the `Meta` it took from that model, so
+the documented idiom of a child's `Meta` inheriting its abstract parent's makes a concrete model,
+and the relations it declares are its own.
 
 ```py
 from django.db import models
@@ -1044,6 +1045,28 @@ from django.db import models
 class Author(models.Model):
     name = models.CharField(max_length=100)
 
+class Base(models.Model):
+    class Meta:
+        abstract = True
+
+class Child(Base):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta(Base.Meta):
+        ordering = ["id"]
+
+Author.objects.filter(child__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Author` has no field `chld` (in lookup `chld__id`)"
+Author.objects.filter(chld__id=1)
+```
+
+A `Meta` that is not one a model's body defines may have been bound as the `Meta` of an abstract
+model elsewhere, and reset there, so an `abstract = True` read from it may no longer hold. A model
+whose `Meta` inherits one, or is one, may be concrete, and the relations it declares are not
+reported.
+
+```py
 class AbstractMeta:
     abstract = True
 
@@ -1053,13 +1076,17 @@ class Draft(models.Model):
     class Meta(AbstractMeta):
         pass
 
+class Shared(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    Meta = AbstractMeta
+
 class Final(Draft):
     pass
 
 Author.objects.filter(final__id=1)  # no diagnostic
-
-# error: [invalid-field-lookup] "Model `Author` has no field `draft` (in lookup `draft__id`)"
-Author.objects.filter(draft__id=1)
+Author.objects.filter(draft__id=1)  # no diagnostic
+Author.objects.filter(shared__id=1)  # no diagnostic
 ```
 
 A model whose abstractness can't be told may declare its relations or not, so their names are not
@@ -1132,6 +1159,15 @@ class Restaurant(Place):
         ordering = ["-id"]
 ```
 
+A `Meta` inheriting the abstract parent's makes a concrete model too: django has reset that `Meta`'s
+`abstract` by then.
+
+```py
+class Bin(Stamped):
+    class Meta(Stamped.Meta):  # no diagnostic
+        ordering = ["-id"]
+```
+
 Reading `Meta` off a concrete model finds what its bases leave: an abstract model's `Meta`, whose
 `abstract` django has reset, or nothing at all.
 
@@ -1154,9 +1190,9 @@ class Archived(Stamped):
         abstract = True
 ```
 
-django reads `abstract` off the `Meta` as an attribute, through that `Meta`'s own bases, for its
-truth value. A model whose abstractness can't be told may keep its `Meta`, so that `Meta` is checked
-too.
+A model whose abstractness can't be told may keep its `Meta`, so that `Meta` is checked too: one
+whose `Meta` inherits `abstract = True` from a class that may have been the `Meta` of another
+abstract model, and reset there, or one whose `abstract` has no known truth value.
 
 ```py
 class AbstractMeta:
@@ -1224,6 +1260,16 @@ class Bad(models.Model):
             # error: [invalid-field-lookup] "Model `Bad` has no field `alsonope` (in `ordering`)"
             "-alsonope",
         ]
+```
+
+django checks the ordering of the models it registers, which an abstract model is not, so an
+abstract model's ordering may name a field only the models inheriting it have.
+
+```py
+class Stamped(models.Model):
+    class Meta:
+        abstract = True
+        ordering = ["id"]  # no diagnostic
 ```
 
 ## `Meta.ordering` refusals

@@ -19,13 +19,16 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::ScopeId;
-use ty_python_core::{ProgramFile, Truthiness, global_scope, place_table, use_def_map};
+use ty_python_core::{
+    ProgramFile, Truthiness, global_scope, place_table, semantic_index, use_def_map,
+};
 
 use crate::place::{Place, known_module_symbol, place_from_bindings};
 use crate::types::ProgramEnvironment;
 use crate::types::call::{Argument, CallArguments};
 use crate::types::class::{CodeGeneratorKind, Field, FieldKind};
 use crate::types::function::FunctionType;
+use crate::types::infer::original_class_type;
 use crate::types::list_members::all_end_of_scope_members;
 use crate::types::member::class_member;
 use crate::types::name_fallback::claimed_by_name_resolution;
@@ -633,7 +636,10 @@ fn is_django_module(db: &dyn Db, file: File) -> bool {
 ///
 /// django's `ModelBase` pops the `Meta` the class body binds and reads
 /// `getattr(attr_meta, "abstract", False)` for its truth value: an inherited
-/// `Meta` does not count, but the popped one's own bases do
+/// `Meta` does not count, but the popped one's own bases do. once it has made
+/// an abstract model, it sets `abstract = False` on that model's popped `Meta`,
+/// so a `Meta` another model popped before reads as falsy from then on: it was
+/// either reset, or it was falsy already when that model was made
 #[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
 pub(in crate::types) fn model_abstractness<'db>(
     db: &'db dyn Db,
@@ -651,25 +657,102 @@ pub(in crate::types) fn model_abstractness<'db>(
     if meta.metaclass(db) != KnownClass::Type.to_class_literal(db, env) {
         return None;
     }
+    // whether a class read so far may have had its `abstract` reset to `False`
+    // by a model made before this one, which would make the answer `False`
+    let mut may_be_reset = false;
     for base in meta.iter_mro(db, None) {
         let base = match base {
             ClassBase::Class(base) => base.class_literal(db).as_static()?,
             ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => continue,
             _ => return None,
         };
-        match end_of_body_binding(db, env, base, "abstract") {
+        let own_abstract = end_of_body_binding(db, env, base, "abstract");
+        match popped_before(db, base, class) {
+            PoppedBefore::No => {}
+            PoppedBefore::By(model) => {
+                if matches!(own_abstract, EndOfBodyBinding::Bound(_)) {
+                    return Some(false);
+                }
+                match model_abstractness(db, model) {
+                    Some(true) => return Some(false),
+                    Some(false) => {}
+                    None => may_be_reset = true,
+                }
+            }
+            PoppedBefore::Unknown => may_be_reset = true,
+        }
+        match own_abstract {
             EndOfBodyBinding::Unbound => {}
             EndOfBodyBinding::Bound(abstract_value) => {
                 return match abstract_value.bool(db, env) {
-                    Truthiness::AlwaysTrue => Some(true),
                     Truthiness::AlwaysFalse => Some(false),
-                    Truthiness::Ambiguous | Truthiness::Uninhabited => None,
+                    Truthiness::AlwaysTrue if !may_be_reset => Some(true),
+                    Truthiness::AlwaysTrue | Truthiness::Ambiguous | Truthiness::Uninhabited => {
+                        None
+                    }
                 };
             }
             EndOfBodyBinding::PossiblyUnbound => return None,
         }
     }
     Some(false)
+}
+
+/// whether `ModelBase` popped the class `meta` as some model's `Meta` before it
+/// makes `model`
+enum PoppedBefore<'db> {
+    /// it did not: `meta` is the `Meta` `model`'s own body defines
+    No,
+    /// `meta` is the `Meta` the body of this other model defines, popped when
+    /// that model was made
+    By(StaticClassLiteral<'db>),
+    /// any model may have bound it as its `Meta`
+    Unknown,
+}
+
+fn popped_before<'db>(
+    db: &'db dyn Db,
+    meta: StaticClassLiteral<'db>,
+    model: StaticClassLiteral<'db>,
+) -> PoppedBefore<'db> {
+    let scope = meta.definition(db).scope(db);
+    let index = semantic_index(db, scope.program_file(db));
+    let Some(owner) = index
+        .scope(scope.file_scope_id(db))
+        .node()
+        .as_class()
+        .and_then(|class| original_class_type(db, index.expect_single_definition(class)))
+        .and_then(ClassLiteral::as_static)
+    else {
+        return PoppedBefore::Unknown;
+    };
+    // only `ModelBase` pops a `Meta`, and only for a class with a model among its
+    // bases: a model other than `Model` itself
+    if !is_model(db, owner) || owner.is_known(db, KnownClass::DjangoModel) {
+        return PoppedBefore::Unknown;
+    }
+    let env = &ProgramEnvironment::from_file(owner.program_file(db));
+    if !matches!(
+        end_of_body_binding(db, env, owner, "Meta"),
+        EndOfBodyBinding::Bound(Type::ClassLiteral(ClassLiteral::Static(bound))) if bound == meta
+    ) {
+        return PoppedBefore::Unknown;
+    }
+    if owner == model {
+        return PoppedBefore::No;
+    }
+    // nothing outside its owner's body can reach `meta` before the owner is
+    // made, but a model nested in that body can
+    let model_scope = model.body_scope(db);
+    let nested_in_owner = model_scope.program_file(db) == scope.program_file(db)
+        && index
+            .ancestor_scopes(model_scope.file_scope_id(db))
+            .any(|(ancestor, _)| ancestor == scope.file_scope_id(db));
+    if nested_in_owner {
+        PoppedBefore::Unknown
+    } else {
+        PoppedBefore::By(owner)
+    }
 }
 
 /// `class` is certainly an abstract model
@@ -1094,6 +1177,7 @@ fn own_field_scopes<'db>(
 }
 
 /// an option of a model's `Meta`
+#[derive(PartialEq, Eq)]
 enum MetaOption<'db> {
     Unset,
     Set(Type<'db>),
@@ -1112,12 +1196,23 @@ fn meta_option<'db>(
     model: StaticClassLiteral<'db>,
     option: &str,
 ) -> MetaOption<'db> {
-    let mut holder = None;
-    for base in model
+    let mro: Vec<_> = model
         .iter_mro(db, None)
         .filter_map(ClassBase::into_class)
         .filter_map(|base| base.class_literal(db).as_static())
-    {
+        .collect();
+    meta_option_from(db, model, &mro, option)
+}
+
+/// [`meta_option`], from the first `Meta` that one of the classes `mro` starts
+/// with keeps
+fn meta_option_from<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    mro: &[StaticClassLiteral<'db>],
+    option: &str,
+) -> MetaOption<'db> {
+    for (index, base) in mro.iter().copied().enumerate() {
         if place_table(db, base.body_scope(db))
             .symbol_id("Meta")
             .is_none()
@@ -1131,19 +1226,30 @@ fn meta_option<'db>(
         } else {
             model_abstractness(db, base)
         };
-        match keeps_meta {
-            Some(true) => {
-                holder = Some(base);
-                break;
+        return match keeps_meta {
+            Some(true) => own_meta_option(db, base, option),
+            Some(false) => continue,
+            // whether the model keeps this `Meta` for the next to inherit can't be
+            // told, but either way may give the same answer
+            None => {
+                let kept = own_meta_option(db, base, option);
+                if kept == meta_option_from(db, model, &mro[index + 1..], option) {
+                    kept
+                } else {
+                    MetaOption::Unreadable
+                }
             }
-            Some(false) => {}
-            // whether the model keeps this `Meta` for the next to inherit can't be told
-            None => return MetaOption::Unreadable,
-        }
+        };
     }
-    let Some(holder) = holder else {
-        return MetaOption::Unset;
-    };
+    MetaOption::Unset
+}
+
+/// an option as the `Meta` `holder`'s body binds gives it
+fn own_meta_option<'db>(
+    db: &'db dyn Db,
+    holder: StaticClassLiteral<'db>,
+    option: &str,
+) -> MetaOption<'db> {
     let Some(meta) = own_body_binding(db, holder, "Meta")
         .and_then(Type::as_class_literal)
         .and_then(ClassLiteral::as_static)
