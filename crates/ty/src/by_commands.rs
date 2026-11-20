@@ -412,17 +412,29 @@ pub(crate) fn stage_in_place(
         return Ok(Err(status));
     }
     // a module the program imports that the project's files leave out is transpiled with the rest,
-    // and what is wrong in it is not reported, as the checker does not report it. each of them can
-    // import another
+    // and what is wrong in it is not reported, as the checker does not report it. one whose source
+    // does not parse is not transpiled, and raises the `SyntaxError` python raises for it when the
+    // program imports it, which a program that never does, as one importing it only for the
+    // checker, never meets. each of them can import another
     let mut handles = handles;
+    let mut unparsed = BTreeMap::new();
     loop {
         let beside = by_stage::project::imported_modules_beside(&db, &handles);
         if beside.is_empty() {
             break;
         }
+        let mut parsed = Vec::with_capacity(beside.len());
+        for (by_path, file) in &beside {
+            match by_stage::emit::unparsed(&db, *file) {
+                Some(error) => {
+                    unparsed.insert(by_path.clone(), error);
+                }
+                None => parsed.push((by_path.clone(), *file)),
+            }
+        }
         let emitted = by_stage::emit::check_and_transpile(
             &db,
-            &beside,
+            &parsed,
             &mut Emit {
                 config: &config,
                 gate: CheckGate::ParseErrorsOnly,
@@ -495,6 +507,7 @@ pub(crate) fn stage_in_place(
             packages: &packages,
             extra_paths: &search_roots.extra,
             roots: &search_roots.first_party,
+            unparsed: &unparsed,
             by: &std::env::current_exe()
                 .context("could not find the `by` executable a program runs to transpile again")?,
             extensions: &extensions,
@@ -3544,6 +3557,9 @@ struct RunProject<'a> {
     extra_paths: &'a [PathBuf],
     /// the project's first-party module roots, as [`RunProject::extra_paths`]
     roots: &'a [PathBuf],
+    /// the modules the program imports, and the checker reads without reporting what is wrong in
+    /// them, whose source does not parse, which are not transpiled
+    unparsed: &'a BTreeMap<PathBuf, by_stage::emit::Unparsed>,
     /// the `by` that transpiled the program, which transpiles a `.by` saved while it runs again
     by: &'a Path,
     /// the modules `--compiled` built extensions of
@@ -3586,13 +3602,21 @@ fn project_module(root: &Path, project: &RunProject<'_>) -> anyhow::Result<Strin
          EXTRA_PATHS = {}\n\
          ROOTS = {}\n\
          BY = {}\n\
-         EXTENSIONS = {}\n",
+         EXTENSIONS = {}\n\
+         UNPARSED = {}\n",
         serde_json::to_string(&root.display().to_string())?,
         paths(&mut project.packages.iter())?,
         paths(&mut project.extra_paths.iter())?,
         paths(&mut project.roots.iter())?,
         serde_json::to_string(&project.by.display().to_string())?,
         serde_json::to_string(&extensions)?,
+        serde_json::to_string(
+            &project
+                .unparsed
+                .iter()
+                .map(|(by_path, error)| (by_path.display().to_string(), error))
+                .collect::<BTreeMap<_, _>>()
+        )?,
     ))
 }
 
@@ -3991,7 +4015,7 @@ def _hold_run_directory():
 # `_by_boot`, which holds the run directory for this python
 _BOOT = _hold_run_directory()
 
-from _by_project import BY, EXTENSIONS, EXTRA_PATHS, PACKAGES, ROOT, ROOTS
+from _by_project import BY, EXTENSIONS, EXTRA_PATHS, PACKAGES, ROOT, ROOTS, UNPARSED
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
 # index the sourcemap by realpath so symlinked temp dirs (e.g. /tmp on macOS)
@@ -4042,6 +4066,8 @@ _PROFILING = None
 
 # this file, whose frames are never the program's
 _RUNNER = os.path.realpath(__file__)
+# the files python names the frames of its import machinery by
+_IMPORT_MACHINERY = frozenset(("<frozen importlib._bootstrap>", "<frozen importlib._bootstrap_external>"))
 # the start of the name `by repl` compiles an input under, `<by-input-3>`
 _SESSION_INPUT = "<by-input-"
 # the run's directory in the run cache, which this file is at the top of
@@ -4070,6 +4096,9 @@ _BY_PACKAGES = set(map(_by_key, PACKAGES))
 # each `.by` module `by run --compiled` built an extension of, with the name it was built for,
 # the extension and the digest of the `.by` it was built from
 _BY_EXTENSIONS = {_by_key(by_path): built for by_path, built in EXTENSIONS.items()}
+# each module of the program whose source does not parse, which the run did not transpile, with the
+# digest of what it held and where the parser found the error
+_UNPARSED = {_by_key(by_path): error for by_path, error in UNPARSED.items()}
 
 # entries a check has found no longer the files they were transpiled from. a `.by` can be
 # saved over at any moment of a run, so one that matched is checked again before a module
@@ -4178,6 +4207,18 @@ def _rewrite(frames, checked):
     )
     if first is not None:
         frames = frames[first:]
+    # python leaves out of a traceback the frames of its import machinery that called its loader's
+    # compile of a module, as it leaves out those that ran the module: a module of the program that
+    # cannot be compiled, as one whose source does not parse, raised out of by's loader, is
+    # reported as python reports a `.py` that cannot be, by the import that asked for it
+    loading = len(frames)
+    while loading > 0 and os.path.realpath(frames[loading - 1].filename) in _MACHINERY:
+        loading -= 1
+    importing = loading
+    while importing > 0 and frames[importing - 1].filename in _IMPORT_MACHINERY:
+        importing -= 1
+    if loading < len(frames):
+        frames = frames[:importing] + frames[loading:]
     # by's own frames are never the program's, whether or not one of the program's was told
     # apart above, as a hand-written `.py` run as `__main__` is not: above the program's frames
     # they are what started it, and below, what it called without knowing it, the loader the
@@ -4241,7 +4282,7 @@ def _program_stack(stack, evalue, checked):
     if (
         isinstance(evalue, SyntaxError)
         and evalue.filename is not None
-        and _by_key(evalue.filename) in _BY_SOURCES
+        and (_by_key(evalue.filename) in _BY_SOURCES or _by_key(evalue.filename) in _UNPARSED)
         and all(
             isinstance(frame, traceback.FrameSummary)
             and os.path.realpath(frame.filename) == _RUNNER
@@ -4846,11 +4887,35 @@ class _ByExtensionLoader(_ByModuleLoader):
         _imp.exec_dynamic(module)
 
 
+class _ByUnparsedLoader(_ByModuleLoader):
+    """The loader of a module of a program run in place whose source does not parse, which the run
+    did not transpile: as python's loader of a `.py` that does not parse, it raises the
+    `SyntaxError` the parser found in it, at its place in the `.by`."""
+
+    def get_code(self, fullname):
+        error = _UNPARSED[_by_key(self.path)]
+        text = linecache.getline(self.path, error["line"]) or None
+        location = (self.path, error["line"], error["column"], text)
+        if sys.version_info >= (3, 10):
+            location += (error["end_line"], error["end_column"])
+        raise SyntaxError(error["message"], location)
+
+
+def _unparsed(path):
+    # whether the `.by` at `path` is a module of the program whose source does not parse, while it
+    # holds what it did when the run found that. one saved since is asked of `by` as one added is
+    error = _UNPARSED.get(_by_key(path))
+    return error is not None and _digest_matches(path, error["digest"])
+
+
 def _by_module_loader(fullname, path):
     """The loader of the `.by` module at `path` of a program run in place, imported as `fullname`:
     its extension, when `by run --compiled` built one for that name of the `.by` as it is, and
     otherwise its transpile. A module saved since runs its transpile, which `_ByModuleLoader`
-    has `by` make again, until a run builds the extension of it as it is then."""
+    has `by` make again, until a run builds the extension of it as it is then. One whose source
+    does not parse raises the `SyntaxError` python raises for it."""
+    if _by_key(path) not in _BY_SOURCES and _unparsed(path):
+        return _ByUnparsedLoader(fullname, path)
     built = _BY_EXTENSIONS.get(_by_key(path))
     if built is not None and built[0] == fullname and _digest_matches(path, built[2]):
         return _ByExtensionLoader(fullname, path, built[1])
@@ -4925,8 +4990,10 @@ class _ByDirectoryFinder(importlib.machinery.FileFinder):
         listed = self._path_cache
         # the map keeps it with its directory's links resolved, and `by` is asked about it as found
         found = os.path.join(real_package_dir, "__init__.by")
-        if _by_key(found) in _BY_SOURCES or (
-            tail in listed and os.path.isfile(found) and _added(found)
+        if (
+            _by_key(found) in _BY_SOURCES
+            or _unparsed(found)
+            or (tail in listed and os.path.isfile(found) and _added(found))
         ):
             return _by_module_spec(fullname, os.path.join(package_dir, "__init__.by"), package_dir)
         if spec is not None and spec.loader is not None and spec.submodule_search_locations:
@@ -4937,7 +5004,7 @@ class _ByDirectoryFinder(importlib.machinery.FileFinder):
         ):
             return _directory_package_spec(fullname, package_dir)
         module = os.path.join(self._by_real, tail + ".by")
-        if module in _BY_SOURCES or (tail + ".by" in listed and _added(module)):
+        if module in _BY_SOURCES or _unparsed(module) or (tail + ".by" in listed and _added(module)):
             return _by_module_spec(fullname, os.path.join(self.path, tail + ".by"))
         return spec
 

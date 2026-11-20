@@ -452,6 +452,17 @@ every python the program starts imports it as, so a spec pickles across them. a 
 finds, the `.by` modules and packages among a directory's python ones, since it would
 otherwise list a `FileFinder`'s, which `_ByDirectoryFinder` is to everything that asks
 
+a module the program imports that the project's files leave out
+(`imported_modules_beside`) is checked for nothing, as the checker checks it for
+nothing, and one whose source does not parse (`by_transforms::source_syntax_error`) is
+not transpiled: `_by_project.UNPARSED` holds the digest of its source and where the
+parser found the error, and its loader, `_ByUnparsedLoader`, raises that `SyntaxError`
+as its code, which python's loader of a `.py` raises as it compiles one. python leaves
+out of the traceback the frames of its import machinery that called its own compile, and
+the runner's traceback leaves out those that called by's loader. a source saved since is
+asked of `by` as one added is. a transpile refused for any other reason is the
+transpiler's, and refuses the run, as for any module of the program
+
 ### a python the program starts
 
 a python the program starts gets the import support through the environment it

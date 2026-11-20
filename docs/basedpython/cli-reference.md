@@ -126,7 +126,9 @@ module of its own, as a `.py` that is one is to python: imported by its own name
 out, one in a directory the project reaches through a link to outside it or one its
 configuration excludes, is a module of the program as the checker reads it: it is
 transpiled with the rest, and what is wrong in it is not reported, as the checker
-reports nothing of it
+reports nothing of it. one whose source does not parse is not transpiled: as python, the
+program meets the `SyntaxError` at its place in the `.by` when it imports the module, and
+never when it imports it only for the checker, under `if TYPE_CHECKING:`
 
 a module name runs as `python -m` runs one, but with the project's directories on
 `sys.path` in place of the working directory, and a path runs the file as a script,

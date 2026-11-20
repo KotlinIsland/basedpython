@@ -5883,6 +5883,59 @@ fn run_in_place_imports_a_module_the_project_s_files_leave_out() {
     assert_eq!(stdout, "1 2 tool 2 tool \n3\nlate\n", "{stderr}");
 }
 
+/// a module the project's configuration excludes whose source does not parse is one the checker
+/// reports nothing of, so `by run` runs a program that imports it: as python, the program meets
+/// the `SyntaxError` when it imports the module, at its place in the `.by`, and never when it
+/// imports it only for the checker
+#[test]
+fn run_in_place_raises_a_syntax_error_importing_an_excluded_module_that_does_not_parse() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"site\"\nversion = \"0\"\n\n[tool.ty.src]\nexclude = [\"ext\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("ext")).unwrap();
+    fs::write(dir.path().join("ext/__init__.by"), "").unwrap();
+    fs::write(dir.path().join("ext/broken.by"), "def f(:\n").unwrap();
+    fs::write(
+        dir.path().join("checked.by"),
+        "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    import ext.broken\nprint(\"ran\")\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("imported.by"),
+        "print(\"before\")\nimport ext.broken\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["checked"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ran\n", "{stderr}");
+
+    let output = run_in_place(dir.path(), cache.path(), &["imported"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "before\n",
+        "{stderr}"
+    );
+    let broken = canonical(&dir.path().join("ext/broken.by"));
+    let traceback = &stderr[stderr.find("Traceback").expect(&stderr)..];
+    assert!(
+        traceback.contains(&format!(
+            "  File \"{broken}\", line 1\n    def f(:\n          ^\n\
+             SyntaxError: Expected a parameter or the end of the parameter list\n"
+        )),
+        "{stderr}"
+    );
+    assert!(!traceback.contains("importlib"), "{stderr}");
+    assert!(!stderr.contains("transpiler"), "{stderr}");
+}
+
 /// a virtual environment kept in the project is the environment's, not the project's: no module
 /// added to it while the program runs is asked of `by`, and python finds what is in it
 #[cfg(unix)]

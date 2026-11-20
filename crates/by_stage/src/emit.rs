@@ -396,14 +396,6 @@ pub fn is_unusable_source(d: &Diagnostic) -> bool {
         && d.severity() >= Severity::Error
 }
 
-/// Build a diagnostic for a transpile failure, annotated against the `.by`
-/// source. When the failure maps back to a `.by` range, attach it so the
-/// diagnostic renders with `--> file:line:col` and a source caret like any
-/// other; otherwise fall back to a bare message.
-///
-/// The id is the failure's own kind, because the three read differently to whoever gets
-/// them: a refusal is about the module and says what to rename, while `invalid-syntax` and
-/// `internal-error` are about the transpiler and the next step is to report them.
 /// what the project asks a transpile of one of its modules to be: lowered for the python version
 /// it targets
 pub fn project_config(db: &ProjectDatabase) -> Config {
@@ -493,12 +485,55 @@ pub fn with_helper_name_clashes(
     checked
 }
 
+/// a module of the program whose source does not parse, which a program run in place does not
+/// transpile: importing it raises the `SyntaxError` python raises for a module that does not parse,
+/// at this place in its source, 1-based lines and columns as python counts them
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Unparsed {
+    /// the digest of the source this describes, which a source saved since no longer has
+    digest: String,
+    /// the error as the parser words it
+    message: String,
+    line: usize,
+    column: usize,
+    end_line: usize,
+    end_column: usize,
+}
+
+/// what makes the module at `file` [`Unparsed`], or `None` for one whose source parses
+pub fn unparsed(db: &ProjectDatabase, file: File) -> Option<Unparsed> {
+    let error = by_transforms::source_syntax_error(db, file)?;
+    let range = error.by_range?;
+    let source = source_text(db, file);
+    let lines = ruff_db::source::line_index(db, file);
+    let start = lines.line_column(range.start(), source.as_str());
+    let end = lines.line_column(range.end(), source.as_str());
+    Some(Unparsed {
+        digest: crate::sourcemap::content_digest(source.as_bytes()),
+        message: error.message,
+        line: start.line.get(),
+        column: start.column.get(),
+        end_line: end.line.get(),
+        end_column: end.column.get(),
+    })
+}
+
+/// Build a diagnostic for a transpile failure, annotated against the `.by`
+/// source. When the failure maps back to a `.by` range, attach it so the
+/// diagnostic renders with `--> file:line:col` and a source caret like any
+/// other; otherwise fall back to a bare message.
+///
+/// The id is the failure's own kind, because they read differently to whoever gets them: a
+/// source that does not parse is `invalid-syntax` as `by check` reports it, and a refusal is
+/// about the module and says what to rename, while the transpiler's own `invalid-syntax` and
+/// `internal-error` are about the transpiler and the next step is to report them.
 pub fn transpile_failure_diagnostic(
     file: ruff_db::files::File,
     err: &by_transforms::TranspileError,
 ) -> Diagnostic {
     let id = match err.kind {
-        by_transforms::TranspileErrorKind::InvalidSyntax => DiagnosticId::InvalidSyntax,
+        by_transforms::TranspileErrorKind::SourceSyntax
+        | by_transforms::TranspileErrorKind::InvalidSyntax => DiagnosticId::InvalidSyntax,
         by_transforms::TranspileErrorKind::Refused
         | by_transforms::TranspileErrorKind::HelperNameClash => DiagnosticId::TranspileRefused,
         by_transforms::TranspileErrorKind::Bug => DiagnosticId::InternalError,

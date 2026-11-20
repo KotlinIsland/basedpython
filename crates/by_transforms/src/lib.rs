@@ -440,6 +440,23 @@ impl RuntimeRequirements {
 /// python needs installed to run
 pub type TranspileReport = (String, Vec<Option<u32>>, Columns, RuntimeRequirements);
 
+/// the first error the parser found in the source of `file`, which no transpile of it can lower
+/// past, worded as the parser words it and at its place in the source
+pub fn source_syntax_error(db: &dyn ty_python_semantic::Db, file: File) -> Option<TranspileError> {
+    let parsed = ruff_db::parsed::parsed_module(
+        db,
+        ty_python_semantic::Db::program_file(db, file).python_file(db),
+    )
+    .load(db);
+    let first = parsed.errors().first()?;
+    Some(TranspileError {
+        message: first.error.to_string(),
+        output_range: None,
+        by_range: Some(first.location),
+        kind: TranspileErrorKind::SourceSyntax,
+    })
+}
+
 /// Like `transpile_typed_with_map`, and also reports what the emitted python
 /// needs installed to run, and which columns of it are the `.by`'s text.
 pub fn transpile_typed_with_report(
@@ -469,6 +486,9 @@ pub fn transpile_typed_with_report(
             columns::identity(original_source),
             RuntimeRequirements::default(),
         ));
+    }
+    if let Some(error) = source_syntax_error(db, file) {
+        return Err(error);
     }
     verify_destructuring_target(original_source, config)?;
 
@@ -1461,10 +1481,13 @@ pub struct TranspileError {
 
 /// What a transpile failure is, so that it reaches the user through the channel that fits.
 ///
-/// The three are not interchangeable. A refusal is about the module and the author can act on
-/// it; the other two are about the transpiler, and the reader's next step is to report them.
+/// They are not interchangeable. A source that does not parse and a refusal are about the module,
+/// and the author can act on them; the others are about the transpiler, and the reader's next step
+/// is to report them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TranspileErrorKind {
+    /// the `.by` source does not parse, as `by check` reports for a module it checks
+    SourceSyntax,
     /// the python the transpiler produced does not parse, or needs syntax the target version
     /// does not have
     #[default]
