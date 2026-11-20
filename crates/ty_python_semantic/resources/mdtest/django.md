@@ -468,6 +468,113 @@ reveal_type(Timestamped().pk)  # revealed: Any
 Article(unknown="x")
 ```
 
+## A stub that leaves a model's abstractness unsaid
+
+A stub that declares the `abstract` of a model's `Meta` with no value, or with `...`, says nothing
+of whether the model is abstract, so that is read from the module the stub describes. A model the
+runtime module makes abstract has its fields copied into the models inheriting from it, which have
+no link to it. Where the stub describes no module that can be read, whether the model is abstract
+can't be told, and a link to it may exist.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/accounts-stubs/__init__.pyi`:
+
+```pyi
+from typing import ClassVar
+
+from django.db import models
+
+class Described(models.Model):
+    class Meta:
+        abstract: ClassVar[bool]
+
+class Elided(models.Model):
+    class Meta:
+        abstract: ClassVar[bool] = ...
+```
+
+`/.venv/<path-to-site-packages>/accounts/__init__.py`:
+
+```py
+from django.db import models
+
+class Described(models.Model):
+    class Meta:
+        abstract = True
+
+class Elided(models.Model):
+    class Meta:
+        abstract = True
+```
+
+`/.venv/<path-to-site-packages>/billing-stubs/__init__.pyi`:
+
+```pyi
+from typing import ClassVar
+
+from django.db import models
+
+class Unpaired(models.Model):
+    class Meta:
+        abstract: ClassVar[bool]
+```
+
+`main.py`:
+
+```py
+from accounts import Described, Elided
+from billing import Unpaired
+
+class FromDescribed(Described):
+    pass
+
+class FromElided(Elided):
+    pass
+
+class FromUnpaired(Unpaired):
+    pass
+
+# error: [unresolved-attribute]
+FromDescribed().described_ptr_id
+
+# error: [unresolved-attribute]
+FromElided().elided_ptr_id
+
+FromUnpaired().unpaired_ptr_id  # no diagnostic
+```
+
 ## Missing stubs diagnostic
 
 Django ships no inline type annotations. When it resolves from its untyped runtime package because

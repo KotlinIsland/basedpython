@@ -1020,6 +1020,44 @@ Restaurant.objects.filter(diner_link__id=1)  # no diagnostic
 Diner.objects.filter(place_ptr__id=1)  # no diagnostic
 ```
 
+A link whose `to` is a string may point at any model, so here too a child reports neither its name
+nor that of the link django would add in its place.
+
+```py
+class Bistro(Place):
+    place = models.OneToOneField("Place", on_delete=models.CASCADE, parent_link=True, related_name="bistro_link")
+
+Bistro.objects.filter(place_ptr__id=1)  # no diagnostic
+```
+
+django adds the link only where the child has no attribute of its name, whether the child's own body
+binds it or a class it inherits from does. A child that has one has no link, nor the link's `_id`
+attribute, and the parent has no relation back to it.
+
+```py
+class Tavern(Place):
+    def place_ptr(self) -> int:
+        return 1
+
+class Linkless:
+    place_ptr = None
+
+class Inn(Place, Linkless):
+    pass
+
+# error: [unresolved-attribute] "Object of type `Tavern` has no attribute `place_ptr_id`"
+Tavern().place_ptr_id
+
+# error: [unknown-argument] "Argument `place_ptr_id` does not match any known parameter"
+Inn(place_ptr_id=1)
+
+# error: [invalid-field-lookup] "Model `Inn` has no field `place_ptr`"
+Inn.objects.filter(place_ptr=1)
+
+# error: [invalid-field-lookup] "Model `Place` has no field `tavern` (in lookup `tavern__id`)"
+Place.objects.filter(tavern__id=1)
+```
+
 A proxy model shares its parent's table, so django adds no link for it, and its lookups are those of
 the concrete model it stands for, that model's links to its children included.
 
@@ -1066,6 +1104,86 @@ Author.objects.filter(shop_owned__id=1)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Author` has no field `place_owned` (in lookup `place_owned__id`)"
 Author.objects.filter(place_owned__id=1)
+```
+
+django does not copy a field that a class before the abstract model in the child's mro already has:
+a concrete parent among its own fields, any other class among its attributes. A child that inherits
+the abstract model through a concrete parent first has the parent's field rather than a copy, so the
+relation is the parent's alone.
+
+```py
+class Store(Owned):
+    pass
+
+class Outlet(Store, Owned):
+    pass
+
+class Ownerless:
+    owner = None
+
+class Kiosk(Ownerless, Owned):
+    pass
+
+Author.objects.filter(store_owned__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Author` has no field `outlet_owned` (in lookup `outlet_owned__id`)"
+Author.objects.filter(outlet_owned__id=1)
+
+# error: [invalid-field-lookup] "Model `Author` has no field `kiosk_owned` (in lookup `kiosk_owned__id`)"
+Author.objects.filter(kiosk_owned__id=1)
+```
+
+A non-field attribute of a concrete parent does not count: django only looks at a concrete parent's
+fields.
+
+```py
+class Venue(models.Model):
+    owner = None
+
+class Stall(Venue, Owned):
+    pass
+
+Author.objects.filter(stall_owned__id=1)  # no diagnostic
+```
+
+### An abstract model inheriting a concrete one
+
+django links an abstract model to the concrete models it inherits from directly as it links a
+concrete one, and the models inheriting from it copy the link with its other fields. Each has the
+link as its own, so the parent has a relation back to each of them.
+
+```py
+from django.db import models
+
+class Place(models.Model):
+    name = models.CharField(max_length=100)
+
+class Branded(Place):
+    brand = models.CharField(max_length=100)
+
+    class Meta:
+        abstract = True
+
+class Hotel(Branded):
+    pass
+
+class Hostel(Branded):
+    pass
+
+reveal_type(Hotel.objects.get(pk=1).place_ptr)  # revealed: Place
+reveal_type(Hotel.objects.get(pk=1).place_ptr_id)  # revealed: int
+Hotel(place_ptr_id=1, brand="x")  # no diagnostic
+Hotel.objects.filter(place_ptr__name="x")  # no diagnostic
+Place.objects.filter(hotel__brand="x", hostel__brand="x")  # no diagnostic
+
+# error: [unresolved-attribute] "Object of type `Hotel` has no attribute `branded_ptr_id`"
+Hotel.objects.get(pk=1).branded_ptr_id
+
+# error: [invalid-field-lookup] "Model `Place` has no field `branded` (in lookup `branded__id`)"
+Place.objects.filter(branded__id=1)
+
+# error: [invalid-field-lookup] "Model `Hostel` has no field `hotel` (in lookup `hotel__id`)"
+Hostel.objects.filter(hotel__id=1)
 ```
 
 ### A relation to a proxy model
@@ -1308,13 +1426,217 @@ Team.objects.filter(thing__id=1)  # no diagnostic
 Team.objects.filter(thng__id=1)
 ```
 
+django links an abstract model to its concrete parents as it does a concrete one, so a model whose
+abstractness can't be told has its links all the same. A model inheriting it may be linked to it,
+where it is concrete, so the name of that link is not reported, but django names a link after a
+model's concrete model, so no link is ever named after a proxy model it inherits from.
+
+```py
+class Site(models.Model):
+    name = models.CharField(max_length=100)
+
+class SiteProxy(Site):
+    class Meta:
+        proxy = True
+
+class Undecided(SiteProxy):
+    class Meta:
+        abstract = is_abstract()
+
+class Campus(Undecided):
+    pass
+
+reveal_type(Undecided().site_ptr_id)  # revealed: int
+reveal_type(Campus().site_ptr_id)  # revealed: int
+Campus().undecided_ptr_id  # no diagnostic
+
+# error: [unresolved-attribute] "Object of type `Campus` has no attribute `siteproxy_ptr_id`"
+Campus().siteproxy_ptr_id
+```
+
+### A model whose abstractness depends on itself
+
+A model whose abstractness depends on itself, through a relation django registers only where the
+model is concrete, has an answer that keeps changing as it is worked out, so it can't be told: the
+model may keep its `Meta`, and its relation may be registered, so the relation's query name is not
+reported, though a name no relation has still is. One whose answer settles has that answer.
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=100)
+
+class Member(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = Club.member_set is not None
+
+class Guest(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = Club.guest_set is None
+
+def _():
+    Member.Meta  # no diagnostic
+    Club.objects.filter(member__id=1, guest__id=1)  # no diagnostic
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `membr` (in lookup `membr__id`)"
+    Club.objects.filter(membr__id=1)
+
+    # error: [unresolved-attribute] "Class `Guest` has no attribute `Meta`"
+    Guest.Meta
+```
+
+### A self-dependent abstractness read at module level
+
+Read first at module level rather than in a function, the answer is the same. Since whether `Club`
+has the accessor is what can't be told, the accessor reads as `Unknown` too.
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=100)
+
+class Member(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = Club.member_set is not None
+
+Club.objects.filter(member__id=1)  # no diagnostic
+reveal_type(Club().member_set)  # revealed: RelatedManager[Member] | Unknown
+```
+
+### A self-dependent abstractness after a module-level call
+
+Whether the classes after a call at module level are made at all depends on whether the call
+returns, which depends on the relations of the module when the call reads a model's attribute.
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=100)
+
+Club.objects.filter(name="x")  # no diagnostic
+
+class Member(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = Club.member_set is not None
+
+Club.objects.filter(member__id=1)  # no diagnostic
+```
+
+### A self-dependent abstractness beside other models
+
+A call at module level makes whether the classes after it are reached part of the cycle, which then
+takes in the models before them as well: here one of unknown abstractness and a proxy model.
+
+```py
+from django.db import models
+
+def is_abstract() -> bool:
+    return True
+
+class Team(models.Model):
+    name = models.CharField(max_length=100)
+
+    class Meta:
+        abstract = is_abstract()
+
+Team.objects.filter(name="x")  # no diagnostic
+
+class Site(models.Model):
+    class Meta:
+        proxy = True
+
+class Club(models.Model):
+    name = models.CharField(max_length=100)
+
+class Member(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = Club.member_set is not None
+
+Club.objects.filter(member__id=1)  # no diagnostic
+```
+
+### Models whose abstractness depends on each other
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=100)
+
+class Member(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = Club.guest_set is not None
+
+class Guest(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = Club.member_set is not None
+
+Club.objects.filter(member__id=1, guest__id=1)  # no diagnostic
+```
+
+### A model whose abstractness depends on its parent link
+
+The link multi-table inheritance adds is a relation like any other.
+
+```py
+from django.db import models
+
+class Place(models.Model):
+    name = models.CharField(max_length=100)
+
+class Restaurant(Place):
+    class Meta:
+        abstract = Place.restaurant is not None
+
+Place.objects.filter(restaurant__id=1)  # no diagnostic
+```
+
+### A model whose `Meta` depends on its own relation
+
+Whether the model keeps a `Meta` at all can depend on the relation too.
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=100)
+
+class Member(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = True
+
+    if Club.member_set is None:
+        del Meta
+
+Club.objects.filter(member__id=1)  # no diagnostic
+```
+
 ### A custom user model
 
-django-stubs declare the `abstract` of `AbstractUser`'s `Meta` with no value, so whether
-`AbstractUser` is abstract can't be told from them. A user model inheriting it is concrete all the
-same, with a `Meta` of its own or without one: an `AbstractUser.Meta` it inherits has been reset by
-django, or was never abstract. The relations declared to it, and those it declares itself, are its
-own.
+django-stubs declare the `abstract` of `AbstractUser`'s `Meta` with no value, which says nothing of
+what it is, so it is read from django's own `AbstractUser`, whose `Meta` says `abstract = True`. A
+user model inheriting it is concrete, with a `Meta` of its own or without one: the
+`AbstractUser.Meta` it inherits has been reset by django. The relations declared to it, and those it
+declares itself, are its own.
 
 ```py
 from django.contrib.auth.models import AbstractUser
@@ -1351,6 +1673,23 @@ Guest.objects.filter(visit__id=1)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Guest` has no field `vist` (in lookup `vist__id`)"
 Guest.objects.filter(vist__id=1)
+```
+
+`AbstractUser` and the models it inherits from, `AbstractBaseUser` and `PermissionsMixin`, are all
+abstract, so a user model copies their fields, and multi-table inheritance links it to none of them.
+
+```py
+# revealed: (self: Guest, *, is_superuser: bool | Combinable = ..., password: str | int | Combinable = ..., last_login: str | date | Combinable | None = ..., username: str | int | Combinable = ..., first_name: str | int | Combinable = ..., last_name: str | int | Combinable = ..., email: str | Combinable = ..., is_staff: bool | Combinable = ..., is_active: bool | Combinable = ..., date_joined: str | date | Combinable = ..., pk: int | None = ...) -> None
+reveal_type(Guest.__init__)
+
+# error: [unresolved-attribute] "Object of type `Guest` has no attribute `abstractuser_ptr`"
+Guest().abstractuser_ptr
+
+# error: [unknown-argument] "Argument `abstractbaseuser_ptr_id` does not match any known parameter"
+Guest(abstractbaseuser_ptr_id=1)
+
+# error: [invalid-field-lookup] "Model `Guest` has no field `permissionsmixin_ptr`"
+Guest.objects.filter(permissionsmixin_ptr=1)
 ```
 
 ### A relation whose target can't be resolved

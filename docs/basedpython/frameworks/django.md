@@ -19,6 +19,13 @@ basedpython supports django models. the type checker understands django's unanno
 - reverse accessors: `author.book_set` resolves to `RelatedManager[Book]`
 - primary keys: `id` is auto-synthesized; `pk` is an alias
 - multi-table inheritance: a model inheriting from a concrete model has the one-to-one link django adds to it, `place_ptr` for a parent `Place`, and its `place_ptr_id` attname, as attributes, constructor keywords and lookup fields
+    - a grandchild has its own link to its parent and the links its parent has, so `Pizzeria(Restaurant(Place))` has `restaurant_ptr` and `place_ptr`
+    - the link is named after the parent's concrete model, so a parent that is a proxy of `Place` gives `place_ptr` too
+    - a child that declares a one-to-one field to its parent with `parent_link=True` has that field as its link and no other, and a child that already has an attribute of the link's name, from its own body or from any class it inherits from, gets no link
+    - an abstract model inheriting from a concrete one is linked to it too, and the models inheriting from the abstract model copy that link with its other fields
+    - a model whose abstractness can't be told has its links all the same, since django links an abstract model as it does a concrete one. a model inheriting it may be linked to it, so the name of that link is not reported
+- abstract models the stubs leave undecided: django-stubs declare the `Meta.abstract` of `AbstractUser`, `AbstractBaseUser`, `PermissionsMixin` and `AbstractBaseSession` with no value, so whether each is abstract is read from django's own source, which says it is. a custom user model copies their fields and has no link to any of them
+- a model whose `Meta.abstract` reads what its own abstractness decides, and gets an answer that keeps changing as it is worked out, as `abstract = Club.member_set is not None` does in a model with a foreign key to `Club`, can't be told abstract or concrete: its relations may be registered, so their names are not reported, and the accessor reads as `Unknown`. that holds for two models whose `abstract` each reads the other's relation too
 
 ### queries
 
@@ -26,6 +33,7 @@ basedpython supports django models. the type checker understands django's unanno
 - lookup kwargs are validated: `filter(name__startswith="x")` checks that `name` is a field and `startswith` is a valid lookup for strings
 - relation traversal in lookups: `filter(author__birthday__lt=date(2000, 1, 1))` follows foreign keys and checks field types
 - reverse relations in lookups: `Author.objects.filter(book__title="x")` spans the relation `Book.author` declares, under django's query name for it — the `related_query_name`, else the related name (`related_name` or `Meta.default_related_name`), else the declaring model's name in lower case — and a typo after it is reported against `Book`
+- a relation an abstract model declares belongs to each model django copies it to. django copies a field to a model unless the model's own body binds its name, or a class before the abstract model in the model's mro already has it, so a model that inherits the abstract model through a concrete parent first has the parent's relation rather than one of its own
 
 ### lookups written as expressions
 

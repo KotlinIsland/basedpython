@@ -2372,9 +2372,9 @@ impl<'db> StaticClassLiteral<'db> {
                 }
             }
 
-            // Django's `Model.__init__` also accepts the `pk` alias, the `<field>_id`
+            // django's `Model.__init__` also accepts the `pk` alias, the `<field>_id`
             // attname of every to-one relation field, and the parent links
-            // multi-table inheritance adds.
+            // multi-table inheritance adds
             if name == "__init__" && field_policy == CodeGeneratorKind::Django {
                 for (parameter_name, parameter_ty) in django::extra_constructor_parameters(
                     db,

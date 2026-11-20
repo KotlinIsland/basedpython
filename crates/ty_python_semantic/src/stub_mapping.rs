@@ -502,6 +502,27 @@ pub(crate) fn runtime_definitions<'db>(
     (!definitions.is_empty()).then_some(definitions)
 }
 
+/// the body of the runtime module's class that `definition`, a class a stub declares, describes
+///
+/// `None` where the stub describes no runtime module with python source, or that module declares
+/// the class other than exactly once, as a class
+#[salsa::tracked(returns(copy), heap_size = ruff_memory_usage::heap_size)]
+pub(crate) fn runtime_class_body<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> Option<ScopeId<'db>> {
+    let runtime = stub_runtime_module(db, definition.program_file(db), None)?;
+    let path = member_path(db, definition)?;
+    let side = Side::new(db, runtime, false);
+    let [class] = definitions_at_path(db, &side, &path)[..] else {
+        return None;
+    };
+    let [body] = side.class_bodies(db, &[class])[..] else {
+        return None;
+    };
+    Some(body.to_scope_id(db, runtime))
+}
+
 /// Given a definition that may be in a stub file, find the "real" definition in a non-stub.
 ///
 /// What the runtime module binds the member to is resolved through its imports, so a stub's `f`
