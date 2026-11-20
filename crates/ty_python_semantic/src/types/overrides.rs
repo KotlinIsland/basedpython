@@ -981,7 +981,7 @@ fn check_class_declaration<'db>(
 
     // basedpython: a binding the class's metaclass takes out of the namespace is not an
     // attribute of the class, so it overrides nothing
-    if django::metaclass_consumes(db, env, literal, &member.name, member.ty) {
+    if django::metaclass_consumes_binding(db, env, literal, &member.name) {
         return;
     }
 

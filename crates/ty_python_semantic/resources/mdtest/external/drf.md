@@ -187,6 +187,21 @@ class Annotated(serializers.Serializer[Book]):
 
 class Either(serializers.Serializer[Book]):
     label = serializers.CharField() if use_text() else serializers.IntegerField()  # no diagnostic
+
+reveal_type(Annotated().label)  # revealed: str | _StrPromise | None
+reveal_type(Either().label)  # revealed: str | _StrPromise | None
+```
+
+A field the body only annotates is not in the namespace the metaclass is given, so the annotation
+declares the attribute as any other does, and is checked against what a base declares for it.
+
+```py
+class Base(serializers.Serializer[Book]):
+    extra: str = ""
+
+class Sub(Base):
+    # error: [invalid-attribute-override] "Invalid override of attribute `extra`: Type `CharField` is not assignable to inherited type `str`"
+    extra: serializers.CharField
 ```
 
 Anything else the body assigns stays on the class, and is still checked against what a base declares

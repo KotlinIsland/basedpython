@@ -1265,6 +1265,19 @@ class Archived(Stamped):
         abstract = True
 ```
 
+`ModelBase` pops nothing from a class with no model among its bases: such a class is made as `type`
+makes any other.
+
+```py
+from django.db.models.base import ModelBase
+
+class Registry(metaclass=ModelBase):
+    class Meta:
+        app_label = "registry"
+
+reveal_type(Registry.Meta)  # revealed: <class 'Meta'>
+```
+
 A model whose abstractness can't be told may keep its `Meta`, so that `Meta` is checked too: one
 whose `Meta` inherits `abstract = True` from a class that may have been the `Meta` of another
 abstract model, and reset there, or one whose `abstract` has no known truth value.

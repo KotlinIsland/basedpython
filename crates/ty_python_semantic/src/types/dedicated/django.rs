@@ -2929,7 +2929,8 @@ fn drf_serializer_model<'db>(
 /// - django's `ModelBase` pops a model's `Meta` and reads its options from it.
 ///   only an abstract model gets its `Meta` back as an attribute, so that the
 ///   models inheriting from it can inherit its options; one whose abstractness
-///   can't be told may keep it
+///   can't be told may keep it. a class with no model among its bases, `Model`
+///   itself among them, is made by `type.__new__` before anything is popped
 /// - drf's `SerializerMetaclass` moves every `Field` instance into the class's
 ///   `_declared_fields`, so a binding is consumed where every value it may
 ///   hold is one
@@ -2943,7 +2944,9 @@ pub(in crate::types) fn metaclass_consumes<'db>(
     // this is asked of every member of every class, so what the binding itself
     // says is asked first: most members are neither a `Meta` nor an instance
     if name == "Meta" && metaclass_has_base_named(db, class, "django.db.models.base", "ModelBase") {
-        return model_abstractness(db, class) == Some(false);
+        return is_model(db, class)
+            && !class.is_known(db, KnownClass::DjangoModel)
+            && model_abstractness(db, class) == Some(false);
     }
     // drf moves the binding only when its value is a `Field`, so one that may
     // hold anything else stays on the class on some path
@@ -2966,6 +2969,25 @@ pub(in crate::types) fn metaclass_consumes<'db>(
         instance_static_class(db, env, *value)
             .is_some_and(|field| has_base_named(db, field, "rest_framework.fields", "Field"))
     })
+}
+
+/// [`metaclass_consumes`] of what `class`'s body binds `name` to. a name the
+/// body only declares is never in the namespace the metaclass is given
+pub(in crate::types) fn metaclass_consumes_binding<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+) -> bool {
+    let body_scope = class.body_scope(db);
+    let Some(symbol) = place_table(db, body_scope).symbol_id(name) else {
+        return false;
+    };
+    let bindings = use_def_map(db, body_scope).end_of_scope_symbol_bindings(symbol);
+    match place_from_bindings(db, env, bindings).place {
+        Place::Undefined => false,
+        Place::Defined(bound) => metaclass_consumes(db, env, class, name, bound.ty),
+    }
 }
 
 /// `class`'s metaclass has a base declared as `name` in the module `module`

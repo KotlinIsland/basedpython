@@ -1973,9 +1973,7 @@ impl<'db> StaticClassLiteral<'db> {
 
         // basedpython: a binding the class's metaclass takes out of the namespace before the
         // class is created never becomes an attribute of it, so the lookup goes on to its bases
-        if let Some(ty) = member.inner.place.raw_type()
-            && django::metaclass_consumes(db, env, self, name, ty)
-        {
+        if !member.is_undefined() && django::metaclass_consumes_binding(db, env, self, name) {
             return Member::unbound();
         }
 
