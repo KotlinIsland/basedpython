@@ -120,18 +120,24 @@ cache directory (`$XDG_CACHE_HOME/ty`, else `~/.cache/ty`, or
 `.by`'s lines, so a traceback, a warning and `inspect` name the `.by` and its lines,
 and no bytecode is written beside it, where it would be the cache of a `.py` of that
 name. a `.py` module of the project is imported by python from where it is, and
-python writes its bytecode where it always does
+python writes its bytecode where it always does. a `.by` that is a link to another is a
+module of its own, as a `.py` that is one is to python: imported by its own name, its
+`__file__` the link
 
-a module name runs as `python -m` runs one, with the project's module roots at the head
-of `sys.path`, and a path runs the file as a script, with its own directory there,
-followed by the directory at the same place below every other module root, so a script
-at the root of a src-layout project imports `src/pkg` as `pkg`, as the checker reads it.
+a module name runs as `python -m` runs one, but with the project's module roots at the
+head of `sys.path` where python puts the working directory, and a path runs the file as
+a script, with its own directory there, followed by the directory at the same place
+below every other module root, so a script at the root of a src-layout project imports
+`src/pkg` as `pkg`, as the checker reads it. a module root not at the head of
+`sys.path` is where the environment's installed packages begin, after the standard
+library, so a script in any directory imports a module of every module root, as the
+checker reads its imports.
 a directory the checker reads as a package without an `__init__` — one holding a
 basedpython module — is imported as a package whose `__init__` is empty, rather than as
 the namespace package python would make of it: its `__path__` is a list, and its
 `__file__` names that `__init__.py` in the directory, which is not there. a project in
 which a `.by` and a `.py` are one module is refused, and so is one with a module named
-as one of by's own the program imports, `_by_runtime` or `_by_runner`
+as one of by's own the program imports, `_by_runtime`, `_by_runner` or `_by_boot`
 
 each module's transpile is kept under the digest of its `.by` path and its python,
 so a run that transpiles a module as an earlier run did reads the earlier run's
@@ -141,42 +147,52 @@ written whole and then renamed into place, so two runs of a project at once shar
 what they both write. a project keeps what its 8 most recently started runs need,
 and what any run still going needs; the next run that finds no other run of the
 project writing into the cache removes the rest, and the cache of any project that
-has not run for 30 days
+has not run for 30 days. every python running a program out of the cache keeps what
+it runs out of there for as long as it lives: the program's own, each python it
+starts, and one that outlives the program or the `by` that ran it
 
 every python the program starts imports the project's modules as the program does: a
 child started with `sys.executable` through `subprocess`, the workers of
 `multiprocessing`'s spawn and forkserver, and django's autoreloader, which runs the
 program again in a child each time a module it imported is saved. a child gets the
 import support through its environment: `by run` puts a directory of its cache at the
-head of the program's `PYTHONPATH`, followed by the project's module roots, and
-python's `site` imports the `sitecustomize` there as the child starts, which runs the
-environment's own `sitecustomize` after it. so each process imports a `.by` module as
-the checker reads it, and a `.by` run as a script by its path, as spawn runs the
+head of the program's `PYTHONPATH`, and python's `site` imports the `sitecustomize`
+there as the child starts, which runs the environment's own `sitecustomize` after it,
+and never one of the project's, as none runs in the program. the child's `sys.path` is
+python's for how it was started, with the project's module roots where the
+environment's installed packages begin, as the program has them: after the standard
+library, so a module of the project named as one of the standard library's is not the
+one a child imports unless python itself puts a directory of the project at the head of
+its `sys.path`. so each process imports a `.by` module as the checker reads it, and a
+`.by` run as a script by its path, as spawn runs the
 program's `__main__` again, runs its transpile at its lines rather than being read as
 python. python runs it as it runs a zip file by its path: the file is the entry at the
 head of `sys.path`, imports are looked for in its directory, and its `__main__` has a
 `__spec__`, named `__main__`. a child
 that leaves the environment out gets what python gives it of it: one started with
-`-E` or `-I`, or with an environment that has no `PYTHONPATH`, imports none of the
-project's `.by` modules, and one started with `-S` has the module roots and imports
-only the project's `.py` modules. a child started with a python older than the one
-the program was transpiled for gets nothing either, since it cannot run the
-transpiles
+`-E`, `-I` or `-S`, or with an environment that has no `PYTHONPATH`, runs no
+`sitecustomize` of the run's, and imports none of the project's modules but those
+python finds itself. a child started with a python older than the one the program was
+transpiled for gets nothing either, since it cannot run the transpiles
 
 `pkgutil.iter_modules` lists a directory's `.by` modules and packages with its python
 ones, so django finds a management command written in basedpython
 
 a `.by` saved while the program runs is transpiled again when a module is next
 imported from it, or reloaded, in the program or in a child: the program runs `by`
-for it, which checks it as `by run` checks the program and transpiles it with the
-run's configuration, and the module runs what was saved, at its lines. a `.by` that
-does not check is not transpiled again: the module runs what was transpiled before,
-at the lines of its python, and the program says why once for what the file holds.
-the stamps a `build:` block reads that `by` works out for itself, the commit and
-`BUILT_AT` among them, are worked out again for such a module, which is transpiled
-out of the project as it is then; one given with `--stamp` is kept. a `.by` module
-added while the program runs is not imported: the program imports the modules of the
-project the run checked
+for it, which checks the program with it as `by run` checks the program, every module
+as it is then, and transpiles it with the run's configuration, and the module runs what
+was saved, at its lines. a `.by` the program does not check with, because it has an
+error or because a module importing it no longer checks, is not transpiled again: the
+module runs what was transpiled before, at the lines of its python, and the program says
+why once for what the file holds. a python asks once for every module saved since it
+last asked, and what `by` found answers every python of the program while nothing it
+read has changed. the stamps a `build:` block reads that `by` works out for itself, the
+commit and `BUILT_AT` among them, are worked out again for such a module, which is
+transpiled out of the project as it is then; one given with `--stamp` is kept. a `.by`
+module added while the program runs, in any directory of the project's module roots
+but the environment's, is imported as the program first imports it, transpiled the same
+way, and a directory made for one is a package when the checker reads it as one
 
 ### tests
 
@@ -195,10 +211,10 @@ assertions are rewritten as pytest rewrites them, and a failure is reported at t
 for the tests in its directory and below, and a test module or a `conftest` is imported
 by the name a build gives it: a directory the checker reads as a package is a package
 to pytest too. pytest-xdist's workers are pythons the program starts, so they run the
-tests as it would. loading a `conftest.by` needs pytest 8 or later. the package-level
-fixtures of an `__init__.by` (`setup_module` and `teardown_module` in it) do not run,
-since pytest takes a directory without an `__init__.py` for a plain directory, and
-`--doctest-modules` reads no `.by` module
+tests as it would. loading a `conftest.by` needs pytest 8 or later. a directory with an
+`__init__.by` is collected as a package, whose `setup_module` runs before its tests and
+`teardown_module` after them, and `--doctest-modules` collects the doctests of each
+`.by` module as it does a `.py` module's
 
 `--in-build`, which ran a program in a staged copy of the project so that a test runner
 given the project's files could find them, is refused, saying so: pytest collects the

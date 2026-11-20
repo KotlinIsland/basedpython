@@ -354,30 +354,45 @@ its canonical path:
     it is named by the sha-256 of those files as they would be written at a fixed
     path, since the map names its neighbours by their absolute paths, so an unchanged
     project runs out of the directory its last run made. its `retranspiled/` holds,
-    named as the objects are, the transpile of each `.by` saved while a program ran
-    out of it, and beside each, with `.json` for `.py`, the answer `by retranspile`
-    gave for it, which last as long as the run directory does
+    named as the objects are, the transpile of each `.by` saved or added while a
+    program ran out of it, and beside each, with `.json` for `.py`, the answer
+    `by retranspile` gave for it, which last as long as the run directory does. its
+    `_by_check.json` is what the last check `by retranspile` made found, see below.
+    `objects/ab/cdef….so` has the digest of what was built beside it, with `.sha256`
+    after its name, and one that does not hold it is built again
 - `locks/<digest>` is held shared by each `by` running a program out of that run
+    directory and by every python running the program, the program's own and each it
+    starts, which `_by_boot` takes it in before it reads anything else of the run
     directory, and its modification time is when it last started one. `lock` is the
-    project's: held shared by a run while it writes into the cache, and exclusively
-    by garbage collection
+    project's: held shared by a run while it writes into the cache, and by
+    `by retranspile` while it writes into a run directory, and exclusively by garbage
+    collection
 - everything is written whole under `tmp/` and renamed to its name, so a name holds
     a whole entry or nothing, and two runs that write one name write the same bytes
 
 a run that can take the project's lock exclusively collects the garbage before it
 writes: what is under `tmp/`, every run directory but the 8 that most recently
 started a program and those still locked, every object no run directory left lists,
-and the cache of any other project that has started no run for 30 days, down to its
-lock file. a run directory is renamed under `tmp/` before it is removed, so a crash
-never leaves part of one under its name
+and the cache of any other project that has started no run for 30 days and none of
+whose run directories is locked, down to its lock file. a run directory is renamed
+under `tmp/` before it is removed, so a crash never leaves part of one under its
+name, and only while garbage collection holds its lock exclusively: a python that
+takes the lock looks for the run directory once it holds it, so it either keeps the
+directory or finds it gone, and then imports nothing of the program's
 
 `by run` starts the runner with `--path DIR` for each of the project's directories that
 go at the head of `sys.path` (`by_stage::run_module::search_path`): every module root
 for a module, as a build's output merges them into one, and for a script its own
 directory, then the directory at the same place below each other module root, which a
-build merges into it. the runner puts them where python put its own directory,
-and puts a path hook in front of python's, which answers for every directory holding
-a `.by` module, a package with an `__init__.by` or a directory package with a
+build merges into it. the runner puts them where python put its own directory, and
+each module root not among them where the environment's installed packages begin,
+before the first of `site.getsitepackages()` on `sys.path`: after the standard library,
+which python puts no directory of a program ahead of but the one at the head of
+`sys.path`, and ahead of the installed packages, which the checker reads a module of the
+project ahead of. it puts a path hook in front of python's, which answers for every
+directory holding a `.by` module, a package with an `__init__.by` or a directory
+package, and every other directory of the module roots but those of the environment
+the program runs in, where one can be added while it runs, with a
 `_ByDirectoryFinder`: python's own `FileFinder`, which also finds
 
 - a package with an `__init__.by`, then one with python's own initializer, then a
@@ -387,11 +402,22 @@ a `.by` module, a package with an `__init__.by` or a directory package with a
 - a `.by` module, ahead of python's own modules of that name, of which only an
     extension module can be there: `by_stage::staging::lay_out_modules` refuses a
     `.by` and a `.py` of one module, as a build does, and a module of the project
-    named as one of by's own the runner finds by name, `_by_runtime` among them
+    named as one of by's own the runner finds by name, `_by_runtime` among them, or
+    `_by_boot`, which every python the program starts imports
+- a `.by` the map has no entry for, added since the run started, which `by` transpiles
+    as it transpiles a module saved since (see below), and a directory python would
+    make a namespace package of, which `by retranspile` answers whether the checker
+    reads as a package without an initializer
+
+the map names each `.by` with the links of its directory resolved and its own name
+kept, and the runner looks a path up the same way (`_by_key`), so a `.by` that is a
+link to another is a module of its own, as a `.py` that is one is to python
 
 a `.by` module's loader is `_ByModuleLoader`, whose path is the `.by`: `__file__`,
 the spec's origin and `importlib.resources` are the project's. its code is the
-object compiled by `_by_code` at the `.by`'s lines, and it writes no bytecode. a `.py` module is python's, loaded from where it is.
+object compiled by `_by_code` at the `.by`'s lines, named as its `__file__` is, and it
+writes no bytecode. the runner, run as a script, names itself `_by_runner`, the module
+every python the program starts imports it as, so a spec pickles across them. a `.py` module is python's, loaded from where it is.
 `pkgutil.iter_importer_modules` is told how to list what a `_ByDirectoryFinder`
 finds, the `.by` modules and packages among a directory's python ones, since it would
 otherwise list a `FileFinder`'s, which `_ByDirectoryFinder` is to everything that asks
@@ -400,30 +426,34 @@ otherwise list a `FileFinder`'s, which `_ByDirectoryFinder` is to everything tha
 
 a python the program starts gets the import support through the environment it
 inherits, which is the only thing every way of starting one passes on. the runner
-puts the run directory's `boot/` at the head of the program's `PYTHONPATH`, followed by
-the project's module roots (`_by_project.py`'s `ROOTS`), the module tree a module of
-the program runs with. python's `site` imports the first `sitecustomize` on
-`sys.path`, and `PYTHONPATH`'s entries come before the environment's, so a child imports
-`boot/sitecustomize.py`, which only imports `_by_boot` beside it. `_by_boot`
+puts the run directory's `boot/` at the head of the program's `PYTHONPATH`. python's
+`site` imports the first `sitecustomize` on `sys.path`, and `PYTHONPATH`'s entries come
+before the environment's, so a child imports `boot/sitecustomize.py`, which imports
+`_by_boot` beside it and calls its `boot()`. `_by_boot`
 
-- loads `_by_project`, `_by_sourcemap` and the runner out of the run directory above
-    it, by their paths, and calls the runner's `install_in_child`: the path hook and
-    `pkgutil`'s listing as the program has them, and the finder of by's own modules.
-    `sys.path` is python's, and the excepthook too, since a `.by` module's frames are
-    at its lines already. a python older than the one the modules were transpiled for
-    cannot run them and gets none of it
-- then runs the next `sitecustomize` on `sys.path` after `boot/`, the environment's
-    own, which this one displaced, as `sitecustomize`. only one after it: one ahead of
-    it would have been imported in its place, and has run. `_by_boot` is a module of
-    its own so that it runs once: a `sitecustomize` that runs the one it displaced, as
-    a debugger's does, finds `boot/sitecustomize.py` ahead of it and runs it again, and
-    its `import _by_boot` is then python's import of a module it has
+- takes the run directory's lock shared, and keeps it for as long as the python lives,
+    then loads `_by_project`, `_by_sourcemap` and the runner out of the run directory
+    above it, by their paths, and calls the runner's `install_in_child`: the project's
+    module roots (`_by_project.py`'s `ROOTS`) where the environment's installed packages
+    begin, as the program has them, the path hook and `pkgutil`'s listing as the program
+    has them, and the finder of by's own modules. the rest of `sys.path` is python's, and
+    the excepthook too, since a `.by` module's frames are at its lines already. a python
+    older than the one the modules were transpiled for cannot run them and gets none of
+    it
+- then runs the next `sitecustomize` on `sys.path` after `boot/` as python's `site`
+    left it, before the module roots were put among it: the environment's own, which
+    this one displaced, as `sitecustomize`, and never one of the project's, as none runs
+    in the program. only one after it: one ahead of it would have been imported in its
+    place, and has run. `boot()` does this once in a python: a `sitecustomize` that runs
+    the one it displaced, as a debugger's does, finds `boot/sitecustomize.py` ahead of it
+    and runs it again
 
 the bootstrap is in the run directory, so a child of a run finds that run's map, and
-lasts as long as the run directory does. a child started with `-E` or `-I` ignores
-`PYTHONPATH`, and one with `-S` imports no `sitecustomize`: each gets what python
-gives it, as it gets nothing of any other customisation of the environment. its cost
-is that of importing the runner, once in each python the program starts
+lasts as long as the run directory does, which the lock each python holds keeps. a
+child started with `-E` or `-I` ignores `PYTHONPATH`, and one with `-S` imports no
+`sitecustomize`: each gets what python gives it, as it gets nothing of any other
+customisation of the environment. its cost is that of importing the runner, once in
+each python the program starts
 
 a python started to run a `.by` by its path, `python app.by` and the spawn start
 method's `runpy.run_path` of the program's `__main__`, asks the path hooks about the
@@ -438,13 +468,15 @@ the `.by`'s lines, with the file at the head of `sys.path` and a `__spec__` name
 `_ByModuleLoader` checks the `.by` against the digest its entry was transpiled from each
 time it loads the module, on an import and on a reload. one saved since is transpiled
 again by the `by` that transpiled the run (`_by_project.py`'s `BY`), as
-`by retranspile RUN_DIR FILE` (`by_stage::retranspile`). it reads what the run was
-transpiled with from `_by_run.json`, which also records the python environment the
-project was checked against and the directories of the `PYTHONPATH` it was checked
-with, so that whatever environment asks, the module is checked in the run's. it checks
-the module out of the project as it is now with the gate `by run` uses, transpiles it
-as a re-stage does (`by_stage::restage::transpile_for_running`), and writes it to the
-run directory's `retranspiled/`. it answers the entry as the map's tables spell it, which the runner
+`by retranspile RUN_DIR FILE…` (`by_stage::retranspile`), asked once for it and every
+other module of the map saved since. it reads what the run was transpiled with from
+`_by_run.json`, which also records the python environment the project was checked
+against and the directories of the `PYTHONPATH` it was checked with, so that whatever
+environment asks, the program is checked in the run's. it checks the whole program out
+of the project as it is now with the gate `by run` uses, since a module that checks on
+its own can break one importing it, transpiles the module as a re-stage does
+(`by_stage::restage::transpile_for_running`), and writes it to the run directory's
+`retranspiled/`, holding the project's lock and the run directory's while it writes. it answers the entry as the map's tables spell it, which the runner
 adds to them, so the module runs the new transpile at the `.by`'s new lines, and a
 frame of it names them. the answer, the line `by retranspile` prints, is also written
 whole beside the transpile, named as it is with `.json` for `.py`, because the runner
@@ -453,12 +485,21 @@ module the program had transpiled again by itself, as it was reloaded, and check
 answer as it checks an entry of the map. an editor's language server answers
 `by/retranspile` (see [the editor](../features/editor.md#reloading-a-module-of-a-program-run-in-place))
 as `by retranspile` answers, for a client reloading a module into the program
-without starting `by` itself. a file that is not one of the modules the run was transpiled
-with (`_by_run.json` lists them), as a `.by` added since is not, is refused, since the
-program imports nothing of it out of the map, and so is every file asked about a
-directory with no `_by_run.json`. a module that does not check, or a `by` that is not
-the build that transpiled the run, is refused: the module runs its last transpile, at the lines
-of its python, and the runner says why once for what the `.by` holds. `_by_run.json`
+without starting `by` itself. a `.by` added since the run started is transpiled the same
+way, and its answer names the directories above it the checker reads as packages; a file
+that is not one of the project's `.by` sources is refused, and so is every file asked
+about a directory that is not a run directory of the cache, before anything is read. a
+module the program does not check with, or a `by` that is not the build that transpiled
+the run, is refused: the module runs its last transpile, at the lines of its python, and
+the runner says why once for what the `.by` holds.
+
+what a check found is kept in the run directory's `_by_check.json`: every path the db
+looked up, the check and the transpiles alike, with what it found there, a file's
+digest, a directory's names or nothing, and the project's `.by` sources and stamps but
+those read off the clock, beside the errors that kept the program from running and each
+module transpiled. while every one of those is as it was, a check again would find what
+this one found, so `by retranspile` answers from it and checks nothing: each python of a
+program a reloader restarts after a save asks of the same modules. `_by_run.json`
 records the stamps the run was given and not those it worked out for itself, which
 `BUILT_AT` makes different for every run: `by retranspile` works those out again, for a
 module transpiled out of the project as it is then
@@ -504,11 +545,13 @@ name, with the build `by compile` uses (`by_build::prepare_lowered`, the lowerin
 `by_build::build_lowered` finishes), into the
 cache's `objects/`, beside the transpiles. an extension is named by the sha-256 of
 everything it is a function of (`by_build::Prepared::identity`: the runtime header, the
-C, which holds the module's name and its `.by` path, and the compiler's command), with
-the interpreter's own suffix, so a run that would build what an earlier run built takes
-the earlier run's extension and runs no compiler. one that is missing is compiled in a
-directory of its own under `tmp/` and renamed into place, and the run directory lists it
-with the transpiles, so garbage collection keeps it as long as a run directory lists it
+C, which holds the module's name and its `.by` path, the compiler's command, and what the
+compiler it runs says when asked its version), with the interpreter's own suffix, so a
+run that would build what an earlier run built takes the earlier run's extension and runs
+no compiler. one that is missing, or does not hold the digest kept beside it, is compiled
+in a directory of its own under `tmp/` and written into place, synced to the disk before
+it is renamed, and the run directory lists it and its digest with the transpiles, so
+garbage collection keeps it as long as a run directory lists it
 
 an extension names its types after the module it was built as, and a class's
 `__module__` is read off its type's name, so a module has to be built as the name the
@@ -569,14 +612,14 @@ each flag and behaviour of `by run` and `by repl`, and what a run in place makes
 | a child started with `-E`, `-I`, `-S` or without `PYTHONPATH`                                 | what python gives it                                                                                                       |
 | `pkgutil.iter_modules`, django management commands                                            | lists `.by` modules                                                                                                        |
 | a `.by` saved while the program runs                                                          | transpiled again as it is next imported or reloaded (`by retranspile`)                                                     |
-| a `.by` added while the program runs                                                          | not imported: the path hook answers for the modules of the map                                                             |
+| a `.by` added while the program runs                                                          | imported, transpiled as one saved since is                                                                                 |
 | `--compiled`                                                                                  | extensions in the run cache, each built as the name the program imports it under                                           |
 | `--coverage`, `--profile`                                                                     | each `.by` module at its lines; the run cache is left out                                                                  |
 | `--launcher`                                                                                  | starts the runner, `--path DIR` for each directory at the head of `sys.path`                                               |
 | `--notes`                                                                                     | the notes of a coverage report or profile that was not written                                                             |
 | `--in-place`                                                                                  | taken, doing nothing more, for the editors that pass it                                                                    |
 | `--in-build`                                                                                  | refused: there is no tree to run in. what it was for, a program given the project's files, is pytest's collection of `.by` |
-| pytest: collection, node ids, `--lf`, `conftest.by`, assertion rewriting, xdist               | `.by` node ids, run where they are; an `__init__.by`'s `setup_module` does not run and `--doctest-modules` reads no `.by`  |
+| pytest: collection, node ids, `--lf`, `conftest.by`, assertion rewriting, xdist, doctests     | `.by` node ids, run where they are; an `__init__.by`'s `setup_module` runs and `--doctest-modules` reads a `.by`           |
 | a debugger's reload of a saved module                                                         | `by retranspile` into the run directory, for the runner, a debugger or, as `by/retranspile`, an editor                     |
 | the language server's run lens and `experimental` flags                                       | the lens starts `by run`; `initialize` names `inPlace` among the flags of `run` and `repl`                                 |
 | `by repl --module MODULE`, `--module path/to/file`                                            | as `by run` runs one, with the project's directory of a file at the head of `sys.path`                                     |

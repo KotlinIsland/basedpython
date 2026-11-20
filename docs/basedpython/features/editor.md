@@ -2218,8 +2218,10 @@ a program `by run` runs imports each `.by` module from its
 transpile in a run directory in the run cache, so reloading a saved module into
 it means transpiling the module again into that directory. `by/retranspile` does
 it, as `by retranspile RUN_DIR FILE…` does, through the same code and with the
-same gate: with the configuration, the python environment and the `PYTHONPATH`
-the run recorded, out of the project as it is on disk. so its answer is the one
+same gate, which checks the whole program with the module as `by run` checks it: with
+the configuration, the python environment and the `PYTHONPATH` the run recorded, out
+of the project as it is on disk. a `.by` added since the run started is transpiled the
+same way. so its answer is the one
 `by retranspile` prints, whatever environment the server was started in, and a
 client reloading a module needs no `by` of its own to start
 
@@ -2235,27 +2237,28 @@ one a line:
   { "source": "/p/app/views.by",
     "key": "/cache/ty/basedpython-run/p-1a2b…/runs/9f3e…/retranspiled/58/6a84….py",
     "byPath": "/p/app/views.by", "lines": "-,-,0,1,2", "columns": ";;0 19 2 0;…",
-    "digests": { "by": "sha256:…", "py": "sha256:…" } },
-  { "source": "/p/app/new.by",
-    "refused": "`/p/app/new.by` is not one of the modules the program was transpiled with",
+    "digests": { "by": "sha256:…", "py": "sha256:…" }, "packages": [] },
+  { "source": "/p/.copies/views.by",
+    "refused": "`/p/.copies/views.by` is not one of the project's `.by` sources",
     "diagnostics": [] }
 ]
 ```
 
 an entry with a `key` is a module transpiled again: `key` is where its transpile
 is, and the entry's key in each of the map's tables, `byPath` the `.by` as the map
-names it, and `lines`, `columns` and `digests` its entry of `SOURCEMAP`,
-`COLUMNS` and `DIGESTS`, packed as the map packs them. the transpile is in the
+names it, `lines`, `columns` and `digests` its entry of `SOURCEMAP`, `COLUMNS` and
+`DIGESTS`, packed as the map packs them, and `packages` the directories above it the
+checker reads as packages without an initializer, which a module added since can be
+in. the transpile is in the
 run directory, where nothing the program runs reads it until it is told to, and a
 debugger tells it by adding the entry to the program's map. the answer is also
 written beside the transpile, with `.json` for `.py`, as `by retranspile` writes
 it (see [running a program in place](../development/how-transpilation-works.md#a-by-saved-while-the-program-runs))
 
 an entry with `refused` says why that module was not transpiled again, one
-sentence, with `diagnostics` for a module that does not check. each module is
-refused on its own when it is not one of the modules the program was transpiled
-with, as a `.by` added since is not, is no longer one of the project's sources,
-or does not check. every module is refused when the directory is not one a
+sentence, with `diagnostics` for a program that does not check with it. each module
+is refused on its own when it is not one of the project's sources, and every module
+is refused when the program does not check, when the directory is not one a
 program run in place runs out of, when its run was transpiled by another `by`,
 when a document is not a file on disk, and in an untrusted workspace, since
 reading the project as `by run` does runs what `by run` runs, `git` among it

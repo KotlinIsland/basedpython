@@ -2,6 +2,41 @@
 
 ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https://github.com/KotlinIsland/basedpython/tree/main/changelogs)
 
+## unreleased
+
+### `by run` and `by repl`
+
+- [`by run`](https://kotlinisland.github.io/basedpython/cli-reference/#by-run) and `by repl` run
+    the program in place, against the project's own directories: each `.by` module is imported
+    from its transpile at its `.by` lines, with its `__file__` and `__path__` the project's, and a
+    `.py` module from where it is. what the program writes lands where it writes it, so nothing is
+    written back, and `--notes` says nothing of its own about a write
+- the transpiles are kept in a run cache in the user cache directory, outside the project, shared
+    by runs that transpile a module alike. a project keeps what its 8 most recently started runs
+    and every run still going need, and the cache of a project that has not run for 30 days is
+    collected. every python running a program out of the cache keeps what it runs out of there, a
+    child that outlives the program among them
+- every python the program starts imports its `.by` modules, with the project's module roots
+    after the standard library, and a file run by its path imports from every module root, as the
+    checker reads it
+- a `.by` saved while the program runs is transpiled again as a module is next imported from it,
+    or reloaded, when the program checks with it as `by run` would check it: an edit that breaks a
+    module importing it keeps the transpile it had. a `.by` added while the program runs is
+    imported too, as django's autoreloader imports a view file just written. `by retranspile`
+    does this for the program, and the language server answers `by/retranspile` as it does
+- a `.by` that is a link to another is a module of its own, as a `.py` that is one is to python
+- pytest collects a `.by` test module where it is, under its `.by` node id, with
+    `--doctest-modules` and the `setup_module` of an `__init__.by` too
+- `--in-build`, which ran the program in a staged copy of the project, is refused, saying what
+    replaces it, and `--in-place` is taken as what `by run` and `by repl` always do
+- `by command-line-flags` prints the flags this `by` takes, for an editor that starts one on a run
+    target
+
+### django
+
+- a `manage.py` lens runs the command in place, so what it writes, a migration among it, lands in
+    the project as it writes it
+
 ## 0.0.3
 
 ```sh
