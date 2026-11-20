@@ -36,8 +36,8 @@ impl fmt::Display for Level {
 /// one line of what `by run` says once the program has ended
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Note {
-    pub(crate) level: Level,
-    pub(crate) message: String,
+    level: Level,
+    message: String,
 }
 
 impl Note {
