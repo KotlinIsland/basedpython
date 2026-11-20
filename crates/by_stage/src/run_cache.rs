@@ -16,15 +16,15 @@
 //!   earlier run did reads the earlier run's file rather than writing it again
 //! - `objects/ab/cdef….cpython-313-darwin.so`, with the interpreter's own suffix: one module's
 //!   extension, for `--compiled`, named by the sha-256 of everything it is a function of (see
-//!   `by_build::Prepared::identity`). a run that would build what an earlier run built uses the
-//!   earlier run's
+//!   `by_build::Prepared::identity`), and beside it, with `.sha256` after its name, the digest of
+//!   what was built. a run that would build what an earlier run built uses the earlier run's
 //! - `runs/<digest>/`: what one run needs beside its modules: the runner, the map from each
 //!   module's transpile to its `.by` and lines, the record of the project, the runtime's helpers,
 //!   and the list of the objects the map names. it is named by the sha-256 of those files, so a run
 //!   that needs what an earlier run needed runs out of the earlier run's directory. its
-//!   `retranspiled/` holds, named as the objects are, the transpile of each `.by` module saved while
-//!   a program runs out of it, which the program has `by` make when it imports the module, and
-//!   beside each, with `.json` for `.py`, the answer `by retranspile` gave for it. its
+//!   `retranspiled/` holds, named as the objects are, the transpile of each `.by` module saved or
+//!   added while a program runs out of it, which the program has `by` make when it imports the
+//!   module, and beside each, with `.json` for `.py`, the answer `by retranspile` gave for it. its
 //!   `_by_check.json` holds what the last check of the program as it was to come to found, which
 //!   answers whatever asks while nothing that check read has changed
 //! - `runs/<digest>/boot/`: what puts the import support in each python the program starts: a
@@ -33,8 +33,9 @@
 //!   out of it and by every python running the program, the program's own and each it starts, for
 //!   as long as each lives: a child can outlive the program, and the program the `by` that started
 //!   it. its modification time is when it last started one
-//! - `lock`: the project's lock, held shared by a run while it writes into the cache, and
-//!   exclusively while the garbage is collected. its modification time is when a run last started
+//! - `lock`: the project's lock, held shared by a run while it writes into the cache, and by
+//!   `by retranspile` while it writes into a run directory, and exclusively while the garbage is
+//!   collected. its modification time is when a run last started
 //! - `tmp/`: what is being written
 //!
 //! # writing
@@ -55,8 +56,9 @@
 //! - every run directory but the 8 that most recently started a program, and those a program is
 //!   running out of
 //! - every object no run directory left lists
-//! - the cache of every other project that has not started a run for 30 days, down to its lock,
-//!   which is kept for a run that has it open to find the project empty
+//! - the cache of every other project that has not started a run for 30 days, and no program is
+//!   running out of, down to its lock, which is kept for a run that has it open to find the project
+//!   empty
 //!
 //! a run directory is removed by renaming it under `tmp/` first, so a name never holds part of one,
 //! and only while its lock is held exclusively: a python that takes the lock looks for the run
