@@ -31,23 +31,21 @@ by run                              # run the configured entry point
 by run MODULE --min-version 3.12    # target a specific runtime python version
 ```
 
-equivalent to `by build && python -m MODULE`, but only transpiles the
-modules required to import `MODULE`
+runs the program as `python -m MODULE` would if python could import a `.by` module: against
+the project's own directories, in the directory `by run` was run in, with each `.by` module
+imported from its transpile, which `by run` keeps outside the project
 
 a path to a `.by` or `.py` file of the project, relative to where `by run` is
 run, runs that file as `python path/to/file.py` runs one: as `__main__`, in no
 package, with its own directory at the head of `sys.path`.
 `by run backend/manage.py check` runs as `python backend/manage.py check` does,
 so `backend/proj/settings.by` is imported as `proj.settings`, and a relative
-import in the file fails, as it does in python. the directory is the staged copy
-of the file's own, which holds the transpiled modules, so a `.by` beside the file
-imports as a `.py` there would. `__file__` is the path as it was typed, joined to
-the directory `by run` was run in, and `sys.argv[0]` is the path as it was typed,
-as python gives a script them, so a file run through a symbolic link is named by
-the link. with `--in-build` the program runs in the tree, where a path typed
-relative to somewhere else names nothing, so `sys.argv[0]` is the file's path in
-the tree instead. a file the build does not stage — one outside the project, or
-one it excludes — is not in that directory, and is refused before anything runs
+import in the file fails, as it does in python. `__file__` is the path as it was
+typed, joined to the directory `by run` was run in, and `sys.argv[0]` is the path
+as it was typed, as python gives a script them, so a file run through a symbolic
+link is named by the link. a file the build does not stage — one outside the
+project, or one it excludes — is no file of the program, and is refused before
+anything runs
 
 an argument with a path separator in it is a path, since no module name has one,
 and runs whatever file it names, as python runs any file it is given. one that
@@ -100,90 +98,17 @@ run. all of that resolves against
 the project root rather than the working directory, so `by run` in a
 subdirectory is still this project
 
-`--launcher PATH` starts the program through another program — a debugger that
-has to be the process the program runs in, say, see [debugging](features/debugger.md) —
-without choosing the
-interpreter for it. discovery runs exactly as above, and the program starts as
-`PATH <interpreter> <runner> MODULE [ARGS...]`, so the launcher is handed the
-interpreter `by run` chose and runs once, for the program: the version probe is
-still made against the interpreter itself
+### where the program runs
 
-what a debugger finds in that process is the program under `<runner>`, the
-`_by_runner.py` `by run` writes into the tree it staged. the runner's frames are
-the outermost of the main thread, beneath the program's module, and they are
-by's alone: every frame whose file is `<runner>` is the runner's. the runner
-catches nothing the program raises, so an exception the program does not catch
-leaves the interpreter as it leaves `python main.py` — the program's own
-exception, with the program's frames on top of its traceback — and python
-reports it and exits 1. a debugger that stops where such an exception leaves the
-outermost frame stops in the program by treating the runner's frames as it
-treats `runpy`'s under `python -m`: as the launcher's, not the program's
-
-the tree says which file the runner is, so a launcher need not be told: the
-`_by_sourcemap.py` beside the runner names it as `LAUNCHER`, an absolute path
-spelled as the map's other paths are (see [sourcemaps](development/sourcemaps.md#code-by-writes-for-itself)).
-a `by build` tree, which no program is started from, says `LAUNCHER = None`
-
-a signal that ends the program ends `by run` with 128 and the signal's number,
-as a shell reports it
-
-on unix, the signals that ask a process to end — `SIGTERM`, `SIGINT`, `SIGHUP`
-and `SIGQUIT` — are passed on to the program when they are sent to `by run` (and
-to the interpreter of a `by repl` session the same way), and
-`by run` exits as the program then does: a program that handles one gets to tidy
-up, and its status is `by run`'s. so `docker stop`, a supervisor or an editor's
-Stop that sends `by run` a `SIGTERM` stops the program, `by run` as the first
-process of a container included. `SIGTERM` is always passed on. the other three
-are what a terminal sends to every process of its foreground process group,
-which the program is in with `by run`, so while `by run` is in that group they
-are left to reach the program from the terminal rather than sent to it twice:
-ctrl-c interrupts the program once. a signal sent to the whole process group, or
-to every process of the tree, reaches the program twice, so to stop a run,
-signal `by run` alone. the one exception is the `SIGHUP` of a hangup, which goes
-to the first process of the terminal's session: when that is `by run`, nothing
-else has been told, so it is passed on. a signal `by run` was started ignoring,
-as `nohup` starts it ignoring `SIGHUP`, stays ignored, by the program too. a
-signal that arrives before the program has started ends `by run` with 128 and
-its number. on windows, ctrl-c and ctrl-break reach the program through the
-console it shares with `by run`, which waits for it and exits as it does, and
-end `by run` with 130 before the program has started
-
-`--in-build` runs the program in the tree `by run` staged rather than in the
-directory it was typed in. the default is right for an application: a relative
-path on the command line, and anything the program reads or writes beside the
-project, mean what they meant when they were written. but the project is python
-only in the staged tree, which is reachable through `sys.path` alone — and
-`sys.path` serves an import and nothing else. so a program whose arguments *are*
-the project's own files could not name one:
-
-```console
-$ by run pytest -v tests/test_calc.py
-ERROR: file or directory not found: tests/test_calc.py
-```
-
-the only `tests/test_calc` in the working directory is a `.by`. with
-`--in-build` the whole project is there — every transpiled module at its place
-in the module tree, and beside them every file the build carries over unchanged,
-`pyproject.toml` included — so the path resolves, the tool finds its own
-configuration where it always was, and it reports against a tree laid out like
-the project: `tests/test_calc.py::TestGroup::test_add`, whatever the source
-layout
-
-it is a flag rather than something inferred because only the caller knows which
-of the two directories they mean, and the program's name does not say
-
-`--in-place` runs the program against the project's own directories instead of a
-staged tree. it is an opt-in while it does not cover everything a staged run does
-(see below), and the way `by run` runs a program once it does
-
-the program runs in the directory `by run` was run in, as without it, and every
+the program runs in the directory `by run` was run in, as `python -m` does, and every
 path python derives from a module is the project's: a `.by` module's `__file__` is
 the `.by`, a package's `__path__` is its directory in the project, and what python
-finds beside either is what the project holds there. so what the program writes
-lands where python would put it, and nothing is carried back afterwards:
+finds beside either is what the project holds there. so a relative path on the command
+line means what it meant when it was written, and what the program writes lands where
+python would put it:
 
 ```console
-$ by run --in-place manage.py makemigrations app
+$ by run manage.py makemigrations app
 Migrations for 'app':
   app/migrations/0001_initial.py
     + Create model Widget
@@ -197,18 +122,16 @@ and no bytecode is written beside it, where it would be the cache of a `.py` of 
 name. a `.py` module of the project is imported by python from where it is, and
 python writes its bytecode where it always does
 
-the project is checked as it is without `--in-place`, and a program with errors does
-not run. a module name and a path mean what they mean without it: a name runs as
-`python -m` runs one, with the project's module roots at the head of `sys.path`, and
-a path runs the file as a script, with its own directory there, followed by the
-directory at the same place below every other module root, so a script at the root
-of a src-layout project imports `src/pkg` as `pkg`, as the checker reads it. a
-directory the checker reads as a package without an `__init__` — one holding a
-basedpython module — is imported as a package whose `__init__` is empty, rather than
-as the namespace package python would make of it: its `__path__` is a list, and its
-`__file__` names that `__init__.py` in the directory, which is not there. a project
-in which a `.by` and a `.py` are one module is refused, as it is without
-`--in-place`
+a module name runs as `python -m` runs one, with the project's module roots at the head
+of `sys.path`, and a path runs the file as a script, with its own directory there,
+followed by the directory at the same place below every other module root, so a script
+at the root of a src-layout project imports `src/pkg` as `pkg`, as the checker reads it.
+a directory the checker reads as a package without an `__init__` — one holding a
+basedpython module — is imported as a package whose `__init__` is empty, rather than as
+the namespace package python would make of it: its `__path__` is a list, and its
+`__file__` names that `__init__.py` in the directory, which is not there. a project in
+which a `.by` and a `.py` are one module is refused, and so is one with a module named
+as one of by's own the program imports, `_by_runtime` or `_by_runner`
 
 each module's transpile is kept under the digest of its `.by` path and its python,
 so a run that transpiles a module as an earlier run did reads the earlier run's
@@ -251,7 +174,11 @@ does not check is not transpiled again: the module runs what was transpiled befo
 at the lines of its python, and the program says why once for what the file holds.
 the stamps a `build:` block reads that `by` works out for itself, the commit and
 `BUILT_AT` among them, are worked out again for such a module, which is transpiled
-out of the project as it is then; one given with `--stamp` is kept
+out of the project as it is then; one given with `--stamp` is kept. a `.by` module
+added while the program runs is not imported: the program imports the modules of the
+project the run checked
+
+### tests
 
 pytest runs the project's tests where they are: a `.by` test module is collected as
 the `.py` a build writes for it would be, by the project's `python_files`, and its node
@@ -259,8 +186,8 @@ id is its `.by` path. so a test is named on the command line by that path, pytes
 cache is the project's own, and `--lf` runs again what failed last time:
 
 ```console
-$ by run --in-place pytest tests/test_calc.by::test_add
-$ by run --in-place pytest --lf
+$ by run pytest tests/test_calc.by::test_add
+$ by run pytest --lf
 ```
 
 assertions are rewritten as pytest rewrites them, and a failure is reported at the
@@ -273,87 +200,131 @@ fixtures of an `__init__.by` (`setup_module` and `teardown_module` in it) do not
 since pytest takes a directory without an `__init__.py` for a plain directory, and
 `--doctest-modules` reads no `.by` module
 
-`--coverage` reports the same lines a staged run does, see below
+`--in-build`, which ran a program in a staged copy of the project so that a test runner
+given the project's files could find them, is refused, saying so: pytest collects the
+`.by` test modules where they are. `--in-place` is how `by run` always runs a program,
+and is taken, doing nothing more, for the editors that pass it
+
+### debuggers
+
+`--launcher PATH` starts the program through another program — a debugger that
+has to be the process the program runs in, say, see [debugging](features/debugger.md) —
+without choosing the
+interpreter for it. discovery runs exactly as above, and the program starts as
+`PATH <interpreter> <runner> [--path DIR...] MODULE [ARGS...]`, so the launcher is
+handed the interpreter `by run` chose and runs once, for the program: the version
+probe is still made against the interpreter itself. each `--path DIR` is a directory of
+the project the runner puts at the head of `sys.path`
+
+what a debugger finds in that process is the program under `<runner>`, the
+`_by_runner.py` `by run` writes into the run's directory in its cache. the runner's
+frames are the outermost of the main thread, beneath the program's module, and they
+are by's alone: every frame whose file is `<runner>` is the runner's. the runner
+catches nothing the program raises, so an exception the program does not catch
+leaves the interpreter as it leaves `python main.py` — the program's own
+exception, with the program's frames on top of its traceback — and python
+reports it and exits 1. a debugger that stops where such an exception leaves the
+outermost frame stops in the program by treating the runner's frames as it
+treats `runpy`'s under `python -m`: as the launcher's, not the program's
+
+the run's directory says which file the runner is, so a launcher need not be told:
+the `_by_sourcemap.py` beside the runner names it as `LAUNCHER`, an absolute path
+spelled as the map's other paths are (see [sourcemaps](development/sourcemaps.md#code-by-writes-for-itself)).
+a `by build` tree, which no program is started from, says `LAUNCHER = None`
+
+### signals
+
+a signal that ends the program ends `by run` with 128 and the signal's number,
+as a shell reports it
+
+on unix, the signals that ask a process to end — `SIGTERM`, `SIGINT`, `SIGHUP`
+and `SIGQUIT` — are passed on to the program when they are sent to `by run` (and
+to the interpreter of a `by repl` session the same way), and
+`by run` exits as the program then does: a program that handles one gets to tidy
+up, and its status is `by run`'s. so `docker stop`, a supervisor or an editor's
+Stop that sends `by run` a `SIGTERM` stops the program, `by run` as the first
+process of a container included. `SIGTERM` is always passed on. the other three
+are what a terminal sends to every process of its foreground process group,
+which the program is in with `by run`, so while `by run` is in that group they
+are left to reach the program from the terminal rather than sent to it twice:
+ctrl-c interrupts the program once. a signal sent to the whole process group, or
+to every process of the tree, reaches the program twice, so to stop a run,
+signal `by run` alone. the one exception is the `SIGHUP` of a hangup, which goes
+to the first process of the terminal's session: when that is `by run`, nothing
+else has been told, so it is passed on. a signal `by run` was started ignoring,
+as `nohup` starts it ignoring `SIGHUP`, stays ignored, by the program too. a
+signal that arrives before the program has started ends `by run` with 128 and
+its number. on windows, ctrl-c and ctrl-break reach the program through the
+console it shares with `by run`, which waits for it and exits as it does, and
+end `by run` with 130 before the program has started
+
+### compiled modules
 
 with `--compiled`, each `.by` module the program imports is the extension built of
 it, kept in the cache beside the transpiles, under the digest of everything it was
 built from, so a run of an unchanged module imports the extension an earlier run
 built rather than building it again. a module is built as the name the program
 imports it under, its path below the nearest directory at the head of `sys.path`, so
-a class in `backend/app/models.by` of `by run --in-place --compiled backend/manage.py`
-is `app.models.Widget`, which `pickle` finds again. its `__file__` is the `.by`, as
+a class in `backend/app/models.by` of `by run --compiled backend/manage.py` is
+`app.models.Widget`, which `pickle` finds again. its `__file__` is the `.by`, as
 without `--compiled`, and a python the program starts imports the extensions too.
-the module that runs as `__main__` runs its transpile, as without `--in-place`, and so
-does a module imported under another name than the one it was built as, and one
-outside the directories at the head of `sys.path`, which has no name to be built as.
-a `.by` saved while the program runs is transpiled again, as above, and runs that
-transpile until the next run builds its extension
+the module that runs as `__main__` runs its transpile, since running something as
+`__main__` takes a code object, and an extension has none, and so does a module
+imported under another name than the one it was built as, and one outside the
+directories at the head of `sys.path`, which has no name to be built as. a `.by`
+saved while the program runs is transpiled again, as above, and runs that transpile
+until the next run builds its extension
 
-`by repl --in-place` starts a session in place, see [`by repl`](#by-repl)
-
-what it does not cover yet:
-
-- a `.by` module added while the program runs is not imported: the program imports
-    the modules of the project the run checked
-
-`--in-build` names a tree a run in place has none of, so the two cannot be combined
+### coverage and profiles
 
 `--coverage PATH` measures which lines the program runs, with coverage.py, and
 writes them to `PATH` as an LCOV report — the format an editor's gutter,
 `genhtml` and CI coverage services all read. coverage.py measures the python the
 program actually ran, so the report is mapped back before it is written: a
 transpiled module is reported against its `.by` file, a `.by` line counting as
-covered when any statement transpiled from it ran, and a `.py` the build carries
-over is reported against the file in the project rather than the staged copy
-that ran. that holds for a module a test runner compiled itself, rewriting its
-assertions, as much as for one python imported
+covered when any statement transpiled from it ran, and a `.py` of the project is
+reported where it is. that holds for a module a test runner compiled itself,
+rewriting its assertions, as much as for one python imported
 
 ```console
-$ by run --coverage coverage.lcov --in-build pytest
-$ by run --coverage coverage.lcov --in-place pytest
+$ by run --coverage coverage.lcov pytest
 ```
 
 coverage.py has to be installed in the interpreter the program runs on: without
 it the program is not started, and the error names that interpreter. the project's own
 coverage.py configuration (`[tool.coverage]`, `.coveragerc`) applies, except that
 no `.coverage` data file is written: the report is the result. its `source`,
-`include` and `omit` name the project's files as they are in the project, with
-`--in-build` too, since every module runs as the file it was written as. the one
-exception is a module an import hook other than pytest's assertion rewriter
-compiled itself, which runs as the staged copy it compiled: a `source` or an
-`omit` naming it does not reach it. with `--in-place` there is no copy, and every
-module runs as its project file. a `.by`
-module under `source` that never ran is reported as not run, as coverage.py
-reports a `.py` that never ran. only the program's own process is measured, not a
-python it starts. a program that
-leaves without returning to `by run` — on `os._exit`, an `os.exec*` or a signal — leaves no report, and
-`--compiled` cannot be combined with it, since a native module runs no python
-lines to measure
+`include` and `omit` name the project's files, which is what every module runs as,
+and a `.by` module under `source` that never ran is reported as not run, as
+coverage.py reports a `.py` that never ran. what ran out of `by run`'s cache, the
+runner and the runtime's helpers among it, is not reported. only the program's own
+process is measured, not a python it starts. a program that leaves without returning
+to `by run` — on `os._exit`, an `os.exec*` or a signal — leaves no report, and
+`--compiled` cannot be combined with it, since a native module runs no python lines
+to measure
 
 `--profile PATH` profiles the program with cProfile and writes the snapshot to
 `PATH`, in the `pstats` format `cProfile` writes — the `.pstat` file python's
 `pstats` module and PyCharm's profiler viewer open. a profiler names each
 function by the file and first line of its code, so the snapshot is mapped back
 before it is written, as a coverage report is: a function of a transpiled module
-is named by its `.by` file and the `.by` line it starts at, and one of a `.py`
-the build carries over by the file in the project rather than the staged copy
-that ran. a viewer's way from a function to its source then leads to the file it
-was written in. that holds for a module a test runner compiled itself too, and
-two functions that turn out to be one — the same name at the same `.by` line —
-are added up as one, as `pstats` adds two profiles. a function the transpiler
-wrote on its own has no `.by` line, and is named by its module's `.by` at line 0
+is named by its `.by` file and the `.by` line it starts at, and a viewer's way from a
+function to its source then leads to the file it was written in. that holds for a
+module a test runner compiled itself too, and two functions that turn out to be one —
+the same name at the same `.by` line — are added up as one, as `pstats` adds two
+profiles. a function the transpiler wrote on its own has no `.by` line, and is named
+by its module's `.by` at line 0
 
 the runtime's helpers — what the emitted python calls for `!!`, a lazy import or
 a soundness check — are named `<by runtime>`, at the line of `_by_runtime.py`
 they start on, as `by build` writes that file, and by their own names:
 `<by runtime>:103(_force_unwrap)`. one helper is then one function whether the
-transpiler wrote it into a module or it ran from a copy of the runtime — beside
-a package's modules, or at the root of the tree `by run` stages, which every
-module in no package imports from — and two helpers that share a name, such as two `__init__`
-methods, stay two. like python's own `<frozen runpy>`, the name is no file: a
-viewer's way to the source opens nothing, where line 0 of the module the helper
-was written into would open that module at its first line, as PyCharm's viewer
-opens a file it finds at the line it is given
+transpiler wrote it into a module or it ran from the copy of the runtime `by run`
+keeps beside the runner, which every module imports from, and two helpers that share
+a name, such as two `__init__` methods, stay two. like python's own `<frozen runpy>`,
+the name is no file: a viewer's way to the source opens nothing, where line 0 of the
+module the helper was written into would open that module at its first line, as
+PyCharm's viewer opens a file it finds at the line it is given
 
 ```console
 $ by run --profile run.pstat main
@@ -363,16 +334,32 @@ $ python -m pstats run.pstat
 the profile starts at the program's first line and ends after its last `atexit`
 handler, so it holds the program and not `by run`'s search for it, nor the
 writing of the snapshot or the traceback of an exception the program did not
-catch. `by`'s own python in the staged tree is not in it either: what `by run`
-does to load a module — finding it, and compiling it under its `.by` lines — is
-time the program spends, so it is folded into python's import machinery, which
-called it, as python's own finder and loader are under `python main.py`. so is
-pytest's plugin into pytest, under a test run. a function of `by`'s called from
-two places is shared between them by how often each called it. cProfile measures every thread on python 3.12 and later, and only the thread the
-program starts on before that, as `python -m cProfile` does. a program that leaves
-without returning to `by run` — on `os._exit`, an `os.exec*` or a signal — leaves no snapshot, and `--coverage`
-cannot be combined with it, since a profile taken under coverage.py's tracer
-measures the tracer
+catch. `by`'s own python is not in it either: what `by run` does to load a module —
+finding it, and compiling it under its `.by` lines — is time the program spends, so
+it is folded into python's import machinery, which called it, as python's own finder
+and loader are under `python main.py`. so is pytest's plugin into pytest, under a test
+run. a function of `by`'s called from two places is shared between them by how often
+each called it. cProfile measures every thread on python 3.12 and later, and only the
+thread the program starts on before that, as `python -m cProfile` does. a program that
+leaves without returning to `by run` — on `os._exit`, an `os.exec*` or a signal —
+leaves no snapshot, and `--coverage` cannot be combined with it, since a profile taken
+under coverage.py's tracer measures the tracer
+
+`--notes PATH` writes what `by run` says once the program has ended — that a coverage
+report or a profile was not written — to `PATH` instead of stderr, one JSON object a
+line, for an editor that sums up what came of a command with the last line the command
+wrote — `OK`, `No changes detected` — which on stderr would be `by run`'s instead:
+
+```json
+{"level":"warning","message":"no profile was written: the program ended without returning to `by run`, as one that calls `os._exit`, replaces itself with `os.exec*` or is killed by a signal does"}
+```
+
+the level is `warning` for a report that was not written and why, and `error` for one
+that could not be written. the file is replaced when `by run` starts, so a run that
+ends before the program does leaves none, and a file that cannot be written makes a
+program that exited 0 exit 1
+
+### the python it targets
 
 the emitted code targets that interpreter's version by default. an explicit
 `--min-version` wins, but must not exceed the interpreter — `by run` refuses
@@ -381,141 +368,6 @@ the version the project declares is refused too: the source may use syntax that
 python has no lowering for, and the failure would land as a `SyntaxError` inside
 generated code. passing `--min-version` for the interpreter's own version builds
 for it instead
-
-the program runs in the directory `by run` was invoked from, the way `python -m`
-does. the transpiled tree lives in a temporary directory, which python puts at
-the head of `sys.path` — so a relative path on the command line, and anything
-the program reads or writes beside the project, resolve where they were written
-to
-
-the tree is deleted when the program ends, but what the program wrote into it
-is not deleted with it. a module's `__file__` names its file in the project, so
-a program writing beside `__file__` writes the project directly, but a package's
-`__path__` is its directory in the tree — and that is where django's
-`makemigrations` writes `migrations/0001_initial.py`. so once the program has
-ended, `by run` carries what the program wrote in the tree back to the project,
-and says on stderr what it wrote and what it left:
-
-```console
-$ by run manage.py makemigrations app
-Migrations for 'app':
-  /tmp/.tmpYhI9rV/app/migrations/0001_initial.py
-    + Create model Widget
-note: wrote back app/migrations/0001_initial.py
-note: wrote back app/migrations/__init__.py
-```
-
-- a new file goes to the project directory its directory in the tree was staged
-    from, and a new directory goes where its parent's would, an empty one included
-- a changed copy of a project file — a `.py`, a template, a data file — is
-    written over that file. a file is written back with the permissions the
-    program left it with, and a copy whose permissions alone the program changed
-    has them carried to its project file
-- nothing in the project is deleted or displaced. a copy the program deleted,
-    renamed away or replaced with a directory leaves its project file as it is,
-    and `by run` says so: a program that renames `a.txt` to `b.txt` has `b.txt`
-    written back, and `a.txt` kept
-- a file `by` wrote — a transpiled module, the runtime, the runner — has no
-    project file to go back to. what the program writes over one is not written
-    back, and `by run` says so
-- a project file that changed while the program ran is left as it is, and so is
-    anything already where the program made a new file, a file where it made a
-    directory or a directory where it made a file. a project file that already is
-    what the program left is not mentioned: on a file system that folds case, as
-    macOS's and windows' do by default, `data.txt` is already in the project as
-    `Data.txt`, so a rename only in case writes nothing
-- a file the program made in a directory of the tree that files from more than
-    one project directory were staged into has no one place to go, and is reported
-    rather than written. the root of a src-layout project's tree is one: `src/` and
-    the project root both land there. with `--in-build` it is not: see below
-- nothing in a `__pycache__` directory is carried back: the import system
-    keeps its caches there — the bytecode python writes beside the modules it
-    imports, and what a library such as numba caches beside them — and they
-    describe the modules in the tree, not the project's. everything else the
-    program writes is, wherever in the tree, or is reported
-- a project path reached through a symbolic link, which the build never stages
-    from, is reported rather than written through
-- what a debugger wrote into the tree to replace code while the program ran is
-    not the program's, and is neither written back nor reported: the tree's
-    sourcemap lists each file a re-stage wrote, at what it wrote (see
-    [sourcemaps](development/sourcemaps.md)). a file a re-stage added to the
-    tree is `by`'s, as a transpiled module is: what the program writes over one
-    is not written back, and `by run` says so
-
-the tree is compared by content and permissions, as it was just before the
-program started, and this happens however the program ends: a non-zero exit, or
-a signal `by run` passed on to it. with `--in-build` the program's working
-directory is the tree, so a relative path it writes is carried back the same way,
-and the root of the tree stands for the project root: a new file or directory the
-program makes there, as a test runner makes its report and `.pytest_cache`, goes
-to the project root, a src-layout project's included. one in a directory that was
-staged goes where that directory was staged from, as always
-
-with `--in-build`, a program writing a file staging left out of the tree finds no
-copy of it there, and makes a new one: hidden directories are never staged, so
-a test runner writes a new `.pytest_cache` in the tree whatever the project
-holds. a new file where the project already has one holding something else is
-refused like any other
-
-nothing the project or the program held is lost on the way. what the program
-wrote that is not written back, for any of the reasons above or because a file
-could not be read or written, is in the tree, which is then kept rather than
-deleted:
-
-```console
-$ by run main
-moved
-note: not deleted in the project: src/app/data.txt, which the program deleted (what a program writes is carried back, not what it deletes)
-warning: not written back: moved.txt, whose directory in the staged tree was staged from more than one in the project: src, .
-warning: kept the staged tree at /tmp/.tmpYhI9rV, which holds what was not written back
-```
-
-`by run` exits as the program did, whatever was written back or not: the tree
-holds what was not, and a test run whose cache was not written back has still
-passed
-
-the project can change while the program runs and while what it wrote is carried
-back, as it does when an editor saves a file. a changed copy is written over its
-project file only if that file holds what was staged at the moment the copy takes
-its place, and a new file only if nothing is there at that moment; anything else
-is left, and reported like any other. each file is written whole and on disk
-before it takes that place, so a crash never leaves one half written:
-
-- on macOS and linux, putting the file in place and checking what was there are
-    one step. a new file is renamed into place by a rename that refuses to replace
-    anything, and a changed copy is exchanged with its project file, which is then
-    checked and exchanged back if it is not what was staged
-- elsewhere, and on a file system without those renames, a new file is hard
-    linked into place, which refuses the same, and a project file is renamed aside
-    to be checked before the copy is linked into place where nothing is, so for
-    that moment its path names nothing. a file system without hard links either
-    has nothing written back, and the tree is kept
-
-what this does not cover:
-
-- a program that already has the project file open and writes into it, rather
-    than saving a new file over it, as the copy takes its place, can write into
-    the file the copy replaces, which is then deleted
-- a directory of the project replaced with a symbolic link just as a file is
-    written into it can be written through, where one there a moment before is
-    refused (see above): anything that can write the project directory can
-    already write the code `by run` runs
-
-`--notes PATH` writes those lines, and the note that a coverage report or a
-profile was not written, to `PATH` instead of stderr, one JSON object a line,
-for an editor that sums up what came of a command with the last line the
-command wrote — `OK`, `No changes detected` — which on stderr would be `by run`'s instead:
-
-```json
-{"level":"note","message":"wrote back app/migrations/0001_initial.py"}
-```
-
-the level is `note` for what was written back and for a deletion that was not
-carried back, `warning` for what was not written back, the tree kept for it, or
-a report that was not written, and why,
-and `error` for a file that could not be read or written. the file is replaced when `by run` starts, so a
-run that ends before the program does leaves none, and a file that cannot be
-written makes a program that exited 0 exit 1
 
 hidden directories (`.claude`, `.git`, `.venv`, …) and build outputs are never
 treated as project source: they are neither checked nor transpiled, by `run`
@@ -528,21 +380,19 @@ by repl                             # an interactive session, on the project's i
 by repl --python python3.14         # on another interpreter
 by repl --module app.main           # starting in a module of the project, after running it
 by repl --module scripts/seed.by    # starting in a file of the project, run as a script
-by repl --in-place                  # against the project's own directories
 ```
 
 an interactive session in which you type basedpython, each input checked and transpiled as the
 continuation of the inputs before it and run in one python process. it starts where `by run`
-would, with the project staged as `by run` stages it, so the project's modules import as they
-do in a program. `--session-file PATH` keeps `PATH` holding the inputs that ran, for an editor's
-console to complete against, and `--events PORT` tells the console, on a connection to `PORT`,
-whether standard input is read for an input or by the program. `--module MODULE` starts the
-session in a module of the project, or in a file of it given by its path, which runs as `by run` runs one: it runs first, and each input is its continuation. what the
-session wrote into the staged tree is carried back to the project when it ends, as `by run`
-carries a program's. `--in-place` runs the session against the project's own directories, as
-[`by run --in-place`](#by-run) runs a program: a module's `__file__` and a package's `__path__`
-are the project's, a python the session starts imports the project's `.by` modules, and there
-is nothing to carry back. see [the repl](features/repl.md)
+would, against the project's own directories as `by run` runs a program, so the project's
+modules import as they do in a program: a module's `__file__` and a package's `__path__` are
+the project's, and a python the session starts imports the project's `.by` modules.
+`--session-file PATH` keeps `PATH` holding the inputs that ran, for an editor's console to
+complete against, and `--events PORT` tells the console, on a connection to `PORT`, whether
+standard input is read for an input or by the program. `--module MODULE` starts the session in
+a module of the project, or in a file of it given by its path, which runs as `by run` runs
+one: it runs first, and each input is its continuation. `--in-place` is taken, doing nothing
+more, as `by run` takes it. see [the repl](features/repl.md)
 
 ## `by build`
 

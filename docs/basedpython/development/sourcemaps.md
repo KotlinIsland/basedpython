@@ -41,10 +41,9 @@ a correct sourcemap is the single primitive all of these share
     `SOURCEMAP`, the `.by` path and its line table, `DIGESTS`, the sha-256 of
     both files that entry describes, and `COLUMNS`, which columns of each
     generated line are the `.by`'s text (see [columns](#columns)). `by build` writes it into `build/` beside the
-    python it describes, and `by run` into the temporary tree it executes — where
-    it lives only as long as that run. `by run --in-place` writes it into its run
-    directory in the run cache, its keys the cached transpiles rather than files
-    beside it (see [running a program in place](how-transpilation-works.md#running-a-program-in-place)).
+    python it describes, and `by run` into its run directory in the run cache, its
+    keys the cached transpiles rather than files beside it (see
+    [running a program in place](how-transpilation-works.md#running-a-program-in-place)).
     a module of it saved while the program runs is transpiled again by
     `by retranspile`, whose answer is one more entry of the three tables. the
     program adds it to the map it holds, and `by retranspile` writes it into the
@@ -54,8 +53,9 @@ a correct sourcemap is the single primitive all of these share
 - a line table is packed into one string: the zero-based `.by` line of each
     generated line, or `-` for a line the transpiler wrote on its own, joined by
     `,`. `"-,0,1,1,3"` is a five line file whose first line is the transpiler's.
-    `by run` imports the map in a tree it has just staged, so python compiles it
-    every time, and a string is one constant where a list is a constant for every
+    `by run` imports the map out of a run directory that is a new one whenever the
+    project changes, so python compiles it again after every change, and a string is
+    one constant where a list is a constant for every
     line of the project. a reader unpacks a module's table the first time it is
     asked about that module
 
@@ -86,7 +86,7 @@ them from disk before it trusts a line:
 
 ```python
 DIGESTS = {
-    "/tmp/.tmpXXXX/demo.py": {
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/objects/9c/41d2….py": {
         "by": "sha256:…",  # the .by bytes the transpiler read
         "py": "sha256:…",  # the python bytes it wrote
     },
@@ -117,69 +117,54 @@ writes a note saying which file no longer matches. a frame pointing at
 `build/main.py` is a worse answer, but a frame quoting a `.by` that has been
 rewritten since is a false one
 
-`by run` also reads the map when it loads a staged module: python's own loader
-would compile the `.py`, so the shim compiles it instead, under the `.by` path and
-with each line the `.by` line it came from (a generated line is line 0). every
-location the running program reads back — a traceback it formats, the place a
-warning is attributed to, `co_filename`, `inspect` — is then the author's, and so is
-the line of a warning python raises while compiling it, and of the `SyntaxError` it raises
-instead when the warning filters make that warning an error (`-W error`). the `.py` is compiled from its
-text, as python's loader would, and its code objects are then moved to the `.by` lines:
-python 3.9 to 3.11 refuse a syntax tree nested deeper than their recursion limit, even
-one whose source they compile. the digests are checked then, every time a module is
-compiled, and a mismatch leaves the module to python's loader: `importlib.reload` runs
-the staged python again, which was transpiled from the `.by` as it was when the run
-started, so a reload after the `.by` is saved over compiles code that names the python
-it runs, at its own lines, rather than quoting the new `.by` at the old one's lines. a
-`.by` saved over during the run is caught again when a frame is reported: the frame
-names the one generated line that `.by` line was written as, or no line when
-there was more than one
+`by run` also reads the map when it loads a `.by` module: its loader compiles the
+module's transpile under the `.by` path, with each line the `.by` line it came from (a
+generated line is line 0). every location the running program reads back — a
+traceback it formats, the place a warning is attributed to, `co_filename`, `inspect` —
+is then the author's, and so is the line of a warning python raises while compiling it,
+and of the `SyntaxError` it raises instead when the warning filters make that warning
+an error (`-W error`). the transpile is compiled from its text, as python's loader
+would, and its code objects are then moved to the `.by` lines: python 3.9 to 3.11
+refuse a syntax tree nested deeper than their recursion limit, even one whose source
+they compile. the digests are checked then, every time a module is compiled, on an
+import and on an `importlib.reload`: a `.by` saved since is transpiled again (see
+[a `.by` saved while the program runs](how-transpilation-works.md#a-by-saved-while-the-program-runs)),
+and one that cannot be runs its last transpile at the lines of its python, rather than
+quoting the new `.by` at the old one's lines. a `.by` saved over during the run is
+caught again when a frame is reported: the frame names the one generated line that
+`.by` line was written as, or no line when there was more than one
 
-the loader that does this is python's own source loader with that one method
-replaced, not a wrapper around it. python removes its import machinery from a
-traceback raised while a module is imported, but only when nothing stands between
-that machinery and the module's code, and a wrapper's `exec_module` did: a module
-that failed as it was imported showed `<frozen importlib._bootstrap>` three times
-and the shim once above the line that failed, in every traceback no excepthook
-rewrites. it now shows what python shows for a program it runs itself, the line
-that imported and the line that failed
+the loader that does this, `_ByModuleLoader`, is a loader of python's own kind rather
+than a wrapper around one. python removes its import machinery from a traceback
+raised while a module is imported, but only when nothing stands between that machinery
+and the module's code, and a wrapper's `exec_module` would: a module that failed as it
+was imported would show `<frozen importlib._bootstrap>` three times and the runner once
+above the line that failed, in every traceback no excepthook rewrites. it shows what
+python shows for a program it runs itself, the line that imported and the line that
+failed
 
-pytest compiles a test module and a `conftest` itself, to rewrite their
-assertions, from an import hook it puts at the head of `sys.meta_path`. left to
-itself, that hook compiles the staged `.py` at the lines of the generated python: a
-failure would be reported naming it, and a debugger would never stop at a
-breakpoint in the `.by`. `by run` puts a pytest plugin in the tree, `_by_pytest`, declared by a
-`pytest11` entry point in a `_by_pytest-0.dist-info` beside it, so pytest loads it
-wherever the tree is on `sys.path` — after it installs its hook and before it
-imports any test module or `conftest`. the plugin tells the shim how pytest's hook
-compiles a module, and the shim puts its own finder back ahead of the hook. a
-staged module the hook would load is then compiled as the hook compiles it, its
-assertions rewritten, and moved to the `.by` lines like any other: its top level, a
-class body, a comprehension and a lambda as much as a function, from the moment it
-is compiled. a failure in a test or a fixture is reported at the `.by` line,
-quoting the `.by`, a breakpoint on any line of a test module stops there, and an
-error the module's top level raises, or an import in it fails with, is reported in
-place of pytest's report of it as `by run` reports an error in a program, python's
-traceback with each frame at its `.by` line. a hand-written `.py` the build carries
-over is compiled under the project file's path the same way. the module's
-`__file__` stays the staged `.py`, as do pytest's node ids,
-`tests/test_calc.py::test_sum`: pytest checks that a module it imported is the file
-it collected, and a node id is what pytest is given back to run a test again, and
-what its cache and its `--deselect` read, so both have to name a file in the tree
-pytest runs in
-
-a module some other import hook compiles itself keeps that hook's loader, which
-python calls directly; only its `__file__` is set, as the module is created. under
-pytest, once pytest has imported such a module and before any of its tests runs,
-the plugin moves the code of every function the module defines — the methods of
-its classes, what a decorator wraps, a fixture's function, and the functions nested
-in each — to the `.by` lines. its top level ran as it was imported, before the
-plugin saw it, at the lines of the generated python
+pytest compiles a test module and a `conftest` itself, to rewrite their assertions,
+from an import hook it puts in `sys.meta_path`, which finds no `.by`. `by run` gives
+pytest a plugin, `_by_pytest`, declared by a `pytest11` entry point in a
+`_by_pytest-0.dist-info` beside the runner, which pytest loads after it installs its
+hook and before it imports any test module or `conftest`. the plugin tells the runner
+how pytest's hook compiles a module and which modules it would rewrite, and a `.by`
+test module is then compiled as the hook compiles it, its assertions rewritten, and
+moved to the `.by` lines like any other: its top level, a class body, a comprehension
+and a lambda as much as a function, from the moment it is compiled. a failure in a
+test or a fixture is reported at the `.by` line, quoting the `.by`, a breakpoint on any
+line of a test module stops there, and an error the module's top level raises, or an
+import in it fails with, is reported in place of pytest's report of it as `by run`
+reports an error in a program, python's traceback with each frame at its `.by` line.
+the module's `__file__` is the `.by`, and so is its node id,
+`tests/test_calc.by::test_sum`, which is what pytest is given back to run a test again,
+and what its cache and its `--deselect` read
 
 both tables are keyed by the generated path exactly as the map spells it. the
 shim resolves symlinks before matching a frame's filename against it — a
-temporary tree under `/tmp` on macOS is reached by a different path than the one
-python reports — so it carries the original key alongside the resolved one. a
+directory reached through a symlink, as `/tmp` is on macOS, is reached by a
+different path than the one python reports — so it carries the original key
+alongside the resolved one. a
 consumer that normalises keys has to do the same, or its digest lookup misses
 and every entry reads as stale
 
@@ -196,7 +181,7 @@ the other two are:
 
 ```python
 COLUMNS = {
-    "/tmp/.tmpXXXX/main.py": ";0 12 7 0,12 21,21 32 7 12;",
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/objects/9c/41d2….py": ";0 12 7 0,12 21,21 32 7 12;",
 }
 ```
 
@@ -217,7 +202,7 @@ leaves that line the transpiler's, which loses its columns and never claims text
 the author did not write, and every claimed run is checked against the `.by`
 before it is written
 
-`by run` reads the table when it compiles a staged module as its `.by`. on python
+`by run` reads the table when it compiles a module's transpile as its `.by`. on python
 3.11 and later each location of the code — what `co_positions` answers, a
 traceback marks and a debugger names a step-into target by — is:
 
@@ -236,36 +221,39 @@ python 3.10 and older have no columns, and every location spans its whole line
 
 built, unlike the rest of this document
 
-a debugger looks for `_by_sourcemap.py` where the program is, so the map also says
-which of the tree's python is `by`'s rather than the program's. it says it after
-the two tables, as names a reader that predates them never reads:
+a debugger looks for `_by_sourcemap.py` beside the program's runner, so the map also
+says which python of the run directory, or of a build's tree, is `by`'s rather than
+the program's. it says it after the two tables, as names a reader that predates them
+never reads:
 
 ```python
-LAUNCHER = "/tmp/.tmpXXXX/_by_runner.py"
+LAUNCHER = "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_runner.py"
 
 BY_CODE = [
-    "/tmp/.tmpXXXX/_by_coverage_plugin.py",
-    "/tmp/.tmpXXXX/_by_project.py",
-    "/tmp/.tmpXXXX/_by_pytest.py",
-    "/tmp/.tmpXXXX/_by_repl.py",
-    "/tmp/.tmpXXXX/_by_runner.py",
-    "/tmp/.tmpXXXX/_by_runtime.py",
-    "/tmp/.tmpXXXX/_by_sourcemap.py",
-    "/tmp/.tmpXXXX/pkg/_by_runtime.py",
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_coverage_plugin.py",
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_project.py",
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_pytest.py",
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_repl.py",
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_runner.py",
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_runtime.py",
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_sourcemap.py",
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/boot/_by_boot.py",
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/boot/sitecustomize.py",
 ]
 ```
 
-`LAUNCHER` is the script a program in the tree is started through: `by run`
+`LAUNCHER` is the script a program is started through: `by run`
 starts the interpreter on its runner, `_by_runner.py`, which makes the program's
 entry module `__main__` and runs it. none of the runner's frames is the program's,
 and a debugger that launched the file `LAUNCHER` names treats them as python's own
 `runpy` frames under `python -m`. a `by build` or `by compile` tree, which no
 program is started from, says `LAUNCHER = None`
 
-`BY_CODE` is every file of by's own python in the tree: the runner and the
+`BY_CODE` is every file of by's own python in the run directory: the runner and the
 plugins it gives pytest and coverage.py, the module `by repl` runs, the module
-naming the project, the map itself, and each copy of the runtime's helpers. none
-of it is the program's code, though it sits in the tree beside the program's, so
+naming the project, the map itself, the copy of the runtime's helpers, and the
+bootstrap of a python the program starts. none of it is the program's code, though the
+program runs it, so
 a debugger that steps through only the program's own code leaves these files
 out as it leaves out the standard library, by what the map says rather than by
 their names. a `by build` or `by compile` tree lists the map and its copies of the
@@ -292,27 +280,6 @@ server that outlives a rebuild of `by` still names the binary it is running
 a re-stage moves entries only in a map that names the build the tree's
 `_by_build.json` names, and only when that build is the one running: a tree
 whose map and record name different builds is refused, naming both
-
-and the map lists what a re-stage wrote into the tree after it was built, on one
-line, its strings written as the tables write theirs:
-
-```python
-RESTAGED = {"_by_sourcemap.py": "sha256:…", "app/helper.py": "sha256:…"}
-```
-
-each key is a file relative to the tree, with `/` separators, and each value the
-digest of the bytes the re-stage wrote there. a build writes it empty, and every
-re-stage that changes the tree adds the files of its set, and the map itself at
-the digest of its text with this table empty, which the map can carry without
-changing what the digest is over. `by run` reads it when the program ends: a file
-still holding what a re-stage wrote is by's, a debugger's replacement rather
-than something the program wrote, so it is not carried back to the project, and
-what the program then writes over a re-staged copy is measured against what the
-re-stage wrote. a file a re-stage added, which was not in the tree as it was
-built, is by's like a transpiled module: what the program writes over it is not
-carried back, and `by run` says so. a set of nothing but copied
-files has no entry to move, and
-still rewrites the map for this table
 
 ## goals
 

@@ -159,9 +159,9 @@ and a breakpoint names the `.by` file as its source. the stack it reports is the
 and `<module>` at their `main.by` lines, without the runner beneath them. the plugin debugs a program
 this way
 
-`by run`'s tree lasts only as long as the program, so it cannot be named ahead of time. a debugger
-that has to see what the runner's frames are, or which files are `by`'s rather than the program's, can
-read them from the map beside the program: see
+the directory `by run`'s runner is in is chosen as the program starts, so it cannot be named ahead of
+time. a debugger that has to see what the runner's frames are, or which files are `by`'s rather than
+the program's, can read them from the map beside the runner: see
 [code `by` writes for itself](../development/sourcemaps.md#code-by-writes-for-itself) and
 [`--launcher`](../cli-reference.md#by-run)
 

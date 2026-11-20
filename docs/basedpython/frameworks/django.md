@@ -300,11 +300,11 @@ command answers at once, `null`, with the command running in the background
 
 python never imports a `.by` module, so in a project with a `.by` source the
 command runs through `by run` instead: `by run manage.py test blog.tests.BookTest`.
-the command then sees the project's `.by` models, and what it writes into the
-staged tree — the migration `makemigrations` makes — is written back to the
-project (see [`by run`](../cli-reference.md#by-run)). a project with no `.by`
-source runs on python directly, as `by run` refuses a project with nothing to
-stage. either way it runs what `by run manage.py …` started in `manage.py`'s
+the command then sees the project's `.by` models, and what it writes — the
+migration `makemigrations` makes — lands in the project, where it runs (see
+[`by run`](../cli-reference.md#by-run)). a project with no `.by` source runs on
+python directly, as `by run` refuses a project with nothing to transpile. either
+way it runs what `by run manage.py …` started in `manage.py`'s
 directory would: the project is the one `by run` finds from there, so a
 `pyproject.toml` beside `manage.py` makes the django project one of its own,
 whatever the workspace around it holds, and the interpreter is the one `by run`
@@ -333,13 +333,9 @@ used the database, so that is the line shown for it, and the summary is in the
 log. the command runs with `PYTHONUNBUFFERED` set, so
 that a line it writes on stdout is read when it writes it rather than when it
 exits, and with no standard input: a command that asks a question, as
-`makemigrations` asks whether a field was renamed, reads no answer. through `by run`, the run is named
-`by run manage.py …`, and what `by run` wrote back is logged after the
-command's output. a file it did not write back is shown after the command's
-last line, with `Warning`, and where the tree `by run` kept for it is in the
-log. `by run` exits as the command did, so a command that succeeded is still
-shown as having succeeded:
-`by run manage.py makemigrations app in /path/to/site succeeded: + Create model Widget; warning: not written back: app/migrations/0001_initial.py, where the project already holds something else (and 1 more in the log)`
+`makemigrations` asks whether a field was renamed, reads no answer. through `by run`, the run is
+named `by run manage.py …`, and `by run` exits as the command did:
+`by run manage.py makemigrations app in /path/to/site succeeded: + Create model Widget`
 
 a command the server will not run — one that needs a terminal, such as
 `runserver` or `shell`, one no lens offers, or any of them in a workspace the

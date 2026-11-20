@@ -1302,7 +1302,6 @@ camelCase, `true`
   "repl": { "events": true, "inPlace": true, "module": true, "sessionFile": true },
   "run": {
     "coverage": true,
-    "inBuild": true,
     "inPlace": true,
     "launcher": true,
     "notes": true,
@@ -1312,10 +1311,10 @@ camelCase, `true`
 ```
 
 `sessionFile` is `--session-file`, and `inPlace` is `--in-place`: a `by` that names
-it runs a program, or a session, against the project's own directories (see
+it runs every program, and every session, against the project's own directories (see
 [running a program in place](../development/how-transpilation-works.md#running-a-program-in-place)),
-and its server answers
-[`by/retranspile`](#reloading-a-module-of-a-program-run-in-place). a flag that is
+taking the flag, which does nothing more, for the editors that pass it, and its server
+answers [`by/retranspile`](#reloading-a-module-of-a-program-run-in-place). a flag that is
 not named — or an answer with no `experimental` at all, from a `by` before this — is one this `by` does not
 take
 
@@ -1747,7 +1746,7 @@ imported from, and for a file that resolution would never reach
 ### running tests in an IDE
 
 `by run pytest` reports to an IDE's test runner when `BY_TEST_REPORTER=teamcity`
-is set: the pytest plugin `by run` puts in the tree writes the run to standard
+is set: the pytest plugin `by run` puts beside its runner writes the run to standard
 output as TeamCity service messages, alongside pytest's own output, which is left
 as the arguments ask for. what it writes:
 
@@ -2170,9 +2169,11 @@ hold
 
 ### re-staging files into a running build
 
-`by run` transpiles the project into a build tree and runs the program out of
-it, so reloading an edit into the running program means putting new bytes in
-that tree first. `by/transpileForBuild` computes them — for the files of an
+a program run out of the tree `by build` or `by compile` wrote runs the
+transpiled project and copies of its other files, so reloading an edit into the
+running program means putting new bytes in that tree first. a program `by run`
+runs is reloaded with [`by/retranspile`](#reloading-a-module-of-a-program-run-in-place)
+instead. `by/transpileForBuild` computes the bytes — for the files of an
 edit, against the warm project the server already holds rather than a whole new
 build — and writes nothing: the client writes them, so that it can roll the
 write back together with whatever it does next if that is refused
@@ -2182,7 +2183,7 @@ are what is transpiled), and `buildDirectory`, the tree the program runs out of,
 which only whatever started the program knows. the answer is one of two shapes:
 
 ```json
-{ "files": [ { "source": "/p/app/main.by", "generated": "/tmp/.tmpX/app/main.py",
+{ "files": [ { "source": "/p/app/main.by", "generated": "/p/build/app/main.py",
                "content": "…", "byDigest": "…", "pyDigest": "…", "changed": true } ],
   "sourcemap": "…", "remap": true }
 ```
@@ -2191,13 +2192,10 @@ each of `files` is one document's slot: where its bytes go, the whole text to
 write there, the sha-256 of the source and of that text, and whether writing it
 changes the tree. a file the build copied rather than transpiled is answered the
 same way, with its bytes. `sourcemap` is the whole new `_by_sourcemap.py`, every
-transpiled file's entry moved in it and every file of the edit listed as one a
-re-stage wrote, or `null` when the map is unchanged. a client writes it with the
-files, a set of copied files included: `by run` carries what the program wrote
-into the tree back to the project, and the list is how it tells the client's
-writes from the program's (see [sourcemaps](../development/sourcemaps.md)).
-`remap` says whether the map's line tables moved, which a debugger holding them
-reads again; a map rewritten only for the list leaves them as they were. or:
+transpiled file's entry moved in it, or `null` when the map is unchanged, as it is
+for a set of copied files, and a client writes it with the files (see
+[sourcemaps](../development/sourcemaps.md)). `remap` says whether the map's line
+tables moved, which a debugger holding them reads again. or:
 
 ```json
 { "refusals": [ { "file": "/p/app/main.by", "refused": "…", "diagnostics": ["…"] } ] }
@@ -2211,7 +2209,7 @@ answer rather than an error, so that a client shows why the reload did nothing
 
 ### reloading a module of a program run in place
 
-a program run with `by run --in-place` imports each `.by` module from its
+a program `by run` runs imports each `.by` module from its
 transpile in a run directory in the run cache, so reloading a saved module into
 it means transpiling the module again into that directory. `by/retranspile` does
 it, as `by retranspile RUN_DIR FILE…` does, through the same code and with the

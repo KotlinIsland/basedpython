@@ -26,21 +26,13 @@ error[invalid-assignment]: read-only symbol `rate` cannot be reassigned
 ```
 
 it starts where `by run` would: in the project around the working directory, on the
-project's interpreter (`--python` names another), with the project's modules staged as `by run` stages them. so `import app.pricing` imports the project's `.by` module, transpiled, and an
-error raised inside it is reported at its `.by` line. like `by run`, it does not start while
-the project has check errors, and what it writes into the staged tree — a file in a package's
-`__path__`, say — is carried back to the project when the session ends, as
-[`by run`](../cli-reference.md#by-run) carries a program's: nothing in the project is deleted,
-and what is not carried back is kept in the staged tree, whose path is said, with the session
-still exiting as its interpreter did
-
-`by repl --in-place` starts the session against the project's own directories instead, as
-[`by run --in-place`](../cli-reference.md#by-run) runs a program: `import app.pricing` imports
-`app/pricing.by` where it is, its `__file__` is that file, a package's `__path__` is its
-directory in the project, and a python the session starts with `subprocess` or
-`multiprocessing` imports the project's `.by` modules too. what the session writes lands where
-python puts it, so nothing is carried back when it ends. `--module` takes a module or a file as
-it does without it
+project's interpreter (`--python` names another), against the project's own directories, as
+[`by run`](../cli-reference.md#by-run) runs a program. so `import app.pricing` imports
+`app/pricing.by` where it is, transpiled, its `__file__` is that file, and an error raised
+inside it is reported at its `.by` line. a package's `__path__` is its directory in the
+project, a python the session starts with `subprocess` or `multiprocessing` imports the
+project's `.by` modules too, and what the session writes lands where python puts it. like
+`by run`, it does not start while the project has check errors
 
 ## a session is a module
 
