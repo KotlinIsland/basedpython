@@ -722,6 +722,47 @@ Shelf.objects.filter(spare__name="x")  # no diagnostic
 Shelf.objects.filter(item__name="x")
 ```
 
+A `ForeignObject` takes its related name after the fields it joins on.
+
+```py
+class Label(models.Model):
+    shelf_ref = models.IntegerField()
+    shelf = models.ForeignObject(Shelf, models.CASCADE, ["shelf_ref"], ["id"], None, "labels")
+
+Shelf.objects.filter(labels__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `label` (in lookup `label__id`)"
+Shelf.objects.filter(label__id=1)
+```
+
+### A related name a splat may give
+
+A dictionary splatted into the call may hold a related name, so no name a lookup spans the relation
+by is reported on the model it points at. The model is still read from the call, and lookups on
+other models are checked as before.
+
+```py
+from typing import Any
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=100)
+
+OPTIONS: dict[str, Any] = {"related_name": "items"}
+
+class Item(models.Model):
+    shelf = models.ForeignKey(Shelf, models.CASCADE, **OPTIONS)
+
+Shelf.objects.filter(items__id=1)  # no diagnostic
+Shelf.objects.filter(entries__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Author` has no field `item` (in lookup `item__id`)"
+Author.objects.filter(item__id=1)
+```
+
 ### A field class that inherits django's constructor
 
 A subclass of a relation field that defines no constructor of its own binds its arguments as
@@ -750,7 +791,7 @@ Author.objects.filter(essay__title="x")
 
 A field class that defines its own constructor decides which of its arguments reach django's
 `related_name`, so the relation's name can't be read from the call, and no name a lookup spans it by
-is reported.
+is reported on the model it points at.
 
 ```py
 from django.db import models
@@ -769,6 +810,27 @@ class Book(models.Model):
 
 Author.objects.filter(writings__title="x")  # no diagnostic
 Author.objects.filter(book__title="x")  # no diagnostic
+```
+
+Where the model it points at can't be read either, the relation may point at any model of its
+module, so no name a lookup spans is reported on any of them.
+
+```py
+from typing import Any
+
+class Publisher(models.Model):
+    name = models.CharField(max_length=100)
+
+class Owner(models.ForeignKey[Any, Any]):
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("on_delete", models.CASCADE)
+        super().__init__(*args, **kwargs)
+
+class Magazine(models.Model):
+    publisher = Owner(Publisher, related_name="magazines")
+
+Publisher.objects.filter(magazines__id=1)  # no diagnostic
+Author.objects.filter(magazine__id=1)  # no diagnostic
 ```
 
 ### Many-to-many and one-to-one relations

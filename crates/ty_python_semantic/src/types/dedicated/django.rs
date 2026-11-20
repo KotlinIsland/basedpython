@@ -1428,13 +1428,25 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
                     .and_then(|definition| constructor_target(db, env, definition));
                 (target, None)
             };
+            // a specialization left unpinned, by another argument that can't be
+            // read, still has the target its `to` argument gives
+            let as_model = |target: Type<'db>| {
+                instance_static_class(db, env, target).filter(|target| is_model(db, *target))
+            };
+            let target = target.and_then(as_model).or_else(|| {
+                if is_m2m || is_foreign_key {
+                    field
+                        .first_declaration
+                        .and_then(|definition| constructor_target(db, env, definition))
+                        .and_then(as_model)
+                } else {
+                    None
+                }
+            });
             // django registers a relation, and adds its accessor, on the concrete
             // model of the one it points at: a relation to a proxy model belongs to
             // the model the proxy stands for, and so to each of its proxies
-            let target = target
-                .and_then(|target| instance_static_class(db, env, target))
-                .filter(|target| is_model(db, *target))
-                .and_then(|target| concrete_model(db, target));
+            let target = target.and_then(|target| concrete_model(db, target));
             let one_to_one =
                 instance_static_class(db, env, field.declared_ty).is_some_and(|field_class| {
                     has_base(db, field_class, KnownClass::DjangoOneToOneField)
