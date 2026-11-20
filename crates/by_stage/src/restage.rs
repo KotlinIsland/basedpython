@@ -47,8 +47,7 @@ use crate::project::{BY_SOURCES, Rebuilder, project_sources};
 use crate::record::{BY_BUILD_FILENAME, BuildRecord, build_identity};
 use crate::sourcemap::{
     BY_SOURCEMAP_FILENAME, RewriteRefusal, TracebackEntry, content_digest, describe_module,
-    map_digest, restaged_files, rewrite_sourcemap_entry, sourcemap_build, sourcemap_key_for,
-    tree_key, with_restaged_files,
+    rewrite_sourcemap_entry, sourcemap_build, sourcemap_key_for,
 };
 use crate::staging::transpiled_destination;
 use crate::verbatim::verbatim_destination;
@@ -84,12 +83,11 @@ pub struct RestagedSet {
     /// one per distinct file asked about, in the order they were asked
     files: Vec<Restaged>,
     /// the full new text of `_by_sourcemap.py` with the entry of every
-    /// transpiled file of the set moved in it, and every file of the set listed
-    /// as one a re-stage wrote, or `None` when the map would come out as it is
+    /// transpiled file of the set moved in it, or `None` when the map would come
+    /// out as it is
     sourcemap: Option<String>,
-    /// whether the map's line tables moved, which a debugger holding them has to read again.
-    /// `false` for a map rewritten only to list what the set writes, as one is for a set of
-    /// nothing but copied files
+    /// whether the map's line tables moved, which a debugger holding them has to read again:
+    /// whether there is a `sourcemap` to write
     remap: bool,
 }
 
@@ -242,8 +240,7 @@ pub fn restage(
         .map(PathBuf::as_path)
         .collect();
 
-    // read once for the set. a set of copied files has no line table to move, but the map is
-    // still where the tree is told which files a re-stage wrote
+    // read once for the set
     let existing_map = match std::fs::read_to_string(build_directory.join(BY_SOURCEMAP_FILENAME)) {
         Ok(existing) => existing,
         Err(error) => {
@@ -310,38 +307,12 @@ pub fn restage(
     if !refusals.is_empty() {
         return Ok(Restage::Refused(Refused { refusals }));
     }
-    // a set that changes the tree says so in the map, which is written with it: a program
-    // running from the tree did not write these, and `by run` must not carry them back to the
-    // project as though it had
     let remap = merged != existing_map;
-    if remap || restaged.iter().any(|one| one.changed) {
-        let Some(recorded) = record_restaged(&merged, build_directory, &restaged) else {
-            return Ok(Restage::refuse(format!(
-                "the files of the set could not be listed in the table of what a re-stage wrote \
-                 in `{}`'s {BY_SOURCEMAP_FILENAME} — rebuild it before reloading into it",
-                build_directory.display(),
-            )));
-        };
-        merged = recorded;
-    }
     Ok(Restage::Ready(RestagedSet {
         files: restaged,
-        sourcemap: Some(merged).filter(|merged| *merged != existing_map),
+        sourcemap: remap.then_some(merged),
         remap,
     }))
-}
-
-/// `map` with every file of `restaged` added to its table of what a re-stage wrote, at the
-/// digest of the bytes it is written with, and the map itself at its own digest. `None` for a map
-/// with no such table
-fn record_restaged(map: &str, build_directory: &Path, restaged: &[Restaged]) -> Option<String> {
-    let mut table = restaged_files(map)?;
-    for one in restaged {
-        let relative = one.generated.strip_prefix(build_directory).ok()?;
-        table.insert(tree_key(relative)?, one.py_digest.clone());
-    }
-    table.insert(BY_SOURCEMAP_FILENAME.to_owned(), map_digest(map)?);
-    with_restaged_files(map, &table)
 }
 
 /// Whether the build transpiled `file` rather than copying it.
