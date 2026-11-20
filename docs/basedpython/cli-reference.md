@@ -457,6 +457,9 @@ by build --min-version 3.12         # target a specific runtime python version
 of the toolchain never disagree about which files are in the project. hidden
 directories (`.claude`, `.git`, `.venv`, …) and build outputs are skipped
 
+a project with no `.by` source builds as any other does: its module tree holds its python as
+it is, and a wheel is made of its packages, as `by compile` builds such a project
+
 without `--min-version` the emit target is the project's configured python
 version (`environment.python-version`, else the `requires-python` lower bound),
 so the checker and the emitter agree about which python this project targets

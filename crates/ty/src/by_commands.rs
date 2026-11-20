@@ -1468,10 +1468,6 @@ pub(crate) fn cmd_build(
 
     let (db, handles, rebuilder, root) =
         build_project_db(&project.discovered, BY_SOURCES, Some(&out))?;
-    if handles.is_empty() {
-        eprintln!("no .by files found");
-        return Ok(ExitStatus::Success);
-    }
     let file_count = handles.len();
     let roots = module_roots(&db, &root);
     let mut staging = Staging::new(&out);

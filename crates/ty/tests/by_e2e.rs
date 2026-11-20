@@ -342,34 +342,38 @@ fn a_compile_leaves_a_build_tree_readable() {
     );
 }
 
+/// a project with no `.by` source builds as any other does, into the tree of its modules, which
+/// holds its python as it is, and `--print-manifest` names the packages it builds into, which a
+/// wheel is made of
 #[test]
-fn a_build_with_nothing_to_write_leaves_no_output_directory() {
-    // `by build` created the output directory before it knew whether it had
-    // anything to put in it, so a project with no `.by` files — one whose sources
-    // are all python, say — was left holding an empty `build/` it never asked for
-    let dir = Scratch::new("by_cli_build_no_litter");
-    fs::create_dir_all(&dir).unwrap();
+fn a_project_with_no_basedpython_source_builds_into_its_module_tree() {
+    let dir = Scratch::new("by_cli_build_no_by_source");
+    fs::create_dir_all(dir.join("src/pkg")).unwrap();
     fs::write(
         dir.join("pyproject.toml"),
         "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
     )
     .unwrap();
-    fs::write(dir.join("only.py"), "x = 1\n").unwrap();
+    fs::write(dir.join("src/pkg/__init__.py"), "x = 1\n").unwrap();
 
     let result = by_command()
-        .arg("build")
+        .args(["build", "--print-manifest"])
         .current_dir(&dir)
         .output()
         .expect("failed to spawn by");
+    let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "by build failed:\n{stderr}");
     assert!(
-        stderr.contains("no .by files found"),
-        "the build found nothing to do:\n{stderr}"
+        stdout.lines().any(|line| line == "package pkg"),
+        "the build names no package:\n{stdout}\n{stderr}"
     );
-    assert!(
-        !dir.join("build").exists(),
-        "a build that wrote nothing left a directory behind:\n{stderr}"
+    assert_eq!(
+        fs::read_to_string(dir.join("build/pkg/__init__.py"))
+            .ok()
+            .as_deref(),
+        Some("x = 1\n"),
+        "{stderr}"
     );
 }
 
