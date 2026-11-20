@@ -3295,7 +3295,9 @@ class _Traceback:
 
 
 def pytest_configure(config):
-    config.pluginmanager.register(_ByDoctests(), "_by_doctests")
+    # pytest's doctest plugin, which `-p no:doctest` leaves out with its `--doctest-modules`
+    if config.pluginmanager.has_plugin("doctest"):
+        config.pluginmanager.register(_ByDoctests(), "_by_doctests")
     config.pluginmanager.register(_ByPackages(), "_by_packages")
     reporter = os.environ.get(_REPORTER)
     if not reporter:

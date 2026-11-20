@@ -4836,6 +4836,43 @@ fn run_in_place_pytest_imports_the_packages_holding_a_test_module_in_each_import
     }
 }
 
+/// `-p no:doctest` leaves pytest's doctest plugin out, and with it the doctests of the `.by`
+/// modules, whose collection is by's: the tests run as they do without it
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_runs_without_its_doctest_plugin() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    fs::write(
+        dir.path().join("doubling.by"),
+        "def double(x: int) -> int:\n    \"\"\"\n    >>> double(2)\n    5\n    \"\"\"\n    return x * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("test_doubling.by"),
+        "from doubling import double\n\n\ndef test_double():\n    assert double(2) == 4\n",
+    )
+    .unwrap();
+
+    let (status, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[],
+        &["-q", "-p", "no:cacheprovider", "-p", "no:doctest"],
+    );
+    assert_eq!(status, Some(0), "{stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}
+
 /// a doctest of a `.by` module that fails is reported at the `.by` line of its example: in a
 /// dedented docstring, whose value starts on the line after its quotes, with a blank first line
 /// or not, after a `\` continuing its quotes' line, and on the line of a line break written as
