@@ -632,48 +632,208 @@ fn is_django_module(db: &dyn Db, file: File) -> bool {
     })
 }
 
-/// whether `class` is an abstract model, `None` when that can't be told
+/// whether `ModelBase` makes `class` as a model, popping its `Meta`: it does
+/// where it is the metaclass and one of the class's bases is an instance of
+/// `ModelBase` in turn. any other class it is the metaclass of, `Model` itself
+/// among them, is made as `type` makes any other. `None` when a base can't be
+/// resolved
+fn model_base_makes<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> Option<bool> {
+    if !is_model_base(db, class.metaclass(db))? {
+        return Some(false);
+    }
+    let mut makes = Some(false);
+    for base in class.explicit_bases(db) {
+        let metaclass = match base {
+            Type::ClassLiteral(base) => base.metaclass(db),
+            Type::GenericAlias(alias) => ClassType::Generic(*alias).metaclass(db),
+            Type::Dynamic(_) | Type::Divergent(_) => {
+                makes = None;
+                continue;
+            }
+            _ => continue,
+        };
+        match is_model_base(db, metaclass) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => makes = None,
+        }
+    }
+    makes
+}
+
+/// whether `metaclass` is `ModelBase` or a subclass of it, `None` when it can't
+/// be resolved
+fn is_model_base<'db>(db: &'db dyn Db, metaclass: Type<'db>) -> Option<bool> {
+    match metaclass {
+        Type::Dynamic(_) | Type::Divergent(_) => None,
+        Type::SubclassOf(subclass_of) if subclass_of.is_dynamic() => None,
+        _ => Some(
+            metaclass
+                .as_class_literal()
+                .and_then(ClassLiteral::as_static)
+                .is_some_and(|metaclass| {
+                    has_base_named(db, metaclass, "django.db.models.base", "ModelBase")
+                }),
+        ),
+    }
+}
+
+/// an abstractness query waiting on itself starts from "can't be told", and an
+/// answer that keeps changing as the answers it waits on change can't be told
+fn widen_abstractness(
+    cycle: &salsa::Cycle,
+    previous: Option<bool>,
+    value: Option<bool>,
+) -> Option<bool> {
+    if previous != value && cycle.iteration() > crate::TAINTED_CYCLES {
+        None
+    } else {
+        value
+    }
+}
+
+/// the truth of the `abstract` django's `ModelBase` reads off the `Meta` it pops
+/// from `class`'s body, `None` when that can't be told: whether it gives `class`
+/// its `Meta` back rather than registering it as a model
 ///
-/// django's `ModelBase` pops the `Meta` the class body binds and reads
-/// `getattr(attr_meta, "abstract", False)` for its truth value: an inherited
-/// `Meta` does not count, but the popped one's own bases do. once it has made
-/// an abstract model, it sets `abstract = False` on that model's popped `Meta`,
-/// so a `Meta` another model popped before reads as falsy from then on: it was
-/// either reset, or it was falsy already when that model was made
-#[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
-pub(in crate::types) fn model_abstractness<'db>(
+/// `ModelBase` reads `getattr(attr_meta, "abstract", False)`: an inherited
+/// `Meta` does not count, but the popped one's own bases do
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial=|_, _, _| None,
+    cycle_fn=|_, cycle: &salsa::Cycle, previous: &Option<bool>, value: Option<bool>, _| {
+        widen_abstractness(cycle, *previous, value)
+    },
+    heap_size=ruff_memory_usage::heap_size,
+)]
+fn popped_meta_abstractness<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> Option<bool> {
+    let env = &ProgramEnvironment::from_file(class.program_file(db));
+    match end_of_body_binding(db, env, class, "Meta") {
+        EndOfBodyBinding::Unbound => Some(false),
+        EndOfBodyBinding::Bound(meta) => meta_abstractness(db, env, meta, class),
+        EndOfBodyBinding::PossiblyUnbound => None,
+    }
+}
+
+/// whether `class` is an abstract model, `None` when that can't be told: the
+/// `abstract` of the options `ModelBase` reads from the `Meta` it pops, or
+/// without one from the `Meta` the class inherits
+///
+/// that decides whether the models inheriting from `class` copy its fields or
+/// link to it, and whether its relations are registered. a model with no `Meta`
+/// of its own is registered, but the `Meta` it inherits may still say abstract
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial=|_, _, _| None,
+    cycle_fn=|_, cycle: &salsa::Cycle, previous: &Option<bool>, value: Option<bool>, _| {
+        widen_abstractness(cycle, *previous, value)
+    },
+    heap_size=ruff_memory_usage::heap_size,
+)]
+fn model_abstractness<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> Option<bool> {
+    let env = &ProgramEnvironment::from_file(class.program_file(db));
+    match end_of_body_binding(db, env, class, "Meta") {
+        EndOfBodyBinding::Unbound => {}
+        EndOfBodyBinding::Bound(meta) => return meta_abstractness(db, env, meta, class),
+        EndOfBodyBinding::PossiblyUnbound => return None,
+    }
+    let mut mro = Vec::new();
+    for base in class.iter_mro(db, None).skip(1) {
+        match base {
+            ClassBase::Class(base) => mro.push(base.class_literal(db).as_static()?),
+            ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => {}
+            _ => return None,
+        }
+    }
+    inherited_meta_abstractness(db, class, &mro)
+}
+
+/// the `abstract` of the `Meta` `getattr(class, "Meta")` finds on the first of
+/// `mro` whose body binds one, as `ModelBase` reads it for `class`
+///
+/// a class `ModelBase` made keeps its `Meta` only if it is abstract, and then
+/// `ModelBase` has set that `Meta`'s `abstract` to `False`
+fn inherited_meta_abstractness<'db>(
     db: &'db dyn Db,
     class: StaticClassLiteral<'db>,
+    mro: &[StaticClassLiteral<'db>],
 ) -> Option<bool> {
     let env = &ProgramEnvironment::from_file(class.program_file(db));
-    let meta = match end_of_body_binding(db, env, class, "Meta") {
-        EndOfBodyBinding::Unbound => return Some(false),
-        EndOfBodyBinding::Bound(meta) => meta,
-        EndOfBodyBinding::PossiblyUnbound => return None,
-    };
+    for (index, base) in mro.iter().copied().enumerate() {
+        if place_table(db, base.body_scope(db))
+            .symbol_id("Meta")
+            .is_none()
+        {
+            continue;
+        }
+        if !model_base_makes(db, base)? {
+            return match end_of_body_binding(db, env, base, "Meta") {
+                EndOfBodyBinding::Unbound => continue,
+                EndOfBodyBinding::Bound(meta) => meta_abstractness(db, env, meta, class),
+                EndOfBodyBinding::PossiblyUnbound => None,
+            };
+        }
+        return match popped_meta_abstractness(db, base) {
+            Some(true) => Some(false),
+            Some(false) => continue,
+            // the `Meta` it may keep reads as not abstract, so the answer can be
+            // told where what is found without it reads so too
+            None => inherited_meta_abstractness(db, class, &mro[index + 1..])
+                .filter(|abstract_| !abstract_),
+        };
+    }
+    Some(false)
+}
+
+/// the truth of `getattr(meta, "abstract", False)` when `ModelBase` makes
+/// `model`, `None` when that can't be told
+///
+/// once `ModelBase` has made an abstract model, it sets `abstract = False` on
+/// the `Meta` it popped from it, so a `Meta` another model popped before reads
+/// as falsy from then on: it was either reset, or it was falsy already when
+/// that model was made
+fn meta_abstractness<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    meta: Type<'db>,
+    model: StaticClassLiteral<'db>,
+) -> Option<bool> {
     // a `Meta` that is not a class, or whose metaclass is not `type`, may
     // answer `getattr` however it likes
     let meta = meta.as_class_literal()?.as_static()?;
     if meta.metaclass(db) != KnownClass::Type.to_class_literal(db, env) {
         return None;
     }
+    let mut mro = Vec::new();
+    for base in meta.iter_mro(db, None) {
+        match base {
+            ClassBase::Class(base) => mro.push(base.class_literal(db).as_static()?),
+            ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => {}
+            _ => return None,
+        }
+    }
+    // making each class of the `Meta`'s mro ran the `__init_subclass__` its own
+    // bases define, which may set `abstract` on it
+    if mro.iter().skip(1).any(|base| {
+        !base.is_known(db, KnownClass::Object)
+            && place_table(db, base.body_scope(db))
+                .symbol_id("__init_subclass__")
+                .is_some()
+    }) {
+        return None;
+    }
     // whether a class read so far may have had its `abstract` reset to `False`
     // by a model made before this one, which would make the answer `False`
     let mut may_be_reset = false;
-    for base in meta.iter_mro(db, None) {
-        let base = match base {
-            ClassBase::Class(base) => base.class_literal(db).as_static()?,
-            ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => continue,
-            _ => return None,
-        };
+    for base in mro {
         let own_abstract = end_of_body_binding(db, env, base, "abstract");
-        match popped_before(db, base, class) {
+        match popped_before(db, base, model) {
             PoppedBefore::No => {}
-            PoppedBefore::By(model) => {
+            PoppedBefore::By(other) => {
                 if matches!(own_abstract, EndOfBodyBinding::Bound(_)) {
                     return Some(false);
                 }
-                match model_abstractness(db, model) {
+                match popped_meta_abstractness(db, other) {
                     Some(true) => return Some(false),
                     Some(false) => {}
                     None => may_be_reset = true,
@@ -721,14 +881,12 @@ fn popped_before<'db>(
         .scope(scope.file_scope_id(db))
         .node()
         .as_class()
-        .and_then(|class| original_class_type(db, index.expect_single_definition(class)))
+        .and_then(|class| original_class_type(db, index.try_definition(class)?))
         .and_then(ClassLiteral::as_static)
     else {
         return PoppedBefore::Unknown;
     };
-    // only `ModelBase` pops a `Meta`, and only for a class with a model among its
-    // bases: a model other than `Model` itself
-    if !is_model(db, owner) || owner.is_known(db, KnownClass::DjangoModel) {
+    if model_base_makes(db, owner) != Some(true) {
         return PoppedBefore::Unknown;
     }
     let env = &ProgramEnvironment::from_file(owner.program_file(db));
@@ -753,6 +911,18 @@ fn popped_before<'db>(
     } else {
         PoppedBefore::By(owner)
     }
+}
+
+/// whether django registers `class` as a model: `ModelBase` makes it, and the
+/// `Meta` it pops is not abstract. `None` when that can't be told
+pub(in crate::types) fn is_registered_model<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+) -> Option<bool> {
+    if !model_base_makes(db, class)? {
+        return Some(false);
+    }
+    popped_meta_abstractness(db, class).map(|abstract_| !abstract_)
 }
 
 /// `class` is certainly an abstract model
@@ -1204,8 +1374,8 @@ fn meta_option<'db>(
     meta_option_from(db, model, &mro, option)
 }
 
-/// [`meta_option`], from the first `Meta` that one of the classes `mro` starts
-/// with keeps
+/// [`meta_option`], read from the `Meta` of the first class of `mro` that keeps
+/// one
 fn meta_option_from<'db>(
     db: &'db dyn Db,
     model: StaticClassLiteral<'db>,
@@ -1219,12 +1389,14 @@ fn meta_option_from<'db>(
         {
             continue;
         }
-        let keeps_meta = if base == model || !is_model(db, base) {
+        let keeps_meta = if base == model {
             Some(true)
-        } else if base.is_known(db, KnownClass::DjangoModel) {
-            Some(false)
         } else {
-            model_abstractness(db, base)
+            match model_base_makes(db, base) {
+                Some(true) => popped_meta_abstractness(db, base),
+                Some(false) => Some(true),
+                None => None,
+            }
         };
         return match keeps_meta {
             Some(true) => own_meta_option(db, base, option),
@@ -2941,8 +3113,9 @@ fn drf_serializer_model<'db>(
 /// - django's `ModelBase` pops a model's `Meta` and reads its options from it.
 ///   only an abstract model gets its `Meta` back as an attribute, so that the
 ///   models inheriting from it can inherit its options; one whose abstractness
-///   can't be told may keep it. a class with no model among its bases, `Model`
-///   itself among them, is made by `type.__new__` before anything is popped
+///   can't be told may keep it. a class none of whose bases is an instance of
+///   `ModelBase`, `Model` itself among them, is made by `type.__new__` before
+///   anything is popped
 /// - drf's `SerializerMetaclass` moves every `Field` instance into the class's
 ///   `_declared_fields`, so a binding is consumed where every value it may
 ///   hold is one
@@ -2956,9 +3129,7 @@ pub(in crate::types) fn metaclass_consumes<'db>(
     // this is asked of every member of every class, so what the binding itself
     // says is asked first: most members are neither a `Meta` nor an instance
     if name == "Meta" && metaclass_has_base_named(db, class, "django.db.models.base", "ModelBase") {
-        return is_model(db, class)
-            && !class.is_known(db, KnownClass::DjangoModel)
-            && model_abstractness(db, class) == Some(false);
+        return is_registered_model(db, class) == Some(true);
     }
     // drf moves the binding only when its value is a `Field`, so one that may
     // hold anything else stays on the class on some path

@@ -4603,11 +4603,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let resolved = if name == "ordering" {
             // a model's `Meta.ordering`: the model is the class declaring `Meta`.
             // django checks it only on a model it registers, which an abstract one
-            // is not
+            // is not, so one that may be abstract is left alone
             declaring
                 .filter(|model| {
                     django::is_model(db, *model)
-                        && django::model_abstractness(db, *model) == Some(false)
+                        && django::is_registered_model(db, *model) == Some(true)
                 })
                 .map(|model| (model, django::FieldListKind::Ordering))
         } else if let Some((meta, declaring)) = meta.zip(declaring)

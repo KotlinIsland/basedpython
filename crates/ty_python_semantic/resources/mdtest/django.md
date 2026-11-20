@@ -407,7 +407,9 @@ from django.db.models.fields import Field as Field, CharField as CharField
 ```pyi
 from typing import Any
 
-class Model:
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
     pk: Any
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 ```

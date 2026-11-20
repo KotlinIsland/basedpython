@@ -1167,6 +1167,50 @@ class Undecided(models.Model):
 Author.objects.filter(undecided__id=1)  # no diagnostic
 ```
 
+A model with no `Meta` of its own takes its options from the `Meta` it inherits, `abstract` among
+them. `ModelBase` registers such a model, popping no `Meta` from it, but where the inherited `Meta`
+says abstract, the model is abstract to the models inheriting from it, and declares no relations.
+Here that `Meta` is one a class that is not a model keeps, so whether it says abstract can't be
+told.
+
+```py
+class Mixin:
+    class Meta:
+        abstract = True
+
+class Entry(Mixin, models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+class Post(Entry):
+    class Meta:
+        pass
+
+Author.objects.filter(post__id=1)  # no diagnostic
+Author.objects.filter(entry__id=1)  # no diagnostic
+```
+
+A base of a `Meta` that defines `__init_subclass__` runs code of its own as the `Meta` is made,
+which may set `abstract` on it, so what that `Meta` says can't be told.
+
+```py
+class AbstractByDefault:
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls.abstract = True
+
+class Owned(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="%(class)s_items")
+
+    class Meta(AbstractByDefault):
+        pass
+
+class Book(Owned):
+    pass
+
+Author.objects.filter(book_items__id=1)  # no diagnostic
+Owned.Meta  # no diagnostic
+```
+
 ### A model inheriting one whose abstractness can't be told
 
 The relations a model's own body declares are its own whatever its bases are, so they have their
@@ -1327,8 +1371,9 @@ class Archived(Stamped):
         abstract = True
 ```
 
-`ModelBase` pops nothing from a class with no model among its bases: such a class is made as `type`
-makes any other.
+`ModelBase` pops a `Meta` only from a class with a base that is an instance of `ModelBase` in turn.
+Any other class it is the metaclass of, `Model` itself among them, is made as `type` makes any
+other.
 
 ```py
 from django.db.models.base import ModelBase
@@ -1338,6 +1383,37 @@ class Registry(metaclass=ModelBase):
         app_label = "registry"
 
 reveal_type(Registry.Meta)  # revealed: <class 'Meta'>
+```
+
+A class inheriting from such a class has a base that is an instance of `ModelBase`, so its `Meta` is
+popped, model or not.
+
+```py
+class Root(metaclass=ModelBase):
+    pass
+
+class Entry(Root):
+    class Meta:
+        app_label = "registry"
+
+# error: [unresolved-attribute] "Class `Entry` has no attribute `Meta`"
+Entry.Meta
+```
+
+A `Meta` whose `abstract` is computed from its other options is read like any other: here it is
+false, so django registers the model, checks its `ordering`, and pops its `Meta`.
+
+```py
+class Shop(models.Model):
+    name = models.CharField(max_length=100)
+
+    class Meta:
+        # error: [invalid-field-lookup] "Model `Shop` has no field `nme` (in `ordering`)"
+        ordering = ["nme"]
+        abstract = ordering is None
+
+# error: [unresolved-attribute] "Class `Shop` has no attribute `Meta`"
+Shop.Meta
 ```
 
 A model whose abstractness can't be told may keep its `Meta`, so that `Meta` is checked too: one
