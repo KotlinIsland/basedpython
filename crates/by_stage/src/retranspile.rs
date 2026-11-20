@@ -7,9 +7,9 @@
 //! imports the module, and has `by retranspile` transpile it again as the run transpiled the rest:
 //! with the run's configuration, in the run's environment whatever environment asks, out of the
 //! project as it is now, through the gate `by run` uses. the transpile goes into the run directory
-//! (see [`crate::run_cache::store_retranspiled`]), and what the program needs to import it, where
+//! (see [`crate::run_cache::RunDirectory::store_retranspiled`]), and what the program needs to import it, where
 //! it is and its `.by` lines, is answered as the map's tables spell an entry. the answer is
-//! written beside the transpile too (see [`crate::run_cache::store_retranspiled_answer`]), for
+//! written beside the transpile too (see [`crate::run_cache::RunDirectory::store_retranspiled_answer`]), for
 //! whatever else reads the run directory to learn of a transpile the program asked for itself
 //!
 //! what the run was transpiled with is in the run directory's [`RUN_RECORD_FILENAME`]
@@ -27,7 +27,7 @@ use ty_static::EnvVars;
 use crate::project::{PinnedVariables, build_recorded_run_project_db};
 use crate::record::{BuildRecord, build_identity};
 use crate::restage::{render_diagnostics, transpile_for_running};
-use crate::run_cache::{store_retranspiled, store_retranspiled_answer};
+use crate::run_cache::RunDirectory;
 use crate::runtime::RuntimeLayout;
 use crate::sourcemap::{pack_columns, pack_line_map};
 use crate::stamps::fill_discovered;
@@ -198,7 +198,7 @@ impl Retranspile {
     }
 
     /// the answer as `by retranspile` prints it, a line of json, and as the run directory records
-    /// it beside the transpile, see [`store_retranspiled_answer`]
+    /// it beside the transpile, see [`RunDirectory::store_retranspiled_answer`]
     pub fn render(&self) -> anyhow::Result<String> {
         let mut line =
             serde_json::to_string(self).context("could not render a module transpiled again")?;
@@ -224,7 +224,18 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
             diagnostics,
         })
     };
-    let Some(record) = RunRecord::read(run)? else {
+    // refused before anything else is read: whatever is not a run directory of the run cache
+    // has nowhere to put a transpile
+    let run = match RunDirectory::open(run) {
+        Ok(run) => run,
+        Err(error) => {
+            return Ok(files
+                .iter()
+                .map(|file| refuse(file, format!("{error:#}"), Vec::new()))
+                .collect());
+        }
+    };
+    let Some(record) = RunRecord::read(run.dir())? else {
         return Ok(files
             .iter()
             .map(|file| {
@@ -233,7 +244,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                     format!(
                         "`{}` is not the directory of a program `by run` runs: it holds \
                          no `{RUN_RECORD_FILENAME}`",
-                        run.display()
+                        run.dir().display()
                     ),
                     Vec::new(),
                 )
@@ -286,7 +297,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         .build
         .runtime_layout()
         .files()
-        .filter_map(|copy| std::fs::read_to_string(run.join(copy)).ok())
+        .filter_map(|copy| std::fs::read_to_string(run.dir().join(copy)).ok())
         .collect();
     let canonical = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let modules: BTreeSet<PathBuf> = record
@@ -325,7 +336,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         };
         match transpile_for_running(&db, source, &record.build, &config, &rebuilder, &copies)? {
             Ok((entry, python)) => {
-                let entry = store_retranspiled(run, entry, &python)?;
+                let entry = run.store_retranspiled(entry, &python)?;
                 let transpile = entry.py_path.clone();
                 let answer = Retranspile::Transpiled(Retranspiled {
                     source: file.clone(),
@@ -338,7 +349,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                     key: entry.py_path,
                     by_path: entry.by_path,
                 });
-                store_retranspiled_answer(run, &transpile, &answer.render()?)?;
+                run.store_retranspiled_answer(&transpile, &answer.render()?)?;
                 outcomes.push(answer);
             }
             Err(diagnostics) => outcomes.push(refuse(
@@ -349,4 +360,37 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         }
     }
     Ok(outcomes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// a directory holding a run's record that is not a run directory of the run cache is refused
+    /// for every file before the record is read, or anything checked
+    #[test]
+    fn a_record_outside_the_run_cache_is_refused_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(RUN_RECORD_FILENAME), "not a record").unwrap();
+        let file = dir.path().join("main.by");
+
+        let outcomes = retranspile(dir.path(), std::slice::from_ref(&file)).unwrap();
+
+        let refused: Vec<String> = outcomes
+            .iter()
+            .map(|outcome| match outcome {
+                Retranspile::Refused(refusal) => refusal.refused.clone(),
+                Retranspile::Transpiled(transpiled) => {
+                    format!("transpiled {}", transpiled.key.display())
+                }
+            })
+            .collect();
+        assert_eq!(
+            refused,
+            [format!(
+                "`{}` is not a run directory of the run cache",
+                dir.path().display()
+            )]
+        );
+    }
 }

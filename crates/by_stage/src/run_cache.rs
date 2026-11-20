@@ -48,7 +48,8 @@
 //! a run that finds no other run of the project writing into the cache, nor running a program out
 //! of a run directory it would remove, collects the garbage before it writes:
 //!
-//! - everything under `tmp/`, which nothing is writing
+//! - everything under `tmp/`, which nothing is writing: whatever writes there holds the project's
+//!   lock shared
 //! - every run directory but the 8 that most recently started a program, and those a program is
 //!   running out of
 //! - every object no run directory left lists
@@ -254,68 +255,113 @@ impl RunCache {
     }
 }
 
-/// `python`, the module `entry` describes, of the program running out of the run directory `run`,
-/// transpiled again since `run` was published: stored in `run`'s `retranspiled/`, and `entry`
-/// with what it stored as its python
+/// a run directory of the cache, held open to store a module of the program running out of it
+/// that was transpiled again since the run directory was published
 ///
-/// it goes in the run directory rather than among the objects, which garbage collection removes
-/// once no run directory lists them, so it lasts as long as the run directory does: at least while
-/// a program runs out of it. it is named as an object is, so two processes of a program that
-/// transpile a module alike write the same bytes to the same name
-pub fn store_retranspiled(
-    run: &Path,
-    mut entry: TracebackEntry,
-    python: &str,
-) -> anyhow::Result<TracebackEntry> {
-    let (path, _) = store_object(
-        run_project(run)?,
-        &run.join(RETRANSPILED),
-        &entry.by_path,
-        python.as_bytes(),
-    )?;
-    entry.py_path = path;
-    Ok(entry)
+/// it holds the project's lock shared, as a run writing into the cache does, so no garbage
+/// collection empties `tmp/` while it writes there, and the run directory's, so none removes the
+/// run directory
+pub struct RunDirectory {
+    dir: PathBuf,
+    project: PathBuf,
+    _project_lock: File,
+    _run_lock: File,
 }
 
-/// `answer`, what `by retranspile` answered for the module it transpiled again into `transpile`,
-/// which [`store_retranspiled`] stored in the run directory `run`, written whole beside it: named
-/// as the transpile is, with `.json` for `.py`. where it is
-///
-/// a process of the program has `by` transpile a module again itself, as it imports it, and passes
-/// the answer to nothing else: whatever else reads the run directory, a debugger asking how the
-/// program's modules map to their `.by` lines, learns of it here. two answers for one transpile
-/// differ only in how the file asked about was named, and the last written is the one kept
-pub fn store_retranspiled_answer(
-    run: &Path,
-    transpile: &Path,
-    answer: &str,
-) -> anyhow::Result<PathBuf> {
-    let retranspiled = run.join(RETRANSPILED);
-    if !transpile.starts_with(&retranspiled) {
-        anyhow::bail!(
-            "`{}` is not a module transpiled again into `{}`",
-            transpile.display(),
-            retranspiled.display()
-        );
-    }
-    let path = transpile.with_extension("json");
-    write_file(run_project(run)?, &path, answer.as_bytes())?;
-    Ok(path)
-}
-
-/// the project's part of the cache that holds the run directory `run`, or why `run` is not a run
-/// directory
-fn run_project(run: &Path) -> anyhow::Result<&Path> {
-    run.parent()
-        .filter(|runs| runs.file_name() == Some(OsStr::new(RUNS)))
-        .and_then(Path::parent)
-        .filter(|_| run.is_dir())
-        .with_context(|| {
+impl RunDirectory {
+    /// the run directory `run`, or why it is not one of the cache's, before anything is written
+    pub fn open(run: &Path) -> anyhow::Result<Self> {
+        let not_a_run = || {
             format!(
                 "`{}` is not a run directory of the run cache",
                 run.display()
             )
+        };
+        let (Some(name), Some(project)) = (
+            run.file_name(),
+            run.parent()
+                .filter(|runs| runs.file_name() == Some(OsStr::new(RUNS)))
+                .and_then(Path::parent),
+        ) else {
+            anyhow::bail!(not_a_run());
+        };
+        if !run.is_dir() || !project.join(LOCK).is_file() {
+            anyhow::bail!(not_a_run());
+        }
+        let project_lock = open_lock(&project.join(LOCK))?;
+        project_lock
+            .lock_shared()
+            .with_context(|| format!("could not lock {}", project.join(LOCK).display()))?;
+        let run_lock_path = project.join(LOCKS).join(name);
+        let run_lock = open_lock(&run_lock_path)?;
+        run_lock
+            .lock_shared()
+            .with_context(|| format!("could not lock {}", run_lock_path.display()))?;
+        // removed before the lock was taken, which only garbage collection does
+        if !run.is_dir() {
+            anyhow::bail!("the run cache no longer holds `{}`", run.display());
+        }
+        Ok(Self {
+            dir: run.to_path_buf(),
+            project: project.to_path_buf(),
+            _project_lock: project_lock,
+            _run_lock: run_lock,
         })
+    }
+
+    /// the run directory
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// `python`, the module `entry` describes, stored in the run directory's `retranspiled/`, and
+    /// `entry` with what it stored as its python
+    ///
+    /// it goes in the run directory rather than among the objects, which garbage collection
+    /// removes once no run directory lists them, so it lasts as long as the run directory does:
+    /// at least while a program runs out of it. it is named as an object is, so two processes of
+    /// a program that transpile a module alike write the same bytes to the same name
+    pub fn store_retranspiled(
+        &self,
+        mut entry: TracebackEntry,
+        python: &str,
+    ) -> anyhow::Result<TracebackEntry> {
+        let (path, _) = store_object(
+            &self.project,
+            &self.dir.join(RETRANSPILED),
+            &entry.by_path,
+            python.as_bytes(),
+        )?;
+        entry.py_path = path;
+        Ok(entry)
+    }
+
+    /// `answer`, what `by retranspile` answered for the module it transpiled again into
+    /// `transpile`, which [`Self::store_retranspiled`] stored, written whole beside it: named as
+    /// the transpile is, with `.json` for `.py`. where it is
+    ///
+    /// a process of the program has `by` transpile a module again itself, as it imports it, and
+    /// passes the answer to nothing else: whatever else reads the run directory, a debugger asking
+    /// how the program's modules map to their `.by` lines, learns of it here. two answers for one
+    /// transpile differ only in how the file asked about was named, and the last written is the
+    /// one kept
+    pub fn store_retranspiled_answer(
+        &self,
+        transpile: &Path,
+        answer: &str,
+    ) -> anyhow::Result<PathBuf> {
+        let retranspiled = self.dir.join(RETRANSPILED);
+        if !transpile.starts_with(&retranspiled) {
+            anyhow::bail!(
+                "`{}` is not a module transpiled again into `{}`",
+                transpile.display(),
+                retranspiled.display()
+            );
+        }
+        let path = transpile.with_extension("json");
+        write_file(&self.project, &path, answer.as_bytes())?;
+        Ok(path)
+    }
 }
 
 /// `python`, transpiled from the `.by` at `by_path`, stored in `objects`, written whole through
@@ -784,6 +830,53 @@ mod tests {
 
         assert!(dir.join(RUNS).join("run00").is_dir());
         assert_eq!(names(&dir.join(RUNS)).len(), KEPT_RUNS + 1);
+    }
+
+    /// what a module transpiled again into a run directory is being written as, under `tmp/`, is
+    /// left by the garbage collection of a run of the project that starts meanwhile, and so is the
+    /// run directory, however many runs have started since
+    #[test]
+    fn garbage_collection_leaves_what_a_module_transpiled_again_is_written_as() {
+        let cache = tempfile::tempdir().unwrap();
+        let project_root = cache.path().join("project");
+        let dir = project_directory(cache.path(), &project_root);
+        for part in [OBJECTS, RUNS, LOCKS, TMP] {
+            fs::create_dir_all(dir.join(part)).unwrap();
+        }
+        open_lock(&dir.join(LOCK)).unwrap();
+        let epoch = SystemTime::UNIX_EPOCH;
+        for index in 0..=KEPT_RUNS {
+            let started = epoch + Duration::from_secs(1000 + index as u64);
+            run_directory(&dir, &format!("run{index:02}"), &[], started);
+        }
+        let run = RunDirectory::open(&dir.join(RUNS).join("run00")).unwrap();
+        let writing = dir.join(TMP).join("being-written");
+        fs::write(&writing, "x = 1\n").unwrap();
+
+        drop(RunCache::open(cache.path(), &project_root).unwrap());
+
+        assert!(writing.is_file(), "what was being written went");
+        assert!(run.dir().is_dir(), "the run directory went");
+    }
+
+    /// a directory that holds a run's record but is not a run directory of the cache is refused
+    /// before anything is written into it
+    #[test]
+    fn a_run_directory_outside_the_cache_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let error = RunDirectory::open(&elsewhere)
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(
+            error,
+            Some(format!(
+                "`{}` is not a run directory of the run cache",
+                elsewhere.display()
+            ))
+        );
+        assert!(!dir.path().join(TMP).exists());
     }
 
     /// another project that has started no run for a long while is emptied down to its lock; one
