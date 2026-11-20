@@ -43562,6 +43562,42 @@ class Box:
     );
 }
 
+/// a field name is any identifier, and the emitted C spells one as its utf-8 bytes. the
+/// instance dict, the copy that carries a dict onto a fresh instance and a frozen data
+/// class's write all compared a key against those bytes read as ascii, so `café` was a
+/// field to none of them: a write into the dict left the field as it was, a copy lost the
+/// field, and a subclass instance wrote to a frozen field
+#[test]
+fn an_instance_dict_finds_a_field_named_outside_ascii() {
+    agree(
+        "dictutf8",
+        "\
+class Spot:
+    def __init__(self, café: int) -> None:
+        self.café = café
+
+    def read(self) -> int:
+        return self.café
+
+
+frozen data class Fixed:
+    café: int
+
+
+frozen data class Wider(Fixed):
+    more: int
+",
+        &[
+            "[(r.__dict__.__setitem__('café', 7), r.café, r.read(), vars(r)) for r in [m.Spot(1)]]",
+            "[(c.café, c.read(), vars(c)) for c in [__import__('copy').copy(m.Spot(3))]]",
+            "[(setattr(r, '__dict__', {'café': 9}), r.café, r.read()) for r in [m.Spot(1)]]",
+            "[(r.__dict__.pop('café'), repr(_capture(r.read))) for r in [m.Spot(1)]]",
+            "[(type(_capture(setattr, f, 'café', 3)).__name__, f.café) \
+              for f in [type('Thawed', (m.Fixed,), {})(1)]]",
+        ],
+    );
+}
+
 /// `obj.__dict__ = ...` takes a dict, a subclass of one included, and refuses any other
 /// mapping before it touches the object, as python's does
 #[test]

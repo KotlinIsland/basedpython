@@ -6727,7 +6727,7 @@ static int By_LayoutHolds(const By_Field *layout, PyObject *name) {
     const By_Field *field;
     if (!PyUnicode_Check(name)) return 0;
     for (field = layout; field->name != NULL; field++) {
-        if (PyUnicode_CompareWithASCIIString(name, field->name) == 0) return 1;
+        if (By_UnicodeEqualsUTF8(name, field->name)) return 1;
     }
     return 0;
 }
@@ -7924,7 +7924,7 @@ static inline int By_FrozenSetAttr(PyObject *self, PyObject *name, PyObject *val
     const By_DataField *field;
     int mine = Py_TYPE(self) == owner;
     for (field = fields; field->name != NULL && !mine; field++) {
-        mine = PyUnicode_CompareWithASCIIString(name, field->name) == 0;
+        mine = By_UnicodeEqualsUTF8(name, field->name);
     }
     if (mine) {
         PyObject *error = By_FrozenInstanceError();
@@ -10097,7 +10097,7 @@ static const By_DictField *By_InstanceDictFieldNamed(ByInstanceDictObject *self,
     const By_DictField *field;
     if (!PyUnicode_Check(key)) return NULL;
     for (field = self->fields; field->name != NULL; field++) {
-        if (PyUnicode_CompareWithASCIIString(key, field->name) == 0) return field;
+        if (By_UnicodeEqualsUTF8(key, field->name)) return field;
     }
     return NULL;
 }
