@@ -903,7 +903,7 @@ fn no_profile_note() -> Note {
 /// say `notes` on stderr, or write them to `file`, one json object a line, when there is one.
 /// a file that cannot be written gets them on stderr instead, after saying why, and `false`
 #[expect(clippy::print_stderr)]
-pub(crate) fn tell(notes: &[Note], file: Option<&Path>) -> bool {
+fn tell(notes: &[Note], file: Option<&Path>) -> bool {
     if let Some(file) = file {
         let written = notes
             .iter()

@@ -513,11 +513,6 @@ pub fn prepare_lowered(
 }
 
 impl Prepared {
-    /// each function left to the interpreted definition
-    pub fn declined(&self) -> Vec<by_ir::function::Declined> {
-        left_interpreted(&self.module)
-    }
-
     /// what the extension built from this with `toolchain` is a function of: the runtime
     /// header, the C, the compiler's command, in which the paths a build writes stand for
     /// themselves relative to its output tree, and the compiler that command runs

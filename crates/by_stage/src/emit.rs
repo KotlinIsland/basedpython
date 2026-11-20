@@ -335,7 +335,7 @@ fn blocks_running(diagnostics: &[Diagnostic], unusable: &[ruff_db::files::File])
 ///
 /// a module put into a program that is running already is that program continuing, so it is let
 /// in only when the whole program, as it is with the module, would run
-pub fn check_running(
+pub(crate) fn check_running(
     db: &ProjectDatabase,
     handles: &[(PathBuf, ruff_db::files::File)],
 ) -> Vec<Diagnostic> {

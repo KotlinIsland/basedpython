@@ -336,7 +336,7 @@ impl Deref for FrozenProjectDatabase {
 /// `path` with the links of its directory resolved, as a project's files are, and its own name
 /// kept: a source that is a link to another file is a module of its own, as a `.py` that is one is
 /// to python, found and named by its own name
-pub fn resolved_directory(path: &Path) -> PathBuf {
+pub(crate) fn resolved_directory(path: &Path) -> PathBuf {
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => dunce::canonicalize(parent)
             .map_or_else(|_| path.to_path_buf(), |parent| parent.join(name)),
@@ -619,7 +619,7 @@ pub fn build_run_project_db(
 /// [`build_run_project_db`] as a run recorded it: the project `by run` started in `cwd` ran,
 /// checked against the python environment `python`, with the environment variables `pinned` as
 /// the run had them rather than as this process has them
-pub fn build_recorded_run_project_db(
+pub(crate) fn build_recorded_run_project_db(
     cwd: &Path,
     python: Option<&SystemPath>,
     pinned: PinnedVariables,

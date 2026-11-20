@@ -270,7 +270,7 @@ impl RunCache {
 /// it holds the project's lock shared, as a run writing into the cache does, so no garbage
 /// collection empties `tmp/` while it writes there, and the run directory's, so none removes the
 /// run directory
-pub struct RunDirectory {
+pub(crate) struct RunDirectory {
     dir: PathBuf,
     project: PathBuf,
     _project_lock: File,
@@ -279,7 +279,7 @@ pub struct RunDirectory {
 
 impl RunDirectory {
     /// the run directory `run`, or why it is not one of the cache's, before anything is written
-    pub fn open(run: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn open(run: &Path) -> anyhow::Result<Self> {
         let not_a_run = || {
             format!(
                 "`{}` is not a run directory of the run cache",
@@ -319,20 +319,20 @@ impl RunDirectory {
     }
 
     /// the run directory
-    pub fn dir(&self) -> &Path {
+    pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// what the last check of the program as it was to come to found, as
     /// [`Self::store_check`] stored it
-    pub fn check(&self) -> Option<String> {
+    pub(crate) fn check(&self) -> Option<String> {
         fs::read_to_string(self.dir.join(CHECK)).ok()
     }
 
     /// `check`, what a check of the program as it was to come to found, written whole in the run
     /// directory, in place of the one there: a check of the program as it is now replaces one of
     /// the program as it was
-    pub fn store_check(&self, check: &str) -> anyhow::Result<()> {
+    pub(crate) fn store_check(&self, check: &str) -> anyhow::Result<()> {
         write_file(&self.project, &self.dir.join(CHECK), check.as_bytes())
     }
 
@@ -343,7 +343,7 @@ impl RunDirectory {
     /// removes once no run directory lists them, so it lasts as long as the run directory does:
     /// at least while a program runs out of it. it is named as an object is, so two processes of
     /// a program that transpile a module alike write the same bytes to the same name
-    pub fn store_retranspiled(
+    pub(crate) fn store_retranspiled(
         &self,
         mut entry: TracebackEntry,
         python: &str,
@@ -367,7 +367,7 @@ impl RunDirectory {
     /// how the program's modules map to their `.by` lines, learns of it here. two answers for one
     /// transpile differ only in how the file asked about was named, and the last written is the
     /// one kept
-    pub fn store_retranspiled_answer(
+    pub(crate) fn store_retranspiled_answer(
         &self,
         transpile: &Path,
         answer: &str,
