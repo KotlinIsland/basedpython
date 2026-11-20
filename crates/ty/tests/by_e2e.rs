@@ -4315,6 +4315,93 @@ fn run_in_place_a_program_holds_its_run_directory_across_exec() {
     );
 }
 
+/// a program that puts calls of its own in `os` and `_thread`, as gevent's and eventlet's monkey
+/// patching do, has a module saved while it runs transpiled again all the same: by's code makes
+/// the interpreter's own calls, and starts `by` with no descriptor of the program's but its
+/// standard ones, and with the environment `os.putenv` changed
+#[cfg(unix)]
+#[test]
+fn run_in_place_transpiles_again_in_a_program_that_replaces_os_calls() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(dir.path().join("mod.by"), "V: int = 1\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import _thread\n\
+         import faulthandler\n\
+         import importlib\n\
+         import os\n\
+         \n\
+         import mod\n\
+         \n\
+         faulthandler.dump_traceback_later(60, exit=True)\n\
+         # a close that waits for a loop to run, and a thread that never starts, as a greenlet\n\
+         # nothing switches to does not\n\
+         setattr(os, 'close', lambda fd: None)\n\
+         setattr(os, 'read', lambda fd, n: b'')\n\
+         setattr(_thread, 'start_new_thread', lambda function, args, kwargs=None: 0)\n\
+         print('before', mod.V)\n\
+         with open(mod.__file__ ?? '', 'w') as saved:\n    \
+             saved.write('V: int = 2\\n')\n\
+         mod = importlib.reload(mod)\n\
+         print('after', mod.V)\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "before 1\nafter 2\n",
+        "{stderr}"
+    );
+}
+
+/// `by retranspile` starts as `subprocess` starts a program: it inherits no descriptor of the
+/// program's but its standard ones, and the environment `os.putenv` changed, from python 3.13 on,
+/// where python can start a program with it
+#[cfg(unix)]
+#[test]
+fn run_in_place_starts_by_with_its_standard_descriptors_alone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(
+        dir.path().join("main.by"),
+        "import os\n\
+         import sys\n\
+         \n\
+         runner = sys.modules['_by_runner']\n\
+         read, write = os.pipe()\n\
+         os.set_inheritable(write, True)\n\
+         os.putenv('PUT_ONLY', 'yes')\n\
+         probe = 'import os, sys; print(write in [int(fd) for fd in os.listdir(\"/dev/fd\")], os.environ.get(\"PUT_ONLY\"), file=sys.stderr)'\n\
+         script = os.path.abspath('probe.sh')\n\
+         with open(script, 'w') as handle:\n    \
+             handle.write(f'#!/bin/sh\\nexec {sys.executable} -I -c {probe!r}\\n'.replace('write', str(write)))\n\
+         os.chmod(script, 0o755)\n\
+         setattr(runner, 'BY', script)\n\
+         status, out, err = getattr(runner, '_run_by')(['retranspile'])\n\
+         print(status, err.decode().strip())\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let modern = Command::new(&python)
+        .args(["-c", "import sys; print(sys.version_info >= (3, 13))"])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "True");
+    let environment = if modern { "yes" } else { "None" };
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("0 False {environment}\n"),
+        "{stderr}"
+    );
+}
+
 /// the descriptor a python of the program holds its run directory through is handed only to the
 /// program that runs in its place: a process it starts inherits none, whatever starts it, and a
 /// python run in its place takes over the one it was handed rather than holding a second
@@ -7318,6 +7405,59 @@ fn profiled_functions(python: &str, snapshot: &Path) -> Vec<Profiled> {
             },
         )
         .collect()
+}
+
+/// the import support of a program run in place leaves the program's modules to it: a module of
+/// the project named as one of the standard library's that the runner reports an error or lists a
+/// directory with is the project's in the program and in a python it starts, as the checker reads
+/// it, and a python it starts holds one copy of each module that keeps state of the process's
+#[test]
+fn run_in_place_leaves_the_standard_library_s_modules_to_the_program() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    for name in ["traceback", "pkgutil"] {
+        fs::write(
+            dir.path().join(format!("{name}.by")),
+            format!("WHO: str = \"project {name}\"\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.path().join("child.py"),
+        "import gc\n\
+         import signal, subprocess, sys, threading\n\
+         import traceback, pkgutil\n\
+         \n\
+         copies = sorted(\n    \
+             {m.__name__ for m in gc.get_objects() if type(m) is type(sys) and sys.modules.get(m.__name__) is not m}\n\
+         )\n\
+         stateful = ['locale', 'selectors', 'signal', 'subprocess', 'threading', 'warnings']\n\
+         print(traceback.WHO, pkgutil.WHO, [name for name in copies if name in stateful])\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import subprocess\n\
+         import sys\n\
+         \n\
+         import pkgutil\n\
+         import traceback\n\
+         \n\
+         print(traceback.WHO, pkgutil.WHO)\n\
+         child = subprocess.run([sys.executable, 'child.py'], capture_output=True, text=True)\n\
+         print(child.stdout.strip(), child.stderr.strip())\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "project traceback project pkgutil\n\
+         project traceback project pkgutil [] \n",
+        "{stderr}"
+    );
 }
 
 /// the modules a profile is measured and written with, and coverage.py, are the installation's,

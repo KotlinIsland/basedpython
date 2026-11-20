@@ -437,12 +437,54 @@ program runs. it answers with a
     holding none it has no entry for is the namespace package portion python makes of it,
     which a module of its name later on `sys.path` is imported ahead of, without asking
 
-the runner imports what the import support uses as it answers an import, `subprocess`,
-`json`, `hashlib` and `dis`, as it is loaded, from the installation's entries of
-`sys.path`, and leaves them and every module they imported out of `sys.modules`
-(`_privately`): an import made while it answers one would be answered by it again, and
-the program imports each of those names as it would were there no import support, the
-project's own module where the checker reads one
+every python of the program imports the runner as it starts, and the program imports a
+module of the standard library's as it would were there no runner: as the project's own
+where the checker reads one of that name. so the runner puts nothing into `sys.modules`
+but by's own modules, those python imported as it started, the interpreter's built-in ones,
+which no file on `sys.path` stands in for, and python's import system itself
+(`_frozen_importlib` and `_frozen_importlib_external`, which it uses in place of
+`importlib`'s), and one module more, `warnings`: python reports what compiling a module warns
+of through the `warnings` the process has, which `_by_code` catches to move to the `.by`, and
+whose filters are the process's, so it is the one module of the standard library's a project
+module of its name loses to. python imports it itself as it starts when given `-W`,
+`PYTHONWARNINGS` or `-X dev`. nothing the runner imports holds a second copy of a module with
+state of the process's:
+
+- what the import support uses as it answers an import, it imports privately (`_privately`):
+    from the installation's entries of `sys.path`, and left out of `sys.modules` with each
+    module it imported, as it is loaded. those are leaves, which import none but the
+    interpreter's own modules: `opcode`, which `_instructions` reads a class body's bytecode
+    with in place of `dis`, `_json`, which `_from_json` and `_to_json` read and write json
+    with in place of `json`, and the sha-256 of `_hashlib`, or `_sha2` or `_sha256` where it
+    has none, in place of `hashlib`
+- `by retranspile` is run by `_run_by` with the calls `subprocess` runs a program with,
+    `os.posix_spawn`, and `_winapi.CreateProcess` on windows, its standard error read on a
+    thread of `_thread`'s, rather than through `subprocess`, which imports `threading`,
+    `signal`, `locale`, `selectors` and the rest. it inherits no descriptor but its standard
+    ones, as `subprocess` closes the rest, and the environment the process has, as
+    `subprocess` passes it on, where `os.posix_spawn` takes it, from python 3.13 on, and the
+    program's `os.environ` before it
+- what by's code spawns, reads, closes and starts a thread with are the interpreter's own
+    calls, of `posix` or `nt` and of `_thread`, taken as `_by_boot` loads, before the
+    program runs (`_by_boot.native`): a program can put its own in `os` and `_thread`, as
+    gevent's and eventlet's monkey patching do, which defer a close until a loop of theirs
+    runs, or start a greenlet nothing switches to
+- the sourcemap is unpacked without `re`
+- `traceback` is imported once the runner reports an error, as python's own excepthook
+    imports it from python 3.13 on, without changing the `sys.path` a thread of the program
+    can be reading: the program's when it has one, and when it is not the standard library's,
+    python's own excepthook reports the error. the modules the lock is taken with are
+    imported privately by the first `hold()`, as the python starts. `pkgutil` is told how to
+    list a `_ByDirectoryFinder`'s modules once the program imports it (`_ByFinder`), and
+    `_ByFinder.find_distributions` makes a distribution with the `importlib.metadata` that
+    asks for it
+- `--profile` imports `ast`, `cProfile` and `pathlib` privately, which hold no state of the
+    process's, and `--coverage` imports coverage.py from the installation and keeps it in
+    `sys.modules`, with what it imports, which it imports itself by name as it runs and
+    measures the program's threads through
+
+measured on python 3.13, a python the program starts imports 36 modules where it imported 81,
+and starts in 24ms where it started in 32ms: python alone imports 27 and starts in 11ms
 
 the map names each `.by` with the links of its directory resolved and its own name
 kept, and the runner looks a path up the same way (`_by_key`), so a `.by` that is a

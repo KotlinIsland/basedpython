@@ -320,15 +320,10 @@ pub(crate) fn pack_columns(columns: &Columns) -> String {
 /// does: a number with a sign, padding, an underscore, a leading zero or a non-ascii digit,
 /// which python's `int` would read, a number past 32 bits, a run that covers no column or
 /// starts before the one ahead of it ends, and more lines of columns than the line table has
-pub const UNPACK_SRC: &str = r#"import re
-
-_NUMBER = r"(?:0|[1-9][0-9]*)"
-_RUN = rf"{_NUMBER} {_NUMBER}(?: {_NUMBER} {_NUMBER})?"
-_PACKED_LINES = re.compile(rf"(?:(?:-|{_NUMBER})(?:,(?:-|{_NUMBER}))*)?")
-_PACKED_COLUMNS = re.compile(rf"(?:(?:{_RUN}(?:,{_RUN})*)?;)*")
-
-
-def _packed_number(text):
+pub const UNPACK_SRC: &str = r#"def _packed_number(text):
+    # a number as `by` writes it: an ascii digit, or more of them not starting with 0
+    if not (text.isascii() and text.isdigit()) or (text.startswith("0") and text != "0"):
+        raise ValueError(f"{text!r} is no number `by` writes")
     number = int(text)
     if number >= 1 << 32:
         raise ValueError(f"{text} is past the 32 bits a sourcemap's numbers fit in")
@@ -336,22 +331,29 @@ def _packed_number(text):
 
 
 def _unpack_lines(packed):
-    if _PACKED_LINES.fullmatch(packed) is None:
-        raise ValueError(f"not a line table `by` packs: {packed!r}")
     if not packed:
         return []
-    return [None if line == "-" else _packed_number(line) for line in packed.split(",")]
+    try:
+        return [None if line == "-" else _packed_number(line) for line in packed.split(",")]
+    except ValueError:
+        raise ValueError(f"not a line table `by` packs: {packed!r}") from None
 
 
 def _unpack_columns(packed, line_count):
-    if _PACKED_COLUMNS.fullmatch(packed) is None:
+    if packed and not packed.endswith(";"):
         raise ValueError(f"not columns `by` packs: {packed!r}")
     unpacked = []
     for line in packed.split(";")[:-1]:
         runs = []
         previous_end = 0
         for run in line.split(",") if line else ():
-            start, end, *origin = map(_packed_number, run.split(" "))
+            numbers = run.split(" ")
+            if len(numbers) not in (2, 4):
+                raise ValueError(f"not columns `by` packs: {packed!r}")
+            try:
+                start, end, *origin = map(_packed_number, numbers)
+            except ValueError:
+                raise ValueError(f"not columns `by` packs: {packed!r}") from None
             if start >= end or start < previous_end:
                 raise ValueError(f"a run `{run}` out of order or covering nothing: {packed!r}")
             previous_end = end
