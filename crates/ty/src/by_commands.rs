@@ -3730,8 +3730,9 @@ def hold():
     the program started can outlive the program and the `by` that ran it, and holds it itself.
 
     Asked again, it takes the lock again when this python closed the descriptor it held it
-    through. The descriptor is inherited across `exec`, so a python that runs another in its place
-    holds the lock until that one has taken it."""
+    through. A python that runs another program in its place, by `os.exec*`, hands it the
+    descriptor, which a python takes over (see `_exec_holding`), and no process it starts
+    inherits it."""
     global _HELD
     if _HELD is not None:
         if _still_held():
@@ -3739,14 +3740,19 @@ def hold():
         _HELD = None
     project = os.path.dirname(os.path.dirname(_RUN))
     lock = os.path.join(project, "locks", os.path.basename(_RUN))
+    fd = _handed(lock)
+    if fd is None:
+        try:
+            fd = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o666)
+        except OSError:
+            return False
+        try:
+            _lock_shared(fd)
+        except OSError:
+            os.close(fd)
+            return False
     try:
-        fd = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o666)
-    except OSError:
-        return False
-    try:
-        _lock_shared(fd)
         opened = os.fstat(fd)
-        os.set_inheritable(fd, True)
     except OSError:
         os.close(fd)
         return False
@@ -3754,7 +3760,73 @@ def hold():
         os.close(fd)
         return False
     _HELD = (fd, (opened.st_dev, opened.st_ino))
+    _exec_holding()
     return True
+
+
+# the environment variable through which a python that runs another program in its place hands it
+# the descriptor it holds the run directory's lock through, as `<descriptor>:<device>:<inode>`
+_HANDED = "_BY_RUN_LOCK"
+
+
+def _handed(lock):
+    # the descriptor of the lock file at `lock` that the python this one replaced handed it, which
+    # holds the lock already, or `None`. what it handed is this python's alone, and none of the
+    # processes this one starts sees it
+    handed = os.environ.pop(_HANDED, None)
+    if not handed:
+        return None
+    try:
+        fd, device, inode = (int(part) for part in handed.split(":"))
+        found = os.fstat(fd)
+        expected = os.stat(lock)
+    except (ValueError, OSError):
+        return None
+    if (found.st_dev, found.st_ino) != (device, inode) or (
+        expected.st_dev,
+        expected.st_ino,
+    ) != (device, inode):
+        return None
+    os.set_inheritable(fd, False)
+    return fd
+
+
+_EXEC_HOLDING = False
+
+
+def _exec_holding():
+    """Have `os.execv` and `os.execve`, through which each of `os.exec*` runs a program in this
+    python's place, hand that program the descriptor this python holds the run directory's lock
+    through, so a python it is holds the run directory from the moment this one ends: the
+    descriptor is inherited only across that exec, and the python takes it over, where one it
+    opened anew would be a second, and a gap before it took the lock would let the cache collect
+    the run directory. Nothing else inherits it, a program this python starts as a process of
+    its own among them, which takes the lock itself if it is a python of the program's."""
+    global _EXEC_HOLDING
+    if _EXEC_HOLDING:
+        return
+    _EXEC_HOLDING = True
+    execute = os.execve
+
+    def execve(path, args, env):
+        if _HELD is None or not _still_held():
+            return execute(path, args, env)
+        fd, (device, inode) = _HELD
+        handed = dict(env)
+        handed[_HANDED] = "%d:%d:%d" % (fd, device, inode)
+        os.set_inheritable(fd, True)
+        try:
+            return execute(path, args, handed)
+        finally:
+            os.set_inheritable(fd, False)
+
+    def execv(path, args):
+        return execve(path, args, os.environ)
+
+    execve.__doc__ = execute.__doc__
+    execv.__doc__ = os.execv.__doc__
+    os.execve = execve
+    os.execv = execv
 
 
 def _load(name, path):

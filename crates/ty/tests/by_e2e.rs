@@ -4315,6 +4315,62 @@ fn run_in_place_a_program_holds_its_run_directory_across_exec() {
     );
 }
 
+/// the descriptor a python of the program holds its run directory through is handed only to the
+/// program that runs in its place: a process it starts inherits none, whatever starts it, and a
+/// python run in its place takes over the one it was handed rather than holding a second
+#[cfg(unix)]
+#[test]
+fn run_in_place_hands_the_run_directory_s_lock_only_across_exec() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    // how many descriptors of the process that runs it are open on the lock file at `argv[1]`
+    let count = "import os, sys\n\
+                 lock = os.stat(sys.argv[1])\n\
+                 held = 0\n\
+                 for fd in range(256):\n    \
+                     try:\n        \
+                         found = os.fstat(fd)\n    \
+                     except OSError:\n        \
+                         continue\n    \
+                     held += (found.st_dev, found.st_ino) == (lock.st_dev, lock.st_ino)\n";
+    fs::write(dir.path().join("count.py"), count).unwrap();
+    fs::write(
+        dir.path().join("again.py"),
+        format!(
+            "{count}print('exec', sys.argv[2], held, flush=True)\n\
+             if sys.argv[2] != '3':\n    \
+                 os.execv(sys.executable, [sys.executable, __file__, sys.argv[1], str(int(sys.argv[2]) + 1)])\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import os\n\
+         import shlex\n\
+         import subprocess\n\
+         import sys\n\
+         \n\
+         boot = sys.modules['_by_boot']\n\
+         lock = os.path.join(os.path.dirname(os.path.dirname(boot._RUN)), 'locks', os.path.basename(boot._RUN))\n\
+         probe = [sys.executable, '-I', '-c', 'exec(open(\"count.py\").read()); print(held)', lock]\n\
+         print('system', flush=True)\n\
+         os.system(shlex.join(probe))\n\
+         print('inheriting', flush=True)\n\
+         subprocess.run(probe, close_fds=False)\n\
+         os.execv(sys.executable, [sys.executable, 'again.py', lock, '1'])\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "system\n0\ninheriting\n0\nexec 1 1\nexec 2 1\nexec 3 1\n",
+        "{stderr}"
+    );
+}
+
 /// `--in-build` ran a program in the staged tree, which there is none of: it is refused before
 /// anything runs, naming what a test runner given the project's files does instead
 #[test]
