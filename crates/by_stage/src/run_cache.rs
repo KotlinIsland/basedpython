@@ -27,8 +27,10 @@
 //!   beside each, with `.json` for `.py`, the answer `by retranspile` gave for it
 //! - `runs/<digest>/boot/`: what puts the import support in each python the program starts: a
 //!   `sitecustomize` that loads the runner out of the run directory
-//! - `locks/<digest>`: a lock on each run directory, which every process running a program out of
-//!   it holds shared while the program runs. its modification time is when it last started one
+//! - `locks/<digest>`: a lock on each run directory, held shared by the `by` that runs a program
+//!   out of it and by every python running the program, the program's own and each it starts, for
+//!   as long as each lives: a child can outlive the program, and the program the `by` that started
+//!   it. its modification time is when it last started one
 //! - `lock`: the project's lock, held shared by a run while it writes into the cache, and
 //!   exclusively while the garbage is collected. its modification time is when a run last started
 //! - `tmp/`: what is being written
@@ -53,7 +55,9 @@
 //! - the cache of every other project that has not started a run for 30 days, down to its lock,
 //!   which is kept for a run that has it open to find the project empty
 //!
-//! a run directory is removed by renaming it under `tmp/` first, so a name never holds part of one
+//! a run directory is removed by renaming it under `tmp/` first, so a name never holds part of one,
+//! and only while its lock is held exclusively: a python that takes the lock looks for the run
+//! directory once it holds it, so it either keeps the directory or finds it gone
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;

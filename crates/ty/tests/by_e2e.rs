@@ -3963,6 +3963,136 @@ fn run_in_place_two_runs_of_one_project_at_once() {
     }
 }
 
+/// the contents of `name` in `dir` once it is there, waiting up to two minutes for it, or what
+/// `err` in `dir` holds, the stderr of what was to write it, when it does not come
+#[cfg(unix)]
+fn written_by_then(dir: &Path, name: &str, err: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < deadline {
+        if let Ok(written) = fs::read_to_string(dir.join(name))
+            && !written.is_empty()
+        {
+            return written;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "no {name} in {}:\n{}",
+        dir.display(),
+        fs::read_to_string(dir.join(err)).unwrap_or_default()
+    );
+}
+
+/// a project in `dir/name` whose program starts a child that outlives it, and stays itself when
+/// it is run with `stay`. each says it has started in `<who>-ready`, waits for `go`, and then
+/// imports a module of the project and writes what it holds to `<who>-done`
+#[cfg(unix)]
+fn project_outliving_its_run(dir: &Path, name: &str) -> PathBuf {
+    let project = dir.join(name);
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("helper.by"), "NAME: str = 'helper'\n").unwrap();
+    fs::write(
+        project.join("wait.by"),
+        "import os\n\
+         import time\n\
+         \n\
+         \n\
+         def then_import(who: str) -> None:\n    \
+             open(who + '-ready', 'w').close()\n    \
+             while not os.path.exists('go'):\n        \
+                 time.sleep(0.05)\n    \
+             import helper\n\
+         \n    \
+             with open(who + '-done', 'w') as done:\n        \
+                 done.write(helper.NAME)\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("main.by"),
+        "import os\n\
+         import subprocess\n\
+         import sys\n\
+         import time\n\
+         \n\
+         import wait\n\
+         \n\
+         with open('child-err', 'w') as err:\n    \
+             code = 'import wait; wait.then_import(\"child\")'\n    \
+             subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)\n\
+         while not os.path.exists('child-ready'):\n    \
+             time.sleep(0.05)\n\
+         if sys.argv[1:] == ['stay']:\n    \
+             wait.then_import('main')\n",
+    )
+    .unwrap();
+    project
+}
+
+/// every process running a program out of the run cache keeps the run directory it runs out of:
+/// a child that outlives the program, and the program once the `by` that started it is gone.
+/// another project's run, which empties the cache of each project that has started no run for
+/// 30 days, leaves both what they import
+#[cfg(unix)]
+#[test]
+fn run_in_place_a_program_and_its_children_keep_their_run_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let outlived = project_outliving_its_run(dir.path(), "outlived");
+    let output = run_in_place(&outlived, cache.path(), &["main"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let killed = project_outliving_its_run(dir.path(), "killed");
+    let mut by = in_place(&killed, cache.path())
+        .args(["main", "stay"])
+        .stderr(fs::File::create(killed.join("main-err")).unwrap())
+        .spawn()
+        .expect("failed to spawn by");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !killed.join("main-ready").exists() {
+        assert!(Instant::now() < deadline, "the program did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    by.kill().unwrap();
+    by.wait().unwrap();
+
+    // the two projects as one that started its last run long ago
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
+    for project in fs::read_dir(cache.path().join("ty/basedpython-run")).unwrap() {
+        fs::File::options()
+            .write(true)
+            .open(project.unwrap().path().join("lock"))
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+    }
+    let fresh = dir.path().join("fresh");
+    fs::create_dir_all(&fresh).unwrap();
+    fs::write(fresh.join("main.by"), "print('fresh')\n").unwrap();
+    let output = run_in_place(&fresh, cache.path(), &["main"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for project in [&outlived, &killed] {
+        fs::write(project.join("go"), "").unwrap();
+    }
+    assert_eq!(
+        written_by_then(&outlived, "child-done", "child-err"),
+        "helper"
+    );
+    assert_eq!(
+        written_by_then(&killed, "child-done", "child-err"),
+        "helper"
+    );
+    assert_eq!(written_by_then(&killed, "main-done", "main-err"), "helper");
+}
+
 /// `--in-build` ran a program in the staged tree, which there is none of: it is refused before
 /// anything runs, naming what a test runner given the project's files does instead
 #[test]
