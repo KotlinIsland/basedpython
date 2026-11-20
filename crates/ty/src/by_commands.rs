@@ -3683,7 +3683,8 @@ fn project_module(root: &Path, project: &RunProject<'_>) -> anyhow::Result<Strin
          ROOTS = {}\n\
          BY = {}\n\
          EXTENSIONS = {}\n\
-         UNPARSED = {}\n",
+         UNPARSED = {}\n\
+         BUILD_MANIFEST = {}\n",
         serde_json::to_string(&root.display().to_string())?,
         paths(&mut project.packages.iter())?,
         paths(&mut project.extra_paths.iter())?,
@@ -3697,6 +3698,7 @@ fn project_module(root: &Path, project: &RunProject<'_>) -> anyhow::Result<Strin
                 .map(|(by_path, error)| (by_path.display().to_string(), error))
                 .collect::<BTreeMap<_, _>>()
         )?,
+        serde_json::to_string(ty_module_resolver::BUILD_MANIFEST)?,
     ))
 }
 
@@ -4171,6 +4173,7 @@ import atexit
 import builtins
 import marshal
 import os
+import stat
 import sys
 import warnings
 
@@ -4260,7 +4263,7 @@ def _sha256_maker():
 _SHA256 = _sha256_maker()
 
 
-from _by_project import BY, EXTENSIONS, EXTRA_PATHS, PACKAGES, ROOT, ROOTS, UNPARSED
+from _by_project import BUILD_MANIFEST, BY, EXTENSIONS, EXTRA_PATHS, PACKAGES, ROOT, ROOTS, UNPARSED
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
 # index the sourcemap by realpath so symlinked temp dirs (e.g. /tmp on macOS)
@@ -5383,6 +5386,11 @@ class _ByDirectoryFinder(_bootstrap_external.FileFinder):
         super().__init__(path, *_bootstrap_external._get_supported_file_loaders())
         self._by_real = real
 
+    def invalidate_caches(self):
+        # what was read of the directories below, as what python's finder read of its own
+        _LISTINGS.clear()
+        super().invalidate_caches()
+
     def find_spec(self, fullname, target=None):
         tail = fullname.rpartition(".")[2]
         package_dir = os.path.join(self.path, tail)
@@ -5779,29 +5787,59 @@ def _added_package(directory):
 
 
 def _unknown_modules(directory):
-    """The basedpython modules and stubs the map has no entry for below `directory`, at any depth
-    through the directories whose names could be a package's, as the checker looks for the module
-    that makes a directory a package without an initializer. It looks into a few directories the
-    checker does not, a build's output among them, so it leaves out none the checker counts."""
+    """The basedpython modules and stubs the map has no entry for below `directory`, at any depth,
+    as the checker looks for the module that makes a directory a package without an initializer:
+    through the directories whose names could be a package's, but for a link to one and a build's
+    output, and counting each file named as a module."""
     found = []
     pending = [directory]
     while pending:
+        files, directories = _listing(pending.pop())
+        found.extend(path for path in files if _by_key(path) not in _BY_SOURCES)
+        pending.extend(directories)
+    return frozenset(found)
+
+
+# what `_listing` read of each directory, by its path: the modification time it had, and what it
+# held, which is kept for as long as the directory's modification time is that one, as python's
+# own finder keeps what it read of a directory. `importlib.invalidate_caches()` forgets it, as it
+# has python's finder forget what it read
+_LISTINGS = {}
+
+
+def _listing(directory):
+    """The basedpython modules and stubs in `directory`, as the checker counts them, and the
+    directories in it the checker looks into for them, as the paths of each."""
+    try:
+        modified = os.stat(directory).st_mtime
+    except OSError:
+        return (), ()
+    known = _LISTINGS.get(directory)
+    if known is not None and known[0] == modified:
+        return known[1], known[2]
+    files = []
+    directories = []
+    try:
+        names = _BOOT.native.listdir(directory)
+    except OSError:
+        names = []
+    if BUILD_MANIFEST in names:
+        names = []
+    # a name with a dot in it is a module's only with one of basedpython's suffixes, and a
+    # directory's never: only those are looked at, of what can be a directory of python's modules
+    for name in [name for name in names if "." not in name or name.endswith((".by", ".byi"))]:
+        path = os.path.join(directory, name)
+        stem, dot, _ = name.rpartition(".")
         try:
-            entries = list(os.scandir(pending.pop()))
+            if dot:
+                if stem.isidentifier() and os.path.isfile(path):
+                    files.append(path)
+            elif name.isidentifier() and stat.S_ISDIR(_BOOT.native.lstat(path).st_mode):
+                directories.append(path)
         except OSError:
             continue
-        for entry in entries:
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    if entry.name.isidentifier():
-                        pending.append(entry.path)
-                elif entry.name.endswith((".by", ".byi")) and (
-                    _by_key(entry.path) not in _BY_SOURCES
-                ):
-                    found.append(entry.path)
-            except OSError:
-                continue
-    return frozenset(found)
+    _LISTINGS[directory] = (modified, tuple(files), tuple(directories))
+    return _LISTINGS[directory][1], _LISTINGS[directory][2]
 
 
 def _retranspile_answers(result, count):

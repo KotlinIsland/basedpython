@@ -441,7 +441,13 @@ program runs. it answers with a
     an initializer. the checker reads a directory as one only when it holds a
     basedpython module, and the run read each it had an entry for, so a directory
     holding none it has no entry for is the namespace package portion python makes of it,
-    which a module of its name later on `sys.path` is imported ahead of, without asking
+    which a module of its name later on `sys.path` is imported ahead of, without asking.
+    the runner looks for one below the directory as the checker does: through the
+    directories named as a package could be, not through a link to one nor into a
+    build's output, counting each file named as a module. what it read of each directory
+    is kept for as long as the directory's modification time is the one it read, as
+    python's own finder keeps what it read of a directory, and `importlib.invalidate_caches()`
+    forgets it: a python reads a directory again only once something in it changed
 
 every python of the program imports the runner as it starts, and the program imports a
 module of the standard library's as it would were there no runner: as the project's own
