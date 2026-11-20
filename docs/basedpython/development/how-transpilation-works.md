@@ -409,7 +409,13 @@ puts a module root among the installed packages, is moved there. what the checke
 reads after the standard library, the installed packages of a virtual environment kept
 in the project among them, stays where python puts it. so every process of the program
 imports a module of the project where the checker reads it, one named as a module of
-the standard library's among them. it puts a path hook in front of python's, which
+the standard library's among them. the entries at the head of `sys.path` are counted as
+python puts them (`_by_boot.HEAD`): the runner's directory, which python puts there for
+the script it runs but under `-P` or `PYTHONSAFEPATH`, and in a python the program starts
+none, since python puts the one for how it was started there once `site`, which runs the
+`sitecustomize`, has run. the runner reads `_by_project` and `_by_sourcemap` by their
+paths, which it finds on `sys.path` only while python puts its directory at the head. it
+puts a path hook in front of python's, which
 answers for every directory holding a `.by` module, a package with an `__init__.by` or
 a directory package, and every other directory of the extra paths and module roots but
 those below what python

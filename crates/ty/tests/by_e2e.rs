@@ -7460,6 +7460,42 @@ fn run_in_place_leaves_the_standard_library_s_modules_to_the_program() {
     );
 }
 
+/// under `PYTHONSAFEPATH`, which keeps python from putting the directory of the script it runs at
+/// the head of `sys.path`, a program runs in place as it does without it, and a python it starts
+/// imports the project's modules where the checker reads them, as one started with `-P` does
+#[test]
+fn run_in_place_runs_a_program_under_pythonsafepath() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(dir.path().join("calendar.by"), "WHO: str = \"project\"\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import calendar\n\
+         import subprocess\n\
+         import sys\n\
+         \n\
+         print(calendar.WHO)\n\
+         code = 'import calendar; print(calendar.WHO)'\n\
+         for flags in ([], ['-P']):\n    \
+             child = subprocess.run([sys.executable, *flags, '-c', code], capture_output=True, text=True)\n    \
+             print(child.stdout.strip(), child.stderr.strip())\n",
+    )
+    .unwrap();
+
+    let output = in_place(dir.path(), cache.path())
+        .env("PYTHONSAFEPATH", "1")
+        .arg("main")
+        .output()
+        .expect("failed to spawn by");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "project\nproject \nproject \n",
+        "{stderr}"
+    );
+}
+
 /// the modules a profile is measured and written with, and coverage.py, are the installation's,
 /// whatever the project names a module of its own: the profile and the report are written all the
 /// same, and a project module named as one the profile is written with is the one the program

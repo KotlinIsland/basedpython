@@ -3792,19 +3792,76 @@ _RUN = os.path.dirname(_BOOT)
 # of the file it was opened on, which it holds until it ends or closes the descriptor
 _HELD = None
 _BOOTED = False
+# how many entries python has put at the head of `sys.path` for how it was started, a script's own
+# directory or the working directory, ahead of the PYTHONPATH's: none while `site` runs the
+# `sitecustomize` beside this, since python puts them there once it has run. the runner, which
+# loads this itself where python runs it as a script, says how many python put for it
+HEAD = 0
+
+
+def installation_start(head=None):
+    """Where the installation's entries begin on `sys.path`, the standard library's and then the
+    environment's installed packages: after the `head` entries at its head, `HEAD` unless given,
+    and the PYTHONPATH's, which python puts after them."""
+    python_path = os.environ.get("PYTHONPATH")
+    given = set(
+        os.path.realpath(entry or os.curdir)
+        for entry in (python_path.split(os.pathsep) if python_path else [])
+    )
+    start = min(HEAD if head is None else head, len(sys.path))
+    for index in range(start, len(sys.path)):
+        if os.path.realpath(sys.path[index] or os.curdir) in given:
+            start = index + 1
+    return start
+
+
+def privately(*names):
+    """The standard library's modules `names`, for by's own code alone: imported from the
+    installation's entries of `sys.path`, and left out of `sys.modules` with every module they
+    imported, so the program imports each of them as it would were there no `by`, as the project's
+    own module where the checker reads one of that name. Each is one that holds none of the
+    process's state, which a second copy is no different from the first in, and `None` for one the
+    installation has none of. Asked before the program runs, when every module `sys.modules` holds
+    is one python imported as it started, or the interpreter's own."""
+    saved = sys.path[:]
+    before = set(sys.modules)
+    sys.path[:] = saved[installation_start() :]
+    modules = []
+    try:
+        for name in names:
+            try:
+                __import__(name)
+            except ImportError:
+                modules.append(None)
+            else:
+                modules.append(sys.modules[name])
+    finally:
+        sys.path[:] = saved
+        for name in set(sys.modules) - before:
+            del sys.modules[name]
+    return tuple(modules)
+
+
+# the modules the lock is taken with, imported the first time it is
+_LOCKING = None
 
 
 def _lock_shared(fd):
     # the lock `by` takes on the file, which is `flock`'s, and `LockFileEx`'s over the whole file
     # on windows, where python has no call for one that is shared
+    global _LOCKING
     if os.name != "nt":
-        import fcntl
-
+        if _LOCKING is None:
+            _LOCKING = privately("fcntl")
+        (fcntl,) = _LOCKING
         fcntl.flock(fd, fcntl.LOCK_SH)
         return
-    import ctypes
     import msvcrt
-    from ctypes import wintypes
+
+    if _LOCKING is None:
+        _LOCKING = privately("ctypes", "ctypes.wintypes")
+    ctypes, _ = _LOCKING
+    wintypes = ctypes.wintypes
 
     class Overlapped(ctypes.Structure):
         _fields_ = [
@@ -4116,22 +4173,6 @@ import sys
 import warnings
 
 
-def _installation_start(head):
-    """Where the installation's entries begin on `sys.path`, the standard library's and then the
-    environment's installed packages: after the `head` entries at its head, a script's own
-    directory or the working directory, and the `PYTHONPATH`'s, which python puts after them."""
-    python_path = os.environ.get("PYTHONPATH")
-    given = {
-        os.path.realpath(entry or os.curdir)
-        for entry in (python_path.split(os.pathsep) if python_path else [])
-    }
-    start = min(head, len(sys.path))
-    for index in range(start, len(sys.path)):
-        if os.path.realpath(sys.path[index] or os.curdir) in given:
-            start = index + 1
-    return start
-
-
 # the installation's entries of `sys.path` once the project's directories are put ahead of them
 # (see `_add_module_roots`), and `None` before
 _INSTALLATION = None
@@ -4143,8 +4184,7 @@ def _on_installation(call):
     than in a directory of the project's, which the checker reads a module of that name in."""
     saved = sys.path[:]
     if _INSTALLATION is None:
-        head = 0 if getattr(sys.flags, "safe_path", False) else 1
-        sys.path[:] = saved[_installation_start(head) :]
+        sys.path[:] = saved[_BOOT.installation_start() :]
     else:
         sys.path[:] = _INSTALLATION
     try:
@@ -4154,45 +4194,8 @@ def _on_installation(call):
 
 
 def _privately(*names):
-    """The standard library's modules `names`, for the runner alone: imported `_on_installation`,
-    and left out of `sys.modules` with every module they imported, so the program imports each of
-    them as it would were there no runner, as the project's own module where the checker reads one
-    of that name. Each is one that holds none of the process's state, which a second copy is no
-    different from the first in, and `None` for one the installation has none of. Asked before the
-    program runs, when every module `sys.modules` holds is one python imported as it started, or
-    the interpreter's own."""
-    before = set(sys.modules)
-
-    def imported(name):
-        try:
-            __import__(name)
-        except ImportError:
-            return None
-        return sys.modules[name]
-
-    try:
-        return _on_installation(lambda: tuple(imported(name) for name in names))
-    finally:
-        for name in set(sys.modules) - before:
-            del sys.modules[name]
-
-
-# what the import support uses as it answers an import, which every python of the program imports
-# as it starts: three leaves, each of which imports none but the interpreter's own modules, so
-# that what a child of the program costs to start is its own. a sha-256 is openssl's, as `hashlib`
-# makes it, and python's own on an installation without openssl
-_OPCODE, _JSON = _privately("opcode", "_json")
-
-
-def _sha256_maker():
-    for name, maker in (("_hashlib", "openssl_sha256"), ("_sha2", "sha256"), ("_sha256", "sha256")):
-        (module,) = _privately(name)
-        if hasattr(module, maker):
-            return getattr(module, maker)
-    return None
-
-
-_SHA256 = _sha256_maker()
+    # see `_by_boot.privately`
+    return _BOOT.privately(*names)
 
 
 # run as a script, this is the module `_by_runner` all the same, which every python the program
@@ -4216,6 +4219,9 @@ def _hold_run_directory():
         boot = _bootstrap.module_from_spec(spec)
         spec.loader.exec_module(boot)
         sys.modules["_by_boot"] = boot
+        # python runs this as a script, and puts its directory at the head of `sys.path`, but
+        # under `-P` or `PYTHONSAFEPATH`
+        boot.HEAD = 0 if getattr(sys.flags, "safe_path", False) else 1
     if not boot.hold():
         sys.stderr.write(
             f"by: the run cache no longer holds {boot._RUN}, which the program runs out of\n"
@@ -4226,6 +4232,31 @@ def _hold_run_directory():
 
 # `_by_boot`, which holds the run directory for this python
 _BOOT = _hold_run_directory()
+
+# the two modules of the run directory the runner reads, which a python the program starts has
+# loaded already, and the program's own finds on `sys.path` only while python puts the run
+# directory at its head, as it does not under `-P` or `PYTHONSAFEPATH`
+for _name in ("_by_project", "_by_sourcemap"):
+    if _name not in sys.modules:
+        _BOOT._load(_name, os.path.join(_BOOT._RUN, _name + ".py"))
+
+# what the import support uses as it answers an import, which every python of the program imports
+# as it starts: three leaves, each of which imports none but the interpreter's own modules, so
+# that what a child of the program costs to start is its own. a sha-256 is openssl's, as `hashlib`
+# makes it, and python's own on an installation without openssl
+_OPCODE, _JSON = _privately("opcode", "_json")
+
+
+def _sha256_maker():
+    for name, maker in (("_hashlib", "openssl_sha256"), ("_sha2", "sha256"), ("_sha256", "sha256")):
+        (module,) = _privately(name)
+        if hasattr(module, maker):
+            return getattr(module, maker)
+    return None
+
+
+_SHA256 = _sha256_maker()
+
 
 from _by_project import BY, EXTENSIONS, EXTRA_PATHS, PACKAGES, ROOT, ROOTS, UNPARSED
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
@@ -5559,7 +5590,7 @@ def _add_module_roots(head):
     The installation's entries are returned, but for those moved: the environment's, which python
     put there, and the checker reads where python reads them, a virtual environment's kept in the
     project among them."""
-    start = _installation_start(head)
+    start = _BOOT.installation_start(head)
     ahead = {os.path.realpath(entry or os.getcwd()) for entry in sys.path[:start]}
 
     def missing(paths):
@@ -5591,7 +5622,7 @@ def install_in_child():
     module roots, and an exception it does not catch is reported by python, which names a `.by`
     module's frames at its lines already."""
     sys.meta_path.insert(0, _ByFinder())
-    _install_finders(_add_module_roots(0 if getattr(sys.flags, "safe_path", False) else 1))
+    _install_finders(_add_module_roots(_BOOT.HEAD))
 
 
 # each `.by` and the digest of what it held that `by` could not transpile, with why: said once for
