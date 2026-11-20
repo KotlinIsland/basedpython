@@ -343,6 +343,7 @@ fn resolve_script_program_settings(
     let (settings, settings_diagnostics) = match options.to_program_settings(
         context,
         project_name,
+        &[],
         db.system(),
         db.vendored(),
         &FallibleStrategy,
@@ -364,6 +365,7 @@ fn resolve_script_program_settings(
             let Ok(settings) = options.to_program_settings(
                 context,
                 project_name,
+                &[],
                 db.system(),
                 db.vendored(),
                 &UseDefaultStrategy,

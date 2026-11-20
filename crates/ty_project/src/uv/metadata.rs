@@ -32,8 +32,7 @@ impl UvMetadata {
         &self.workspace_root
     }
 
-    /// Workspace members returned by uv. Empty for standalone scripts.
-    #[cfg(test)]
+    /// Workspace members returned by uv, in uv's order. Empty for standalone scripts.
     pub(crate) fn members(&self) -> &[WorkspaceMember] {
         &self.members
     }

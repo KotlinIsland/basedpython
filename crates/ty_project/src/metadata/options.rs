@@ -10,6 +10,7 @@ use crate::metadata::settings::{BuildSettings, OverrideSettings, SrcSettings};
 
 use super::settings::{EditorSettings, Override, Settings, TerminalSettings};
 use crate::metadata::value::{RelativeGlobPattern, RelativePathBuf};
+use crate::uv::WorkspaceMember;
 use ordermap::OrderMap;
 use pep440_rs::VersionSpecifiers;
 use ruff_db::RustDoc;
@@ -247,10 +248,16 @@ impl Options {
     }
 
     /// Resolve configured paths and discover defaults according to the project or script context.
+    ///
+    /// `workspace_members` are the members of the uv workspace the project is rooted at. where
+    /// `environment.root` is not configured, each member's layout directories (see
+    /// [`layout_module_roots`]) follow the project's own first-party roots, and, where
+    /// `environment.package-roots` is not configured either, each member's `src` is a package root
     pub(crate) fn to_program_settings<Strategy: MisconfigurationStrategy>(
         &self,
         context: OptionsContext<'_>,
         project_name: &str,
+        workspace_members: &[WorkspaceMember],
         system: &dyn System,
         vendored: &VendoredFileSystem,
         strategy: &Strategy,
@@ -260,6 +267,12 @@ impl Options {
     > {
         let mut diagnostics = Vec::new();
         let environment = self.environment.or_default();
+        // a configured `environment.root` names every first-party root, members' included
+        let workspace_members = if environment.root.is_some() {
+            &[]
+        } else {
+            workspace_members
+        };
 
         let configured_python_version = environment
             .python_version
@@ -368,12 +381,25 @@ impl Options {
                 .iter()
                 .map(|(_, root)| root.clone())
                 .collect(),
-            // a script has no module roots unless it names some, and so no package roots either
-            None => context
-                .project_root()
-                .map(|root| root.join(DEFAULT_PACKAGE_ROOT))
-                .into_iter()
-                .collect(),
+            // a script has no module roots unless it names some, and so no package roots either.
+            // the project's own `src` is the setting's default, while a member's is one only
+            // where the member has one
+            None => {
+                let mut roots: Vec<SystemPathBuf> = context
+                    .project_root()
+                    .map(|root| root.join(DEFAULT_PACKAGE_ROOT))
+                    .into_iter()
+                    .collect();
+                for root in workspace_members
+                    .iter()
+                    .map(|member| member.path.join(DEFAULT_PACKAGE_ROOT))
+                {
+                    if system.is_directory(&root) && !roots.contains(&root) {
+                        roots.push(root);
+                    }
+                }
+                roots
+            }
         };
         let configured_namespace_packages: Vec<(&RelativePathBuf, SystemPathBuf)> = environment
             .namespace_packages
@@ -391,6 +417,7 @@ impl Options {
             self.to_search_paths(
                 context,
                 project_name,
+                workspace_members,
                 site_packages_paths,
                 real_stdlib_path,
                 package_roots.clone(),
@@ -481,6 +508,7 @@ impl Options {
         &self,
         context: OptionsContext<'_>,
         project_name: &str,
+        workspace_members: &[WorkspaceMember],
         site_packages_paths: SitePackagesPaths,
         real_stdlib_path: Option<SystemPathBuf>,
         package_roots: Vec<SystemPathBuf>,
@@ -498,54 +526,26 @@ impl Options {
                 .collect()
         } else {
             let project_root = context.configuration_root();
-            let mut roots = vec![];
-            let is_package = |dir: &SystemPath| {
-                system.is_file(&dir.join("__init__.py"))
-                    || system.is_file(&dir.join("__init__.pyi"))
-                    || system.is_file(&dir.join("__init__.by"))
-                    || system.is_file(&dir.join("__init__.byi"))
-            };
-
-            // Check for `./src` directory (src-layout)
-            let src = project_root.join("src");
-            if system.is_directory(&src) && !is_package(&src) {
-                tracing::debug!(
-                    "Including `./src` in `environment.root` \
-                    because a `./src` directory exists and is not a package"
-                );
-                roots.push(src);
-            }
-
-            // Check for `./<project-name>/<project-name>` directory (src-layout with project-named folder)
-            // For example, the "src" folder for `psycopg` is called `psycopg` and the python files are in `psycopg/psycopg/_adapters_map.py`
-            let project_name_dir = project_root.join(project_name);
-            if system.is_directory(&project_name_dir.join(project_name))
-                && !is_package(&project_name_dir)
-                && !roots.contains(&project_name_dir)
-            {
-                tracing::debug!(
-                    "Including `./{project_name}` in `environment.root` because a \
-                     `./{project_name}/{project_name}` directory exists \
-                     and `./{project_name}` is not a package"
-                );
-                roots.push(project_name_dir);
-            }
-
-            // Check for `./python` directory (maturin-based rust/python projects)
-            // https://github.com/PyO3/maturin/blob/979fe1db42bb9e58bc150fa6fc45360b377288bf/README.md?plain=1#L88-L99
-            let python = project_root.join("python");
-            if system.is_directory(&python) && !is_package(&python) && !roots.contains(&python) {
-                tracing::debug!(
-                    "Including `./python` in `environment.root` \
-                    because a `./python` directory exists and is not a package"
-                );
-                roots.push(python);
-            }
-
-            // The project root is always included, and should always come last
-            // (after any subdirectories such as `./src`, `./<project-name>`, and/or `./python`).
+            let mut roots = layout_module_roots(project_root, project_name, system);
+            // The project root is always included, and should always come after its own layout
+            // directories (such as `./src`, `./<project-name>`, and/or `./python`)
             roots.push(project_root.to_path_buf());
-
+            // then each uv workspace member's layout directories, in uv's order, so an earlier
+            // member shadows a later one. a member's own directory is not a root: it holds the
+            // member's `pyproject.toml`, `tests` and the like rather than its modules
+            for member in workspace_members {
+                for root in layout_module_roots(&member.path, &member.name, system) {
+                    if roots.contains(&root) {
+                        continue;
+                    }
+                    tracing::debug!(
+                        "Including `{root}`, a layout root of uv workspace member `{name}`, \
+                        in the first-party search paths",
+                        name = member.name
+                    );
+                    roots.push(root);
+                }
+            }
             roots
         };
 
@@ -1070,6 +1070,11 @@ pub struct EnvironmentOptions {
     /// * `./<project-name>` (if a `./<project-name>/<project-name>` directory exists)
     /// * `./python`
     ///
+    /// With uv workspace discovery enabled (`TY_UV`), a project rooted at a uv workspace's root
+    /// also includes each workspace member's layout directories, by the same rules, after its
+    /// own roots and in the order uv lists the members: the member's `src`, `<member-name>`
+    /// and `python` directories. A member's own directory is not included.
+    ///
     /// Scripts with inline metadata have no first-party roots by default because they are
     /// single-file programs. Set `root = ["."]` to allow importing local modules.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1168,7 +1173,9 @@ pub struct EnvironmentOptions {
     /// Each entry has to be a module root (see `root`). For a project without a `src/` layout,
     /// name the project root, `"."`. The linter reads this setting too, so the two agree on
     /// which directories are packages. Scripts with inline metadata have no package roots by
-    /// default, as they have no module roots.
+    /// default, as they have no module roots. Where neither this setting nor `root` is set, the
+    /// `src` directory of each uv workspace member (see `root`) that has one is a package root
+    /// too.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[option(
         default = r#"["src"]"#,
@@ -1540,6 +1547,54 @@ fn names_package_directory(system: &dyn System, root: &SystemPath, package: &Sys
         directory.push(name);
         found
     })
+}
+
+/// the layout directories ty roots a project at `project_root` in when it configures no
+/// `environment.root`: those of `./src`, `./<project-name>` and `./python` that hold the
+/// project's modules, in that order. the project root itself is not among them
+fn layout_module_roots(
+    project_root: &SystemPath,
+    project_name: &str,
+    system: &dyn System,
+) -> Vec<SystemPathBuf> {
+    let mut roots = vec![];
+    let is_package = |dir: &SystemPath| {
+        system.is_file(&dir.join("__init__.py"))
+            || system.is_file(&dir.join("__init__.pyi"))
+            || system.is_file(&dir.join("__init__.by"))
+            || system.is_file(&dir.join("__init__.byi"))
+    };
+
+    // Check for `./src` directory (src-layout)
+    let src = project_root.join("src");
+    if system.is_directory(&src) && !is_package(&src) {
+        tracing::debug!("`{src}` is a layout root: a `src` directory that is not a package");
+        roots.push(src);
+    }
+
+    // Check for `./<project-name>/<project-name>` directory (src-layout with project-named folder)
+    // For example, the "src" folder for `psycopg` is called `psycopg` and the python files are in `psycopg/psycopg/_adapters_map.py`
+    let project_name_dir = project_root.join(project_name);
+    if system.is_directory(&project_name_dir.join(project_name))
+        && !is_package(&project_name_dir)
+        && !roots.contains(&project_name_dir)
+    {
+        tracing::debug!(
+            "`{project_name_dir}` is a layout root: a `{project_name}` directory that is not a \
+            package and holds a `{project_name}` directory"
+        );
+        roots.push(project_name_dir);
+    }
+
+    // Check for `./python` directory (maturin-based rust/python projects)
+    // https://github.com/PyO3/maturin/blob/979fe1db42bb9e58bc150fa6fc45360b377288bf/README.md?plain=1#L88-L99
+    let python = project_root.join("python");
+    if system.is_directory(&python) && !is_package(&python) && !roots.contains(&python) {
+        tracing::debug!("`{python}` is a layout root: a `python` directory that is not a package");
+        roots.push(python);
+    }
+
+    roots
 }
 
 /// the module root below which a directory holding a basedpython module is a package, unless

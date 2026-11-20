@@ -1512,7 +1512,9 @@ so `tests/` and `scripts/` beside `src/` stay folders of modules.
 Each entry has to be a module root (see `root`). For a project without a `src/` layout,
 name the project root, `"."`. The linter reads this setting too, so the two agree on
 which directories are packages. Scripts with inline metadata have no package roots by
-default, as they have no module roots.
+default, as they have no module roots. Where neither this setting nor `root` is set, the
+`src` directory of each uv workspace member (see `root`) that has one is a package root
+too.
 
 **Default value**: `["src"]`
 
@@ -1684,6 +1686,11 @@ if they exist and are not packages (i.e. they do not contain `__init__.py` or `_
 * `./src`
 * `./<project-name>` (if a `./<project-name>/<project-name>` directory exists)
 * `./python`
+
+With uv workspace discovery enabled (`TY_UV`), a project rooted at a uv workspace's root
+also includes each workspace member's layout directories, by the same rules, after its
+own roots and in the order uv lists the members: the member's `src`, `<member-name>`
+and `python` directories. A member's own directory is not included.
 
 Scripts with inline metadata have no first-party roots by default because they are
 single-file programs. Set `root = ["."]` to allow importing local modules.

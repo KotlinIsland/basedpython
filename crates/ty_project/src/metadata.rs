@@ -491,6 +491,17 @@ impl ProjectMetadata {
         self.uv_workspace.metadata.as_ref()
     }
 
+    /// the members of the uv workspace this project is rooted at, in uv's order, or none for a
+    /// project rooted anywhere else, such as a member with a ty configuration of its own
+    ///
+    /// the workspace root's configuration speaks for the whole workspace, so where it leaves the
+    /// first-party roots to ty, ty adds each member's layout directories, such as its `src`
+    fn uv_workspace_members(&self) -> &[uv::WorkspaceMember] {
+        self.uv_workspace_metadata()
+            .filter(|metadata| metadata.workspace_root() == self.root())
+            .map_or(&[], uv::UvMetadata::members)
+    }
+
     /// Sets the lowest-precedence options for this project, replacing any previous fallbacks.
     pub fn set_fallback_options(&mut self, options: Options) {
         self.fallback_options = Some(Box::new(options));
@@ -628,6 +639,7 @@ impl MergedOptions<'_> {
         self.options.to_program_settings(
             OptionsContext::Project(self.metadata.root()),
             self.metadata.name(),
+            self.metadata.uv_workspace_members(),
             system,
             vendored,
             strategy,
@@ -710,8 +722,8 @@ mod tests {
     use ruff_db::diagnostic::{Diagnostic, DiagnosticId, Severity};
     use ruff_db::files::File;
     #[cfg(unix)]
-    use ruff_db::system::{OsSystem, System, SystemPath, WritableSystem};
-    use ruff_db::system::{SystemPathBuf, TestSystem};
+    use ruff_db::system::{OsSystem, System, WritableSystem};
+    use ruff_db::system::{SystemPath, SystemPathBuf, TestSystem};
     use ruff_db::testing::assert_function_query_was_not_run_by_name;
     use ruff_python_ast::PythonVersion;
     use ruff_ranged_value::ValueSource;
@@ -2339,6 +2351,183 @@ unclosed table, expected `]`
     fn assert_error_chain_eq(error: ProjectMetadataError, message: &str) {
         let error = anyhow::Error::new(error);
         assert_eq!(format!("{error:#}").replace('\\', "/"), message);
+    }
+
+    /// a uv workspace whose members are laid out four ways: `m` in `src`, `n` in `n/n`, `p` in
+    /// `python` (as maturin lays one out) and `flat` in its own directory
+    fn write_uv_workspace_members(
+        system: &TestSystem,
+        root: &SystemPath,
+        root_ty_configuration: &str,
+    ) -> anyhow::Result<()> {
+        system.memory_file_system().write_files_all([
+            (
+                root.join("pyproject.toml"),
+                format!("[tool.uv.workspace]\nmembers = [\"pkgs/*\"]\n{root_ty_configuration}"),
+            ),
+            (
+                root.join("pkgs/m/pyproject.toml"),
+                "[project]\nname = \"m\"\nversion = \"0.1.0\"\n".to_string(),
+            ),
+            (root.join("pkgs/m/src/m/__init__.py"), String::new()),
+            (root.join("pkgs/m/tests/conftest.py"), String::new()),
+            (
+                root.join("pkgs/n/pyproject.toml"),
+                "[project]\nname = \"n\"\nversion = \"0.1.0\"\n".to_string(),
+            ),
+            (root.join("pkgs/n/n/n/__init__.py"), String::new()),
+            (
+                root.join("pkgs/p/pyproject.toml"),
+                "[project]\nname = \"p\"\nversion = \"0.1.0\"\n".to_string(),
+            ),
+            (root.join("pkgs/p/python/p/__init__.py"), String::new()),
+            (
+                root.join("pkgs/flat/pyproject.toml"),
+                "[project]\nname = \"flat\"\nversion = \"0.1.0\"\n".to_string(),
+            ),
+            (root.join("pkgs/flat/flat/__init__.py"), String::new()),
+        ])?;
+        Ok(())
+    }
+
+    fn uv_workspace_with_members(
+        root: &SystemPath,
+        system: &TestSystem,
+    ) -> anyhow::Result<UvWorkspace> {
+        let members: Vec<_> = ["m", "n", "p", "flat"]
+            .into_iter()
+            .map(|name| {
+                serde_json::json!({
+                    "id": name,
+                    "name": name,
+                    "path": root.join("pkgs").join(name),
+                })
+            })
+            .collect();
+        let metadata = serde_json::json!({
+            "schema": {"version": "preview"},
+            "workspace_root": root.to_path_buf(),
+            "members": members,
+        });
+        Ok(UvWorkspace {
+            metadata: Some(UvMetadata::from_metadata(
+                metadata.to_string().as_bytes(),
+                system,
+            )?),
+            error: None,
+        })
+    }
+
+    /// the first-party roots and package roots the project resolves modules with
+    fn module_roots(
+        project: &ProjectMetadata,
+        system: &TestSystem,
+    ) -> (Vec<SystemPathBuf>, Vec<SystemPathBuf>) {
+        let db = ProjectDatabase::use_defaults(project.clone(), system.clone());
+        let search_paths = &db.project().program_settings(&db).search_paths;
+        (
+            search_paths
+                .first_party_roots()
+                .map(SystemPath::to_path_buf)
+                .collect(),
+            search_paths.package_roots().to_vec(),
+        )
+    }
+
+    /// a project rooted at a uv workspace root that leaves `environment.root` to ty resolves
+    /// each member's modules through the member's layout directories, after the project's own
+    /// roots and in uv's order. a member's own directory is not a root, so a member laid out
+    /// flat contributes nothing
+    #[test]
+    fn uv_workspace_members_add_their_layout_roots() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/app");
+        write_uv_workspace_members(&system, &root, "")?;
+
+        let mut project = ProjectMetadata::discover(&root.join("pkgs/m"), &system)?;
+        project.apply_uv_workspace(&system, uv_workspace_with_members(&root, &system)?)?;
+        assert_eq!(project.root(), &*root);
+
+        let (first_party_roots, package_roots) = module_roots(&project, &system);
+        assert_eq!(
+            first_party_roots,
+            [
+                root.clone(),
+                root.join("pkgs/m/src"),
+                root.join("pkgs/n/n"),
+                root.join("pkgs/p/python"),
+            ]
+        );
+        // the project's own `src` is the default package root whether it exists or not, while a
+        // member's `src` is one only where the member has one
+        assert_eq!(package_roots, [root.join("src"), root.join("pkgs/m/src")]);
+
+        Ok(())
+    }
+
+    /// a configured `environment.root` names every first-party root: the members add none, nor
+    /// any package root
+    #[test]
+    fn configured_root_excludes_uv_workspace_members() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/app");
+        write_uv_workspace_members(&system, &root, "[tool.ty.environment]\nroot = [\".\"]\n")?;
+
+        let mut project = ProjectMetadata::discover(&root.join("pkgs/m"), &system)?;
+        project.apply_uv_workspace(&system, uv_workspace_with_members(&root, &system)?)?;
+        assert_eq!(project.root(), &*root);
+        assert_eq!(
+            module_roots(&project, &system),
+            (vec![root.clone()], vec![root.join("src")])
+        );
+
+        // the same holds for a root configured outside the project's own configuration
+        write_uv_workspace_members(&system, &root, "")?;
+        let mut project = ProjectMetadata::discover(&root, &system)?;
+        project.apply_uv_workspace(&system, uv_workspace_with_members(&root, &system)?)?;
+        project.set_override_options(Options::from_toml_str(
+            &format!("[environment]\nroot = ['{}']", root.join("pkgs/m/src")),
+            ValueSource::Cli,
+        )?);
+        assert_eq!(
+            module_roots(&project, &system),
+            (vec![root.join("pkgs/m/src")], vec![root.join("src")])
+        );
+
+        Ok(())
+    }
+
+    /// the members are the workspace root's to lay out: a member with a ty configuration of its
+    /// own is a project of its own, and a project outside any uv workspace has no members
+    #[test]
+    fn only_the_uv_workspace_root_adds_members() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/app");
+        write_uv_workspace_members(&system, &root, "")?;
+        let member = root.join("pkgs/m");
+        system.memory_file_system().write_file_all(
+            member.join("pyproject.toml"),
+            "[project]\nname = \"m\"\nversion = \"0.1.0\"\n[tool.ty]\n",
+        )?;
+
+        let mut project = ProjectMetadata::discover(&member, &system)?;
+        project.apply_uv_workspace(&system, uv_workspace_with_members(&root, &system)?)?;
+        assert_eq!(project.root(), &*member);
+        assert_eq!(
+            module_roots(&project, &system),
+            (
+                vec![member.join("src"), member.clone()],
+                vec![member.join("src")]
+            )
+        );
+
+        let project = ProjectMetadata::discover(&root, &system)?;
+        assert_eq!(
+            module_roots(&project, &system),
+            (vec![root.clone()], vec![root.join("src")])
+        );
+
+        Ok(())
     }
 
     fn uv_workspace(root: &SystemPathBuf, system: &TestSystem) -> anyhow::Result<UvWorkspace> {

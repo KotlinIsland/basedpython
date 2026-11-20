@@ -69,6 +69,13 @@ every directory of that project holding a basedpython module is then a package,
 agree on which directories are packages. an entry that is not a module root is
 reported as `invalid-package-root`
 
+with uv workspace discovery on (`TY_UV=1`), a project rooted at a uv workspace's
+root that sets neither `environment.root` nor `environment.package-roots` takes
+each member's `src/` as a module root and a package root too, so a member laid out
+in `src/` is built as it would be as a project of its own. the member's other
+layout directories are module roots as [`environment.root`](../configuration.md)
+describes, and its own directory is not one
+
 ## writing an `__init__.by` anyway
 
 a package can still have one. it is the module that `import app` runs, so it is

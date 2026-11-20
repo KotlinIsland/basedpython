@@ -1149,6 +1149,91 @@ fn build_takes_a_uv_workspace_for_its_project_as_check_does() {
     );
 }
 
+/// a uv workspace member laid out in `src` runs from the member as `by check` resolves it: through
+/// the workspace's search paths before anything is synced, and as well once the workspace is
+/// synced into an environment
+#[cfg(feature = "test-uv")]
+#[test]
+fn run_finds_a_uv_workspace_member_in_src_layout() {
+    let dir = Scratch::new("by_cli_run_uv_member_src_layout");
+    for (path, source) in [
+        (
+            "pyproject.toml",
+            "[tool.uv.workspace]\nmembers = [\"pkgs/*\"]\n",
+        ),
+        (
+            "pkgs/m/pyproject.toml",
+            "[project]\nname = \"m\"\nversion = \"0.1.0\"\nrequires-python = \">=3.13\"\n",
+        ),
+        ("pkgs/m/src/m/__init__.py", ""),
+        (
+            "pkgs/m/src/m/core.by",
+            "def hello() -> int:\n    return 1\n",
+        ),
+        (
+            "pkgs/m/src/m/app.by",
+            "from m.core import hello\n\nprint(\"hi\", hello())\n",
+        ),
+    ] {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+
+    let uv_environment = |command: &mut Command| {
+        command
+            .envs(ty_project::uv_test_env_vars())
+            .envs(std::env::var_os(EnvVars::PYTHON).map(|python| (EnvVars::PYTHON, python)))
+            .env("UV", "uv")
+            .env("UV_CACHE_DIR", dir.join("cache"))
+            .env("UV_OFFLINE", "1")
+            .env("UV_PYTHON_DOWNLOADS", "never");
+    };
+    let by = |args: &[&str]| {
+        // cleared first, which takes the directory `by_command` names away with the rest
+        let mut command = by_command();
+        without_user_configuration(command.env_clear());
+        uv_environment(&mut command);
+        command
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env(EnvVars::TY_UV, "1")
+            .args(args)
+            .current_dir(dir.join("pkgs/m"))
+            .output()
+            .expect("failed to spawn by")
+    };
+
+    let ran = by(&["run", "m.app"]);
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "hi 1\n",
+        "`by run` finds the member before the workspace is synced\n{ran:?}"
+    );
+
+    let mut sync = Command::new("uv");
+    sync.env_clear();
+    uv_environment(&mut sync);
+    let synced = sync
+        .args(["sync", "--all-packages"])
+        .current_dir(&*dir)
+        .output()
+        .expect("failed to spawn uv");
+    assert!(synced.status.success(), "uv sync failed\n{synced:?}");
+    assert!(dir.join(".venv").is_dir());
+
+    let ran = by(&["run", "m.app"]);
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "hi 1\n",
+        "`by run` finds the member in a synced workspace\n{ran:?}"
+    );
+    let built = by(&["build"]);
+    assert!(
+        built.status.success(),
+        "`by build` builds a synced workspace\n{built:?}"
+    );
+}
+
 /// write a project of package members under `dir`, each answering with its own
 /// dotted name
 fn write_package_project(dir: &std::path::Path) {

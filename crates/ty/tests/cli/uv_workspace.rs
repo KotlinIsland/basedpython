@@ -927,3 +927,64 @@ members = ["packages/*"]
 
     Ok(())
 }
+
+/// a member laid out in `src` resolves from a sibling member through the workspace's search
+/// paths, before anything is synced into an environment
+#[cfg(feature = "test-uv")]
+#[test]
+fn resolves_sibling_member_in_src_layout_without_environment() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        (
+            "pyproject.toml",
+            r#"
+[tool.uv.workspace]
+members = ["packages/*"]
+"#,
+        ),
+        (
+            "packages/core/pyproject.toml",
+            r#"
+[project]
+name = "core"
+version = "0.1.0"
+requires-python = ">=3.8"
+"#,
+        ),
+        ("packages/core/src/core/__init__.py", ""),
+        ("packages/core/src/core/greet.py", "def hello() -> int: ..."),
+        (
+            "packages/app/pyproject.toml",
+            r#"
+[project]
+name = "app"
+version = "0.1.0"
+requires-python = ">=3.8"
+"#,
+        ),
+        ("packages/app/src/app/__init__.py", ""),
+        (
+            "packages/app/src/app/main.py",
+            "from core.greet import hello\nvalue: str = hello()",
+        ),
+    ])?;
+
+    let mut command = case.command();
+    set_uv_envs(&mut command, &case, None);
+    command
+        .current_dir(case.root().join("packages/app"))
+        .arg(".");
+
+    assert_cmd_snapshot!(command, @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    src/app/main.py:2:14: error[invalid-assignment] Object of type `int` is not assignable to `str`
+    <temp_dir>/pyproject.toml: warning[uv-metadata] Failed to load uv dependency metadata: uv did not provide a Python environment
+    Found 2 diagnostics
+
+    ----- stderr -----
+    ");
+    assert!(!case.root().join(".venv").exists());
+
+    Ok(())
+}
