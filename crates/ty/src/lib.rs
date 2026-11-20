@@ -139,7 +139,8 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             lowering,
             compiled,
             in_build,
-            in_place,
+            // a program always runs in place: the flag is taken for the clients that pass it
+            in_place: _,
             coverage,
             profile,
             notes,
@@ -151,7 +152,6 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             by_commands::RunFlags {
                 compiled,
                 in_build,
-                in_place,
                 python: python.as_deref(),
                 launcher: launcher.as_deref(),
                 coverage: coverage.as_deref(),
@@ -166,7 +166,8 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             session_file,
             events,
             module,
-            in_place,
+            // a session always runs in place: the flag is taken for the clients that pass it
+            in_place: _,
         } => by_repl::cmd_repl(
             min_version.as_deref(),
             &lowering,
@@ -175,7 +176,6 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
                 session_file: session_file.as_deref(),
                 events,
                 module: module.as_deref(),
-                in_place,
             },
         ),
         Command::Init {

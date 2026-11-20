@@ -137,7 +137,6 @@ fn initialization_names_the_command_line_flags_an_editor_starts_by_with() -> Res
             "repl": { "events": true, "inPlace": true, "module": true, "sessionFile": true },
             "run": {
                 "coverage": true,
-                "inBuild": true,
                 "inPlace": true,
                 "launcher": true,
                 "notes": true,

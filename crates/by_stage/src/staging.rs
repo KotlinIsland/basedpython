@@ -411,19 +411,40 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, tree: &dyn Tree) -> anyhow
 /// name or a `.by` at the same place below two module roots do, and a module name `by check`
 /// resolves to another module than python would import from the tree ([`shadowed_module`]).
 ///
-/// `by run --in-place` builds no tree, so the build's own staging lays the project out in one that
-/// is never written ([`Staging::unwritten`]): the project's `.by` sources at their transpiles, every
-/// file the build carries over, and the initializer of each directory package. the tree is then
-/// asked about as `by build` asks about the one it wrote ([`Staging::finish`]), so a program run
-/// in place is refused where its build would be, and never runs a module the build would not.
-pub fn lay_out_modules(db: &ProjectDatabase, root: &Path, roots: &[PathBuf]) -> anyhow::Result<()> {
+/// `by run` builds no tree, so the build's own staging lays the project out in one that is never
+/// written ([`Staging::unwritten`]): the project's `.by` sources at their transpiles, every file the
+/// build carries over, and the initializer of each directory package. the tree is then asked about
+/// as `by build` asks about the one it wrote ([`Staging::finish`]), so a program run in place is
+/// refused where its build would be, and never runs a module the build would not. A module of the
+/// project is also refused where it lands at one of `own`, the modules of by's own a program
+/// imports by name ahead of anything on `sys.path`, which a module of the project of one of their
+/// names is the same module as.
+pub fn lay_out_modules(
+    db: &ProjectDatabase,
+    root: &Path,
+    roots: &[PathBuf],
+    own: impl IntoIterator<Item = PathBuf>,
+) -> anyhow::Result<()> {
     let mut layout = Staging::unwritten();
     for (source, _) in project_sources(db, BY_SOURCES, root, None) {
         layout.claim(&transpiled_destination(roots, root, &source), Some(&source))?;
     }
     stage_verbatim(db, root, roots, &mut layout)?;
     stage_package_initializers(db, &mut layout)?;
-    shadowed_module(db, root, &layout.tree(db))
+    shadowed_module(db, root, &layout.tree(db))?;
+    let own: BTreeSet<PathBuf> = own.into_iter().collect();
+    for (destination, source) in layout.laid_out() {
+        if own.contains(destination) {
+            anyhow::bail!(
+                "`{}` and {} both build to `{}` — they are the same module, so one of them has to \
+                 be renamed",
+                source.display(),
+                claimant(None),
+                destination.display(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// How a collision names the thing that wanted the destination.

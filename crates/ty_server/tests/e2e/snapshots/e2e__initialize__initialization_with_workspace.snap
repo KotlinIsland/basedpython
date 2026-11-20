@@ -195,7 +195,6 @@ expression: initialization_result
       },
       "run": {
         "coverage": true,
-        "inBuild": true,
         "inPlace": true,
         "launcher": true,
         "notes": true,

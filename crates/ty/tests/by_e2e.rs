@@ -2968,229 +2968,51 @@ fn run_runs_in_the_directory_it_was_started_in() {
     );
 }
 
-/// `--in-build` runs the program in the tree `by run` staged, which is where the
-/// project is python: a test runner handed `tests/test_x.py` finds a file at all
-/// only from inside it, and reports what it collects against a tree laid out
-/// like the project — configuration and carried-over files included
-#[test]
-fn run_in_build_runs_in_the_tree_it_staged() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    project_reporting_where_it_runs(dir.path());
-    let elsewhere = dir.path().join("tools");
-
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "--in-build", "main"])
-        .current_dir(&elsewhere)
-        .output()
-        .expect("failed to spawn by");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "by run --in-build failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_ne!(
-        dunce::canonicalize(lines[0]).ok(),
-        dunce::canonicalize(&elsewhere).ok(),
-        "ran where it was started rather than in the staged tree:\n{stdout}"
-    );
-    assert_ne!(
-        dunce::canonicalize(lines[0]).ok(),
-        dunce::canonicalize(dir.path()).ok(),
-        "ran in the project rather than in the staged tree:\n{stdout}"
-    );
-    assert_eq!(
-        &lines[1..],
-        ["True", "True"],
-        "the staged tree holds the transpiled module and the project's \
-         configuration beside it:\n{stdout}"
-    );
-}
-
-/// a project whose package `app` holds a `.by` module, a `.py` module and a data file, with
-/// `program` as its `main.by`
-///
-/// a program reaches the package's staged directory through `app.__path__`, as django does to
-/// find an app's migrations: a module's `__file__` names its file in the project, but the
-/// package's search path is the tree the run staged
-///
-/// a program writing a file a test reads back opens it with `newline='\n'`, here and in the
-/// tests below, so that it writes the same bytes everywhere: python's text mode ends a line
-/// with `\r\n` on windows, and what is written back is the bytes the program wrote
-fn project_writing_into_its_package(dir: &Path, program: &str) {
-    fs::write(
-        dir.join("pyproject.toml"),
-        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
-    let package = dir.join("app");
-    fs::create_dir_all(&package).unwrap();
-    fs::write(package.join("__init__.by"), "").unwrap();
-    fs::write(package.join("store.by"), "VALUE = 'staged'\n").unwrap();
-    fs::write(package.join("helper.py"), "VALUE = 'staged'\n").unwrap();
-    fs::write(package.join("notes.txt"), "staged\n").unwrap();
-    fs::write(
-        dir.join("main.by"),
-        format!(
-            "import os\nimport app\n\n\ndef place(name: str) -> str:\n    \
-             return os.path.join(app.__path__[0], name)\n\n\n{program}"
-        ),
-    )
-    .unwrap();
-}
-
-/// `by run main` in `dir`, and what it wrote on stderr
-fn run_writing_into_the_tree(dir: &Path) -> String {
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        // so that python caches the bytecode of what it imports beside it, in the tree
-        .env_remove("PYTHONDONTWRITEBYTECODE")
-        .args(["run", "main"])
-        .current_dir(dir)
-        .output()
-        .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(output.status.success(), "by run failed:\n{stderr}");
-    stderr
-}
-
-/// `by run main` in `dir`, for a program that exits 0 and leaves something the run does not
-/// write back: what it wrote on stderr, and the staged tree it kept for that, named there, which
-/// goes when the test passes. the run exits as the program did, since nothing is lost: the tree
-/// holds it
-fn run_not_writing_back(dir: &Path) -> (String, Scratch) {
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "main"])
-        .current_dir(dir)
-        .output()
-        .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let tree = kept_tree(&stderr);
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    (stderr, tree)
-}
-
-/// the tree `by run` said it kept, in what it said
-fn kept_tree(said: &str) -> Scratch {
-    let tree = said
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("warning: kept the staged tree at ")?
-                .strip_suffix(", which holds what was not written back")
-        })
-        .unwrap_or_else(|| panic!("no tree was kept:\n{said}"));
-    let tree = Scratch(PathBuf::from(tree));
-    assert!(tree.is_dir(), "{said}");
-    tree
-}
-
-/// a file the program makes in its package's staged directory lands in the project, a directory
-/// it makes there included, as `makemigrations` makes `migrations/0001_initial.py`. the bytecode
-/// python caches beside the modules it imports is not carried back with it
-#[test]
-fn run_writes_back_a_file_the_program_made_in_its_package() {
-    let dir = Scratch::new("run_writes_back_a_new_file");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(
-        &dir,
-        "os.makedirs(place('migrations'), exist_ok=True)\n\
-         with open(place('migrations/0001_initial.py'), 'w', newline='\\n') as file:\n    \
-         _ = file.write('made = True\\n')\n",
-    );
-
-    let stderr = run_writing_into_the_tree(&dir);
-
-    let made = dir.join("app").join("migrations").join("0001_initial.py");
-    assert_eq!(
-        fs::read_to_string(&made).ok().as_deref(),
-        Some("made = True\n"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("wrote back"), "{stderr}");
-    let cached: Vec<_> = walkdir::WalkDir::new(&*dir)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name() == "__pycache__")
-        .map(|entry| entry.path().to_path_buf())
-        .collect();
-    assert!(cached.is_empty(), "{cached:?}\n{stderr}");
-}
-
 /// `--notes` writes what `by run` says once the program has ended to a file of its own, one json
 /// object a line, so that what the program wrote last is what stderr ends on. the program here
-/// also edits the project file behind a copy it changes, which is then not written back
+/// leaves no profile, ending as `os._exit` ends it
 #[test]
 fn run_writes_its_notes_to_the_file_it_is_given() {
     let dir = Scratch::new("run_writes_its_notes");
     fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(
-        &dir,
-        "import sys\n\n\
-         with open(place('made.txt'), 'w') as file:\n    \
-         _ = file.write('made\\n')\n\
-         with open(place('notes.txt'), 'w') as file:\n    \
-         _ = file.write('changed\\n')\n\
-         with open(os.path.join('app', 'notes.txt'), 'w') as file:\n    \
-         _ = file.write('edited meanwhile\\n')\n\
-         _ = sys.stderr.write('the program is done\\n')\n",
-    );
+    fs::write(
+        dir.join("main.by"),
+        "import os\nimport sys\n\n_ = sys.stderr.write('the program is done\\n')\n\
+         _ = sys.stderr.flush()\nos._exit(0)\n",
+    )
+    .unwrap();
 
     let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "--notes", "notes.jsonl", "main"])
+        .args([
+            "run",
+            "--notes",
+            "notes.jsonl",
+            "--profile",
+            "out.pstat",
+            "main",
+        ])
         .current_dir(&*dir)
         .output()
         .expect("failed to spawn by");
     // python writes its output in text mode, which ends a line with `\r\n` on windows
     let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
     let notes = fs::read_to_string(dir.join("notes.jsonl")).unwrap_or_default();
-    let lines: Vec<&str> = notes.lines().collect();
-    let mut said = String::new();
-    for note in lines
-        .iter()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-    {
-        let _ = writeln!(
-            said,
-            "{}: {}",
-            note["level"].as_str().unwrap_or(""),
-            note["message"].as_str().unwrap_or("")
-        );
-    }
-    let _tree = kept_tree(&said);
 
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(stderr.ends_with("the program is done\n"), "{stderr}");
-    // a project file is named relative to the working directory, in the platform's own spelling
-    let line = |level: &str, message: String| {
-        format!(
-            "{{\"level\":\"{level}\",\"message\":{}}}",
-            serde_json::Value::String(message)
-        )
-    };
-    let app = Path::new("app");
-    assert_eq!(
-        lines[..2],
-        [
-            line(
-                "note",
-                format!("wrote back {}", app.join("made.txt").display())
-            ),
-            line(
-                "warning",
-                format!(
-                    "not written back: {} was changed in the project while the program ran",
-                    app.join("notes.txt").display()
-                )
-            ),
-        ],
-        "{notes}\n{stderr}"
+    let lines: Vec<serde_json::Value> = notes
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a json object a line"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{notes}");
+    assert_eq!(lines[0]["level"], "warning", "{notes}");
+    assert!(
+        lines[0]["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("no profile was written")),
+        "{notes}"
     );
-    assert_eq!(lines.len(), 3, "{notes}");
 }
 
 /// a notes file left by an earlier run is gone once `by run` starts, so a run that stops before
@@ -3199,12 +3021,12 @@ fn run_writes_its_notes_to_the_file_it_is_given() {
 fn run_replaces_the_notes_an_earlier_run_left() {
     let dir = Scratch::new("run_replaces_earlier_notes");
     fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(&dir, "count: int = 'one'\n");
+    fs::write(dir.join("main.by"), "count: int = 'one'\n").unwrap();
     let notes = dir.join("out").join("notes.jsonl");
     fs::create_dir_all(notes.parent().unwrap()).unwrap();
     fs::write(
         &notes,
-        "{\"level\":\"note\",\"message\":\"wrote back stale\"}\n",
+        "{\"level\":\"warning\",\"message\":\"no profile was written: stale\"}\n",
     )
     .unwrap();
 
@@ -3218,661 +3040,6 @@ fn run_replaces_the_notes_an_earlier_run_left() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("invalid-assignment"), "{stderr}");
     assert!(!notes.exists(), "{stderr}");
-}
-
-/// a directory the build itself never stages from, as it never stages a `build/`, is still
-/// where the program wrote, and what it wrote there is carried back like anything else
-#[test]
-fn run_writes_back_a_file_under_a_build_directory_in_its_package() {
-    let dir = Scratch::new("run_writes_back_under_build");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(
-        &dir,
-        "os.makedirs(place('build'), exist_ok=True)\n\
-         with open(place('build/report.txt'), 'w', newline='\\n') as file:\n    \
-         _ = file.write('report\\n')\n",
-    );
-
-    let stderr = run_writing_into_the_tree(&dir);
-
-    assert_eq!(
-        fs::read_to_string(dir.join("app").join("build").join("report.txt"))
-            .ok()
-            .as_deref(),
-        Some("report\n"),
-        "{stderr}"
-    );
-}
-
-/// a program that fails has still written what it wrote, and `by run` still exits as it did
-#[test]
-fn run_writes_back_what_a_failing_program_wrote() {
-    let dir = Scratch::new("run_writes_back_after_a_failure");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(
-        &dir,
-        "import sys\n\n\
-         with open(place('made.txt'), 'w', newline='\\n') as file:\n    \
-         _ = file.write('made\\n')\n\
-         sys.exit(3)\n",
-    );
-
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "main"])
-        .current_dir(&*dir)
-        .output()
-        .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert_eq!(output.status.code(), Some(3), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(dir.join("app").join("made.txt"))
-            .ok()
-            .as_deref(),
-        Some("made\n"),
-        "{stderr}"
-    );
-}
-
-/// a debugger replacing code in the running program writes the re-staged bytes into the tree,
-/// as the editor does with what `by restage` answers. those are by's writes, not the program's:
-/// a re-staged transpiled module is not reported as lost, and a re-staged `.py` is not carried
-/// back over the project file the user has since taken the edit back in
-#[test]
-fn run_does_not_write_back_what_a_restage_wrote_into_its_tree() {
-    let dir = Scratch::new("run_does_not_write_back_a_restage");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(
-        &dir,
-        "import time\nimport app.store\nimport app.helper\n\n\
-         print(os.path.dirname(app.__path__[0]), flush=True)\n\
-         deadline = time.time() + 120\n\
-         while not os.path.exists('go') and time.time() < deadline:\n    \
-         time.sleep(0.05)\n",
-    );
-    let mut child = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "main"])
-        .current_dir(&*dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to spawn by");
-    let mut tree = String::new();
-    BufReader::new(child.stdout.take().expect("stdout"))
-        .read_line(&mut tree)
-        .expect("the program names its tree");
-    let tree = PathBuf::from(tree.trim());
-
-    // the user edits a `.py` and a `.by`, and the debugger re-stages both into the tree
-    let helper = dir.join("app").join("helper.py");
-    fs::write(&helper, "VALUE = 'edited'\n").unwrap();
-    fs::write(dir.join("app").join("store.by"), "VALUE = 'edited'\n").unwrap();
-    let restage = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .arg("restage")
-        .arg(&tree)
-        .args(["app/helper.py", "app/store.by"])
-        .current_dir(&*dir)
-        .output()
-        .expect("failed to spawn by");
-    if !restage.status.success() {
-        // let the program end rather than leave it waiting
-        fs::write(dir.join("go"), "").unwrap();
-        panic!(
-            "by restage failed:\n{}{}",
-            String::from_utf8_lossy(&restage.stdout),
-            String::from_utf8_lossy(&restage.stderr)
-        );
-    }
-    let answer: serde_json::Value = serde_json::from_slice(&restage.stdout).expect("json");
-    let files = answer["files"].as_array().expect("files");
-    // written before the program is let go, as the editor writes them while it runs: each file
-    // whose bytes changed, then the map
-    for file in files
-        .iter()
-        .filter(|file| file["changed"].as_bool() == Some(true))
-    {
-        fs::write(
-            file["generated"].as_str().expect("generated"),
-            file["content"].as_str().expect("content"),
-        )
-        .unwrap();
-    }
-    fs::write(
-        tree.join("_by_sourcemap.py"),
-        answer["sourcemap"].as_str().expect("a new sourcemap"),
-    )
-    .unwrap();
-    // and then takes the `.py` edit back
-    fs::write(&helper, "VALUE = 'staged'\n").unwrap();
-    fs::write(dir.join("go"), "").unwrap();
-
-    let output = child.wait_with_output().expect("by run ends");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(&helper).ok().as_deref(),
-        Some("VALUE = 'staged'\n"),
-        "{stderr}"
-    );
-    assert!(
-        !stderr.contains("written back") && !stderr.contains("wrote back"),
-        "{stderr}"
-    );
-}
-
-/// the tree is inventoried after `--compiled` has built the project's extensions into it, so
-/// they are by's like the rest of what it staged, and not carried into the project as files the
-/// program made
-#[test]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped test must say why it skipped, or it reads as a pass"
-)]
-fn run_compiled_does_not_write_back_the_extensions_it_built() {
-    let Some(python) = native_interpreter() else {
-        eprintln!("skipping: no interpreter new enough for a native build");
-        return;
-    };
-    let dir = Scratch::new("run_compiled_does_not_write_back_extensions");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(&dir, "import app.store\n\nprint(app.store.VALUE)\n");
-
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "--compiled", "--python"])
-        .arg(&python)
-        .arg("main")
-        .current_dir(&*dir)
-        .output()
-        .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
-        eprintln!("skipping: no working C toolchain");
-        return;
-    }
-    assert!(
-        output.status.success(),
-        "by run --compiled failed:\n{stderr}"
-    );
-    assert!(!stderr.contains("wrote back"), "{stderr}");
-    let extensions: Vec<_> = walkdir::WalkDir::new(&*dir)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "so" || extension == "pyd")
-        })
-        .map(|entry| entry.path().to_path_buf())
-        .collect();
-    assert!(extensions.is_empty(), "{extensions:?}\n{stderr}");
-}
-
-/// a program that changes its copy of a `.py` of the project changes the project's
-#[test]
-fn run_writes_back_a_change_to_a_carried_file() {
-    let dir = Scratch::new("run_writes_back_a_changed_copy");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(
-        &dir,
-        "with open(place('helper.py'), 'w', newline='\\n') as file:\n    \
-         _ = file.write(\"VALUE = 'changed'\\n\")\n",
-    );
-
-    let stderr = run_writing_into_the_tree(&dir);
-
-    assert_eq!(
-        fs::read_to_string(dir.join("app").join("helper.py"))
-            .ok()
-            .as_deref(),
-        Some("VALUE = 'changed'\n"),
-        "{stderr}"
-    );
-}
-
-/// a program that deletes its copy of a project file leaves the project's, as a deletion is
-/// never carried back, and says so. nothing the program wrote is left in the tree, which goes
-#[test]
-fn run_keeps_a_carried_file_the_program_deleted() {
-    let dir = Scratch::new("run_keeps_a_deleted_copy");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(&dir, "os.remove(place('notes.txt'))\n");
-
-    let stderr = run_writing_into_the_tree(&dir);
-
-    assert_eq!(
-        fs::read_to_string(dir.join("app").join("notes.txt"))
-            .ok()
-            .as_deref(),
-        Some("staged\n"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "note: not deleted in the project: {}, which the program deleted (what a program \
-             writes is carried back, not what it deletes)",
-            Path::new("app").join("notes.txt").display()
-        )),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("kept the staged tree"), "{stderr}");
-}
-
-/// a directory the program renamed only in case is, on a file system that folds case, the
-/// project's directory still: every file in it is already in the project as the program left it,
-/// so nothing is written, and the old names, which are the same files, are not deleted
-#[test]
-fn run_keeps_the_files_of_a_directory_the_program_renamed_in_case() {
-    let dir = Scratch::new("run_keeps_a_directory_renamed_in_case");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(&dir, "os.rename(place('Pkg'), place('pkg'))\n");
-    let package = dir.join("app").join("Pkg");
-    fs::create_dir_all(&package).unwrap();
-    fs::write(package.join("m.txt"), "m\n").unwrap();
-    fs::write(package.join("n.txt"), "n\n").unwrap();
-
-    let stderr = run_writing_into_the_tree(&dir);
-
-    assert_eq!(
-        fs::read_to_string(package.join("m.txt")).ok().as_deref(),
-        Some("m\n"),
-        "{stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(package.join("n.txt")).ok().as_deref(),
-        Some("n\n"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("note: not deleted in the project"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("kept the staged tree"), "{stderr}");
-}
-
-/// a file whose name is as long as a name can be, renamed only in case, is left as it is: on a
-/// file system that folds case it is already in the project under its new name
-#[test]
-fn run_keeps_a_file_with_a_long_name_the_program_renamed_in_case() {
-    let dir = Scratch::new("run_keeps_a_long_name_renamed_in_case");
-    fs::create_dir_all(&*dir).unwrap();
-    let name = format!("D{}", "x".repeat(250));
-    project_writing_into_its_package(
-        &dir,
-        &format!(
-            "os.rename(place('{name}'), place('{}'))\n",
-            name.to_lowercase()
-        ),
-    );
-    fs::write(dir.join("app").join(&name), "long\n").unwrap();
-
-    let stderr = run_writing_into_the_tree(&dir);
-
-    assert_eq!(
-        fs::read_to_string(dir.join("app").join(&name))
-            .ok()
-            .as_deref(),
-        Some("long\n"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("kept the staged tree"), "{stderr}");
-}
-
-/// the file a write goes through has a short name of its own, so a file whose name is as long as
-/// a name can be is written back
-#[test]
-fn run_writes_back_a_file_with_the_longest_name_a_file_system_allows() {
-    let dir = Scratch::new("run_writes_back_a_long_name");
-    fs::create_dir_all(&*dir).unwrap();
-    let name = "a".repeat(255);
-    project_writing_into_its_package(
-        &dir,
-        &format!(
-            "with open(place('{name}'), 'w', newline='\\n') as file:\n    _ = file.write('new\\n')\n"
-        ),
-    );
-
-    let stderr = run_writing_into_the_tree(&dir);
-
-    assert_eq!(
-        fs::read_to_string(dir.join("app").join(&name))
-            .ok()
-            .as_deref(),
-        Some("new\n"),
-        "{stderr}"
-    );
-}
-
-/// a file the program moved into a `__pycache__` directory is not carried back, as nothing there
-/// is, and its project file is not deleted
-#[test]
-fn run_keeps_a_file_the_program_moved_into_pycache() {
-    let dir = Scratch::new("run_keeps_a_file_moved_into_pycache");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(
-        &dir,
-        "os.makedirs(place('__pycache__'), exist_ok=True)\n\
-         os.rename(place('notes.txt'), os.path.join(place('__pycache__'), 'notes.txt'))\n",
-    );
-
-    let stderr = run_writing_into_the_tree(&dir);
-
-    assert_eq!(
-        fs::read_to_string(dir.join("app").join("notes.txt"))
-            .ok()
-            .as_deref(),
-        Some("staged\n"),
-        "{stderr}"
-    );
-    assert!(!dir.join("app").join("__pycache__").exists(), "{stderr}");
-}
-
-/// a transpiled module has no project file of its own: what the program writes over it is not
-/// carried to the `.by` it came from, nor beside it, and is said to be lost
-#[test]
-fn run_does_not_write_back_a_change_to_a_transpiled_module() {
-    let dir = Scratch::new("run_does_not_write_back_a_transpiled_module");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(
-        &dir,
-        "with open(place('store.py'), 'w', newline='\\n') as file:\n    \
-         _ = file.write(\"VALUE = 'changed'\\n\")\n",
-    );
-
-    let (stderr, tree) = run_not_writing_back(&dir);
-
-    assert_eq!(
-        fs::read_to_string(dir.join("app").join("store.by"))
-            .ok()
-            .as_deref(),
-        Some("VALUE = 'staged'\n"),
-        "{stderr}"
-    );
-    assert!(!dir.join("app").join("store.py").exists(), "{stderr}");
-    assert!(
-        stderr.contains("not written back: the program changed app/store.py")
-            && stderr.contains("transpiled from"),
-        "{stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(tree.join("app").join("store.py"))
-            .ok()
-            .as_deref(),
-        Some("VALUE = 'changed'\n"),
-        "{stderr}"
-    );
-}
-
-/// a project file that changed while the program ran is left as it is, rather than overwritten
-/// with what the program made of the copy it was staged as
-#[test]
-fn run_leaves_a_project_file_that_changed_while_the_program_ran() {
-    let dir = Scratch::new("run_leaves_a_file_changed_meanwhile");
-    fs::create_dir_all(&*dir).unwrap();
-    // the program runs in the project, so a relative path is the project's own file
-    project_writing_into_its_package(
-        &dir,
-        "with open('app/helper.py', 'w', newline='\\n') as file:\n    \
-         _ = file.write(\"VALUE = 'project'\\n\")\n\
-         with open(place('helper.py'), 'w', newline='\\n') as file:\n    \
-         _ = file.write(\"VALUE = 'tree'\\n\")\n",
-    );
-
-    let (stderr, tree) = run_not_writing_back(&dir);
-
-    assert_eq!(
-        fs::read_to_string(dir.join("app").join("helper.py"))
-            .ok()
-            .as_deref(),
-        Some("VALUE = 'project'\n"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("changed in the project while the program ran"),
-        "{stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(tree.join("app").join("helper.py"))
-            .ok()
-            .as_deref(),
-        Some("VALUE = 'tree'\n"),
-        "{stderr}"
-    );
-}
-
-/// the root of a src-layout project's tree holds what is staged from both `src/` and the
-/// project root, so a file the program makes there has no one place in the project, and is
-/// reported rather than written to either
-#[test]
-fn run_does_not_write_back_a_file_whose_directory_came_from_two_places() {
-    let dir = Scratch::new("run_does_not_write_back_an_ambiguous_file");
-    let package = dir.join("src").join("app");
-    fs::create_dir_all(&package).unwrap();
-    fs::write(
-        dir.join("pyproject.toml"),
-        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
-    fs::write(package.join("__init__.by"), "").unwrap();
-    fs::write(
-        dir.join("main.by"),
-        "import os\nimport app\n\n\
-         with open(os.path.join(os.path.dirname(app.__path__[0]), 'made.txt'), 'w', newline='\\n') as file:\n    \
-         _ = file.write('made\\n')\n",
-    )
-    .unwrap();
-
-    let (stderr, tree) = run_not_writing_back(&dir);
-
-    assert!(!dir.join("made.txt").exists(), "{stderr}");
-    assert!(!dir.join("src").join("made.txt").exists(), "{stderr}");
-    assert!(
-        stderr.contains("not written back: made.txt")
-            && stderr.contains("staged from more than one in the project"),
-        "{stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(tree.join("made.txt")).ok().as_deref(),
-        Some("made\n"),
-        "{stderr}"
-    );
-}
-
-/// with `--in-build` the program runs in the tree, whose root it takes for the project root: what
-/// it writes there by a relative path, as a test runner writes its report and its cache, goes to
-/// the project root, a src-layout project's included, whose tree root holds what was staged from
-/// `src/` too
-#[test]
-fn run_in_build_writes_back_to_the_project_root_what_the_program_wrote_at_the_tree_root() {
-    let dir = Scratch::new("run_in_build_writes_back_to_the_root");
-    let package = dir.join("src").join("app");
-    fs::create_dir_all(&package).unwrap();
-    fs::write(
-        dir.join("pyproject.toml"),
-        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
-    fs::write(package.join("__init__.by"), "").unwrap();
-    fs::write(
-        dir.join("main.by"),
-        "import os\nimport sys\n\n\
-         with open('report.xml', 'w', newline='\\n') as file:\n    _ = file.write('<report/>\\n')\n\
-         os.makedirs(os.path.join('.pytest_cache', 'v'))\n\
-         with open(os.path.join('.pytest_cache', 'v', 'lastfailed'), 'w', newline='\\n') as file:\n    \
-         _ = file.write('{}\\n')\n\
-         sys.exit(3)\n",
-    )
-    .unwrap();
-
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "--in-build", "main"])
-        .current_dir(&*dir)
-        .output()
-        .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert_eq!(output.status.code(), Some(3), "{stderr}");
-    assert!(!stderr.contains("kept the staged tree"), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(dir.join("report.xml")).ok().as_deref(),
-        Some("<report/>\n"),
-        "{stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(dir.join(".pytest_cache").join("v").join("lastfailed"))
-            .ok()
-            .as_deref(),
-        Some("{}\n"),
-        "{stderr}"
-    );
-}
-
-/// a src-layout project whose `main.by` moves `src/app/data.txt` up to the root of its tree,
-/// where nothing tells which project directory it belongs in
-fn project_moving_a_file_out_of_reach(dir: &Path) {
-    let package = dir.join("src").join("app");
-    fs::create_dir_all(&package).unwrap();
-    fs::write(
-        dir.join("pyproject.toml"),
-        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
-    fs::write(package.join("__init__.by"), "").unwrap();
-    fs::write(package.join("data.txt"), "precious data\n").unwrap();
-    fs::write(
-        dir.join("main.by"),
-        "import os\nimport app\n\nhere = app.__path__[0]\n\
-         os.rename(os.path.join(here, 'data.txt'), os.path.join(os.path.dirname(here), 'moved.txt'))\n",
-    )
-    .unwrap();
-}
-
-/// a file the program renamed to where it cannot be written back is not deleted from the project,
-/// as nothing is, and the tree, the only place holding it under its new name, is kept and named
-#[test]
-fn run_deletes_nothing_when_a_renamed_file_cannot_be_written_back() {
-    let dir = Scratch::new("run_deletes_nothing_for_a_refused_rename");
-    project_moving_a_file_out_of_reach(&dir);
-
-    let (stderr, tree) = run_not_writing_back(&dir);
-
-    assert_eq!(
-        fs::read_to_string(dir.join("src").join("app").join("data.txt"))
-            .ok()
-            .as_deref(),
-        Some("precious data\n"),
-        "{stderr}"
-    );
-    assert!(!dir.join("moved.txt").exists(), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(tree.join("moved.txt")).ok().as_deref(),
-        Some("precious data\n"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("not deleted in the project: src"),
-        "{stderr}"
-    );
-}
-
-/// the program renamed a file onto a name the project got while it ran: the new name is not
-/// written over, the old one is not deleted, and the tree holding the rename is kept
-#[test]
-fn run_deletes_nothing_when_a_rename_lands_on_a_file_made_meanwhile() {
-    let dir = Scratch::new("run_deletes_nothing_for_an_occupied_rename");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(
-        &dir,
-        "with open(os.path.join('app', 'made.txt'), 'w', newline='\\n') as file:\n    \
-         _ = file.write('someone else\\n')\n\
-         os.rename(place('notes.txt'), place('made.txt'))\n",
-    );
-
-    let (stderr, tree) = run_not_writing_back(&dir);
-
-    let app = dir.join("app");
-    assert_eq!(
-        fs::read_to_string(app.join("notes.txt")).ok().as_deref(),
-        Some("staged\n"),
-        "{stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(app.join("made.txt")).ok().as_deref(),
-        Some("someone else\n"),
-        "{stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(tree.join("app").join("made.txt"))
-            .ok()
-            .as_deref(),
-        Some("staged\n"),
-        "{stderr}"
-    );
-}
-
-/// a directory the program replaced with a file stays a directory in the project, as nothing in
-/// the project is deleted, so the file is not written, and the tree holding it is kept
-#[test]
-fn run_keeps_the_tree_for_a_file_that_would_take_the_place_of_a_directory() {
-    let dir = Scratch::new("run_keeps_the_tree_for_a_displacing_file");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(
-        &dir,
-        "import shutil\n\n\
-         shutil.rmtree(place('sub'))\n\
-         with open(place('sub'), 'w', newline='\\n') as file:\n    \
-         _ = file.write('now a file\\n')\n",
-    );
-    let app = dir.join("app");
-    fs::create_dir_all(app.join("sub")).unwrap();
-    fs::write(app.join("sub").join("x.txt"), "x\n").unwrap();
-
-    let (stderr, tree) = run_not_writing_back(&dir);
-
-    assert_eq!(
-        fs::read_to_string(app.join("sub").join("x.txt"))
-            .ok()
-            .as_deref(),
-        Some("x\n"),
-        "{stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(tree.join("app").join("sub"))
-            .ok()
-            .as_deref(),
-        Some("now a file\n"),
-        "{stderr}"
-    );
-}
-
-/// a refusal leaves the run's exit status the program's, whatever it was
-#[test]
-fn run_exits_as_the_program_did_when_a_file_is_not_written_back() {
-    let dir = Scratch::new("run_exits_as_the_program_did_after_a_refusal");
-    fs::create_dir_all(&*dir).unwrap();
-    project_writing_into_its_package(
-        &dir,
-        "import sys\n\n\
-         with open(place('store.py'), 'w') as file:\n    \
-         _ = file.write(\"VALUE = 'changed'\\n\")\n\
-         sys.exit(3)\n",
-    );
-
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "main"])
-        .current_dir(&*dir)
-        .output()
-        .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    let _tree = kept_tree(&stderr);
-    assert_eq!(output.status.code(), Some(3), "{stderr}");
 }
 
 /// an argument with a path separator in it is a path, as no module name has one, and a path
@@ -4060,104 +3227,14 @@ fn run_gives_a_script_what_python_gives_one() {
     }
 }
 
-/// a hidden directory is never staged, so a test runner run with `--in-build` never sees the
-/// cache the project already has, and writes a new one in the tree. one holding something else is
-/// not written over the project's: the tree holding it is kept and named, and the run still exits
-/// as the program did, as a test run whose cache was refused has still passed
-#[test]
-fn run_in_build_keeps_the_tree_for_a_file_staging_left_out_of_it() {
-    let dir = Scratch::new("run_in_build_keeps_the_tree_for_an_unstaged_file");
-    let cache = dir.join(".pytest_cache").join("v").join("cache");
-    fs::create_dir_all(&cache).unwrap();
-    fs::write(
-        dir.join("pyproject.toml"),
-        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
-    fs::write(cache.join("nodeids"), "[\"a\"]\n").unwrap();
-    fs::write(
-        dir.join("main.by"),
-        "import os\n\n\
-         os.makedirs(os.path.join('.pytest_cache', 'v', 'cache'), exist_ok=True)\n\
-         with open(os.path.join('.pytest_cache', 'v', 'cache', 'nodeids'), 'w', newline='\\n') as file:\n    \
-         _ = file.write('[\"a\", \"b\"]\\n')\n",
-    )
-    .unwrap();
-
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "--in-build", "main"])
-        .current_dir(&*dir)
-        .output()
-        .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    let tree = kept_tree(&stderr);
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(cache.join("nodeids")).ok().as_deref(),
-        Some("[\"a\"]\n"),
-        "{stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(
-            tree.join(".pytest_cache")
-                .join("v")
-                .join("cache")
-                .join("nodeids")
-        )
-        .ok()
-        .as_deref(),
-        Some("[\"a\", \"b\"]\n"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("where the project already holds something else"),
-        "{stderr}"
-    );
-}
-
-/// with `--in-build` the program runs in the tree, where a path typed relative to the directory
-/// `by run` was run in names nothing, so `sys.argv[0]` is the file's path in the tree, which is
-/// the file that runs
-#[test]
-fn run_in_build_gives_a_script_its_path_in_the_tree_as_argv0() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    fs::write(
-        dir.path().join("pyproject.toml"),
-        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
-    fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
-    fs::create_dir_all(dir.path().join("tools")).unwrap();
-    fs::write(
-        dir.path().join("tools").join("show.py"),
-        "import os\nimport sys\n\nprint(sys.argv[0])\nprint(os.path.isfile(sys.argv[0]))\n",
-    )
-    .unwrap();
-    let tools = dir.path().join("tools");
-
-    // python writes its output in text mode, which ends a line with `\r\n` on windows
-    let (code, stdout, stderr) = ran(by_command().args(["run", "show.py"]), &tools);
-    assert_eq!(code, Some(0), "{stderr}");
-    assert_eq!(stdout.replace("\r\n", "\n"), "show.py\nTrue\n", "{stderr}");
-
-    let (code, stdout, stderr) = ran(by_command().args(["run", "--in-build", "show.py"]), &tools);
-    assert_eq!(code, Some(0), "{stderr}");
-    assert_eq!(
-        stdout.replace("\r\n", "\n"),
-        format!("{}\nTrue\n", Path::new("tools").join("show.py").display()),
-        "{stderr}"
-    );
-}
-
-/// `by run --in-place ARGS` in `dir`, with its run cache in `cache`, which is outside the project
+/// `by run ARGS` in `dir`, which runs the program in place, with its run cache in `cache`, which
+/// is outside the project
 fn in_place(dir: &Path, cache: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_by"));
     command
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env("XDG_CACHE_HOME", cache)
-        .args(["run", "--in-place"])
+        .arg("run")
         .current_dir(dir);
     command
 }
@@ -4871,10 +3948,10 @@ fn run_in_place_two_runs_of_one_project_at_once() {
     }
 }
 
-/// a run in place runs in the project's directories, which `--in-build` would have it run
-/// outside of: the two are refused together before anything runs
+/// `--in-build` ran a program in the staged tree, which there is none of: it is refused before
+/// anything runs, naming what a test runner given the project's files does instead
 #[test]
-fn run_in_place_refuses_in_build() {
+fn run_refuses_in_build_naming_what_replaces_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print('ran')\n").unwrap();
@@ -4886,7 +3963,43 @@ fn run_in_place_refuses_in_build() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(stdout.is_empty(), "ran the program:\n{stdout}");
-    assert!(stderr.contains("cannot be used with"), "{stderr}");
+    assert!(
+        stderr.contains("`--in-build` is no longer taken")
+            && stderr.contains("by run pytest tests/test_x.by"),
+        "{stderr}"
+    );
+}
+
+/// `--in-place` is how a program has always run, and is taken, by `by run` and `by repl`, for
+/// the clients that pass it
+#[test]
+fn run_and_repl_take_in_place_as_what_they_always_do() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("main.by"), "print(__file__)\n").unwrap();
+    let main = canonical(&dir.path().join("main.by"));
+    for flags in [&[][..], &["--in-place"][..]] {
+        let output = in_place(dir.path(), cache.path())
+            .args(flags)
+            .arg("main")
+            .output()
+            .expect("failed to spawn by");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{flags:?}: {stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            main,
+            "{flags:?}"
+        );
+    }
+    let (status, stdout, stderr) = repl_in_place_session(
+        dir.path(),
+        cache.path(),
+        "import main\nprint(main.__name__)\n",
+        &["--in-place"],
+    );
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, format!("{main}\nmain\n"), "{stderr}");
 }
 
 /// `by run --in-place --compiled ARGS` in `dir` on `python`, with its run cache in `cache`: what it
@@ -5326,15 +4439,15 @@ fn run_in_place_pytest_reports_teamcity_messages() {
     );
 }
 
-/// `--coverage` in place reports what a staged run reports: each `.by` module at its lines, the
-/// project's `.py` where it is, a `.by` module under `source` that never ran as not run, and
-/// nothing of by's own, the run cache included
+/// `--coverage` reports each `.by` module at its lines, the project's `.py` where it is, a `.by`
+/// module under `source` that never ran as not run, and nothing of by's own, the run cache
+/// included
 #[test]
 #[expect(
     clippy::print_stderr,
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
-fn run_in_place_coverage_reports_what_a_staged_run_reports() {
+fn run_in_place_coverage_leaves_out_the_run_cache() {
     let (python, importable) = coverage_interpreter();
     if !importable {
         eprintln!("skipping: {python} cannot import coverage");
@@ -5355,22 +4468,8 @@ fn run_in_place_coverage_reports_what_a_staged_run_reports() {
     )
     .unwrap();
     let project = dunce::canonicalize(dir.path()).unwrap();
-    let staged = reports.path().join("staged.lcov");
     let in_place_report = reports.path().join("in-place.lcov");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "--python", &python, "--coverage"])
-        .arg(&staged)
-        .arg("main")
-        .current_dir(dir.path())
-        .output()
-        .expect("failed to spawn by");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     let output = in_place(dir.path(), cache.path())
         .args(["--python", &python, "--coverage"])
         .arg(&in_place_report)
@@ -5382,11 +4481,6 @@ fn run_in_place_coverage_reports_what_a_staged_run_reports() {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "4");
 
     let report = fs::read_to_string(&in_place_report).expect("a report");
-    assert_eq!(
-        report,
-        fs::read_to_string(&staged).expect("a report"),
-        "the two runs report differently"
-    );
     assert_eq!(
         lcov_lines(&report, &project_file(&project, "pkg/calc.by")),
         Some(vec!["DA:1,1", "DA:2,1", "DA:3,0", "DA:4,1"]),
@@ -5414,14 +4508,14 @@ fn run_in_place_coverage_reports_what_a_staged_run_reports() {
     );
 }
 
-/// a pytest run in place measured with `--coverage` reports its test modules and their
-/// `conftest.by`, compiled as pytest compiles them, at their `.by` lines, as a staged one does
+/// a pytest run measured with `--coverage` reports its test modules and their `conftest.by`,
+/// compiled as pytest compiles them, at their `.by` lines
 #[test]
 #[expect(
     clippy::print_stderr,
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
-fn run_in_place_coverage_of_a_pytest_run_reports_what_a_staged_run_reports() {
+fn run_in_place_coverage_of_a_pytest_run_reports_test_modules_at_their_by_lines() {
     let (python, importable) = coverage_interpreter();
     if !importable {
         eprintln!("skipping: {python} cannot import coverage");
@@ -5434,23 +4528,8 @@ fn run_in_place_coverage_of_a_pytest_run_reports_what_a_staged_run_reports() {
         return;
     };
     let project = dunce::canonicalize(dir.path()).unwrap();
-    let staged = reports.path().join("staged.lcov");
     let in_place_report = reports.path().join("in-place.lcov");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "--python", &python, "--in-build", "--coverage"])
-        .arg(&staged)
-        .args(["pytest", "-p", "no:cacheprovider"])
-        .current_dir(dir.path())
-        .output()
-        .expect("failed to spawn by");
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
     let output = in_place(dir.path(), cache.path())
         .args(["--python", &python, "--coverage"])
         .arg(&in_place_report)
@@ -5465,11 +4544,6 @@ fn run_in_place_coverage_of_a_pytest_run_reports_what_a_staged_run_reports() {
     );
 
     let report = fs::read_to_string(&in_place_report).expect("a report");
-    assert_eq!(
-        report,
-        fs::read_to_string(&staged).expect("a report"),
-        "the two runs report differently"
-    );
     assert_eq!(
         lcov_lines(&report, &project_file(&project, "tests/test_calc.by")),
         Some(vec![
@@ -6486,54 +5560,6 @@ fn run_coverage_reports_a_by_module_that_never_ran() {
     );
 }
 
-/// `--in-build` runs the program in the staged tree, and the configuration still
-/// names the project's files: it is read where the project is
-#[test]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped test must say why it skipped, or it reads as a pass"
-)]
-fn run_coverage_in_build_applies_the_configuration_to_project_files() {
-    let (python, importable) = coverage_interpreter();
-    if !importable {
-        eprintln!("skipping: {python} cannot import coverage");
-        return;
-    }
-    let dir = tempfile::tempdir().expect("tempdir");
-    project_with_partly_covered_modules(dir.path());
-    fs::write(
-        dir.path().join("pyproject.toml"),
-        "[tool.coverage.run]\nsource = [\"pkg\"]\n",
-    )
-    .unwrap();
-    let project = dunce::canonicalize(dir.path()).unwrap();
-
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "--python", &python, "--in-build", "--coverage"])
-        .arg(project.join("report.lcov"))
-        .arg("main")
-        .current_dir(dir.path())
-        .output()
-        .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "by run --coverage failed:\n{stderr}"
-    );
-    let report = fs::read_to_string(project.join("report.lcov")).expect("a report");
-    assert_eq!(
-        lcov_lines(&report, &project_file(&project, "pkg/calc.by")),
-        Some(vec!["DA:1,1", "DA:2,1", "DA:3,0", "DA:4,1"]),
-        "{report}"
-    );
-    assert_eq!(
-        lcov_lines(&report, &project_file(&project, "pkg/plain.py")),
-        Some(vec!["DA:1,1", "DA:2,1", "DA:5,1", "DA:6,0"]),
-        "{report}"
-    );
-}
-
 /// a hand-written `.py` runs as its project file, so a traceback through it
 /// names that file rather than a copy in a directory gone once the run ends
 #[test]
@@ -6636,8 +5662,7 @@ fn run_coverage_measures_threads_and_exit_handlers() {
     }
 }
 
-/// a test runner compiles a test module itself, rewriting its assertions, so
-/// its code objects are the staged `.py`'s rather than the `.by`'s — and the
+/// a test runner compiles a test module itself, rewriting its assertions, and the
 /// report still names the `.by` and its lines
 #[test]
 #[expect(
@@ -6665,7 +5690,7 @@ fn run_coverage_maps_a_module_a_test_runner_compiled() {
     let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
-        .args(["--python", &python, "--in-build", "--coverage"])
+        .args(["--python", &python, "--coverage"])
         .arg(&report)
         .args(["pytest", "-q", "-p", "no:cacheprovider"])
         .current_dir(dir.path())
@@ -7025,9 +6050,8 @@ fn run_profile_leaves_out_by_s_own_machinery() {
     }
 }
 
-/// a test runner compiles a test module itself, so the module's own top level runs
-/// as the staged `.py`, at the generated python's lines, and is still named by the
-/// `.by`
+/// a test runner compiles a test module itself, and the module's own top level is
+/// still named by the `.by`
 #[test]
 fn run_profile_maps_a_module_a_test_runner_compiled() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -7040,7 +6064,7 @@ fn run_profile_maps_a_module_a_test_runner_compiled() {
     let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("run")
-        .args(["--python", &python, "--in-build", "--profile"])
+        .args(["--python", &python, "--profile"])
         .arg(&snapshot)
         .args(["pytest", "-q", "-p", "no:cacheprovider"])
         .current_dir(dir.path())
@@ -7068,8 +6092,8 @@ fn run_profile_maps_a_module_a_test_runner_compiled() {
     assert!(
         !functions
             .iter()
-            .any(|function| function.file.ends_with("test_calc.py")),
-        "the staged test module is named: {functions:#?}"
+            .any(|function| function.name == "test_sum" && function.file != test_module),
+        "the test module's transpile is named: {functions:#?}"
     );
     // pytest's plugin is pytest's to call, and is folded into what called it
     assert_eq!(by_s_own(&functions).len(), 0, "{:#?}", by_s_own(&functions));
@@ -7369,56 +6393,6 @@ fn repl_starts_in_a_module() {
     );
 }
 
-/// what a session writes into the tree it was staged into is carried back to the project when
-/// it ends, as it is for `by run`
-#[test]
-fn repl_writes_back_what_the_session_wrote_into_its_tree() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    project_with_a_module(dir.path());
-    let (status, _, stderr) = repl_session(
-        dir.path(),
-        "import os\n\
-         import pkg\n\
-         with open(os.path.join(pkg.__path__[0], 'made.txt'), 'w', newline='\\n') as file:\n    \
-         _ = file.write('made\\n')\n\n",
-        &[],
-    );
-    assert_eq!(status, Some(0), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(dir.path().join("pkg").join("made.txt"))
-            .ok()
-            .as_deref(),
-        Some("made\n"),
-        "{stderr}"
-    );
-}
-
-/// what a session wrote that is not carried back keeps the tree it was staged into, and the
-/// session still exits as its interpreter did
-#[test]
-fn repl_keeps_the_tree_and_its_exit_status_when_a_file_is_not_written_back() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    project_with_a_module(dir.path());
-    let (status, _, stderr) = repl_session(
-        dir.path(),
-        "import os\n\
-         import pkg\n\
-         with open(os.path.join(pkg.__path__[0], 'calc.py'), 'w', newline='\\n') as file:\n    \
-         _ = file.write('mine\\n')\n\n",
-        &[],
-    );
-    let tree = kept_tree(&stderr);
-    assert_eq!(status, Some(0), "{stderr}");
-    assert!(!dir.path().join("pkg").join("calc.py").exists(), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(tree.join("pkg").join("calc.py"))
-            .ok()
-            .as_deref(),
-        Some("mine\n"),
-        "{stderr}"
-    );
-}
-
 /// `--module` takes the path of a file, as `by run` does, and starts in it as `python -i` starts
 /// in a script: as `__main__` in no package, with its own directory at the head of `sys.path`,
 /// `sys.argv[0]` the path as it was typed and `__file__` that path made absolute
@@ -7460,8 +6434,8 @@ fn repl_does_not_start_in_a_module_the_project_does_not_have() {
     );
 }
 
-/// what a `by repl --in-place` session in `dir`, with its run cache in `cache`, printed, and how it
-/// ended, as [`repl_session`] says
+/// what a `by repl` session in `dir`, with its run cache in `cache`, printed, and how it ended, as
+/// [`repl_session`] says
 fn repl_in_place_session(
     dir: &Path,
     cache: &Path,
@@ -7470,7 +6444,7 @@ fn repl_in_place_session(
 ) -> (Option<i32>, String, String) {
     let mut command = by_command();
     command.env("XDG_CACHE_HOME", cache);
-    repl_session_of(command, dir, input, &[&["--in-place"], extra].concat())
+    repl_session_of(command, dir, input, extra)
 }
 
 /// a session run in place imports the project's modules where they are: a module's `__file__` is
@@ -7865,13 +6839,13 @@ fn pytest_project(dir: &Path) -> Option<String> {
     Some(python)
 }
 
-/// `by run --in-build pytest` in `dir`, with `env` set, answering its standard output
+/// `by run pytest` in `dir`, with `env` set, answering its standard output
 fn run_pytest(dir: &Path, python: &str, env: &[(&str, &str)]) -> String {
     let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .envs(env.iter().copied())
         .arg("run")
-        .args(["--python", python, "--in-build"])
+        .args(["--python", python])
         .args(["pytest", "-p", "no:cacheprovider"])
         .current_dir(dir)
         .output()
@@ -7879,11 +6853,10 @@ fn run_pytest(dir: &Path, python: &str, env: &[(&str, &str)]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// pytest compiles a test module itself, to rewrite its assertions, so a failure
-/// in a test was reported from the staged `.py`, at a line of the generated python
-/// and quoting it. the plugin `by run` puts in the tree moves the module's functions
-/// to the `.by`, so a failure — in a test, or in a fixture of a `conftest.by` — is
-/// reported at the `.by` line that failed, quoting the `.by`
+/// pytest compiles a test module itself, to rewrite its assertions, and the runner
+/// compiles it as pytest does at the `.by`'s lines, so a failure — in a test, or in a
+/// fixture of a `conftest.by` — is reported at the `.by` line that failed, quoting the
+/// `.by`
 #[test]
 fn run_pytest_reports_a_failure_at_the_by_line() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -7905,8 +6878,8 @@ fn run_pytest_reports_a_failure_at_the_by_line() {
         )) && stdout.contains(">       assert value == 1"),
         "the fixture's failure is not reported at its `.by` line:\n{stdout}"
     );
-    // a node id still names the staged `.py`, as `tests/test_calc.py::test_sum`; a
-    // location names a line, as `tests/test_calc.py:129`
+    // a node id names no line, as `tests/test_calc.by::test_sum`; a location names one, as
+    // `tests/test_calc.by:6`
     assert!(
         !stdout
             .match_indices(".py:")
@@ -7931,7 +6904,7 @@ fn run_pytest_runs_none_of_a_test_module_s_code_to_reline_it() {
     .unwrap();
     let stdout = run_pytest(dir.path(), &python, &[]);
     let module = Path::new("tests")
-        .join("test_proxy.py")
+        .join("test_proxy.by")
         .display()
         .to_string();
     assert!(
@@ -7940,65 +6913,11 @@ fn run_pytest_runs_none_of_a_test_module_s_code_to_reline_it() {
     );
 }
 
-/// a test module's top level runs as pytest compiled it, at the lines of the
-/// generated python, before the plugin sees the module. an error it raises, or an
-/// import of it fails with, is reported as `by run` reports one in a program, as
-/// python prints it with each frame at its `.by` line and quoting the `.by`
-#[test]
-fn run_pytest_reports_an_error_importing_a_test_module_at_the_by_line() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let Some(python) = pytest_project(dir.path()) else {
-        return;
-    };
-    fs::write(
-        dir.path().join("tests/test_broken.by"),
-        "from pkg.calc import add\n\nlet total = add(1, 2)\nraise RuntimeError(f\"broken at {total}\")\n\n\ndef test_never():\n    pass\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("tests/test_missing.by"),
-        "import importlib\n\nlet name = \"missing_module\"\nlet _ = importlib.import_module(name)\n\n\ndef test_never():\n    pass\n",
-    )
-    .unwrap();
-    let project = dunce::canonicalize(dir.path()).unwrap();
-
-    let stdout = run_pytest(dir.path(), &python, &[]);
-    for (file, line, quoted, error) in [
-        (
-            "test_broken.by",
-            4,
-            "raise RuntimeError(f\"broken at {total}\")",
-            "RuntimeError: broken at 3",
-        ),
-        (
-            "test_missing.by",
-            4,
-            "let _ = importlib.import_module(name)",
-            "ModuleNotFoundError: No module named",
-        ),
-    ] {
-        let at = format!(
-            "  File \"{}\", line {line}, in <module>\n    {quoted}\n",
-            project.join("tests").join(file).display()
-        );
-        assert!(
-            stdout.contains(&at),
-            "{file}'s error is not reported at its `.by` line:\n{stdout}"
-        );
-        // the summary's line names the error, as it does for one pytest reports
-        assert!(
-            stdout.contains(&format!(" - {error}")),
-            "{file}'s error is not summarised:\n{stdout}"
-        );
-    }
-}
-
 /// pytest compiles a test module, and a `conftest`, itself, to rewrite its assertions.
-/// what ran as the module was imported — its top level, a class body, a comprehension
-/// or a lambda there — ran as pytest compiled it, named the staged `.py` and at the
-/// lines of the generated python, so a debugger never stopped at a breakpoint on any
-/// of those lines of the `.by`. the runner compiles such a module as pytest does, and
-/// every line of it runs as the `.by` it was transpiled from, at that line
+/// the runner compiles such a module as pytest does, and every line of it — its top
+/// level, a class body, a comprehension or a lambda there, as much as a function — runs
+/// as the `.by` it was transpiled from, at that line, where a debugger stops at a
+/// breakpoint
 #[test]
 fn run_pytest_runs_all_of_a_test_module_at_its_by_lines() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -8037,82 +6956,6 @@ fn run_pytest_runs_all_of_a_test_module_at_its_by_lines() {
     .map(|(name, file, line)| format!("{name} {}:{line}", file.display()))
     .join("\n");
     assert_eq!(recorded.trim_end(), expected, "{stdout}");
-}
-
-/// with `BY_TEST_REPORTER=teamcity` the run is reported as the `TeamCity` service
-/// messages an IDE's test runner reads: suites named by the `.by` files and the
-/// classes in them, each test with its node id and its line in the `.by`, a failing
-/// `==` with what each side was and the failure's traceback at the `.by` line, and
-/// a fixture's failure as the test's error at setup
-#[test]
-fn run_pytest_reports_teamcity_messages() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let Some(python) = pytest_project(dir.path()) else {
-        return;
-    };
-    let project = dunce::canonicalize(dir.path()).unwrap();
-    let test_file = project.join("tests").join("test_calc.by");
-    let url = format!("file://{}", test_file.display());
-
-    let stdout = run_pytest(
-        dir.path(),
-        &python,
-        &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
-    );
-    let messages: Vec<&str> = stdout
-        .match_indices("##teamcity[")
-        .map(|(at, _)| {
-            let message = &stdout[at..];
-            &message[..message.find("]\n").map_or(message.len(), |end| end + 1)]
-        })
-        .collect();
-    let named = |kind: &str, name: &str| {
-        messages
-            .iter()
-            .copied()
-            .find(|message| message.starts_with(&format!("##teamcity[{kind} name='{name}'")))
-            .unwrap_or_else(|| panic!("no {kind} for {name}:\n{stdout}"))
-    };
-
-    assert_eq!(messages.first(), Some(&"##teamcity[enteredTheMatrix]"));
-    assert_eq!(
-        named("testSuiteStarted", "tests/test_calc.by"),
-        format!("##teamcity[testSuiteStarted name='tests/test_calc.by' locationHint='{url}']")
-    );
-    assert_eq!(
-        named("testStarted", "test_sum"),
-        format!(
-            "##teamcity[testStarted name='test_sum' locationHint='{url}:4' metainfo='tests/test_calc.py::test_sum' captureStandardOutput='false']"
-        )
-    );
-    let failed = named("testFailed", "test_sum");
-    assert!(
-        failed
-            .starts_with("##teamcity[testFailed name='test_sum' message='assert 3 == 4' details='")
-            && failed.contains(">       assert total == 4|n")
-            && failed.contains("tests/test_calc.by:6: AssertionError'")
-            && failed.ends_with(" type='comparisonFailure' expected='4' actual='3']"),
-        "{failed}"
-    );
-    assert_eq!(
-        named("testSuiteStarted", "TestGroup"),
-        format!("##teamcity[testSuiteStarted name='TestGroup' locationHint='{url}:9']")
-    );
-    let errored = named("testFailed", "test_fixture");
-    assert!(
-        errored.starts_with(
-            "##teamcity[testFailed name='test_fixture' message='error at setup: assert 0 == 1' details='"
-        ) && errored.contains("conftest.by:7: AssertionError")
-            && errored.ends_with(" type='comparisonFailure' expected='1' actual='0']"),
-        "{errored}"
-    );
-    assert!(
-        messages.ends_with(&[
-            "##teamcity[testSuiteFinished name='TestGroup']",
-            "##teamcity[testSuiteFinished name='tests/test_calc.by']",
-        ]),
-        "{stdout}"
-    );
 }
 
 /// `multiprocessing`'s spawn start method — the default on macos and windows —
@@ -10648,15 +9491,17 @@ fn run_sourcemap_digests_match_the_files_they_describe() {
     // line from it is trusting that both are still the ones it was built from.
     // `DIGESTS` is what makes that checkable, so it has to be over the bytes
     // actually read and written — the debuggee recomputes both from disk here,
-    // then edits its own source to prove the digest discriminates at all
+    // then edits its own source to prove the digest discriminates at all. it edits its
+    // transpile too, so its run cache is one of its own
     let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
 import hashlib
 import importlib
 
-# imported dynamically: it is generated into the build dir, so there is nothing
+# imported dynamically: it is generated into the run directory, so there is nothing
 # for the checker to resolve at the time this file is checked
 sourcemap = importlib.import_module('_by_sourcemap')
 
@@ -10683,22 +9528,13 @@ print('verified', checked)
     )
     .unwrap();
 
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "main"])
-        .current_dir(dir.path())
+    let output = in_place(dir.path(), cache.path())
+        .arg("main")
         .output()
         .expect("failed to spawn by");
 
-    // the program's edit of its transpiled module is not carried back to `main.by`, which keeps
-    // the tree holding it
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let _tree = kept_tree(&stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert!(
-        stderr.contains("not written back: the program changed main.py"),
-        "{stderr}"
-    );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         "verified 1",
@@ -10754,77 +9590,12 @@ boom()
         "no frame may claim a line in a .by the map no longer describes:\n{stderr}"
     );
     assert!(
-        stderr.contains("main.py\", line"),
+        stderr.contains(".py\", line"),
         "frames should fall back to the generated python:\n{stderr}"
     );
     assert!(
         stderr.contains("ValueError"),
         "exception type should be preserved:\n{stderr}"
-    );
-}
-
-/// `importlib.reload` runs the module's staged python again, which was transpiled from the
-/// `.by` as it was when the run started. once that `.by` is saved over, the code the reload
-/// compiles is not named after it: a traceback the program formats itself would quote the new
-/// `.by` at the lines of the old one. it names the python that runs, at its own lines
-#[test]
-fn run_does_not_name_a_reloaded_module_after_a_by_saved_over_since() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    fs::write(
-        dir.path().join("lib.by"),
-        "def boom() -> None:\n    raise ValueError('boom')\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("main.by"),
-        "\
-import importlib
-import traceback
-
-import lib
-
-
-def last_frame() -> str:
-    try:
-        lib.boom()
-    except ValueError:
-        return '|'.join(line.strip() for line in traceback.format_exc().splitlines()[-3:-1])
-    return 'no error'
-
-
-print(last_frame())
-with open(lib.__file__, 'w') as handle:
-    _ = handle.write('# a line added above\\ndef boom() -> None:\\n    raise ValueError(\\'boom\\')\\n')
-_ = importlib.reload(lib)
-print(last_frame())
-",
-    )
-    .unwrap();
-
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "main"])
-        .current_dir(dir.path())
-        .output()
-        .expect("failed to spawn by");
-
-    // python writes its output in text mode, which ends a line with `\r\n` on windows
-    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "by run failed:\n{stderr}");
-    let frames: Vec<&str> = stdout.lines().collect();
-    assert_eq!(frames.len(), 2, "{stdout}");
-    assert!(
-        frames[0].contains("lib.by\", line 2, in boom|raise ValueError('boom')"),
-        "{stdout}"
-    );
-    assert!(
-        frames[1].contains("lib.py\", line") && frames[1].ends_with("|raise ValueError('boom')"),
-        "the reloaded code is not at a line of its own:\n{stdout}"
-    );
-    assert!(
-        stderr.contains("lib.by no longer matches what it was transpiled from"),
-        "{stderr}"
     );
 }
 
@@ -15106,11 +13877,15 @@ fn run_starts_the_program_through_a_launcher_with_the_interpreter_it_discovered(
             .is_some_and(|runner| runner.ends_with("_by_runner.py")),
         "then the runner:\n{seen}"
     );
-    assert_eq!(
-        arguments.get(2..),
-        Some(&["main", "extra"][..]),
-        "then the program:\n{seen}"
+    let program = arguments.get(2..).unwrap_or_default();
+    let (search_path, program) = program.split_at(program.len().saturating_sub(2));
+    assert!(
+        search_path
+            .chunks(2)
+            .all(|pair| pair.len() == 2 && pair[0] == "--path"),
+        "then the project's directories the program runs out of:\n{seen}"
     );
+    assert_eq!(program, ["main", "extra"], "then the program:\n{seen}");
 }
 
 #[test]
@@ -15336,9 +14111,9 @@ fn run_refuses_a_configured_environment_that_is_not_one() {
     );
 }
 
-/// the shim `by run` puts in the tree it executes is written through the same
-/// staging as everything else, so a project file of that name is a reported
-/// collision rather than a silent overwrite
+/// the runner finds its own modules by name ahead of anything on `sys.path`, so a module of the
+/// project with one of their names could never be imported: it is refused as the same module,
+/// rather than run as one by's own stands in for
 #[test]
 fn run_refuses_a_project_file_that_collides_with_its_shim() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -16741,8 +15516,8 @@ fn check_follows_the_build_to_another_directory_and_keeps_a_package_called_build
 }
 
 /// what a launcher given `by run`'s runner finds beside it, in a project of `files`: the
-/// `_by_sourcemap.py` of the tree the runner is in, the runner's path as the launcher was handed
-/// it, and every python file in the tree
+/// `_by_sourcemap.py` of the run directory the runner is in, the runner's path as the launcher was
+/// handed it, and every python file in the run directory
 #[cfg(unix)]
 fn run_through_a_launcher_reading_the_map(files: &[(&str, &str)]) -> (String, String, String) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -16811,9 +15586,10 @@ fn run_declares_its_runner_as_the_launcher() {
     );
 }
 
-/// the map lists every file of by's own python in the tree — the runner, its plugins, the
-/// runtime's helpers — so a debugger stepping through only the program's code leaves them out
-/// as it leaves out the standard library, without knowing their names
+/// the map lists every file of by's own python in the run directory — the runner, its plugins,
+/// the runtime's helpers, the bootstrap of a python the program starts — so a debugger stepping
+/// through only the program's code leaves them out as it leaves out the standard library, without
+/// knowing their names
 #[cfg(unix)]
 #[test]
 fn run_declares_by_s_own_python_in_the_tree() {
@@ -16824,7 +15600,7 @@ fn run_declares_by_s_own_python_in_the_tree() {
     ]);
     let root = Path::new(&runner)
         .parent()
-        .expect("the runner is in the tree");
+        .expect("the runner is in the run directory");
     let listed: Vec<&str> = map
         .lines()
         .skip_while(|line| *line != "BY_CODE = [")
@@ -16845,6 +15621,8 @@ fn run_declares_by_s_own_python_in_the_tree() {
         "_by_runner.py",
         "_by_runtime.py",
         "_by_sourcemap.py",
+        "boot/_by_boot.py",
+        "boot/sitecustomize.py",
     ]
     .iter()
     .map(|file| root.join(file).display().to_string())
@@ -16853,14 +15631,22 @@ fn run_declares_by_s_own_python_in_the_tree() {
     for file in &listed {
         assert!(
             tree.lines().any(|line| line == *file),
-            "{file} is a file of the tree:\n{tree}"
+            "{file} is a file of the run directory:\n{tree}"
         );
     }
-    for program in ["main.py", "pkg/util.py", "pkg/__init__.py"] {
-        let program = root.join(program).display().to_string();
+    // the transpile of each of the program's modules, which the map names, is the program's
+    let transpiles: Vec<&str> = map
+        .lines()
+        .skip_while(|line| *line != "SOURCEMAP = {")
+        .skip(1)
+        .take_while(|line| *line != "}")
+        .filter_map(|line| line.trim().strip_prefix('"')?.split('"').next())
+        .collect();
+    assert_eq!(transpiles.len(), 2, "{map}");
+    for transpile in transpiles {
         assert!(
-            tree.lines().any(|line| line == program) && !listed.contains(&program.as_str()),
-            "{program} is the program's:\n{map}"
+            Path::new(transpile).is_file() && !listed.contains(&transpile),
+            "{transpile} is the program's:\n{map}"
         );
     }
 }
@@ -16969,9 +15755,9 @@ fn the_server_describes_by_s_own_command_line() {
 
 /// the editor's lens for `manage.py makemigrations app` in a project whose model is a `.by`
 /// module runs it through `by run`: python alone imports no `.by` module, so the command would
-/// run without the model. what the command wrote into the staged tree lands in the project, and
-/// the outcome the editor shows is the command's own last line rather than `by run`'s report of
-/// what it wrote back, which is logged. the last line is the last one written, of either stream:
+/// run without the model. what the command writes lands in the project, where it runs, and the
+/// outcome the editor shows is the command's own last line. the last line is the last one
+/// written, of either stream:
 /// the stand-in's `test` writes a line on stdout and then its last on stderr, and the one on
 /// stderr is shown. (django's own test runner writes `Destroying test database for alias
 /// 'default'...` after its summary for a `TestCase`, so that is the line shown for one.) the
@@ -17157,12 +15943,6 @@ elif sys.argv[1:] == ['test', 'app']:
                 ))
             ),
         ],
-        "{logged:#?}"
-    );
-    assert!(
-        logged
-            .iter()
-            .any(|line| line == "note: wrote back app/migrations/0001_initial.py"),
         "{logged:#?}"
     );
     assert!(
@@ -17378,7 +16158,7 @@ import os
 
 def unpacked():
     runner = importlib.import_module(\"_by_runner\")
-    return sorted(os.path.basename(key) for key in runner._LINE_TABLES)
+    return sorted(os.path.basename(runner.SOURCEMAP[key][0]) for key in runner._LINE_TABLES)
 
 def locate():
     print(unpacked())
@@ -17408,7 +16188,7 @@ def locate():
     );
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
-        ["['main.py']", "['main.py', 'shapes.py']", "6"],
+        ["['main.by']", "['main.by', 'shapes.by']", "6"],
         "{stdout}"
     );
 }

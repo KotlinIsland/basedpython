@@ -690,13 +690,14 @@ impl ResolvedClientCapabilities {
 /// ```json
 /// { "repl": { "events": true, "inPlace": true, "module": true, "sessionFile": true }, "run": { ... } }
 /// ```
+///
+/// `inPlace` is how both commands always run a program, and stays named for the editors that
+/// pass `--in-place` to a `by` that names it, and fall back to an older way of running otherwise
 pub const COMMAND_LINE_FLAGS: [(&str, &[&str]); 2] = [
     ("repl", &["events", "inPlace", "module", "sessionFile"]),
     (
         "run",
-        &[
-            "coverage", "inBuild", "inPlace", "launcher", "notes", "profile",
-        ],
+        &["coverage", "inPlace", "launcher", "notes", "profile"],
     ),
 ];
 

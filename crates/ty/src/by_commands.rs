@@ -47,7 +47,6 @@ use by_stage::sourcemap::{
 };
 use by_stage::staging::{Staging, transpiled_destination};
 use by_stage::verbatim::stage_verbatim;
-use by_stage::write_back::{Inventory, Mirror};
 
 /// The transpile config for a command whose `--min-version` is optional.
 ///
@@ -168,10 +167,8 @@ impl LoweringArgs {
 pub(crate) struct RunFlags<'a> {
     /// Compile every imported module to a native extension first.
     pub(crate) compiled: bool,
-    /// Run the program in the tree the run staged rather than where it was typed.
+    /// `--in-build`, which is refused: there is no staged tree to run the program in
     pub(crate) in_build: bool,
-    /// Run the program against the project's own directories rather than a staged tree.
-    pub(crate) in_place: bool,
     /// `--python`: the interpreter, or the environment holding it.
     pub(crate) python: Option<&'a Path>,
     /// `--launcher`: a program to start the interpreter through.
@@ -183,29 +180,6 @@ pub(crate) struct RunFlags<'a> {
     /// `--notes`: where to write what `by run` says once the program has ended, rather than
     /// on stderr
     pub(crate) notes: Option<&'a Path>,
-}
-
-/// what `by run` and `by repl` both start from: the project checked, transpiled and staged
-/// into a temporary tree, and the interpreter that runs out of it
-pub(crate) struct StagedRun {
-    /// where the command was invoked, which is where the program runs
-    pub(crate) cwd: PathBuf,
-    project: ResolvedProject,
-    pub(crate) interpreter: Interpreter,
-    /// what the project was transpiled for: the interpreter's version unless told otherwise
-    pub(crate) config: Config,
-    /// the staged tree, deleted when this is dropped
-    pub(crate) tree: tempfile::TempDir,
-    /// the project file behind each copy in the tree
-    carried: BTreeMap<PathBuf, PathBuf>,
-    /// where the tree's files and directories came from in the project, for what the program
-    /// writes there to be carried back
-    pub(crate) mirror: Mirror,
-    traceback_entries: Vec<TracebackEntry>,
-    /// the means to build the project's db again, unfrozen
-    pub(crate) rebuilder: Rebuilder,
-    /// what runs as `__main__`: the module or file `by run` runs, or the one a session starts in
-    pub(crate) entry: Option<Entry>,
 }
 
 /// what a staged tree is for
@@ -359,113 +333,6 @@ fn prepare_run(
     }))
 }
 
-/// check, transpile and stage the project around the working directory for `target`, on the
-/// interpreter `python_flag` names or discovery finds. `Err` is the exit status of a project
-/// that cannot run: one that does not check, having said why
-pub(crate) fn stage_run(
-    min_version: Option<&str>,
-    lowering: &LoweringArgs,
-    python_flag: Option<&Path>,
-    compiled: bool,
-    run_target: RunTarget<'_>,
-) -> anyhow::Result<Result<StagedRun, ExitStatus>> {
-    let tmp = tempfile::TempDir::new().context("failed to create temp directory")?;
-    let PreparedRun {
-        cwd,
-        project,
-        interpreter,
-        config,
-        db,
-        handles,
-        rebuilder,
-        root,
-        roots,
-        entry,
-        given_stamps: _,
-    } = match prepare_run(min_version, lowering, python_flag, run_target, tmp.path())? {
-        Ok(prepared) => prepared,
-        Err(status) => return Ok(Err(status)),
-    };
-
-    // each generated `.py` paired with its source `.by` and the line table that
-    // lifts generated line numbers back to `.by` lines (for traceback rewriting)
-    let mut traceback_entries: Vec<TracebackEntry> = Vec::new();
-    let mut staging = Staging::new(tmp.path());
-    // the tree is run and thrown away, so the runtime's helpers run from a copy of their own
-    // at its root rather than pasted into a module in no package
-    let mut layout = RuntimeLayout::unshipped();
-    let mut requirements = by_transforms::RuntimeRequirements::default();
-    let status = render_check_and_transpile(
-        &db,
-        &handles,
-        OutputFormat::Full,
-        &mut Emit {
-            config: &config,
-            gate: CheckGate::AllErrors,
-            rebuilder: &rebuilder,
-            requirements: &mut requirements,
-            runtime: Some(&mut layout),
-            roots: &roots,
-            root: &root,
-        },
-        |emitted| {
-            let relative = transpiled_destination(&roots, &root, emitted.by_path);
-            traceback_entries.push(stage_module(&mut staging, &relative, emitted)?);
-            Ok(())
-        },
-    )?;
-    if !matches!(status, ExitStatus::Success) {
-        return Ok(Err(status));
-    }
-    // a program is its data as much as its modules: a `.py` module it imports, a
-    // json file it opens, a template it renders. running out of a directory
-    // holding only the transpiled half fails on the first of them
-    stage_verbatim(&db, &root, &roots, &mut staging)?;
-    stage_package_initializers(&db, &mut staging)?;
-    stage_runtime(&mut staging, &layout, &requirements)?;
-    stage_by_typed_markers(&db, &mut staging, &roots, &root)?;
-    write_traceback_runtime(&mut staging, &traceback_entries, &layout)?;
-    // what this build *was*, written into the build itself. a tree that is going
-    // to be staged again one file at a time — which is what a debugger's reload
-    // does — has to be able to say which transpiler and which configuration wrote
-    // it: `run` takes its target version from the interpreter it probed while
-    // `build` takes it from the project, so a later re-stage that re-derived the
-    // configuration would emit different code in exactly the case that matters
-    stage_build_record(
-        &mut staging,
-        &BuildRecord::new(&root, &roots, entry.as_ref(), compiled, &layout, &config)?,
-    )?;
-    // the project file behind each copy in the tree, for the runner to run it as
-    // and a coverage report to name: the copy is deleted with the tree when the
-    // run ends
-    let carried: BTreeMap<PathBuf, PathBuf> = staging
-        .entries()
-        .filter_map(|(staged, source)| {
-            let source = source.filter(|source| source.extension() != Some(OsStr::new("by")))?;
-            Some((staged.to_path_buf(), source.to_path_buf()))
-        })
-        .collect();
-    staging.write(
-        Path::new(BY_PROJECT_FILENAME),
-        None,
-        &project_module(&root, &carried, None)?,
-    )?;
-    let mirror = Mirror::of(&staging, &roots, &root);
-    staging.finish(&db, &root)?;
-    Ok(Ok(StagedRun {
-        cwd,
-        project,
-        interpreter,
-        config,
-        tree: tmp,
-        carried,
-        mirror,
-        traceback_entries,
-        rebuilder,
-        entry,
-    }))
-}
-
 /// what `by run --in-place` and `by repl --in-place` both start from: the project checked and
 /// transpiled into the run cache, and what runs as `__main__`
 pub(crate) struct InPlaceRun {
@@ -543,7 +410,17 @@ pub(crate) fn stage_in_place(
     if !matches!(status, ExitStatus::Success) {
         return Ok(Err(status));
     }
-    by_stage::staging::lay_out_modules(&db, &root, &roots)?;
+    // the runner finds these by name, whatever `sys.path` holds, so a module of the project that
+    // is one of them could never be imported
+    by_stage::staging::lay_out_modules(
+        &db,
+        &root,
+        &roots,
+        OWN_MODULE_FILES
+            .iter()
+            .map(PathBuf::from)
+            .chain(layout.files()),
+    )?;
     // a session that starts in no module of the project has the module tree at the head of
     // `sys.path`, as a module run has
     let search_path = match &entry {
@@ -800,6 +677,8 @@ fn compile_in_place(
     Ok(compiled)
 }
 
+/// `by run`: run the program against the project's own directories, its `.by` modules imported
+/// from their transpiles in the run cache
 #[allow(clippy::exit, clippy::print_stderr)]
 pub(crate) fn cmd_run(
     module: Option<&str>,
@@ -808,214 +687,24 @@ pub(crate) fn cmd_run(
     lowering: &LoweringArgs,
     flags: RunFlags<'_>,
 ) -> anyhow::Result<ExitStatus> {
-    if flags.in_place {
-        return cmd_run_in_place(module, args, min_version, lowering, flags);
-    }
     let RunFlags {
         compiled,
         in_build,
-        in_place: _,
         python: python_flag,
         launcher,
         coverage,
         profile,
         notes: notes_file,
     } = flags;
-    let notes_file = fresh_notes_file(notes_file)?;
-    // from before the program is staged, so that `by` can be stopped while it stages, and the
-    // program once it runs; see `by_signals`
-    let signals = Forwarding::install().context("could not handle the signals that end a run")?;
-    let staged = match stage_run(
-        min_version,
-        lowering,
-        python_flag,
-        compiled,
-        RunTarget::Module(module),
-    )? {
-        Ok(staged) => staged,
-        Err(status) => return Ok(status),
-    };
-    let StagedRun {
-        cwd,
-        project,
-        interpreter,
-        config,
-        tree: tmp,
-        carried,
-        mirror,
-        traceback_entries,
-        rebuilder: _,
-        entry,
-    } = staged;
-    let python = interpreter.path.clone();
-    let run_as_main = entry.context("a program is staged for what it runs")?;
-
-    if compiled {
-        // the extension lands beside the generated `.py`, and python's finder
-        // prefers an extension to source — so an `import` picks the compiled
-        // module up with no path juggling. a declined function still runs, from
-        // the source embedded in the extension, which is why this is a speed
-        // switch and not a behaviour switch.
-        //
-        // the entry module or script is the exception, and it has to be: running
-        // something as `__main__` takes a code object, and an extension has none.
-        // so the entry stays interpreted and everything it imports is native
-        let options = running_compile_options(&project, config);
-        // no added context: every way `probe` fails already names the interpreter and says
-        // what about it was refused, and a blanket "could not read its build configuration"
-        // on top of them told a user to go and install headers when the real answer was that
-        // their python was too old
-        let toolchain = by_build::Toolchain::probe(&python)?;
-        let mut built = 0usize;
-        for entry in &traceback_entries {
-            // the generated tree *is* the module tree, so the dotted name is the
-            // path within it — and it has to be dotted, because a class's
-            // `__module__` is read off the front of its type's `tp_name`. a file
-            // the tree gives no name to is left interpreted rather than compiled
-            // under a guessed one
-            let relative = entry
-                .py_path
-                .strip_prefix(tmp.path())
-                .unwrap_or(&entry.py_path);
-            let Some(name) = dotted_module_name(relative) else {
-                continue;
-            };
-            let is_entry = match &run_as_main {
-                Entry::Module(module) => name.dotted() == *module,
-                Entry::Script(script) => relative == script.staged,
-            };
-            if is_entry {
-                continue;
-            }
-            // the root of the generated tree, not the directory the `.py` landed
-            // in: the build lays the extension out at its module's own place, and
-            // handing it the leaf directory would nest the tree inside itself
-            by_build::build_lowered(
-                lowered_for_running(entry, name, &options, &toolchain),
-                &entry.by_source,
-                &toolchain,
-                tmp.path(),
-                &options,
-            )
-            .with_context(|| format!("could not compile {}", entry.by_path.display()))?;
-            built += 1;
-        }
-        if built == 0 {
-            nothing_to_compile(&run_as_main);
-        }
+    if in_build {
+        eprintln!(
+            "by: `--in-build` is no longer taken: there is no staged tree to run in, since `by run` \
+             runs every program against the project's own directories. a test runner given the \
+             project's files finds its `.by` test modules there, as `by run pytest \
+             tests/test_x.by` collects them"
+        );
+        return Ok(ExitStatus::Error);
     }
-
-    // the program runs where the user invoked it, the way `python -m` does: a
-    // relative path on its command line, and anything it reads or writes beside
-    // the project, resolve against the directory they were written for. python
-    // puts the runner's own directory — the generated tree — at the head of
-    // `sys.path`, so the module is still found there. a file run by its path
-    // has the runner put the tree's copy of its own directory there instead, as
-    // python does for a script.
-    let mut command = interpreter_command(&python, launcher);
-    // `--in-build` runs it in that tree instead, for the programs whose
-    // arguments are the project's own files: the project is python only there,
-    // so `pytest tests/test_x.py` finds a file at all only from inside it — and
-    // the whole project is inside it, configuration and data included, so what
-    // the program makes of the tree is what it would have made of the project
-    let workdir = if in_build { tmp.path() } else { cwd.as_path() };
-    command.arg(tmp.path().join(BY_RUNNER_FILENAME));
-    let measured = measured_file(&mut command, coverage)?;
-    // the runner writes the snapshot itself, every function already named by its
-    // project file: the program can run somewhere else, so the path is settled here
-    let snapshot = fresh_file(&cwd, profile)?;
-    if let Some(snapshot) = &snapshot {
-        command.arg("--profile").arg(snapshot);
-    }
-    // the program that runs in the tree takes its root for the project root, as a relative path
-    // it writes does
-    let mirror = if in_build {
-        mirror.with_the_tree_root_as_the_project_root()
-    } else {
-        mirror
-    };
-    // last, once everything `by` puts into the tree is there: the extensions above included
-    let inventory = mirror
-        .inventory(tmp.path())
-        .context("could not read the staged tree before running the program")?;
-    match &run_as_main {
-        Entry::Module(module) => command.arg(module),
-        // `__file__` is the path as it was typed, made absolute, and `sys.argv[0]` the path as
-        // it was typed, as python gives a script them. but where the program runs in the tree, a
-        // path typed relative to somewhere else names nothing there, so `sys.argv[0]` is the
-        // file's path in the tree, which is the file that runs
-        Entry::Script(script) => command
-            .arg("--script")
-            .arg(&script.staged)
-            .arg(&script.absolute)
-            .arg(if in_build {
-                &script.staged
-            } else {
-                &script.argument
-            }),
-    };
-    let status = run_program(
-        &signals,
-        command.args(args).current_dir(workdir),
-        launcher,
-        &interpreter,
-    )?;
-
-    let mut code = exit_code(status);
-    let mut notes = Vec::new();
-    // what was not written back is in the tree, which is kept for it, so the run still exits as
-    // the program did: a test run whose cache is refused has still passed
-    let keeps_tree = carry_back(&inventory, &cwd, &mut notes);
-    report_coverage(
-        coverage,
-        measured.as_ref(),
-        &cwd,
-        tmp.path(),
-        &carried,
-        &mut code,
-        &mut notes,
-    );
-    if let Some(snapshot) = &snapshot
-        && !snapshot.is_file()
-    {
-        notes.push(no_profile_note());
-    }
-    // drop the temp dir explicitly: `process::exit` skips destructors, so
-    // exiting while it's still in scope would leak the directory
-    if keeps_tree {
-        keep_tree(tmp, &mut notes);
-    } else {
-        drop(tmp);
-    }
-    if !tell(&notes, notes_file.as_deref()) && code == 0 {
-        code = 1;
-    }
-    drop(measured);
-    drop(signals);
-    std::process::exit(code);
-}
-
-/// `by run --in-place`: run the program against the project's own directories, its `.by` modules
-/// imported from their transpiles in the run cache
-#[allow(clippy::exit, clippy::print_stderr)]
-fn cmd_run_in_place(
-    module: Option<&str>,
-    args: &[String],
-    min_version: Option<&str>,
-    lowering: &LoweringArgs,
-    flags: RunFlags<'_>,
-) -> anyhow::Result<ExitStatus> {
-    let RunFlags {
-        compiled,
-        // the two cannot be given together
-        in_build: _,
-        in_place: _,
-        python: python_flag,
-        launcher,
-        coverage,
-        profile,
-        notes: notes_file,
-    } = flags;
     let notes_file = fresh_notes_file(notes_file)?;
     let signals = Forwarding::install().context("could not handle the signals that end a run")?;
     let InPlaceRun {
@@ -1054,7 +743,7 @@ fn cmd_run_in_place(
         Entry::Script(script) => command
             .arg("--script")
             .arg(&script.file)
-            .arg(cwd.join(&script.argument))
+            .arg(&script.absolute)
             .arg(&script.argument),
     };
     let status = run_program(
@@ -1216,34 +905,6 @@ fn no_profile_note() -> Note {
         "no profile was written: the program ended without returning to `by run`, as one that \
          calls `os._exit`, replaces itself with `os.exec*` or is killed by a signal does",
     )
-}
-
-/// carry what the program wrote in the staged tree back to the project, adding to `notes`
-/// what was written and what was not. `true` when anything the program wrote was not carried
-/// back, which the tree is then the only place holding: see [`keep_tree`]
-pub(crate) fn carry_back(inventory: &Inventory, cwd: &Path, notes: &mut Vec<Note>) -> bool {
-    // the project's paths are canonical, and a working directory need not be: on windows it
-    // keeps the short (`RUNNER~1`) names it was entered by, which canonicalizing expands
-    let cwd = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let mut keeps_tree = false;
-    for outcome in inventory.write_back() {
-        notes.push(outcome.note(&cwd));
-        keeps_tree |= outcome.keeps_tree();
-    }
-    keeps_tree
-}
-
-/// keep `tree` rather than delete it, as it holds what was not carried back, and add to `notes`
-/// where it is
-pub(crate) fn keep_tree(tree: tempfile::TempDir, notes: &mut Vec<Note>) {
-    let kept = tree.keep();
-    notes.push(Note::new(
-        Level::Warning,
-        format!(
-            "kept the staged tree at {}, which holds what was not written back",
-            kept.display()
-        ),
-    ));
 }
 
 /// say `notes` on stderr, or write them to `file`, one json object a line, when there is one.
@@ -2751,53 +2412,6 @@ fn py_source_files(root: &Path) -> Vec<PathBuf> {
 /// filename of the python entry-point shim `by run` writes into the build dir
 const BY_RUNNER_FILENAME: &str = "_by_runner.py";
 
-/// write the sourcemap module + runner shim into the run dir. the shim runs the
-/// target module compiled under its `.by` path and lines, and, on an uncaught
-/// exception, rewrites any frame still in a generated file back to its `.by`
-/// source location
-fn write_traceback_runtime(
-    staging: &mut Staging,
-    entries: &[TracebackEntry],
-    layout: &RuntimeLayout,
-) -> anyhow::Result<()> {
-    write_sourcemap_module(
-        staging,
-        entries,
-        &OwnCode {
-            launcher: Some(PathBuf::from(BY_RUNNER_FILENAME)),
-            files: MACHINERY_FILES
-                .iter()
-                .chain([&BY_PROJECT_FILENAME])
-                .map(PathBuf::from)
-                .chain(layout.files())
-                .collect(),
-        },
-    )?;
-    // through the staging, so that a project of its own with this name is
-    // reported as the collision it is rather than silently overwritten by a shim
-    // it knows nothing about
-    staging.write(Path::new(BY_RUNNER_FILENAME), None, &runner_source()?)?;
-    staging.write(
-        Path::new(BY_COVERAGE_PLUGIN_FILENAME),
-        None,
-        BY_COVERAGE_PLUGIN_SRC,
-    )?;
-    staging.write(
-        Path::new(BY_PYTEST_PLUGIN_FILENAME),
-        None,
-        BY_PYTEST_PLUGIN_SRC,
-    )?;
-    staging.write(Path::new(BY_REPL_FILENAME), None, BY_REPL_SRC)?;
-    for (name, text) in BY_PYTEST_DISTRIBUTION {
-        staging.write(
-            &Path::new(BY_PYTEST_DISTRIBUTION_DIR).join(name),
-            None,
-            text,
-        )?;
-    }
-    Ok(())
-}
-
 /// the python half of a `by repl` session, which `by repl` runs in the tree it staged
 pub(crate) const BY_REPL_FILENAME: &str = "_by_repl.py";
 
@@ -3906,6 +3520,17 @@ const UNPACK_PLACEHOLDER: &str = "# the unpacking of the map's entries\n";
 /// what a traceback and a profile leave out
 const MACHINERY_FILES: [&str; 4] = [
     BY_RUNNER_FILENAME,
+    BY_REPL_FILENAME,
+    BY_PYTEST_PLUGIN_FILENAME,
+    BY_COVERAGE_PLUGIN_FILENAME,
+];
+
+/// the modules of by's own at the top of a run's directory, beside the runtime's, which the runner
+/// finds by name ahead of anything on `sys.path`
+const OWN_MODULE_FILES: [&str; 6] = [
+    BY_RUNNER_FILENAME,
+    BY_SOURCEMAP_FILENAME,
+    BY_PROJECT_FILENAME,
     BY_REPL_FILENAME,
     BY_PYTEST_PLUGIN_FILENAME,
     BY_COVERAGE_PLUGIN_FILENAME,

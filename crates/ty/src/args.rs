@@ -113,61 +113,49 @@ pub(crate) enum Command {
         /// `__main__` needs a code object, and an extension module has none.
         #[arg(long)]
         compiled: bool,
-        /// Run in the tree this staged instead of in the current directory.
-        ///
-        /// For a program whose arguments are the project's own files — a test
-        /// runner, a coverage run, a type checker over the output. Those files
-        /// are python only in the staged tree, so a path naming one resolves
-        /// only from inside it. Everything else wants the default: a program
-        /// that reads or writes beside the project has to see the directory it
-        /// was started in.
-        #[arg(long)]
+        /// refused: there is no staged tree to run a program in. a test runner given the
+        /// project's files finds its `.by` test modules where they are
+        #[arg(long, hide = true)]
         in_build: bool,
-        /// Run against the project's own directories rather than a staged copy of them.
+        /// Run against the project's own directories, which `by run` always does.
         ///
-        /// The working directory, `__file__` and a package's `__path__` are the
-        /// project's, so what the program writes lands where python would put it.
-        /// Each `.by` module is imported from its transpile, kept in the user cache
-        /// directory rather than in the project, by the program and by every python
-        /// it starts, and a `.by` saved while it runs is transpiled again when it is
-        /// next imported. An opt-in for now.
-        #[arg(long, conflicts_with = "in_build")]
+        /// The default, taken for the clients that pass it. The working directory,
+        /// `__file__` and a package's `__path__` are the project's, so what the
+        /// program writes lands where python would put it. Each `.by` module is
+        /// imported from its transpile, kept in the user cache directory rather than
+        /// in the project, by the program and by every python it starts, and a `.by`
+        /// saved while it runs is transpiled again when it is next imported.
+        #[arg(long)]
         in_place: bool,
         /// Measure which lines run, with coverage.py, and write them to PATH as
         /// an LCOV report.
         ///
         /// A transpiled module is reported against its `.by` file and lines: a
-        /// `.by` line is covered when any statement written for it ran. A `.py`
-        /// the project carries over is reported against the file in the project
-        /// rather than the staged copy that ran. The project's coverage.py
-        /// configuration applies to the project's files as they are in the
-        /// project, with `--in-build` too, and coverage.py has to be installed in
-        /// the interpreter the program runs on.
+        /// `.by` line is covered when any statement written for it ran. The
+        /// project's coverage.py configuration applies, and coverage.py has to be
+        /// installed in the interpreter the program runs on.
         #[arg(long, value_name = "PATH", conflicts_with = "compiled")]
         coverage: Option<PathBuf>,
         /// profile the program with cProfile and write the snapshot to PATH, as
         /// the `pstats` file `cProfile` writes (`.pstat`)
         ///
         /// every function of a transpiled module is named by its `.by` file and
-        /// the `.by` line it starts at, and one of a `.py` the project carries over
-        /// by the file in the project rather than the staged copy that ran, so a
-        /// profile viewer's way to a function's source leads to the file it was
-        /// written in. the runtime's helpers are named `<by runtime>`, at the line
+        /// the `.by` line it starts at, so a profile viewer's way to a function's
+        /// source leads to the file it was written in. the runtime's helpers are named `<by runtime>`, at the line
         /// of `_by_runtime.py` they start on. the profile starts at the program's
         /// first line and ends after its last `atexit` handler, and by's own code is
         /// not in it: the loader it puts on each module is folded into python's
         /// import machinery, which called it
         #[arg(long, value_name = "PATH", conflicts_with = "coverage")]
         profile: Option<PathBuf>,
-        /// write what `by run` says once the program has ended — what it wrote back to the
-        /// project, what it did not, a coverage report or profile it did not write — to PATH
-        /// instead of stderr, one JSON object a line
+        /// write what `by run` says once the program has ended — a coverage report or profile
+        /// it did not write — to PATH instead of stderr, one JSON object a line
         ///
         /// for an editor that shows the last line a command wrote as what came of it: on
         /// stderr, `by run`'s own lines would come after the program's. each line is
-        /// `{"level":"note","message":"wrote back app/migrations/0001_initial.py"}`, its level
-        /// `note`, `warning` or `error`. a file that cannot be written makes a program that
-        /// exited 0 exit 1
+        /// `{"level":"warning","message":"no profile was written: …"}`, its level `note`,
+        /// `warning` or `error`. a file that cannot be written makes a program that exited 0
+        /// exit 1
         #[arg(long, value_name = "PATH")]
         notes: Option<PathBuf>,
     },
@@ -176,8 +164,8 @@ pub(crate) enum Command {
     ///
     /// each input is checked and transpiled as the continuation of the module made of the
     /// inputs that ran before it, and runs in one python process that lives as long as the
-    /// session. the project is staged as `by run` stages it, so its modules import as they do
-    /// in a program
+    /// session. the session runs against the project's own directories as `by run` runs a
+    /// program, so its modules import as they do in a program
     Repl {
         /// minimum Python version the session's python must run on
         /// [default: the version of the interpreter that will run it]
@@ -214,13 +202,13 @@ pub(crate) enum Command {
         /// is a function like any other in a session: nothing calls it
         #[arg(long, value_name = "MODULE")]
         module: Option<ModuleName>,
-        /// run against the project's own directories rather than a staged copy of them, as
-        /// `by run --in-place` does
+        /// run against the project's own directories, which `by repl` always does, as `by run`
+        /// does
         ///
-        /// the working directory, `__file__` and a package's `__path__` are the project's, so
-        /// what the session writes lands where python would put it, and nothing is carried back
-        /// when it ends. each `.by` module is imported from its transpile, kept in the user cache
-        /// directory, by the session and by every python it starts
+        /// the default, taken for the clients that pass it. the working directory, `__file__`
+        /// and a package's `__path__` are the project's, so what the session writes lands where
+        /// python would put it. each `.by` module is imported from its transpile, kept in the
+        /// user cache directory, by the session and by every python it starts
         #[arg(long)]
         in_place: bool,
     },
