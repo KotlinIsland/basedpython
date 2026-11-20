@@ -11,9 +11,22 @@ use ty_static::EnvVars;
 
 pub mod common;
 
-use common::{
-    by_command, by_executable, user_config_directory_env_var, without_user_configuration,
-};
+use common::{by_executable, user_config_directory_env_var, without_user_configuration};
+
+/// `by`, as a test starts it: reading no user-level configuration, as [`common::by_command`]
+/// starts it, and with [`test_cache_home`] for its cache
+fn by_command() -> Command {
+    let mut command = common::by_command();
+    command.env("XDG_CACHE_HOME", test_cache_home());
+    command
+}
+
+/// the user cache directory `by` shares with ty, where `by run` keeps what it transpiles a
+/// program into, for a `by` a test starts: in the test target directory, so that what each test's
+/// project leaves there is not left in the user's own
+fn test_cache_home() -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("by_e2e-cache")
+}
 
 /// a directory a test builds a project in, which goes when the test passes
 ///
@@ -2757,6 +2770,7 @@ fn run_leaves_a_signal_it_was_started_ignoring_ignored() {
         .args(["-c", "trap '' HUP; exec \"$0\" run main"])
         .arg(by_executable())
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .env("XDG_CACHE_HOME", test_cache_home())
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
@@ -2833,6 +2847,7 @@ while os.waitpid(pid, os.WNOHANG)[0] == 0:
         .args(["-c", driver])
         .args(command)
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .env("XDG_CACHE_HOME", test_cache_home())
         .current_dir(dir.path())
         .output()
         .expect("the driver runs");
@@ -3230,7 +3245,7 @@ fn run_gives_a_script_what_python_gives_one() {
 /// `by run ARGS` in `dir`, which runs the program in place, with its run cache in `cache`, which
 /// is outside the project
 fn in_place(dir: &Path, cache: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_by"));
+    let mut command = by_command();
     command
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env("XDG_CACHE_HOME", cache)
@@ -3518,7 +3533,7 @@ fn run_traceback_keeps_the_frames_of_a_py_entry() {
     let dir = tempfile::tempdir().expect("tempdir");
     project_with_a_py_entry_into_a_failing_by(dir.path());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_by"))
+    let output = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .args(["run", "main.py"])
         .current_dir(dir.path())
@@ -4875,7 +4890,7 @@ fn retranspiled_helper(step: u32) -> String {
 /// `by retranspile RUN FILES` in `project`, with `PYTHONPATH` and `VIRTUAL_ENV` left out of its
 /// environment
 fn retranspile(project: &Path, run: &Path, files: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_by"))
+    by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env_remove("PYTHONPATH")
         .env_remove("VIRTUAL_ENV")
@@ -5045,7 +5060,7 @@ fn run_in_place_a_reload_after_an_edit_records_the_answer_in_the_run_directory()
 /// `by server`, started in `dir` with no `PYTHONPATH` or `VIRTUAL_ENV`, asked `method` with
 /// `params` once it is initialized: its answer's `result`
 fn ask_by_server(dir: &Path, method: &str, params: &serde_json::Value) -> serde_json::Value {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_by"))
+    let mut child = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env_remove("PYTHONPATH")
         .env_remove("VIRTUAL_ENV")
