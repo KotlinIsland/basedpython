@@ -2876,6 +2876,18 @@ import traceback
 import types
 
 import pytest
+
+# the oldest pytest whose collection of a directory `_ByPackages` takes part in. an older one is
+# refused as it loads this, before it reads any hook of it, which it would read by its own older
+# hook specifications
+_OLDEST_PYTEST = (8, 0)
+
+if getattr(pytest, "version_tuple", (0,)) < _OLDEST_PYTEST:
+    raise pytest.UsageError(
+        f"`by run` runs pytest {'.'.join(map(str, _OLDEST_PYTEST))} or later, "
+        f"and this is pytest {pytest.__version__}"
+    )
+
 from _pytest.assertion.rewrite import AssertionRewritingHook, assertstate_key, rewrite_asserts
 from _pytest.doctest import DoctestModule
 from _pytest.pathlib import absolutepath
@@ -2930,10 +2942,6 @@ def pytest_collect_file(file_path, parent):
         return None
     ihook = parent.session.gethookproxy(file_path)
     return ihook.pytest_pycollect_makemodule(module_path=file_path, parent=parent)
-
-
-# the oldest pytest whose collection of a directory `_ByPackages` takes part in
-_OLDEST_PYTEST = (8, 0)
 
 
 class _ByDoctests:
@@ -3287,11 +3295,6 @@ class _Traceback:
 
 
 def pytest_configure(config):
-    if getattr(pytest, "version_tuple", (0,)) < _OLDEST_PYTEST:
-        raise pytest.UsageError(
-            f"`by run` runs pytest {'.'.join(map(str, _OLDEST_PYTEST))} or later, "
-            f"and this is pytest {pytest.__version__}"
-        )
     config.pluginmanager.register(_ByDoctests(), "_by_doctests")
     config.pluginmanager.register(_ByPackages(), "_by_packages")
     reporter = os.environ.get(_REPORTER)

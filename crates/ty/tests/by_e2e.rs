@@ -4799,7 +4799,10 @@ fn run_in_place_pytest_reports_a_failing_doctest_at_the_line_of_its_example() {
 }
 
 /// pytest older than the one by's plugin takes part in collecting a directory with is refused,
-/// saying which it needs, rather than failing inside pytest
+/// saying which it needs, rather than failing inside pytest: as it loads the plugin, before it
+/// registers any hook of it, which an older pytest reads by older hook specifications and fails
+/// on. a plugin named with `-p`, which pytest loads ahead of the plugins installed, says it is an
+/// older pytest, and fails the run should by's plugin be registered
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -4813,10 +4816,14 @@ fn run_in_place_pytest_refuses_a_pytest_older_than_it_runs() {
         eprintln!("skipping: {python} cannot import pytest");
         return;
     }
-    // the version pytest says it is, read by by's plugin once the project's conftest has run
     fs::write(
-        dir.path().join("conftest.py"),
-        "import pytest\n\npytest.version_tuple = (7, 4, 4)\n",
+        dir.path().join("older.py"),
+        "import pytest\n\n\
+         pytest.version_tuple = (7, 4, 4)\n\
+         pytest.__version__ = '7.4.4'\n\n\n\
+         def pytest_plugin_registered(plugin, manager):\n    \
+             if manager.get_name(plugin) == 'by':\n        \
+                 raise AssertionError('registered by\\'s plugin')\n",
     )
     .unwrap();
     fs::write(
@@ -4833,13 +4840,15 @@ fn run_in_place_pytest_refuses_a_pytest_older_than_it_runs() {
             "-q",
             "-p",
             "no:cacheprovider",
+            "-p",
+            "older",
         ])
         .output()
         .expect("failed to spawn by");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(4), "{stderr}");
     assert!(
-        stderr.contains("`by run` runs pytest 8.0 or later, and this is pytest"),
+        stderr.contains("`by run` runs pytest 8.0 or later, and this is pytest 7.4.4"),
         "{stderr}"
     );
 }
