@@ -193,7 +193,9 @@ commit and `BUILT_AT` among them, are worked out again for such a module, which 
 transpiled out of the project as it is then; one given with `--stamp` is kept. a `.by`
 module added while the program runs, in any directory of the project's module roots
 but the environment's, is imported as the program first imports it, transpiled the same
-way, and a directory made for one is a package when the checker reads it as one
+way, and a directory made for one is a package when the checker reads it as one. no
+module is transpiled again while the project holds two files that are one module, a
+`.by` added beside a `.py` of its name among them, which `by run` refuses
 
 ### tests
 

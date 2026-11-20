@@ -5335,6 +5335,37 @@ fn run_in_place_imports_nothing_while_it_answers_an_import() {
     assert_eq!(stdout, "list False\n", "{stderr}");
 }
 
+/// a `.by` added beside a `.py` of the same name while the program runs is not imported: `by run`
+/// refuses a project in which the two are one module, and a python the program starts imports the
+/// `.py` it imported before, saying why
+#[test]
+fn run_in_place_refuses_a_by_added_beside_a_py_of_one_module() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(dir.path().join("helper.py"), "NAME = 'py'\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import pathlib\n\
+         import subprocess\n\
+         import sys\n\
+         \n\
+         import helper\n\
+         \n\
+         here = pathlib.Path(__file__ ?? \"\").parent\n\
+         (here / \"helper.by\").write_text(\"NAME: str = 'by'\\n\")\n\
+         code = \"import helper; print(helper.NAME)\"\n\
+         child = subprocess.run([sys.executable, \"-c\", code], capture_output=True, text=True)\n\
+         print(helper.NAME, child.stdout.strip(), \"they are the same module\" in child.stderr)\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "py py True\n", "{stderr}");
+}
+
 /// a virtual environment kept in the project is the environment's, not the project's: no module
 /// added to it while the program runs is asked of `by`, and python finds what is in it
 #[cfg(unix)]

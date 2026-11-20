@@ -412,16 +412,13 @@ pub(crate) fn stage_in_place(
     }
     // the runner finds these by name, whatever `sys.path` holds, so a module of the project that
     // is one of them could never be imported
-    by_stage::staging::lay_out_modules(
-        &db,
-        &root,
-        &roots,
-        OWN_MODULE_FILES
-            .iter()
-            .chain([&BY_BOOT_MODULE_FILE])
-            .map(PathBuf::from)
-            .chain(layout.files()),
-    )?;
+    let own: Vec<PathBuf> = OWN_MODULE_FILES
+        .iter()
+        .chain([&BY_BOOT_MODULE_FILE])
+        .map(PathBuf::from)
+        .chain(layout.files())
+        .collect();
+    by_stage::staging::lay_out_modules(&db, &root, &roots, own.iter().cloned())?;
     // a session that starts in no module of the project has the module tree at the head of
     // `sys.path`, as a module run has
     let search_path = match &entry {
@@ -473,6 +470,7 @@ pub(crate) fn stage_in_place(
             ..config.clone()
         },
         &db,
+        own,
     )?
     .render()?;
     let boot = boot_module(config.min_version);
