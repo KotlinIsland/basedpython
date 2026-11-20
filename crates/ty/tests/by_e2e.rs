@@ -4116,7 +4116,7 @@ fn run_in_place_a_program_and_its_children_keep_their_run_directory() {
     by.wait().unwrap();
 
     // the two projects as one that started its last run long ago
-    let long_ago = std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
+    let long_ago = std::time::SystemTime::now() - Duration::from_hours(31 * 24);
     for project in fs::read_dir(cache.path().join("ty/basedpython-run")).unwrap() {
         fs::File::options()
             .write(true)
@@ -4428,6 +4428,10 @@ fn in_place_pytest_project(dir: &Path) -> Option<String> {
 /// module's, and a package whose initializer is an `__init__.by` runs the `setup_module` in it
 /// before its tests, as one with an `__init__.py` does
 #[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
 fn run_in_place_pytest_collects_doctests_and_runs_a_package_s_setup() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = tempfile::tempdir().expect("tempdir");

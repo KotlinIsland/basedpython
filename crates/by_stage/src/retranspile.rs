@@ -326,6 +326,13 @@ fn listing_digest(entries: impl Iterator<Item = (String, FileType)>) -> String {
     format!("directory {:x}", digest.finalize())
 }
 
+/// one file a [`retranspile`] was asked about: answered for what it is, a directory or a file that
+/// is none of the project's sources, or the source to transpile it from
+enum Asked<'a> {
+    Answered(Retranspile),
+    Source(&'a PathBuf, &'a (PathBuf, ruff_db::files::File)),
+}
+
 /// transpile `files`, `.by` modules of the program running out of the run directory `run`, again,
 /// into `run`, as the run transpiled them: a module saved since the run transpiled it, or added
 /// since. each is refused on its own when it is not one of the project's sources, and every one is
@@ -420,13 +427,10 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         .files()
         .filter_map(|copy| std::fs::read_to_string(run.dir().join(copy)).ok())
         .collect();
-    // each file refused for what it is, a directory answered, or the source it is to be
-    // transpiled from
-    let mut asked: Vec<Result<(&PathBuf, &(PathBuf, ruff_db::files::File)), Retranspile>> =
-        Vec::with_capacity(files.len());
+    let mut asked: Vec<Asked<'_>> = Vec::with_capacity(files.len());
     for file in files {
         if file.is_dir() {
-            asked.push(Err(Retranspile::Directory(Directory {
+            asked.push(Asked::Answered(Retranspile::Directory(Directory {
                 source: file.clone(),
                 package: is_directory_package(&db, &resolved_directory(file)),
             })));
@@ -434,20 +438,20 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         }
         let wanted = resolved_directory(file);
         asked.push(
-            sources
+            match sources
                 .iter()
                 .find(|(path, _)| *path == wanted || resolved_directory(path) == wanted)
-                .map(|source| (file, source))
-                .ok_or_else(|| {
-                    refuse(
-                        file,
-                        format!(
-                            "`{}` is not one of the project's `.by` sources",
-                            file.display()
-                        ),
-                        Vec::new(),
-                    )
-                }),
+            {
+                Some(source) => Asked::Source(file, source),
+                None => Asked::Answered(refuse(
+                    file,
+                    format!(
+                        "`{}` is not one of the project's `.by` sources",
+                        file.display()
+                    ),
+                    Vec::new(),
+                )),
+            },
         );
     }
     let source_paths: Vec<PathBuf> = sources.iter().map(|(path, _)| path.clone()).collect();
@@ -463,7 +467,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         .check()
         .and_then(|text| serde_json::from_str::<Check>(&text).ok())
         .filter(|check| check.sources == source_paths && check.stamps == stamps && check.holds());
-    let wanted_any = asked.iter().any(Result::is_ok);
+    let wanted_any = asked.iter().any(|asked| matches!(asked, Asked::Source(..)));
     let fresh = earlier.is_none();
     let mut check = match earlier {
         Some(check) => check,
@@ -476,16 +480,24 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
             blocking: render_diagnostics(&*db, &check_running(&db, &sources)),
             answers: BTreeMap::new(),
         },
-        None => return Ok(asked.into_iter().filter_map(Result::err).collect()),
+        None => {
+            return Ok(asked
+                .into_iter()
+                .filter_map(|asked| match asked {
+                    Asked::Answered(answer) => Some(answer),
+                    Asked::Source(..) => None,
+                })
+                .collect());
+        }
     };
     let blocking = check.blocking.clone();
     let mut added = false;
     let mut outcomes = Vec::with_capacity(files.len());
     for asked in asked {
         let (file, source) = match asked {
-            Ok(wanted) => wanted,
-            Err(refused) => {
-                outcomes.push(refused);
+            Asked::Source(file, source) => (file, source),
+            Asked::Answered(answer) => {
+                outcomes.push(answer);
                 continue;
             }
         };
