@@ -385,11 +385,15 @@ go at the head of `sys.path` (`by_stage::run_module::search_path`): every module
 for a module, as a build's output merges them into one, and for a script its own
 directory, then the directory at the same place below each other module root, which a
 build merges into it. the runner puts them where python put its own directory, and
-each module root not among them where the environment's installed packages begin,
-before the first of `site.getsitepackages()` on `sys.path`: after the standard library,
-which python puts no directory of a program ahead of but the one at the head of
-`sys.path`, and ahead of the installed packages, which the checker reads a module of the
-project ahead of. it puts a path hook in front of python's, which answers for every
+each module root not among them where the checker reads it (`_add_module_roots`):
+after the entries of `PYTHONPATH`, which python puts after the one at the head of
+`sys.path` and the checker reads ahead of the module roots, and ahead of the
+installation's, the standard library and then the installed packages, which the checker
+reads them ahead of. a module root `sys.path` holds after that place, as an editable
+install's `.pth` file puts one among the installed packages, is moved there. so every
+process of the program imports a module of the project where the checker reads it, one
+named as a module of the standard library's among them. it puts a path hook in front of
+python's, which answers for every
 directory holding a `.by` module, a package with an `__init__.by` or a directory
 package, and every other directory of the module roots but those of the environment
 the program runs in, where one can be added while it runs, with a
@@ -445,8 +449,8 @@ before the environment's, so a child imports `boot/sitecustomize.py`, which impo
 - takes the run directory's lock shared, and keeps it for as long as the python lives,
     then loads `_by_project`, `_by_sourcemap` and the runner out of the run directory
     above it, by their paths, and calls the runner's `install_in_child`: the project's
-    module roots (`_by_project.py`'s `ROOTS`) where the environment's installed packages
-    begin, as the program has them, the path hook and `pkgutil`'s listing as the program
+    module roots (`_by_project.py`'s `ROOTS`) where the checker reads them, as the
+    program has them, the path hook and `pkgutil`'s listing as the program
     has them, and the finder of by's own modules. the rest of `sys.path` is python's, and
     the excepthook too, since a `.by` module's frames are at its lines already. a python
     older than the one the modules were transpiled for cannot run them and gets none of

@@ -4842,17 +4842,18 @@ fn run_in_place_child_process_imports_a_by_module() {
     );
 }
 
-/// a python the program starts has python's own `sys.path`, with the project's module roots after
-/// the standard library: it imports the project's modules from any directory, and a module of the
-/// project named as one of the standard library's is not the one it imports, as it is not for
-/// python, and no `sitecustomize` of the project's runs, as none runs in the program
+/// a python the program starts has the project's module roots where the checker reads them, ahead
+/// of the standard library: it imports the project's modules from any directory, one named as a
+/// module of the standard library's among them, and no `sitecustomize` of the project's runs, as
+/// none runs in the program
 #[test]
-fn run_in_place_a_child_has_the_module_roots_after_the_standard_library() {
+fn run_in_place_a_child_has_the_module_roots_ahead_of_the_standard_library() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = tempfile::tempdir().expect("tempdir");
     let elsewhere = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("helper.by"), "NAME: str = \"helper\"\n").unwrap();
     fs::write(dir.path().join("shlex.py"), "SHADOW = True\n").unwrap();
+    fs::write(dir.path().join("colorsys.by"), "SHADOW: bool = True\n").unwrap();
     fs::write(
         dir.path().join("sitecustomize.py"),
         "import sys\n\nsys.stderr.write('the project sitecustomize ran\\n')\n",
@@ -4863,11 +4864,12 @@ fn run_in_place_a_child_has_the_module_roots_after_the_standard_library() {
         "import subprocess\n\
          import sys\n\
          \n\
+         import colorsys\n\
          import shlex\n\
          \n\
-         code = \"import helper, shlex; print(helper.NAME, hasattr(shlex, 'SHADOW'))\"\n\
+         code = \"import colorsys, helper, shlex; print(helper.NAME, hasattr(shlex, 'SHADOW'), hasattr(colorsys, 'SHADOW'))\"\n\
          result = subprocess.run([sys.executable, \"-c\", code], cwd=sys.argv[1], capture_output=True, text=True)\n\
-         print(hasattr(shlex, \"SHADOW\"), result.stdout.strip(), result.stderr.strip())\n",
+         print(hasattr(shlex, \"SHADOW\"), colorsys.SHADOW, result.stdout.strip(), result.stderr.strip())\n",
     )
     .unwrap();
 
@@ -4879,7 +4881,67 @@ fn run_in_place_a_child_has_the_module_roots_after_the_standard_library() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(stdout, "True helper False \n", "{stderr}");
+    assert_eq!(stdout, "True True helper True True \n", "{stderr}");
+}
+
+/// a module root an editable install's `.pth` file puts among the environment's installed
+/// packages is moved ahead of them, where the checker reads it: a python the program starts imports
+/// the project's module, not one of that name the environment installed
+#[cfg(unix)]
+#[test]
+fn run_in_place_moves_a_module_root_an_editable_install_puts_among_the_installed_packages() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let environment = tempfile::tempdir().expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let venv = environment.path().join("venv");
+    let created = Command::new(&python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&venv)
+        .output()
+        .expect("failed to spawn python");
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let installed = Command::new(venv.join("bin/python"))
+        .args(["-c", "import site; print(site.getsitepackages()[0])"])
+        .output()
+        .expect("failed to spawn the environment's python");
+    let installed = PathBuf::from(String::from_utf8_lossy(&installed.stdout).trim());
+    fs::write(installed.join("shared.py"), "NAME = 'installed'\n").unwrap();
+    fs::write(
+        installed.join("project.pth"),
+        format!("{}\n", canonical(dir.path())),
+    )
+    .unwrap();
+    fs::write(dir.path().join("shared.by"), "NAME: str = \"project\"\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import subprocess\n\
+         import sys\n\
+         \n\
+         import shared\n\
+         \n\
+         code = \"import shared; print(shared.NAME)\"\n\
+         child = subprocess.run([sys.executable, \"-c\", code], cwd=sys.argv[1], capture_output=True, text=True)\n\
+         print(shared.NAME, child.stdout.strip(), child.stderr.strip())\n",
+    )
+    .unwrap();
+
+    let output = in_place(dir.path(), cache.path())
+        .arg("--python")
+        .arg(venv.join("bin/python"))
+        .arg("main")
+        .arg(elsewhere.path())
+        .output()
+        .expect("failed to spawn by");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "project project \n", "{stderr}");
 }
 
 /// a file run by its path imports a module of a module root other than its own directory, as the

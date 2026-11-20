@@ -129,9 +129,11 @@ head of `sys.path` where python puts the working directory, and a path runs the 
 a script, with its own directory there, followed by the directory at the same place
 below every other module root, so a script at the root of a src-layout project imports
 `src/pkg` as `pkg`, as the checker reads it. a module root not at the head of
-`sys.path` is where the environment's installed packages begin, after the standard
-library, so a script in any directory imports a module of every module root, as the
-checker reads its imports.
+`sys.path` is where the checker reads it: after the `PYTHONPATH`'s entries and ahead of
+the standard library and the environment's installed packages, so a script in any
+directory imports a module of every module root as the checker reads its imports, one
+named as a module of the standard library's among them, and a module root an editable
+install's `.pth` file puts among the installed packages is moved there.
 a directory the checker reads as a package without an `__init__` — one holding a
 basedpython module — is imported as a package whose `__init__` is empty, rather than as
 the namespace package python would make of it: its `__path__` is a list, and its
@@ -159,11 +161,10 @@ import support through its environment: `by run` puts a directory of its cache a
 head of the program's `PYTHONPATH`, and python's `site` imports the `sitecustomize`
 there as the child starts, which runs the environment's own `sitecustomize` after it,
 and never one of the project's, as none runs in the program. the child's `sys.path` is
-python's for how it was started, with the project's module roots where the
-environment's installed packages begin, as the program has them: after the standard
-library, so a module of the project named as one of the standard library's is not the
-one a child imports unless python itself puts a directory of the project at the head of
-its `sys.path`. so each process imports a `.by` module as the checker reads it, and a
+python's for how it was started, with the project's module roots where the program has
+them, where the checker reads them: ahead of the standard library, so a child imports a
+module of the project from any directory, one named as a module of the standard
+library's among them. so each process imports a module as the checker reads it, and a
 `.by` run as a script by its path, as spawn runs the
 program's `__main__` again, runs its transpile at its lines rather than being read as
 python. python runs it as it runs a zip file by its path: the file is the entry at the
