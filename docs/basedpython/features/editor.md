@@ -1318,6 +1318,11 @@ answers [`by/retranspile`](#reloading-a-module-of-a-program-run-in-place). a fla
 not named — or an answer with no `experimental` at all, from a `by` before this — is one this `by` does not
 take
 
+an editor that starts a `by` other than the one its language server is — on a
+remote machine, in a container — asks that `by` instead, with
+`by command-line-flags`, which prints the same json on one line. a `by` from
+before the command refuses it, which says the same as an answer that names no flag
+
 ### completing `by` in a terminal
 
 an editor that completes `by` typed in its terminal asks `by/commandLine`, with

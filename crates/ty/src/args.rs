@@ -340,6 +340,15 @@ pub(crate) enum Command {
         files: Vec<PathBuf>,
     },
 
+    /// Print, as json, the flags of the commands an editor starts `by` with that this `by`
+    /// takes: what its language server answers `initialize` with under `experimental`.
+    ///
+    /// For an editor that starts a `by` other than the one whose language server it talks to,
+    /// such as one on a remote machine or in a container. A `by` from before this command
+    /// refuses it, which is the answer that it takes none of them.
+    #[clap(hide = true, name = "command-line-flags")]
+    Flags,
+
     /// Compile .by and .py files to native CPython extension modules.
     ///
     /// A function the compiler cannot lower natively is left to its interpreted

@@ -1394,6 +1394,17 @@ pub(crate) fn cmd_retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<E
     })
 }
 
+/// print, on one line, the json `by`'s language server answers `initialize` with under
+/// `experimental`: from the same table, so the two cannot say different things
+#[expect(clippy::print_stdout)]
+pub(crate) fn cmd_command_line_flags() -> anyhow::Result<ExitStatus> {
+    println!(
+        "{}",
+        serde_json::to_string(&ty_server::command_line_capabilities())?
+    );
+    Ok(ExitStatus::Success)
+}
+
 #[expect(clippy::print_stderr)]
 pub(crate) fn cmd_build(
     min_version: Option<&str>,

@@ -234,6 +234,22 @@ fn find_returns_no_match_on_python_environment_error() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// an editor that starts a `by` other than the one whose language server it talks to, on a remote
+/// machine or in a container, asks that `by` which flags it takes and is told what `initialize`
+/// answers with under `experimental`
+#[test]
+fn command_line_flags_prints_what_the_language_server_answers() -> anyhow::Result<()> {
+    let case = CliTest::new()?;
+    let output = case
+        .command_with_subcommand("command-line-flags")
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+
+    let printed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(printed, ty_server::command_line_capabilities());
+    Ok(())
+}
+
 fn find_command(case: &CliTest) -> Command {
     let mut command = case.command_with_subcommand("server");
     command.arg("--find-executable");

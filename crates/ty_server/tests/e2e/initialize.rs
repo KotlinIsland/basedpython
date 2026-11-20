@@ -148,6 +148,27 @@ fn initialization_names_the_command_line_flags_an_editor_starts_by_with() -> Res
     Ok(())
 }
 
+/// `by command-line-flags` prints [`ty_server::command_line_capabilities`], so an editor that asks
+/// a `by` it does not talk to, on a remote machine or in a container, is told what `initialize`
+/// says
+#[test]
+fn initialization_names_the_flags_by_command_line_flags_prints() -> Result<()> {
+    let server = TestServerBuilder::new()?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    assert_eq!(
+        server
+            .initialization_result()
+            .unwrap()
+            .capabilities
+            .experimental,
+        Some(ty_server::command_line_capabilities())
+    );
+
+    Ok(())
+}
+
 /// Tests that the server sends a registration request for diagnostics if workspace diagnostics
 /// are enabled via initialization options and dynamic registration is enabled, even if the
 /// workspace configuration is not supported by the client.

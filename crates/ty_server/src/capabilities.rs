@@ -693,6 +693,9 @@ impl ResolvedClientCapabilities {
 ///
 /// `inPlace` is how both commands always run a program, and stays named for the editors that
 /// pass `--in-place` to a `by` that names it, and fall back to an older way of running otherwise
+///
+/// `by command-line-flags` prints the same table, for an editor that starts a `by` other than the
+/// one whose server it talks to, such as one on a remote machine or in a container
 pub const COMMAND_LINE_FLAGS: [(&str, &[&str]); 2] = [
     ("repl", &["events", "inPlace", "module", "sessionFile"]),
     (
@@ -701,8 +704,9 @@ pub const COMMAND_LINE_FLAGS: [(&str, &[&str]); 2] = [
     ),
 ];
 
-/// [`COMMAND_LINE_FLAGS`], as `initialize` answers with them
-fn command_line_capabilities() -> serde_json::Value {
+/// [`COMMAND_LINE_FLAGS`], as `initialize` answers with them under `experimental` and
+/// `by command-line-flags` prints them
+pub fn command_line_capabilities() -> serde_json::Value {
     COMMAND_LINE_FLAGS
         .iter()
         .map(|(command, flags)| {
