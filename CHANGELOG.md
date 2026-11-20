@@ -27,7 +27,16 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
     does this for the program, and the language server answers `by/retranspile` as it does
 - a `.by` that is a link to another is a module of its own, as a `.py` that is one is to python
 - pytest collects a `.by` test module where it is, under its `.by` node id, with
-    `--doctest-modules` and the `setup_module` of an `__init__.by` too
+    `--doctest-modules` and the `setup_module` of an `__init__.by` too, in each of its import
+    modes. running pytest needs pytest 8.0 or later, and an older one is refused, saying so
+- a module of the project named as one of the standard library's is the project's, as the
+    checker reads it, in the program and in every python it starts, but for `warnings`, which
+    python reports a compile's warnings through. under `--coverage`, coverage.py and every module
+    it imports stay imported from the environment, so a project module named as one of those is
+    the environment's
+- a module the program imports that the checker reports nothing of, as one the configuration
+    excludes, whose source does not parse, raises its `SyntaxError` when it is imported, as
+    python raises one, rather than keeping the program from running
 - `--in-build`, which ran the program in a staged copy of the project, is refused, saying what
     replaces it, and `--in-place` is taken as what `by run` and `by repl` always do
 - `by command-line-flags` prints the flags this `by` takes, for an editor that starts one on a run

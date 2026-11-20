@@ -370,13 +370,12 @@ its canonical path:
     until that one ends, and a python takes the descriptor over rather than opening a
     second. no other process inherits it: one a python starts takes the lock itself if it
     is one of the program's, and one that is not, a shell `os.system` runs say, holds
-    nothing. one that closes the
-    descriptor, as a daemon closing every descriptor it inherited does, takes the lock
-    again before it next reads a module out of the cache: from then on it holds the
-    run directory, unless the cache collected it meanwhile, when the python reads what
-    the cache still holds of it, and a module it holds nothing of is an `ImportError`
-    saying so `lock` is the
-    project's: held shared by a run while it writes into the cache, and by
+    nothing. one that closes the descriptor, as a daemon closing every descriptor it
+    inherited does, takes the lock again before it next reads a module out of the cache:
+    from then on it holds the run directory, unless the cache collected it meanwhile,
+    when the python reads what the cache still holds of it, and a module it holds
+    nothing of is an `ImportError` saying so
+- `lock` is the project's: held shared by a run while it writes into the cache, and by
     `by retranspile` while it writes into a run directory, and exclusively by garbage
     collection
 - everything is written whole under `tmp/` and renamed to its name, so a name holds

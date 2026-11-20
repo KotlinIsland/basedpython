@@ -144,7 +144,10 @@ a module of every module root as the checker reads its imports, one named as a m
 of the standard library's among them, and a module root an editable install's `.pth`
 file puts among the installed packages is moved there. the installed packages of a
 virtual environment kept in the project stay where python puts them, after the
-standard library, where the checker reads them.
+standard library, where the checker reads them. by's own import support imports none of
+the standard library's modules into the program but `warnings`, through which python
+reports what compiling a module warns of, which a project module of its name loses to,
+as it does when python is given `-W`, `PYTHONWARNINGS` or `-X dev`.
 a directory the checker reads as a package without an `__init__` — one holding a
 basedpython module — is imported as a package whose `__init__` is empty, rather than as
 the namespace package python would make of it: its `__path__` is a list, and its
@@ -206,8 +209,9 @@ read has changed. the stamps a `build:` block reads that `by` works out for itse
 commit and `BUILT_AT` among them, are worked out again for such a module, which is
 transpiled out of the project as it is then; one given with `--stamp` is kept. a `.by`
 module added while the program runs, in any directory of the project's module roots
-but a virtual environment's kept among them, is imported as the program first imports it, transpiled the same
-way, and a directory made for one is a package when the checker reads it as one. no
+but a virtual environment's kept among them, is imported as the program first imports
+it, transpiled the same way, and a directory made for one is a package when the checker
+reads it as one. no
 module is transpiled again while the project holds two files that are one module, a
 `.by` added beside a `.py` of its name among them, which `by run` refuses
 
@@ -331,8 +335,11 @@ no `.coverage` data file is written: the report is the result. its `source`,
 `include` and `omit` name the project's files, which is what every module runs as,
 and a `.by` module under `source` that never ran is reported as not run, as
 coverage.py reports a `.py` that never ran. what ran out of `by run`'s cache, the
-runner and the runtime's helpers among it, is not reported. only the program's own
-process is measured, not a python it starts. a program that leaves without returning
+runner and the runtime's helpers among it, is not reported. coverage.py is imported
+from the environment, and stays imported with every module it imports, which it imports
+again by name as it measures and reports: under `--coverage`, a module of the project
+named as one of those is the environment's, where the checker reads the project's. only
+the program's own process is measured, not a python it starts. a program that leaves without returning
 to `by run` — on `os._exit`, an `os.exec*` or a signal — leaves no report, and
 `--compiled` cannot be combined with it, since a native module runs no python lines
 to measure
