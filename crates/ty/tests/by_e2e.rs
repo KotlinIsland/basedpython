@@ -6251,6 +6251,49 @@ fn retranspile_refuses_a_file_that_is_not_one_of_the_project_s_sources() {
     );
 }
 
+/// a run directory whose record another build of `by` wrote is refused for that, however that
+/// build spells the rest of the record: one naming its build, and one naming none where this build
+/// names it
+#[test]
+fn retranspile_refuses_a_run_another_build_recorded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (project, run) = run_in_place_with_python_path(dir.path());
+    fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
+    let record_path = run.join("_by_run.json");
+    let recorded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+    let refused = |record: &serde_json::Value| {
+        fs::write(&record_path, serde_json::to_string(record).unwrap()).unwrap();
+        let output = retranspile(&project, &run, &["helper.by"]);
+        assert!(!output.status.success());
+        let answers = retranspile_answers(&output);
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        answers[0]["refused"]
+            .as_str()
+            .unwrap_or_else(|| panic!("not refused: {answers:?}"))
+            .to_owned()
+    };
+
+    let mut other = recorded.clone();
+    other["build"]["byBuild"] = "0123456789abcdef".into();
+    other["build"]["addedLater"] = true.into();
+    other["addedLater"] = true.into();
+    let refusal = refused(&other);
+    assert!(
+        refusal.contains("transpiled by by 0123456789abcdef"),
+        "{refusal}"
+    );
+
+    let mut unnamed = recorded;
+    unnamed["build"]
+        .as_object_mut()
+        .expect("the record's build is an object")
+        .remove("byBuild");
+    unnamed["build"]["writtenBy"] = "0123456789abcdef".into();
+    let refusal = refused(&unnamed);
+    assert!(refusal.contains("another build of by"), "{refusal}");
+}
+
 /// `by retranspile` records what it answered for each module it transpiled again beside the
 /// transpile, byte for byte as it printed it, and nothing for a module it refused
 #[test]

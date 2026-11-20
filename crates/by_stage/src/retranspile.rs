@@ -135,8 +135,13 @@ impl RunRecord {
         Ok(rendered)
     }
 
-    /// the record of the run directory `run`, or `None` when it has none, and is no run directory
-    fn read(run: &Path) -> anyhow::Result<Option<Self>> {
+    /// the record of the run directory `run` as the build of `by` named `identity` reads it, or
+    /// `None` when it has none, and is no run directory
+    ///
+    /// which build wrote it is read first, from whatever else the record holds: a build reads all
+    /// of a record only when it is the one that wrote it, and one another build wrote is refused
+    /// for that, however the two spell a record
+    fn read(run: &Path, identity: &str) -> anyhow::Result<Option<Recorded>> {
         let path = run.join(RUN_RECORD_FILENAME);
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
@@ -145,10 +150,41 @@ impl RunRecord {
                 return Err(error).with_context(|| format!("could not read {}", path.display()));
             }
         };
+        let written_by = match serde_json::from_str::<WrittenBy>(&text) {
+            Ok(written_by) => Some(written_by.build.by_build),
+            Err(error) if error.classify() == serde_json::error::Category::Data => None,
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not read {}", path.display()));
+            }
+        };
+        if written_by.as_deref() != Some(identity) {
+            return Ok(Some(Recorded::ByAnotherBuild(written_by)));
+        }
         serde_json::from_str(&text)
-            .map(Some)
+            .map(|record| Some(Recorded::ByThisBuild(Box::new(record))))
             .with_context(|| format!("could not read {}", path.display()))
     }
+}
+
+/// what a run record says of the build of `by` that wrote it, and nothing else
+#[derive(serde::Deserialize)]
+struct WrittenBy {
+    build: WrittenByBuild,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WrittenByBuild {
+    by_build: String,
+}
+
+/// a run directory's record, as a build of `by` reads it
+enum Recorded {
+    /// written by the build reading it
+    ByThisBuild(Box<RunRecord>),
+    /// written by another build, which it names, or `None` for one whose record does not name a
+    /// build where this build's does
+    ByAnotherBuild(Option<String>),
 }
 
 /// one `.by` module transpiled again, as the map's tables spell its entry
@@ -374,22 +410,6 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                 .collect());
         }
     };
-    let Some(record) = RunRecord::read(run.dir())? else {
-        return Ok(files
-            .iter()
-            .map(|file| {
-                refuse(
-                    file,
-                    format!(
-                        "`{}` is not the directory of a program `by run` runs: it holds \
-                         no `{RUN_RECORD_FILENAME}`",
-                        run.dir().display()
-                    ),
-                    Vec::new(),
-                )
-            })
-            .collect());
-    };
     let identity = match build_identity() {
         Ok(identity) => identity,
         Err(reason) => {
@@ -399,22 +419,32 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                 .collect());
         }
     };
-    if record.build.by_build != identity {
-        return Ok(files
-            .iter()
-            .map(|file| {
-                refuse(
-                    file,
-                    format!(
-                        "the program's modules were transpiled by by {}, and this is by \
-                         {identity}, which may transpile them otherwise",
-                        record.build.by_build
-                    ),
-                    Vec::new(),
-                )
-            })
-            .collect());
-    }
+    let read = match RunRecord::read(run.dir(), identity)? {
+        Some(Recorded::ByThisBuild(record)) => Ok(*record),
+        Some(Recorded::ByAnotherBuild(Some(by_build))) => Err(format!(
+            "the program's modules were transpiled by by {by_build}, and this is by {identity}, \
+             which may transpile them otherwise"
+        )),
+        Some(Recorded::ByAnotherBuild(None)) => Err(format!(
+            "the program's modules were transpiled by another build of by, whose \
+             `{RUN_RECORD_FILENAME}` names no build where this one's does, and this is by \
+             {identity}, which may transpile them otherwise"
+        )),
+        None => Err(format!(
+            "`{}` is not the directory of a program `by run` runs: it holds no \
+             `{RUN_RECORD_FILENAME}`",
+            run.dir().display()
+        )),
+    };
+    let record = match read {
+        Ok(record) => record,
+        Err(refused) => {
+            return Ok(files
+                .iter()
+                .map(|file| refuse(file, refused.clone(), Vec::new()))
+                .collect());
+        }
+    };
     let mut config = record.build.config()?;
     let target = config.min_version.to_string();
     fill_discovered(
