@@ -859,7 +859,8 @@ Author.objects.filter(comment_set__text="x")
 ### Multi-table inheritance
 
 A model inheriting from a concrete model is linked to it by a one-to-one field django adds, whose
-query name is the child's name. A child's lookups also span the relations declared to its parent.
+query name is the child's name. A child's lookups also span the relations declared to its parent,
+except the parent's links to its children.
 
 ```py
 from django.db import models
@@ -880,12 +881,62 @@ Restaurant.objects.filter(review__id=1)  # no diagnostic
 Place.objects.filter(restaurant__sets=1)
 ```
 
-A proxy model shares its parent's table, so django adds no link for it.
+django leaves a parent's links out of the relations its children inherit from it, so a child spans
+neither its own link nor its siblings' — whether django adds the link or the child declares it with
+`parent_link=True` — and a grandchild spans neither its parent's link nor its grandparent's.
+
+```py
+class Bar(Place):
+    taps = models.IntegerField()
+
+class Cafe(Place):
+    place = models.OneToOneField(Place, on_delete=models.CASCADE, parent_link=True, related_name="cafe_link")
+
+class Pizzeria(Restaurant):
+    ovens = models.IntegerField()
+
+Place.objects.filter(bar__taps=1)  # no diagnostic
+Place.objects.filter(cafe_link__id=1)  # no diagnostic
+Restaurant.objects.filter(pizzeria__ovens=1)  # no diagnostic
+Pizzeria.objects.filter(review__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Restaurant` has no field `bar` (in lookup `bar__taps`)"
+Restaurant.objects.filter(bar__taps=1)
+
+# error: [invalid-field-lookup] "Model `Restaurant` has no field `cafe_link` (in lookup `cafe_link__id`)"
+Restaurant.objects.filter(cafe_link__id=1)
+
+# error: [invalid-field-lookup] "Model `Restaurant` has no field `restaurant` (in lookup `restaurant__seats`)"
+Restaurant.objects.filter(restaurant__seats=1)
+
+# error: [invalid-field-lookup] "Model `Pizzeria` has no field `restaurant` (in lookup `restaurant__seats`)"
+Pizzeria.objects.filter(restaurant__seats=1)
+
+# error: [invalid-field-lookup] "Model `Pizzeria` has no field `pizzeria` (in lookup `pizzeria__ovens`)"
+Pizzeria.objects.filter(pizzeria__ovens=1)
+```
+
+A link whose `parent_link` can't be read may be either, so a child does not report its name.
+
+```py
+def is_link() -> bool:
+    return True
+
+class Diner(Place):
+    place = models.OneToOneField(Place, on_delete=models.CASCADE, parent_link=is_link(), related_name="diner_link")
+
+Restaurant.objects.filter(diner_link__id=1)  # no diagnostic
+```
+
+A proxy model shares its parent's table, so django adds no link for it, and its lookups are those of
+the concrete model it stands for, that model's links to its children included.
 
 ```py
 class CheapPlace(Place):
     class Meta:
         proxy = True
+
+CheapPlace.objects.filter(restaurant__seats=1)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Place` has no field `cheapplace` (in lookup `cheapplace__name`)"
 Place.objects.filter(cheapplace__name="x")

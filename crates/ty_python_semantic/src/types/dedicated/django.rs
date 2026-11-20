@@ -19,7 +19,7 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::ScopeId;
-use ty_python_core::{ProgramFile, global_scope, place_table, use_def_map};
+use ty_python_core::{ProgramFile, Truthiness, global_scope, place_table, use_def_map};
 
 use crate::place::{Place, known_module_symbol};
 use crate::types::ProgramEnvironment;
@@ -397,10 +397,6 @@ impl RelatedName {
 
 /// the per-field facts read from a field constructor call in a class-body
 /// assignment. literal arguments only; anything dynamic leaves the default
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is an independent keyword argument of the field constructor"
-)]
 pub(in crate::types) struct FieldFacts {
     /// a literal non-empty `name=`, which replaces the attribute name as the
     /// field's name: the name django's constructor, lookups and generated
@@ -410,8 +406,9 @@ pub(in crate::types) struct FieldFacts {
     pub(in crate::types) null: bool,
     pub(in crate::types) related_name: StringArgument,
     pub(in crate::types) related_query_name: StringArgument,
-    /// a literal `parent_link=True` passed to a one-to-one field
-    pub(in crate::types) parent_link: bool,
+    /// whether the `parent_link=` passed to a relation field is truthy, `None`
+    /// when that can't be told
+    pub(in crate::types) parent_link: Option<bool>,
     /// a literal-string `to_field=` passed to a relation field
     pub(in crate::types) to_field: Option<Box<str>>,
     pub(in crate::types) has_choices: bool,
@@ -428,7 +425,7 @@ pub(in crate::types) fn field_facts<'db>(
         null: false,
         related_name: StringArgument::Absent,
         related_query_name: StringArgument::Absent,
-        parent_link: false,
+        parent_link: Some(false),
         to_field: None,
         has_choices: false,
     };
@@ -466,7 +463,6 @@ pub(in crate::types) fn field_facts<'db>(
         .map(Name::new);
     facts.primary_key = literal_true("primary_key");
     facts.null = literal_true("null");
-    facts.parent_link = literal_true("parent_link");
     // django adds `get_<field>_display` for a field whose `choices` is not
     // `None`, whatever else it holds
     facts.has_choices = call
@@ -483,6 +479,19 @@ pub(in crate::types) fn field_facts<'db>(
                 StringArgument::Literal(literal.value(db).into())
             }),
         BoundArgument::Unreadable => StringArgument::Dynamic,
+    };
+    // django reads `parent_link` for its truth value
+    facts.parent_link = match arguments.get("parent_link") {
+        BoundArgument::Absent => Some(false),
+        BoundArgument::Given(value) => {
+            let env = &ProgramEnvironment::from_file(definition.program_file(db));
+            match definition_expression_type(db, definition, value).bool(db, env) {
+                Truthiness::AlwaysTrue => Some(true),
+                Truthiness::AlwaysFalse => Some(false),
+                Truthiness::Ambiguous | Truthiness::Uninhabited => None,
+            }
+        }
+        BoundArgument::Unreadable => None,
     };
     facts.related_name = string_argument("related_name");
     facts.related_query_name = string_argument("related_query_name");
@@ -986,6 +995,10 @@ pub(in crate::types) struct DeclaredRelation<'db> {
     /// the name a lookup on the target spans the relation by. `None` when it
     /// can't be read
     query_name: Option<NamePattern>,
+    /// whether the relation links a model to a concrete parent: the one-to-one
+    /// field multi-table inheritance adds, or a field given `parent_link=True`.
+    /// `None` when that can't be told
+    parent_link: Option<bool>,
 }
 
 /// the class bodies whose fields django gives `model` as its own: its own body
@@ -1205,8 +1218,13 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
                 instance_static_class(db, env, field.declared_ty).is_some_and(|field_class| {
                     has_base(db, field_class, KnownClass::DjangoOneToOneField)
                 });
-            if one_to_one && *parent_link {
-                explicit_parent_links.push(target);
+            // `ModelBase` takes a one-to-one field given a truthy `parent_link` as
+            // the link to its target, in place of the one it would add. one whose
+            // `parent_link` can't be read may be the link to any of the parents
+            match parent_link {
+                Some(true) if one_to_one => explicit_parent_links.push(target),
+                None if one_to_one => explicit_parent_links.push(None),
+                _ => {}
             }
 
             // the related name in effect: the field's own, or else the model's
@@ -1251,6 +1269,7 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
                 target,
                 accessor,
                 query_name,
+                parent_link: *parent_link,
             });
         }
 
@@ -1295,6 +1314,7 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
                     .filter(|_| certain)
                     .map(|name| (name, source_instance)),
                 query_name: related_name.query_name(&class_name),
+                parent_link: Some(true),
             });
         }
     }
@@ -1345,11 +1365,17 @@ enum ReverseRelation<'db> {
 /// the reverse relation `name` spans in a lookup on `model`. django's
 /// `Options.get_field` finds the relations declared to the model itself and to
 /// the concrete models it inherits from, under each relation's query name
+///
+/// of a parent's relations, `Options._get_fields` leaves out each parent link
+/// that points at a model other than the one the lookup is on (its concrete
+/// model): a child does not span its parent's links to its other children, nor
+/// its own parent's link to itself
 fn reverse_relation<'db>(
     db: &'db dyn Db,
     model: StaticClassLiteral<'db>,
     name: &str,
 ) -> ReverseRelation<'db> {
+    let concrete = concrete_model(db, model);
     let mut undetermined = false;
     for ancestor in model
         .iter_mro(db, None)
@@ -1367,11 +1393,24 @@ fn reverse_relation<'db>(
                 .query_name
                 .as_ref()
                 .is_none_or(|query_name| query_name.matches(name));
-            if !names_it {
+            if !names_it || relation.target.is_some_and(|target| target != ancestor) {
                 continue;
             }
+            let visible = match relation.parent_link {
+                Some(false) => Some(true),
+                _ if concrete == Some(ancestor) => Some(true),
+                Some(true) if concrete.is_some() => Some(false),
+                _ => None,
+            };
+            match visible {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    undetermined = true;
+                    continue;
+                }
+            }
             match relation.target {
-                Some(target) if target != ancestor => {}
                 Some(_)
                     if relation
                         .query_name

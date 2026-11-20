@@ -2963,8 +2963,9 @@ pub(crate) enum FieldKind<'db> {
         related_name: django::StringArgument,
         /// the `related_query_name=` passed to a relation field
         related_query_name: django::StringArgument,
-        /// a literal `parent_link=True` passed to a one-to-one field
-        parent_link: bool,
+        /// whether the `parent_link=` passed to a relation field is truthy, `None` when that
+        /// can't be told
+        parent_link: Option<bool>,
         /// a literal-string `to_field=` passed to a relation field: the target field its
         /// `<name>_id` column holds
         to_field: Option<Box<str>>,
