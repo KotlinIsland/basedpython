@@ -576,6 +576,8 @@ def narrowed[T](form: TypeForm[T]) -> None:
 
 the same holds in a basedpython file
 
+`main.by`:
+
 ```by
 from typing_extensions import TypeForm
 

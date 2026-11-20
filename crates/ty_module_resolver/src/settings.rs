@@ -16,6 +16,11 @@ pub struct SearchPathSettings {
     /// or pyright's stubPath configuration setting.
     pub extra_paths: Vec<SystemPathBuf>,
 
+    /// The directories of the `PYTHONPATH` environment variable, searched after
+    /// [`Self::extra_paths`] and before the first-party roots, as python searches them after the
+    /// directory of the program and before the standard library.
+    pub python_path: Vec<SystemPathBuf>,
+
     /// The root of the project, used for finding first-party modules.
     pub src_roots: Vec<SystemPathBuf>,
 
@@ -54,6 +59,7 @@ impl SearchPathSettings {
         SearchPathSettings {
             src_roots: vec![],
             extra_paths: vec![],
+            python_path: vec![],
             custom_typeshed: None,
             site_packages_paths: vec![],
             real_stdlib_path: None,

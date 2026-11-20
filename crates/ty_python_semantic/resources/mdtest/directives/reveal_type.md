@@ -440,6 +440,7 @@ def reveal_type(value):
 `typing_extensions.py`:
 
 ```py
+x = 1  # error: [shadowed-first-party-module]
 ```
 
 `main.py`:

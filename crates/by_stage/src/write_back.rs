@@ -1329,7 +1329,7 @@ mod tests {
             .expect("write");
         let roots = [project.path().to_path_buf()];
         let mirror = Mirror::of(&staging, &roots, project.path());
-        staging.finish(&roots, project.path()).expect("finish");
+        staging.write_manifest().expect("write the manifest");
         let inventory = mirror.inventory(tree.path()).expect("inventory");
         (project, tree, inventory)
     }
@@ -1951,7 +1951,7 @@ mod tests {
         } else {
             mirror
         };
-        staging.finish(&roots, project.path()).expect("finish");
+        staging.write_manifest().expect("write the manifest");
         let inventory = mirror.inventory(tree.path()).expect("inventory");
         (project, tree, inventory)
     }

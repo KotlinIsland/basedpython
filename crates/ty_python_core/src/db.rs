@@ -1,5 +1,6 @@
 use ruff_db::files::File;
-use ty_module_resolver::Db as ModuleResolverDb;
+use ruff_db::system::SystemPath;
+use ty_module_resolver::{BuildInput, Db as ModuleResolverDb};
 
 #[cfg(any(test, feature = "testing"))]
 use crate::program::{Program, ProgramSettings};
@@ -16,6 +17,23 @@ pub trait Db: ModuleResolverDb {
     /// to `by check`, and that is why this is not [`Db::should_check_file`]
     fn is_project_source(&self, file: File) -> bool {
         self.should_check_file(file)
+    }
+
+    /// basedpython: the root of the project, which `by build` lays out a file below no module
+    /// root relative to, `None` for a database of no project
+    fn project_root(&self) -> Option<&SystemPath> {
+        None
+    }
+
+    /// basedpython: whether the project's configuration has `by build` leave the path `path` of
+    /// the project out of the tree it lays the project out in, which says nothing of it is a
+    /// module of the program. a database of no project has no configuration to say so
+    ///
+    /// the build's own rules, which leave out more, are
+    /// [`ty_module_resolver::left_out_by_the_build`]'s
+    fn leaves_out_of_build(&self, path: &SystemPath, input: BuildInput) -> bool {
+        let _ = (path, input);
+        false
     }
 
     /// basedpython: whether a `let` / `var` declaration written inside a block is

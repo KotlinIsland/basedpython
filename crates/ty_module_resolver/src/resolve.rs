@@ -756,6 +756,9 @@ pub struct SearchPaths {
 
     /// directories below a package root declared to stay namespace packages
     namespace_packages: Box<[SystemPathBuf]>,
+
+    /// the directories of `PYTHONPATH`, which are also among the extra search paths
+    python_path: Box<[SystemPathBuf]>,
 }
 
 impl fmt::Debug for SearchPaths {
@@ -770,6 +773,7 @@ impl fmt::Debug for SearchPaths {
             typeshed_versions: _,
             package_roots,
             namespace_packages,
+            python_path,
         } = self;
 
         f.debug_struct("SearchPaths")
@@ -779,6 +783,7 @@ impl fmt::Debug for SearchPaths {
             .field("site_packages", site_packages)
             .field("package_roots", package_roots)
             .field("namespace_packages", namespace_packages)
+            .field("python_path", python_path)
             .finish_non_exhaustive()
     }
 }
@@ -804,6 +809,7 @@ impl SearchPaths {
 
         let SearchPathSettings {
             extra_paths,
+            python_path,
             src_roots,
             custom_typeshed: typeshed,
             site_packages_paths,
@@ -825,6 +831,23 @@ impl SearchPaths {
                 },
             )?;
             static_paths.extend(path);
+        }
+
+        let mut python_path_directories = Vec::with_capacity(python_path.len());
+        for path in python_path {
+            let path = canonicalize(path, system);
+            tracing::debug!("Adding `PYTHONPATH` search-path `{path}`");
+
+            let path = strategy.fallback_opt(
+                SearchPath::extra(system, path).map_err(SearchPathSettingsError::from),
+                |err| {
+                    tracing::debug!("Skipping invalid `PYTHONPATH` search-path: {err}");
+                },
+            )?;
+            if let Some(path) = path {
+                python_path_directories.extend(path.as_system_path().map(SystemPath::to_path_buf));
+                static_paths.push(path);
+            }
         }
 
         for src_root in src_roots {
@@ -954,6 +977,7 @@ impl SearchPaths {
             typeshed_versions,
             package_roots: package_roots.clone().into_boxed_slice(),
             namespace_packages: namespace_packages.clone().into_boxed_slice(),
+            python_path: python_path_directories.into_boxed_slice(),
         })
     }
 
@@ -969,6 +993,7 @@ impl SearchPaths {
             typeshed_versions: vendored_typeshed_versions(vendored),
             package_roots: Box::default(),
             namespace_packages: Box::default(),
+            python_path: Box::default(),
         }
     }
 
@@ -1039,6 +1064,12 @@ impl SearchPaths {
     /// Returns the directories below a package root declared to stay namespace packages.
     pub fn namespace_packages(&self) -> &[SystemPathBuf] {
         &self.namespace_packages
+    }
+
+    /// Returns the directories of `PYTHONPATH`, which python searches after the directory of the
+    /// program and before the standard library.
+    pub(crate) fn python_path(&self) -> &[SystemPathBuf] {
+        &self.python_path
     }
 }
 
@@ -1309,6 +1340,37 @@ fn desperately_resolve_name<'db>(
     let search_paths = absolute_desperate_search_paths(db, importing_file).unwrap_or_default();
     let context = ResolverContext::new(db, resolver_environment, mode);
     ModuleSearchCursor::with_supplied_search_paths(&context, search_paths).resolve_name(name)
+}
+
+/// the search paths after the extra search paths and the first-party roots: the standard library
+/// and the installed packages, editable installs among them
+#[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
+fn search_paths_after_first_party<'db>(
+    db: &'db dyn Db,
+    resolver_environment: ResolverEnvironment<'db>,
+) -> Box<[SearchPath]> {
+    search_paths(db, resolver_environment, ModuleResolveMode::Typing)
+        .filter(|search_path| !search_path.is_extra() && !search_path.is_first_party())
+        .cloned()
+        .collect()
+}
+
+/// what `name` resolves to in the search paths after the extra search paths and the first-party
+/// roots, which is what python imports of it where nothing it searches before them provides it
+pub(crate) fn resolve_module_after_first_party<'db>(
+    db: &'db dyn Db,
+    resolver_environment: ResolverEnvironment<'db>,
+    name: &ModuleName,
+) -> Option<Module<'db>> {
+    let context = ResolverContext::new(db, resolver_environment, ModuleResolveMode::Typing);
+    ModuleSearchCursor::with_supplied_search_paths(
+        &context,
+        search_paths_after_first_party(db, resolver_environment),
+    )
+    .resolve_name(name)?
+    .into_iter()
+    .next()
+    .map(|candidate| candidate.into_module(db, resolver_environment, name))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize)]
@@ -1770,7 +1832,8 @@ fn is_directory_package(context: &ResolverContext, directory: &ModulePath) -> bo
 
 /// Whether `directory` would be a regular package if it had no initializer of its own.
 fn is_package_without_initializer(context: &ResolverContext, directory: &ModulePath) -> bool {
-    if !directory.search_path().is_first_party() || !directory.is_importable_directory() {
+    // the build never lays out a directory it leaves out, and so never writes it an initializer
+    if !directory.search_path().is_first_party() || !directory.is_laid_out_directory() {
         return false;
     }
     let Some(path) = directory.to_system_path() else {
@@ -1879,19 +1942,23 @@ const RUNTIME_PACKAGE_INITIALIZERS: [&str; 2] = ["__init__.py", "__init__.by"];
 /// Whether `directory` holds an importable basedpython module, other than its own initializer
 /// when `initializer` is [`Initializer::Uncounted`], at any depth.
 ///
-/// Only importable directories are looked into: a module in a directory whose name is not an
-/// identifier cannot be imported through this one. That also leaves out hidden directories, and a
-/// build's own output, which holds a copy of every source it built, is not looked into either.
+/// Only the directories whose modules are modules of the tree the build lays out are looked into
+/// ([`is_module_directory`]): a module in a directory whose name is not an identifier cannot be
+/// imported through this one, and a directory the build leaves out holds no module python
+/// imports. A build's own output, which holds a copy of every source it built, is not looked into
+/// either.
 fn holds_basedpython_module(db: &dyn Db, directory: File, initializer: Initializer) -> bool {
     let FilePath::System(path) = directory.path(db) else {
         return false;
     };
+    // asked for on its own, so that an output's listing, which changes with every file a build
+    // writes, is never read
+    if system_path_to_file(db, path.join(BUILD_MANIFEST)).is_ok() {
+        return false;
+    }
     let Ok(listing) = directory_listing(db, path) else {
         return false;
     };
-    if listing.file_type(BUILD_MANIFEST).is_some() {
-        return false;
-    }
     let mut subdirectories = Vec::new();
     for (name, file_type) in listing.iter() {
         match file_type {
@@ -1909,7 +1976,7 @@ fn holds_basedpython_module(db: &dyn Db, directory: File, initializer: Initializ
             // a symlinked directory is not looked into: it can point back up the tree, and a walk
             // following it would not end
             FileType::Directory => {
-                if is_identifier(name) {
+                if is_module_directory(name) {
                     subdirectories.push(name);
                 }
             }
@@ -1938,6 +2005,30 @@ enum Initializer {
 /// The file a build writes at the top of its output, recording what it wrote there, and, by
 /// being there, marking the directory as an output.
 pub const BUILD_MANIFEST: &str = ".by-manifest";
+
+/// The names of the directories a build never lays out, at any depth of the project: virtual
+/// environments, caches and build outputs, none of which hold the project's own modules.
+pub const UNBUILT_DIRECTORIES: &[&str] = &[
+    "env",
+    ".env",
+    "site-packages",
+    "__pycache__",
+    ".pytest_cache",
+    "build",
+    "out",
+    // rust's build directory, which a basedpython project has whenever it also has an extension
+    // crate
+    "target",
+];
+
+/// Whether the modules in a directory named `name` are modules of the tree a build lays out: an
+/// import can name the directory, and it is none the build leaves out ([`UNBUILT_DIRECTORIES`]).
+///
+/// What a directory that is not one holds provides no module to python running the build, so
+/// the build gives no package of it an initializer.
+pub(crate) fn is_module_directory(name: &str) -> bool {
+    is_identifier(name) && !UNBUILT_DIRECTORIES.contains(&name)
+}
 
 /// Determines whether a package is a legacy namespace package.
 ///
@@ -3958,6 +4049,30 @@ not_a_directory
 
         let lib = resolve_module_confident(&db, &ModuleName::new_static("lib").unwrap()).unwrap();
         assert_matches!(lib, Module::Namespace(_));
+    }
+
+    /// the build never lays out a directory named `build`, so it never writes one an initializer,
+    /// and the modules in it make no package of the directory holding it either. both are
+    /// namespace packages, through which the module is resolved all the same
+    #[test]
+    fn a_directory_the_build_leaves_out_is_no_directory_package() {
+        let TestCase { db, src, .. } = TestCaseBuilder::new()
+            .with_src_files(&[("app/a.py", ""), ("app/build/steps.by", "")])
+            .build();
+
+        for directory in ["app", "app/build"] {
+            assert!(
+                !is_directory_package_at(&db, db.resolver_environment(), &src.join(directory)),
+                "{directory}"
+            );
+        }
+        let steps =
+            resolve_module_confident(&db, &ModuleName::new_static("app.build.steps").unwrap())
+                .unwrap();
+        assert_eq!(
+            steps.file(&db).unwrap().path(&db),
+            &FilePath::System(src.join("app/build/steps.by").into())
+        );
     }
 
     /// a module python cannot import through a directory does not make that directory a

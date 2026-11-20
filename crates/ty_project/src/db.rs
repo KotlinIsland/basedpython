@@ -19,7 +19,7 @@ use ruff_db::system::{DbWithWritableSystem, System, SystemPath, WritableSystem};
 use ruff_db::vendored::VendoredFileSystem;
 use ruff_ranged_value::ValueSource;
 use salsa::{Database, Event, Setter};
-use ty_module_resolver::system_module_search_paths;
+use ty_module_resolver::{BuildInput, system_module_search_paths};
 use ty_python_core::ProgramFile;
 use ty_python_core::program::{
     FallibleStrategy, MisconfigurationStrategy, Program, UseDefaultStrategy,
@@ -718,6 +718,15 @@ impl ty_python_core::Db for ProjectDatabase {
     fn is_project_source(&self, file: File) -> bool {
         self.project
             .is_none_or(|project| project.is_source_file(self, file))
+    }
+
+    fn project_root(&self) -> Option<&SystemPath> {
+        self.project.map(|project| project.root(self))
+    }
+
+    fn leaves_out_of_build(&self, path: &SystemPath, input: BuildInput) -> bool {
+        self.project
+            .is_some_and(|project| crate::build_output::leaves_out(self, project, path, input))
     }
 
     fn block_scoped_declarations(&self, file: File) -> bool {

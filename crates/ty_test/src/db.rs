@@ -188,6 +188,10 @@ impl ty_python_core::Db for Db {
         !file.path(self).is_vendored_path()
     }
 
+    fn project_root(&self) -> Option<&SystemPath> {
+        Some(SystemPath::new("/src"))
+    }
+
     fn block_scoped_declarations(&self, file: File) -> bool {
         file_settings(self, file)
             .analysis(self)

@@ -1,0 +1,1518 @@
+//! the module names `by check` and python, importing from the tree `by build` lays the project out
+//! in, resolve to different modules
+//!
+//! `by build`, `by run` and `by compile` lay every module root inside the project out in one
+//! directory, a file below no root relative to the project root, and run python with that
+//! directory first on `sys.path`, followed by `PYTHONPATH`, the standard library and the installed
+//! packages. `by check` searches the extra search paths (`PYTHONPATH` among them), then the
+//! first-party roots, then the standard library and the installed packages, editable installs
+//! among them. the two can take a name from different places, and a program `by check` passes
+//! would then run a module other than the one checked, or fail to import one `by check` resolved
+//!
+//! so for a name, `by check`'s answer is asked of its own resolver, and python's is worked out
+//! from the tree as the build lays it out ([`Tree`]), searched as python's import system searches
+//! a directory: of a name, it takes a package before a module, an extension module before a
+//! source and a source before bytecode, and makes a directory without an initializer a portion of
+//! a namespace package only where no directory on its path holds a module or a package of the
+//! name. python imports a builtin module before it searches any directory, and never reads a
+//! stub. the tree holds no file the build leaves out: one the project's configuration excludes,
+//! one in a directory the build never lays out, a symlink, one outside the project. `by check` and
+//! python agree on a name where they take the same module file, or the same directory package, or
+//! where `by check` reads a stub of the kind of what python imports, which is what a stub is for
+//!
+//! every name every module root, extra search path and editable install provides is asked about,
+//! and every name inside a package the two agree on. a namespace package `by check` reads where
+//! python finds nothing is no disagreement of its own: the names inside it are asked about in
+//! turn, python finding none of them, so a namespace package holding no module is never one. a
+//! module `by check` resolves where python finds nothing is one, unless the build leaves it out by
+//! a rule of its own or of the project's configuration ([`Tree::leaves_out`]), which says it is no
+//! module of the program. so where python finds nothing of a name, and the build leaves out by
+//! such a rule everything that provides it, `by check` is not asked about it: whatever it resolves
+//! the name to is one of those, a namespace package of them, or nothing. asking would read the
+//! directories the build never lays out, which a build, a run or a test writes into all the time.
+//! inside a directory the build leaves out by such a rule, where python finds nothing, nothing is
+//! asked about. a directory that is itself a search path provides no name to the one holding it
+
+use std::cell::RefCell;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::rc::Rc;
+
+use ruff_db::files::{FilePath, directory_listing, system_path_to_file};
+use ruff_db::system::{FileType, SystemPath, SystemPathBuf};
+use ruff_python_stdlib::identifiers::is_identifier;
+use rustc_hash::FxHashMap;
+
+use crate::module::{Module, ModuleKind};
+use crate::resolve::{BUILD_MANIFEST, UNBUILT_DIRECTORIES, resolve_module_after_first_party};
+use crate::{
+    Db, ModuleName, ModuleResolveMode, ResolverEnvironment, is_directory_package_at,
+    resolve_module_confident, resolve_real_module_confident, search_paths,
+};
+
+/// what reads a module file
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Form {
+    /// an extension module, which python's finder tries first
+    Extension,
+    /// a source, `.py`, or `.by` for `by check`
+    Source,
+    /// bytecode, `.pyc`, which python's finder tries last
+    Bytecode,
+    /// a stub, `.pyi` or `.byi`, which only `by check` reads
+    Stub,
+}
+
+/// the name `by check` finds the module file `file` as, and what reads it, `None` for a file that
+/// is no module
+///
+/// a module `name` is `name` followed by a suffix: a source, stub or bytecode suffix, or one of
+/// the interpreter's extension suffixes ([`extension_module_name`]). a name that is no identifier
+/// is no module an import can name
+fn module_file(file: &str) -> Option<(&str, Form)> {
+    let (name, form) = [
+        (".py", Form::Source),
+        (".by", Form::Source),
+        (".pyi", Form::Stub),
+        (".byi", Form::Stub),
+        (".pyc", Form::Bytecode),
+    ]
+    .into_iter()
+    .find_map(|(suffix, form)| Some((file.strip_suffix(suffix)?, form)))
+    .or_else(|| Some((extension_module_name(file)?, Form::Extension)))?;
+    is_identifier(name).then_some((name, form))
+}
+
+/// the name python imports the file `file` as, and what reads it, `None` for a file python never
+/// imports: a stub, a basedpython source, or no module at all
+fn imported_file(file: &str) -> Option<(&str, Form)> {
+    let (name, form) = [(".py", Form::Source), (".pyc", Form::Bytecode)]
+        .into_iter()
+        .find_map(|(suffix, form)| Some((file.strip_suffix(suffix)?, form)))
+        .or_else(|| Some((extension_module_name(file)?, Form::Extension)))?;
+    is_identifier(name).then_some((name, form))
+}
+
+/// what is left of the extension module file `file` once one of cpython's extension suffixes is
+/// taken off it, `None` for a file without one
+///
+/// an interpreter finds an extension module as its name followed by one of its extension
+/// suffixes. cpython's are `.so` (`.pyd` on windows), the stable abi's `.abi3.so`, and one naming
+/// the interpreter's own abi, which begins `.cpython-` (`.cpython-313-darwin.so`), or on windows
+/// `.cp` and the version (`.cp313-win_amd64.pyd`). no other dotted part comes off, so `a.b.so` is
+/// the module `a.b`, which no import can name
+fn extension_module_name(file: &str) -> Option<&str> {
+    if let Some(stem) = file.strip_suffix(".so") {
+        Some(match stem.rsplit_once('.') {
+            Some((name, tag)) if tag == "abi3" || tag.starts_with("cpython-") => name,
+            _ => stem,
+        })
+    } else {
+        let stem = file.strip_suffix(".pyd")?;
+        Some(match stem.rsplit_once('.') {
+            Some((name, tag))
+                if tag
+                    .strip_prefix("cp")
+                    .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit())) =>
+            {
+                name
+            }
+            _ => stem,
+        })
+    }
+}
+
+/// what the build does with a path of the project
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BuildInput {
+    /// a directory, which the build walks into
+    Directory,
+    /// a basedpython source, which the build transpiles
+    Source,
+    /// any other file, which the build copies
+    File,
+}
+
+impl BuildInput {
+    /// what the build does with the file `path`
+    fn of_file(path: &SystemPath) -> Self {
+        if path.extension() == Some("by") {
+            BuildInput::Source
+        } else {
+            BuildInput::File
+        }
+    }
+}
+
+/// whether the build, by a rule of its own, lays out nothing of the path `path` of the project
+/// `project_root`: a hidden directory or one of [`UNBUILT_DIRECTORIES`] holds it, or is it, or a
+/// build's own output does, which its manifest marks, or it is a symlink or below one, which the
+/// build never follows. a path outside the project is left out by no rule: the build lays out
+/// nothing outside the project at all
+///
+/// the rules the project's configuration adds are the caller's to add
+pub fn left_out_by_the_build(
+    db: &dyn Db,
+    project_root: &SystemPath,
+    path: &SystemPath,
+    input: BuildInput,
+) -> bool {
+    let Ok(below) = path.strip_prefix(project_root) else {
+        return false;
+    };
+    let directories = match input {
+        BuildInput::Directory => Some(below),
+        BuildInput::Source | BuildInput::File => below.parent(),
+    };
+    let Some(directories) = directories else {
+        return false;
+    };
+    if directories.components().any(|component| {
+        let name = component.as_str();
+        name.starts_with('.') || UNBUILT_DIRECTORIES.contains(&name)
+    }) || crosses_symlink(db, project_root, path)
+    {
+        return true;
+    }
+    let directory = match input {
+        BuildInput::Directory => Some(path),
+        BuildInput::Source | BuildInput::File => path.parent(),
+    };
+    // the manifest is asked for on its own, and not through the directory's listing, which a
+    // build changes with every file it writes there
+    directory.is_some_and(|directory| {
+        directory
+            .ancestors()
+            .take_while(|ancestor| *ancestor != project_root)
+            .any(|ancestor| system_path_to_file(db, ancestor.join(BUILD_MANIFEST)).is_ok())
+    })
+}
+
+/// the project file a file of the tree is laid out from
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// a copy of the file, or what the build made of it
+    File(SystemPathBuf),
+    /// nothing: the build writes the empty initializer of the directory package, the project
+    /// directory, itself
+    Initializer(SystemPathBuf),
+    /// more than one file, all laid out at one path, which the build refuses
+    Collision(Box<[SystemPathBuf]>),
+}
+
+impl Origin {
+    /// the project directory `depth` directories above the file, which the tree lays out
+    /// `depth` directories above the file's own place
+    fn directory(&self, depth: usize) -> Vec<SystemPathBuf> {
+        let above = |file: &SystemPath| file.ancestors().nth(depth).map(SystemPath::to_path_buf);
+        match self {
+            Origin::File(file) => above(file).into_iter().collect(),
+            // the initializer stands where the directory's own would
+            Origin::Initializer(directory) => directory
+                .ancestors()
+                .nth(depth.saturating_sub(1))
+                .map(SystemPath::to_path_buf)
+                .into_iter()
+                .collect(),
+            Origin::Collision(files) => files.iter().filter_map(|file| above(file)).collect(),
+        }
+    }
+
+    /// the origin of a file laid out from all of `files`, at least one
+    fn of(mut files: Vec<SystemPathBuf>) -> Self {
+        if files.len() == 1
+            && let Some(file) = files.pop()
+        {
+            Origin::File(file)
+        } else {
+            Origin::Collision(files.into_boxed_slice())
+        }
+    }
+}
+
+/// an entry of a directory of the tree
+#[derive(Clone, Debug)]
+pub enum TreeEntry {
+    File(Origin),
+    /// a directory, with the project directories laid out in it
+    Directory(Vec<SystemPathBuf>),
+}
+
+/// the tree the build lays the project out in, which python imports the project's modules from
+pub trait Tree {
+    /// the entries directly in the directory of the tree whose path below the top of the tree is
+    /// `directory`, by name
+    fn listing(&self, db: &dyn Db, directory: &[String]) -> BTreeMap<String, TreeEntry>;
+
+    /// whether the build leaves the path `path` of the project out of the tree by a rule of its
+    /// own ([`left_out_by_the_build`]) or of the project's configuration, which says nothing of
+    /// it is a module of the program
+    ///
+    /// the build leaves out more than that: a symlink, and anything outside the project. a module
+    /// `by check` resolves there is one a program it passes can import, and python cannot
+    fn leaves_out(&self, db: &dyn Db, path: &SystemPath, input: BuildInput) -> bool;
+
+    /// `path` with its symlinks resolved, as far as they resolve
+    fn canonical(&self, db: &dyn Db, path: &SystemPath) -> SystemPathBuf;
+}
+
+/// whether the build leaves a path out of the tree by a rule ([`Tree::leaves_out`])
+type LeavesOut<'a> = dyn Fn(&SystemPath, BuildInput) -> bool + 'a;
+
+/// a tree the build has laid out, as the files it wrote there
+pub struct LaidOutTree<'a> {
+    files: BTreeMap<Vec<String>, Origin>,
+    leaves_out: Box<LeavesOut<'a>>,
+}
+
+impl<'a> LaidOutTree<'a> {
+    /// a tree of no file yet, of a build that leaves a path out by its rules where `leaves_out`
+    /// says it does ([`Tree::leaves_out`])
+    pub fn new(leaves_out: impl Fn(&SystemPath, BuildInput) -> bool + 'a) -> Self {
+        Self {
+            files: BTreeMap::new(),
+            leaves_out: Box::new(leaves_out),
+        }
+    }
+
+    /// record the file at `path` below the top of the tree, laid out from `origin`
+    pub fn add(&mut self, path: Vec<String>, origin: Origin) {
+        self.files.insert(path, origin);
+    }
+}
+
+impl Tree for LaidOutTree<'_> {
+    fn listing(&self, _db: &dyn Db, directory: &[String]) -> BTreeMap<String, TreeEntry> {
+        let mut listing = BTreeMap::new();
+        for (path, origin) in self.files.range(directory.to_vec()..) {
+            let Some(below) = path.strip_prefix(directory) else {
+                break;
+            };
+            match below {
+                [] => {}
+                [name] => {
+                    listing.insert(name.clone(), TreeEntry::File(origin.clone()));
+                }
+                [name, inside @ ..] => {
+                    let entry = listing
+                        .entry(name.clone())
+                        .or_insert_with(|| TreeEntry::Directory(Vec::new()));
+                    if let TreeEntry::Directory(directories) = entry {
+                        for directory in origin.directory(inside.len()) {
+                            if !directories.contains(&directory) {
+                                directories.push(directory);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        listing
+    }
+
+    fn leaves_out(&self, _db: &dyn Db, path: &SystemPath, input: BuildInput) -> bool {
+        (self.leaves_out)(path, input)
+    }
+
+    // the build runs once, and changes nothing a later run would have to notice
+    fn canonical(&self, db: &dyn Db, path: &SystemPath) -> SystemPathBuf {
+        db.system()
+            .canonicalize_path(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+/// the tree the build would lay the project out in, worked out from the project's files: each
+/// file below a placement root at its path below the deepest one holding it, and each file below
+/// none at its path below the project root
+///
+/// a file is left out as the build leaves it out: one `leaves_out` says it leaves out
+/// ([`Tree::leaves_out`]), and a symlink, or one below a symlink. a basedpython source is laid out
+/// as the python the build makes of it, a directory where the build lays out a file below it, and
+/// a directory package with the initializer the build writes it
+pub struct PredictedTree<'a> {
+    resolver_environment: ResolverEnvironment<'a>,
+    project_root: Option<&'a SystemPath>,
+    /// the directories files are laid out relative to
+    bases: Vec<SystemPathBuf>,
+    leaves_out: &'a LeavesOut<'a>,
+    /// whether the build lays out a file below each project directory asked about
+    holds: RefCell<FxHashMap<SystemPathBuf, bool>>,
+}
+
+impl<'a> PredictedTree<'a> {
+    pub fn new(
+        db: &dyn Db,
+        resolver_environment: ResolverEnvironment<'a>,
+        project_root: Option<&'a SystemPath>,
+        leaves_out: &'a LeavesOut<'a>,
+    ) -> Self {
+        let mut bases = match project_root {
+            Some(project_root) => placement_roots(db, resolver_environment, project_root),
+            None => resolver_environment
+                .search_paths(db)
+                .first_party_roots()
+                .map(SystemPath::to_path_buf)
+                .collect(),
+        };
+        if let Some(project_root) = project_root
+            && !bases.iter().any(|base| base.as_path() == project_root)
+        {
+            bases.push(project_root.to_path_buf());
+        }
+        Self {
+            resolver_environment,
+            project_root,
+            bases,
+            leaves_out,
+            holds: RefCell::default(),
+        }
+    }
+
+    /// the directory of `base` the build lays out at `directory` below the top of the tree,
+    /// `None` where it lays none out there: where `base` is below a symlink, or a directory
+    /// between them is a symlink, another base, one the build leaves out or none at all
+    fn laid_out_directory(
+        &self,
+        db: &dyn Db,
+        base: &SystemPath,
+        directory: &[String],
+    ) -> Option<SystemPathBuf> {
+        if (self.leaves_out)(base, BuildInput::Directory)
+            || self
+                .project_root
+                .is_some_and(|root| crosses_symlink(db, root, base))
+        {
+            return None;
+        }
+        let mut path = base.to_path_buf();
+        for name in directory {
+            let entries = directory_listing(db, &path).ok()?;
+            if entries.file_type(name) != Some(FileType::Directory) {
+                return None;
+            }
+            path.push(name);
+            if self.bases.contains(&path) || (self.leaves_out)(&path, BuildInput::Directory) {
+                return None;
+            }
+        }
+        Some(path)
+    }
+
+    /// the name the build lays the project file `name` in the directory `directory` out as, `None`
+    /// where it leaves it out
+    fn laid_out_file(&self, directory: &SystemPath, name: &str) -> Option<String> {
+        let path = directory.join(name);
+        if let Some(stem) = name.strip_suffix(".by") {
+            (!(self.leaves_out)(&path, BuildInput::Source)).then(|| format!("{stem}.py"))
+        } else {
+            (!(self.leaves_out)(&path, BuildInput::File)).then(|| name.to_owned())
+        }
+    }
+
+    /// whether the build lays out a file below the project directory `directory`, which it walks
+    /// into
+    fn holds_laid_out_file(&self, db: &dyn Db, directory: &SystemPath) -> bool {
+        if let Some(holds) = self.holds.borrow().get(directory) {
+            return *holds;
+        }
+        let holds = directory_listing(db, directory).is_ok_and(|entries| {
+            entries.iter().any(|(name, file_type)| match file_type {
+                FileType::File => self.laid_out_file(directory, name).is_some(),
+                FileType::Directory => {
+                    let entry = directory.join(name);
+                    !self.bases.contains(&entry)
+                        && !(self.leaves_out)(&entry, BuildInput::Directory)
+                        && self.holds_laid_out_file(db, &entry)
+                }
+                FileType::Symlink => false,
+            })
+        });
+        self.holds
+            .borrow_mut()
+            .insert(directory.to_path_buf(), holds);
+        holds
+    }
+}
+
+/// whether a directory or file between `project_root` and `path`, `path` included, is a symlink,
+/// which the build never follows
+fn crosses_symlink(db: &dyn Db, project_root: &SystemPath, path: &SystemPath) -> bool {
+    let Ok(below) = path.strip_prefix(project_root) else {
+        return false;
+    };
+    let mut directory = project_root.to_path_buf();
+    for component in below.components() {
+        let name = component.as_str();
+        if directory_listing(db, &directory)
+            .is_ok_and(|entries| entries.file_type(name) == Some(FileType::Symlink))
+        {
+            return true;
+        }
+        directory.push(name);
+    }
+    false
+}
+
+impl Tree for PredictedTree<'_> {
+    fn listing(&self, db: &dyn Db, directory: &[String]) -> BTreeMap<String, TreeEntry> {
+        let mut files: BTreeMap<String, Vec<SystemPathBuf>> = BTreeMap::new();
+        let mut directories: BTreeMap<String, Vec<SystemPathBuf>> = BTreeMap::new();
+        let mut projects = Vec::new();
+        for base in &self.bases {
+            let Some(path) = self.laid_out_directory(db, base, directory) else {
+                continue;
+            };
+            let Ok(entries) = directory_listing(db, &path) else {
+                continue;
+            };
+            for (name, file_type) in entries.iter() {
+                let entry = path.join(name);
+                match file_type {
+                    FileType::Symlink => {}
+                    FileType::File => {
+                        if let Some(laid_out) = self.laid_out_file(&path, name) {
+                            files.entry(laid_out).or_default().push(entry);
+                        }
+                    }
+                    FileType::Directory => {
+                        if !self.bases.contains(&entry)
+                            && !(self.leaves_out)(&entry, BuildInput::Directory)
+                            && self.holds_laid_out_file(db, &entry)
+                        {
+                            directories.entry(name.to_owned()).or_default().push(entry);
+                        }
+                    }
+                }
+            }
+            if self.holds_laid_out_file(db, &path) {
+                projects.push(path);
+            }
+        }
+        let mut listing: BTreeMap<String, TreeEntry> = directories
+            .into_iter()
+            .map(|(name, directories)| (name, TreeEntry::Directory(directories)))
+            .collect();
+        for (name, files) in files {
+            if let Entry::Vacant(entry) = listing.entry(name) {
+                entry.insert(TreeEntry::File(Origin::of(files)));
+            }
+        }
+        if !directory.is_empty()
+            && !listing.contains_key("__init__.py")
+            && let Some(package) = projects
+                .into_iter()
+                .find(|project| is_directory_package_at(db, self.resolver_environment, project))
+        {
+            listing.insert(
+                "__init__.py".to_owned(),
+                TreeEntry::File(Origin::Initializer(package)),
+            );
+        }
+        listing
+    }
+
+    fn leaves_out(&self, _db: &dyn Db, path: &SystemPath, input: BuildInput) -> bool {
+        (self.leaves_out)(path, input)
+    }
+
+    /// a symlink outside the project is taken as it stands: the project's own files are what a
+    /// change to the project changes. resolving one inside it reads the file system behind the
+    /// database's back, which a later revision then has to ask again
+    fn canonical(&self, db: &dyn Db, path: &SystemPath) -> SystemPathBuf {
+        if self
+            .project_root
+            .is_some_and(|root| crosses_symlink(db, root, path))
+        {
+            db.report_untracked_read();
+            db.system()
+                .canonicalize_path(path)
+                .unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        }
+    }
+}
+
+/// the directories inside the project `project_root` that the build lays files out relative to,
+/// in the order they are searched in: every system search path inside it
+///
+/// the build places each file below the deepest of them holding it, and each file below none
+/// relative to the project root
+pub fn placement_roots(
+    db: &dyn Db,
+    resolver_environment: ResolverEnvironment<'_>,
+    project_root: &SystemPath,
+) -> Vec<SystemPathBuf> {
+    let mut roots: Vec<SystemPathBuf> = Vec::new();
+    for path in search_paths(db, resolver_environment, ModuleResolveMode::Typing)
+        .filter_map(|search_path| search_path.as_system_path())
+        .filter(|path| path.starts_with(project_root))
+    {
+        if !roots.iter().any(|root| root.as_path() == path) {
+            roots.push(path.to_path_buf());
+        }
+    }
+    roots
+}
+
+/// a directory python searches for a name
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PythonDirectory {
+    /// a directory of the tree, by its path below the top of the tree
+    Tree(Vec<String>),
+    /// a directory outside the tree, as of `PYTHONPATH`
+    System(SystemPathBuf),
+    /// the standard library and the installed packages, which `by check` searches in the same
+    /// order after its first-party roots, and which python searches last
+    Rest,
+}
+
+impl PythonDirectory {
+    fn child(&self, name: &str) -> Self {
+        match self {
+            PythonDirectory::Tree(path) => {
+                let mut path = path.clone();
+                path.push(name.to_owned());
+                PythonDirectory::Tree(path)
+            }
+            PythonDirectory::System(path) => PythonDirectory::System(path.join(name)),
+            PythonDirectory::Rest => PythonDirectory::Rest,
+        }
+    }
+}
+
+/// what python can import from a directory
+#[derive(Default)]
+struct PythonListing {
+    /// the module files, by the name python imports each as, each with what reads it
+    modules: BTreeMap<String, (Form, Origin)>,
+    /// the directories, by name, each with the project directories laid out in it
+    directories: BTreeMap<String, Vec<SystemPathBuf>>,
+}
+
+impl PythonListing {
+    fn add_file(&mut self, name: &str, origin: Origin) {
+        let Some((module, form)) = imported_file(name) else {
+            return;
+        };
+        match self.modules.get(module) {
+            Some((found, _)) if *found <= form => {}
+            _ => {
+                self.modules.insert(module.to_owned(), (form, origin));
+            }
+        }
+    }
+}
+
+/// what python finds of a name in one directory, as `FileFinder.find_spec` finds it
+enum Found {
+    Package {
+        initializer: Origin,
+        directory: PythonDirectory,
+        projects: Vec<SystemPathBuf>,
+    },
+    Module(Origin),
+    Portion(PythonDirectory),
+    Nothing,
+}
+
+/// what python imports a name as, from the directories of the path it searches for it, as
+/// `PathFinder` imports it
+enum Imported {
+    /// a module or a package of the tree or `PYTHONPATH`, by the file python runs
+    Loaded {
+        origin: Origin,
+        /// for a package, its directory and the project directories laid out in it
+        package: Option<(PythonDirectory, Vec<SystemPathBuf>)>,
+    },
+    /// a namespace package of these portions, and no others, the standard library's and the
+    /// installed packages' where [`PythonDirectory::Rest`] is one
+    Namespace(Vec<PythonDirectory>),
+    /// a builtin module, which python imports before it searches any directory
+    Builtin,
+    /// a module or package of the standard library or the installed packages, as `by check`
+    /// resolves it there, which python finds after nothing in the tree or `PYTHONPATH`
+    Installed,
+    Nothing,
+}
+
+/// what `by check` resolves a name to
+enum Checked {
+    Unresolved,
+    Namespace,
+    File {
+        path: FilePath,
+        package: bool,
+        /// from an extra search path or a first-party root
+        first: bool,
+    },
+    Directory {
+        path: SystemPathBuf,
+        first: bool,
+    },
+}
+
+impl Checked {
+    fn of(db: &dyn Db, module: Option<Module<'_>>) -> Self {
+        let Some(module) = module else {
+            return Checked::Unresolved;
+        };
+        let first = module
+            .search_path(db)
+            .is_some_and(|search_path| search_path.is_extra() || search_path.is_first_party());
+        match module {
+            Module::Namespace(_) => Checked::Namespace,
+            Module::File(_) => match module.file(db) {
+                Some(file) => Checked::File {
+                    path: file.path(db).clone(),
+                    package: module.kind(db) == ModuleKind::Package,
+                    first,
+                },
+                None => Checked::Unresolved,
+            },
+            Module::Directory(_) => {
+                let path = module
+                    .search_path(db)
+                    .and_then(|search_path| search_path.as_system_path())
+                    .map(|root| {
+                        let mut path = root.to_path_buf();
+                        for component in module.name(db).components() {
+                            path.push(component);
+                        }
+                        path
+                    });
+                match path {
+                    Some(path) => Checked::Directory { path, first },
+                    None => Checked::Unresolved,
+                }
+            }
+        }
+    }
+}
+
+fn is_stub(path: &FilePath) -> bool {
+    matches!(path.extension(), Some("pyi" | "byi"))
+}
+
+/// what a disagreement leaves python and `by check` to do with the names inside a package
+enum Agreement {
+    /// nothing below the name needs asking about
+    Settled,
+    /// the two agree on the name, a package to both, and python searches these directories for
+    /// the names inside it, none where it finds nothing of a namespace package `by check` reads
+    Package(Vec<PythonDirectory>),
+    Disagreement,
+}
+
+/// what a directory provides a name as
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Provision {
+    /// a module file, or a symlink to one
+    File,
+    /// a directory, whose names can be asked about in turn
+    Directory,
+    /// a symlink to a directory, which can point back up the tree, and which the build never
+    /// follows: every module `by check` resolves through it is one the build leaves out by a rule
+    LinkedDirectory,
+}
+
+struct Walk<'db, 'a> {
+    db: &'db dyn Db,
+    resolver_environment: ResolverEnvironment<'db>,
+    tree: &'a dyn Tree,
+    /// every search path, and the project root: no name in another one's directory is its own
+    roots: BTreeSet<SystemPathBuf>,
+    listings: RefCell<FxHashMap<PythonDirectory, Rc<PythonListing>>>,
+    found: Vec<ShadowedModule>,
+}
+
+impl Walk<'_, '_> {
+    fn listing(&self, directory: &PythonDirectory) -> Rc<PythonListing> {
+        if let Some(listing) = self.listings.borrow().get(directory) {
+            return Rc::clone(listing);
+        }
+        let mut listing = PythonListing::default();
+        match directory {
+            PythonDirectory::Tree(path) => {
+                for (name, entry) in self.tree.listing(self.db, path) {
+                    match entry {
+                        TreeEntry::File(origin) => listing.add_file(&name, origin),
+                        TreeEntry::Directory(projects) => {
+                            if is_identifier(&name) {
+                                listing.directories.insert(name, projects);
+                            }
+                        }
+                    }
+                }
+            }
+            PythonDirectory::System(path) => {
+                if let Ok(entries) = directory_listing(self.db, path) {
+                    for (name, _) in entries.iter() {
+                        if imported_file(name).is_some()
+                            && entries.entry_is_file(self.db, path, name)
+                        {
+                            listing.add_file(name, Origin::File(path.join(name)));
+                        } else if is_identifier(name)
+                            && entries.entry_is_directory(self.db, path, name)
+                        {
+                            listing
+                                .directories
+                                .insert(name.to_owned(), vec![path.join(name)]);
+                        }
+                    }
+                }
+            }
+            PythonDirectory::Rest => {}
+        }
+        let listing = Rc::new(listing);
+        self.listings
+            .borrow_mut()
+            .insert(directory.clone(), Rc::clone(&listing));
+        listing
+    }
+
+    fn find(&self, directory: &PythonDirectory, name: &str) -> Found {
+        let listing = self.listing(directory);
+        let mut portion = None;
+        if let Some(projects) = listing.directories.get(name) {
+            let package = directory.child(name);
+            if let Some((_, initializer)) = self.listing(&package).modules.get("__init__") {
+                return Found::Package {
+                    initializer: initializer.clone(),
+                    directory: package,
+                    projects: projects.clone(),
+                };
+            }
+            portion = Some(package);
+        }
+        if let Some((_, module)) = listing.modules.get(name) {
+            return Found::Module(module.clone());
+        }
+        portion.map_or(Found::Nothing, Found::Portion)
+    }
+
+    /// what python imports the module `name`, whose last component is `module`, as, searching
+    /// `path` for it: the directories of its parent package, or for a name at the top, the tree,
+    /// `PYTHONPATH` and the rest of `sys.path`
+    fn import(&self, name: &ModuleName, path: &[PythonDirectory], module: &str) -> Imported {
+        if name.components().nth(1).is_none()
+            && ruff_python_stdlib::sys::is_builtin_module(
+                self.resolver_environment.python_version(self.db).minor,
+                name.as_str(),
+            )
+        {
+            return Imported::Builtin;
+        }
+        let mut portions = Vec::new();
+        for directory in path {
+            if *directory == PythonDirectory::Rest {
+                // what `by check` resolves the name to in the directories python searches last,
+                // where a module or a package comes before the portions found before them
+                match Checked::of(
+                    self.db,
+                    resolve_module_after_first_party(self.db, self.resolver_environment, name),
+                ) {
+                    Checked::Unresolved => {}
+                    Checked::Namespace => portions.push(PythonDirectory::Rest),
+                    Checked::File { .. } | Checked::Directory { .. } => return Imported::Installed,
+                }
+                break;
+            }
+            match self.find(directory, module) {
+                Found::Package {
+                    initializer,
+                    directory,
+                    projects,
+                } => {
+                    return Imported::Loaded {
+                        origin: initializer,
+                        package: Some((directory, projects)),
+                    };
+                }
+                Found::Module(origin) => {
+                    return Imported::Loaded {
+                        origin,
+                        package: None,
+                    };
+                }
+                Found::Portion(directory) => portions.push(directory),
+                Found::Nothing => {}
+            }
+        }
+        if portions.is_empty() {
+            Imported::Nothing
+        } else {
+            Imported::Namespace(portions)
+        }
+    }
+
+    /// whether python can import a module from `directory` or from a directory below it, which a
+    /// directory holding only stubs and data, say, it cannot
+    fn holds_module(&self, directory: &PythonDirectory) -> bool {
+        let listing = self.listing(directory);
+        !listing.modules.is_empty()
+            || listing
+                .directories
+                .keys()
+                .any(|name| self.holds_module(&directory.child(name)))
+    }
+
+    /// where the module of the file `file` is: its package's directory for an initializer, and
+    /// otherwise its directory and name, `None` for a file outside the file system
+    fn location(&self, file: &SystemPath) -> Option<SystemPathBuf> {
+        let directory = self.tree.canonical(self.db, file.parent()?);
+        let name = file.file_name()?;
+        let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
+        Some(if stem == "__init__" {
+            directory
+        } else {
+            directory.join(stem)
+        })
+    }
+
+    /// [`ShadowedModule::checked_file`] for `checked`, what `by check` resolves `name` to
+    fn checked_file(&self, name: &ModuleName, checked: &Checked) -> Option<SystemPathBuf> {
+        match checked {
+            Checked::File { path, .. } => path.as_system_path().map(SystemPath::to_path_buf),
+            Checked::Directory { path, .. } => self.first_checked_module(path),
+            Checked::Namespace => search_paths(
+                self.db,
+                self.resolver_environment,
+                ModuleResolveMode::Typing,
+            )
+            .filter(|search_path| search_path.is_extra() || search_path.is_first_party())
+            .filter_map(|search_path| search_path.as_system_path())
+            .find_map(|root| {
+                let mut portion = root.to_path_buf();
+                for component in name.components() {
+                    portion.push(component);
+                }
+                self.first_checked_module(&portion)
+            }),
+            Checked::Unresolved => None,
+        }
+    }
+
+    /// the first source or stub below `directory`, through directories an import can name and
+    /// no symlink to one, which can point back up the tree
+    fn first_checked_module(&self, directory: &SystemPath) -> Option<SystemPathBuf> {
+        let entries = directory_listing(self.db, directory).ok()?;
+        let mut subdirectories = Vec::new();
+        for (name, file_type) in entries.iter() {
+            match file_type {
+                FileType::File => {
+                    if module_file(name)
+                        .is_some_and(|(_, form)| matches!(form, Form::Source | Form::Stub))
+                    {
+                        return Some(directory.join(name));
+                    }
+                }
+                FileType::Directory if is_identifier(name) => subdirectories.push(name),
+                FileType::Directory | FileType::Symlink => {}
+            }
+        }
+        subdirectories
+            .into_iter()
+            .find_map(|name| self.first_checked_module(&directory.join(name)))
+    }
+
+    /// how a module `by check` resolves to `checked`, where python finds nothing of its name,
+    /// stands: settled where it is a stub, or the build leaves it out by a rule, which says it is
+    /// no module of the program
+    fn missing(&self, checked: &Checked) -> Agreement {
+        let left_out = match checked {
+            // a stub declares a module rather than being one: with nothing of its name where
+            // python looks, it declares one the program gets by other means, an extension module
+            // built after the project, say, which is no module of the tree to compare
+            Checked::File { path, .. } if is_stub(path) => true,
+            Checked::File { path, .. } => path.as_system_path().is_some_and(|path| {
+                self.tree
+                    .leaves_out(self.db, path, BuildInput::of_file(path))
+            }),
+            Checked::Directory { path, .. } => {
+                self.tree.leaves_out(self.db, path, BuildInput::Directory)
+            }
+            Checked::Namespace | Checked::Unresolved => false,
+        };
+        if left_out {
+            Agreement::Settled
+        } else {
+            Agreement::Disagreement
+        }
+    }
+
+    fn agreement(&self, name: &ModuleName, imported: &Imported, checked: &Checked) -> Agreement {
+        match (imported, checked) {
+            // the build refuses all but one of them
+            (
+                Imported::Loaded {
+                    origin: Origin::Collision(_),
+                    ..
+                },
+                _,
+            ) => Agreement::Disagreement,
+            (_, Checked::Unresolved) => Agreement::Settled,
+            (
+                Imported::Builtin,
+                Checked::File { first: false, .. } | Checked::Directory { first: false, .. },
+            ) => Agreement::Settled,
+            (
+                Imported::Loaded { origin, package },
+                Checked::File {
+                    path,
+                    package: checked_package,
+                    first,
+                },
+            ) => {
+                if package.is_some() != *checked_package {
+                    return Agreement::Disagreement;
+                }
+                let same = match (origin, path.as_system_path()) {
+                    (Origin::File(file), Some(path)) => {
+                        self.location(file).is_some() && self.location(file) == self.location(path)
+                    }
+                    (Origin::Initializer(directory), Some(path)) => {
+                        Some(self.tree.canonical(self.db, directory)) == self.location(path)
+                    }
+                    _ => false,
+                };
+                // a stub of a module root describes what python imports from the tree, which a
+                // stub of the standard library or the installed packages does not
+                if !(same || is_stub(path) && *first) {
+                    return Agreement::Disagreement;
+                }
+                match package {
+                    Some((directory, _)) => Agreement::Package(vec![directory.clone()]),
+                    None => Agreement::Settled,
+                }
+            }
+            // a directory package has no initializer `by check` reads: the build writes it an
+            // empty one in whichever of the directories laid out in one it is, or it has a
+            // compiled one of its own
+            (
+                Imported::Loaded {
+                    origin,
+                    package: Some((directory, projects)),
+                },
+                Checked::Directory { path, .. },
+            ) => {
+                let path = self.tree.canonical(self.db, path);
+                let same = match origin {
+                    Origin::Initializer(_) => projects
+                        .iter()
+                        .any(|project| self.tree.canonical(self.db, project) == path),
+                    Origin::File(file) => self.location(file) == Some(path),
+                    Origin::Collision(_) => false,
+                };
+                if same {
+                    Agreement::Package(vec![directory.clone()])
+                } else {
+                    Agreement::Disagreement
+                }
+            }
+            (Imported::Namespace(portions), Checked::Namespace) => {
+                Agreement::Package(portions.clone())
+            }
+            // whatever python then finds of the names inside it is asked about in turn
+            (Imported::Nothing, Checked::Namespace) => Agreement::Package(Vec::new()),
+            // `by check` takes it from where python does too, having found nothing before it
+            (
+                Imported::Installed,
+                Checked::File { first: false, .. } | Checked::Directory { first: false, .. },
+            ) => Agreement::Settled,
+            // a stub `by check` reads before it gets to where python finds what it describes
+            (
+                Imported::Installed,
+                Checked::File {
+                    path,
+                    package,
+                    first: true,
+                },
+            ) if is_stub(path) => {
+                let implementation =
+                    resolve_real_module_confident(self.db, self.resolver_environment, name);
+                match implementation {
+                    Some(implementation)
+                        if implementation
+                            .search_path(self.db)
+                            .is_some_and(|search_path| {
+                                !search_path.is_extra() && !search_path.is_first_party()
+                            })
+                            && implementation.kind(self.db).is_package() == *package =>
+                    {
+                        Agreement::Settled
+                    }
+                    _ => Agreement::Disagreement,
+                }
+            }
+            (
+                Imported::Nothing,
+                Checked::File { first: true, .. } | Checked::Directory { first: true, .. },
+            ) => self.missing(checked),
+            // the namespace package python imports holds no module, only what the build copies
+            // beside one, the stubs among it: python imports nothing of it a stub can describe
+            // wrongly, and the stub declares a module the program gets by other means, as one
+            // with nothing of its name where python looks does
+            (
+                Imported::Namespace(portions),
+                Checked::File {
+                    path, first: true, ..
+                },
+            ) if is_stub(path)
+                && portions.iter().all(|portion| {
+                    *portion != PythonDirectory::Rest && !self.holds_module(portion)
+                }) =>
+            {
+                Agreement::Settled
+            }
+            _ => Agreement::Disagreement,
+        }
+    }
+
+    /// ask about every name `providers` provide below `parent`, the top of the tree when `None`,
+    /// which python searches `path` for
+    fn level(
+        &mut self,
+        parent: Option<&ModuleName>,
+        providers: &[SystemPathBuf],
+        path: &[PythonDirectory],
+    ) {
+        let mut provided: BTreeMap<String, Vec<(SystemPathBuf, Provision)>> = BTreeMap::new();
+        for provider in providers {
+            let Ok(entries) = directory_listing(self.db, provider) else {
+                continue;
+            };
+            for (name, file_type) in entries.iter() {
+                let entry = provider.join(name);
+                let (module, provision) = match module_file(name) {
+                    Some(("__init__", _)) => continue,
+                    Some((module, _)) if entries.entry_is_file(self.db, provider, name) => {
+                        (module, Provision::File)
+                    }
+                    _ if is_identifier(name)
+                        && !self.roots.contains(&entry)
+                        && entries.entry_is_directory(self.db, provider, name) =>
+                    {
+                        let provision = if file_type == FileType::Directory {
+                            Provision::Directory
+                        } else {
+                            Provision::LinkedDirectory
+                        };
+                        (name, provision)
+                    }
+                    _ => continue,
+                };
+                provided
+                    .entry(module.to_owned())
+                    .or_default()
+                    .push((entry, provision));
+            }
+        }
+
+        for (module, provisions) in provided {
+            let Some(name) = ModuleName::new(&module).map(|name| match parent {
+                Some(parent) => {
+                    let mut qualified = parent.clone();
+                    qualified.extend(&name);
+                    qualified
+                }
+                None => name,
+            }) else {
+                continue;
+            };
+            let imported = self.import(&name, path, &module);
+            if matches!(imported, Imported::Nothing)
+                && provisions
+                    .iter()
+                    .all(|(entry, provision)| self.left_out(entry, *provision))
+            {
+                continue;
+            }
+            let checked = Checked::of(
+                self.db,
+                resolve_module_confident(self.db, self.resolver_environment, &name),
+            );
+            let inside = match self.agreement(&name, &imported, &checked) {
+                Agreement::Settled => continue,
+                Agreement::Disagreement => {
+                    self.report(name, &imported, &checked);
+                    continue;
+                }
+                Agreement::Package(inside) => inside,
+            };
+            let mut directories: Vec<SystemPathBuf> = Vec::new();
+            for (directory, provision) in &provisions {
+                if *provision == Provision::Directory && !directories.contains(directory) {
+                    directories.push(directory.clone());
+                }
+            }
+            if inside.is_empty() {
+                // python finding nothing there, every module inside one the build leaves out by
+                // a rule is one it says is no module of the program
+                directories.retain(|directory| {
+                    !self
+                        .tree
+                        .leaves_out(self.db, directory, BuildInput::Directory)
+                });
+            }
+            if !directories.is_empty() {
+                self.level(Some(&name), &directories, &inside);
+            }
+        }
+    }
+
+    /// whether the build leaves out what a directory provides a name as, by a rule
+    /// ([`Tree::leaves_out`])
+    fn left_out(&self, entry: &SystemPath, provision: Provision) -> bool {
+        let input = match provision {
+            Provision::File => BuildInput::of_file(entry),
+            Provision::Directory | Provision::LinkedDirectory => BuildInput::Directory,
+        };
+        self.tree.leaves_out(self.db, entry, input)
+    }
+
+    fn report(&mut self, name: ModuleName, imported: &Imported, checked: &Checked) {
+        let checked_file = self.checked_file(&name, checked);
+        self.found
+            .push(ShadowedModule::new(name, imported, checked, checked_file));
+    }
+}
+
+/// every module name `by check` resolves to another module than python, importing from `tree`
+/// followed by `PYTHONPATH`, the standard library and the installed packages, would import, or
+/// that python would fail to import, as the module docs describe, in name order
+///
+/// `project_root` is the directory the build lays out a file below no module root relative to.
+/// the walk lists the directories of the names it asks about, and never follows a symlink to a
+/// directory, which can point back up the tree
+pub fn shadowed_modules(
+    db: &dyn Db,
+    resolver_environment: ResolverEnvironment<'_>,
+    project_root: Option<&SystemPath>,
+    tree: &dyn Tree,
+) -> Box<[ShadowedModule]> {
+    let python_path = resolver_environment.search_paths(db).python_path();
+    let mut providers: Vec<SystemPathBuf> = Vec::new();
+    let mut roots = BTreeSet::new();
+    for search_path in search_paths(db, resolver_environment, ModuleResolveMode::Typing) {
+        let Some(path) = search_path.as_system_path() else {
+            continue;
+        };
+        roots.insert(path.to_path_buf());
+        // python searches a directory of `PYTHONPATH` too, as `by check` does, after the tree:
+        // a name only it provides is read from it by both, as one of the installed packages is
+        if (search_path.is_extra() || search_path.is_first_party() || search_path.is_editable())
+            && !python_path
+                .iter()
+                .any(|directory| directory.as_path() == path)
+            && !providers.iter().any(|provider| provider.as_path() == path)
+        {
+            providers.push(path.to_path_buf());
+        }
+    }
+    if let Some(project_root) = project_root {
+        roots.insert(project_root.to_path_buf());
+        // `by check` never searches it, unless it is a root
+        if !providers
+            .iter()
+            .any(|provider| provider.as_path() == project_root)
+        {
+            providers.push(project_root.to_path_buf());
+        }
+    }
+    let path: Vec<PythonDirectory> = std::iter::once(PythonDirectory::Tree(Vec::new()))
+        .chain(python_path.iter().cloned().map(PythonDirectory::System))
+        .chain(std::iter::once(PythonDirectory::Rest))
+        .collect();
+    let mut walk = Walk {
+        db,
+        resolver_environment,
+        tree,
+        roots,
+        listings: RefCell::default(),
+        found: Vec::new(),
+    };
+    walk.level(None, &providers, &path);
+    walk.found.into_boxed_slice()
+}
+
+/// what `by check` resolves a [`ShadowedModule`] to
+#[derive(Debug, PartialEq, Eq, get_size2::GetSize)]
+pub enum Resolution {
+    /// a module file: a source or a stub, a package's initializer among them
+    File(FilePath),
+    /// a directory package, which has no initializer
+    Directory(SystemPathBuf),
+    Namespace,
+    /// nothing: `by check` reports an import of it as unresolved
+    Unresolved,
+}
+
+impl Resolution {
+    /// what `by check` does with the name `name`, as a clause
+    pub fn describe(&self, name: &str) -> String {
+        match self {
+            Resolution::File(path) if is_stub(path) => {
+                format!("`by check` resolves {name} to the stub `{path}`")
+            }
+            Resolution::File(path) => format!("`by check` resolves {name} to `{path}`"),
+            Resolution::Directory(path) => {
+                format!("`by check` resolves {name} to the package `{path}`")
+            }
+            Resolution::Namespace => format!("`by check` resolves {name} to a namespace package"),
+            Resolution::Unresolved => format!("`by check` cannot resolve {name}"),
+        }
+    }
+}
+
+/// what python, importing from the tree, imports a [`ShadowedModule`] as
+#[derive(Debug, PartialEq, Eq, get_size2::GetSize)]
+pub enum Import {
+    /// the module or package of this file, laid out from it or outside the tree
+    File(SystemPathBuf),
+    /// the package of the directory, which the build writes the initializer of
+    Package(SystemPathBuf),
+    /// one of these files, which the build lays out at one path
+    Collision(Box<[SystemPathBuf]>),
+    Namespace,
+    /// the builtin module of the name, which python imports before it searches any directory
+    Builtin,
+    /// what the standard library or the installed packages provide, for nothing in the tree or
+    /// `PYTHONPATH`
+    Installed,
+    /// nothing: the import fails
+    Nothing,
+}
+
+impl Import {
+    /// what python does with the name `name`, as a clause
+    pub fn describe(&self, name: &ModuleName) -> String {
+        match self {
+            Import::File(path) => format!("python imports `{name}` from `{path}`"),
+            Import::Package(path) => format!("python imports `{name}` as the package `{path}`"),
+            Import::Collision(paths) => {
+                let mut files = String::new();
+                for (index, path) in paths.iter().enumerate() {
+                    if index > 0 {
+                        files.push_str(if index + 1 == paths.len() {
+                            " and "
+                        } else {
+                            ", "
+                        });
+                    }
+                    let _ = write!(files, "`{path}`");
+                }
+                format!(
+                    "python imports `{name}` from one of {files}, which the build lays out at one \
+                     path"
+                )
+            }
+            Import::Namespace => format!("python imports `{name}` as a namespace package"),
+            Import::Builtin => format!(
+                "python imports the builtin module `{name}`, before it searches any directory"
+            ),
+            Import::Installed => format!(
+                "python finds no `{name}` in the tree or `PYTHONPATH`, and imports the one the \
+                 standard library or the installed packages provide"
+            ),
+            Import::Nothing => format!("python finds no `{name}` to import"),
+        }
+    }
+}
+
+/// how python searches the tree, as a clause
+pub const IMPORT_RULE: &str = "the build lays the project's module roots out in one directory, \
+    which python searches before `PYTHONPATH`, the standard library and the installed packages, \
+    and in each directory it imports a package before a module of one name and a module before a \
+    namespace package, and never reads a stub";
+
+/// a module name `by check` resolves to another module than python imports from the tree the
+/// build lays the project out in
+#[derive(Debug, PartialEq, Eq, get_size2::GetSize)]
+pub struct ShadowedModule {
+    name: ModuleName,
+    checked: Resolution,
+    imported: Import,
+    /// a module file of what `by check` resolves the name to, as [`Self::checked_file`] says
+    checked_file: Option<SystemPathBuf>,
+}
+
+impl ShadowedModule {
+    fn new(
+        name: ModuleName,
+        imported: &Imported,
+        checked: &Checked,
+        checked_file: Option<SystemPathBuf>,
+    ) -> Self {
+        let checked = match checked {
+            Checked::File { path, .. } => Resolution::File(path.clone()),
+            Checked::Directory { path, .. } => Resolution::Directory(path.clone()),
+            Checked::Namespace => Resolution::Namespace,
+            Checked::Unresolved => Resolution::Unresolved,
+        };
+        let imported = match imported {
+            Imported::Loaded { origin, .. } => match origin {
+                Origin::File(file) => Import::File(file.clone()),
+                Origin::Initializer(directory) => Import::Package(directory.clone()),
+                Origin::Collision(files) => Import::Collision(files.clone()),
+            },
+            Imported::Namespace(_) => Import::Namespace,
+            Imported::Builtin => Import::Builtin,
+            Imported::Installed => Import::Installed,
+            Imported::Nothing => Import::Nothing,
+        };
+        Self {
+            name,
+            checked,
+            imported,
+            checked_file,
+        }
+    }
+
+    pub fn name(&self) -> &ModuleName {
+        &self.name
+    }
+
+    pub fn checked(&self) -> &Resolution {
+        &self.checked
+    }
+
+    pub fn imported(&self) -> &Import {
+        &self.imported
+    }
+
+    /// the module files python imports in place of what `by check` resolves, which `by check`
+    /// reads: a source module or initializer, laid out from the project or of `PYTHONPATH`
+    pub fn imported_files(&self) -> Vec<&SystemPath> {
+        let checked = match &self.checked {
+            Resolution::File(path) => path.as_system_path(),
+            _ => None,
+        };
+        let files: &[SystemPathBuf] = match &self.imported {
+            Import::File(file) => std::slice::from_ref(file),
+            Import::Collision(files) => files,
+            _ => &[],
+        };
+        files
+            .iter()
+            .map(SystemPathBuf::as_path)
+            .filter(|file| Some(*file) != checked)
+            .filter(|file| {
+                file.file_name()
+                    .and_then(module_file)
+                    .is_some_and(|(_, form)| form == Form::Source)
+            })
+            .collect()
+    }
+
+    /// a module file of what `by check` resolves the name to: the module file it resolves it
+    /// to, or for a package without an initializer the first source or stub inside it, in a
+    /// portion `by check` searches first for a namespace package
+    pub fn checked_file(&self) -> Option<&SystemPath> {
+        self.checked_file.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_db::system::SystemPathBuf;
+
+    use super::{Form, LaidOutTree, Origin, Tree, TreeEntry, imported_file, module_file};
+    use crate::testing::{TestCase, TestCaseBuilder};
+
+    use Form::{Bytecode, Extension, Source, Stub};
+
+    /// a directory of the tree lists each directory below it with the project directories laid
+    /// out in it, which for an initializer the build writes is the directory package itself
+    #[test]
+    fn a_laid_out_tree_lists_the_project_directories_of_each_directory() {
+        let TestCase { db, .. } = TestCaseBuilder::new().build();
+        let mut tree = LaidOutTree::new(|_, _| false);
+        let path = |path: &str| path.split('/').map(str::to_owned).collect::<Vec<_>>();
+        tree.add(
+            path("app/core/a.py"),
+            Origin::File(SystemPathBuf::from("/p/src/app/core/a.by")),
+        );
+        tree.add(
+            path("app/core/b.py"),
+            Origin::File(SystemPathBuf::from("/p/lib/app/core/b.py")),
+        );
+        tree.add(
+            path("app/__init__.py"),
+            Origin::Initializer(SystemPathBuf::from("/p/src/app")),
+        );
+        tree.add(
+            path("main.py"),
+            Origin::File(SystemPathBuf::from("/p/main.by")),
+        );
+
+        let directories =
+            |listing: &std::collections::BTreeMap<String, TreeEntry>, name: &str| match listing
+                .get(name)
+            {
+                Some(TreeEntry::Directory(directories)) => directories
+                    .iter()
+                    .map(|directory| directory.as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                _ => panic!("`{name}` is a directory"),
+            };
+        let top = tree.listing(&db, &[]);
+        assert_eq!(
+            directories(&top, "app"),
+            ["/p/src/app", "/p/lib/app"].map(str::to_owned)
+        );
+        assert!(matches!(top.get("main.py"), Some(TreeEntry::File(_))));
+        let app = tree.listing(&db, &path("app"));
+        assert_eq!(
+            directories(&app, "core"),
+            ["/p/src/app/core", "/p/lib/app/core"].map(str::to_owned)
+        );
+        assert!(matches!(
+            app.get("__init__.py"),
+            Some(TreeEntry::File(Origin::Initializer(_)))
+        ));
+    }
+
+    /// python imports no stub and no basedpython source, only the python the build makes of it
+    #[test]
+    fn python_imports_no_stub_or_basedpython_source() {
+        assert_eq!(imported_file("a.py"), Some(("a", Source)));
+        assert_eq!(imported_file("a.pyc"), Some(("a", Bytecode)));
+        assert_eq!(imported_file("a.abi3.so"), Some(("a", Extension)));
+        assert_eq!(imported_file("a.by"), None);
+        assert_eq!(imported_file("a.byi"), None);
+        assert_eq!(imported_file("a.pyi"), None);
+    }
+
+    #[test]
+    fn a_module_is_named_as_python_imports_it() {
+        assert_eq!(module_file("a.py"), Some(("a", Source)));
+        assert_eq!(module_file("a.by"), Some(("a", Source)));
+        assert_eq!(module_file("a.pyi"), Some(("a", Stub)));
+        assert_eq!(module_file("a.byi"), Some(("a", Stub)));
+        assert_eq!(module_file("a.pyc"), Some(("a", Bytecode)));
+        assert_eq!(
+            module_file("a.cpython-313-darwin.so"),
+            Some(("a", Extension))
+        );
+        assert_eq!(
+            module_file("a.cpython-313t-x86_64-linux-gnu.so"),
+            Some(("a", Extension))
+        );
+        assert_eq!(module_file("a.cp313-win_amd64.pyd"), Some(("a", Extension)));
+        assert_eq!(module_file("a.abi3.so"), Some(("a", Extension)));
+        assert_eq!(module_file("a.so"), Some(("a", Extension)));
+        assert_eq!(module_file("a.pyd"), Some(("a", Extension)));
+        assert_eq!(module_file("a.b.so"), None);
+        assert_eq!(module_file("a.b.pyd"), None);
+        assert_eq!(module_file("a.abi3.pyd"), None);
+        assert_eq!(module_file("a.b.cpython-313-darwin.so"), None);
+        assert_eq!(module_file("a.b.py"), None);
+        assert_eq!(module_file("a-b.py"), None);
+        assert_eq!(module_file("a.json"), None);
+        assert_eq!(module_file("py.typed"), None);
+        assert_eq!(module_file(".py"), None);
+    }
+}

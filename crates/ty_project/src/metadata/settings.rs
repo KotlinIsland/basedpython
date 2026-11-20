@@ -152,7 +152,7 @@ impl SrcSettings {
     /// The file set the checker walks is derived from this; a build asks it too,
     /// so that a file the project excludes from itself does not turn up in what
     /// the project ships.
-    pub fn is_file_included(&self, path: &SystemPath) -> bool {
+    pub(crate) fn is_file_included(&self, path: &SystemPath) -> bool {
         matches!(
             self.files
                 .is_file_included(path, GlobFilterCheckMode::Adhoc),
@@ -161,7 +161,7 @@ impl SrcSettings {
     }
 
     /// Whether a walk should descend into this directory.
-    pub fn is_directory_included(&self, path: &SystemPath) -> bool {
+    pub(crate) fn is_directory_included(&self, path: &SystemPath) -> bool {
         !matches!(
             self.files
                 .is_directory_maybe_included(path, GlobFilterCheckMode::Adhoc),
@@ -191,7 +191,7 @@ impl BuildSettings {
     /// The filter is the only thing consulted here: the build walks the module
     /// tree itself, so "is this file part of the project at all" has already been
     /// decided by the time a path reaches this.
-    pub fn is_file_included(&self, path: &SystemPath) -> bool {
+    pub(crate) fn is_file_included(&self, path: &SystemPath) -> bool {
         matches!(
             self.files
                 .is_file_included(path, GlobFilterCheckMode::Adhoc),

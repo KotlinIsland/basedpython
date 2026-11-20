@@ -26,10 +26,12 @@ use anyhow::Context;
 use ruff_db::system::{OsSystem, System, SystemPath, SystemPathBuf};
 use ruff_python_ast::PythonVersion;
 use ruff_ranged_value::RangedValue;
-use ty_project::metadata::options::{EnvironmentOptions, Options};
+use ty_module_resolver::UNBUILT_DIRECTORIES;
+use ty_project::metadata::options::{EnvironmentOptions, Options, Rules};
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::value::RelativePathBuf;
 use ty_project::{Db, ProjectDatabase, ProjectMetadata, UvWorkspace};
+use ty_python_semantic::lint::Level;
 
 /// Everything needed to build a project db a second time.
 ///
@@ -106,14 +108,20 @@ impl Rebuilder {
         Box::new(self.rebuild_database())
     }
 
-    /// the same project with `extra` one of its first-party roots too, searched after its own
+    /// the same project with `extra`, the directory of a `by repl` session's module, one of its
+    /// first-party roots too, searched after its own
     ///
-    /// a `by repl` session's module lives outside the project, and the checker reads a module
-    /// as the project's own code only from a first-party root: a `sealed` class declared in a
-    /// session can be subclassed in the session, as in any module of the project, only once the
+    /// a session's module lives outside the project, and the checker reads a module as the
+    /// project's own code only from a first-party root: a `sealed` class declared in a session
+    /// can be subclassed in the session, as in any module of the project, only once the
     /// session's module is first-party
+    ///
+    /// no build lays the session's module out, and python runs it as the session rather than
+    /// importing it, so `shadowed-first-party-module`, which would report a module of a root no
+    /// build lays out, is off. the session's module is the only module the session checks, and
+    /// its own name the only one the rule could report there
     #[must_use]
-    pub fn with_first_party_root(&self, extra: &SystemPath) -> Self {
+    pub fn with_session_root(&self, extra: &SystemPath) -> Self {
         let db = self.rebuild_database();
         let mut roots: Vec<RelativePathBuf> = db
             .project()
@@ -129,6 +137,10 @@ impl Rebuilder {
                 root: Some(roots),
                 ..EnvironmentOptions::default()
             }),
+            rules: Some(Rules::from_iter([(
+                RangedValue::cli("shadowed-first-party-module".to_owned()),
+                RangedValue::cli(Level::Ignore),
+            )])),
             ..Options::default()
         });
         Self {
@@ -324,15 +336,15 @@ const NON_SOURCE_DIRS: &[&str] = &[
     "node_modules",
     "out",
     // rust's build directory, which a basedpython project has whenever it also
-    // has an extension crate — and which the build would otherwise copy in full.
-    // a project that really does have a package called `target` can take it back
-    // with `exclude = ["!target"]`
+    // has an extension crate — and which the build would otherwise copy in full
     "target",
 ];
 
-/// The [`NON_SOURCE_DIRS`] entries that ty's own `src.exclude` defaults don't already drop.
+/// Whether `path` sits inside a hidden or build-output directory under `root`: one of the
+/// [`UNBUILT_DIRECTORIES`], which are the [`NON_SOURCE_DIRS`] entries that ty's own `src.exclude`
+/// defaults don't already drop.
 ///
-/// [`is_hidden_within`] runs over files that have *already* passed the project's file filter,
+/// This runs over files that have *already* passed the project's file filter,
 /// so for a name ty excludes by default — `venv`, `dist`, `node_modules`, `.tox`, … — a file
 /// can only have reached it because the configuration deliberately re-included the directory
 /// with a negated pattern, which `src.exclude` documents as the way to override a default.
@@ -340,21 +352,12 @@ const NON_SOURCE_DIRS: &[&str] = &[
 /// compile a module of its own that happens to live in a directory named `venv`.
 ///
 /// What's left are the names ty has no default opinion about, where this walk is the only
-/// thing keeping a dependency tree or a build output out of the emitted set. The unfiltered
-/// [`NON_SOURCE_DIRS`] still applies to [`may_contain_sources`], which walks the file system
-/// directly and never sees the project configuration at all.
-const NON_SOURCE_DIRS_TY_ALLOWS: &[&str] = &[
-    "env",
-    ".env",
-    "site-packages",
-    "__pycache__",
-    ".pytest_cache",
-    "build",
-    "out",
-    "target",
-];
-
-/// Whether `path` sits inside a hidden or build-output directory under `root`.
+/// thing keeping a dependency tree or a build output out of the emitted set, and which no
+/// negated pattern takes back. They are held in `ty_module_resolver`, because the checker's rule
+/// for a package without an initializer has to know them too: the build never writes an
+/// initializer for a directory it never lays out. The unfiltered [`NON_SOURCE_DIRS`] still
+/// applies to [`may_contain_sources`], which walks the file system directly and never sees the
+/// project configuration at all.
 pub(crate) fn is_hidden_within(path: &Path, root: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
@@ -364,25 +367,7 @@ pub(crate) fn is_hidden_within(path: &Path, root: &Path) -> bool {
         .into_iter()
         .flat_map(Path::components)
         .filter_map(|component| component.as_os_str().to_str())
-        .any(|name| name.starts_with('.') || NON_SOURCE_DIRS_TY_ALLOWS.contains(&name))
-}
-
-/// Whether the build walk may descend into this entry.
-///
-/// Narrower than [`may_contain_sources`] on purpose, for the same reason
-/// [`is_hidden_within`] is: this walk applies the project's own `src` and `build`
-/// filters as it goes, so everything ty's `src.exclude` defaults already drop is
-/// covered — and re-dropping it here would take back a file that a negated
-/// exclude deliberately re-included. Only the directories ty's defaults *leave*
-/// (and hidden ones) still have to be turned away.
-pub(crate) fn may_hold_build_content(entry: &walkdir::DirEntry) -> bool {
-    if entry.depth() == 0 || !entry.file_type().is_dir() {
-        return true;
-    }
-    entry
-        .file_name()
-        .to_str()
-        .is_some_and(|name| !name.starts_with('.') && !NON_SOURCE_DIRS_TY_ALLOWS.contains(&name))
+        .any(|name| name.starts_with('.') || UNBUILT_DIRECTORIES.contains(&name))
 }
 
 /// Whether a project walk may descend into this entry: hidden directories
@@ -604,12 +589,16 @@ pub fn has_run_sources(db: &ProjectDatabase) -> bool {
 /// src-layout project, `src/` before the project root. Only roots inside the
 /// project are kept: an emitted tree can only mirror what is being built.
 pub fn module_roots(db: &ProjectDatabase, cwd: &Path) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = ty_module_resolver::system_module_search_paths(
+    let Some(project_root) = SystemPath::from_std_path(cwd) else {
+        return Vec::new();
+    };
+    let mut roots: Vec<PathBuf> = ty_module_resolver::placement_roots(
         db,
         db.project().program(db).resolver_environment(db),
+        project_root,
     )
-    .map(|path| PathBuf::from(path.as_str()))
-    .filter(|path| path.starts_with(cwd))
+    .into_iter()
+    .map(SystemPathBuf::into_std_path_buf)
     .collect();
     // a nested root shadows the one containing it, so the deepest match wins
     roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));

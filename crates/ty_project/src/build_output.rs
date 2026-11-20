@@ -18,8 +18,37 @@
 //! project's file list, and a generated file an editor opens is still a file it can ask about
 
 use ruff_db::system::{System, SystemPath, SystemPathBuf};
+use ty_module_resolver::{BuildInput, left_out_by_the_build};
+
+use crate::{Db, Project};
 
 pub use ty_module_resolver::BUILD_MANIFEST;
+
+/// whether `by build` leaves the path `path` of `project` out of the tree it lays the project out
+/// in by a rule of its own ([`left_out_by_the_build`]) or of the project's configuration: a
+/// directory `src.exclude` excludes, a basedpython source it excludes, and any other file
+/// `src.exclude` or `build.exclude` excludes
+///
+/// `build.exclude` leaves a basedpython source in: the build transpiles every source of the
+/// project, and carries over only what is no source by `build.exclude`. what this does not cover
+/// is the build's to add: it lays out no symlink, and transpiles no source an ignore file hides
+pub fn leaves_out(db: &dyn Db, project: Project, path: &SystemPath, input: BuildInput) -> bool {
+    let root = project.root(db);
+    if !path.starts_with(root) {
+        return false;
+    }
+    if left_out_by_the_build(db, root, path, input) {
+        return true;
+    }
+    let settings = project.settings(db);
+    match input {
+        BuildInput::Directory => !settings.src().is_directory_included(path),
+        BuildInput::Source => !settings.src().is_file_included(path),
+        BuildInput::File => {
+            !settings.src().is_file_included(path) || !settings.build().is_file_included(path)
+        }
+    }
+}
 
 /// whether `directory` is the top of a build output
 pub fn is_build_output(system: &dyn System, directory: &SystemPath) -> bool {

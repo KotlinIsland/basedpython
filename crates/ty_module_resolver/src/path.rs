@@ -12,11 +12,10 @@ use ruff_db::files::{
 use ruff_db::source::source_text;
 use ruff_db::system::{FileType, System, SystemPath, SystemPathBuf};
 use ruff_db::vendored::{VendoredPath, VendoredPathBuf};
-use ruff_python_stdlib::identifiers::is_identifier;
 
 use crate::Db;
 use crate::module_name::ModuleName;
-use crate::resolve::{PyTyped, ResolverContext};
+use crate::resolve::{PyTyped, ResolverContext, is_module_directory};
 use crate::typeshed::TypeshedVersionsQueryResult;
 
 /// A path that points to a Python module.
@@ -69,11 +68,12 @@ impl ModulePath {
         &self.search_path
     }
 
-    /// Whether every component below the search root names a directory python can import.
-    pub(super) fn is_importable_directory(&self) -> bool {
+    /// Whether every component below the search root names a directory a build lays out
+    /// ([`is_module_directory`]).
+    pub(super) fn is_laid_out_directory(&self) -> bool {
         self.relative_path
             .components()
-            .all(|component| is_identifier(component.as_str()))
+            .all(|component| is_module_directory(component.as_str()))
     }
 
     #[must_use]

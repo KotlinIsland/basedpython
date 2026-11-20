@@ -11,8 +11,8 @@ pub use module::Module;
 pub use module_name::{ImportingFile, ModuleName, ModuleNameResolutionError};
 pub use path::{SearchPath, SearchPathError};
 pub use resolve::{
-    BUILD_MANIFEST, PACKAGE_INITIALIZERS, SearchPaths, editable_search_paths, file_to_module,
-    is_directory_package_at, is_package_without_initializer_at, resolve_module,
+    BUILD_MANIFEST, PACKAGE_INITIALIZERS, SearchPaths, UNBUILT_DIRECTORIES, editable_search_paths,
+    file_to_module, is_directory_package_at, is_package_without_initializer_at, resolve_module,
     resolve_module_confident, resolve_module_for_import_from, resolve_real_module,
     resolve_real_module_confident, resolve_real_shadowable_module, runtime_file_to_module,
     stub_file_to_real_module,
@@ -28,6 +28,10 @@ pub use distributions::{
 pub use list::{all_modules, list_modules, modules_where};
 pub use module_glob::{ModuleGlobError, ModuleGlobSet, ModuleGlobSetBuilder, ModuleNameMatch};
 pub use resolve::{ModuleResolveMode, SearchPathIterator, search_paths};
+pub use shadowing::{
+    BuildInput, IMPORT_RULE, Import, LaidOutTree, Origin, PredictedTree, Resolution,
+    ShadowedModule, Tree, TreeEntry, left_out_by_the_build, placement_roots, shadowed_modules,
+};
 
 mod by_typed;
 mod db;
@@ -40,6 +44,7 @@ mod module_name;
 mod path;
 mod resolve;
 mod settings;
+mod shadowing;
 mod strategy;
 mod typeshed;
 

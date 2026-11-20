@@ -455,6 +455,23 @@ extra-paths = ["/.venv/<path-to-site-packages>"]
 ```
 ````
 
+### Several first-party module roots
+
+The project root `/src` is the only first-party module root unless `environment.root` lists the
+roots, relative to the project root, in the order they are searched in:
+
+````markdown
+```toml
+[environment]
+root = ["lib", "."]
+```
+
+`lib/a.py`:
+
+```py
+```
+````
+
 ### Supplying dependency metadata
 
 Tests for dependency checks can supply declarations and module ownership through a

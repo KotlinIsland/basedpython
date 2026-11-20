@@ -99,6 +99,10 @@ impl MarkdownTestConfig {
         self.environment.as_ref()?.python.as_deref()
     }
 
+    pub(crate) fn roots(&self) -> Option<&[SystemPathBuf]> {
+        self.environment.as_ref()?.root.as_deref()
+    }
+
     pub(crate) fn package_roots(&self) -> Option<&[SystemPathBuf]> {
         self.environment.as_ref()?.package_roots.as_deref()
     }
@@ -230,6 +234,10 @@ pub(crate) struct Environment {
 
     /// Additional search paths to consider when resolving modules.
     extra_paths: Option<Vec<SystemPathBuf>>,
+
+    /// The first-party module roots, in the order they are searched in, relative to the project
+    /// root `/src`. Defaults to the project root.
+    root: Option<Vec<SystemPathBuf>>,
 
     /// The module roots below which a directory holding a basedpython module is a package
     /// without an initializer. Defaults to the source root.

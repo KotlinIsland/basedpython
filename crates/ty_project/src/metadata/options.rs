@@ -550,7 +550,7 @@ impl Options {
         };
 
         // collect the existing site packages
-        let mut extra_paths: Vec<SystemPathBuf> = environment
+        let extra_paths: Vec<SystemPathBuf> = environment
             .extra_paths
             .as_deref()
             .unwrap_or_default()
@@ -559,11 +559,12 @@ impl Options {
             .collect();
 
         // read all the paths off the PYTHONPATH environment variable, check
-        // they exist as a directory, and add them to the vec of extra_paths
+        // they exist as a directory, and keep them as search paths after the extra paths,
         // as they should be checked before site-packages just like python
         // interpreter does
-        if let Ok(python_path) = system.env_var(EnvVars::PYTHONPATH) {
-            for path in std::env::split_paths(python_path.as_str()) {
+        let mut python_path = Vec::new();
+        if let Ok(variable) = system.env_var(EnvVars::PYTHONPATH) {
+            for path in std::env::split_paths(variable.as_str()) {
                 let path = match SystemPathBuf::from_path_buf(path) {
                     Ok(path) => path,
                     Err(path) => {
@@ -588,15 +589,16 @@ impl Options {
 
                 tracing::debug!(
                     "Adding `{abspath}` from the `PYTHONPATH` environment variable \
-                    to `extra_paths`"
+                    to the search paths"
                 );
 
-                extra_paths.push(abspath);
+                python_path.push(abspath);
             }
         }
 
         let settings = SearchPathSettings {
             extra_paths,
+            python_path,
             src_roots: environment_roots,
             custom_typeshed: environment
                 .typeshed

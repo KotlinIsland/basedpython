@@ -1236,7 +1236,8 @@ fn run_finds_a_uv_workspace_member_in_src_layout() {
 
 /// a module two module roots provide is refused by `by run` and `by build`, which lay every root
 /// out in one directory, where python imports the package of the name while `by check` checks the
-/// module of the root it searches first: the program would run another module than the one checked
+/// module of the root it searches first: the program would run another module than the one checked.
+/// the check they run reports it first, and with that rule off, the build refuses it itself
 #[test]
 fn run_and_build_refuse_a_module_two_module_roots_provide() {
     let dir = Scratch::new("by_cli_two_roots_one_module");
@@ -1264,26 +1265,719 @@ fn run_and_build_refuse_a_module_two_module_roots_provide() {
     let refused = |output: &std::process::Output| {
         let stderr = String::from_utf8_lossy(&output.stderr);
         !output.status.success()
-            && stderr.contains("both provide the module `x`")
-            && stderr.contains(&format!("{}`", Path::new("src").join("x.by").display()))
             && stderr.contains(&format!(
-                "{}`",
-                Path::new("x").join("__init__.by").display()
+                "`by check` resolves the module `x` to `{}`",
+                dir.join("src").join("x.by").display()
+            ))
+            && stderr.contains(&format!(
+                "python imports `x` from `{}`",
+                dir.join("x").join("__init__.by").display()
             ))
     };
 
+    let reported = |output: &std::process::Output| {
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .contains("Module `x` resolves to another module once the project is built")
+    };
+    let nothing_ran = |output: &std::process::Output| {
+        output.stdout.is_empty()
+            && !String::from_utf8_lossy(&output.stderr).contains("AttributeError")
+    };
+
+    let ran = by(&["run", "main"]);
+    assert!(reported(&ran), "`by run` reports the module\n{ran:?}");
+    assert!(nothing_ran(&ran), "nothing ran\n{ran:?}");
+    let built = by(&["build"]);
+    assert!(reported(&built), "`by build` reports the module\n{built:?}");
+
+    fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+         [tool.basedpython.rules]\nshadowed-first-party-module = \"ignore\"\n",
+    )
+    .unwrap();
     let ran = by(&["run", "main"]);
     assert!(refused(&ran), "`by run` refuses the module\n{ran:?}");
-    assert!(
-        ran.stdout.is_empty() && !String::from_utf8_lossy(&ran.stderr).contains("AttributeError"),
-        "nothing ran\n{ran:?}"
-    );
+    assert!(nothing_ran(&ran), "nothing ran\n{ran:?}");
     let built = by(&["build"]);
     assert!(refused(&built), "`by build` refuses the module\n{built:?}");
 }
 
+/// `by check` resolves a module the build leaves out of its tree all the same, one in a directory
+/// the build never lays out or one the project excludes, and never resolves one below no module
+/// root, which the build lays out relative to the project root. where python, importing from the
+/// tree, would take another module of the name than `by check` resolves, the build refuses the
+/// project, whether or not the rule is enabled, and `by check` reports it
+#[test]
+fn run_and_build_refuse_a_module_check_reads_and_the_build_leaves_out() {
+    struct Layout {
+        name: &'static str,
+        environment: &'static str,
+        files: &'static [(&'static str, &'static str)],
+        /// the module `main` imports
+        module: &'static str,
+        main: &'static str,
+    }
+    let layouts = [
+        Layout {
+            name: "unbuilt",
+            environment: "[tool.ty.environment]\nroot = [\"lib\", \".\"]\n",
+            files: &[
+                ("lib/build/__init__.py", "v = \"pkg\"\n"),
+                ("build.py", "v = 1\n"),
+            ],
+            module: "build",
+            main: "main.by",
+        },
+        Layout {
+            name: "excluded",
+            environment: "[tool.ty.environment]\nroot = [\".\", \"src\"]\n\
+                          [tool.ty.src]\nexclude = [\"legacy.py\"]\n",
+            files: &[
+                ("legacy.py", "v = \"root\"\n"),
+                ("src/legacy/__init__.py", "v = 1\n"),
+            ],
+            module: "legacy",
+            main: "main.by",
+        },
+        Layout {
+            name: "below_no_root",
+            environment: "[tool.ty.environment]\nroot = [\"lib\"]\n",
+            files: &[
+                ("lib/util.py", "v = \"lib\"\n"),
+                ("util/__init__.py", "v = 1\n"),
+            ],
+            module: "util",
+            main: "lib/main.by",
+        },
+        // `by check` reads `util` as a namespace package of `lib`, while python imports the
+        // module below no root, which the build lays out beside `lib`'s directory
+        Layout {
+            name: "module_below_no_root",
+            environment: "[tool.ty.environment]\nroot = [\"lib\"]\n",
+            files: &[
+                ("lib/util/v.py", "upper = str.upper\n"),
+                ("util.py", "v = 1\n"),
+            ],
+            module: "util",
+            main: "lib/main.by",
+        },
+    ];
+    for Layout {
+        name,
+        environment,
+        files,
+        module,
+        main,
+    } in layouts
+    {
+        let dir = Scratch::new(format_args!("by_cli_left_out_{name}"));
+        let configuration = |rule: &str| {
+            format!(
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n{environment}\
+                 [tool.ty.rules]\nshadowed-first-party-module = \"{rule}\"\n"
+            )
+        };
+        let main_source = if name == "module_below_no_root" {
+            format!("from {module} import v\n\nprint(v.upper(\"a\"))\n")
+        } else {
+            format!("import {module}\n\nv: str = {module}.v\nprint(v.upper())\n")
+        };
+        for (path, contents) in files
+            .iter()
+            .map(|(path, contents)| (*path, (*contents).to_owned()))
+            .chain([
+                ("pyproject.toml", configuration("ignore")),
+                (main, main_source),
+            ])
+        {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        let by = |args: &[&str]| {
+            by_command()
+                .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+                .args(args)
+                .current_dir(&*dir)
+                .output()
+                .expect("failed to spawn by")
+        };
+
+        // `by check` reads the `str` the build leaves out
+        let checked = by(&["check", "--output-format", "concise"]);
+        assert!(
+            checked.status.success(),
+            "{name}: `by check` passes\n{checked:?}"
+        );
+
+        let refused = |output: &std::process::Output| {
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("`by check` resolves the module `{module}` to"))
+        };
+        let ran = by(&["run", "main"]);
+        assert!(
+            refused(&ran),
+            "{name}: `by run` refuses the module\n{ran:?}"
+        );
+        assert!(ran.stdout.is_empty(), "{name}: nothing ran\n{ran:?}");
+        let built = by(&["build"]);
+        assert!(
+            refused(&built),
+            "{name}: `by build` refuses the module\n{built:?}"
+        );
+
+        // the lint reports it too, a module below no root included
+        fs::write(dir.join("pyproject.toml"), configuration("error")).unwrap();
+        let checked = by(&["check", "--output-format", "concise"]);
+        assert!(
+            !checked.status.success()
+                && String::from_utf8_lossy(&checked.stdout).contains(&format!(
+                    "Module `{module}` resolves to another module once the project is built"
+                )),
+            "{name}: `by check` reports the module\n{checked:?}"
+        );
+    }
+}
+
+/// a module `by check` resolves where python, importing from the tree, finds nothing of its name
+/// is refused by `by run` and `by build` even where no other directory provides the name: one of
+/// an extra search path outside the project, which the build never lays out, and one an ignore
+/// file hides, which it never transpiles
+#[test]
+fn run_and_build_refuse_a_module_the_build_never_lays_out() {
+    struct Layout {
+        name: &'static str,
+        environment: &'static str,
+        files: &'static [(&'static str, &'static str)],
+        /// the module the program imports, which python finds nothing of
+        module: &'static str,
+        main: &'static str,
+    }
+    let layouts = [
+        Layout {
+            name: "extra_path",
+            environment: "[tool.ty.environment]\nextra-paths = [\"../shared\"]\n",
+            files: &[("../shared/helpers.py", "v = \"shared\"\n")],
+            module: "helpers",
+            main: "src/main.by",
+        },
+        Layout {
+            name: "ignored",
+            environment: "",
+            files: &[(".ignore", "src/gen.by\n"), ("src/gen.by", "v = \"gen\"\n")],
+            module: "gen",
+            main: "src/main.by",
+        },
+    ];
+    for Layout {
+        name,
+        environment,
+        files,
+        module,
+        main,
+    } in layouts
+    {
+        let scratch = Scratch::new(format_args!("by_cli_never_laid_out_{name}"));
+        let dir = scratch.join("project");
+        for (path, contents) in files.iter().copied().chain([
+            (
+                "pyproject.toml",
+                &*format!(
+                    "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+                     {environment}[tool.ty.rules]\nshadowed-first-party-module = \"ignore\"\n"
+                ),
+            ),
+            (
+                main,
+                &*format!("import {module}\n\nv: str = {module}.v\nprint(v.upper())\n"),
+            ),
+        ]) {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        let by = |args: &[&str]| {
+            by_command()
+                .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("failed to spawn by")
+        };
+        let refused = |output: &std::process::Output| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            !output.status.success()
+                && stderr.contains(&format!("`by check` resolves the module `{module}` to"))
+                && stderr.contains(&format!("python finds no `{module}` to import"))
+        };
+
+        let ran = by(&["run", "main"]);
+        assert!(
+            refused(&ran),
+            "{name}: `by run` refuses the module\n{ran:?}"
+        );
+        assert!(ran.stdout.is_empty(), "{name}: nothing ran\n{ran:?}");
+        let built = by(&["build"]);
+        assert!(
+            refused(&built),
+            "{name}: `by build` refuses the module\n{built:?}"
+        );
+    }
+}
+
+/// directories the build never lays out are no modules of the program, whatever `by check`
+/// resolves in them: bytecode caches beside two module roots, a setuptools build of the project,
+/// a virtual environment, built wheels and tests `build.exclude` keeps out of the build. where
+/// python finds nothing of such a name, the project runs and builds
+#[test]
+fn run_and_build_take_directories_the_build_leaves_out() {
+    let dir = Scratch::new("by_cli_directories_left_out");
+    for (path, contents) in [
+        (
+            "pyproject.toml",
+            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+             [tool.basedpython.build]\nexclude = [\"tests\"]\n\
+             [tool.ty.rules]\nshadowed-first-party-module = \"error\"\n",
+        ),
+        ("src/app/core.by", "X = 7\n"),
+        ("src/main.by", "from app.core import X\n\nprint(X)\n"),
+        ("__pycache__/conftest.cpython-313.pyc", ""),
+        ("src/__pycache__/main.cpython-313.pyc", ""),
+        ("src/app/__pycache__/core.cpython-313.pyc", ""),
+        ("build/lib/app/__init__.py", ""),
+        ("build/lib/app/core.py", "X = 1\n"),
+        ("env/bin/activate_this.py", "x = 1\n"),
+        ("env/pyvenv.cfg", "home = /\n"),
+        ("dist/s-0-py3-none-any.whl", ""),
+        ("tests/__init__.py", ""),
+        ("tests/test_core.py", "def test():\n    pass\n"),
+    ] {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(args)
+            .current_dir(&*dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+
+    let checked = by(&["check", "--output-format", "concise"]);
+    assert!(checked.status.success(), "`by check` passes\n{checked:?}");
+    let ran = by(&["run", "main"]);
+    assert!(
+        ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "7",
+        "`by run` runs the program\n{ran:?}"
+    );
+    let built = by(&["build", "--out", "out"]);
+    assert!(built.status.success(), "`by build` builds\n{built:?}");
+}
+
+/// the lint works out the tree the build would lay out, and the build looks at the one it laid
+/// out, so each reports what the other does: a source `build.exclude` names is transpiled all the
+/// same, and a directory package whose sources the project excludes is laid out with no initializer
+/// at all, being laid out with nothing in it
+#[test]
+fn the_lint_and_the_build_agree_on_the_tree() {
+    struct Layout {
+        name: &'static str,
+        configuration: &'static str,
+        files: &'static [(&'static str, &'static str)],
+        main: &'static str,
+        /// the module both report, or `None` where the program runs, printing `1`
+        reported: Option<&'static str>,
+    }
+    let layouts = [
+        Layout {
+            name: "excluded_source",
+            configuration: "[tool.basedpython.build]\nexclude = [\"util/**\"]\n",
+            files: &[("util/__init__.by", "v = 1\n"), ("lib/util.by", "v = 1\n")],
+            main: "import util\n\nprint(util.v)\n",
+            reported: Some("util"),
+        },
+        Layout {
+            name: "emptied_package",
+            configuration: "[tool.ty.src]\nexclude = [\"m/a.by\"]\n",
+            files: &[("m/a.by", "a = 1\n"), ("lib/m.py", "v = 1\n")],
+            main: "import m\n\nprint(m.v)\n",
+            reported: None,
+        },
+    ];
+    for Layout {
+        name,
+        configuration,
+        files,
+        main,
+        reported,
+    } in layouts
+    {
+        let dir = Scratch::new(format_args!("by_cli_lint_and_build_{name}"));
+        for (path, contents) in files.iter().copied().chain([
+            (
+                "pyproject.toml",
+                &*format!(
+                    "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+                     [tool.ty.environment]\nroot = [\"lib\", \".\"]\n{configuration}\
+                     [tool.ty.rules]\nshadowed-first-party-module = \"error\"\n"
+                ),
+            ),
+            ("main.by", main),
+        ]) {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        let by = |args: &[&str]| {
+            by_command()
+                .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+                .args(args)
+                .current_dir(&*dir)
+                .output()
+                .expect("failed to spawn by")
+        };
+
+        let checked = by(&["check", "--output-format", "concise"]);
+        let ran = by(&["run", "main"]);
+        if let Some(module) = reported {
+            assert!(
+                !checked.status.success()
+                    && String::from_utf8_lossy(&checked.stdout).contains(&format!(
+                        "Module `{module}` resolves to another module once the project is built"
+                    )),
+                "{name}: `by check` reports the module\n{checked:?}"
+            );
+            assert!(
+                !ran.status.success() && ran.stdout.is_empty(),
+                "{name}: `by run` refuses the module\n{ran:?}"
+            );
+        } else {
+            assert!(
+                checked.status.success(),
+                "{name}: `by check` passes\n{checked:?}"
+            );
+            assert!(
+                ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "1",
+                "{name}: `by run` runs the program\n{ran:?}"
+            );
+        }
+    }
+}
+
+/// a virtual environment of python `$PYTHON` (`python3` where unset) at `root`, with `pth` written
+/// into its packages as `_editable.pth`, `None` where that python cannot make one
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn environment_with_pth(root: &Path, pth: &str) -> Option<()> {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let made = Command::new(&python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(root)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !made {
+        eprintln!("skipping: {python} cannot make a virtual environment");
+        return None;
+    }
+    let purelib = Command::new(&python)
+        .args([
+            "-c",
+            "import sys, sysconfig\n\
+             print(sysconfig.get_path('purelib', 'venv', vars={'base': sys.argv[1], 'platbase': sys.argv[1]}))",
+        ])
+        .arg(root)
+        .output()
+        .expect("failed to spawn python");
+    if !purelib.status.success() {
+        eprintln!(
+            "skipping: {python} cannot say where a virtual environment keeps its packages:\n{}",
+            String::from_utf8_lossy(&purelib.stderr)
+        );
+        return None;
+    }
+    let site_packages = PathBuf::from(String::from_utf8_lossy(&purelib.stdout).trim());
+    fs::write(site_packages.join("_editable.pth"), pth).unwrap();
+    Some(())
+}
+
+/// an editable install of a directory of the project is one of the module roots the build lays
+/// out, though `by check` searches it only after the first-party roots: here it resolves `utils`
+/// to the module of `src`, while python, importing from the tree, takes the package the editable
+/// install brings, as a package before a module of its name
+#[test]
+fn run_refuses_a_package_an_editable_install_brings_beside_a_module_of_a_root() {
+    let dir = Scratch::new("by_cli_editable_package_beside_a_module");
+    let configuration = |rule: &str| {
+        format!(
+            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
+             [tool.ty.environment]\nroot = [\"src\"]\n\
+             [tool.ty.rules]\nshadowed-first-party-module = \"{rule}\"\n"
+        )
+    };
+    for (path, contents) in [
+        ("pyproject.toml", configuration("error")),
+        ("src/utils.py", "v = \"module\"\n".to_owned()),
+        ("packages/core/src/utils/__init__.py", "v = 1\n".to_owned()),
+        (
+            "main.by",
+            "import utils\n\nprint(utils.v.upper())\n".to_owned(),
+        ),
+    ] {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    let editable = dir.join("packages").join("core").join("src");
+    if environment_with_pth(&dir.join(".venv"), &format!("{}\n", editable.display())).is_none() {
+        return;
+    }
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("CONDA_PREFIX")
+            .env_remove("PYTHONPATH")
+            .args(args)
+            .current_dir(&*dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+
+    let checked = by(&["check", "--output-format", "concise"]);
+    let stdout = String::from_utf8_lossy(&checked.stdout);
+    assert!(
+        !checked.status.success()
+            && stdout.contains(&format!(
+                "{}: error[shadowed-first-party-module] Module `utils` resolves to another module \
+                 once the project is built",
+                Path::new("packages")
+                    .join("core")
+                    .join("src")
+                    .join("utils")
+                    .join("__init__.py:1:1")
+                    .display()
+            )),
+        "`by check` reports the package\n{checked:?}"
+    );
+
+    fs::write(dir.join("pyproject.toml"), configuration("ignore")).unwrap();
+    let ran = by(&["run", "main"]);
+    assert!(
+        !ran.status.success()
+            && String::from_utf8_lossy(&ran.stderr)
+                .contains("`by check` resolves the module `utils` to"),
+        "`by run` refuses the package\n{ran:?}"
+    );
+    assert!(ran.stdout.is_empty(), "nothing ran\n{ran:?}");
+}
+
+/// `by check` searches `PYTHONPATH` before the module roots, and python searches it after the
+/// tree the build lays them out in, so a regular package of `PYTHONPATH` beside a namespace
+/// portion of the project is the one both import: python goes past the portion to the package
+#[test]
+fn run_takes_a_package_of_pythonpath_beside_a_portion_of_the_project() {
+    let dir = Scratch::new("by_cli_pythonpath_package_beside_a_portion");
+    for (path, contents) in [
+        (
+            "project/pyproject.toml",
+            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
+             [tool.ty.environment]\nroot = [\".\"]\n\
+             [tool.ty.rules]\nshadowed-first-party-module = \"error\"\n",
+        ),
+        ("external/launch/__init__.py", "L = \"external\"\n"),
+        ("project/launch/robot_launch.py", "x = 1\n"),
+        (
+            "project/main.by",
+            "import launch\n\nprint(launch.L.upper())\n",
+        ),
+    ] {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env("PYTHONPATH", dir.join("external"))
+            .args(args)
+            .current_dir(dir.join("project"))
+            .output()
+            .expect("failed to spawn by")
+    };
+    let checked = by(&["check", "--output-format", "concise"]);
+    assert!(checked.status.success(), "`by check` passes\n{checked:?}");
+    let ran = by(&["run", "main"]);
+    assert!(
+        ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "EXTERNAL",
+        "`by run` runs the package of `PYTHONPATH`\n{ran:?}"
+    );
+}
+
+/// the build lays out no symlink, and `by check` reads through one to the file it points at: a
+/// package of the project root that links to the package of `src` is the package python imports
+/// from `src`. a directory linking back up the tree is looked into by neither: `by check` reads a
+/// namespace package of links of one name in two roots, which python, finding neither, never
+/// imports, and which the build leaves out by its rule for a symlink, so the project runs
+#[cfg(unix)]
+#[test]
+fn run_takes_a_package_a_symlink_of_another_root_points_at() {
+    let dir = Scratch::new("by_cli_symlinked_package");
+    for (path, contents) in [
+        (
+            "pyproject.toml",
+            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
+             [tool.ty.environment]\nroot = [\".\", \"src\", \"lib\"]\n\
+             [tool.ty.rules]\nshadowed-first-party-module = \"error\"\n",
+        ),
+        ("src/mypkg/__init__.py", "v = \"src\"\n"),
+        ("src/x.py", "x = 1\n"),
+        ("lib/y.py", "y = 1\n"),
+        ("main.by", "import mypkg\n\nprint(mypkg.v.upper())\n"),
+    ] {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    std::os::unix::fs::symlink(dir.join("src").join("mypkg"), dir.join("mypkg")).unwrap();
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(args)
+            .current_dir(&*dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+    let checked = by(&["check", "--output-format", "concise"]);
+    assert!(checked.status.success(), "`by check` passes\n{checked:?}");
+    let ran = by(&["run", "main"]);
+    assert!(
+        ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "SRC",
+        "`by run` runs the package\n{ran:?}"
+    );
+
+    std::os::unix::fs::symlink(".", dir.join("src").join("ns")).unwrap();
+    std::os::unix::fs::symlink(".", dir.join("lib").join("ns")).unwrap();
+    let ran = by(&["run", "main"]);
+    assert!(
+        ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "SRC",
+        "`by run` runs the package beside the links\n{ran:?}"
+    );
+}
+
+/// a file the build leaves out of the tree is no module python imports, so an excluded module
+/// below no root, in a directory of the name of a package of `src`, takes nothing from it
+#[test]
+fn run_takes_a_package_beside_an_excluded_directory_below_no_root() {
+    let dir = Scratch::new("by_cli_package_beside_an_excluded_directory");
+    for (path, contents) in [
+        (
+            "pyproject.toml",
+            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
+             [tool.ty.environment]\nroot = [\"src\"]\n\
+             [tool.ty.src]\nexclude = [\"scripts/deploy.py\"]\n\
+             [tool.ty.rules]\nshadowed-first-party-module = \"error\"\n",
+        ),
+        ("src/scripts/__init__.py", "v = \"package\"\n"),
+        ("scripts/deploy.py", "d = 1\n"),
+        (
+            "src/main.by",
+            "import scripts\n\nprint(scripts.v.upper())\n",
+        ),
+    ] {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(args)
+            .current_dir(&*dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+    let checked = by(&["check", "--output-format", "concise"]);
+    assert!(checked.status.success(), "`by check` passes\n{checked:?}");
+    let ran = by(&["run", "main"]);
+    assert!(
+        ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "PACKAGE",
+        "`by run` runs the package\n{ran:?}"
+    );
+}
+
+/// two package roots that each hold a directory package of one name lay both out in one
+/// directory, which python imports as one package, with the empty initializer the build writes
+/// it, holding the modules of both. `by check` takes the package of the root it searches first,
+/// which is the same package without an initializer, so the two agree on every module of it
+/// `by check` resolves: with the root holding the source module first, the program runs. with the
+/// root holding only a stub first, `by check` takes the package of the stub, which declares a
+/// module python finds nowhere, as a stub of one the program gets by other means does, and reports
+/// the import of the other root's module as unresolved
+#[test]
+fn two_directory_packages_of_one_name_are_one_package_whatever_their_order() {
+    for (first, second) in [("m1", "m2"), ("m2", "m1")] {
+        let dir = Scratch::new(format_args!("by_cli_two_directory_packages_{first}"));
+        for (path, contents) in [
+            (
+                "pyproject.toml".to_owned(),
+                format!(
+                    "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
+                     [tool.ty.environment]\nroot = [\"{first}/src\", \"{second}/src\", \".\"]\n\
+                     package-roots = [\"m1/src\", \"m2/src\"]\n\
+                     [tool.ty.rules]\nshadowed-first-party-module = \"error\"\n"
+                ),
+            ),
+            ("m1/src/common/a.by".to_owned(), "x = 1\n".to_owned()),
+            ("m2/src/common/b.byi".to_owned(), "y: int\n".to_owned()),
+            (
+                "main.by".to_owned(),
+                "import common.a\n\nprint(common.a.x)\n".to_owned(),
+            ),
+        ] {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        let by = |args: &[&str]| {
+            by_command()
+                .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+                .args(args)
+                .current_dir(&*dir)
+                .output()
+                .expect("failed to spawn by")
+        };
+
+        let checked = by(&["check", "--output-format", "concise"]);
+        let stdout = String::from_utf8_lossy(&checked.stdout);
+        if first == "m1" {
+            assert!(checked.status.success(), "`by check` passes\n{checked:?}");
+            let ran = by(&["run", "main"]);
+            assert!(
+                ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "1",
+                "`by run` runs the package\n{ran:?}"
+            );
+        } else {
+            assert!(
+                !checked.status.success()
+                    && stdout.contains(
+                        "error[unresolved-import] Cannot resolve imported module `common.a`"
+                    )
+                    && !stdout.contains("shadowed-first-party-module"),
+                "`by check` reads the package of the stub alone\n{checked:?}"
+            );
+        }
+    }
+}
+
 /// a module of the workspace root and a package of a uv workspace member's `src` of one name are
-/// refused as the module of two roots of one project are
+/// reported and refused as the module of two roots of one project are
 #[cfg(feature = "test-uv")]
 #[test]
 fn run_refuses_a_module_the_workspace_root_and_a_member_both_provide() {
@@ -1309,25 +2003,62 @@ fn run_refuses_a_module_the_workspace_root_and_a_member_both_provide() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, source).unwrap();
     }
-    let mut command = by_command();
-    without_user_configuration(command.env_clear());
-    let ran = command
-        .envs(ty_project::uv_test_env_vars())
-        .envs(std::env::var_os(EnvVars::PYTHON).map(|python| (EnvVars::PYTHON, python)))
-        .env("UV", "uv")
-        .env("UV_CACHE_DIR", dir.join("cache"))
-        .env("UV_OFFLINE", "1")
-        .env("UV_PYTHON_DOWNLOADS", "never")
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .env(EnvVars::TY_UV, "1")
-        .args(["run", "main2"])
-        .current_dir(&*dir)
-        .output()
-        .expect("failed to spawn by");
+    let by = |args: &[&str]| {
+        let mut command = by_command();
+        without_user_configuration(command.env_clear());
+        command
+            .envs(ty_project::uv_test_env_vars())
+            .envs(std::env::var_os(EnvVars::PYTHON).map(|python| (EnvVars::PYTHON, python)))
+            .env("UV", "uv")
+            .env("UV_CACHE_DIR", dir.join("cache"))
+            .env("UV_OFFLINE", "1")
+            .env("UV_PYTHON_DOWNLOADS", "never")
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env(EnvVars::TY_UV, "1")
+            .args(args)
+            .current_dir(&*dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+    // `by check` reports the module the build refuses, in the member's package, which it does
+    // not resolve `m` to, and `by run` stops at the check
+    let checked = by(&["check", "--output-format", "concise"]);
+    let stdout = String::from_utf8_lossy(&checked.stdout);
+    assert!(
+        !checked.status.success()
+            && stdout.contains(&format!(
+                "{}: error[shadowed-first-party-module] Module `m` resolves to another module \
+                 once the project is built",
+                Path::new("pkgs")
+                    .join("m")
+                    .join("src")
+                    .join("m")
+                    .join("__init__.by:1:1")
+                    .display()
+            )),
+        "`by check` reports the module\n{checked:?}"
+    );
+    let ran = by(&["run", "main2"]);
+    assert!(
+        !ran.status.success()
+            && String::from_utf8_lossy(&ran.stderr).contains("error[shadowed-first-party-module]"),
+        "`by run` reports the module\n{ran:?}"
+    );
+    assert!(ran.stdout.is_empty(), "nothing ran\n{ran:?}");
+
+    // with the rule off, `by run` refuses the module itself
+    fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname = \"w\"\nversion = \"0.1.0\"\nrequires-python = \">=3.13\"\n\
+         [tool.uv.workspace]\nmembers = [\"pkgs/*\"]\n\
+         [tool.ty.rules]\nshadowed-first-party-module = \"ignore\"\n",
+    )
+    .unwrap();
+    let ran = by(&["run", "main2"]);
     let stderr = String::from_utf8_lossy(&ran.stderr);
     assert!(
         !ran.status.success()
-            && stderr.contains("both provide the module `m`")
+            && stderr.contains("`by check` resolves the module `m` to")
             && stderr.contains(&format!("{}m.by`", std::path::MAIN_SEPARATOR))
             && stderr.contains(&format!(
                 "{}`",
@@ -11300,9 +12031,9 @@ fn build_writes_the_initializer_of_a_package_without_one() {
     );
 }
 
-/// two module roots holding a directory of the same name would build into one directory, a package
-/// holding the modules of both, while `by check` reads the package of the root it searches first:
-/// the build refuses it rather than write an initializer for the one that has none
+/// two module roots holding a directory of the same name build into one directory, a package whose
+/// initializer is the one of `lib`, while `by check` reads the directory package of `src`, which has
+/// none: the build refuses it, naming the directory package as the package `by check` reads it as
 #[test]
 fn build_refuses_a_directory_package_another_root_brings_a_package_of() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -11331,14 +12062,17 @@ fn build_refuses_a_directory_package_another_root_brings_a_package_of() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success()
-            && stderr.contains("both provide the module `app`")
             && stderr.contains(&format!(
-                "{}`",
-                Path::new("lib").join("app").join("__init__.py").display()
+                "`by check` resolves the module `app` to the package `{}`",
+                dir.path().join("src").join("app").display()
             ))
             && stderr.contains(&format!(
-                "{}`",
-                Path::new("src").join("app").join("Consts.by").display()
+                "python imports `app` from `{}`",
+                dir.path()
+                    .join("lib")
+                    .join("app")
+                    .join("__init__.py")
+                    .display()
             )),
         "by build refuses the package:\n{stderr}"
     );

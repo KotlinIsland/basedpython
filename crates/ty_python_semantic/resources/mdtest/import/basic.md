@@ -379,7 +379,7 @@ from distutils import sysconfig  # error: [unresolved-import]
 `types.py`:
 
 ```py
-x: int
+x: int  # error: [shadowed-first-party-module]
 ```
 
 ```py

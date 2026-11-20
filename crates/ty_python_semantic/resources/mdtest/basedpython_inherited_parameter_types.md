@@ -142,6 +142,8 @@ class D(C):
 `**kwargs: Unpack[TD]` say something about all of the arguments at once rather than about each, so
 there is no type of each argument to take:
 
+`main.by`:
+
 ```by
 class A[*Ts]:
     def f(self, *args: *Ts): ...

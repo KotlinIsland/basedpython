@@ -255,6 +255,7 @@ pub(crate) mod runtime_reads;
 pub(crate) mod runtime_spelling;
 mod safe_variance;
 mod set_theoretic;
+mod shadowed_modules;
 mod signatures;
 pub mod soundness;
 pub mod soundness_sites;
@@ -343,6 +344,10 @@ pub(crate) fn check_types_with(
     let mut unused_imports = TypeCheckDiagnostics::default();
     unused_imports::report_unused_imports(db, file, &diagnostics, &mut unused_imports);
     diagnostics.extend(&unused_imports);
+
+    // basedpython: a module another first-party root also provides is a fact about the roots,
+    // decided once for all of them
+    shadowed_modules::report_shadowed_module(db, file, &mut diagnostics);
 
     diagnostics.extend_diagnostics(
         index

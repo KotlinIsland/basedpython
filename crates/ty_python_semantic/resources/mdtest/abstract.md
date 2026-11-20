@@ -741,6 +741,8 @@ abstract class Shape:
     abstract def area(self) -> float
 ```
 
+`uses_shape.by`:
+
 ```by
 from shape import Shape
 

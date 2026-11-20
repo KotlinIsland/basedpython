@@ -345,7 +345,7 @@ impl Repl {
                 fs::write(&module_path, "")?;
                 let directory = SystemPath::from_std_path(module_dir.path())
                     .with_context(|| format!("non-utf8 path: {}", module_dir.path().display()))?;
-                let rebuilder = rebuilder.with_first_party_root(directory);
+                let rebuilder = rebuilder.with_session_root(directory);
                 let db = rebuilder.rebuild_database();
                 let system_path = SystemPath::from_std_path(&module_path)
                     .with_context(|| format!("non-utf8 path: {}", module_path.display()))?;

@@ -299,6 +299,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&IMPLICIT_OBJECT_REPR);
     registry.register_lint(&REDUNDANT_RETURN_ANNOTATION);
     registry.register_lint(&SHADOWED_RECEIVER_MEMBER);
+    registry.register_lint(&SHADOWED_FIRST_PARTY_MODULE);
     registry.register_lint(&TRUTHINESS_TEST_OF_NONE_UNION);
     registry.register_lint(&REDUNDANT_CONDITION_STRICT);
     registry.register_lint(&TRUTHINESS_TEST_OF_CALLABLE);
@@ -4571,6 +4572,16 @@ declare_lint! {
         summary: "detects a block declaration that shadows the receiver's member of the same name",
         status: LintStatus::stable("0.0.71"),
         default_level: Level::Warn,
+    }
+}
+
+declare_lint! {
+    #[doc = include_str!("../../resources/lint_docs/shadowed-first-party-module.md")]
+    pub(crate) static SHADOWED_FIRST_PARTY_MODULE = {
+        summary: "detects a module `by check` resolves to another module than the built project imports",
+        status: LintStatus::stable("0.0.3"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
     }
 }
 

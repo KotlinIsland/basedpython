@@ -1906,6 +1906,47 @@ fn default_root_src_layout() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// a module the project root and its `src` both provide is reported in the package python imports
+/// in place of the module `by check` resolves the name to: `by build` and `by run` lay both roots
+/// out in one directory, where python imports the package, and refuse the project
+#[test]
+fn default_root_src_layout_module_both_roots_provide() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        (
+            "pyproject.toml",
+            r#"
+            [project]
+            name = "s"
+            version = "0"
+            requires-python = ">=3.13"
+            "#,
+        ),
+        ("src/x.by", "def fx() -> str:\n    return \"src\"\n"),
+        ("x/__init__.by", "def fx() -> int:\n    return 1\n"),
+        ("main.by", "from x import fx\n\nprint(fx().upper())\n"),
+    ])?;
+
+    assert_cmd_snapshot!(case.command(), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    error[shadowed-first-party-module]: Module `x` resolves to another module once the project is built
+     --> x/__init__.by:1:1
+      |
+    1 | def fx() -> int:
+      | ^
+    info: `by check` resolves `x` to `<temp_dir>/src/x.by`
+    info: once `by build` or `by run` lays the project out, python imports `x` from `<temp_dir>/x/__init__.by`
+    info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
 #[test]
 fn default_root_project_name_folder() -> anyhow::Result<()> {
     let case = CliTest::with_files([
@@ -2161,6 +2202,15 @@ fn default_root_python_package_pyi() -> anyhow::Result<()> {
     success: false
     exit_code: 1
     ----- stdout -----
+    error[shadowed-first-party-module]: Module `python` resolves to another module once the project is built
+     --> python/__init__.pyi:1:1
+      |
+    1 |
+      | ^
+    info: `by check` resolves `python` to the stub `<temp_dir>/python/__init__.pyi`
+    info: once `by build` or `by run` lays the project out, python imports `python` as a namespace package
+    info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+
     error[unresolved-import]: Cannot resolve imported module `bar`
      --> python/test_bar.py:3:6
       |
@@ -2172,7 +2222,7 @@ fn default_root_python_package_pyi() -> anyhow::Result<()> {
     info:   3. vendored://stdlib (stdlib typeshed stubs vendored by ty)
     info: make sure your Python environment is properly configured: https://docs.astral.sh/ty/modules/#python-environment
 
-    Found 1 diagnostic
+    Found 2 diagnostics
 
     ----- stderr -----
     ");

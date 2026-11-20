@@ -16,13 +16,12 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use ruff_db::Db as _;
 use ruff_db::system::SystemPath;
-use ty_project::build_output::is_build_output;
+use ty_module_resolver::BuildInput;
+use ty_project::build_output::leaves_out;
 use ty_project::{Db, ProjectDatabase};
 use walkdir::WalkDir;
 
-use crate::project::may_hold_build_content;
 use crate::staging::{Staging, relative_destination};
 
 /// One file carried into the output unchanged.
@@ -44,43 +43,32 @@ fn verbatim_files(
     roots: &[PathBuf],
     out: &Path,
 ) -> Vec<Verbatim> {
-    let settings = db.project().settings(db);
-    let build = settings.build();
-    // a file the project excludes from itself is not part of what it ships, so
-    // `src.exclude` bounds the build and `build.exclude` narrows it further
-    let src = settings.src();
+    let project = db.project();
+    let build = project.settings(db).build();
 
     let mut found = Vec::new();
     for entry in WalkDir::new(root)
         .into_iter()
         .filter_entry(|entry| {
-            // the output tree is not an input to itself, wherever `--out` put it
+            // the output tree is not an input to itself, wherever `--out` put it. one a build
+            // finished carries a manifest, which `leaves_out` turns away with any other build's
+            // output; this is for the one this run was told to write to, which may not have one
+            // yet
             if entry.path() == out {
                 return false;
             }
-            // nor is any *other* build's output. a project can have several —
-            // `by build --out one` beside `by build --out two` — and each holds a
-            // copy of every file this walk carries, so one that was not turned
-            // away would be copied into the next wholesale, a tree deep in a
-            // tree. it is recognised by the manifest it carries rather than by
-            // its name, because `--out` can say anything, and asked of the db's
-            // file system, which the language server's re-stage and an in-memory
-            // test system answer too. the root is exempt: a manifest there would
+            // the root is exempt from what turns a directory away: a manifest there would
             // otherwise carry nothing over at all
-            if entry.file_type().is_dir()
-                && entry.path() != root
-                && SystemPath::from_std_path(entry.path())
-                    .is_some_and(|path| is_build_output(db.system(), path))
-            {
-                return false;
+            if entry.depth() == 0 || !entry.file_type().is_dir() {
+                return true;
             }
-            if !may_hold_build_content(entry) {
-                return false;
-            }
-            !entry.file_type().is_dir()
-                || SystemPath::from_std_path(entry.path()).is_none_or(|path| {
-                    build.is_directory_included(path) && src.is_directory_included(path)
-                })
+            // a directory the build leaves out by a rule, the one the tree python imports from is
+            // worked out with too, or one `build.exclude` leaves out, which holds no file this
+            // walk carries over, though it can hold sources the build transpiles
+            SystemPath::from_std_path(entry.path()).is_none_or(|path| {
+                !leaves_out(db, project, path, BuildInput::Directory)
+                    && build.is_directory_included(path)
+            })
         })
         .filter_map(Result::ok)
     {
@@ -97,7 +85,7 @@ fn verbatim_files(
         let Some(system_path) = SystemPath::from_std_path(path) else {
             continue;
         };
-        if !build.is_file_included(system_path) || !src.is_file_included(system_path) {
+        if leaves_out(db, project, system_path, BuildInput::File) {
             continue;
         }
         found.push(Verbatim {
