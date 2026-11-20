@@ -5157,6 +5157,43 @@ fn run_in_place_imports_a_module_added_while_it_runs() {
     assert_eq!(stdout, "hello post list\nhello post \n", "{stderr}");
 }
 
+/// the import support imports nothing while it answers an import: asked about a directory named as
+/// a module it uses, `json` here, that a basedpython module was added to while the program runs, it
+/// reads what `by` answers without importing `json`, which it would be asked about again, without
+/// end. the checker reads the directory as a package now, ahead of the standard library's `json`,
+/// and so does the program
+#[test]
+fn run_in_place_imports_nothing_while_it_answers_an_import() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"site\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("src/json")).unwrap();
+    fs::write(dir.path().join("src/json/fixture.json"), "{}\n").unwrap();
+    fs::write(dir.path().join("src/site.by"), "NAME: str = \"site\"\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import importlib\n\
+         import pathlib\n\
+         \n\
+         here = pathlib.Path(__file__ ?? \"\").parent / \"src\" / \"json\"\n\
+         (here / \"late.by\").write_text(\"NAME: str = 'late'\\n\")\n\
+         importlib.invalidate_caches()\n\
+         json = importlib.import_module(\"json\")\n\
+         print(type(json.__path__).__name__, hasattr(json, \"dumps\"))\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "list False\n", "{stderr}");
+}
+
 /// a virtual environment kept in the project is the environment's, not the project's: no module
 /// added to it while the program runs is asked of `by`, and python finds what is in it
 #[cfg(unix)]
