@@ -303,33 +303,26 @@ naming the `manage.py` the lens was offered for, so that with several projects
 open each runs its own. a file that is no project's `manage.py` is refused. the
 command answers at once, `null`, with the command running in the background
 
-python never imports a `.by` module, so in a project with a `.by` source the
-command runs through `by run` instead: `by run manage.py test blog.tests.BookTest`.
-the command then sees the project's `.by` models, and what it writes — the
-migration `makemigrations` makes — lands in the project, where it runs (see
-[`by run`](../cli-reference.md#by-run)). a project with no `.by` source runs on
-python directly, as `by run` refuses a project with nothing to transpile. either
-way it runs what `by run manage.py …` started in `manage.py`'s
-directory would: the project is the one `by run` finds from there, so a
-`pyproject.toml` beside `manage.py` makes the django project one of its own,
-whatever the workspace around it holds, and the interpreter is the one `by run`
-finds for that project — its `environment.python`, an activated environment, or
-its `.venv`. an environment chosen in the editor, such as the python extension's
-active environment, is one `by run` cannot find, so it is passed on, as
-`by run --python /path/to/env manage.py test`, and a project `by run` refuses
-runs on that environment's python
-
-a project `by run` cannot discover, such as one whose configuration it cannot
-read, cannot run through `by run` either. if the workspace's project has a `.by`
-source, the command is refused, since python alone would run it without its
-`.by` models; otherwise it runs on python, and why `by run` did not run it is
-logged
+the command runs through `by run`: `by run manage.py test blog.tests.BookTest`.
+python never imports a `.by` module, so the command then sees the project's `.by`
+models, and what it writes — the migration `makemigrations` makes — lands in the
+project, where it runs (see [`by run`](../cli-reference.md#by-run)). a project
+with no `.by` source runs as python runs it. `by run` is started in `manage.py`'s
+directory, so the project is the one it finds from there, and a `pyproject.toml`
+beside `manage.py` makes the django project one of its own, whatever the
+workspace around it holds, and the interpreter is the one `by run` finds for that
+project — its `environment.python`, an activated environment, or its `.venv`. an
+environment chosen in the editor, such as the python extension's active
+environment, is one `by run` cannot find, so it is passed on, as
+`by run --python /path/to/env manage.py test`. what `by run` cannot run, a
+project whose configuration it cannot read among them, it says, as the outcome
+of the command
 
 everything the command writes goes to the editor's log, as
 `window/logMessage`. when it has finished, what came of it is shown, as
 `window/showMessage`:
-`/path/to/site/.venv/bin/python manage.py makemigrations blog in /path/to/site succeeded: No changes detected`,
-with `Info`, or `/path/to/site/.venv/bin/python manage.py test blog in /path/to/site failed (exit status: 1): …`,
+`by run manage.py makemigrations blog in /path/to/site succeeded: No changes detected`,
+with `Info`, or `by run manage.py test blog in /path/to/site failed (exit status: 1): …`,
 with `Error` — the command, the directory it ran in, the outcome, and the last
 line the command wrote, on either stream. that line is
 the command's own, read as it is: django's test runner writes
@@ -338,22 +331,18 @@ used the database, so that is the line shown for it, and the summary is in the
 log. the command runs with `PYTHONUNBUFFERED` set, so
 that a line it writes on stdout is read when it writes it rather than when it
 exits, and with no standard input: a command that asks a question, as
-`makemigrations` asks whether a field was renamed, reads no answer. through `by run`, the run is
-named `by run manage.py …`, and `by run` exits as the command did:
-`by run manage.py makemigrations app in /path/to/site succeeded: + Create model Widget`
+`makemigrations` asks whether a field was renamed, reads no answer. `by run` exits as the
+command did, so its outcome is the command's
 
 a command the server will not run — one that needs a terminal, such as
 `runserver` or `shell`, one no lens offers, or any of them in a workspace the
 editor does not trust, since the command runs the workspace's code, or in a
-project with no `manage.py`, no interpreter to run it, or one `by run` cannot
-discover — is
+project with no `manage.py` — is
 refused: the click is answered as any other is, and the reason is shown with
 `Error` and logged, with every cause behind it. a command refused for what it is
 is handed back as the command line to run it with, the one the lens would have
-run, and the directory to run it in: `by run manage.py runserver` in a project
-with a `.by` source, and otherwise the interpreter it would have run on, as
-`/path/to/site/.venv/bin/python manage.py runserver`. the line is not quoted
-for a shell, so a path with a space in it has to be quoted to be run
+run, and the directory to run it in: `by run manage.py runserver`. the line is
+not quoted for a shell, so a path with a space in it has to be quoted to be run
 
 ## see also
 

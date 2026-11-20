@@ -5,7 +5,6 @@ use crate::server::api::RequestHandler;
 use crate::server::api::traits::SyncRequestHandler;
 use crate::session::Session;
 use crate::session::client::Client;
-use anyhow::Context as _;
 use lsp_server::ErrorCode;
 use lsp_types::ExecuteCommandRequest;
 use lsp_types::{self as types, MessageType};
@@ -16,7 +15,7 @@ use std::str::FromStr;
 use std::sync::{Mutex, PoisonError};
 use ty_ide::{AddDependency, DependencyTarget};
 use ty_module_resolver::ModuleResolveMode;
-use ty_project::{Db as _, ProjectDatabase, ProjectMetadata};
+use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::SysPrefixPathOrigin;
 
 pub(crate) struct ExecuteCommand;
@@ -280,7 +279,7 @@ const TERMINAL_COMMANDS: &[&str] = &["runserver", "shell", "dbshell", "createsup
 /// the few we know are wrong" is a much larger promise than this needs to make.
 const OFFERED_COMMANDS: &[&str] = &["test", "makemigrations", "migrate", "sqlmigrate"];
 
-/// runs the project's `manage.py`, through `by run` when `by run` would run it
+/// runs the project's `manage.py` through `by run`
 ///
 /// its output goes to `window/logMessage`, all of it, and its outcome to
 /// `window/showMessage` once it has finished — succeeded or failed, with the last line
@@ -290,12 +289,10 @@ const OFFERED_COMMANDS: &[&str] = &["test", "makemigrations", "migrate", "sqlmig
 ///
 /// the process is spawned on a thread of its own so that a command that takes a while — a test
 /// suite is the whole point of this — doesn't stop the server answering anything else in the
-/// meantime. how it runs is decided there too, and so is every refusal but one: whether it runs
-/// through `by run` finds `by run`'s project and every one of its sources. what is taken from the
-/// session first, on the main loop, is [`ManageRun::new`]'s: it finds the project whose
-/// `manage.py` was named among the session's, through the session's cached queries, refusing
-/// there a file that is no project's `manage.py`, and reads that project's settings and whether
-/// it has a `.by` source among the files the session holds
+/// meantime. what is taken from the session first, on the main loop, is [`ManageRun::new`]'s: it
+/// finds the project whose `manage.py` was named among the session's, through the session's
+/// cached queries, refusing there a file that is no project's `manage.py`, and reads the
+/// environment the editor chose for that project
 fn run_manage(session: &Session, client: &Client, arguments: ManageArguments) -> crate::Result<()> {
     let client = client.clone();
     let manage_run = match ManageRun::new(session, arguments) {
@@ -308,7 +305,7 @@ fn run_manage(session: &Session, client: &Client, arguments: ManageArguments) ->
 
     std::thread::Builder::new()
         .name("ty:manage".to_string())
-        .spawn(move || match manage_run.plan(&client) {
+        .spawn(move || match manage_run.plan() {
             Ok(plan) => plan.run(&client),
             Err(refusal) => refuse(&client, &refusal),
         })?;
@@ -324,7 +321,7 @@ fn refuse(client: &Client, refusal: &anyhow::Error) {
 }
 
 /// what a management command is run with, taken from the session before the thread that
-/// decides how to run it starts
+/// runs it starts
 struct ManageRun {
     /// the arguments to `manage.py`, the subcommand first
     arguments: Vec<String>,
@@ -333,11 +330,6 @@ struct ManageRun {
     trusted: bool,
     /// the environment the editor chose for the project, which `by run` cannot find for itself
     chosen_environment: Option<SystemPathBuf>,
-    /// the project of the workspace `manage.py` was found in, which is what decides how a command
-    /// runs when `by run` cannot discover a project of its own
-    workspace: ProjectMetadata,
-    /// whether the workspace's project has a source `by run` would stage
-    workspace_has_run_sources: bool,
     /// the `by` this server is, if it was started as one
     by: Option<std::path::PathBuf>,
     manage: SystemPathBuf,
@@ -378,9 +370,6 @@ impl ManageRun {
             arguments,
             trusted: session.is_workspace_trusted(),
             chosen_environment: chosen_environment(db),
-            workspace: db.project().metadata(db).clone(),
-            // the project's files are in memory already, read when `manage.py` was looked for
-            workspace_has_run_sources: by_stage::project::has_run_sources(db),
             by: session.by_executable().map(std::path::Path::to_path_buf),
             manage,
             script,
@@ -389,7 +378,7 @@ impl ManageRun {
     }
 
     /// how the command runs, or the refusal to run it
-    fn plan(&self, client: &Client) -> crate::Result<Plan> {
+    fn plan(&self) -> crate::Result<Plan> {
         let script = &self.script;
         let Some(subcommand) = self.arguments.first() else {
             anyhow::bail!("no management command was named");
@@ -406,40 +395,13 @@ impl ManageRun {
         // python never imports a `.by` module, so a project with a `.by` model run by python
         // alone has no such model: `makemigrations` finds no changes and `test` runs without
         // it. `by run` runs the command with the project's `.by` modules imported where they
-        // are, so what it writes, a migration included, lands in the project. it refuses a
-        // project with no `.by` source, which python runs as it is, on the interpreter `by run`
-        // would have run it on. the project is the one `by run` finds from the directory it is
-        // started in, which need not be this workspace's: a `pyproject.toml` beside `manage.py`
-        // makes a project of its own
+        // are, so what it writes, a migration included, lands in the project, and runs a project
+        // with none as python runs it. it finds the project, and the interpreter, from the
+        // directory it is started in, which need not be this workspace's: a `pyproject.toml`
+        // beside `manage.py` makes a project of its own. what it cannot run it says, as the
+        // command's outcome
         let chosen = self.chosen_environment.as_deref();
-        let runner = match by_stage::project::DiscoveredProject::discover(
-            self.working_directory.as_std_path(),
-        )
-        .and_then(|project| by_stage::project::build_run_project_db(&project, chosen))
-        {
-            Ok((_, sources, _, _)) if !sources.is_empty() => Runner::ByRun,
-            Ok((db, _, _, _)) => Runner::Python(self.python(db.project().metadata(&*db))?),
-            // `by run` cannot run a project it cannot discover, and python alone would run
-            // this one without its `.by` models
-            Err(error) if self.workspace_has_run_sources => {
-                return Err(error.context(format!(
-                    "`{script}` runs through `by run` in a project with `.by` sources, \
-                     and `by run` cannot find the project it is in"
-                )));
-            }
-            Err(error) => {
-                log(
-                    client,
-                    MessageType::Warning,
-                    format!(
-                        "`by run` cannot find the project `{script}` is in, and it has no `.by` \
-                         source, so it runs on python: {error:#}"
-                    ),
-                );
-                Runner::Python(self.python(&self.workspace)?)
-            }
-        };
-        let command = runner.command_line(chosen, script, &self.arguments);
+        let command = by_run_command_line(chosen, script, &self.arguments);
         let directory = &self.working_directory;
 
         if TERMINAL_COMMANDS.contains(&subcommand.as_str()) {
@@ -456,29 +418,19 @@ impl ManageRun {
             );
         }
 
-        let mut process = match &runner {
-            Runner::ByRun => {
-                let by = self.by.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "this project has `.by` sources, so `{script}` runs through `by run`, \
-                         and this server was not started as a `by` it can run"
-                    )
-                })?;
-                let mut process = std::process::Command::new(by);
-                process.arg("run");
-                if let Some(chosen) = chosen {
-                    process.arg("--python").arg(chosen.as_std_path());
-                }
-                process.arg(self.manage.as_std_path());
-                process
-            }
-            Runner::Python(python) => {
-                let mut process = std::process::Command::new(python);
-                process.arg(self.manage.as_std_path());
-                process
-            }
-        };
+        let by = self.by.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "`{script}` runs through `by run`, and this server was not started as a `by` it \
+                 can run"
+            )
+        })?;
+        let mut process = std::process::Command::new(by);
+        process.arg("run");
+        if let Some(chosen) = chosen {
+            process.arg("--python").arg(chosen.as_std_path());
+        }
         process
+            .arg(self.manage.as_std_path())
             .args(&self.arguments)
             // python buffers what it writes to stdout when that is a pipe, so a line reaches
             // the pipe when the buffer fills or the process exits, after the stderr lines
@@ -498,18 +450,6 @@ impl ManageRun {
             line: format!("{command} in {directory}"),
         })
     }
-
-    /// the interpreter `by run` would run a program of `project` on, which is the one the editor
-    /// chose when it chose one
-    fn python(&self, project: &ProjectMetadata) -> crate::Result<String> {
-        let chosen = self
-            .chosen_environment
-            .as_deref()
-            .map(SystemPath::as_std_path);
-        let interpreter = by_stage::interpreter::discover_interpreter(chosen, project)
-            .with_context(|| format!("no python interpreter can run `{}`", self.script))?;
-        Ok(interpreter.path)
-    }
 }
 
 /// the environment the editor chose for the project, if it chose one: the python extension's
@@ -526,29 +466,13 @@ fn chosen_environment(db: &ProjectDatabase) -> Option<SystemPathBuf> {
         .then(|| environment.sys_prefix().to_path_buf())
 }
 
-/// what runs a management command
-enum Runner {
-    /// `by run`, for a project with a `.by` source
-    ByRun,
-    /// this interpreter, for a project `by run` refuses
-    Python(String),
-}
-
-impl Runner {
-    /// the command line a management command runs as, which is what a log and a refusal name it
-    /// by
-    fn command_line(
-        &self,
-        chosen: Option<&SystemPath>,
-        script: &str,
-        arguments: &[String],
-    ) -> String {
-        let arguments = arguments.join(" ");
-        match (self, chosen) {
-            (Self::ByRun, Some(chosen)) => format!("by run --python {chosen} {script} {arguments}"),
-            (Self::ByRun, None) => format!("by run {script} {arguments}"),
-            (Self::Python(python), _) => format!("{python} {script} {arguments}"),
-        }
+/// the command line `by run` runs a management command as, told the environment the editor chose
+/// when it chose one, which is what a log and a refusal name the command by
+fn by_run_command_line(chosen: Option<&SystemPath>, script: &str, arguments: &[String]) -> String {
+    let arguments = arguments.join(" ");
+    match chosen {
+        Some(chosen) => format!("by run --python {chosen} {script} {arguments}"),
+        None => format!("by run {script} {arguments}"),
     }
 }
 

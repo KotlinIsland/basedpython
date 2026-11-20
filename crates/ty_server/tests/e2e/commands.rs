@@ -404,17 +404,16 @@ fn run_manage_command(
     })
 }
 
-/// python never imports a `.by` module, so in a project with a `.by` model a management
-/// command runs through `by run`, from the directory `manage.py` is in, told the environment
-/// the editor chose, which `by run` could not find for itself. the outcome shown is the
-/// command's own last line
+/// a management command of a project whose models module is `models` runs through `by run`, from
+/// the directory `manage.py` is in, told the environment the editor chose, which `by run` could not
+/// find for itself. the outcome shown is the command's own last line
 #[cfg(unix)]
-#[test]
-fn a_management_command_of_a_project_with_by_sources_runs_through_by_run() -> Result<()> {
-    let builder = manage_project("models.by")?;
+fn assert_runs_through_by_run(models: &str) -> Result<()> {
+    let builder = manage_project(models)?;
     let root = builder.file_path(SystemPath::new("src"));
     let environment = builder.file_path(SystemPath::new("env"));
     let recorded = builder.file_path(SystemPath::new("by/recorded"));
+    let python_recorded = builder.file_path(SystemPath::new("env/bin/recorded"));
     let mut server = builder.build().wait_until_workspaces_are_initialized();
 
     let id = run_manage_command(&mut server, "src/manage.py", &["makemigrations", "app"]);
@@ -445,83 +444,25 @@ fn a_management_command_of_a_project_with_by_sources_runs_through_by_run() -> Re
     assert_eq!(*python, environment.as_str());
     assert_eq!(*manage, root.join("manage.py").as_str());
     assert_eq!(arguments, ["makemigrations", "app"]);
+    assert!(!python_recorded.as_std_path().exists());
 
     Ok(())
 }
 
-/// `by run` refuses a project with no `.by` source, which python runs as it is
+/// python never imports a `.by` module, so in a project with a `.by` model a management command
+/// runs through `by run`, which imports the project's `.by` modules where they are
 #[cfg(unix)]
 #[test]
-fn a_management_command_of_a_project_without_by_sources_runs_on_its_interpreter() -> Result<()> {
-    let builder = manage_project("models.py")?;
-    let root = builder.file_path(SystemPath::new("src"));
-    let python = builder.file_path(SystemPath::new("env/bin/python3"));
-    let recorded = builder.file_path(SystemPath::new("env/bin/recorded"));
-    let mut server = builder.build().wait_until_workspaces_are_initialized();
-
-    let id = run_manage_command(&mut server, "src/manage.py", &["makemigrations", "app"]);
-    assert_eq!(server.await_response::<ExecuteCommandRequest>(&id), None);
-
-    let (shown, _) = shown_outcome(&mut server);
-    assert_eq!(
-        shown.message,
-        format!(
-            "{python} manage.py makemigrations app in {root} succeeded: \
-             app/migrations/0001_initial.py"
-        )
-    );
-    assert_eq!(shown.kind, lsp_types::MessageType::Info);
-    assert_eq!(
-        std::fs::read_to_string(recorded.as_std_path())?,
-        format!("{root}\n{root}/manage.py\nmakemigrations\napp\n")
-    );
-
-    Ok(())
+fn a_management_command_of_a_project_with_by_sources_runs_through_by_run() -> Result<()> {
+    assert_runs_through_by_run("models.by")
 }
 
-/// `by run` finds its project from the directory it is started in, `manage.py`'s, so a
-/// `pyproject.toml` there makes the django project one of its own, whatever the workspace
-/// around it holds: with no `.by` source of its own, `by run` would refuse it, and python runs it
+/// `by run` runs a project with no `.by` source as python runs it, so its management commands run
+/// through `by run` too
 #[cfg(unix)]
 #[test]
-fn a_management_command_of_a_nested_project_without_by_sources_runs_on_its_interpreter()
--> Result<()> {
-    let builder = manage_project_in(SystemPath::new("src/site"), "models.py")?
-        .with_file(
-            SystemPath::new("src/pyproject.toml"),
-            "[project]\nname = \"outer\"\n",
-        )?
-        .with_file(SystemPath::new("src/outer.by"), "x = 1\n")?
-        .with_file(
-            SystemPath::new("src/site/pyproject.toml"),
-            "[project]\nname = \"site\"\n",
-        )?;
-    let site = builder.file_path(SystemPath::new("src/site"));
-    let python = builder.file_path(SystemPath::new("env/bin/python3"));
-    let recorded = builder.file_path(SystemPath::new("env/bin/recorded"));
-    let mut server = builder.build().wait_until_workspaces_are_initialized();
-
-    let id = run_manage_command(
-        &mut server,
-        "src/site/manage.py",
-        &["makemigrations", "app"],
-    );
-    assert_eq!(server.await_response::<ExecuteCommandRequest>(&id), None);
-
-    let (shown, _) = shown_outcome(&mut server);
-    assert_eq!(
-        shown.message,
-        format!(
-            "{python} manage.py makemigrations app in {site} succeeded: \
-             app/migrations/0001_initial.py"
-        )
-    );
-    assert_eq!(
-        std::fs::read_to_string(recorded.as_std_path())?,
-        format!("{site}\n{site}/manage.py\nmakemigrations\napp\n")
-    );
-
-    Ok(())
+fn a_management_command_of_a_project_without_by_sources_runs_through_by_run() -> Result<()> {
+    assert_runs_through_by_run("models.py")
 }
 
 /// a nested django project with an environment of its own, and no environment the editor chose:
@@ -542,227 +483,72 @@ fn nested_project_with_its_own_environment(models: &str) -> Result<TestServerBui
         )
 }
 
-/// `by run` finds the interpreter it runs on from the project it runs, as it finds the project,
-/// so it is told none: the nested project's own environment is the one it runs on, not the
-/// workspace's
+/// `by run` finds the project it runs from the directory it is started in, `manage.py`'s, and the
+/// interpreter it runs on from that project, so it is told none: the nested project's own
+/// environment is the one it runs on, not the workspace's, whatever the project's sources
 #[cfg(unix)]
 #[test]
 fn a_management_command_of_a_nested_project_runs_on_the_interpreter_by_run_finds() -> Result<()> {
-    let builder = nested_project_with_its_own_environment("models.by")?;
-    let site = builder.file_path(SystemPath::new("src/site"));
-    let recorded = builder.file_path(SystemPath::new("by/recorded"));
-    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    for models in ["models.by", "models.py"] {
+        let builder = nested_project_with_its_own_environment(models)?;
+        let site = builder.file_path(SystemPath::new("src/site"));
+        let recorded = builder.file_path(SystemPath::new("by/recorded"));
+        let mut server = builder.build().wait_until_workspaces_are_initialized();
 
-    let id = run_manage_command(
-        &mut server,
-        "src/site/manage.py",
-        &["makemigrations", "app"],
-    );
-    assert_eq!(server.await_response::<ExecuteCommandRequest>(&id), None);
+        let id = run_manage_command(
+            &mut server,
+            "src/site/manage.py",
+            &["makemigrations", "app"],
+        );
+        assert_eq!(server.await_response::<ExecuteCommandRequest>(&id), None);
 
-    let (shown, _) = shown_outcome(&mut server);
-    assert!(
-        shown.message.starts_with(&format!(
-            "by run manage.py makemigrations app in {site} succeeded"
-        )),
-        "{shown:?}"
-    );
-    let recorded = std::fs::read_to_string(recorded.as_std_path())?;
-    let recorded: Vec<&str> = recorded.lines().collect();
-    let [directory, "run", manage, arguments @ ..] = recorded.as_slice() else {
-        panic!("not a `by run` that finds its own interpreter: {recorded:?}");
-    };
-    assert_eq!(*directory, site.as_str());
-    assert_eq!(*manage, site.join("manage.py").as_str());
-    assert_eq!(arguments, ["makemigrations", "app"]);
-
-    Ok(())
-}
-
-/// a project `by run` refuses runs on the interpreter `by run` would have run it on, found the
-/// same way: the nested project's own environment
-#[cfg(unix)]
-#[test]
-fn a_management_command_of_a_nested_project_without_by_sources_runs_on_the_interpreter_by_run_finds()
--> Result<()> {
-    // an activated environment outranks a project's `.venv` for `by run`, and the server finds
-    // it from the environment variables of the process the test runs in, so with one activated
-    // that is what runs, and there is nothing here to check
-    if ["VIRTUAL_ENV", "CONDA_PREFIX"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some())
-    {
-        return Ok(());
+        let (shown, _) = shown_outcome(&mut server);
+        assert!(
+            shown.message.starts_with(&format!(
+                "by run manage.py makemigrations app in {site} succeeded"
+            )),
+            "{models}: {shown:?}"
+        );
+        let recorded = std::fs::read_to_string(recorded.as_std_path())?;
+        let recorded: Vec<&str> = recorded.lines().collect();
+        let [directory, "run", manage, arguments @ ..] = recorded.as_slice() else {
+            panic!("{models}: not a `by run` that finds its own interpreter: {recorded:?}");
+        };
+        assert_eq!(*directory, site.as_str());
+        assert_eq!(*manage, site.join("manage.py").as_str());
+        assert_eq!(arguments, ["makemigrations", "app"]);
     }
-    let builder = nested_project_with_its_own_environment("models.py")?;
-    let site = builder.file_path(SystemPath::new("src/site"));
-    let python = builder.file_path(SystemPath::new("src/site/.venv/bin/python3"));
-    let recorded = builder.file_path(SystemPath::new("src/site/.venv/bin/recorded"));
-    let mut server = builder.build().wait_until_workspaces_are_initialized();
-
-    let id = run_manage_command(
-        &mut server,
-        "src/site/manage.py",
-        &["makemigrations", "app"],
-    );
-    assert_eq!(server.await_response::<ExecuteCommandRequest>(&id), None);
-
-    let (shown, logged) = shown_outcome(&mut server);
-    assert_eq!(
-        shown.message,
-        format!(
-            "{python} manage.py makemigrations app in {site} succeeded: \
-             app/migrations/0001_initial.py"
-        ),
-        "{logged:#?}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(recorded.as_std_path())?,
-        format!("{site}\n{site}/manage.py\nmakemigrations\napp\n")
-    );
 
     Ok(())
 }
 
-/// `by run` cannot run a project it cannot discover, and python alone would run one with a `.by`
-/// model without it, so the command is refused with everything `by run` said, shown and logged,
-/// and nothing is run
+/// a refusal is shown and logged, as an outcome is, and hands back the command that runs it, which
+/// is `by run`'s, told the environment the editor chose, whatever the project's sources. the click
+/// itself is answered as any other is
 #[cfg(unix)]
 #[test]
-fn a_management_command_of_a_project_by_run_cannot_find_is_refused() -> Result<()> {
-    let builder = manage_project_in(SystemPath::new("src/site"), "models.by")?
-        .with_file(SystemPath::new("src/site/pyproject.toml"), "[project\n")?;
-    let site = builder.file_path(SystemPath::new("src/site"));
-    let by_recorded = builder.file_path(SystemPath::new("by/recorded"));
-    let python_recorded = builder.file_path(SystemPath::new("env/bin/recorded"));
-    let mut server = builder.build().wait_until_workspaces_are_initialized();
+fn a_refused_management_command_hands_back_by_run() -> Result<()> {
+    for models in ["models.by", "models.py"] {
+        let builder = manage_project(models)?;
+        let root = builder.file_path(SystemPath::new("src"));
+        let environment = builder.file_path(SystemPath::new("env"));
+        let by_recorded = builder.file_path(SystemPath::new("by/recorded"));
+        let mut server = builder.build().wait_until_workspaces_are_initialized();
 
-    let id = run_manage_command(
-        &mut server,
-        "src/site/manage.py",
-        &["makemigrations", "app"],
-    );
-    assert_eq!(server.await_response::<ExecuteCommandRequest>(&id), None);
+        let id = run_manage_command(&mut server, "src/manage.py", &["runserver", "8001"]);
+        assert_eq!(server.await_response::<ExecuteCommandRequest>(&id), None);
 
-    let (shown, logged) = shown_outcome(&mut server);
-    assert_eq!(shown.kind, lsp_types::MessageType::Error, "{shown:?}");
-    let refusal = format!(
-        "`manage.py` runs through `by run` in a project with `.by` sources, and `by run` cannot \
-         find the project it is in: failed to discover project at {site}: "
-    );
-    assert!(shown.message.starts_with(&refusal), "{shown:?}");
-    // the whole chain, down to what is wrong with the file
-    assert!(shown.message.contains("pyproject.toml"), "{shown:?}");
-    assert_eq!(logged, [shown.message]);
-    assert!(!by_recorded.as_std_path().exists());
-    assert!(!python_recorded.as_std_path().exists());
-
-    Ok(())
-}
-
-/// the server loads a project whose configuration it cannot read as best it can; `by run`
-/// cannot run it at all. with no `.by` source in what the server loaded, python runs it as it
-/// is, and why `by run` did not is logged
-#[cfg(unix)]
-#[test]
-fn a_management_command_of_a_project_by_run_cannot_find_without_by_sources_runs_on_its_interpreter()
--> Result<()> {
-    let builder = manage_project("models.py")?.with_file(
-        SystemPath::new("src/pyproject.toml"),
-        "[project]\nname = \"site\"\n\n[tool.ty]\nunknown-key = 1\n",
-    )?;
-    let root = builder.file_path(SystemPath::new("src"));
-    let python = builder.file_path(SystemPath::new("env/bin/python3"));
-    let recorded = builder.file_path(SystemPath::new("env/bin/recorded"));
-    let mut server = builder.build().wait_until_workspaces_are_initialized();
-    let unloaded = server.await_notification::<lsp_types::ShowMessageNotification>();
-    assert!(
-        unloaded.message.starts_with("Failed to load project"),
-        "{unloaded:?}"
-    );
-
-    let id = run_manage_command(&mut server, "src/manage.py", &["makemigrations", "app"]);
-    assert_eq!(server.await_response::<ExecuteCommandRequest>(&id), None);
-
-    let (shown, logged) = shown_outcome(&mut server);
-    assert_eq!(
-        shown.message,
-        format!(
-            "{python} manage.py makemigrations app in {root} succeeded: \
-             app/migrations/0001_initial.py"
-        ),
-        "{logged:#?}"
-    );
-    let why = format!(
-        "`by run` cannot find the project `manage.py` is in, and it has no `.by` source, so it \
-         runs on python: failed to discover project at {root}: "
-    );
-    assert!(
-        logged.iter().any(|line| line.starts_with(&why)),
-        "{logged:#?}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(recorded.as_std_path())?,
-        format!("{root}\n{root}/manage.py\nmakemigrations\napp\n")
-    );
-
-    Ok(())
-}
-
-/// a refusal is shown and logged, as an outcome is, and hands back the command that runs it,
-/// which in a project with a `.by` model is `by run`'s, told the environment the editor chose.
-/// the click itself is answered as any other is
-#[cfg(unix)]
-#[test]
-fn a_refused_management_command_of_a_project_with_by_sources_hands_back_by_run() -> Result<()> {
-    let builder = manage_project("models.by")?;
-    let root = builder.file_path(SystemPath::new("src"));
-    let environment = builder.file_path(SystemPath::new("env"));
-    let by_recorded = builder.file_path(SystemPath::new("by/recorded"));
-    let mut server = builder.build().wait_until_workspaces_are_initialized();
-
-    let id = run_manage_command(&mut server, "src/manage.py", &["runserver", "8001"]);
-    assert_eq!(server.await_response::<ExecuteCommandRequest>(&id), None);
-
-    let (shown, logged) = shown_outcome(&mut server);
-    assert_eq!(shown.kind, lsp_types::MessageType::Error, "{shown:?}");
-    assert!(
-        shown.message.ends_with(&format!(
-            "Run it yourself in `{root}`: `by run --python {environment} manage.py runserver 8001`"
-        )),
-        "got {shown:?}"
-    );
-    assert_eq!(logged, [shown.message]);
-    assert!(!by_recorded.as_std_path().exists());
-
-    Ok(())
-}
-
-/// in a project with no `.by` source the command line a refusal hands back names the interpreter
-/// it would have run on, since `manage.py` alone is not a command that can be run
-#[cfg(unix)]
-#[test]
-fn a_refused_management_command_of_a_project_without_by_sources_hands_back_its_interpreter()
--> Result<()> {
-    let builder = manage_project("models.py")?;
-    let root = builder.file_path(SystemPath::new("src"));
-    let python = builder.file_path(SystemPath::new("env/bin/python3"));
-    let recorded = builder.file_path(SystemPath::new("env/bin/recorded"));
-    let mut server = builder.build().wait_until_workspaces_are_initialized();
-
-    let id = run_manage_command(&mut server, "src/manage.py", &["runserver", "8001"]);
-    assert_eq!(server.await_response::<ExecuteCommandRequest>(&id), None);
-
-    let (shown, logged) = shown_outcome(&mut server);
-    assert_eq!(shown.kind, lsp_types::MessageType::Error, "{shown:?}");
-    assert!(
-        shown.message.ends_with(&format!(
-            "Run it yourself in `{root}`: `{python} manage.py runserver 8001`"
-        )),
-        "got {shown:?}"
-    );
-    assert_eq!(logged, [shown.message]);
-    assert!(!recorded.as_std_path().exists());
+        let (shown, logged) = shown_outcome(&mut server);
+        assert_eq!(shown.kind, lsp_types::MessageType::Error, "{shown:?}");
+        assert!(
+            shown.message.ends_with(&format!(
+                "Run it yourself in `{root}`: `by run --python {environment} manage.py runserver 8001`"
+            )),
+            "{models}: got {shown:?}"
+        );
+        assert_eq!(logged, [shown.message]);
+        assert!(!by_recorded.as_std_path().exists(), "{models}");
+    }
 
     Ok(())
 }

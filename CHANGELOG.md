@@ -48,7 +48,8 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
 ### django
 
 - a `manage.py` lens runs the command in place, so what it writes, a migration among it, lands in
-    the project as it writes it
+    the project as it writes it. it runs through `by run` whatever the project's sources, where a
+    project with no `.by` source ran on python
 
 ## 0.0.3
 

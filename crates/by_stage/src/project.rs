@@ -669,13 +669,6 @@ pub(crate) fn build_recorded_run_project_db(
     build_run_project_db(&DiscoveredProject::discover_pinned(cwd, pinned)?, python)
 }
 
-/// whether the project `db` holds has a source `by run` would stage, which the language server
-/// asks of its own db for a project `by run` cannot discover
-pub fn has_run_sources(db: &ProjectDatabase) -> bool {
-    let root = db.project().root(db).as_std_path();
-    !project_sources(db, BY_SOURCES, root, None).is_empty()
-}
-
 /// The project's first-party module roots, longest first, as absolute paths.
 ///
 /// These are the directories a module name is resolved against — for a
