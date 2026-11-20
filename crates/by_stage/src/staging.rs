@@ -424,11 +424,11 @@ pub fn lay_out_modules(
     for (destination, source) in layout.laid_out() {
         if own.contains(destination) {
             anyhow::bail!(
-                "`{}` and {} both build to `{}` — they are the same module, so one of them has to \
-                 be renamed",
+                "`{}` is the module `{}`, which is one of by's own: a program `by run` runs \
+                 imports by's by that name, and could never import this one, so it has to be \
+                 renamed",
                 source.display(),
-                claimant(None),
-                destination.display(),
+                destination.with_extension("").display(),
             );
         }
     }

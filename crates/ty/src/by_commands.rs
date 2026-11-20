@@ -418,6 +418,7 @@ pub(crate) fn stage_in_place(
         &roots,
         OWN_MODULE_FILES
             .iter()
+            .chain([&BY_BOOT_MODULE_FILE])
             .map(PathBuf::from)
             .chain(layout.files()),
     )?;
@@ -3383,6 +3384,9 @@ const BY_SITECUSTOMIZE_PATH: &str = "boot/sitecustomize.py";
 /// where the module the `sitecustomize` imports is, beside it
 const BY_BOOT_PATH: &str = "boot/_by_boot.py";
 
+/// the module of [`BY_BOOT_PATH`], which every python the program starts imports by its name
+const BY_BOOT_MODULE_FILE: &str = "_by_boot.py";
+
 /// the `sitecustomize` of a program run in place: python's `site` imports the first one on
 /// `sys.path`, which is this one in a python whose `PYTHONPATH` starts with its directory.
 /// everything it does is in a module of its own, which does it once however often this runs: a
@@ -3654,6 +3658,16 @@ import warnings
 from importlib import _bootstrap_external
 
 
+# run as a script, this is the module `_by_runner` all the same, which every python the program
+# starts imports it as: what it defines is named after that module, and found in it, whatever the
+# program's `__main__` becomes, so a spec of one of the program's modules pickles in one python and
+# unpickles in another
+_RUN_AS_SCRIPT = __name__ == "__main__"
+if _RUN_AS_SCRIPT:
+    __name__ = "_by_runner"
+    sys.modules["_by_runner"] = sys.modules["__main__"]
+
+
 def _hold_run_directory():
     # the run directory's lock, held by every python running a program out of the run directory,
     # this one among them, before anything else is read out of it. `_by_boot` takes it, which a
@@ -3783,6 +3797,12 @@ def _digest_matches(path, spec):
 
 def _stale(key, by_path):
     _STALE.add(key)
+    if not os.path.isfile(key):
+        sys.stderr.write(
+            f"note: the run cache no longer holds the transpile of {by_path}, "
+            "so no frame names a line of it\n"
+        )
+        return
     sys.stderr.write(
         f"note: {by_path} no longer matches what it was transpiled from, "
         "so no frame names a line of it\n"
@@ -5437,9 +5457,6 @@ def _runtime_line(path, line, name, parsed):
     return None
 
 def main():
-    # the plugins `by run` puts beside this module reach it by name; it is running as
-    # `__main__`, which the program's own module takes over below
-    sys.modules["_by_runner"] = sys.modules[__name__]
     sys.excepthook = _excepthook
     sys.meta_path.insert(0, _ByFinder())
     # `by run --coverage` and `--profile` name where to write what was measured in
@@ -5479,7 +5496,7 @@ def main():
         _run_script(script, script_file, script_argv0, profiler)
 
 
-if __name__ == "__main__":
+if _RUN_AS_SCRIPT:
     main()
 "#;
 

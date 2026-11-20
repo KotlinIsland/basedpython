@@ -4871,6 +4871,67 @@ fn run_in_place_a_script_imports_from_every_module_root() {
     assert_eq!(stdout, "1 1 \n", "{stderr}");
 }
 
+/// the spec of a `.by` module pickles in the program and unpickles in a python it starts, as a
+/// `.py` module's does: its loader is by's, named after the module every python of the program
+/// finds it in
+#[test]
+fn run_in_place_a_module_s_spec_pickles_across_the_program_s_pythons() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("helper.by"), "NAME: str = \"helper\"\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import importlib\n\
+         import pickle\n\
+         import subprocess\n\
+         import sys\n\
+         \n\
+         helper = importlib.import_module(\"helper\")\n\
+         pickled = pickle.dumps(helper.__spec__)\n\
+         code = \"import pickle, sys; spec = pickle.loads(sys.stdin.buffer.read()); print(spec.name, type(spec.loader).__name__)\"\n\
+         child = subprocess.run([sys.executable, \"-c\", code], input=pickled, capture_output=True)\n\
+         print(child.stdout.decode().strip(), child.stderr.decode().strip())\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "helper _ByModuleLoader \n", "{stderr}");
+}
+
+/// a module whose transpile the run cache no longer holds is said to be so as it is imported,
+/// rather than taken for a `.by` saved since
+#[test]
+fn run_in_place_says_a_transpile_is_gone_rather_than_its_by_saved() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("helper.by"), "NAME: str = \"helper\"\n").unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "import os\n\
+         import sys\n\
+         \n\
+         runner = sys.modules['_by_runner']\n\
+         os.remove(runner._BY_SOURCES[os.path.realpath('helper.by')])\n\
+         try:\n    \
+             import helper\n\
+         except OSError:\n    \
+             pass\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main.py"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert!(
+        stderr.contains("the run cache no longer holds the transpile of")
+            && !stderr.contains("no longer matches what it was transpiled from"),
+        "{stderr}"
+    );
+}
+
 /// `multiprocessing`'s spawn starts each worker with the program's interpreter, which imports the
 /// program's `__main__` again: a module by its name, and a script by its path, which is a `.by`
 /// that runs as the program's modules do, at its lines, rather than as python. either way the
@@ -14543,26 +14604,30 @@ fn run_refuses_a_configured_environment_that_is_not_one() {
     );
 }
 
-/// the runner finds its own modules by name ahead of anything on `sys.path`, so a module of the
-/// project with one of their names could never be imported: it is refused as the same module,
-/// rather than run as one by's own stands in for
+/// the runner finds its own modules by name ahead of anything on `sys.path`, and every python the
+/// program starts imports `_by_boot`, so a module of the project with one of their names could
+/// never be imported: it is refused as one of by's own, rather than run as by's stands in for it
 #[test]
 fn run_refuses_a_project_file_that_collides_with_its_shim() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
-    fs::write(dir.path().join("_by_runner.py"), "x = 1\n").unwrap();
+    for own in ["_by_runner", "_by_boot"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
+        fs::write(dir.path().join(format!("{own}.py")), "x = 1\n").unwrap();
 
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["run", "main"])
-        .current_dir(dir.path())
-        .output()
-        .expect("failed to spawn by");
+        let output = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(["run", "main"])
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "expected a refusal:\n{stderr}");
-    assert!(stderr.contains("_by_runner.py"), "{stderr}");
-    assert!(stderr.contains("same module"), "{stderr}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "expected a refusal:\n{stderr}");
+        assert!(
+            stderr.contains(&format!("is the module `{own}`, which is one of by's own")),
+            "{stderr}"
+        );
+    }
 }
 
 /// a compiler's output directory is not project source, and it is the one most
