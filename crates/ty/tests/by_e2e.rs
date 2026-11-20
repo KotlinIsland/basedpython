@@ -5110,6 +5110,36 @@ fn run_in_place_moves_a_module_root_an_editable_install_puts_among_the_installed
     assert_eq!(stdout, "project project \n", "{stderr}");
 }
 
+/// a python the program starts takes its hold on the run directory through a lock file it can only
+/// read: a shared lock needs no more
+#[cfg(unix)]
+#[test]
+fn run_in_place_a_child_holds_its_run_directory_through_a_lock_file_it_can_only_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(dir.path().join("helper.by"), "NAME: str = \"helper\"\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import os\n\
+         import subprocess\n\
+         import sys\n\
+         \n\
+         boot = sys.modules['_by_boot']\n\
+         project = os.path.dirname(os.path.dirname(boot._RUN))\n\
+         os.chmod(os.path.join(project, 'locks', os.path.basename(boot._RUN)), 0o444)\n\
+         code = 'import helper; print(helper.NAME)'\n\
+         child = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)\n\
+         print(child.stdout.strip(), child.stderr.strip())\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "helper \n", "{stderr}");
+}
+
 /// a file run by its path imports a module of a module root other than its own directory, as the
 /// checker reads the import, and as the pythons it starts do
 #[test]

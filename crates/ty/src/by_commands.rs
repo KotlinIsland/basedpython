@@ -3550,7 +3550,7 @@ def hold():
     project = os.path.dirname(os.path.dirname(_RUN))
     lock = os.path.join(project, "locks", os.path.basename(_RUN))
     try:
-        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o666)
+        fd = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o666)
     except OSError:
         return False
     try:
