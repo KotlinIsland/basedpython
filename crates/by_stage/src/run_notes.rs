@@ -2,9 +2,10 @@
 //!
 //! an editor that runs a command for a user sums up what came of it with the last line the
 //! command wrote: `OK`, `No changes detected`. `by run` writes lines of its own after the
-//! program's, saying what it wrote back to the project and what it did not, and on stderr those
-//! would be the last. `by run --notes PATH` writes them to `PATH` instead, one json object a
-//! line, so that the output ends where the program's did and the notes are still there to show
+//! program's, saying what it was asked for and could not do, as a coverage report the program
+//! left nothing to write, and on stderr those would be the last. `by run --notes PATH` writes them
+//! to `PATH` instead, one json object a line, so that the output ends where the program's did and
+//! the notes are still there to show
 
 use std::fmt;
 
@@ -62,7 +63,7 @@ impl Note {
     }
 }
 
-/// as stderr shows it: `note: wrote back app/migrations/0001_initial.py`
+/// as stderr shows it: `warning: no profile was written: …`
 impl fmt::Display for Note {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.level, self.message)
@@ -76,8 +77,11 @@ mod tests {
     #[test]
     fn notes_read_back_as_they_were_written() {
         let notes = [
-            Note::new(Level::Note, "wrote back app/migrations/0001_initial.py"),
-            Note::new(Level::Warning, "not written back: a \"quoted\"\nname"),
+            Note::new(Level::Warning, "no profile was written"),
+            Note::new(
+                Level::Error,
+                "no coverage report was written: a \"quoted\"\nname",
+            ),
         ];
         let written: String = notes
             .iter()
@@ -87,11 +91,8 @@ mod tests {
         assert_eq!(Note::read_all(&written).unwrap(), notes);
         assert_eq!(
             written.lines().next(),
-            Some(r#"{"level":"note","message":"wrote back app/migrations/0001_initial.py"}"#)
+            Some(r#"{"level":"warning","message":"no profile was written"}"#)
         );
-        assert_eq!(
-            notes[0].to_string(),
-            "note: wrote back app/migrations/0001_initial.py"
-        );
+        assert_eq!(notes[0].to_string(), "warning: no profile was written");
     }
 }

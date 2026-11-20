@@ -54,8 +54,6 @@
 //! - [`run_cache`] — the cache `by run --in-place` runs a program out of, outside the project
 //! - [`session`] — a `by repl` session, and whether what has been typed into it
 //!   is a whole input yet
-//! - [`write_back`] — what a program run out of a staged tree wrote there, carried back to the
-//!   project
 //! - [`run_notes`] — what `by run` says once the program has ended, for an editor to read apart
 //!   from the program's own output
 //! - [`stamps`] — the values a `build:` block's stamps take, settled once by a command
@@ -79,4 +77,3 @@ pub mod sourcemap;
 pub mod staging;
 pub mod stamps;
 pub mod verbatim;
-pub mod write_back;

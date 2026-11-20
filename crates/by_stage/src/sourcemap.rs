@@ -327,19 +327,6 @@ pub(crate) fn tree_key(relative: &Path) -> Option<String> {
         .map(|parts| parts.join("/"))
 }
 
-/// the sha-256 a digest spelled by [`content_digest`] names, or `None` for one it did not spell
-pub(crate) fn parse_digest(spelled: &str) -> Option<[u8; 32]> {
-    let hex = spelled.strip_prefix("sha256:")?;
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut digest = [0; 32];
-    for (byte, pair) in digest.iter_mut().zip(hex.as_bytes().chunks(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(digest)
-}
-
 /// One entry's line in the `SOURCEMAP` table, newline included.
 fn sourcemap_line(entry: &TracebackEntry) -> String {
     format!(
@@ -624,13 +611,12 @@ fn py_str_literal(s: &str) -> String {
 mod tests {
     use super::{
         BY_SOURCEMAP_FILENAME, OwnCode, RewriteRefusal, TracebackEntry, UNPACK_SRC, content_digest,
-        describe_module, map_digest, pack_columns, pack_line_map, parse_digest, py_str_literal,
+        describe_module, map_digest, pack_columns, pack_line_map, py_str_literal,
         render_sourcemap_module, restaged_files, rewrite_sourcemap_entry, with_restaged_files,
         write_sourcemap_module,
     };
     use crate::emit::Transpiled;
     use by_transforms::columns::{ColumnOrigin, Columns, Segment};
-    use sha2::Digest as _;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -671,15 +657,6 @@ mod tests {
         assert_eq!(restaged_files(&written).as_ref(), Some(&files), "{written}");
         assert!(written.starts_with("SOURCEMAP = {\n}\n\n"), "{written}");
         assert_eq!(map_digest(&written), map_digest(map));
-    }
-
-    #[test]
-    fn a_digest_round_trips_through_its_spelling() {
-        let spelled = content_digest(b"bytes");
-        let parsed = parse_digest(&spelled).expect("a digest");
-        assert_eq!(content_digest(b"bytes"), spelled);
-        assert_eq!(&parsed[..], &sha2::Sha256::digest(b"bytes")[..]);
-        assert_eq!(parse_digest("md5:00"), None);
     }
 
     #[test]
