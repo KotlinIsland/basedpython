@@ -5052,6 +5052,54 @@ fn run_in_place_imports_a_module_added_while_it_runs() {
     assert_eq!(stdout, "hello post list\nhello post \n", "{stderr}");
 }
 
+/// a virtual environment kept in the project is the environment's, not the project's: no module
+/// added to it while the program runs is asked of `by`, and python finds what is in it
+#[cfg(unix)]
+#[test]
+fn run_in_place_leaves_a_virtual_environment_in_the_project_to_python() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let created = Command::new(&python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(dir.path().join(".venv"))
+        .output()
+        .expect("failed to run python");
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let installed = Command::new(dir.path().join(".venv/bin/python"))
+        .args(["-c", "import site; print(site.getsitepackages()[0])"])
+        .output()
+        .expect("failed to run python");
+    let installed = PathBuf::from(String::from_utf8_lossy(&installed.stdout).trim());
+    fs::write(installed.join("installed.py"), "NAME = 'installed'\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import os\n\
+         import sys\n\
+         \n\
+         import installed\n\
+         \n\
+         entry = os.path.dirname(installed.__file__ ?? \"\")\n\
+         print(installed.NAME, type(sys.path_importer_cache.get(entry)).__name__)\n",
+    )
+    .unwrap();
+
+    let output = in_place(dir.path(), cache.path())
+        .arg("--python")
+        .arg(dir.path().join(".venv/bin/python"))
+        .arg("main")
+        .output()
+        .expect("failed to spawn by");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(stdout, "installed FileFinder\n", "{stderr}");
+}
+
 /// the contents of `helper.by` for the reloading tests: `value` answers `value`, and `boom` raises
 /// on the line after `gap` empty lines below it
 fn reloaded_helper(value: u32, gap: usize) -> String {

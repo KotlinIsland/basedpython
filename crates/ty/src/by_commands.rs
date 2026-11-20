@@ -4667,9 +4667,19 @@ def _install_finders():
 
     directories = _in_place_directories()
     roots = [os.path.join(os.path.realpath(root), "") for root in ROOTS]
+    # the environment the program runs in can be in the project, a virtual environment kept beside
+    # its sources: what is in it is the environment's, and no module of the project's
+    environment = {
+        os.path.join(os.path.realpath(prefix), "") for prefix in (sys.prefix, sys.base_prefix)
+    }
 
     def answers_for(real):
-        return real in directories or any(os.path.join(real, "").startswith(root) for root in roots)
+        if real in directories:
+            return True
+        within = os.path.join(real, "")
+        return any(within.startswith(root) for root in roots) and not any(
+            within.startswith(prefix) for prefix in environment
+        )
 
     def finder(path):
         real = os.path.realpath(path or os.getcwd())
