@@ -1432,13 +1432,22 @@ print(other_undefined)  # error: unresolved-reference
     3 |     return missing_value  # error: unresolved-reference
       |            ^^^^^^^^^^^^^
 
+    error[shadowed-first-party-module]: Module `library` resolves to another module once the project is built
+     --> main.py:2:1
+      |
+    2 | import library
+      | ^^^^^^^^^^^^^^
+    info: `by check` resolves `library` to `<temp_dir>/bazel-out/k8-fastbuild/bin/library.py`
+    info: once `by build` or `by run` lays the project out, python finds no `library` to import
+    info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+
     error[unresolved-reference]: Name `undefined_var` used when not defined
      --> main.py:5:7
       |
     5 | print(undefined_var)  # error: unresolved-reference
       |       ^^^^^^^^^^^^^
 
-    Found 2 diagnostics
+    Found 3 diagnostics
 
     ----- stderr -----
     ");
@@ -1448,13 +1457,22 @@ print(other_undefined)  # error: unresolved-reference
     success: false
     exit_code: 1
     ----- stdout -----
+    error[shadowed-first-party-module]: Module `library` resolves to another module once the project is built
+     --> main.py:2:1
+      |
+    2 | import library
+      | ^^^^^^^^^^^^^^
+    info: `by check` resolves `library` to `<temp_dir>/bazel-out/k8-fastbuild/bin/library.py`
+    info: once `by build` or `by run` lays the project out, python finds no `library` to import
+    info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+
     error[unresolved-reference]: Name `undefined_var` used when not defined
      --> main.py:5:7
       |
     5 | print(undefined_var)  # error: unresolved-reference
       |       ^^^^^^^^^^^^^
 
-    Found 1 diagnostic
+    Found 2 diagnostics
 
     ----- stderr -----
     ");

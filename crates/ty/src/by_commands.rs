@@ -29,7 +29,7 @@ use by_stage::emit::{
     CheckGate, Emit, Emitted, Transpiled, is_unusable_source, transpile_failure_diagnostic,
 };
 use by_stage::interpreter::{Interpreter, discover_interpreter};
-use by_stage::packages::{directory_packages, stage_package_initializers};
+use by_stage::packages::{directory_packages, stage_package_initializers, staged_packages};
 use by_stage::project::{
     BY_SOURCES, COMPILABLE_SOURCES, DiscoveredProject, FrozenProjectDatabase, Rebuilder,
     build_project_db, build_project_db_for, build_run_project_db, may_contain_sources,
@@ -363,7 +363,7 @@ pub(crate) fn stage_in_place(
         interpreter,
         config,
         db,
-        mut handles,
+        handles,
         rebuilder,
         root,
         roots,
@@ -404,58 +404,7 @@ pub(crate) fn stage_in_place(
     if !matches!(status, ExitStatus::Success) {
         return Ok(Err(status));
     }
-    // a module the program imports that the project's files leave out is transpiled with the rest,
-    // and what is wrong in it is not reported, as the checker does not report it. one whose source
-    // does not parse is not transpiled, and raises the `SyntaxError` python raises for it when the
-    // program imports it, which a program that never does, as one importing it only for the
-    // checker, never meets. each of them can import another
-    let mut unparsed = BTreeMap::new();
-    loop {
-        let beside = by_stage::project::imported_modules_beside(&db, &handles);
-        if beside.is_empty() {
-            break;
-        }
-        let mut parsed = Vec::with_capacity(beside.len());
-        for (by_path, file) in &beside {
-            match by_stage::emit::unparsed(&db, *file) {
-                Some(error) => {
-                    unparsed.insert(by_path.clone(), error);
-                }
-                None => parsed.push((by_path.clone(), *file)),
-            }
-        }
-        let emitted = by_stage::emit::check_and_transpile(
-            &db,
-            &parsed,
-            &mut Emit {
-                config: &config,
-                gate: CheckGate::ParseErrorsOnly,
-                rebuilder: &rebuilder,
-                requirements: &mut requirements,
-                runtime: Some(&mut layout),
-                roots: &roots,
-                root: &root,
-            },
-            |emitted| {
-                entries.push(cache.store_module(emitted)?);
-                Ok(())
-            },
-        )?;
-        if !emitted.ok {
-            render_diagnostics(&db, &emitted.diagnostics)?;
-            return Ok(Err(ExitStatus::Failure));
-        }
-        handles.extend(beside);
-    }
-    // the runner finds these by name, whatever `sys.path` holds, so a module of the project that
-    // is one of them could never be imported
-    let own: Vec<PathBuf> = OWN_MODULE_FILES
-        .iter()
-        .chain([&BY_BOOT_MODULE_FILE])
-        .map(PathBuf::from)
-        .chain(layout.files())
-        .collect();
-    by_stage::staging::lay_out_modules(&db, &root, &roots, own.iter().cloned())?;
+    let in_place = by_stage::staging::lay_out_modules(&db, &root, &roots)?;
     // a session that starts in no module of the project has nothing of it at the head of
     // `sys.path`, as a module run has: the runner puts its module tree where the checker reads it
     let ordered_roots = search_roots.in_order();
@@ -499,7 +448,8 @@ pub(crate) fn stage_in_place(
             packages: &packages,
             extra_paths: &search_roots.extra,
             roots: &search_roots.first_party,
-            unparsed: &unparsed,
+            merged: &in_place.merged,
+            top_level: &in_place.top_level,
             by: &std::env::current_exe()
                 .context("could not find the `by` executable a program runs to transpile again")?,
             extensions: &extensions,
@@ -517,7 +467,6 @@ pub(crate) fn stage_in_place(
             ..config.clone()
         },
         &db,
-        own,
     )?
     .render()?;
     let boot = boot_module(config.min_version);
@@ -977,60 +926,6 @@ pub(crate) fn exit_code(status: std::process::ExitStatus) -> i32 {
         return 128 + signal;
     }
     status.code().unwrap_or(1)
-}
-
-/// The source roots a distribution's packages come from.
-///
-/// The project root is always a module root — it is what lets `tests/` and a
-/// script beside it resolve their imports — but for a src-layout project it is
-/// not where the *distribution* lives. `src/app` is a package of this project;
-/// `tests` beside it is not something anyone installs. So when the project
-/// declares somewhere for its modules to live, that is where they live, and the
-/// root counts only when it is the only answer.
-fn packaging_roots(roots: &[PathBuf], root: &Path) -> Vec<PathBuf> {
-    let declared: Vec<PathBuf> = roots
-        .iter()
-        .filter(|candidate| candidate.as_path() != root)
-        .cloned()
-        .collect();
-    if declared.is_empty() {
-        vec![root.to_path_buf()]
-    } else {
-        declared
-    }
-}
-
-/// The top-level packages the build produced, as a distribution would ship them.
-fn staged_packages(staging: &Staging, roots: &[PathBuf], root: &Path) -> Vec<String> {
-    let packaging = packaging_roots(roots, root);
-    // what each path was produced from, which says the root it came out of: the file it was
-    // written from, or for a directory package's initializer, which is produced from no file,
-    // the directory it initializes
-    let origins = staging
-        .entries()
-        .filter_map(|(destination, source)| Some((destination, source?)))
-        .chain(staging.initializers());
-    let mut packages: Vec<String> = origins
-        .filter(|(_, origin)| {
-            packaging
-                .iter()
-                .any(|candidate| origin.starts_with(candidate))
-        })
-        .filter_map(|(destination, _)| {
-            let mut components = destination.components();
-            let package = components.next()?;
-            let rest: PathBuf = components.collect();
-            matches!(
-                rest.to_str(),
-                Some("__init__.py" | "__init__.pyi" | "__init__.by" | "__init__.byi")
-            )
-            .then(|| package.as_os_str().to_str().map(str::to_owned))
-            .flatten()
-        })
-        .collect();
-    packages.sort();
-    packages.dedup();
-    packages
 }
 
 /// Write the runtime helpers into every place a staged module imports them
@@ -3625,9 +3520,11 @@ struct RunProject<'a> {
     extra_paths: &'a [PathBuf],
     /// the project's first-party module roots, as [`RunProject::extra_paths`]
     roots: &'a [PathBuf],
-    /// the modules the program imports, and the checker reads without reporting what is wrong in
-    /// them, whose source does not parse, which are not transpiled
-    unparsed: &'a BTreeMap<PathBuf, by_stage::emit::Unparsed>,
+    /// each project directory a build lays out in one directory with others, with every one of
+    /// them, its own first, see [`by_stage::staging::lay_out_modules`]
+    merged: &'a BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// the top-level modules of the tree, see [`by_stage::staging::InPlaceLayout::top_level`]
+    top_level: &'a BTreeSet<String>,
     /// the `by` that transpiled the program, which transpiles a `.by` saved while it runs again
     by: &'a Path,
     /// the modules `--compiled` built extensions of
@@ -3669,23 +3566,33 @@ fn project_module(root: &Path, project: &RunProject<'_>) -> anyhow::Result<Strin
          PACKAGES = {}\n\
          EXTRA_PATHS = {}\n\
          ROOTS = {}\n\
+         MERGED = {}\n\
+         TOP_LEVEL = {}\n\
          BY = {}\n\
          EXTENSIONS = {}\n\
-         UNPARSED = {}\n\
          BUILD_MANIFEST = {}\n",
         serde_json::to_string(&root.display().to_string())?,
         paths(&mut project.packages.iter())?,
         paths(&mut project.extra_paths.iter())?,
         paths(&mut project.roots.iter())?,
-        serde_json::to_string(&project.by.display().to_string())?,
-        serde_json::to_string(&extensions)?,
         serde_json::to_string(
             &project
-                .unparsed
+                .merged
                 .iter()
-                .map(|(by_path, error)| (by_path.display().to_string(), error))
+                .map(|(directory, merged)| {
+                    (
+                        directory.display().to_string(),
+                        merged
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>(),
+                    )
+                })
                 .collect::<BTreeMap<_, _>>()
         )?,
+        serde_json::to_string(&project.top_level)?,
+        serde_json::to_string(&project.by.display().to_string())?,
+        serde_json::to_string(&extensions)?,
         serde_json::to_string(ty_module_resolver::BUILD_MANIFEST)?,
     ))
 }
@@ -3696,9 +3603,6 @@ const BY_SITECUSTOMIZE_PATH: &str = "boot/sitecustomize.py";
 
 /// where the module the `sitecustomize` imports is, beside it
 const BY_BOOT_PATH: &str = "boot/_by_boot.py";
-
-/// the module of [`BY_BOOT_PATH`], which every python the program starts imports by its name
-const BY_BOOT_MODULE_FILE: &str = "_by_boot.py";
 
 /// the `sitecustomize` of a program run in place: python's `site` imports the first one on
 /// `sys.path`, which is this one in a python whose `PYTHONPATH` starts with its directory.
@@ -4157,17 +4061,6 @@ const MACHINERY_FILES: [&str; 5] = [
     BY_BOOT_PATH,
 ];
 
-/// the modules of by's own at the top of a run's directory, beside the runtime's, which the runner
-/// finds by name ahead of anything on `sys.path`
-const OWN_MODULE_FILES: [&str; 6] = [
-    BY_RUNNER_FILENAME,
-    BY_SOURCEMAP_FILENAME,
-    BY_PROJECT_FILENAME,
-    BY_REPL_FILENAME,
-    BY_PYTEST_PLUGIN_FILENAME,
-    BY_COVERAGE_PLUGIN_FILENAME,
-];
-
 /// the runner shim, with the line of `_by_runtime.py` each of the runtime's definitions starts
 /// on, by the names it binds — what a profile names the runtime's code by — the files of
 /// by's own python beside it, and the unpacking of the map's entries
@@ -4224,9 +4117,10 @@ _SCRIPT_NAMES = frozenset(globals())
 # every python a program starts imports this as it starts, and the program imports a module of
 # the standard library's as it would were there no runner: as the project's own where the checker
 # reads one of that name. so the runner imports nothing into `sys.modules` but the modules every
-# python has imported as it starts, the interpreter's own, which no file on `sys.path` can stand in
-# for, and `warnings`, through which python reports what compiling a module warns of, which the
-# runner moves to the `.by` (see `_by_code`). what else it needs it imports privately (see
+# python has imported as it starts, and the interpreter's own, which no file on `sys.path` can
+# stand in for. `warnings`, through which python reports what compiling a module warns of, which
+# the runner moves to the `.by`, it imports as the first module is compiled, and not where the
+# project has a module of that name (see `_by_code`). what else it needs it imports privately (see
 # `_privately`), or where it is needed, from the installation
 import _frozen_importlib as _bootstrap
 import _frozen_importlib_external as _bootstrap_external
@@ -4236,7 +4130,6 @@ import marshal
 import os
 import stat
 import sys
-import warnings
 
 
 # the installation's entries of `sys.path` once the project's directories are put ahead of them
@@ -4324,7 +4217,9 @@ def _sha256_maker():
 _SHA256 = _sha256_maker()
 
 
-from _by_project import BUILD_MANIFEST, BY, EXTENSIONS, EXTRA_PATHS, PACKAGES, ROOT, ROOTS, UNPARSED
+from _by_project import (
+    BUILD_MANIFEST, BY, EXTENSIONS, EXTRA_PATHS, MERGED, PACKAGES, ROOT, ROOTS, TOP_LEVEL,
+)
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
 # index the sourcemap by realpath so symlinked temp dirs (e.g. /tmp on macOS)
@@ -4402,12 +4297,16 @@ _OWN_DISTRIBUTIONS = []
 _ROOT = os.path.realpath(ROOT)
 # the directories the checker reads as packages without an initializer
 _BY_PACKAGES = set(map(_by_key, PACKAGES))
+# each directory of the project a build lays out in one directory of its tree with others, with
+# every one of them, its own first: a package there searches them all, as python searches the one
+# directory of the tree
+_MERGED = {_by_key(directory): merged for directory, merged in MERGED.items()}
 # each `.by` module `by run --compiled` built an extension of, with the name it was built for,
 # the extension and the digest of the `.by` it was built from
 _BY_EXTENSIONS = {_by_key(by_path): built for by_path, built in EXTENSIONS.items()}
-# each module of the program whose source does not parse, which the run did not transpile, with the
-# digest of what it held and where the parser found the error
-_UNPARSED = {_by_key(by_path): error for by_path, error in UNPARSED.items()}
+# each module of the program saved since the run started with a source that does not parse, which
+# `by` answered so of, with the digest of what it held and where the parser found the error
+_UNPARSED = {}
 
 # entries a check has found no longer the files they were transpiled from. a `.by` can be
 # saved over at any moment of a run, so one that matched is checked again before a module
@@ -5160,7 +5059,11 @@ def _by_code(origin, compile_source, filename):
     with open(origin, "rb") as handle:
         source = handle.read()
 
-    with warnings.catch_warnings(record=True) as caught:
+    warnings = _compiling_warnings()
+    # the project's own `warnings`, which python reports what compiling a module warns of through
+    # once the program imports it, is not imported before the program does: what compiling warns
+    # of is reported where python reports it then, at the transpile's lines
+    with warnings.catch_warnings(record=True) if warnings is not None else _no_warnings() as caught:
         try:
             code = compile_source(source, origin)
         except SyntaxError as error:
@@ -5173,7 +5076,7 @@ def _by_code(origin, compile_source, filename):
                 raise
             text = _source_line(by_path, line) or None
             raise SyntaxError(error.msg, (by_path, line, None, text)) from None
-    for warning in caught:
+    for warning in caught or ():
         if warning.filename == origin:
             warnings.warn_explicit(
                 warning.message, warning.category, by_path, by_line(warning.lineno)
@@ -5183,6 +5086,24 @@ def _by_code(origin, compile_source, filename):
                 warning.message, warning.category, warning.filename, warning.lineno
             )
     return _relined(code, by_path, by_line, width, by_span)
+
+
+def _compiling_warnings():
+    # the `warnings` the program has, or would have from the standard library, `None` where the
+    # project has a module of that name the program has not imported yet
+    warnings = sys.modules.get("warnings")
+    if warnings is None and "warnings" not in TOP_LEVEL:
+        import warnings
+    return warnings
+
+
+class _no_warnings:
+    # what catching nothing of what compiling warns of is, as `warnings.catch_warnings` is used
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc_info):
+        return False
 
 
 class _ByFinder:
@@ -5537,6 +5458,16 @@ class _ByDirectoryFinder(_bootstrap_external.FileFinder):
         super().invalidate_caches()
 
     def find_spec(self, fullname, target=None):
+        spec = self._find_spec(fullname, target)
+        # a package the build merges with directories of other module roots holds the modules of
+        # them all, as the one directory of the tree does
+        if spec is not None and spec.loader is not None and spec.submodule_search_locations:
+            merged = _MERGED.get(_by_key(os.path.join(self._by_real, fullname.rpartition(".")[2])))
+            if merged is not None:
+                spec.submodule_search_locations[1:] = merged[1:]
+        return spec
+
+    def _find_spec(self, fullname, target=None):
         tail = fullname.rpartition(".")[2]
         package_dir = os.path.join(self.path, tail)
         real_package_dir = os.path.join(self._by_real, tail)
@@ -6449,6 +6380,8 @@ def _coverage_started():
     """coverage.py measuring the program, started, or `None` when it cannot be imported."""
     try:
         import coverage
+        import warnings
+
         # what the report is read with, imported now so that what it imports is the
         # installation's too
         import coverage.python
@@ -7047,13 +6980,39 @@ pub(crate) fn cmd_version_by(output_format: crate::args::HelpFormat) -> ExitStat
 
 #[cfg(test)]
 mod tests {
-    use super::{dotted_module_name, in_place_module_name, reverse_dir, reverse_dir_converting};
+    use super::{
+        BY_BOOT_PATH, BY_COVERAGE_PLUGIN_FILENAME, BY_PROJECT_FILENAME, BY_PYTEST_PLUGIN_FILENAME,
+        BY_REPL_FILENAME, BY_RUNNER_FILENAME, dotted_module_name, in_place_module_name,
+        reverse_dir, reverse_dir_converting,
+    };
     // the staging half of what these used to exercise lives in `by_stage` now,
     // because the language server needs the same answers and cannot depend on this
     // crate — and so do the tests for it
     use crate::ExitStatus;
     use by_transforms::config::Config;
     use std::path::{Path, PathBuf};
+
+    /// every module of by's own a program run in place imports by name is one `by build` and
+    /// `by run` refuse a module of the project of
+    #[test]
+    fn own_module_names_name_every_module_a_run_imports_by_name() {
+        for file in [
+            BY_RUNNER_FILENAME,
+            by_stage::sourcemap::BY_SOURCEMAP_FILENAME,
+            BY_PROJECT_FILENAME,
+            BY_REPL_FILENAME,
+            BY_PYTEST_PLUGIN_FILENAME,
+            BY_COVERAGE_PLUGIN_FILENAME,
+            BY_BOOT_PATH,
+            by_transforms::runtime::FILE_NAME,
+        ] {
+            let stem = Path::new(file).file_stem().and_then(|stem| stem.to_str());
+            assert!(
+                stem.is_some_and(|stem| by_stage::staging::OWN_MODULE_NAMES.contains(&stem)),
+                "{file}"
+            );
+        }
+    }
 
     /// a compiled module carries its name into every type it emits, and cpython
     /// reads a class's `__module__` off the front of that — so the name of a file

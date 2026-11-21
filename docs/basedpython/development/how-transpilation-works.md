@@ -510,10 +510,6 @@ state of the process's:
 measured on python 3.13, a python the program starts imports 36 modules where it imported 81,
 and starts in 24ms where it started in 32ms: python alone imports 27 and starts in 11ms
 
-the map names each `.by` with the links of its directory resolved and its own name
-kept, and the runner looks a path up the same way (`_by_key`), so a `.by` that is a
-link to another is a module of its own, as a `.py` that is one is to python
-
 a `.by` module's loader is `_ByModuleLoader`, whose path is the `.by`: `__file__`,
 the spec's origin and `importlib.resources` are the project's. its code is the
 object compiled by `_by_code` at the `.by`'s lines, named as its `__file__` is, and it
@@ -523,13 +519,14 @@ every python the program starts imports it as, so a spec pickles across them. a 
 finds, the `.by` modules and packages among a directory's python ones, since it would
 otherwise list a `FileFinder`'s, which `_ByDirectoryFinder` is to everything that asks
 
-a module the program imports that the project's files leave out
-(`imported_modules_beside`) is checked for nothing, as the checker checks it for
-nothing, and one whose source python could not compile is not transpiled: one the parser
+a module the program imports that the build leaves out, or lays out under another
+name, is refused (`ty_module_resolver::shadowed_imports`, asked by
+`by_stage::staging::lay_out_modules` and reported by the checker). a module saved since
+the run started whose source python could not compile is not transpiled: one the parser
 finds an error in, one with syntax the python it targets does not have that the lowering
 keeps, as python reports both as it compiles a module
 (`by_transforms::first_source_syntax_error`), and one that is not utf-8, which the checker
-reads a `.by` as, a coding declaration or none. `_by_project.UNPARSED` holds the digest of
+reads a `.by` as, a coding declaration or none. `by retranspile` answers the digest of
 its source, the class of python's exception it is — `IndentationError` for the parser's
 errors of indentation, `TabError` for an indentation its tabs and spaces measure in
 different orders, `SyntaxError` for the rest, a table from the parser's kinds of error —
@@ -538,9 +535,8 @@ null byte is python's own refusal of the source, at no place in it. its loader,
 `_ByUnparsedLoader`, raises that exception as its code, which python's loader of a `.py` raises as it compiles one. python leaves
 out of the traceback the frames of its import machinery that called its own compile, and
 the runner's traceback leaves out those that called by's loader. a source saved since is
-asked of `by` as one added is, and `by retranspile` answers one it finds does not parse,
-whether the checker reports nothing of it or it is one of the project's own, with where its
-error is (`Retranspile::Unparsed`), which `_ask_by` adds to `_UNPARSED`: a module added,
+asked of `by` as one added is, and `by retranspile` answers one it finds does not parse
+with where its error is (`Retranspile::Unparsed`), which `_ask_by` adds to `_UNPARSED`: a module added,
 imported by a computed name, or saved with a source that does not parse raises its
 `SyntaxError` as it is imported or reloaded. the language server's `by/retranspile`, which a
 debugger reloading a saved module asks, answers such a module as a refusal, with the parser's

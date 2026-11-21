@@ -4,15 +4,17 @@
 //! which names those are is decided once for the module roots, by the computation the build
 //! refuses a project with ([`ty_module_resolver::shadowed_modules`]), over the tree the build
 //! would lay the project's files out in ([`PredictedTree`]). each file asks only whether it is
-//! one of the modules such a name is reported in
+//! one of the modules such a name is reported in. a name a file imports is asked about at its
+//! import ([`ty_module_resolver::shadowed_imports`]): the build refuses one it leaves out or lays
+//! out under another name, which the built program cannot import
 
 use ruff_db::files::system_path_to_file;
 use ruff_db::parsed::parsed_module;
 use ruff_db::system::SystemPath;
 use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::{
-    BuildInput, IMPORT_RULE, PredictedTree, ResolverEnvironment, ShadowedModule,
-    left_out_by_the_build, shadowed_modules,
+    BuildInput, IMPORT_RULE, PredictedTree, ResolverEnvironment, ShadowedModule, imported_names,
+    left_out_by_the_build, shadowed_imports, shadowed_modules,
 };
 use ty_python_core::{ProgramFile, global_scope};
 
@@ -36,6 +38,39 @@ fn shadowed_first_party_modules<'db>(
     };
     let tree = PredictedTree::new(db, resolver_environment, project_root, &leaves_out);
     shadowed_modules(db, resolver_environment, project_root, &tree)
+}
+
+/// every name `file` imports that `by check` resolves to another module than python would import
+/// from the tree the build lays the project out in, each with the first import of it, or of a
+/// module below it, in the file
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+fn shadowed_imports_of<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Box<[(ShadowedModule, TextRange)]> {
+    let resolver_environment = file.resolver_environment(db);
+    let project_root = db.project_root();
+    let leaves_out = |path: &SystemPath, input: BuildInput| {
+        project_root.is_some_and(|root| left_out_by_the_build(db, root, path, input))
+            || db.leaves_out_of_build(path, input)
+    };
+    let tree = PredictedTree::new(db, resolver_environment, project_root, &leaves_out);
+    let imports = imported_names(db, resolver_environment, file.file(db));
+    shadowed_imports(
+        db,
+        resolver_environment,
+        project_root,
+        &tree,
+        imports.iter().map(|(name, _)| name.clone()),
+    )
+    .into_iter()
+    .filter_map(|module| {
+        let (_, range) = imports
+            .iter()
+            .find(|(name, _)| name.starts_with(module.name()))?;
+        Some((module, *range))
+    })
+    .collect()
 }
 
 /// the files `module` is reported in: each file python imports in place of what `by check`
@@ -67,15 +102,16 @@ pub(crate) fn report_shadowed_module(
         return;
     }
     let shadowed = shadowed_first_party_modules(db, file.resolver_environment(db));
-    let mut reported = shadowed
+    let reported: Vec<&ShadowedModule> = shadowed
         .iter()
         .filter(|module| {
             reported_files(db, module).into_iter().any(|reported| {
                 system_path_to_file(db, reported).is_ok_and(|reported| reported == source_file)
             })
         })
-        .peekable();
-    if reported.peek().is_none() {
+        .collect();
+    let imported = shadowed_imports_of(db, file);
+    if reported.is_empty() && imported.is_empty() {
         return;
     }
 
@@ -88,7 +124,13 @@ pub(crate) fn report_shadowed_module(
         .first()
         .map_or_else(TextRange::default, |first| TextRange::empty(first.start()));
     let context = InferContext::new(db, &env, global_scope(db, file), source_file, file, &parsed);
-    for module in reported {
+    let at_module = reported.into_iter().map(|module| (module, range));
+    // a name the project provides twice is reported in the module that shadows it, as above
+    let at_import = imported
+        .iter()
+        .filter(|(module, _)| !shadowed.iter().any(|other| other.name() == module.name()))
+        .map(|(module, range)| (module, *range));
+    for (module, range) in at_module.chain(at_import) {
         let Some(builder) = context.report_lint(&SHADOWED_FIRST_PARTY_MODULE, range) else {
             continue;
         };

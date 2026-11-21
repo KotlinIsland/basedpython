@@ -507,7 +507,7 @@ pub struct Unparsed {
 /// what makes the module at `file` [`Unparsed`], or `None` for one whose source parses: a syntax
 /// error for the python it targets, or a source that is not utf-8, which is what the checker
 /// reads a `.by` as, a coding declaration or none
-pub fn unparsed(db: &ProjectDatabase, file: File) -> Option<Unparsed> {
+pub(crate) fn unparsed(db: &ProjectDatabase, file: File) -> Option<Unparsed> {
     let source = source_text(db, file);
     if source.read_error().is_some() {
         return undecodable(db, file);

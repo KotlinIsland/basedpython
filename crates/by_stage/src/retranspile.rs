@@ -62,24 +62,18 @@ pub struct RunRecord {
     /// it was checked with none: a module transpiled again is checked with them, not with the
     /// `PYTHONPATH` of whatever asks
     python_path: Option<Vec<PathBuf>>,
-    /// the modules of by's own the program imports by name, as files at the top of a build's
-    /// tree: a module added since the run started that is one of them is refused, as `by run`
-    /// refuses one
-    own_modules: Vec<PathBuf>,
 }
 
 impl RunRecord {
     /// the record of a run of the project rooted at `root`, with the module roots `roots`, its
     /// runtime laid out as `runtime`, transpiled with `config`, and checked in `checked`, the db
-    /// whose environment and `PYTHONPATH` it records, of a program that imports `own_modules`,
-    /// by's own, by name
+    /// whose environment and `PYTHONPATH` it records
     pub fn new(
         root: &Path,
         roots: &[PathBuf],
         runtime: &RuntimeLayout,
         config: &Config,
         checked: &ProjectDatabase,
-        own_modules: Vec<PathBuf>,
     ) -> anyhow::Result<Self> {
         let environment = checked
             .project()
@@ -104,7 +98,6 @@ impl RunRecord {
             build: BuildRecord::new(root, roots, false, runtime, config)?,
             environment,
             python_path,
-            own_modules,
         })
     }
 
@@ -545,12 +538,8 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
     }
     // a project `by run` would refuse, holding two files that are one module, a `.by` added beside
     // a `.py` among them, transpiles no module: either of the two would shadow the other
-    if let Err(error) = lay_out_modules(
-        &db,
-        &record.build.project_root,
-        &record.build.module_roots,
-        record.own_modules.iter().cloned(),
-    ) {
+    if let Err(error) = lay_out_modules(&db, &record.build.project_root, &record.build.module_roots)
+    {
         return Ok(asked
             .into_iter()
             .map(|asked| match asked {

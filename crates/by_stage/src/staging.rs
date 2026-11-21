@@ -12,12 +12,19 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use ruff_db::files::system_path_to_file;
 use ruff_db::system::SystemPath;
-use ty_module_resolver::{BuildInput, IMPORT_RULE, LaidOutTree, Origin, Tree, shadowed_modules};
+use ty_module_resolver::{
+    BuildInput, IMPORT_RULE, LaidOutTree, Origin, imported_names, shadowed_imports,
+    shadowed_modules,
+};
 use ty_project::{Db as _, ProjectDatabase};
 
-use crate::packages::stage_package_initializers;
+use crate::packages::{stage_package_initializers, staged_packages};
 use crate::project::{BY_SOURCES, project_sources};
+use crate::record::BY_BUILD_FILENAME;
+use crate::runtime::RuntimeLayout;
+use crate::sourcemap::BY_SOURCEMAP_FILENAME;
 use crate::verbatim::stage_verbatim;
 
 /// The name of the file that records what the last build wrote.
@@ -128,7 +135,7 @@ impl Staging {
     }
 
     /// Every written path paired with the file it came from.
-    pub fn entries(&self) -> impl Iterator<Item = (&Path, Option<&Path>)> {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&Path, Option<&Path>)> {
         self.written
             .iter()
             .map(|(destination, source)| (destination.as_path(), source.as_deref()))
@@ -187,7 +194,7 @@ impl Staging {
 
     /// Every initializer written for a directory package, paired with the project directory it
     /// is the package of.
-    pub fn initializers(&self) -> impl Iterator<Item = (&Path, &Path)> {
+    pub(crate) fn initializers(&self) -> impl Iterator<Item = (&Path, &Path)> {
         self.initializers
             .iter()
             .map(|(destination, directory)| (destination.as_path(), directory.as_path()))
@@ -257,9 +264,14 @@ impl Staging {
         if let Some((previous, Some(previous_source))) = self.written.get_key_value(relative)
             && Some(previous_source.as_path()) != source
         {
+            let same = if top_level_module(relative).is_some() {
+                "module"
+            } else {
+                "file"
+            };
             anyhow::bail!(
                 "`{}` and {} both build to `{}` — \
-                 they are the same module, so one of them has to be renamed",
+                 they are the same {same}, so one of them has to be renamed",
                 previous_source.display(),
                 claimant(source),
                 previous.display(),
@@ -276,9 +288,50 @@ impl Staging {
     ///
     /// the tree is recorded whatever it holds, so that the next build prunes it
     pub fn finish(self, db: &ProjectDatabase, root: &Path) -> anyhow::Result<()> {
-        let shadowed = shadowed_module(db, root, &self.tree(db));
+        let shadowed = shadowed_module(db, root, &self);
         self.write_manifest()?;
         shadowed
+    }
+
+    /// each project directory a file is laid out below that the tree lays out with another, with
+    /// every project directory laid out at its place in the tree, its own first: the directories
+    /// of one name below two module roots, which the tree merges into one
+    fn merged_directories(&self) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+        let mut at: BTreeMap<&Path, BTreeSet<&Path>> = BTreeMap::new();
+        let from_directories = self
+            .initializers()
+            .map(|(destination, directory)| (destination, directory.join("__init__.py")));
+        let laid_out: Vec<(&Path, PathBuf)> = self
+            .laid_out()
+            .map(|(destination, source)| (destination, source.to_path_buf()))
+            .chain(from_directories)
+            .collect();
+        for (destination, source) in &laid_out {
+            for (built, project) in destination
+                .ancestors()
+                .skip(1)
+                .zip(source.ancestors().skip(1))
+            {
+                if built.as_os_str().is_empty() {
+                    break;
+                }
+                at.entry(built).or_default().insert(project);
+            }
+        }
+        let mut merged = BTreeMap::new();
+        for projects in at.into_values().filter(|projects| projects.len() > 1) {
+            for own in &projects {
+                let others = projects.iter().copied().filter(|other| other != own);
+                merged.insert(
+                    own.to_path_buf(),
+                    std::iter::once(*own)
+                        .chain(others)
+                        .map(Path::to_path_buf)
+                        .collect(),
+                );
+            }
+        }
+        merged
     }
 
     /// the tree as python sees it: every file laid out from a project file, at its path in the
@@ -362,13 +415,15 @@ impl Staging {
 }
 
 /// the first module name, in name order, that `by check` resolves, in the project `db` holds
-/// rooted at `root`, to another module than python imports from the tree `tree`, or that python
-/// finds nothing of there, as a refusal
+/// rooted at `root`, to another module than python imports from the tree `staging` lays out, or
+/// that python finds nothing of there, as a refusal, and failing that, the first such name one of
+/// the program's modules imports, as a module the build leaves out or lays out under another name
+/// ([`shadowed_imports`])
 ///
 /// it is the computation `by check` reports such a name with as `shadowed-first-party-module`,
 /// over the tree as a build laid it out, or would lay it out for a run in place
 /// ([`lay_out_modules`])
-fn shadowed_module(db: &ProjectDatabase, root: &Path, tree: &dyn Tree) -> anyhow::Result<()> {
+fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyhow::Result<()> {
     let Some(root) = SystemPath::from_std_path(root) else {
         anyhow::bail!(
             "the project root `{}` is no UTF-8 path, so which module python imports from the \
@@ -376,12 +431,43 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, tree: &dyn Tree) -> anyhow
             root.display()
         );
     };
-    let shadowed = shadowed_modules(
-        db,
-        db.project().program(db).resolver_environment(db),
-        Some(root),
-        tree,
-    );
+    for (destination, source) in staging.laid_out() {
+        if let Some(module) = top_level_module(destination)
+            && OWN_MODULE_NAMES.contains(&module)
+        {
+            let part = if destination.components().nth(1).is_some() {
+                "is part of the package"
+            } else {
+                "is the module"
+            };
+            anyhow::bail!(
+                "`{}` {part} `{module}`, which is one of by's own: a program `by run` runs imports \
+                 by's by that name, and could never import this one, so it has to be renamed",
+                source.display(),
+            );
+        }
+    }
+    let environment = db.project().program(db).resolver_environment(db);
+    let tree = staging.tree(db);
+    let mut shadowed = shadowed_modules(db, environment, Some(root), &tree);
+    if shadowed.is_empty() {
+        // each name the program's modules import, as python imports it from the tree
+        let imported: Vec<_> = staging
+            .laid_out()
+            .filter(|(_, source)| {
+                matches!(
+                    source.extension().and_then(std::ffi::OsStr::to_str),
+                    Some("by" | "py")
+                )
+            })
+            .filter_map(|(_, source)| {
+                system_path_to_file(db, SystemPath::from_std_path(source)?).ok()
+            })
+            .flat_map(|file| imported_names(db, environment, file))
+            .map(|(name, _)| name)
+            .collect();
+        shadowed = shadowed_imports(db, environment, Some(root), &tree, imported);
+    }
     let Some(module) = shadowed.first() else {
         return Ok(());
     };
@@ -394,45 +480,105 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, tree: &dyn Tree) -> anyhow
     )
 }
 
+/// the top-level modules of by's own: those a build writes at the top of its tree, and those a
+/// program `by run` runs imports by name ahead of anything on `sys.path`. a module of the project
+/// of one of these names, a file or a package, is refused by `by build` and `by run` alike: the
+/// program could never import it, or a build would ship one of by's own under its name
+pub const OWN_MODULE_NAMES: [&str; 8] = [
+    "_by_runner",
+    "_by_sourcemap",
+    "_by_project",
+    "_by_repl",
+    "_by_pytest",
+    "_by_coverage_plugin",
+    "_by_boot",
+    "_by_runtime",
+];
+
 /// Lay the project's modules out as a build lays them out, writing nothing, to refuse what a build
 /// refuses: two files of the project that build to one path, as a `.by` beside a `.py` of the same
-/// name or a `.by` at the same place below two module roots do, and a module name `by check`
-/// resolves to another module than python would import from the tree ([`shadowed_module`]).
+/// name or a `.by` at the same place below two module roots do, or to a path the build writes a
+/// file of its own at, a module name `by check` resolves to another module than python would
+/// import from the tree (`shadowed_module`), and a module named as one of by's own
+/// ([`OWN_MODULE_NAMES`]).
 ///
 /// `by run` builds no tree, so the build's own staging lays the project out in one that is never
-/// written ([`Staging::unwritten`]): the project's `.by` sources at their transpiles, every file the
-/// build carries over, and the initializer of each directory package. the tree is then asked about
-/// as `by build` asks about the one it wrote ([`Staging::finish`]), so a program run in place is
-/// refused where its build would be, and never runs a module the build would not. A module of the
-/// project is also refused where it lands at one of `own`, the modules of by's own a program
-/// imports by name ahead of anything on `sys.path`, which a module of the project of one of their
-/// names is the same module as.
+/// written (`Staging::unwritten`): the project's `.by` sources at their transpiles, every file the
+/// build carries over, the initializer of each directory package, the runtime's copy in each
+/// package, the `by.typed` marker of each package it ships, its sourcemap and its record. the
+/// tree is then asked about as `by build` asks about the one it wrote ([`Staging::finish`]), so a
+/// program run in place is refused where its build would be, and never runs a module the build
+/// would not.
+///
+/// What a program run in place needs of the tree is answered ([`InPlaceLayout`]).
 pub fn lay_out_modules(
     db: &ProjectDatabase,
     root: &Path,
     roots: &[PathBuf],
-    own: impl IntoIterator<Item = PathBuf>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<InPlaceLayout> {
     let mut layout = Staging::unwritten();
+    // where a build puts the runtime's copies, which it records for each module it transpiles
+    let mut runtime = RuntimeLayout::shipped();
     for (source, _) in project_sources(db, BY_SOURCES, root, None) {
-        layout.claim(&transpiled_destination(roots, root, &source), Some(&source))?;
+        let relative = transpiled_destination(roots, root, &source);
+        layout.claim(&relative, Some(&source))?;
+        if let Some(package) = runtime.package_of(&relative, &source, db) {
+            runtime.record(&package);
+        }
     }
     stage_verbatim(db, root, roots, &mut layout)?;
     stage_package_initializers(db, &mut layout)?;
-    shadowed_module(db, root, &layout.tree(db))?;
-    let own: BTreeSet<PathBuf> = own.into_iter().collect();
-    for (destination, source) in layout.laid_out() {
-        if own.contains(destination) {
-            anyhow::bail!(
-                "`{}` is the module `{}`, which is one of by's own: a program `by run` runs \
-                 imports by's by that name, and could never import this one, so it has to be \
-                 renamed",
-                source.display(),
-                destination.with_extension("").display(),
-            );
-        }
+    for relative in runtime.files() {
+        layout.write(&relative, None, "")?;
     }
-    Ok(())
+    for package in staged_packages(&layout, roots, root) {
+        layout.write(
+            &Path::new(&package).join(ty_module_resolver::BY_TYPED),
+            None,
+            "",
+        )?;
+    }
+    layout.write(Path::new(BY_SOURCEMAP_FILENAME), None, "")?;
+    layout.write(Path::new(BY_BUILD_FILENAME), None, "")?;
+    shadowed_module(db, root, &layout)?;
+    Ok(InPlaceLayout {
+        merged: layout.merged_directories(),
+        top_level: layout
+            .laid_out()
+            .filter_map(|(destination, _)| top_level_module(destination))
+            .map(str::to_owned)
+            .collect(),
+    })
+}
+
+/// what a program run in place needs of the tree a build would lay the project out in
+pub struct InPlaceLayout {
+    /// each project directory laid out with another, as a build lays two module roots'
+    /// directories of one name out in one, with every directory laid out at its place in the
+    /// tree, its own first: a package of the program run in place searches them all, as python
+    /// searches the one directory of the tree
+    pub merged: BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// the top-level modules of the tree, a project module named as one of the standard
+    /// library's among them, which nothing of by's imports before the program does
+    pub top_level: BTreeSet<String>,
+}
+
+/// the top-level module the file the tree holds at `destination` is part of, `None` for a file
+/// python never imports as a module: the module of a file at the top, and otherwise the package,
+/// or the portion of a namespace package, of the top-level directory holding it
+fn top_level_module(destination: &Path) -> Option<&str> {
+    let file = destination.file_name()?.to_str()?;
+    let module = [".py", ".pyi", ".pyc", ".so", ".pyd"]
+        .iter()
+        .find_map(|suffix| file.strip_suffix(suffix))?;
+    let mut components = destination.components();
+    let first = components.next()?.as_os_str().to_str()?;
+    if components.next().is_none() {
+        // an extension module's name is what comes before its first dot
+        module.split('.').next()
+    } else {
+        Some(first)
+    }
 }
 
 /// How a collision names the thing that wanted the destination.

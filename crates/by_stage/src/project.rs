@@ -24,7 +24,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use ruff_db::Db as _;
 use ruff_db::files::File;
 use ruff_db::system::{OsSystem, System, SystemPath, SystemPathBuf};
 use ruff_python_ast::PythonVersion;
@@ -603,34 +602,6 @@ pub(crate) fn project_sources(
         // the one this run was told to write to, which may not have one yet
         .filter(|(path, _)| output.is_none_or(|output| !path.starts_with(output)))
         .collect()
-}
-
-/// the `.by` modules the checker has resolved an import of the program to, in a first-party module
-/// root, that are none of `sources`, the project's files: one in a directory the project reaches
-/// through a link, which the project's files leave out, or one its configuration excludes. the
-/// checker reads each as a module of the program without reporting what is wrong in it, and python
-/// imports each, so a program runs with them transpiled
-///
-/// only what `db` has looked up is asked about: the modules of a program checked with it
-pub fn imported_modules_beside(
-    db: &ProjectDatabase,
-    sources: &[(PathBuf, File)],
-) -> Vec<(PathBuf, File)> {
-    let known: std::collections::HashSet<File> = sources.iter().map(|(_, file)| *file).collect();
-    let mut found: Vec<(PathBuf, File)> = db
-        .files()
-        .system_files()
-        .into_iter()
-        .filter(|file| !known.contains(file) && is_first_party_module(db, *file))
-        .filter_map(|file| {
-            Some((
-                file.path(db).as_system_path()?.as_std_path().to_path_buf(),
-                file,
-            ))
-        })
-        .collect();
-    found.sort_by(|a, b| a.0.cmp(&b.0));
-    found
 }
 
 /// whether `file` is a `.by` the checker resolves the module it names to, in a first-party module

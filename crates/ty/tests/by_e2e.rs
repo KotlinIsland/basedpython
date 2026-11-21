@@ -3430,62 +3430,6 @@ fn run_in_place_imports_a_directory_package_as_a_regular_package() {
     );
 }
 
-/// a `.by` that is a link to another is a module of its own, as a `.py` that is one is to python:
-/// imported by its own name, its `__file__` the link, and its frames named after it. a directory
-/// on `sys.path` that is a link to one of the project's names the modules found in it after the
-/// link too, in `__file__` and in a traceback alike
-#[cfg(unix)]
-#[test]
-fn run_in_place_imports_a_linked_module_by_its_own_name() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
-    let root = dunce::canonicalize(dir.path()).unwrap();
-    fs::create_dir_all(root.join("real")).unwrap();
-    fs::write(
-        root.join("real/target.by"),
-        "def where() -> None:\n    raise RuntimeError(\"in target\")\n",
-    )
-    .unwrap();
-    std::os::unix::fs::symlink("real/target.by", root.join("alias.by")).unwrap();
-    std::os::unix::fs::symlink("real", root.join("linked")).unwrap();
-    fs::write(
-        root.join("main.by"),
-        "import importlib\n\
-         import sys\n\
-         import traceback\n\
-         \n\
-         import alias\n\
-         import real.target\n\
-         \n\
-         sys.path.insert(0, \"linked\")\n\
-         target = importlib.import_module(\"target\")\n\
-         \n\
-         for module in (alias, real.target, target):\n    \
-             try:\n        \
-                 module.where()\n    \
-             except RuntimeError as error:\n        \
-                 frame = traceback.extract_tb(error.__traceback__)[-1]\n        \
-                 print(module.__name__, module.__file__, frame.filename == module.__file__, frame.lineno ?? 0)\n",
-    )
-    .unwrap();
-
-    let output = run_in_place(&root, cache.path(), &["main"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "by run failed:\n{stderr}");
-    let named = |name: &str| root.join(name).display().to_string();
-    assert_eq!(
-        stdout,
-        format!(
-            "alias {} True 2\nreal.target {} True 2\ntarget {} True 2\n",
-            named("alias.by"),
-            named("real/target.by"),
-            named("linked/target.by"),
-        ),
-        "{stderr}"
-    );
-}
-
 /// the program's frames name the `.by` files and lines it was written at, with python's carets
 /// under the part of the line that failed
 #[test]
@@ -3728,6 +3672,239 @@ fn run_in_place_refuses_a_by_and_a_py_of_one_module() {
             && stderr.contains("which the build lays out at one path"),
         "{stderr}"
     );
+}
+
+/// the files of a project, each a path and what it holds
+type ProjectFiles<'a> = &'a [(&'a str, &'a str)];
+
+/// a project of `files` in `dir`
+fn write_project(dir: &Path, files: ProjectFiles<'_>) {
+    for (path, source) in files {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+}
+
+/// what `by build` in `dir` says, writing its tree into `out`
+fn build_out_into(dir: &Path, out: &Path) -> std::process::Output {
+    by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["build", "--out"])
+        .arg(out)
+        .current_dir(dir)
+        .output()
+        .expect("failed to spawn by")
+}
+
+/// a module the program imports that the build leaves out, or lays out under another name, is
+/// one the built program cannot import: `by check` reports the import as
+/// `shadowed-first-party-module`, and with that rule off, `by run` and `by build` refuse it, as
+/// they refuse a name two module roots provide. each `pyproject.toml` says how the module is
+/// left out: excluded from the project's sources or from the build, or a module of a module root
+/// below another, which the build lays out as a module of its own root alone
+#[test]
+fn run_and_build_refuse_an_import_of_a_module_the_build_does_not_lay_out_as_imported() {
+    let project = "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n";
+    let layouts: [(&str, &str, ProjectFiles<'_>); 3] = [
+        (
+            "hidden",
+            "[tool.ty.src]\nexclude = [\"hidden.by\"]\n",
+            &[
+                ("hidden.by", "X: int = 1\n"),
+                ("main.by", "import hidden\n\nprint(hidden.X)\n"),
+            ],
+        ),
+        (
+            "helper",
+            "[tool.basedpython.build]\nexclude = [\"helper.py\"]\n",
+            &[
+                ("helper.py", "X = 1\n"),
+                ("main.by", "import helper\n\nprint(helper.X)\n"),
+            ],
+        ),
+        (
+            "inner.mod",
+            "[tool.ty.environment]\nroot = [\"src\", \"src/inner\", \".\"]\n",
+            &[
+                ("src/inner/mod.by", "X: int = 1\n"),
+                ("main.by", "import inner.mod\n\nprint(inner.mod.X)\n"),
+            ],
+        ),
+    ];
+    for (module, configuration, files) in layouts {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("tempdir");
+        let out = tempfile::tempdir().expect("tempdir");
+        write_project(dir.path(), files);
+        fs::write(
+            dir.path().join("pyproject.toml"),
+            format!("{project}{configuration}"),
+        )
+        .unwrap();
+        let ran = run_in_place(dir.path(), cache.path(), &["main"]);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert!(
+            !ran.status.success() && ran.stdout.is_empty(),
+            "{module}: ran\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "Module `{module}` resolves to another module once the project is built"
+            )),
+            "{module}: the check reports the import\n{stderr}"
+        );
+
+        fs::write(
+            dir.path().join("pyproject.toml"),
+            format!(
+                "{project}{configuration}\n[tool.ty.rules]\nshadowed-first-party-module = \"ignore\"\n"
+            ),
+        )
+        .unwrap();
+        let refused = |output: &std::process::Output| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            !output.status.success()
+                && stderr.contains(&format!("`by check` resolves the module `{module}` to"))
+                && stderr.contains(&format!("python finds no `{module}` to import"))
+        };
+        let ran = run_in_place(dir.path(), cache.path(), &["main"]);
+        assert!(
+            refused(&ran) && ran.stdout.is_empty(),
+            "{module}: run\n{ran:?}"
+        );
+        let built = build_out_into(dir.path(), out.path());
+        assert!(refused(&built), "{module}: build\n{built:?}");
+    }
+}
+
+/// a package two module roots hold a directory of is one directory of the build's tree, holding
+/// the modules of both, and a run in place searches both as python searches that one: `pkgutil`
+/// lists the modules of both, and a module of either imports
+#[test]
+fn run_in_place_searches_every_directory_the_build_lays_out_as_one_package() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                 [tool.ty.environment]\nroot = [\"src\", \"lib\"]\n",
+            ),
+            ("src/app/a.by", "A: int = 1\n"),
+            ("lib/app/b.by", "B: int = 2\n"),
+            (
+                "src/app/main.by",
+                "import importlib\nimport pkgutil\n\nimport app\n\n\
+                 print(sorted(module.name for module in pkgutil.iter_modules(app.__path__)))\n\
+                 print(importlib.import_module('app.b').B)\n",
+            ),
+        ],
+    );
+    let output = run_in_place(dir.path(), cache.path(), &["app.main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "['a', 'b', 'main']\n2\n",
+        "{stderr}"
+    );
+}
+
+/// a module of the project named as one of by's own, a package among them, and one at a place
+/// the build writes a file of its own at, are refused by `by run` as `by build` refuses them
+#[test]
+fn run_and_build_refuse_a_module_where_by_has_its_own() {
+    let project = "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n";
+    let layouts: [(&str, ProjectFiles<'_>, &str); 4] = [
+        (
+            "main",
+            &[
+                ("_by_project/__init__.by", "X: int = 1\n"),
+                ("main.by", "print(1)\n"),
+            ],
+            "is part of the package `_by_project`, which is one of by's own",
+        ),
+        (
+            "main",
+            &[("_by_repl.by", "X: int = 1\n"), ("main.by", "print(1)\n")],
+            "is the module `_by_repl`, which is one of by's own",
+        ),
+        (
+            "app.main",
+            &[
+                ("src/app/_by_runtime.by", "X: int = 1\n"),
+                ("src/app/main.by", "print(1)\n"),
+            ],
+            "and the build both build to `app/_by_runtime.py` — they are the same module",
+        ),
+        (
+            "app.main",
+            &[("src/app/by.typed", ""), ("src/app/main.by", "print(1)\n")],
+            "and the build both build to `app/by.typed` — they are the same file",
+        ),
+    ];
+    for (module, files, said) in layouts {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("tempdir");
+        let out = tempfile::tempdir().expect("tempdir");
+        write_project(dir.path(), files);
+        fs::write(dir.path().join("pyproject.toml"), project).unwrap();
+        for output in [
+            run_in_place(dir.path(), cache.path(), &[module]),
+            build_out_into(dir.path(), out.path()),
+        ] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{said}: not refused\n{stderr}");
+            assert!(stderr.contains(said), "{said}\n{stderr}");
+        }
+    }
+}
+
+/// nothing of by's imports a module of the standard library's before the program does, so a
+/// project's module named as one the runtime or the runner uses is the one the program imports,
+/// as it is in the built program
+#[test]
+fn run_in_place_imports_a_project_module_named_as_one_by_s_machinery_uses() {
+    for name in [
+        "collections",
+        "copyreg",
+        "enum",
+        "functools",
+        "keyword",
+        "operator",
+        "re",
+        "reprlib",
+        "typing",
+        "warnings",
+        "weakref",
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("tempdir");
+        write_project(
+            dir.path(),
+            &[
+                (
+                    "pyproject.toml",
+                    "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n",
+                ),
+                (&format!("{name}.py"), "MINE = 'project'\n"),
+                (
+                    "main.by",
+                    &format!("import {name}\n\nprint(getattr({name}, 'MINE', 'stdlib'))\n"),
+                ),
+            ],
+        );
+        let output = run_in_place(dir.path(), cache.path(), &["main"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "project\n",
+            "{name}\n{stderr}"
+        );
+    }
 }
 
 /// a module two module roots provide is refused by a run in place as `by build` refuses it, by the
@@ -6505,122 +6682,6 @@ fn run_in_place_refuses_a_by_added_beside_a_py_of_one_module() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "py py True\n", "{stderr}");
-}
-
-/// a module the program imports that the project's files leave out is a module of the program,
-/// as the checker reads it: one in a package the project reaches through a link to a directory
-/// outside it, and one its configuration excludes, which the checker reports nothing of either
-#[cfg(unix)]
-#[test]
-fn run_in_place_imports_a_module_the_project_s_files_leave_out() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let outside = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
-    fs::create_dir_all(outside.path().join("lib")).unwrap();
-    fs::write(outside.path().join("lib/__init__.by"), "X: int = 1\n").unwrap();
-    fs::write(
-        outside.path().join("lib/ext.by"),
-        "def f() -> int:\n    return 2\n",
-    )
-    .unwrap();
-    std::os::unix::fs::symlink(outside.path().join("lib"), dir.path().join("lib")).unwrap();
-    fs::write(
-        dir.path().join("pyproject.toml"),
-        "[project]\nname = \"site\"\nversion = \"0\"\n\n[tool.ty.src]\nexclude = [\"vendored\"]\n",
-    )
-    .unwrap();
-    fs::create_dir_all(dir.path().join("vendored")).unwrap();
-    fs::write(
-        dir.path().join("vendored/tool.by"),
-        "NAME: str = \"tool\"\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("main.by"),
-        "import importlib\n\
-         import os\n\
-         import subprocess\n\
-         import sys\n\
-         \n\
-         import lib\n\
-         import lib.ext\n\
-         import vendored.tool\n\
-         \n\
-         code = \"import lib.ext, vendored.tool; print(lib.ext.f(), vendored.tool.NAME)\"\n\
-         child = subprocess.run([sys.executable, \"-c\", code], capture_output=True, text=True)\n\
-         print(lib.X, lib.ext.f(), vendored.tool.NAME, child.stdout.strip(), child.stderr.strip())\n\
-         with open(lib.ext.__file__ ?? \"\", \"w\") as ext:\n    \
-             ext.write(\"def f() -> int:\\n    return 3\\n\")\n\
-         importlib.reload(lib.ext)\n\
-         print(lib.ext.f())\n\
-         outside = os.path.dirname(os.path.dirname(os.path.realpath(lib.__file__ ?? \"\")))\n\
-         os.makedirs(os.path.join(outside, \"late\"))\n\
-         with open(os.path.join(outside, \"late\", \"__init__.by\"), \"w\") as late:\n    \
-             late.write(\"NAME: str = 'late'\\n\")\n\
-         os.symlink(os.path.join(outside, \"late\"), \"late\")\n\
-         importlib.invalidate_caches()\n\
-         print(importlib.import_module(\"late\").NAME)\n",
-    )
-    .unwrap();
-
-    let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(stdout, "1 2 tool 2 tool \n3\nlate\n", "{stderr}");
-}
-
-/// a module the project's configuration excludes whose source does not parse is one the checker
-/// reports nothing of, so `by run` runs a program that imports it: as python, the program meets
-/// the `SyntaxError` when it imports the module, at its place in the `.by`, and never when it
-/// imports it only for the checker
-#[test]
-fn run_in_place_raises_a_syntax_error_importing_an_excluded_module_that_does_not_parse() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
-    fs::write(
-        dir.path().join("pyproject.toml"),
-        "[project]\nname = \"site\"\nversion = \"0\"\n\n[tool.ty.src]\nexclude = [\"ext\"]\n",
-    )
-    .unwrap();
-    fs::create_dir_all(dir.path().join("ext")).unwrap();
-    fs::write(dir.path().join("ext/__init__.by"), "").unwrap();
-    fs::write(dir.path().join("ext/broken.by"), "def f(:\n").unwrap();
-    fs::write(
-        dir.path().join("checked.by"),
-        "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    import ext.broken\nprint(\"ran\")\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("imported.by"),
-        "print(\"before\")\nimport ext.broken\n",
-    )
-    .unwrap();
-
-    let output = run_in_place(dir.path(), cache.path(), &["checked"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "ran\n", "{stderr}");
-
-    let output = run_in_place(dir.path(), cache.path(), &["imported"]);
-    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "before\n",
-        "{stderr}"
-    );
-    let broken = canonical(&dir.path().join("ext/broken.by"));
-    let traceback = &stderr[stderr.find("Traceback").expect(&stderr)..];
-    assert!(
-        traceback.contains(&format!(
-            "  File \"{broken}\", line 1\n    def f(:\n          ^\n\
-             SyntaxError: Expected a parameter or the end of the parameter list\n"
-        )),
-        "{stderr}"
-    );
-    assert!(!traceback.contains("importlib"), "{stderr}");
-    assert!(!stderr.contains("transpiler"), "{stderr}");
 }
 
 /// a module whose source does not parse raises its `SyntaxError` as python raises one, however the

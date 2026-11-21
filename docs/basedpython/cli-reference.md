@@ -130,19 +130,12 @@ cache directory (`$XDG_CACHE_HOME/ty`, else `~/.cache/ty`, or
 `.by`'s lines, so a traceback, a warning and `inspect` name the `.by` and its lines,
 and no bytecode is written beside it, where it would be the cache of a `.py` of that
 name. a `.py` module of the project is imported by python from where it is, and
-python writes its bytecode where it always does. a `.by` that is a link to another is a
-module of its own, as a `.py` that is one is to python: imported by its own name, its
-`__file__` the link. a `.by` module the program imports that the project's files leave
-out, one in a directory the project reaches through a link to outside it or one its
-configuration excludes, is a module of the program as the checker reads it: it is
-transpiled with the rest, and what is wrong in it is not reported, as the checker
-reports nothing of it. one whose source does not parse is not transpiled: as python, the
-program meets the `SyntaxError` at its place in the `.by` when it imports the module, by
-its name or by one it computes, and never when it imports it only for the checker, under
-`if TYPE_CHECKING:`. so does one with syntax the python it runs on does not have, and one
-that is not utf-8, which a `.by` always is, a coding declaration or none. it is the
-`IndentationError` or `TabError` python raises for an error of indentation, and is worded,
-and placed, as the checker reports the error, which python words in its own way
+python writes its bytecode where it always does. a module the program imports that the
+build leaves out — one the project's configuration or the build excludes, a link, one
+in the build's output — or lays out under another name, as a module of a module root
+below another, is one the built program cannot import: the checker reports the import
+as `shadowed-first-party-module`, and `by run` refuses it as `by build` does, whether
+or not that rule is enabled
 
 a module name runs as `python -m` runs one, but with the project's directories on
 `sys.path` in place of the working directory, and a path runs the file as a script,

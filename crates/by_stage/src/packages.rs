@@ -121,3 +121,57 @@ pub fn directory_packages<'a>(
     }
     packages
 }
+
+/// The source roots a distribution's packages come from.
+///
+/// The project root is always a module root — it is what lets `tests/` and a
+/// script beside it resolve their imports — but for a src-layout project it is
+/// not where the *distribution* lives. `src/app` is a package of this project;
+/// `tests` beside it is not something anyone installs. So when the project
+/// declares somewhere for its modules to live, that is where they live, and the
+/// root counts only when it is the only answer.
+fn packaging_roots(roots: &[PathBuf], root: &Path) -> Vec<PathBuf> {
+    let declared: Vec<PathBuf> = roots
+        .iter()
+        .filter(|candidate| candidate.as_path() != root)
+        .cloned()
+        .collect();
+    if declared.is_empty() {
+        vec![root.to_path_buf()]
+    } else {
+        declared
+    }
+}
+
+/// The top-level packages the build produced, as a distribution would ship them.
+pub fn staged_packages(staging: &Staging, roots: &[PathBuf], root: &Path) -> Vec<String> {
+    let packaging = packaging_roots(roots, root);
+    // what each path was produced from, which says the root it came out of: the file it was
+    // written from, or for a directory package's initializer, which is produced from no file,
+    // the directory it initializes
+    let origins = staging
+        .entries()
+        .filter_map(|(destination, source)| Some((destination, source?)))
+        .chain(staging.initializers());
+    let mut packages: Vec<String> = origins
+        .filter(|(_, origin)| {
+            packaging
+                .iter()
+                .any(|candidate| origin.starts_with(candidate))
+        })
+        .filter_map(|(destination, _)| {
+            let mut components = destination.components();
+            let package = components.next()?;
+            let rest: PathBuf = components.collect();
+            matches!(
+                rest.to_str(),
+                Some("__init__.py" | "__init__.pyi" | "__init__.by" | "__init__.byi")
+            )
+            .then(|| package.as_os_str().to_str().map(str::to_owned))
+            .flatten()
+        })
+        .collect();
+    packages.sort();
+    packages.dedup();
+    packages
+}

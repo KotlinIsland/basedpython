@@ -9375,8 +9375,9 @@ compatibility = true
 `main.by`:
 
 ```by
-from plib import Labelled
-from outer.inner import Sized
+# the build lays out nothing of a build directory, so the built program would not import these
+from plib import Labelled  # error: [shadowed-first-party-module]
+from outer.inner import Sized  # error: [shadowed-first-party-module]
 
 protocol Named(Labelled):  # error: [invalid-protocol]
     def name(self) -> str

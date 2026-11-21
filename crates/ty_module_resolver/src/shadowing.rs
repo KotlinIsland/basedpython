@@ -39,15 +39,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use ruff_db::files::{FilePath, directory_listing, system_path_to_file};
+use ruff_db::PythonFile;
+use ruff_db::files::{File, FilePath, directory_listing, system_path_to_file};
+use ruff_db::parsed::parsed_module;
 use ruff_db::system::{FileType, SystemPath, SystemPathBuf};
+use ruff_python_ast::Stmt;
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_stdlib::identifiers::is_identifier;
+use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashMap;
 
 use crate::module::{Module, ModuleKind};
 use crate::resolve::{BUILD_MANIFEST, UNBUILT_DIRECTORIES, resolve_module_after_first_party};
 use crate::{
-    Db, ModuleName, ModuleResolveMode, ResolverEnvironment, is_directory_package_at,
+    Db, ImportingFile, ModuleName, ModuleResolveMode, ResolverEnvironment, is_directory_package_at,
     resolve_module_confident, resolve_real_module_confident, search_paths,
 };
 
@@ -697,6 +702,7 @@ fn is_stub(path: &FilePath) -> bool {
 }
 
 /// what a disagreement leaves python and `by check` to do with the names inside a package
+#[derive(Clone)]
 enum Agreement {
     /// nothing below the name needs asking about
     Settled,
@@ -726,6 +732,9 @@ struct Walk<'db, 'a> {
     roots: BTreeSet<SystemPathBuf>,
     listings: RefCell<FxHashMap<PythonDirectory, Rc<PythonListing>>>,
     found: Vec<ShadowedModule>,
+    /// whether the names asked about are ones the program imports, of which one the build leaves
+    /// out is no less a module of the program for it (see [`Walk::missing`])
+    imported: bool,
 }
 
 impl Walk<'_, '_> {
@@ -927,6 +936,9 @@ impl Walk<'_, '_> {
             // python looks, it declares one the program gets by other means, an extension module
             // built after the project, say, which is no module of the tree to compare
             Checked::File { path, .. } if is_stub(path) => true,
+            // a name the program imports is a module of the program however the build lays it
+            // out, and one it leaves out is one the built program cannot import
+            Checked::File { .. } | Checked::Directory { .. } if self.imported => false,
             Checked::File { path, .. } => path.as_system_path().is_some_and(|path| {
                 self.tree
                     .leaves_out(self.db, path, BuildInput::of_file(path))
@@ -1193,6 +1205,110 @@ pub fn shadowed_modules(
     project_root: Option<&SystemPath>,
     tree: &dyn Tree,
 ) -> Box<[ShadowedModule]> {
+    let (mut walk, providers, path) = walk_of(db, resolver_environment, project_root, tree, false);
+    walk.level(None, &providers, &path);
+    walk.found.into_boxed_slice()
+}
+
+/// every name of `imported`, the modules the program imports, and every package an import of
+/// one imports first, that `by check` resolves to another module than python, importing from
+/// `tree` as [`shadowed_modules`] says, would import, or that python would fail to import, in the
+/// order they are first imported
+///
+/// [`shadowed_modules`] asks about the names the project provides, and leaves out a module the
+/// build leaves out by a rule, which says it is no module of the program, and the names below a
+/// directory that is itself a search path, which it provides to that search path instead. a name
+/// the program imports is a module of the program however the build lays it out: one the build
+/// leaves out, as one the project's configuration excludes, or lays out under another name, as
+/// a module of a module root below another, `src/inner/mod.by` of the roots `src` and
+/// `src/inner`, which the build lays out as `mod` while `by check` reads `import inner.mod` too,
+/// is one the built program cannot import
+pub fn shadowed_imports(
+    db: &dyn Db,
+    resolver_environment: ResolverEnvironment<'_>,
+    project_root: Option<&SystemPath>,
+    tree: &dyn Tree,
+    imported: impl IntoIterator<Item = ModuleName>,
+) -> Box<[ShadowedModule]> {
+    let (mut walk, _, top) = walk_of(db, resolver_environment, project_root, tree, true);
+    // what each name asked about leaves python to search for the names inside it, `None` where
+    // nothing below it needs asking about
+    let mut asked: FxHashMap<ModuleName, Option<Vec<PythonDirectory>>> = FxHashMap::default();
+    // the namespace packages `by check` reads where python finds nothing, which the names below
+    // them are asked about in turn: one the program imports itself is a module it cannot import
+    let mut nowhere: FxHashMap<ModuleName, (Imported, Checked)> = FxHashMap::default();
+    let mut reported: BTreeSet<ModuleName> = BTreeSet::new();
+    for name in imported {
+        if let Some((python, checked)) = nowhere.get(&name)
+            && reported.insert(name.clone())
+        {
+            walk.report(name.clone(), python, checked);
+        }
+        let mut path = top.clone();
+        let mut qualified: Option<ModuleName> = None;
+        let last = name.components().count();
+        for (index, component) in name.components().enumerate() {
+            let Some(component_name) = ModuleName::new(component) else {
+                break;
+            };
+            let current = match &qualified {
+                Some(parent) => {
+                    let mut current = parent.clone();
+                    current.extend(&component_name);
+                    current
+                }
+                None => component_name,
+            };
+            let inside = match asked.get(&current) {
+                Some(inside) => inside.clone(),
+                None => {
+                    let python = walk.import(&current, &path, component);
+                    let checked = Checked::of(
+                        db,
+                        resolve_module_confident(db, resolver_environment, &current),
+                    );
+                    let inside = match walk.agreement(&current, &python, &checked) {
+                        Agreement::Settled => None,
+                        Agreement::Disagreement => {
+                            reported.insert(current.clone());
+                            walk.report(current.clone(), &python, &checked);
+                            None
+                        }
+                        Agreement::Package(inside) => {
+                            if matches!(python, Imported::Nothing)
+                                && matches!(checked, Checked::Namespace)
+                            {
+                                if index + 1 == last && reported.insert(current.clone()) {
+                                    walk.report(current.clone(), &python, &checked);
+                                }
+                                nowhere.insert(current.clone(), (python, checked));
+                            }
+                            Some(inside)
+                        }
+                    };
+                    asked.insert(current.clone(), inside.clone());
+                    inside
+                }
+            };
+            let Some(inside) = inside else {
+                break;
+            };
+            path = inside;
+            qualified = Some(current);
+        }
+    }
+    walk.found.into_boxed_slice()
+}
+
+/// the walk [`shadowed_modules`] and [`shadowed_imports`] ask with, with the directories that
+/// provide the top-level names and the directories python searches for them
+fn walk_of<'db, 'a>(
+    db: &'db dyn Db,
+    resolver_environment: ResolverEnvironment<'db>,
+    project_root: Option<&SystemPath>,
+    tree: &'a dyn Tree,
+    imported: bool,
+) -> (Walk<'db, 'a>, Vec<SystemPathBuf>, Vec<PythonDirectory>) {
     let python_path = resolver_environment.search_paths(db).python_path();
     let mut providers: Vec<SystemPathBuf> = Vec::new();
     let mut roots = BTreeSet::new();
@@ -1226,16 +1342,72 @@ pub fn shadowed_modules(
         .chain(python_path.iter().cloned().map(PythonDirectory::System))
         .chain(std::iter::once(PythonDirectory::Rest))
         .collect();
-    let mut walk = Walk {
+    let walk = Walk {
         db,
         resolver_environment,
         tree,
         roots,
         listings: RefCell::default(),
         found: Vec::new(),
+        imported,
     };
-    walk.level(None, &providers, &path);
-    walk.found.into_boxed_slice()
+    (walk, providers, path)
+}
+
+/// every module an import statement of `file` names, with the statement: the module of an
+/// `import`, and of a `from ... import`, a relative one resolved against `file`, with each name it
+/// imports from it, which is a submodule where `by check` resolves one, at any depth of the file,
+/// in source order
+pub fn imported_names(
+    db: &dyn Db,
+    resolver_environment: ResolverEnvironment<'_>,
+    file: File,
+) -> Vec<(ModuleName, TextRange)> {
+    struct Imports<'db, 'a> {
+        db: &'db dyn Db,
+        importing: ImportingFile<'db>,
+        found: &'a mut Vec<(ModuleName, TextRange)>,
+    }
+
+    impl<'ast> StatementVisitor<'ast> for Imports<'_, '_> {
+        fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+            match stmt {
+                Stmt::Import(import) => {
+                    for alias in &import.names {
+                        if let Some(name) = ModuleName::new(&alias.name) {
+                            self.found.push((name, import.range()));
+                        }
+                    }
+                }
+                Stmt::ImportFrom(import) => {
+                    if let Ok(module) =
+                        ModuleName::from_import_statement(self.db, self.importing, import)
+                    {
+                        self.found.push((module.clone(), import.range()));
+                        for alias in &import.names {
+                            if let Some(submodule) = ModuleName::new(&alias.name) {
+                                let mut name = module.clone();
+                                name.extend(&submodule);
+                                self.found.push((name, import.range()));
+                            }
+                        }
+                    }
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+
+    let python_file = PythonFile::new(db, file, resolver_environment.python_version(db));
+    let parsed = parsed_module(db, python_file).load(db);
+    let mut found = Vec::new();
+    let mut imports = Imports {
+        db,
+        importing: ImportingFile::File(file, resolver_environment),
+        found: &mut found,
+    };
+    imports.visit_body(parsed.suite());
+    found
 }
 
 /// what `by check` resolves a [`ShadowedModule`] to
