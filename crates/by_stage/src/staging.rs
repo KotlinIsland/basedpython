@@ -293,11 +293,11 @@ impl Staging {
         shadowed
     }
 
-    /// each project directory a file is laid out below that the tree lays out with another, with
-    /// every project directory laid out at its place in the tree, its own first: the directories
-    /// of one name below two module roots, which the tree merges into one
-    fn merged_directories(&self) -> BTreeMap<PathBuf, Vec<PathBuf>> {
-        let mut at: BTreeMap<&Path, BTreeSet<&Path>> = BTreeMap::new();
+    /// each directory of the tree, by its path below the top of the tree with `/` between its
+    /// names, with the project directories laid out in it: the directory of each file laid out
+    /// from a project file, and of each initializer written for a directory package, and every
+    /// directory between it and the top of the tree
+    fn tree_directories(&self) -> BTreeMap<String, BTreeSet<PathBuf>> {
         let from_directories = self
             .initializers()
             .map(|(destination, directory)| (destination, directory.join("__init__.py")));
@@ -306,32 +306,30 @@ impl Staging {
             .map(|(destination, source)| (destination, source.to_path_buf()))
             .chain(from_directories)
             .collect();
+        let mut directories: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
         for (destination, source) in &laid_out {
             for (built, project) in destination
                 .ancestors()
                 .skip(1)
                 .zip(source.ancestors().skip(1))
             {
-                if built.as_os_str().is_empty() {
+                let Some(built) = built
+                    .components()
+                    .map(|component| component.as_os_str().to_str())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    break;
+                };
+                directories
+                    .entry(built.join("/"))
+                    .or_default()
+                    .insert(project.to_path_buf());
+                if built.is_empty() {
                     break;
                 }
-                at.entry(built).or_default().insert(project);
             }
         }
-        let mut merged = BTreeMap::new();
-        for projects in at.into_values().filter(|projects| projects.len() > 1) {
-            for own in &projects {
-                let others = projects.iter().copied().filter(|other| other != own);
-                merged.insert(
-                    own.to_path_buf(),
-                    std::iter::once(*own)
-                        .chain(others)
-                        .map(Path::to_path_buf)
-                        .collect(),
-                );
-            }
-        }
-        merged
+        directories
     }
 
     /// the tree as python sees it: every file laid out from a project file, at its path in the
@@ -541,8 +539,51 @@ pub fn lay_out_modules(
     layout.write(Path::new(BY_SOURCEMAP_FILENAME), None, "")?;
     layout.write(Path::new(BY_BUILD_FILENAME), None, "")?;
     shadowed_module(db, root, &layout)?;
+    let mut directories = layout.tree_directories();
+    // the project root, which files below no module root are laid out relative to, is the top of
+    // the tree, laid out file or not: it is where the program runs, as the top of the tree is in
+    // the built program, and a python the program starts in it finds the tree there. a module root
+    // is one only where the build lays a file out of it, which it does of none of a virtual
+    // environment kept in the project, whose installed packages are a search path
+    directories
+        .entry(String::new())
+        .or_default()
+        .insert(root.to_path_buf());
+    // a project directory is laid out at one place of the tree: each file of it lands at its path
+    // below the deepest module root holding it, or below the project root, and so do they all
+    let mut placed: BTreeMap<&Path, &str> = BTreeMap::new();
+    for (directory, projects) in &directories {
+        for project in projects {
+            if let Some(other) = placed.insert(project, directory) {
+                anyhow::bail!(
+                    "internal error: the project directory `{}` is laid out both at `{other}` and \
+                     at `{directory}` of the tree",
+                    project.display()
+                );
+            }
+        }
+    }
     Ok(InPlaceLayout {
-        merged: layout.merged_directories(),
+        runtime_packages: runtime
+            .files()
+            .filter_map(|file| {
+                let parent = file.parent()?;
+                parent
+                    .components()
+                    .map(|component| component.as_os_str().to_str())
+                    .collect::<Option<Vec<_>>>()
+                    .map(|names| names.join("/"))
+            })
+            .collect(),
+        directories: directories
+            .into_iter()
+            .map(|(directory, projects)| (directory, projects.into_iter().collect()))
+            .collect(),
+        modules: layout
+            .laid_out()
+            .filter(|(destination, _)| top_level_module(destination).is_some())
+            .map(|(_, source)| source.to_path_buf())
+            .collect(),
         top_level: layout
             .laid_out()
             .filter_map(|(destination, _)| top_level_module(destination))
@@ -553,14 +594,22 @@ pub fn lay_out_modules(
 
 /// what a program run in place needs of the tree a build would lay the project out in
 pub struct InPlaceLayout {
-    /// each project directory laid out with another, as a build lays two module roots'
-    /// directories of one name out in one, with every directory laid out at its place in the
-    /// tree, its own first: a package of the program run in place searches them all, as python
-    /// searches the one directory of the tree
-    pub merged: BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// each directory of the tree, by its path below the top of the tree with `/` between its
+    /// names, the top the empty path, with the project directories the build lays out in it: a
+    /// program run in place imports from these as python imports from the one directory of the
+    /// tree, and a package's `__path__` is its directories
+    pub directories: BTreeMap<String, Vec<PathBuf>>,
+    /// every project file the build lays out as a module, a `.by` source by what it transpiles
+    /// to: a file of a directory of the tree that is none of these, one the build leaves out, is
+    /// no module of the program run in place
+    pub modules: BTreeSet<PathBuf>,
     /// the top-level modules of the tree, a project module named as one of the standard
     /// library's among them, which nothing of by's imports before the program does
     pub top_level: BTreeSet<String>,
+    /// each directory of the tree a build writes its copy of the runtime in, as
+    /// [`InPlaceLayout::directories`] names it, which a program run in place imports the one copy
+    /// beside its runner as
+    pub runtime_packages: BTreeSet<String>,
 }
 
 /// the top-level module the file the tree holds at `destination` is part of, `None` for a file

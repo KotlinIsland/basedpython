@@ -16,10 +16,12 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
     and every run still going need, and the cache of a project that has not run for 30 days is
     collected. every python running a program out of the cache keeps what it runs out of there, a
     child that outlives the program among them
-- every python the program starts imports its `.by` modules, with the project's extra paths and
-    module roots where the checker reads them, ahead of the standard library, and the installed
-    packages of a virtual environment kept in the project after it, and a file run by its path
-    imports from every module root, as the checker reads it
+- the program and every python it starts import the project's modules from the tree `by build`
+    would lay the project out in, where python would put the directory of that tree: the top of
+    it for a module run, the directory of the tree a file run by its path is laid out in, and
+    nothing of it for a python started elsewhere or with `-P`, so a module of a module root below
+    another, a package two module roots hold a directory of and a computed import resolve as in
+    the built program
 - a `.by` saved while the program runs is transpiled again as a module is next imported from it,
     or reloaded, when the program checks with it as `by run` would check it: an edit that breaks a
     module importing it keeps the transpile it had. a `.by` added while the program runs is
@@ -29,8 +31,7 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
     `--doctest-modules` and the `setup_module` of an `__init__.by` too, in each of its import
     modes. running pytest needs pytest 8.0 or later, and an older one is refused, saying so
 - a module of the project named as one of the standard library's is the project's, as the
-    checker reads it, in the program and in every python it starts, but for `warnings`, which
-    python reports a compile's warnings through. under `--coverage`, coverage.py and every module
+    checker reads it, in the program and in every python it starts that finds the tree. under `--coverage`, coverage.py and every module
     it imports stay imported from the environment, so a project module named as one of those is
     the environment's
 - a module the program imports that the build leaves out, as one the configuration excludes, or

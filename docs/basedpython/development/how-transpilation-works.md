@@ -401,37 +401,29 @@ name, and only while garbage collection holds its lock exclusively: a python tha
 takes the lock looks for the run directory once it holds it, so it either keeps the
 directory or finds it gone, and then imports nothing of the program's
 
-`by run` starts the runner with `--path DIR` for each of the project's directories that
-go at the head of `sys.path` (`by_stage::run_module::search_path`): none for a module,
-and for a script its own directory, then the directory at the same place below each
-other module root, which a build merges into it. the runner puts them where python put
-its own directory. the project's directories the checker reads ahead of the standard
-library (`by_stage::project::SearchRoots`, `_by_project.py`'s `EXTRA_PATHS` and
-`ROOTS`) go where the checker reads them (`_add_module_roots`): its extra paths, those
-of `environment.extra-paths` in the project, ahead of the entries of `PYTHONPATH`,
-which python puts after the one at the head of `sys.path`, and its module roots after
-them — a module a `PYTHONPATH` entry and a module root both provide is refused by
-`by_stage::staging::lay_out_modules`, as a build refuses it — all ahead of the
-installation's, the standard library and then the installed
-packages. one `sys.path` holds after that place, as an editable install's `.pth` file
-puts a module root among the installed packages, is moved there. what the checker
-reads after the standard library, the installed packages of a virtual environment kept
-in the project among them, stays where python puts it. so every process of the program
-imports a module of the project where the checker reads it, one named as a module of
-the standard library's among them. the entries at the head of `sys.path` are counted as
-python puts them (`_by_boot.HEAD`): the runner's directory, which python puts there for
-the script it runs but under `-P` or `PYTHONSAFEPATH`, and in a python the program starts
-none, since python puts the one for how it was started there once `site`, which runs the
-`sitecustomize`, has run. the runner reads `_by_project` and `_by_sourcemap` by their
-paths, which it finds on `sys.path` only while python puts its directory at the head. it
-puts a path hook in front of python's, which
-answers for every directory holding a `.by` module, a package with an `__init__.by` or
-a directory package, and every other directory of the extra paths and module roots but
-those below what python
-put among the installation's entries of `sys.path`, the environment's: a virtual
-environment kept in the project is the environment's, and a project checked out into
-the environment's `src` is the project's. a `.by` can be added to one of them while the
-program runs. it answers with a
+`by run` starts the runner with `--path DIR` for the directory at the head of `sys.path`:
+for a module, the top of the tree the build would lay the project out in, named by the
+first module root a file is laid out from, and for a script its own directory. the
+runner puts it where python put its own directory. the tree comes from the build's own
+staging, in a tree that is never written (`by_stage::staging::lay_out_modules`,
+`InPlaceLayout`): `_by_project.py`'s `TREE` holds each directory of the tree with the
+project directories laid out in it, and `MODULES` every project file laid out as a
+module. the entries at the head of `sys.path` are counted as python puts them
+(`_by_boot.HEAD`): the runner's directory, which python puts there for the script it runs
+but under `-P` or `PYTHONSAFEPATH`, and in a python the program starts none, since python
+puts the one for how it was started there once `site`, which runs the `sitecustomize`,
+has run. the runner reads `_by_project` and `_by_sourcemap` by their paths, which it
+finds on `sys.path` only while python puts its directory at the head. it puts a path
+hook in front of python's, which serves every project directory laid out in the tree,
+wherever `sys.path` holds it, as the directory of the tree it is laid out in, with a
+`_ByTreeFinder`: it asks a `_ByDirectoryFinder` of each project directory laid out
+there, and takes what one finds only where the build lays it out there, a module file
+of `MODULES` or a `.by` added since the run started that `by` answered is one of the
+program, and a package's `__path__` is the project directories of its directory of the
+tree. a directory laid out at another place of the tree, a module root below another, is
+none of it, and a directory made since the run started is one once a `.by` module in it
+is. nothing else of the project is on `sys.path`: a python on whose `sys.path` no
+directory of the tree is finds nothing of it, as one the built program starts does. a
 `_ByDirectoryFinder`: python's own `FileFinder`, which also finds
 
 - a package with an `__init__.by`, then one with python's own initializer, then a
@@ -555,10 +547,10 @@ before the environment's, so a child imports `boot/sitecustomize.py`, which impo
 
 - takes the run directory's lock shared, and keeps it for as long as the python lives,
     then loads `_by_project`, `_by_sourcemap` and the runner out of the run directory
-    above it, by their paths, and calls the runner's `install_in_child`: the project's
-    extra paths and module roots where the checker reads them, as the program has
-    them, the path hook and `pkgutil`'s listing as the program
-    has them, and the finder of by's own modules. the rest of `sys.path` is python's, and
+    above it, by their paths, and calls the runner's `install_in_child`: the path hook
+    and `pkgutil`'s listing as the program has them, which serve the tree wherever
+    python puts a directory of it on the python's `sys.path`, and the finder of by's own
+    modules. the rest of `sys.path` is python's, and
     the excepthook too, since a `.by` module's frames are at its lines already. a python
     older than the one the modules were transpiled for cannot run them and gets none of
     it

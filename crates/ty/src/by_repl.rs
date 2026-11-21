@@ -97,7 +97,7 @@ pub(crate) fn cmd_repl(
         rebuilder,
         run,
         entry,
-        search_path,
+        head,
     } = match stage_in_place(
         min_version,
         lowering,
@@ -125,7 +125,7 @@ pub(crate) fn cmd_repl(
     let token = token();
     let mut command = Command::new(&interpreter.path);
     command.arg(run.dir().join(BY_REPL_FILENAME));
-    for directory in &search_path {
+    for directory in &head {
         command.arg("--path").arg(directory);
     }
     command

@@ -32,9 +32,7 @@ use ty_static::EnvVars;
 
 use crate::emit::check_running;
 use crate::packages::{directory_packages, is_directory_package};
-use crate::project::{
-    PinnedVariables, build_recorded_run_project_db, is_first_party_module, resolved_directory,
-};
+use crate::project::{PinnedVariables, build_recorded_run_project_db, resolved_directory};
 use crate::record::{BuildRecord, build_identity};
 use crate::restage::{render_diagnostics, transpile_for_running};
 use crate::run_cache::RunDirectory;
@@ -211,6 +209,19 @@ pub struct Directory {
     /// the directory asked about, as it was named
     source: PathBuf,
     package: bool,
+    /// the directory of the tree a build would lay it out as, `None` where it lays none of it out
+    tree: Option<String>,
+}
+
+/// a file asked about that is no basedpython source, and whether a build would lay it out as a
+/// module of the program, which a program run in place imports only then: a `.py` added since the
+/// run started is one where the build would lay it out
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Placement {
+    /// the file asked about, as it was named
+    source: PathBuf,
+    laid_out: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -249,6 +260,7 @@ pub struct UnparsedModule {
 pub enum Retranspile {
     Transpiled(Retranspiled),
     Directory(Directory),
+    Placement(Placement),
     Unparsed(UnparsedModule),
     Refused(Refusal),
 }
@@ -271,7 +283,8 @@ impl Retranspile {
     /// the answer, with a module whose source does not parse refused, for its parser's error: what
     /// a client that swaps a module into a running program reads, which cannot swap in one python
     /// would raise a `SyntaxError` for importing. the runner, which raises that `SyntaxError`,
-    /// reads [`Retranspile::Unparsed`] itself
+    /// reads [`Retranspile::Unparsed`] itself. a file that is no basedpython source is refused
+    /// as one too, which no such client swaps in: only the runner asks where one is laid out
     #[must_use]
     pub fn refusing_unparsed(self) -> Self {
         match self {
@@ -279,6 +292,14 @@ impl Retranspile {
                 refused: format!("`{}` does not parse", unparsed.source.display()),
                 source: unparsed.source,
                 diagnostics: unparsed.diagnostics,
+            }),
+            Self::Placement(placement) => Self::Refused(Refusal {
+                refused: format!(
+                    "`{}` is not one of the project's `.by` sources",
+                    placement.source.display()
+                ),
+                source: placement.source,
+                diagnostics: Vec::new(),
             }),
             other => other,
         }
@@ -491,29 +512,36 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         .files()
         .filter_map(|copy| std::fs::read_to_string(run.dir().join(copy)).ok())
         .collect();
-    // a file the project's files leave out, behind a link or excluded, that the checker reads as a
-    // module of the program, as it reads one the program imports
-    let beside: Vec<(PathBuf, ruff_db::files::File)> = files
-        .iter()
-        .filter(|file| {
-            let wanted = resolved_directory(file);
-            !file.is_dir()
-                && !sources
-                    .iter()
-                    .any(|(path, _)| *path == wanted || resolved_directory(path) == wanted)
-        })
-        .filter_map(|file| {
-            let found =
-                ruff_db::files::system_path_to_file(&*db, SystemPath::from_std_path(file)?).ok()?;
-            is_first_party_module(&db, found).then(|| (file.clone(), found))
-        })
-        .collect();
+    // what a build would lay out, which a module of the program is only where it does: a project
+    // `by run` would refuse, holding two files that are one module, a `.by` added beside a `.py`
+    // among them, transpiles no module, as either of the two would shadow the other
+    let layout = lay_out_modules(&db, &record.build.project_root, &record.build.module_roots);
+    let tree_of = |directory: &Path| -> Option<String> {
+        let wanted = dunce::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+        let layout = layout.as_ref().ok()?;
+        layout
+            .directories
+            .iter()
+            .find(|(_, projects)| projects.contains(&wanted))
+            .map(|(tree, _)| tree.clone())
+    };
     let mut asked: Vec<Asked<'_>> = Vec::with_capacity(files.len());
     for file in files {
         if file.is_dir() {
             asked.push(Asked::Answered(Retranspile::Directory(Directory {
                 source: file.clone(),
                 package: is_directory_package(&db, &resolved_directory(file)),
+                tree: tree_of(file),
+            })));
+            continue;
+        }
+        if file.extension().and_then(std::ffi::OsStr::to_str) != Some("by") {
+            let wanted = dunce::canonicalize(file).unwrap_or_else(|_| file.clone());
+            asked.push(Asked::Answered(Retranspile::Placement(Placement {
+                source: file.clone(),
+                laid_out: layout
+                    .as_ref()
+                    .is_ok_and(|layout| layout.modules.contains(&wanted)),
             })));
             continue;
         }
@@ -521,7 +549,6 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         asked.push(
             match sources
                 .iter()
-                .chain(&beside)
                 .find(|(path, _)| *path == wanted || resolved_directory(path) == wanted)
             {
                 Some(source) => Asked::Source(file, source),
@@ -536,10 +563,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
             },
         );
     }
-    // a project `by run` would refuse, holding two files that are one module, a `.by` added beside
-    // a `.py` among them, transpiles no module: either of the two would shadow the other
-    if let Err(error) = lay_out_modules(&db, &record.build.project_root, &record.build.module_roots)
-    {
+    if let Err(error) = &layout {
         return Ok(asked
             .into_iter()
             .map(|asked| match asked {
@@ -707,6 +731,9 @@ mod tests {
                 }
                 Retranspile::Directory(directory) => {
                     format!("directory {}", directory.source.display())
+                }
+                Retranspile::Placement(placement) => {
+                    format!("placement {}", placement.source.display())
                 }
                 Retranspile::Unparsed(unparsed) => {
                     format!("unparsed {}", unparsed.source.display())

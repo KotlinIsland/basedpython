@@ -24,7 +24,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use ruff_db::files::File;
 use ruff_db::system::{OsSystem, System, SystemPath, SystemPathBuf};
 use ruff_python_ast::PythonVersion;
 use ruff_ranged_value::RangedValue;
@@ -33,7 +32,6 @@ use ty_project::metadata::options::{EnvironmentOptions, Options, Rules};
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::value::RelativePathBuf;
 use ty_project::{Db, ProjectDatabase, ProjectMetadata, UvWorkspace};
-use ty_python_semantic::Db as _;
 use ty_python_semantic::lint::Level;
 
 /// Everything needed to build a project db a second time.
@@ -602,19 +600,6 @@ pub(crate) fn project_sources(
         // the one this run was told to write to, which may not have one yet
         .filter(|(path, _)| output.is_none_or(|output| !path.starts_with(output)))
         .collect()
-}
-
-/// whether `file` is a `.by` the checker resolves the module it names to, in a first-party module
-/// root
-pub(crate) fn is_first_party_module(db: &ProjectDatabase, file: File) -> bool {
-    file.exists(db)
-        && file
-            .path(db)
-            .as_system_path()
-            .is_some_and(|path| path.extension() == Some("by"))
-        && ty_module_resolver::file_to_module(db, db.program_file(file).resolver_file(db))
-            .and_then(|module| module.search_path(db))
-            .is_some_and(ty_module_resolver::SearchPath::is_first_party)
 }
 
 /// the project `by run` runs, with the `.by` sources it stages, checked against the python

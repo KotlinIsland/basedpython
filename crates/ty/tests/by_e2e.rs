@@ -3808,7 +3808,264 @@ fn run_in_place_searches_every_directory_the_build_lays_out_as_one_package() {
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "['a', 'b', 'main']\n2\n",
+        "['_by_runtime', 'a', 'b', 'main']\n2\n",
+        "{stderr}"
+    );
+}
+
+/// a program run in place imports the project's modules from the tree a build would lay the project
+/// out in, and nothing else of the project: a module of a module root below another, which the
+/// build lays out as a module of its own root alone, is no module by its name below the other root,
+/// however the program computes the name, as it is none in the built program
+#[test]
+fn run_in_place_imports_a_computed_name_as_the_built_program_does() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                 [tool.ty.environment]\nroot = [\"src\", \"src/inner\"]\n",
+            ),
+            ("src/inner/mod.by", "X: int = 27\n"),
+            (
+                "src/app/main.by",
+                "import importlib\n\n\
+                 for name in ['mod', 'inner.mod']:\n    \
+                     try:\n        \
+                         print(name, importlib.import_module(name).X)\n    \
+                     except ModuleNotFoundError as error:\n        \
+                         print(name, error.name ?? '')\n",
+            ),
+        ],
+    );
+    let output = run_in_place(dir.path(), cache.path(), &["app.main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "mod 27\ninner.mod inner\n",
+        "{stderr}"
+    );
+}
+
+/// a python the program starts with `-P`, which python puts no directory at the head of
+/// `sys.path` for, finds nothing of the tree, as one the built program starts with it does
+#[test]
+fn run_in_place_a_child_started_with_safe_path_finds_nothing_of_the_tree() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            ("helper.by", "X: int = 1\n"),
+            (
+                "main.by",
+                "import subprocess\nimport sys\n\n\
+                 code = 'import importlib.util; print(importlib.util.find_spec(\"helper\") is None)'\n\
+                 for flags in ([], ['-P']):\n    \
+                     child = subprocess.run([sys.executable, *flags, '-c', code], capture_output=True, text=True)\n    \
+                     print(child.stdout.strip(), child.stderr.strip())\n",
+            ),
+        ],
+    );
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "False \nTrue \n",
+        "{stderr}"
+    );
+}
+
+/// a `.by` module added while the program runs to one module root's directory of a package two
+/// module roots hold a directory of is a module of that package, as the build would lay it out in
+/// the one directory it makes of them
+#[test]
+fn run_in_place_imports_a_module_added_to_a_package_two_module_roots_hold() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                 [tool.ty.environment]\nroot = [\"src\", \"lib\"]\n",
+            ),
+            ("src/app/a.by", "A: int = 1\n"),
+            ("lib/app/b.by", "B: int = 2\n"),
+            (
+                "src/app/main.by",
+                "import importlib\nimport pathlib\n\nimport app\n\n\
+                 here = pathlib.Path(__file__ ?? '').parent\n\
+                 (here.parent.parent / 'lib' / 'app' / 'late.by').write_text('LATE: int = 3\\n')\n\
+                 importlib.invalidate_caches()\n\
+                 print(importlib.import_module('app.late').LATE)\n",
+            ),
+        ],
+    );
+    let output = run_in_place(dir.path(), cache.path(), &["app.main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n", "{stderr}");
+}
+
+/// a directory the build leaves out is no package of the program run in place, however the program
+/// names it: one `build.exclude` excludes, a data directory below a package among them, and one
+/// above a module root, which the build lays out the modules below of rather than itself. a
+/// static import of one is refused by `by run` and `by build` alike
+#[test]
+fn run_in_place_imports_no_directory_the_build_leaves_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let out = tempfile::tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                 [tool.ty.environment]\nroot = [\"src/app_root\", \".\"]\n\
+                 [tool.basedpython.build]\nexclude = [\"excl\", \"pkg/assets\"]\n",
+            ),
+            ("excl/ex.py", "X = 1\n"),
+            ("pkg/__init__.by", ""),
+            ("pkg/assets/data.txt", "data\n"),
+            ("src/app_root/app/__init__.by", ""),
+            (
+                "main.by",
+                "import importlib\n\n\
+                 for name in ['excl', 'excl.ex', 'pkg.assets', 'src', 'app']:\n    \
+                     try:\n        \
+                         importlib.import_module(name)\n        \
+                         print(name, 'imported')\n    \
+                     except ModuleNotFoundError:\n        \
+                         print(name, 'not found')\n",
+            ),
+        ],
+    );
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "excl not found\nexcl.ex not found\npkg.assets not found\nsrc not found\napp imported\n",
+        "{stderr}"
+    );
+
+    fs::write(dir.path().join("main.by"), "import pkg.assets\n").unwrap();
+    for output in [
+        run_in_place(dir.path(), cache.path(), &["main"]),
+        build_out_into(dir.path(), out.path()),
+    ] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "not refused:\n{stderr}");
+        assert!(
+            stderr.contains("python finds no `pkg.assets` to import"),
+            "{stderr}"
+        );
+    }
+}
+
+/// a `.by` deleted while the program runs is no module of it, and a package whose `__init__.by`
+/// is deleted is a namespace package, as the built program would have them built again
+#[test]
+fn run_in_place_imports_no_module_of_a_by_deleted_since_it_started() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            ("pkg/__init__.by", ""),
+            ("pkg/gone.by", "D: int = 1\n"),
+            ("pkg2/__init__.by", "P: int = 1\n"),
+            ("pkg2/kept.py", "K = 2\n"),
+            (
+                "main.by",
+                "import importlib\nimport importlib.util\nimport os\n\n\
+                 os.remove(os.path.join('pkg', 'gone.by'))\n\
+                 os.remove(os.path.join('pkg2', '__init__.by'))\n\
+                 importlib.invalidate_caches()\n\
+                 print(importlib.util.find_spec('pkg.gone') is None)\n\
+                 pkg2 = importlib.import_module('pkg2')\n\
+                 print(hasattr(pkg2, 'P'), getattr(pkg2, '__file__', None))\n",
+            ),
+        ],
+    );
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "True\nFalse None\n",
+        "{stderr}"
+    );
+    assert!(!stderr.contains("saved since"), "{stderr}");
+}
+
+/// a package's copy of the runtime, which the build writes into it, is a module of the package in
+/// place too: the one beside the runner, imported under the package's name and listed with it
+#[test]
+fn run_in_place_imports_and_lists_a_package_s_copy_of_the_runtime() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            ("pkg/__init__.by", ""),
+            ("pkg/a.by", "A: int = 1\n"),
+            (
+                "main.by",
+                "import importlib\nimport pkgutil\n\nimport pkg\n\n\
+                 print(importlib.import_module('pkg._by_runtime').__name__)\n\
+                 print(sorted(module.name for module in pkgutil.iter_modules(pkg.__path__)))\n",
+            ),
+        ],
+    );
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "pkg._by_runtime\n['_by_runtime', 'a']\n",
+        "{stderr}"
+    );
+}
+
+/// a `.py` added while the program runs is a module of it where `by` answers the build would lay
+/// it out, and none where the build leaves it out
+#[test]
+fn run_in_place_imports_a_py_added_since_it_started_where_the_build_lays_it_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                 [tool.basedpython.build]\nexclude = [\"skipped.py\"]\n",
+            ),
+            (
+                "main.by",
+                "import importlib\nimport importlib.util\nimport pathlib\n\n\
+                 pathlib.Path('late.py').write_text('L = 1\\n')\n\
+                 pathlib.Path('skipped.py').write_text('S = 1\\n')\n\
+                 importlib.invalidate_caches()\n\
+                 print(importlib.import_module('late').L, importlib.util.find_spec('skipped') is None)\n",
+            ),
+        ],
+    );
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1 True\n",
         "{stderr}"
     );
 }
@@ -4013,13 +4270,13 @@ fn run_in_place_runs_a_project_with_no_basedpython_source() {
 }
 
 /// a python a program with no `.by` source starts is served as one of any other program is: it
-/// imports the project's modules wherever it runs, and a `.by` module added while the program runs,
-/// which python alone could not import, is transpiled for it and for the program alike
+/// imports the project's modules from the tree where it starts in the project's directory, and a
+/// `.by` module added while the program runs, which python alone could not import, is transpiled
+/// for it and for the program alike
 #[test]
 fn run_in_place_serves_the_children_of_a_project_with_no_basedpython_source() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = tempfile::tempdir().expect("tempdir");
-    let elsewhere = tempfile::tempdir().expect("tempdir");
     project_with_no_basedpython_source(dir.path());
     fs::write(
         dir.path().join("main.py"),
@@ -4034,13 +4291,12 @@ fn run_in_place_serves_the_children_of_a_project_with_no_basedpython_source() {
          import pkg.late\n\
          print(pkg.late.name(None))\n\
          code = 'import pkg.greet, pkg.late; print(pkg.greet.hello(), pkg.late.name(None))'\n\
-         child = subprocess.run([sys.executable, '-c', code], cwd=sys.argv[1], capture_output=True, text=True)\n\
+         child = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)\n\
          print(child.returncode, child.stdout.strip(), child.stderr.strip())\n",
     )
     .unwrap();
 
-    let elsewhere = elsewhere.path().display().to_string();
-    let output = run_in_place(dir.path(), cache.path(), &["main.py", &elsewhere]);
+    let output = run_in_place(dir.path(), cache.path(), &["main.py"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
@@ -6020,15 +6276,14 @@ fn run_in_place_child_process_imports_a_by_module() {
     );
 }
 
-/// a python the program starts has the project's module roots where the checker reads them, ahead
-/// of the standard library: it imports the project's modules from any directory, one named as a
-/// module of the standard library's among them, and no `sitecustomize` of the project's runs, as
-/// none runs in the program
+/// a python the program starts in the project's directory has the tree there, as one the built
+/// program starts in its tree does, ahead of the standard library: it imports the project's
+/// modules, one named as a module of the standard library's among them, and no `sitecustomize` of
+/// the project's runs, as none runs in the program
 #[test]
-fn run_in_place_a_child_has_the_module_roots_ahead_of_the_standard_library() {
+fn run_in_place_a_child_started_in_the_project_has_the_tree_ahead_of_the_standard_library() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = tempfile::tempdir().expect("tempdir");
-    let elsewhere = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("helper.by"), "NAME: str = \"helper\"\n").unwrap();
     fs::write(dir.path().join("shlex.py"), "SHADOW = True\n").unwrap();
     fs::write(dir.path().join("colorsys.by"), "SHADOW: bool = True\n").unwrap();
@@ -6046,14 +6301,13 @@ fn run_in_place_a_child_has_the_module_roots_ahead_of_the_standard_library() {
          import shlex\n\
          \n\
          code = \"import colorsys, helper, shlex; print(helper.NAME, hasattr(shlex, 'SHADOW'), hasattr(colorsys, 'SHADOW'))\"\n\
-         result = subprocess.run([sys.executable, \"-c\", code], cwd=sys.argv[1], capture_output=True, text=True)\n\
+         result = subprocess.run([sys.executable, \"-c\", code], capture_output=True, text=True)\n\
          print(hasattr(shlex, \"SHADOW\"), colorsys.SHADOW, result.stdout.strip(), result.stderr.strip())\n",
     )
     .unwrap();
 
     let output = in_place(dir.path(), cache.path())
         .arg("main")
-        .arg(elsewhere.path())
         .output()
         .expect("failed to spawn by");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -6062,14 +6316,14 @@ fn run_in_place_a_child_has_the_module_roots_ahead_of_the_standard_library() {
     assert_eq!(stdout, "True True helper True True \n", "{stderr}");
 }
 
-/// the program and every python it starts read the project's directories where the checker reads
-/// them, each ahead of the standard library: its extra paths ahead of the `PYTHONPATH`'s entries,
+/// the program and every python it starts in the project's directory read the project's
+/// directories ahead of the standard library, as the built program and one it starts in its tree
+/// do: its extra paths, which the build lays out in the tree, ahead of the `PYTHONPATH`'s entries,
 /// and its module roots
 #[test]
 fn run_in_place_reads_extra_paths_python_path_and_module_roots_ahead_of_the_standard_library() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = tempfile::tempdir().expect("tempdir");
-    let elsewhere = tempfile::tempdir().expect("tempdir");
     let python_path = tempfile::tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
@@ -6097,7 +6351,7 @@ fn run_in_place_reads_extra_paths_python_path_and_module_roots_ahead_of_the_stan
          import sys\n\
          \n\
          code = \"import colorsys, quopri, sched; print(colorsys.WHO, quopri.WHO, sched.WHO)\"\n\
-         child = subprocess.run([sys.executable, \"-c\", code], cwd=sys.argv[1], capture_output=True, text=True)\n\
+         child = subprocess.run([sys.executable, \"-c\", code], capture_output=True, text=True)\n\
          print(colorsys.WHO, quopri.WHO, sched.WHO, child.stdout.strip(), child.stderr.strip())\n",
     )
     .unwrap();
@@ -6105,7 +6359,6 @@ fn run_in_place_reads_extra_paths_python_path_and_module_roots_ahead_of_the_stan
     let output = in_place(dir.path(), cache.path())
         .env("PYTHONPATH", python_path.path())
         .arg("main")
-        .arg(elsewhere.path())
         .output()
         .expect("failed to spawn by");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -6173,11 +6426,11 @@ fn run_in_place_refuses_a_module_python_path_and_a_module_root_both_provide() {
 }
 
 /// a module root an editable install's `.pth` file puts among the environment's installed
-/// packages is moved ahead of them, where the checker reads it: a python the program starts imports
-/// the project's module, not one of that name the environment installed
+/// packages stays where python puts it: a python the program starts outside the project imports
+/// one of that name the environment installed ahead of it, as one the built program starts does
 #[cfg(unix)]
 #[test]
-fn run_in_place_moves_a_module_root_an_editable_install_puts_among_the_installed_packages() {
+fn run_in_place_leaves_a_module_root_an_editable_install_puts_among_the_installed_packages() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     let elsewhere = tempfile::tempdir().expect("tempdir");
@@ -6229,7 +6482,7 @@ fn run_in_place_moves_a_module_root_an_editable_install_puts_among_the_installed
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(stdout, "project project \n", "{stderr}");
+    assert_eq!(stdout, "project installed \n", "{stderr}");
 }
 
 /// a python the program starts takes its hold on the run directory through a lock file it can only
@@ -6262,37 +6515,36 @@ fn run_in_place_a_child_holds_its_run_directory_through_a_lock_file_it_can_only_
     assert_eq!(stdout, "helper \n", "{stderr}");
 }
 
-/// a file run by its path imports a module of a module root other than its own directory, as the
-/// checker reads the import, and as the pythons it starts do
+/// a file run by its path imports from the directory of the tree its own directory is laid out in,
+/// as python imports from the directory of the script it runs in the built program: one that holds
+/// the files of that place below every module root, and nothing above it
 #[test]
-fn run_in_place_a_script_imports_from_every_module_root() {
+fn run_in_place_a_script_imports_from_the_directory_of_the_tree_it_is_laid_out_in() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = tempfile::tempdir().expect("tempdir");
-    fs::write(
-        dir.path().join("pyproject.toml"),
-        "[project]\nname = \"site\"\nversion = \"0\"\n",
-    )
-    .unwrap();
-    fs::create_dir_all(dir.path().join("src/app")).unwrap();
-    fs::write(dir.path().join("src/app/__init__.by"), "X: int = 1\n").unwrap();
-    fs::create_dir_all(dir.path().join("scripts")).unwrap();
-    fs::write(
-        dir.path().join("scripts/tool.by"),
-        "import subprocess\n\
-         import sys\n\
-         \n\
-         import app\n\
-         \n\
-         child = subprocess.run([sys.executable, \"-c\", \"import app; print(app.X)\"], capture_output=True, text=True)\n\
-         print(app.X, child.stdout.strip(), child.stderr.strip())\n",
-    )
-    .unwrap();
+    write_project(
+        dir.path(),
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"site\"\nversion = \"0\"\n\
+                 [tool.ty.environment]\nroot = [\"src\", \"lib\", \".\"]\n",
+            ),
+            ("src/app/__init__.by", ""),
+            ("lib/app/helper.by", "X: int = 1\n"),
+            (
+                "src/app/tool.by",
+                "import importlib\nimport importlib.util\n\n\
+                 print(importlib.import_module('helper').X, importlib.util.find_spec('app'))\n",
+            ),
+        ],
+    );
 
-    let output = run_in_place(dir.path(), cache.path(), &["scripts/tool.by"]);
+    let output = run_in_place(dir.path(), cache.path(), &["src/app/tool.by"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(stdout, "1 1 \n", "{stderr}");
+    assert_eq!(stdout, "1 None\n", "{stderr}");
 }
 
 /// the spec of a `.by` module pickles in the program and unpickles in a python it starts, as a
@@ -6440,8 +6692,8 @@ fn run_in_place_pkgutil_lists_the_by_modules_of_a_directory() {
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         stdout,
-        "[('directory', True), ('hello', False), ('plain', False), ('with_init', True)]\n\
-         hello world\n",
+        "[('_by_runtime', False), ('directory', True), ('hello', False), ('plain', False), \
+         ('with_init', True)]\nhello world\n",
         "{stderr}"
     );
 }
@@ -6684,9 +6936,10 @@ fn run_in_place_refuses_a_by_added_beside_a_py_of_one_module() {
     assert_eq!(stdout, "py py True\n", "{stderr}");
 }
 
-/// a module whose source does not parse raises its `SyntaxError` as python raises one, however the
-/// program meets it: imported by a computed name, which the checker does not see, or reloaded once
-/// saved with an error, at the `.by` line of it
+/// a module whose source does not parse raises its `SyntaxError` as python raises one, at the `.by`
+/// line of it, reloaded once saved with an error. one the build leaves out, which the checker reads
+/// without reporting what is wrong in it, is no module of the program however it is named, as it
+/// is none of the built program
 #[test]
 fn run_in_place_raises_a_syntax_error_from_a_module_found_not_to_parse_while_it_runs() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -6708,9 +6961,9 @@ fn run_in_place_raises_a_syntax_error_from_a_module_found_not_to_parse_while_it_
          \n\
          for name in ['ext.' + 'broken']:\n    \
              try:\n        \
-                 importlib.import_module(name)\n    \
-             except SyntaxError as error:\n        \
-                 print(name, error.lineno, error.msg)\n\
+                 _ = importlib.import_module(name)\n    \
+             except ModuleNotFoundError as error:\n        \
+                 print(name, type(error).__name__)\n\
          with open(mod.__file__ ?? '', 'w') as saved:\n    \
              saved.write('V = (2\\n')\n\
          try:\n    \
@@ -6725,7 +6978,7 @@ fn run_in_place_raises_a_syntax_error_from_a_module_found_not_to_parse_while_it_
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "ext.broken 1 Expected a parameter or the end of the parameter list\n\
+        "ext.broken ModuleNotFoundError\n\
          mod 2 unexpected EOF while parsing\n",
         "{stderr}"
     );
@@ -8149,38 +8402,41 @@ fn run_in_place_leaves_the_standard_library_s_modules_to_the_program() {
     );
 }
 
-/// under `PYTHONSAFEPATH`, which keeps python from putting the directory of the script it runs at
-/// the head of `sys.path`, a program runs in place as it does without it, and a python it starts
-/// imports the project's modules where the checker reads them, as one started with `-P` does
+/// under `PYTHONSAFEPATH`, which keeps python from putting the directory of what it runs at the
+/// head of `sys.path`, a module run in place is not found, as `python -m` finds none in the built
+/// program's tree, and a file run by its path imports nothing of its directory
 #[test]
 fn run_in_place_runs_a_program_under_pythonsafepath() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
-    fs::write(dir.path().join("calendar.by"), "WHO: str = \"project\"\n").unwrap();
-    fs::write(
-        dir.path().join("main.by"),
-        "import calendar\n\
-         import subprocess\n\
-         import sys\n\
-         \n\
-         print(calendar.WHO)\n\
-         code = 'import calendar; print(calendar.WHO)'\n\
-         for flags in ([], ['-P']):\n    \
-             child = subprocess.run([sys.executable, *flags, '-c', code], capture_output=True, text=True)\n    \
-             print(child.stdout.strip(), child.stderr.strip())\n",
-    )
-    .unwrap();
-
-    let output = in_place(dir.path(), cache.path())
+    write_project(
+        dir.path(),
+        &[
+            ("helper.by", "X: int = 1\n"),
+            (
+                "main.by",
+                "import importlib.util\n\nprint(importlib.util.find_spec('helper') is None)\n",
+            ),
+        ],
+    );
+    let module = in_place(dir.path(), cache.path())
         .env("PYTHONSAFEPATH", "1")
         .arg("main")
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "by run failed:\n{stderr}");
+    let stderr = String::from_utf8_lossy(&module.stderr);
+    assert!(!module.status.success(), "the module was found:\n{stderr}");
+    assert!(stderr.contains("No module named 'main'"), "{stderr}");
+    let script = in_place(dir.path(), cache.path())
+        .env("PYTHONSAFEPATH", "1")
+        .arg("main.by")
+        .output()
+        .expect("failed to spawn by");
+    let stderr = String::from_utf8_lossy(&script.stderr);
+    assert!(script.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "project\nproject \nproject \n",
+        String::from_utf8_lossy(&script.stdout),
+        "True\n",
         "{stderr}"
     );
 }

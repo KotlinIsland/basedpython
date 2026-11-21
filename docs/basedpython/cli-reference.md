@@ -137,21 +137,21 @@ below another, is one the built program cannot import: the checker reports the i
 as `shadowed-first-party-module`, and `by run` refuses it as `by build` does, whether
 or not that rule is enabled
 
-a module name runs as `python -m` runs one, but with the project's directories on
-`sys.path` in place of the working directory, and a path runs the file as a script,
-with its own directory at the head of `sys.path`, followed by the directory at the same
-place below every other module root, so a script at the root of a src-layout project
-imports `src/pkg` as `pkg`, as the checker reads it. the project's directories are on
-`sys.path` where the checker reads them: its `environment.extra-paths` ahead of the
-`PYTHONPATH`'s entries, and its module roots after them — a module a `PYTHONPATH` entry
-and a module root both provide is refused, as a build, which lays the module roots out
-ahead of the `PYTHONPATH`, refuses it — all ahead of the standard library and the
-environment's installed packages, so a script in any directory imports
-a module of every module root as the checker reads its imports, one named as a module
-of the standard library's among them, and a module root an editable install's `.pth`
-file puts among the installed packages is moved there. the installed packages of a
-virtual environment kept in the project stay where python puts them, after the
-standard library, where the checker reads them. by's own import support imports none of
+the program imports the project's modules from the tree `by build` would lay the
+project out in, and nothing else of the project, as the built program does: python
+finds a module of the project only in a directory of that tree, which holds the files
+the build lays out there from every module root, the project's own files where they are
+in the project. a module name runs as `python -m` runs one in the tree, with the top of
+the tree at the head of `sys.path`, named by the first module root, `src` of a
+src-layout project, and a path runs the file as a script, with its own directory at the
+head of `sys.path`, which holds what the directory of the tree it is laid out in holds:
+the files of that place below every module root, and nothing above it. a module of a
+module root below another is a module of its own root alone, however the program
+computes its name, a package two module roots each hold a directory of holds the modules
+of both, and a module the build leaves out is none. a project's module named as one of
+the standard library's is the project's, as in the built program, where the tree is
+ahead of the standard library, and the installed packages, a virtual environment's kept
+in the project among them, are where python puts them. by's own import support imports none of
 the standard library's modules into the program but `warnings`, through which python
 reports what compiling a module warns of, which a project module of its name loses to,
 as it does when python is given `-W`, `PYTHONWARNINGS` or `-X dev`.
@@ -189,10 +189,14 @@ import support through its environment: `by run` puts a directory of its cache a
 head of the program's `PYTHONPATH`, and python's `site` imports the `sitecustomize`
 there as the child starts, which runs the environment's own `sitecustomize` after it,
 and never one of the project's, as none runs in the program. the child's `sys.path` is
-python's for how it was started, with the project's extra paths and module roots where
-the program has them, where the checker reads them: ahead of the standard library, so a
-child imports a module of the project from any directory, one named as a module of the
-standard library's among them. so each process imports a module as the checker reads it, and a
+python's for how it was started, and holds the tree where python puts the directory a
+child of the built program would find the tree in: a child started in the project root,
+as the program runs there, with `-c` or `-m`, has the top of the tree at the head of its
+`sys.path`, one started in a directory of the project has the directory of the tree it is
+laid out in there, one that runs a file of the project by its path has the directory of
+the tree that file's directory is laid out in, and one started elsewhere, or with `-P`
+or `PYTHONSAFEPATH`, has nothing of the tree, as no directory of it is on its `sys.path`.
+so each process imports a module as the built program would, and a
 `.by` run as a script by its path, as spawn runs the
 program's `__main__` again, runs its transpile at its lines rather than being read as
 python. python runs it as it runs a zip file by its path: the file is the entry at the
@@ -200,8 +204,10 @@ head of `sys.path`, imports are looked for in its directory, and its `__main__` 
 `__spec__`, named `__main__`. a child
 that leaves the environment out gets what python gives it of it: one started with
 `-E`, `-I` or `-S`, or with an environment that has no `PYTHONPATH`, runs no
-`sitecustomize` of the run's, and imports none of the project's modules but those
-python finds itself. a child started with a python older than the one the program was
+`sitecustomize` of the run's and gets no import support: python imports a `.py` module
+of a project directory on its `sys.path`, the directory it starts in or the one of the
+script it runs, from where it is, and no `.by` module at all, as it finds no python of
+one there. a child started with a python older than the one the program was
 transpiled for gets nothing either, since it cannot run the transpiles
 
 `pkgutil.iter_modules` lists a directory's `.by` modules and packages with its python
