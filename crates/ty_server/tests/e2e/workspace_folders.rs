@@ -4,10 +4,10 @@ use anyhow::{Context, Result};
 use insta::assert_snapshot;
 use lsp_types::{
     Contents, DidCloseTextDocumentNotification, DidCloseTextDocumentParams,
-    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticRequest,
+    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticRequest, HoverRequest,
     PartialResultParams, Position, RegistrationRequest, TextDocumentContentChangeEvent,
-    TextDocumentIdentifier, UnregistrationRequest, Uri, WorkDoneProgressParams,
-    WorkspaceDiagnosticReport,
+    TextDocumentContentChangeWholeDocument, TextDocumentIdentifier, UnregistrationRequest, Uri,
+    WorkDoneProgressParams, WorkspaceDiagnosticReport,
 };
 use ruff_db::system::{SystemPath, SystemVirtualPath};
 use ruff_python_trivia::textwrap::dedent;
@@ -18,6 +18,7 @@ use crate::diagnostic_snapshots::{
     condensed_document_diagnostic_snapshot, condensed_workspace_diagnostic_snapshot,
 };
 use crate::program_model::TestItems;
+use crate::text_hash;
 use crate::{
     TestServer, TestServerBuilder,
     pull_diagnostics::{
@@ -1241,6 +1242,50 @@ fn removing_the_last_folder_returns_to_the_working_directory() -> Result<()> {
     	3:0..3:7[ERROR]: Name `missing` used when not defined
     untitled: 0:0..0:7[ERROR]: Name `missing` used when not defined
     "#);
+
+    Ok(())
+}
+
+/// the project of the last folder the client removes is kept until the working directory that
+/// replaces it is configured: a request held for a text the client has not sent yet is taken up
+/// again when the folder is removed, and is answered rather than finding no project at all
+#[test]
+fn removing_the_last_folder_with_a_request_held() -> Result<()> {
+    let project = SystemPath::new("project");
+    let main = SystemPath::new("project/main.py");
+    let mut server = TestServerBuilder::new()?
+        .with_current_directory(SystemPath::new("editor"))?
+        .with_file(main, "x = 1\n")?
+        .with_workspace(project, None)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    server.open_text_document(main, "x = 1\n", 1);
+
+    let edited = "x = 2\n";
+    let hover = server.send_request_named(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": server.file_uri(main) },
+            "position": { "line": 0, "character": 0 },
+            "textHash": text_hash(edited),
+        }),
+    );
+    server.change_workspace_folders([], [project]);
+    server = server.wait_until_workspaces_are_initialized();
+    server.change_text_document(
+        main,
+        vec![
+            TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
+                TextDocumentContentChangeWholeDocument {
+                    text: edited.to_owned(),
+                },
+            ),
+        ],
+        2,
+    );
+
+    let hover = server.await_response::<HoverRequest>(&hover);
+    assert!(hover.is_some(), "the held hover was answered with nothing");
 
     Ok(())
 }
