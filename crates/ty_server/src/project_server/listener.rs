@@ -74,7 +74,10 @@ pub(crate) struct Incoming {
 /// is blocked in `accept`, and there is nothing worth waking it for.
 #[derive(Debug)]
 pub(crate) struct Listener {
-    _registration: Registration,
+    registration: Registration,
+
+    /// what the registration last published
+    record: Record,
 }
 
 impl Listener {
@@ -103,16 +106,14 @@ impl Listener {
         let token = super::token()?;
 
         let build = Build::current(version);
-        let registration = discovery::publish(
-            directory,
-            &Record {
-                protocol: PROTOCOL,
-                build: build.clone(),
-                port,
-                token: token.clone(),
-                roots,
-            },
-        )?;
+        let record = Record {
+            protocol: PROTOCOL,
+            build: build.clone(),
+            port,
+            token: token.clone(),
+            roots,
+        };
+        let registration = discovery::publish(directory, &record)?;
 
         std::thread::Builder::new()
             .name("ty:project-server".to_owned())
@@ -121,8 +122,32 @@ impl Listener {
         tracing::info!("Accepting command-line requests on 127.0.0.1:{port}");
 
         Ok(Some(Self {
-            _registration: registration,
+            registration,
+            record,
         }))
+    }
+
+    /// publishes `roots` as the workspace roots this server holds, if they are not the ones it
+    /// published last
+    ///
+    /// a workspace folder the client adds after initialization is a project this server answers
+    /// for like any other, and a command line in it only finds the server through the record
+    pub(crate) fn publish_roots<'a>(
+        &mut self,
+        roots: impl Iterator<Item = &'a SystemPath> + Clone,
+    ) {
+        if roots
+            .clone()
+            .eq(self.record.roots.iter().map(SystemPathBuf::as_path))
+        {
+            return;
+        }
+        self.record.roots = roots.map(SystemPath::to_path_buf).collect();
+        if let Err(error) = self.registration.update(&self.record) {
+            tracing::warn!(
+                "Failed to publish the workspace roots for command-line requests: {error}"
+            );
+        }
     }
 }
 

@@ -26,7 +26,8 @@ pub struct Record {
     pub port: u16,
     pub token: String,
 
-    /// The workspace roots this server was started for.
+    /// The workspace roots this server holds, rewritten as the client adds and removes
+    /// workspace folders.
     ///
     /// A caller keeps a record whose roots contain the project it resolved. That is a
     /// filter, not a promise — whether a database is actually rooted at that project is
@@ -72,13 +73,27 @@ pub(crate) fn publish(directory: &SystemPath, record: &Record) -> std::io::Resul
     let directory = directory.as_std_path();
     std::fs::create_dir_all(directory)?;
 
-    let path = directory.join(format!("{}.json", std::process::id()));
-    let mut file = std::fs::File::create(&path)?;
-    restrict_to_owner(&file)?;
-    file.write_all(&serde_json::to_vec(record)?)?;
-    file.flush()?;
+    let registration = Registration {
+        path: directory.join(format!("{}.json", std::process::id())),
+    };
+    registration.update(record)?;
+    Ok(registration)
+}
 
-    Ok(Registration { path })
+impl Registration {
+    /// writes `record` over the one published here
+    ///
+    /// into a file beside it first, which [`candidates`] never reads, and renamed into place: a
+    /// caller reading the record as it is rewritten would otherwise find it part written, and pass
+    /// over a live server
+    pub(crate) fn update(&self, record: &Record) -> std::io::Result<()> {
+        let staging = self.path.with_extension("json.partial");
+        let mut file = std::fs::File::create(&staging)?;
+        restrict_to_owner(&file)?;
+        file.write_all(&serde_json::to_vec(record)?)?;
+        file.flush()?;
+        std::fs::rename(&staging, &self.path)
+    }
 }
 
 /// The token is the whole of the access control, so nobody else may read the file.

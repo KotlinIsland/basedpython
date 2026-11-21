@@ -242,6 +242,10 @@ impl Server {
             self.connection.sender.clone(),
         ));
 
+        if let Some(listener) = &mut self.project_server_listener {
+            listener.publish_roots(self.session.workspaces().roots());
+        }
+
         // Handle worker actions before dispatching more deferred requests, so the responses to
         // the requests already dispatched are not held behind a burst that is still replaying.
         if let Ok(event) = self.main_loop_receiver.try_recv() {

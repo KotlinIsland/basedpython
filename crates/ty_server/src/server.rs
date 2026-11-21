@@ -47,9 +47,9 @@ pub struct Server {
 
     /// The side channel `by` command lines reach this session on.
     ///
-    /// `None` when it is switched off or failed to start. Held rather than used: dropping
-    /// it takes the server's discovery record off disk.
-    _project_server_listener: Option<ProjectServerListener>,
+    /// `None` when it is switched off or failed to start. Dropping it takes the server's
+    /// discovery record off disk.
+    project_server_listener: Option<ProjectServerListener>,
 }
 
 impl Server {
@@ -182,8 +182,8 @@ impl Server {
             worker_threads,
             main_loop_receiver,
             main_loop_sender,
-            _project_server_listener: project_server_listener,
             session,
+            project_server_listener,
         })
     }
 

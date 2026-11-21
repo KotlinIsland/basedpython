@@ -2325,7 +2325,7 @@ impl Workspaces {
     }
 
     /// the root of every registered workspace
-    pub(crate) fn roots(&self) -> impl Iterator<Item = &SystemPath> {
+    pub(crate) fn roots(&self) -> impl Iterator<Item = &SystemPath> + Clone {
         self.workspaces.keys().map(SystemPathBuf::as_path)
     }
 

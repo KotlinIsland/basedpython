@@ -604,6 +604,43 @@ fn refuses_while_checking_only_open_files() -> Result<()> {
     Ok(())
 }
 
+/// a workspace folder the client adds after initialization is held like one given at it: a
+/// command line in it finds the server and is answered, and the working directory the server
+/// started in without folders is no longer published as held
+#[test]
+fn answers_for_a_folder_added_after_initialization() -> Result<()> {
+    let directory = TempDir::new()?;
+    let src = SystemPath::new("src");
+    let mut server = TestServerBuilder::new()?
+        .with_project_server(published(&directory))
+        .with_initialization_options(
+            &ClientOptions::default().with_diagnostic_mode(DiagnosticMode::Workspace),
+        )
+        .with_current_directory(SystemPath::new("editor"))?
+        .with_file(SystemPath::new("src/main.py"), MAIN)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.add_workspace_folder(src, None)?;
+    server.change_workspace_folders([src], []);
+    server = server.wait_until_workspaces_are_initialized();
+    // a round trip, so that the main loop has taken in the configuration before the record is read
+    server.workspace_diagnostic_request(None, None);
+
+    assert!(
+        discovery::candidates(published(&directory), &server.file_path("editor")).is_empty(),
+        "the working directory is still published as held"
+    );
+    let db = cold(&server.file_path(src))?;
+    let response = check(&directory, &db)?;
+    assert!(
+        matches!(response, Some(Response::Check(_))),
+        "expected an answer, got {response:?}"
+    );
+
+    Ok(())
+}
+
 /// A server holds a database per workspace, and is asked about a project rather than about a
 /// workspace. One it does not hold, it does not answer for.
 #[test]
