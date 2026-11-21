@@ -249,11 +249,14 @@ def _by_protocol_own_attrs(klass):
 
 class _ByTypedDictMeta(type):
     def __new__(cls, name, bases, namespace, closed=None, **options):
+        # `_ByTypedDict` itself is made as the runtime is imported, before the program's modules
+        # run, which have to be the first to import a module of the standard library's the
+        # project has one of its own of
+        if not bases:
+            return super().__new__(cls, name, bases, namespace)
         import types
         import typing
 
-        if not bases:
-            return super().__new__(cls, name, bases, namespace)
         extra = {"__extra_items__": options.pop("extra_items")} if "extra_items" in options else {}
         made = types.new_class(
             name,
@@ -1095,10 +1098,9 @@ def _by_registry():
     # imported inside the function so the lazy-import pass has no statement to
     # rewrite
     import sys
-    import types
     module = sys.modules.get("_by_conformance_registry")
     if module is None:
-        module = types.ModuleType("_by_conformance_registry")
+        module = type(sys)("_by_conformance_registry")
         module.table = {}
         sys.modules["_by_conformance_registry"] = module
     return module.table
@@ -1580,22 +1582,20 @@ def _by_variance_registry():
     # one per process, as the conformance registry is and for the same reason. weak, since a
     # class written in a function is a new class on each call
     import sys
-    import types
-    import weakref
     module = sys.modules.get("_by_variance_registry")
     if module is None:
-        module = types.ModuleType("_by_variance_registry")
+        import weakref
+
+        module = type(sys)("_by_variance_registry")
         module.table = weakref.WeakKeyDictionary()
         sys.modules["_by_variance_registry"] = module
     return module.table
-
-_by_variances = _by_variance_registry()
 
 def _by_variance(*codes):
     # one code per type parameter: 0 invariant, 1 covariant, 2 contravariant, 3 bivariant
     def told(cls):
         try:
-            _by_variances[cls] = codes
+            _by_variance_registry()[cls] = codes
         except Exception:
             # a decorator beneath this one may have replaced the class with what no weak
             # reference can hold, or its metaclass may refuse to hash it, and neither is for a
@@ -1625,11 +1625,10 @@ def _by_told_registry():
     # one per process, as the conformance registry is and for the same reason. a row is pending
     # until the class it describes can be looked up, which a module imported lazily can't be yet
     import sys
-    import types
     import _thread
     module = sys.modules.get("_by_told_registry")
     if module is None:
-        module = types.ModuleType("_by_told_registry")
+        module = type(sys)("_by_told_registry")
         module.pending = {}
         module.rows = {}
         module.constructors = {}
@@ -1796,7 +1795,7 @@ def _by_told_variance(origin, count):
     # which for a class no transpiled module wrote is `TypeVar(covariant=True)` read back, and
     # for a pep 695 parameter of one, whose variance only a checker can infer, is invariant
     try:
-        codes = _by_variances.get(origin)
+        codes = _by_variance_registry().get(origin)
     except Exception:
         codes = None
     if codes is None:
@@ -1830,9 +1829,6 @@ class _ByProjection(type):
         return cls.__by_projected__(*args, **kwargs)
 
 
-__import__("copyreg").pickle(
-    _ByProjection, lambda projection: (_by_project, (projection.__by_variance__, projection.__by_projected__))
-)
 
 
 def _by_project(variance, inner):
@@ -1846,6 +1842,16 @@ def _by_project(variance, inner):
         key = (variance, _by_type_normal(inner), getattr(inner, "__by_module__", None))
         projection = _ByProjection.types.get(key)
     if projection is None:
+        # how a projection pickles, told `copyreg` as one is made rather than as the runtime is
+        # imported: the program's modules are the first to import a module of the standard
+        # library's, which the project can have one of its own of
+        __import__("copyreg").pickle(
+            _ByProjection,
+            lambda projection: (
+                _by_project,
+                (projection.__by_variance__, projection.__by_projected__),
+            ),
+        )
         written = inner.__qualname__ if isinstance(inner, type) else repr(inner)
         keyword = {1: "out", 2: "in"}[variance]
         projection = _ByProjection(
@@ -2609,8 +2615,6 @@ def _by_protocol_class_is(klass, members, has):
 # --- template literal types ------------------------------------------------
 
 
-import re as _by_re
-
 # matches a value against a template literal type — a pattern such as
 # `f"a{int}b"`, whose type is the set of strings it can produce
 #
@@ -2619,7 +2623,9 @@ import re as _by_re
 # accepts exactly the strings the type contains. a non-`str` value is not one
 # of them
 def _by_pattern_is(value, pattern):
-    return isinstance(value, str) and _by_re.fullmatch(pattern, value) is not None
+    import re
+
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
 
 # --- deep soundness checks -------------------------------------------------
@@ -2929,11 +2935,13 @@ def _by_reduce_specialized(self, protocol):
 # to other modules: `from app.svc import fetch`, `app.svc.fetch`, `dir(app.svc)`
 
 
-import builtins as _by_builtins, importlib as _by_il, importlib.util as _by_iu, sys as _by_sys
+import builtins as _by_builtins, sys as _by_sys
 import _thread as _by_thread
 # a relative import names its module against the package doing the importing,
 # which only that module knows, so it hands `__package__` in
 def _lazy_module(name, package=None):
+    import importlib as _by_il, importlib.util as _by_iu
+
     if package is not None:
         name = _by_iu.resolve_name(name, package)
     mod = _by_sys.modules.get(name)
@@ -3018,6 +3026,8 @@ class _LazyFrom:
 
 # what `from mod import attr` binds, read as python's import machinery reads it
 def _lazy_from_value(mod, attr):
+    import importlib as _by_il, importlib.util as _by_iu
+
     # the module is needed now, so it is imported as an ordinary import would, and
     # whatever its body raises is the import's error, an `AttributeError` included
     m = _by_sys.modules.get(mod)
@@ -3077,6 +3087,8 @@ def _lazy_from_value(mod, attr):
 # a value the name already holds is from before the statement ran — a reload runs
 # the module again over the namespace it had — and the statement replaces it
 def _lazy_from(lazy, mod, names, package=None):
+    import importlib as _by_il, importlib.util as _by_iu
+
     if mod.startswith("."):
         if not package:
             raise ImportError("attempted relative import with no known parent package")
@@ -3113,11 +3125,8 @@ class _ByIntersection:
 
 def _by_character_class():
     import sys
-    import types
 
-    registry = sys.modules.setdefault(
-        "_by_character_registry", types.ModuleType("_by_character_registry")
-    )
+    registry = sys.modules.setdefault("_by_character_registry", type(sys)("_by_character_registry"))
     if not hasattr(registry, "Character"):
         class Character(str):
             __slots__ = ()
