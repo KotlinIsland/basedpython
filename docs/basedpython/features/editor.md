@@ -123,6 +123,7 @@ class MyEnum(Enum):
     VALUE = auto()
 ```
 
+a `protocol` is left with the caret in its body, where its members are written.
 the imports are placed as any other import is: a file that imports `enum` writes
 `enum.Enum` and imports nothing, one that imports `Enum` from it gets `auto` added
 to that import
@@ -161,6 +162,24 @@ the name of a `def` written in a class body completes the same way, as the rest
 of the declaration: `def gre` offers `greet(self, name: str) -> str:`. in a `.by`
 file, taking it also writes the modifiers the override needs before the `def` —
 `override`, and `class`, `static` or `async` where the method is one
+
+### special methods
+
+in a class body, once a name is begun, the special methods the class does not
+have yet — from itself or anything it inherits, `object` included — are offered
+as the whole declaration, with the body selected to type over: `__ex` offers
+
+```by
+    def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> None:
+        ...
+```
+
+with `TracebackType` imported. a type the class decides, what `__iter__` yields
+or `__getitem__` takes, is a tab stop of its own. the context manager,
+container, iteration, conversion, comparison, arithmetic and descriptor methods
+are offered, and an async one is written `async def`. at the name of a `def`
+they complete the rest of the declaration. in python, `Self` and `Iterator` are
+imported too: basedpython has them without an import
 
 ### types
 

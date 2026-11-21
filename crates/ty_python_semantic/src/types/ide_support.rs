@@ -3982,6 +3982,34 @@ pub fn overridable_members<'db>(
     members
 }
 
+/// whether `class` or a class in its MRO, `object` included, binds `name`: a member an instance
+/// of it has without the class declaring one
+///
+/// what an editor asks before offering to declare a special method the class does not have yet,
+/// such as `__exit__`: one the class already has, through a superclass, is an override instead
+pub fn class_binds_member<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Type<'db>,
+    name: &str,
+) -> bool {
+    let Type::ClassLiteral(class) = class else {
+        return false;
+    };
+    let name = Name::new(name);
+    class
+        .default_specialization(db)
+        .iter_mro(db)
+        .filter_map(ClassBase::into_class)
+        .any(|class| {
+            !class
+                .own_class_member(db, env, None, &name)
+                .inner
+                .place
+                .is_undefined()
+        })
+}
+
 /// basedpython: the module `name` is taken from when, written bare in a type expression of
 /// `file`, it means what defines `ty`: a name the language makes available in a `.by` file
 /// without an import, as it does `typing`'s `Iterator`, so that writing `ty` there needs no import

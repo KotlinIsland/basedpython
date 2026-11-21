@@ -7,6 +7,7 @@ use compact_str::{CompactString, CompactStringExt};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::source::{SourceText, source_text};
 use ruff_diagnostics::Edit;
+use ruff_python_ast::PythonVersion;
 use ruff_python_ast::find_node::{CoveringNode, covering_node};
 use ruff_python_ast::name::{Name, UnqualifiedName};
 use ruff_python_ast::str::Quote;
@@ -17,6 +18,7 @@ use ruff_python_literal::escape::{Escape, UnicodeEscape};
 use ruff_python_literal::format::FormatSpec;
 use ruff_python_literal::mini_language::FormatSpecComponent;
 use ruff_python_literal::strftime;
+use ruff_python_stdlib::basedpython::implicit_typing_name;
 use ruff_python_stdlib::identifiers::{is_identifier_continuation, is_identifier_start};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashSet;
@@ -29,9 +31,9 @@ use ty_python_semantic::dependencies::{self, ImportStanding};
 use ty_python_semantic::importer::{ImportAction, ImportRequest, Importer, MembersInScope};
 use ty_python_semantic::types::format::{SpecLanguage, spec_language};
 use ty_python_semantic::types::ide_support::{
-    ValueUse, call_result_assignable_to, context_sensitive_members, declared_assignment_type,
-    expected_return_type, extension_members, is_awaitable, is_known_assignable_to,
-    overridable_members, takes_no_arguments, value_supports,
+    ValueUse, call_result_assignable_to, class_binds_member, context_sensitive_members,
+    declared_assignment_type, expected_return_type, extension_members, is_awaitable,
+    is_known_assignable_to, overridable_members, takes_no_arguments, value_supports,
 };
 use ty_python_semantic::types::{SpecialFormType, UnionType};
 use ty_python_semantic::{
@@ -146,6 +148,16 @@ pub fn completion<'db>(
                 capabilities,
                 &mut completions,
             );
+            add_dunder_completions(
+                &model,
+                &parsed,
+                class,
+                Some(def_keyword),
+                &context.cursor,
+                source_type,
+                capabilities,
+                &mut completions,
+            );
         }
         ContextKind::TypeParamModifiers(modifiers) => {
             for &modifier in modifiers {
@@ -248,6 +260,21 @@ pub fn completion<'db>(
                     capabilities,
                     &mut completions,
                 );
+                if context.cursor.is_at_statement_start()
+                    && context.cursor.is_in_class_body()
+                    && let Some(class) = context.cursor.enclosing_class_body()
+                {
+                    add_dunder_completions(
+                        &model,
+                        &parsed,
+                        class,
+                        None,
+                        &context.cursor,
+                        source_type,
+                        capabilities,
+                        &mut completions,
+                    );
+                }
                 add_main_completion(
                     &parsed,
                     &source,
@@ -3812,7 +3839,7 @@ const PYTHON_CLASS_SNIPPETS: &[PythonClassSnippet] = &[
         name: "protocol",
         detail: "Protocol class",
         imports: &[("typing", "Protocol")],
-        template: "class ${1:MyProtocol}({0}):\n{indent}def ${2:method}(self) -> ${3:None}: ...$0",
+        template: "class ${1:MyProtocol}({0}):\n{indent}$0",
     },
 ];
 
@@ -3826,24 +3853,275 @@ impl PythonClassSnippet {
             text = text.replace(&format!("{{{index}}}"), name);
         }
         if snippets {
-            return text;
+            text
+        } else {
+            snippet_as_plain_text(&text)
         }
-        let mut plain = String::with_capacity(text.len());
-        let mut rest = text.as_str();
-        while let Some(dollar) = rest.find('$') {
-            plain.push_str(&rest[..dollar]);
-            rest = &rest[dollar + 1..];
-            if let Some(placeholder) = rest.strip_prefix('{') {
-                let colon = placeholder.find(':').map_or(0, |colon| colon + 1);
-                let close = placeholder.find('}').unwrap_or(placeholder.len());
-                plain.push_str(&placeholder[colon.min(close)..close]);
-                rest = placeholder.get(close + 1..).unwrap_or("");
-            } else {
-                rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+}
+
+/// `snippet` as the plain text a client without snippets is given: each
+/// placeholder's default in its place, and nothing for a bare tab stop
+fn snippet_as_plain_text(snippet: &str) -> String {
+    let mut plain = String::with_capacity(snippet.len());
+    let mut rest = snippet;
+    while let Some(dollar) = rest.find('$') {
+        plain.push_str(&rest[..dollar]);
+        rest = &rest[dollar + 1..];
+        if let Some(placeholder) = rest.strip_prefix('{') {
+            let colon = placeholder.find(':').map_or(0, |colon| colon + 1);
+            let close = placeholder.find('}').unwrap_or(placeholder.len());
+            plain.push_str(&placeholder[colon.min(close)..close]);
+            rest = placeholder.get(close + 1..).unwrap_or("");
+        } else {
+            rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        }
+    }
+    plain.push_str(rest);
+    plain
+}
+
+/// the highest tab stop `snippet` has, `0` when it has none
+fn last_tab_stop(snippet: &str) -> usize {
+    snippet
+        .match_indices('$')
+        .filter_map(|(at, _)| {
+            let rest = snippet[at + 1..]
+                .strip_prefix('{')
+                .unwrap_or(&snippet[at + 1..]);
+            let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            rest[..digits].parse().ok()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// A special method a class declares to take part in one of python's
+/// protocols — `__exit__`, `__iter__`, `__add__` — offered whole to a class
+/// that does not have it yet.
+struct Dunder {
+    name: String,
+    /// what follows the name, the parameters and return type, in [snippet
+    /// syntax] with a tab stop for each type the class decides. each of
+    /// [`DUNDER_NAMES`] is written `{Name}`, and spelled as the file reaches it
+    ///
+    /// [snippet syntax]: https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#snippet_syntax
+    signature: String,
+    is_async: bool,
+}
+
+/// The names a [`Dunder`]'s signature may write.
+const DUNDER_NAMES: &[&str] = &["Self", "Iterator", "AsyncIterator", "TracebackType"];
+
+/// Where python imports one of [`DUNDER_NAMES`] from, for a file targeting
+/// `version`: `Self` is `typing`'s from 3.11, `typing_extensions`' before.
+fn dunder_name_module(name: &str, version: PythonVersion) -> &'static str {
+    match name {
+        "Self" if version >= PythonVersion::PY311 => "typing",
+        "Self" => "typing_extensions",
+        "TracebackType" => "types",
+        _ => "collections.abc",
+    }
+}
+
+/// The special methods worth declaring, with the signature each is declared
+/// with. a type the class decides — what it iterates, what it indexes with —
+/// is a tab stop. the methods every class has from `object` are not here:
+/// overriding one is an override, offered with the class's other overrides
+fn dunders() -> Vec<Dunder> {
+    const EXIT: &str = "(self, exc_type: type[BaseException] | None, \
+                        exc_value: BaseException | None, \
+                        traceback: {TracebackType} | None) -> None";
+    let mut dunders = Vec::new();
+    let mut add = |name: &str, signature: &str, is_async: bool| {
+        dunders.push(Dunder {
+            name: format!("__{name}__"),
+            signature: signature.to_string(),
+            is_async,
+        });
+    };
+    add("enter", "(self) -> {Self}", false);
+    add("exit", EXIT, false);
+    add("aenter", "(self) -> {Self}", true);
+    add("aexit", EXIT, true);
+    add("call", "(self) -> ${1:None}", false);
+    add("len", "(self) -> int", false);
+    add("iter", "(self) -> {Iterator}[${1:object}]", false);
+    add("next", "(self) -> ${1:object}", false);
+    add("reversed", "(self) -> {Iterator}[${1:object}]", false);
+    add("aiter", "(self) -> {AsyncIterator}[${1:object}]", false);
+    add("anext", "(self) -> ${1:object}", true);
+    add("contains", "(self, item: object) -> bool", false);
+    add("getitem", "(self, key: ${1:int}) -> ${2:object}", false);
+    add(
+        "setitem",
+        "(self, key: ${1:int}, value: ${2:object}) -> None",
+        false,
+    );
+    add("delitem", "(self, key: ${1:int}) -> None", false);
+    add("missing", "(self, key: ${1:object}) -> ${2:object}", false);
+    for (name, returns) in [
+        ("bool", "bool"),
+        ("int", "int"),
+        ("float", "float"),
+        ("complex", "complex"),
+        ("index", "int"),
+        ("bytes", "bytes"),
+        ("fspath", "str"),
+    ] {
+        add(name, &format!("(self) -> {returns}"), false);
+    }
+    for name in ["lt", "le", "gt", "ge"] {
+        add(name, "(self, other: {Self}) -> bool", false);
+    }
+    for name in ["neg", "pos", "abs", "invert"] {
+        add(name, "(self) -> {Self}", false);
+    }
+    for name in [
+        "add", "sub", "mul", "matmul", "truediv", "floordiv", "mod", "pow", "lshift", "rshift",
+        "and", "xor", "or",
+    ] {
+        for prefix in ["", "r", "i"] {
+            add(
+                &format!("{prefix}{name}"),
+                "(self, other: {Self}) -> {Self}",
+                false,
+            );
+        }
+    }
+    add("getattr", "(self, name: str) -> ${1:object}", false);
+    add(
+        "get",
+        "(self, instance: object, owner: type | None = None) -> ${1:object}",
+        false,
+    );
+    add(
+        "set",
+        "(self, instance: object, value: ${1:object}) -> None",
+        false,
+    );
+    add("delete", "(self, instance: object) -> None", false);
+    add("set_name", "(self, owner: type, name: str) -> None", false);
+    add("copy", "(self) -> {Self}", false);
+    add(
+        "deepcopy",
+        "(self, memo: dict[int, object]) -> {Self}",
+        false,
+    );
+    dunders
+}
+
+/// adds the special methods `class` does not have yet, each as the whole
+/// declaration it is written with, its body selected to type over: `__exit__`
+/// on a class that has no `__exit__` from itself or anything it inherits
+///
+/// offered at the start of a statement in the class body (`def_keyword` is
+/// `None`), and at the name of a `def` written there, which they complete the
+/// rest of, writing `async` before the `def` for an async one. only once a name
+/// has been begun, so an empty line is not handed every one of them. the names
+/// a signature writes are imported, except in basedpython, which reaches
+/// `typing`'s without an import
+#[expect(clippy::too_many_arguments)] // every one of them is a distinct input
+fn add_dunder_completions(
+    model: &SemanticModel<'_>,
+    parsed: &ParsedModuleRef,
+    class: &ast::StmtClassDef,
+    def_keyword: Option<TextRange>,
+    cursor: &ContextCursor<'_>,
+    source_type: PySourceType,
+    capabilities: CompletionCapabilities,
+    completions: &mut Completions<'_>,
+) {
+    if completions.query.will_match_everything() {
+        return;
+    }
+    let env = &model.program_environment();
+    let Some(class_type) = class.inferred_type(model) else {
+        return;
+    };
+    let db = completions.db;
+    let file = completions.program_file;
+    let missing: Vec<Dunder> = dunders()
+        .into_iter()
+        .filter(|dunder| completions.query.is_match(&dunder.name))
+        .filter(|dunder| !class_binds_member(model.db(), env, class_type, &dunder.name))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+
+    let importer = import_order::importer(db, file, parsed);
+    let members = importer.members_in_scope_at(class.into(), class.start());
+    let stylist = Stylist::from_tokens(parsed.tokens(), cursor.source.as_str());
+    let indent = stylist.indentation().as_str();
+    let version = file.python_version(db);
+    // whether `async` is written before the `def` already
+    let says_async = def_keyword.is_some_and(|def_keyword| {
+        cursor
+            .tokens_before
+            .iter()
+            .rev()
+            .skip_while(|token| token.range() != def_keyword)
+            .skip(1)
+            .filter(|token| !token.kind().is_trivia())
+            .take_while(|token| METHOD_MODIFIERS.contains(&&cursor.source[token.range()]))
+            .any(|token| &cursor.source[token.range()] == "async")
+    });
+
+    for dunder in missing {
+        let mut signature = dunder.signature.clone();
+        let mut actions = Vec::new();
+        for &name in DUNDER_NAMES {
+            let written = format!("{{{name}}}");
+            if !signature.contains(&written) {
+                continue;
             }
+            let spelled = if source_type.is_basedpython()
+                && implicit_typing_name(name).is_some()
+                && members.find_member(name).is_none()
+            {
+                name.to_string()
+            } else {
+                let action = importer.import(
+                    ImportRequest::import_from(dunder_name_module(name, version), name),
+                    &members,
+                );
+                let spelled = action.symbol_text().to_string();
+                actions.push(action);
+                spelled
+            };
+            signature = signature.replace(&written, &spelled);
         }
-        plain.push_str(rest);
-        plain
+
+        let keyword = if dunder.is_async {
+            "async def "
+        } else {
+            "def "
+        };
+        let head = match def_keyword {
+            Some(_) => format!("{}{signature}", dunder.name),
+            None => format!("{keyword}{}{signature}", dunder.name),
+        };
+        let body = last_tab_stop(&signature) + 1;
+        let snippet = format!("{head}:\n{indent}${{{body}:...}}$0");
+        let mut builder = Completion::builder(dunder.name.as_str())
+            .kind(CompletionKind::Method)
+            .label(snippet_as_plain_text(&head))
+            .detail("special method")
+            .context_specific(true)
+            .additional_edits(importer.combined_edits(&actions));
+        if let Some(def_keyword) = def_keyword
+            && dunder.is_async
+            && !says_async
+        {
+            builder =
+                builder.additional_edit(Edit::insertion("async ".to_string(), def_keyword.start()));
+        }
+        completions.add(if capabilities.snippets {
+            builder.snippet(snippet)
+        } else {
+            builder.insert(snippet_as_plain_text(&snippet))
+        });
     }
 }
 
@@ -14020,13 +14298,13 @@ if foo:
         );
     }
 
-    /// python: `protocol` completes to a `Protocol` class with a method to fill in.
+    /// python: `protocol` completes to a `Protocol` class, the caret in its body.
     #[test]
     fn python_protocol_completion() {
         let builder = python_class_snippets("main.py", "protoc<CURSOR>");
         assert_eq!(
             builder.build().apply("protocol"),
-            "from typing import Protocol\n\nclass MyProtocol(Protocol):\n    def method(self) -> None: ..."
+            "from typing import Protocol\n\nclass MyProtocol(Protocol):\n    "
         );
     }
 
@@ -14046,7 +14324,7 @@ if foo:
         let protocol = python_class_snippets("main.py", "protoc<CURSOR>").snippets_support(true);
         assert_eq!(
             inserted_text(&protocol.build(), "protocol"),
-            "class ${1:MyProtocol}(Protocol):\n    def ${2:method}(self) -> ${3:None}: ...$0"
+            "class ${1:MyProtocol}(Protocol):\n    $0"
         );
     }
 
@@ -14542,6 +14820,140 @@ if foo:
             override def save(self, to: Path) -> Path:
             return super.save(to)
         ");
+    }
+
+    /// the dunder completions kept: special methods, by their detail
+    fn dunders_at(file: &str, source: &str) -> CompletionTest<'static> {
+        let builder = CursorTest::builder()
+            .source(file, source)
+            .completion_test_builder()
+            .skip_auto_import()
+            .snippets_support(true)
+            .filter(|c| c.detail.as_deref() == Some("special method"));
+        // the builder owns the database the completions borrow from
+        let builder: &'static CompletionTestBuilder = Box::leak(Box::new(builder));
+        builder.build()
+    }
+
+    /// basedpython: a special method the class does not have is offered whole
+    /// at the start of a statement, its body selected; `typing`'s names need no
+    /// import there, and `TracebackType` is imported
+    #[test]
+    fn dunder_completion_in_a_class_body() {
+        let test = dunders_at("main.by", "class Resource:\n    __ex<CURSOR>");
+        // `__ex` is a subsequence of `__aexit__` and `__index__` too, which rank below it
+        assert_eq!(
+            test.completions().first().map(Completion::label),
+            Some(
+                "def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> None"
+            )
+        );
+        assert_snapshot!(test.apply("__exit__"), @"
+        from types import TracebackType
+
+
+        class Resource:
+            def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> None:
+            ${1:...}$0
+        ");
+        assert_eq!(
+            inserted_text(
+                &dunders_at("main.by", "class Resource:\n    __ent<CURSOR>"),
+                "__enter__"
+            ),
+            "def __enter__(self) -> Self:\n    ${1:...}$0"
+        );
+    }
+
+    /// a type the class decides is a tab stop, before the body's
+    #[test]
+    fn dunder_completion_tab_stops() {
+        assert_eq!(
+            inserted_text(
+                &dunders_at("main.by", "class Bag:\n    __ite<CURSOR>"),
+                "__iter__"
+            ),
+            "def __iter__(self) -> Iterator[${1:object}]:\n    ${2:...}$0"
+        );
+    }
+
+    /// at a `def`'s name the rest of the declaration is written, and an async
+    /// one brings its `async`
+    #[test]
+    fn dunder_completion_at_a_def_name() {
+        let test = dunders_at("main.by", "class Resource:\n    def __aex<CURSOR>");
+        let aexit = test
+            .completions()
+            .iter()
+            .find(|completion| completion.name == "__aexit__")
+            .expect("`__aexit__` is offered");
+        assert!(
+            aexit
+                .insert
+                .as_deref()
+                .is_some_and(|insert| insert.starts_with("__aexit__(self, "))
+        );
+        assert_eq!(
+            aexit
+                .additional_edits
+                .iter()
+                .filter_map(|edit| edit.content())
+                .filter(|content| *content == "async ")
+                .count(),
+            1
+        );
+    }
+
+    /// python imports what basedpython has without an import, `Self` from
+    /// `typing` from 3.11
+    #[test]
+    fn dunder_completion_in_python_imports_its_names() {
+        let test = dunders_at("main.py", "class Resource:\n    __ent<CURSOR>");
+        assert_snapshot!(test.apply("__enter__"), @"
+        from typing import Self
+
+
+        class Resource:
+            def __enter__(self) -> Self:
+            ${1:...}$0
+        ");
+    }
+
+    /// a special method the class has, from itself or anything it inherits,
+    /// `object` included, is not offered as a new one: overriding it is an
+    /// override
+    #[test]
+    fn dunder_completion_skips_what_the_class_has() {
+        assert!(
+            dunders_at(
+                "main.by",
+                "class Base:\n    def __len__(self) -> int:\n        return 0\n\nclass Sub(Base):\n    __le<CURSOR>"
+            )
+            .completions()
+            .iter()
+            .all(|completion| completion.name != "__len__")
+        );
+        assert!(
+            dunders_at("main.by", "class A:\n    __ha<CURSOR>")
+                .completions()
+                .iter()
+                .all(|completion| completion.name != "__hash__")
+        );
+    }
+
+    /// nothing on a line not yet begun, and nothing outside a class body
+    #[test]
+    fn dunder_completion_waits_for_a_name_in_a_class_body() {
+        assert!(
+            dunders_at("main.by", "class A:\n    <CURSOR>")
+                .completions()
+                .is_empty()
+        );
+        assert!(
+            dunders_at("main.by", "__ex<CURSOR>")
+                .completions()
+                .is_empty()
+        );
     }
 
     /// A member the class already defines is not one it can add.
