@@ -25,7 +25,7 @@ use ty_project::metadata::Options;
 use ty_project::watch::{ChangeEvent, DeletedKind, ProjectWatcher};
 use ty_project::{
     ChangeResult, Db as _, ProjectDatabase, ProjectMetadata, ProjectReloadResult,
-    ScriptEnvironmentAvailability, UseUv, UvSyncChanges,
+    ScriptEnvironmentAvailability, SemanticDb as _, UseUv, UvSyncChanges,
 };
 
 use index::DocumentError;
@@ -891,6 +891,7 @@ impl Session {
             }
             self.initialize_workspace_folder(client, &uri, options.workspace);
         }
+        self.synchronize_open_documents();
 
         if let Some(global_options) = global_options {
             let global_settings = global_options.into_settings();
@@ -1353,6 +1354,7 @@ impl Session {
         for doc in documents_to_clear {
             self.clear_diagnostics_if_needed(&doc, client);
         }
+        self.synchronize_open_documents();
 
         self.update_file_watcher(client);
         self.bump_revision();
@@ -1629,7 +1631,7 @@ impl Session {
         document: NotebookDocument,
     ) -> OpenDocumentHandle {
         let handle = self.index_mut().open_notebook_document(document);
-        self.open_document_in_db(client, &handle, None);
+        self.open_document_in_db(client, &handle);
         handle
     }
 
@@ -1674,16 +1676,11 @@ impl Session {
             }
         }
         let handle = self.index_mut().open_text_document(document);
-        self.open_document_in_db(client, &handle, Some(language_id));
+        self.open_document_in_db(client, &handle);
         handle
     }
 
-    fn open_document_in_db(
-        &mut self,
-        client: &Client,
-        document: &OpenDocumentHandle,
-        language_id: Option<LanguageId>,
-    ) {
+    fn open_document_in_db(&mut self, client: &Client, document: &OpenDocumentHandle) {
         let path = document.notebook_or_file_path();
 
         // This is a "maybe" because the `File` might've not been interned yet i.e., the
@@ -1696,53 +1693,70 @@ impl Session {
                 .is_none_or(|file| !file.exists(db))
         });
 
+        if let AnySystemPath::System(system_path) = path {
+            self.apply_changes(client, path, &[ChangeEvent::Opened(system_path.clone())]);
+        }
+
         // A document in a language the server has no services at all for is
         // tracked by the index but never enters the project.
-        let is_unsupported = matches!(language_id, Some(LanguageId::Other));
-
-        // A django template does have language services, so its `File` has to be
-        // interned for its source to be readable — but it is not python, so it is
-        // never added to the project's open-file set. That is what keeps the type
-        // checker from ever being handed a `.html` file.
-        let is_template = language_id.is_some_and(LanguageId::is_django_template);
-
-        match path {
-            AnySystemPath::System(system_path) => {
-                self.apply_changes(client, path, &[ChangeEvent::Opened(system_path.clone())]);
-
-                if is_unsupported {
-                    return;
-                }
-
-                let db = self.project_db_mut(path);
-                match system_path_to_file(db, system_path) {
-                    Ok(file) => {
-                        let project = db.project();
-
-                        // Only mark this file as open if it's part of the project.
-                        // This ensures that we don't show diagnostics for files outside the project.
-                        if !is_template && project.is_file_included(db, system_path).is_included() {
-                            project.open_file(db, file);
-                        }
-                    }
-                    Err(err) => tracing::warn!("Failed to open file {system_path}: {err}"),
-                }
-            }
-            AnySystemPath::SystemVirtual(virtual_path) => {
-                if is_unsupported {
-                    return;
-                }
-
-                let db = self.project_db_mut(path);
-                let virtual_file = db.files().virtual_file(db, virtual_path);
-                if !is_template {
-                    db.project().open_file(db, virtual_file.file());
-                }
-            }
+        if matches!(document.language_id(), LanguageId::Other) {
+            return;
         }
+        open_document_in_project(self.project_db_mut(path), document);
 
         self.bump_revision();
         self.update_file_watcher(client);
+    }
+
+    /// opens every open document in the project the session now analyses it in, and closes it in
+    /// every other, after the projects changed
+    ///
+    /// a project made for a workspace folder the client added after opening documents in it, or
+    /// the project a document falls to once the one it was analysed in is removed, has to hold the
+    /// document as open as a project that existed when the document was opened does: a server that
+    /// checks open files only checks no other, and an unsaved document is known to no project it
+    /// was not opened in
+    fn synchronize_open_documents(&mut self) {
+        let documents: Vec<OpenDocumentHandle> = self.file_document_handles().collect();
+        for document in documents {
+            let path = document.notebook_or_file_path();
+            let selected = self
+                .project_state_for_document(path)
+                .map(|(root, _)| root.to_path_buf());
+            for (root, project) in &mut self.projects {
+                let db = &mut project.db;
+                let file = match path {
+                    AnySystemPath::System(system_path) => db.files().try_system(db, system_path),
+                    AnySystemPath::SystemVirtual(virtual_path) => db
+                        .files()
+                        .try_virtual_file(virtual_path)
+                        .map(|virtual_file| virtual_file.file()),
+                };
+                let is_open = file.is_some_and(|file| db.is_open_file(file));
+                if selected.as_ref() == Some(root) {
+                    if !is_open {
+                        // whatever the database read of the file while another project held it
+                        // open is stale: edits to an open document reach only the database it is
+                        // open in
+                        match path {
+                            AnySystemPath::System(system_path) => {
+                                File::sync_path(db, system_path);
+                            }
+                            AnySystemPath::SystemVirtual(virtual_path) => {
+                                if let Some(virtual_file) =
+                                    db.files().try_virtual_file(virtual_path)
+                                {
+                                    virtual_file.sync(db);
+                                }
+                            }
+                        }
+                        open_document_in_project(db, &document);
+                    }
+                } else if is_open && let Some(file) = file {
+                    db.project().close_file(db, file);
+                }
+            }
+        }
     }
 
     /// Returns a reference to the index.
@@ -2812,6 +2826,42 @@ impl OpenDocumentHandle {
             virtual_file.sync(db);
         } else {
             tracing::warn!("Salsa virtual file does not exists for {}", virtual_path);
+        }
+    }
+}
+
+/// adds `document` to the files of the project in `db` that are open, if it is a file the project
+/// checks
+fn open_document_in_project(db: &mut ProjectDatabase, document: &OpenDocumentHandle) {
+    let language_id = document.language_id();
+    if matches!(language_id, LanguageId::Other) {
+        return;
+    }
+
+    // A django template does have language services, so its `File` has to be
+    // interned for its source to be readable — but it is not python, so it is
+    // never added to the project's open-file set. That is what keeps the type
+    // checker from ever being handed a `.html` file.
+    let is_template = language_id.is_django_template();
+
+    match document.notebook_or_file_path() {
+        AnySystemPath::System(system_path) => match system_path_to_file(db, system_path) {
+            Ok(file) => {
+                let project = db.project();
+
+                // Only mark this file as open if it's part of the project.
+                // This ensures that we don't show diagnostics for files outside the project.
+                if !is_template && project.is_file_included(db, system_path).is_included() {
+                    project.open_file(db, file);
+                }
+            }
+            Err(err) => tracing::warn!("Failed to open file {system_path}: {err}"),
+        },
+        AnySystemPath::SystemVirtual(virtual_path) => {
+            let virtual_file = db.files().virtual_file(db, virtual_path);
+            if !is_template {
+                db.project().open_file(db, virtual_file.file());
+            }
         }
     }
 }

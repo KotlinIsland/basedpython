@@ -298,6 +298,7 @@ impl TestServer {
         project_server_directory: Option<SystemPathBuf>,
         watch_file_system: bool,
         by: ByProgram,
+        current_directory: Option<&SystemPath>,
     ) -> Self {
         setup_tracing();
 
@@ -305,8 +306,12 @@ impl TestServer {
 
         let (server_connection, client_connection) = Connection::memory();
 
-        // Create OS system with the test directory as cwd
-        let os_system = OsSystem::new(test_context.root());
+        // the test's directory is the server's working directory, unless the test chose one
+        // inside it
+        let os_system = OsSystem::new(match current_directory {
+            Some(directory) => test_context.root().join(directory),
+            None => test_context.root().to_path_buf(),
+        });
 
         // Create test system and set environment variable overrides
         let test_system = Arc::new(TestSystem::new(os_system));
@@ -1454,6 +1459,7 @@ pub(crate) struct TestServerBuilder {
     project_server_directory: Option<SystemPathBuf>,
     watch_file_system: bool,
     by: ByProgram,
+    current_directory: Option<SystemPathBuf>,
 }
 
 impl TestServerBuilder {
@@ -1490,6 +1496,7 @@ impl TestServerBuilder {
             project_server_directory: None,
             watch_file_system: false,
             by: ByProgram::default(),
+            current_directory: None,
         })
     }
 
@@ -1936,6 +1943,15 @@ impl TestServerBuilder {
         self
     }
 
+    /// Start the server in `directory`, relative to the test's directory, rather than in the
+    /// test's directory itself: the directory a server started without workspace folders takes
+    /// as its workspace
+    pub(crate) fn with_current_directory(mut self, directory: &SystemPath) -> Result<Self> {
+        fs::create_dir_all(self.test_context.root().join(directory).as_std_path())?;
+        self.current_directory = Some(directory.to_path_buf());
+        Ok(self)
+    }
+
     /// Build the test server
     pub(crate) fn build(self) -> TestServer {
         TestServer::new(
@@ -1947,6 +1963,7 @@ impl TestServerBuilder {
             self.project_server_directory,
             self.watch_file_system,
             self.by,
+            self.current_directory.as_deref(),
         )
     }
 }

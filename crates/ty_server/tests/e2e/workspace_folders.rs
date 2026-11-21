@@ -1,10 +1,12 @@
 use anyhow::{Context, Result};
 use insta::assert_snapshot;
 use lsp_types::{
-    Contents, DocumentDiagnosticReport, Position, RegistrationRequest,
-    TextDocumentContentChangeEvent, UnregistrationRequest, WorkspaceDiagnosticReport,
+    Contents, DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticRequest,
+    PartialResultParams, Position, RegistrationRequest, TextDocumentContentChangeEvent,
+    TextDocumentIdentifier, UnregistrationRequest, Uri, WorkDoneProgressParams,
+    WorkspaceDiagnosticReport,
 };
-use ruff_db::system::SystemPath;
+use ruff_db::system::{SystemPath, SystemVirtualPath};
 use ruff_python_trivia::textwrap::dedent;
 use ty_server::{ClientOptions, DiagnosticMode, GlobalOptions, WorkspaceOptions};
 
@@ -1018,6 +1020,97 @@ fn global_settings_change() -> Result<()> {
     assert_snapshot!(
         condensed_document_diagnostic_snapshot(document_diagnostics),
         @"",
+    );
+
+    Ok(())
+}
+
+/// the diagnostics of the unsaved document `uri`
+fn untitled_diagnostics(server: &mut TestServer, uri: &Uri) -> String {
+    condensed_document_diagnostic_snapshot(server.send_request_await::<DocumentDiagnosticRequest>(
+        DocumentDiagnosticParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            identifier: Some("ty".to_string()),
+            previous_result_id: None,
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    ))
+}
+
+/// the diagnostics of an open file of the project, which a server checking open files only
+/// checks while the project has it open, and of an unsaved document
+fn open_document_answers(server: &mut TestServer, untitled: &Uri) -> String {
+    let main = condensed_document_diagnostic_snapshot(
+        server.document_diagnostic_request("project/main.py", None),
+    );
+    let untitled = untitled_diagnostics(server, untitled);
+    format!("main.py: {main}\nuntitled: {untitled}")
+}
+
+/// a document the client opened before it added the folder that holds it is open in the folder's
+/// project, as one opened after is: a server checking open files only checks it, and an unsaved
+/// document, which the server checks in its first project, is known to that project
+#[test]
+fn documents_opened_before_the_folder_is_added() -> Result<()> {
+    let project = SystemPath::new("project");
+    let main = SystemPath::new("project/main.py");
+    let untitled = Uri::parse("untitled:Untitled-1")?;
+
+    let mut server = TestServerBuilder::new()?
+        .with_current_directory(SystemPath::new("editor"))?
+        .with_file(main, "missing\n")?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    server.open_text_document(main, "missing\n", 1);
+    server.open_virtual_text_document(SystemVirtualPath::new(untitled.as_str()), "missing\n", 1)?;
+    server.add_workspace_folder(project, None)?;
+    server.change_workspace_folders([project], []);
+    server = server.wait_until_workspaces_are_initialized();
+    let late = open_document_answers(&mut server, &untitled);
+
+    assert_snapshot!(late, @"
+    main.py: 0:0..0:7[ERROR]: Name `missing` used when not defined
+    untitled: 0:0..0:7[ERROR]: Name `missing` used when not defined
+    ");
+
+    let mut fresh = TestServerBuilder::new()?
+        .with_current_directory(SystemPath::new("editor"))?
+        .with_file(main, "missing\n")?
+        .with_workspace(project, None)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    fresh.open_text_document(main, "missing\n", 1);
+    fresh.open_virtual_text_document(SystemVirtualPath::new(untitled.as_str()), "missing\n", 1)?;
+    assert_eq!(late, open_document_answers(&mut fresh, &untitled));
+
+    Ok(())
+}
+
+/// an unsaved document is checked in the server's first project, and when the client removes
+/// that project's folder it is checked in the project that is first from then on
+#[test]
+fn unsaved_document_when_its_project_is_removed() -> Result<()> {
+    let root1 = SystemPath::new("root1");
+    let root2 = SystemPath::new("root2");
+    let untitled = Uri::parse("untitled:Untitled-1")?;
+    let mut server = TestServerBuilder::new()?
+        .with_file(root1.join("main.py"), "")?
+        .with_file(
+            root2.join("ty.toml"),
+            "[rules]\nunresolved-reference = 'warn'\n",
+        )?
+        .with_workspace(root1, None)?
+        .with_workspace(root2, None)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    server.open_virtual_text_document(SystemVirtualPath::new(untitled.as_str()), "missing\n", 1)?;
+
+    server.change_workspace_folders([], [root1]);
+
+    assert_snapshot!(
+        untitled_diagnostics(&mut server, &untitled),
+        @"0:0..0:7[WARNING]: Name `missing` used when not defined"
     );
 
     Ok(())
