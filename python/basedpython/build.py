@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -135,17 +136,54 @@ def build_editable(
     # an editable install is a pointer at a directory, so the directory has to
     # outlive the build. it is the same one `by build` writes, which is what
     # makes the install editable at all: transpiled python is what gets imported,
-    # and re-running the build is what updates it
-    staging = Path.cwd() / EDITABLE_STAGING_DIRECTORY
+    # and re-running the build is what updates it. that tree mirrors the
+    # project, its module roots directories of it, so the install's `.pth`
+    # names each of them, in the order `by check` reads them, as the tree's
+    # launcher gives them to a program. the editable wheel itself, all but its
+    # `.pth`, is packaged from a tree laid out as a wheel installs the project
+    tree = Path.cwd() / EDITABLE_STAGING_DIRECTORY
     target = _target_version(config_settings)
-    built = _stage(staging, target)
-    _write_staged_pyproject(staging, built)
-    editable = _delegate("build_editable", staging, wheel_directory, config_settings)
+    arguments = ["build", "--out", str(tree)]
+    if target:
+        arguments += ["--min-version", target]
+    _run_by(*arguments)
+    with _staged(target) as staging:
+        editable = _delegate(
+            "build_editable", staging, wheel_directory, config_settings
+        )
+    _point_at_mirror(Path(wheel_directory) / editable, tree)
     if target is None:
         return editable
     # an editable wheel is a pointer, but it is still selected on its tag, so it
     # is tagged for the python it was lowered for like any other
     return _retag(Path(wheel_directory) / editable, target)
+
+
+def _point_at_mirror(wheel: Path, tree: Path) -> None:
+    """Have the `.pth` of the editable `wheel` name the directories of `tree` a
+    program run from it is given on `sys.path`, which its `_by_build.json`
+    records as its `searchPath`: the extra paths, then the module roots."""
+    record = json.loads((tree / "_by_build.json").read_text(encoding="utf-8"))
+    search_path = record["searchPath"]
+    lines = [
+        str((tree / Path(*entry.split("/"))).resolve()) + "\n"
+        for entry in [*search_path["extra"], *search_path["roots"]]
+    ]
+    pth = "".join(lines).encode("utf-8")
+    entries = _read_wheel(wheel)
+    pointers = [
+        entry for entry in entries if "/" not in entry and entry.endswith(".pth")
+    ]
+    if len(pointers) != 1:
+        raise BuildError(
+            "the editable wheel does not hold exactly one `.pth` to point at the build"
+        )
+    info, _ = entries[pointers[0]]
+    entries[pointers[0]] = (info, pth)
+    record_entry = _dist_info_entry(entries, "RECORD")
+    record_info, recorded = entries[record_entry]
+    entries[record_entry] = (record_info, _rerecord(recorded, pointers[0], pth))
+    _write_wheel(wheel, entries)
 
 
 def build_sdist(

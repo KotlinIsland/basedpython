@@ -53,7 +53,8 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
     project. `build/_by_launch.py`, plain python the build writes, starts the program with the
     project's search paths on `sys.path` in the order the checker reads them, as `by run` does,
     and `_by_build.json` records the tree's `layout` and its `searchPath`. `by compile` writes
-    each extension beside the python of its module
+    each extension beside the python of its module, and an editable install's `.pth` names the
+    module roots of `build/` in the order the checker reads them
 - `shadowed-first-party-module` reports a name python takes from elsewhere once the project is
     laid out as a mirror: one the project root, which python searches first for a module run
     from it, provides for another module than the checker reads. two module roots providing one

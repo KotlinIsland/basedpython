@@ -268,7 +268,9 @@ uv sync
 
 installs the project pointing at `build/` — `by build`'s own output directory, so
 a plain `by build` is what refreshes an editable install. run it after editing, the same way any compiled language
-rebuilds before its changes are visible
+rebuilds before its changes are visible. `build/` mirrors the project, so the install's
+`.pth` names each of its module roots there, `build/src` of a src-layout project, in the
+order the checker reads them
 
 ## a single-module project
 
