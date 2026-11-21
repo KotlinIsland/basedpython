@@ -3747,6 +3747,7 @@ class _Native:
         native = __import__("nt" if os.name == "nt" else "posix")
         for name in (
             "close",
+            "execv",
             "fstat",
             "get_inheritable",
             "kill",
@@ -3903,7 +3904,7 @@ def hold():
 
     Asked again, it takes the lock again when this python closed the descriptor it held it
     through. One that runs this python again in its place hands that one the descriptor (see
-    `_hand_over`), and no other process inherits it."""
+    `execv`), and no other process inherits it."""
     global _HELD
     if _HELD is not None:
         if _still_held():
@@ -3932,7 +3933,7 @@ def hold():
         native.close(fd)
         return False
     _HELD = (fd, (opened.st_dev, opened.st_ino))
-    _watch_execs()
+    _wrap_execv()
     return True
 
 
@@ -3963,81 +3964,108 @@ def _handed(lock):
     return fd
 
 
-# the audit events python raises as it starts a program, in this process's place or in one of its
-# own, before it does
-_STARTING = frozenset(
-    (
-        "os.exec",
-        "os.fork",
-        "os.forkpty",
-        "os.posix_spawn",
-        "os.spawn",
-        "os.startfile",
-        "os.system",
-        "pty.spawn",
-        "subprocess.Popen",
-    )
-)
-# whether the descriptor is handed to the program python is about to run in this one's place
-_HANDING = False
-_WATCHING = False
+_WRAPPED = False
 
 
-def _watch_execs():
-    # an audit hook, which leaves `os.exec*` the interpreter's own, its signature, its pickling and
-    # its errors among them
-    global _WATCHING
-    if not _WATCHING and os.name != "nt" and hasattr(sys, "addaudithook"):
-        _WATCHING = True
-        sys.addaudithook(_hand_over)
+def _wrap_execv():
+    # `os.execv`, through which every `os.exec*` that is given no environment runs a program in
+    # this python's place, as `os` spells each of them on every python by supports
+    global _WRAPPED
+    if not _WRAPPED and os.name != "nt":
+        _WRAPPED = True
+        os.execv = execv
 
 
-def _hand_over(event, args):
+def execv(*args, **keywords):
     """Hand the descriptor this python holds the run directory through to this python run again in
-    its place by `os.exec*`, so it holds the run directory from the moment this one ends: the
-    descriptor is inheritable across that exec alone, and the python takes it over, where one it
-    opened anew would be a second, and a gap before it took the lock would let the cache collect
-    the run directory.
+    its place, so it holds the run directory from the moment this one ends: the descriptor is
+    inheritable across that exec alone, and the python takes it over, where one it opened anew
+    would be a second, and a gap before it took the lock would let the cache collect the run
+    directory.
 
     The program run in its place is this python when the exec runs this interpreter with the
-    environment this process has, as `os.execv` and every `os.exec*` given no environment do: it
-    imports the run's `boot` through the PYTHONPATH it inherits. Any other program, or an
-    environment the program gave, which `by` adds nothing to, gets nothing: a python of the program
-    started so takes the lock itself, as one it starts as a process of its own does. Once python
-    starts any other program, an exec having failed, the descriptor is no longer inheritable.
+    environment this process has, as `os.execv` and every `os.exec*` given no environment do, with
+    nothing in its command line or its environment that keeps it from importing the run's `boot`
+    (see `_imports_boot`). Any other program, or an environment the program gave an exec, which
+    nothing is added to, gets nothing: a python of the program started so takes the lock itself,
+    as one it starts as a process of its own does. An exec that fails takes the descriptor back.
 
+    It stands for `os.execv` as the interpreter has it: its signature, read through `__wrapped__`,
+    its name, which pickles as `os.execv`, a call it would refuse refused by it, and its errors.
     On windows, an exec is a new process, and the lock the process that started it took is
-    released as it ends, whatever handles it passed on, so nothing is handed over."""
-    global _HANDING
-    if event not in _STARTING:
-        return
+    released as it ends, whatever handles it passed on, so nothing is handed over there, and
+    `os.execv` is left as it is."""
+    if keywords or len(args) != 2:
+        return native.execv(*args, **keywords)
+    path, argv = args
+    handed = _handing(path, argv)
     try:
-        hand = event == "os.exec" and _runs_this_python(*args)
-        if hand == _HANDING:
-            return
-        if hand:
-            fd, (device, inode) = _HELD
-            native.putenv(_HANDED, "%d:%d:%d" % (fd, device, inode))
-            native.set_inheritable(fd, True)
-        else:
+        return native.execv(path, argv)
+    finally:
+        if handed:
             native.unsetenv(_HANDED)
-            if _HELD is not None and _still_held():
+            if _still_held():
                 native.set_inheritable(_HELD[0], False)
-        _HANDING = hand
-    except Exception:
-        # an audit hook that raises fails what python was about to do
-        pass
 
 
-def _runs_this_python(path, args, env):
-    # whether an exec of `path` with `env`, `None` for the environment this process has, runs this
-    # interpreter with it
-    if env is not None or _HELD is None or not _still_held() or isinstance(path, int):
-        return False
+execv.__wrapped__ = native.execv
+execv.__module__ = "os"
+execv.__name__ = execv.__qualname__ = "execv"
+
+
+def _handing(path, argv):
+    # whether the exec of `path` with `argv` is handed the descriptor, which it then is
     try:
-        return bool(sys.executable) and os.path.samefile(path, sys.executable)
+        if (
+            _HELD is None
+            or not _still_held()
+            or isinstance(path, int)
+            or not sys.executable
+            or not os.path.samefile(path, sys.executable)
+            or not _imports_boot(argv)
+        ):
+            return False
+        fd, (device, inode) = _HELD
+        native.putenv(_HANDED, "%d:%d:%d" % (fd, device, inode))
+        native.set_inheritable(fd, True)
+        return True
     except (OSError, TypeError, ValueError):
         return False
+
+
+def _imports_boot(argv):
+    """Whether python started with the arguments `argv`, `argv[0]` its name, and this process's
+    environment imports the `sitecustomize` of this run's `boot`, as python reads its command line:
+    the options before what it runs, a script, `-c`, `-m` or `-`, in which `-E` and `-I` have it
+    ignore the `PYTHONPATH` that names `boot`, and `-S` keeps it from running `site`, which imports
+    a `sitecustomize`."""
+    python_path = os.environ.get("PYTHONPATH")
+    entries = python_path.split(os.pathsep) if python_path else []
+    if os.path.realpath(_BOOT) not in [os.path.realpath(entry or os.curdir) for entry in entries]:
+        return False
+    arguments = [os.fsdecode(argument) for argument in list(argv)[1:]]
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        index += 1
+        if argument == "--" or argument == "-" or not argument.startswith("-"):
+            return True
+        if argument.startswith("--"):
+            # the one long option that takes a value takes the next argument when it holds none
+            if argument == "--check-hash-based-pycs":
+                index += 1
+            continue
+        for position, option in enumerate(argument[1:], 1):
+            if option in ("E", "I", "S"):
+                return False
+            if option in ("c", "m"):
+                return True
+            if option in ("W", "X"):
+                # its value, the rest of this argument, or the next
+                if position == len(argument) - 1:
+                    index += 1
+                break
+    return True
 
 
 def _load(name, path):

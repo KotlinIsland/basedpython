@@ -181,8 +181,10 @@ has not run for 30 days. every python running a program out of the cache keeps w
 it runs out of there for as long as it lives: the program's own, each python it
 starts, one that outlives the program or the `by` that ran it, and a python that runs
 itself again in its place with `os.exec*`, but on windows, where the one in its place
-takes it as it starts. another program run in a python's place holds nothing of it. a
-python that closes every descriptor it inherited,
+takes it as it starts. another program run in a python's place holds nothing of it, and
+neither does a python started so that it imports none of the program's modules: with
+`-E`, `-I` or `-S`, or without the `PYTHONPATH` the program was given. a python that
+closes every descriptor it inherited,
 as a daemon does, keeps it again from the next time it imports a module of the
 program, and one the cache collected meanwhile is an `ImportError` saying so
 

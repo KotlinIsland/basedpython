@@ -365,17 +365,22 @@ its canonical path:
     starts, which `_by_boot` takes it in before it reads anything else of the run
     directory, and its modification time is when it last started one. a python that
     runs this interpreter again in its place with the environment it has, as `os.execv`
-    and every `os.exec*` given no environment do, hands it the descriptor it holds the
-    lock through (named in `_BY_RUN_LOCK`, which it puts in the process's environment
-    for that exec alone), so the run directory is held until that one ends, and the
-    python takes the descriptor over rather than opening a second. `_by_boot` sees the
-    exec through python's audit hook for it (`_hand_over`), which leaves `os.exec*` the
-    interpreter's own. no other process inherits the descriptor: another program run in
-    its place, or one given an environment of the program's, which nothing is added to,
-    and one a python starts, which takes the lock itself if it is one of the program's.
-    on windows, where an exec starts a new process, and the lock a process took is
-    released as it ends whatever handles it passed on, nothing is handed over, and the
-    python run in its place takes the lock as it starts. one that closes the descriptor, as a daemon closing every descriptor it
+    and every `os.exec*` given no environment do, and with nothing that keeps it from
+    importing the run's `boot` — `-E`, `-I` or `-S` among the options python reads before
+    what it runs, or a `PYTHONPATH` without `boot` — hands it the descriptor it holds the
+    lock through (named in `_BY_RUN_LOCK`, which it puts in the process's environment for
+    that exec alone), so the run directory is held until that one ends, and the python
+    takes the descriptor over rather than opening a second. `_by_boot` puts its own
+    `os.execv` in `os` (`_by_boot.execv`), through which every `os.exec*` given no
+    environment runs a program, on every python by supports: the interpreter's signature,
+    read through `__wrapped__`, its name, which pickles as `os.execv`, a call the
+    interpreter's would refuse refused by it, and its errors, and an exec that fails takes
+    the descriptor back. no other process inherits the descriptor: another program run in
+    its place, one given an environment of the program's, which nothing is added to, and
+    one a python starts, which takes the lock itself if it is one of the program's. on
+    windows, where an exec starts a new process, and the lock a process took is released
+    as it ends whatever handles it passed on, nothing is handed over, and the python run in
+    its place takes the lock as it starts. one that closes the descriptor, as a daemon closing every descriptor it
     inherited does, takes the lock again before it next reads a module out of the cache:
     from then on it holds the run directory, unless the cache collected it meanwhile,
     when the python reads what the cache still holds of it, and a module it holds

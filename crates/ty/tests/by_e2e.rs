@@ -4512,9 +4512,10 @@ fn run_in_place_hands_nothing_to_an_exec_given_an_environment_or_another_program
     }
 }
 
-/// `os.execv` and `os.execve` are the interpreter's own in a program run in place, which takes
-/// their keywords, pickles, and passes the environment `os.putenv` changed on to the program run
-/// in its place
+/// `os.execv` and `os.execve` stand for the interpreter's own in a program run in place: their
+/// signatures, a call they refuse refused as they refuse it, their pickling and their errors, and
+/// the environment `os.putenv` changed passed on to the program run in a python's place. and
+/// nothing of by's is called on any other call python audits, which a hook of python's would be
 #[cfg(unix)]
 #[test]
 fn run_in_place_leaves_os_exec_the_interpreter_s_own() {
@@ -4522,12 +4523,38 @@ fn run_in_place_leaves_os_exec_the_interpreter_s_own() {
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
-        "import os\n\
+        "import inspect\n\
+         import os\n\
          import pickle\n\
          import posix\n\
          import sys\n\
+         import time\n\
          \n\
-         print(os.execv == posix.execv, os.execve == posix.execve, pickle.loads(pickle.dumps(os.execv)) == os.execv)\n\
+         def refused(call):\n    \
+             try:\n        \
+                 call()\n    \
+             except BaseException as error:\n        \
+                 return type(error).__name__, str(error), getattr(error, 'filename', None)\n\
+         keywords: dict[str, object] = {'path': 'x', 'argv': ['x']}\n\
+         same = [\n    \
+             inspect.signature(os.execv) == inspect.signature(posix.execv),\n    \
+             pickle.loads(pickle.dumps(os.execv)) == os.execv,\n    \
+             refused(lambda: getattr(os, 'execv')(**keywords)) == refused(lambda: getattr(posix, 'execv')(**keywords)),\n    \
+             refused(lambda: os.execv('/nonexistent', ['x'])) == refused(lambda: posix.execv('/nonexistent', ['x'])),\n    \
+             os.execve == posix.execve,\n\
+         ]\n\
+         def timed(call):\n    \
+             best = None\n    \
+             for _ in range(5):\n        \
+                 started = time.perf_counter()\n        \
+                 for _ in range(200_000):\n            \
+                     call(timed)\n        \
+                 took = time.perf_counter() - started\n        \
+                 best = took if best is None or took < best else best\n    \
+             return best\n\
+         # `id` raises an audit event and `hash` none: a hook of python's makes the one slower\n\
+         same.append(timed(id) < 2 * timed(hash))\n\
+         print(*same)\n\
          os.putenv('PUT_ONLY', 'yes')\n\
          sys.stdout.flush()\n\
          os.execve(sys.executable, argv=[sys.executable, '-c', 'import os; print(os.environ.get(\"PUT_ONLY\"))'], env=dict(os.environ, PUT_ONLY='given'))\n",
@@ -4548,13 +4575,98 @@ fn run_in_place_leaves_os_exec_the_interpreter_s_own() {
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "True True True\ngiven\n",
+        "True True True True True True\ngiven\n",
         "{stderr}"
     );
     let output = run_in_place(dir.path(), cache.path(), &["put"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "yes\n", "{stderr}");
+}
+
+/// an exec that fails takes back the descriptor of the run directory's lock it was to hand over:
+/// a program started after it, however it is started, inherits nothing
+#[cfg(unix)]
+#[test]
+fn run_in_place_takes_the_lock_back_from_an_exec_that_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(
+        dir.path().join("main.by"),
+        "import ctypes\n\
+         import os\n\
+         import sys\n\
+         \n\
+         def sandbox(event: str, args: tuple[object, ...]) -> None:\n    \
+             if event == 'os.exec':\n        \
+                 raise PermissionError('exec refused')\n\
+         sys.addaudithook(sandbox)\n\
+         try:\n    \
+             os.execv(sys.executable, [sys.executable, '-c', 'pass'])\n\
+         except PermissionError as error:\n    \
+             print(error)\n\
+         sys.stdout.flush()\n\
+         # a program started by no call python audits\n\
+         ctypes.CDLL(None).system(b'echo \"[$_BY_RUN_LOCK]\"')\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "exec refused\n[]\n",
+        "{stderr}"
+    );
+}
+
+/// this python run again in a python's place with what keeps it from importing the run's `boot`,
+/// which never takes over the descriptor of the run directory's lock, is handed none: one started
+/// with `-E`, `-I` or `-S`, or without the `PYTHONPATH` the program was given
+#[cfg(unix)]
+#[test]
+fn run_in_place_hands_nothing_to_this_python_kept_from_its_boot() {
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let count = "import os, sys\n\
+                 lock = os.stat(sys.argv[1])\n\
+                 held = 0\n\
+                 for fd in range(256):\n    \
+                     try:\n        \
+                         found = os.fstat(fd)\n    \
+                     except OSError:\n        \
+                         continue\n    \
+                     held += (found.st_dev, found.st_ino) == (lock.st_dev, lock.st_ino)\n\
+                 print(held, os.environ.get('_BY_RUN_LOCK'))\n";
+    for exec in [
+        "os.execv(sys.executable, [sys.executable, '-I', 'count.py', lock])",
+        "os.execv(sys.executable, [sys.executable, '-bE', 'count.py', lock])",
+        "os.execv(sys.executable, [sys.executable, '-W', 'error', '-S', 'count.py', lock])",
+        "os.environ.pop('PYTHONPATH')\nos.execv(sys.executable, [sys.executable, 'count.py', lock])",
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("count.py"), count).unwrap();
+        fs::write(
+            dir.path().join("main.by"),
+            format!(
+                "import os\n\
+                 import sys\n\
+                 \n\
+                 boot = sys.modules['_by_boot']\n\
+                 lock = os.path.join(os.path.dirname(os.path.dirname(boot._RUN)), 'locks', os.path.basename(boot._RUN))\n\
+                 {exec}\n"
+            ),
+        )
+        .unwrap();
+        let output = run_in_place(dir.path(), cache.path(), &["main"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{exec}: by run failed:\n{stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "0 None\n",
+            "{exec}: {stderr}"
+        );
+    }
 }
 
 /// a program that puts calls of its own in `os` and `_thread`, as gevent's and eventlet's monkey
