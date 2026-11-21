@@ -5,9 +5,10 @@ use insta::assert_snapshot;
 use lsp_types::{
     Contents, DidCloseTextDocumentNotification, DidCloseTextDocumentParams,
     DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticRequest, HoverRequest,
-    PartialResultParams, Position, RegistrationRequest, TextDocumentContentChangeEvent,
-    TextDocumentContentChangeWholeDocument, TextDocumentIdentifier, UnregistrationRequest, Uri,
-    WorkDoneProgressParams, WorkspaceDiagnosticReport,
+    PartialResultParams, Position, PublishDiagnosticsNotification, PublishDiagnosticsParams,
+    RegistrationRequest, TextDocumentContentChangeEvent, TextDocumentContentChangeWholeDocument,
+    TextDocumentIdentifier, UnregistrationRequest, Uri, WorkDoneProgressParams,
+    WorkspaceDiagnosticReport,
 };
 use ruff_db::system::{SystemPath, SystemVirtualPath};
 use ruff_python_trivia::textwrap::dedent;
@@ -1379,6 +1380,93 @@ fn documents_opened_before_the_folder_is_added() -> Result<()> {
     fresh.open_text_document(main, "missing\n", 1);
     fresh.open_virtual_text_document(SystemVirtualPath::new(untitled.as_str()), "missing\n", 1)?;
     assert_eq!(late, open_document_answers(&mut fresh, &untitled));
+
+    Ok(())
+}
+
+/// a client that does not pull diagnostics is sent those of a document it opened before it added
+/// the folder that holds it, as the folder's project checks it: here inside the working directory
+/// the server started in, whose project checked it with other settings
+#[test]
+fn documents_opened_before_the_folder_is_added_without_pull_diagnostics() -> Result<()> {
+    let project = SystemPath::new("project");
+    let main = SystemPath::new("project/main.py");
+    let mut server = TestServerBuilder::new()?
+        .enable_pull_diagnostics(false)
+        .with_file(main, "missing\n")?
+        .with_file(
+            "project/ty.toml",
+            "[rules]\nunresolved-reference = 'warn'\n",
+        )?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    server.open_text_document(main, "missing\n", 1);
+    let opened = server.await_notification::<PublishDiagnosticsNotification>();
+
+    server.add_workspace_folder(project, None)?;
+    server.change_workspace_folders([project], []);
+    server = server.wait_until_workspaces_are_initialized();
+    let added = server.await_notification::<PublishDiagnosticsNotification>();
+
+    let messages = |params: &PublishDiagnosticsParams| -> Vec<String> {
+        params
+            .diagnostics
+            .iter()
+            .map(|diagnostic| format!("{:?}: {:?}", diagnostic.severity, diagnostic.message))
+            .collect()
+    };
+    assert_eq!(
+        messages(&opened),
+        [r#"Some(Error): String("Name `missing` used when not defined")"#]
+    );
+    assert_eq!(added.uri, server.file_uri(main));
+    assert_eq!(
+        messages(&added),
+        [r#"Some(Warning): String("Name `missing` used when not defined")"#]
+    );
+
+    Ok(())
+}
+
+/// a document the client opened before it added the folder that holds it, and that is not on
+/// disk, is a file of the folder's project as it is of one that existed when it was opened
+#[test]
+fn document_not_on_disk_opened_before_the_folder_is_added() -> Result<()> {
+    let project = SystemPath::new("project");
+    let unsaved = SystemPath::new("project/unsaved.py");
+    let workspace = |server: &mut TestServer| {
+        let root = server
+            .file_uri("")
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned();
+        condensed_workspace_diagnostic_snapshot(server.workspace_diagnostic_request(None, None))
+            .replace(&root, "<root>")
+    };
+
+    let mut server = start_without_workspace_folders(&[("project/main.py", "")])?;
+    server.open_text_document(unsaved, "missing\n", 1);
+    server.add_workspace_folder(project, None)?;
+    server.change_workspace_folders([project], []);
+    server = server.wait_until_workspaces_are_initialized();
+    let late = workspace(&mut server);
+
+    assert_snapshot!(late, @"
+    <root>/project/unsaved.py
+    	0:0..0:7[ERROR]: Name `missing` used when not defined
+    ");
+
+    let mut fresh = TestServerBuilder::new()?
+        .with_initialization_options(
+            &ClientOptions::default().with_diagnostic_mode(DiagnosticMode::Workspace),
+        )
+        .with_current_directory(SystemPath::new("editor"))?
+        .with_file("project/main.py", "")?
+        .with_workspace(project, None)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    fresh.open_text_document(unsaved, "missing\n", 1);
+    assert_eq!(late, workspace(&mut fresh));
 
     Ok(())
 }

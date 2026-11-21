@@ -907,7 +907,7 @@ impl Session {
             );
         }
         self.discard_unregistered_projects(client);
-        self.synchronize_open_documents();
+        self.synchronize_open_documents(client);
 
         if let Some(global_options) = global_options {
             let global_settings = global_options.into_settings();
@@ -1347,7 +1347,7 @@ impl Session {
                 .register_working_directory(working_directory);
         }
         self.discard_unregistered_projects(client);
-        self.synchronize_open_documents();
+        self.synchronize_open_documents(client);
 
         Ok(())
     }
@@ -1769,20 +1769,26 @@ impl Session {
     }
 
     /// opens every open document in the project the session now analyses it in, and closes it in
-    /// every other, after the projects changed
+    /// every other, after the projects changed, and publishes the diagnostics of each to a client
+    /// that does not pull them
     ///
     /// a project made for a workspace folder the client added after opening documents in it, or
     /// the project a document falls to once the one it was analysed in is removed, has to hold the
     /// document as open as a project that existed when the document was opened does: a server that
     /// checks open files only checks no other, and an unsaved document is known to no project it
     /// was not opened in
-    fn synchronize_open_documents(&mut self) {
+    fn synchronize_open_documents(&mut self, client: &Client) {
         let documents: Vec<OpenDocumentHandle> = self.file_document_handles().collect();
         for document in documents {
             let path = document.notebook_or_file_path();
-            let selected = self
+            let Some(selected) = self
                 .project_state_for_document(path)
-                .map(|(root, _)| root.to_path_buf());
+                .map(|(root, _)| root.to_path_buf())
+            else {
+                continue;
+            };
+
+            let mut open_in_selected = false;
             for (root, project) in &mut self.projects {
                 let db = &mut project.db;
                 let file = match path {
@@ -1792,31 +1798,43 @@ impl Session {
                         .try_virtual_file(virtual_path)
                         .map(|virtual_file| virtual_file.file()),
                 };
-                let is_open = file.is_some_and(|file| db.is_open_file(file));
-                if selected.as_ref() == Some(root) {
-                    if !is_open {
-                        // whatever the database read of the file while another project held it
-                        // open is stale: edits to an open document reach only the database it is
-                        // open in
-                        match path {
-                            AnySystemPath::System(system_path) => {
-                                File::sync_path(db, system_path);
-                            }
-                            AnySystemPath::SystemVirtual(virtual_path) => {
-                                if let Some(virtual_file) =
-                                    db.files().try_virtual_file(virtual_path)
-                                {
-                                    virtual_file.sync(db);
-                                }
-                            }
-                        }
-                        open_document_in_project(db, &document);
-                    }
-                } else if is_open && let Some(file) = file {
+                let Some(file) = file.filter(|file| db.is_open_file(*file)) else {
+                    continue;
+                };
+                if *root == selected {
+                    open_in_selected = true;
+                } else {
                     db.project().close_file(db, file);
                 }
             }
+            if open_in_selected {
+                continue;
+            }
+
+            // opened as the client's `didOpen` opens it, so the project takes in a file that is
+            // not on disk, and its script membership, as it would have then. a database that held
+            // the document before, while another project was selected for it, never heard of the
+            // edits made since: they reach only the database a document is open in
+            match path {
+                AnySystemPath::System(system_path) => {
+                    self.apply_changes(client, path, &[ChangeEvent::Opened(system_path.clone())]);
+                }
+                AnySystemPath::SystemVirtual(virtual_path) => {
+                    let db = self.project_db_mut(path);
+                    if let Some(virtual_file) = db.files().try_virtual_file(virtual_path) {
+                        virtual_file.sync(db);
+                    }
+                }
+            }
+            if !matches!(document.language_id(), LanguageId::Other) {
+                open_document_in_project(self.project_db_mut(path), &document);
+            }
         }
+
+        // a client that does not pull diagnostics is told what changed: a document can be
+        // checked in another project now, with other settings, or checked at all where it was
+        // not
+        publish_all_document_diagnostics(self, client);
     }
 
     /// Returns a reference to the index.
