@@ -123,15 +123,17 @@ module python imports, so these are not reported:
 
 a module the checker resolves where python finds nothing of its name is reported
 and refused too, as the program would fail to import it: one of an extra search
-path or a module root outside the project, which the build never lays out, and a
-source an ignore file hides, which the build never transpiles. a module the build
-leaves out by a rule is not: one the project excludes, or `build.exclude` does
-where it is no `.by` source, which the build transpiles all the same, one in a
-directory named `build`, `out`, `target`, `env` or `__pycache__`, and a symlink,
-which the checker reads through, which says it is no module of the program. an
-import of one passes the checker and fails when the program runs. nor is a stub
-with nothing of its name where python looks, which declares a module the program
-gets by other means
+path or a module root outside the project, which the build never lays out, at
+each import of it. a source an ignore file hides, which the build never
+transpiles, is refused, though the checker, which reads an ignore file only to
+choose the files it checks, does not report it. a module the build leaves out by
+a rule is not reported: one the project excludes, or `build.exclude` does where
+it is no `.by` source, which the build transpiles all the same, one in a hidden
+directory or in one named `build`, `out`, `target`, `env`, `site-packages`,
+`.pytest_cache` or `__pycache__`, and a symlink, which the checker reads through,
+which says it is no module of the program. an import of one is reported, as the
+built program cannot import it. nor is a stub with nothing of its name where
+python looks, which declares a module the program gets by other means
 
 a namespace package the checker reads where python finds nothing, such as a
 directory of bytecode caches, is not reported itself: the modules inside it are,

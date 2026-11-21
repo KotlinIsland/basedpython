@@ -8734,8 +8734,8 @@ project root, and the program is given the project's search paths on `PYTHONPATH
 project root for a module run as `python -m` runs one, and a script's own directory for a script. In
 each directory, python imports a package before a module of one name, an extension module before a
 source and a module before a namespace package, and it never reads a stub. `by check` searches the
-same directories but the project root at the head, and takes the first module or package it finds.
-Where the two take a name for different modules, the program runs other code than the code that was
+same directories but not the one at the head, and takes the first module or package it finds. Where
+the two take a name for different modules, the program runs other code than the code that was
 checked: a name the project root provides is python's first, while `by check` reads it from the
 project root only where the project root is a module root, and only in its place among them.
 
@@ -8753,14 +8753,16 @@ module of the other is reported as unresolved.
 
 A module `by check` resolves where python finds nothing of its name is reported too, as a program
 `by check` passes would fail to import it: one of an extra search path or a module root outside the
-project, which the build never lays out, and a source an ignore file hides, which the build never
-transpiles. Not so a module the build leaves out by a rule: one the project excludes, or
-`build.exclude` does where it is no basedpython source, one in a hidden directory or in one named
-`build`, `out`, `target`, `env`, `site-packages` or `__pycache__`, and a symlink, which `by check`
-reads through and the build never lays out, which says it is no module of the program. Nor a stub,
-which declares a module the program gets by other means, as an extension module built after the
-project. A namespace package python finds nothing of is no disagreement of its own: the names inside
-it are asked about in turn.
+project, which the build never lays out, at each import of it. A source an ignore file hides, which
+the build never transpiles, is refused by `by build` and `by run`, but not reported: `by check`
+reads an ignore file only to choose the files it checks. Not so a module the build leaves out by a
+rule: one the project excludes, or `build.exclude` does where it is no basedpython source, one in a
+hidden directory or in one named `build`, `out`, `target`, `env`, `site-packages`, `.pytest_cache`
+or `__pycache__`, and a symlink, which `by check` reads through and the build never lays out, which
+says it is no module of the program, though an import of one is reported. Nor a stub, which declares
+a module the program gets by other means, as an extension module built after the project. A
+namespace package python finds nothing of is no disagreement of its own: the names inside it are
+asked about in turn.
 
 A file below no module root and no extra search path is no module an import can name, so it runs
 only as a script, with its own directory at the head. Each name the program it starts imports, what
