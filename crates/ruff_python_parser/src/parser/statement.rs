@@ -2502,7 +2502,7 @@ impl<'src> Parser<'src> {
                 return statements;
             }
             self.add_error(
-                ParseErrorType::OtherError(
+                ParseErrorType::ExpectedIndentedBlock(
                     "Expected an indented block after `enum` declaration".to_string(),
                 ),
                 if self.current_token_range().is_empty() {
@@ -2513,7 +2513,7 @@ impl<'src> Parser<'src> {
             );
         } else {
             self.add_error(
-                ParseErrorType::OtherError(
+                ParseErrorType::ExpectedIndentedBlock(
                     "Expected an indented block after `enum` declaration".to_string(),
                 ),
                 self.current_token_range(),
@@ -7300,7 +7300,7 @@ impl<'src> Parser<'src> {
             // match foo:
             // case _: ...
             self.add_error(
-                ParseErrorType::OtherError(
+                ParseErrorType::ExpectedIndentedBlock(
                     "Expected an indented block after `match` statement".to_string(),
                 ),
                 self.current_token_range(),
@@ -7851,7 +7851,7 @@ impl<'src> Parser<'src> {
             // # at the newline token after `:`
             // if True:
             self.add_error(
-                ParseErrorType::OtherError(format!(
+                ParseErrorType::ExpectedIndentedBlock(format!(
                     "Expected an indented block after {parent_clause}"
                 )),
                 if self.current_token_range().is_empty() {

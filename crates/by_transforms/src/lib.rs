@@ -440,19 +440,100 @@ impl RuntimeRequirements {
 /// python needs installed to run
 pub type TranspileReport = (String, Vec<Option<u32>>, Columns, RuntimeRequirements);
 
-/// the first error the parser found in the source of `file`, which no transpile of it can lower
-/// past, worded as the parser words it and at its place in the source
-pub fn source_syntax_error(db: &dyn ty_python_semantic::Db, file: File) -> Option<TranspileError> {
+/// the class of python's exception a syntax error of a module's source is raised as
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntaxErrorClass {
+    SyntaxError,
+    /// an indentation python does not expect, a dedent to none of the indentations open, or a
+    /// clause with no indented block after it
+    IndentationError,
+    /// an indentation that tabs and spaces measure in different orders
+    TabError,
+}
+
+impl SyntaxErrorClass {
+    /// the name of python's exception
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SyntaxError => "SyntaxError",
+            Self::IndentationError => "IndentationError",
+            Self::TabError => "TabError",
+        }
+    }
+}
+
+/// a syntax error of the source of a module, which python would raise as it compiled the module
+#[derive(Clone, Debug)]
+pub struct SourceSyntaxError {
+    pub class: SyntaxErrorClass,
+    /// the error as the parser words it
+    pub message: String,
+    /// where it is in the source, `None` for one python names no place of
+    pub range: Option<ruff_text_size::TextRange>,
+}
+
+/// the first syntax error of the source of `file`, for the python it targets: one the parser
+/// found, or failing that, syntax the target python does not have, which the lowering keeps as it
+/// is. no transpile of it can lower past it
+pub fn first_source_syntax_error(
+    db: &dyn ty_python_semantic::Db,
+    file: File,
+) -> Option<SourceSyntaxError> {
+    use ruff_python_parser::{LexicalErrorType, ParseErrorType};
+
     let parsed = ruff_db::parsed::parsed_module(
         db,
         ty_python_semantic::Db::program_file(db, file).python_file(db),
     )
     .load(db);
-    let first = parsed.errors().first()?;
+    if let Some(first) = parsed.errors().first() {
+        // python's class for each kind of error the parser has. a null byte is python's own
+        // refusal of the whole source, which names no place in it
+        let (class, message, range) = match &first.error {
+            ParseErrorType::Lexical(LexicalErrorType::UnrecognizedToken { tok: '\0' }) => (
+                SyntaxErrorClass::SyntaxError,
+                "source code cannot contain null bytes".to_owned(),
+                None,
+            ),
+            ParseErrorType::UnexpectedIndentation
+            | ParseErrorType::ExpectedIndentedBlock(_)
+            | ParseErrorType::Lexical(LexicalErrorType::IndentationError) => (
+                SyntaxErrorClass::IndentationError,
+                first.error.to_string(),
+                Some(first.location),
+            ),
+            ParseErrorType::Lexical(LexicalErrorType::TabError) => (
+                SyntaxErrorClass::TabError,
+                first.error.to_string(),
+                Some(first.location),
+            ),
+            error => (
+                SyntaxErrorClass::SyntaxError,
+                error.to_string(),
+                Some(first.location),
+            ),
+        };
+        return Some(SourceSyntaxError {
+            class,
+            message,
+            range,
+        });
+    }
+    let unsupported = parsed.unsupported_syntax_errors().first()?;
+    Some(SourceSyntaxError {
+        class: SyntaxErrorClass::SyntaxError,
+        message: unsupported.to_string(),
+        range: Some(unsupported.range),
+    })
+}
+
+/// [`first_source_syntax_error`], as the transpile of `file` fails for it
+pub fn source_syntax_error(db: &dyn ty_python_semantic::Db, file: File) -> Option<TranspileError> {
+    let error = first_source_syntax_error(db, file)?;
     Some(TranspileError {
-        message: first.error.to_string(),
+        message: error.message,
         output_range: None,
-        by_range: Some(first.location),
+        by_range: error.range,
         kind: TranspileErrorKind::SourceSyntax,
     })
 }

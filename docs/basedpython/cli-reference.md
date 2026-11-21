@@ -137,8 +137,12 @@ out, one in a directory the project reaches through a link to outside it or one 
 configuration excludes, is a module of the program as the checker reads it: it is
 transpiled with the rest, and what is wrong in it is not reported, as the checker
 reports nothing of it. one whose source does not parse is not transpiled: as python, the
-program meets the `SyntaxError` at its place in the `.by` when it imports the module, and
-never when it imports it only for the checker, under `if TYPE_CHECKING:`
+program meets the `SyntaxError` at its place in the `.by` when it imports the module, by
+its name or by one it computes, and never when it imports it only for the checker, under
+`if TYPE_CHECKING:`. so does one with syntax the python it runs on does not have, and one
+that is not utf-8, which a `.by` always is, a coding declaration or none. it is the
+`IndentationError` or `TabError` python raises for an error of indentation, and is worded,
+and placed, as the checker reports the error, which python words in its own way
 
 a module name runs as `python -m` runs one, but with the project's directories on
 `sys.path` in place of the working directory, and a path runs the file as a script,
@@ -215,7 +219,8 @@ as it is then, and transpiles it with the run's configuration, and the module ru
 was saved, at its lines. a `.by` the program does not check with, because it has an
 error or because a module importing it no longer checks, is not transpiled again: the
 module runs what was transpiled before, at the lines of its python, and the program says
-why once for what the file holds. a python asks once for every module saved since it
+why once for what the file holds. one saved with a source that does not parse raises its
+`SyntaxError` as it is imported or reloaded, as a `.py` does. a python asks once for every module saved since it
 last asked, and what `by` found answers every python of the program while nothing it
 read has changed. the stamps a `build:` block reads that `by` works out for itself, the
 commit and `BUILT_AT` among them, are worked out again for such a module, which is

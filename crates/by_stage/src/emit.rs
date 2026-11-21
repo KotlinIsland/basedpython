@@ -485,36 +485,79 @@ pub fn with_helper_name_clashes(
     checked
 }
 
-/// a module of the program whose source does not parse, which a program run in place does not
-/// transpile: importing it raises the `SyntaxError` python raises for a module that does not parse,
-/// at this place in its source, 1-based lines and columns as python counts them
-#[derive(Debug, Clone, serde::Serialize)]
+/// a module of the program whose source python could not compile, which a program run in place
+/// does not transpile: importing it raises the exception python raises for a module whose source
+/// does not parse, at this place in its source, 1-based lines and columns as python counts them,
+/// worded as the parser words it
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Unparsed {
     /// the digest of the source this describes, which a source saved since no longer has
     digest: String,
+    /// the name of python's exception, `SyntaxError`, `IndentationError` or `TabError`
+    class: String,
     /// the error as the parser words it
     message: String,
-    line: usize,
-    column: usize,
-    end_line: usize,
-    end_column: usize,
+    /// where it is, `None` for an error python names no place of
+    line: Option<usize>,
+    column: Option<usize>,
+    end_line: Option<usize>,
+    end_column: Option<usize>,
 }
 
-/// what makes the module at `file` [`Unparsed`], or `None` for one whose source parses
+/// what makes the module at `file` [`Unparsed`], or `None` for one whose source parses: a syntax
+/// error for the python it targets, or a source that is not utf-8, which is what the checker
+/// reads a `.by` as, a coding declaration or none
 pub fn unparsed(db: &ProjectDatabase, file: File) -> Option<Unparsed> {
-    let error = by_transforms::source_syntax_error(db, file)?;
-    let range = error.by_range?;
     let source = source_text(db, file);
+    if source.read_error().is_some() {
+        return undecodable(db, file);
+    }
+    let error = by_transforms::first_source_syntax_error(db, file)?;
     let lines = ruff_db::source::line_index(db, file);
-    let start = lines.line_column(range.start(), source.as_str());
-    let end = lines.line_column(range.end(), source.as_str());
+    let start = error
+        .range
+        .map(|range| lines.line_column(range.start(), source.as_str()));
+    let end = error
+        .range
+        .map(|range| lines.line_column(range.end(), source.as_str()));
     Some(Unparsed {
         digest: crate::sourcemap::content_digest(source.as_bytes()),
+        class: error.class.name().to_owned(),
         message: error.message,
-        line: start.line.get(),
-        column: start.column.get(),
-        end_line: end.line.get(),
-        end_column: end.column.get(),
+        line: start.map(|start| start.line.get()),
+        column: start.map(|start| start.column.get()),
+        end_line: end.map(|end| end.line.get()),
+        end_column: end.map(|end| end.column.get()),
+    })
+}
+
+/// the [`Unparsed`] of a `.by` that is not utf-8, which python raises a `SyntaxError` for, at its
+/// first byte that is no part of a utf-8 character, worded as python's codec words why, or `None`
+/// for one that cannot be read at all
+fn undecodable(db: &ProjectDatabase, file: File) -> Option<Unparsed> {
+    let bytes = std::fs::read(file.path(db).as_system_path()?.as_std_path()).ok()?;
+    let error = std::str::from_utf8(&bytes).err()?;
+    let at = error.valid_up_to();
+    let byte = bytes[at];
+    let reason = match error.error_len() {
+        None => "unexpected end of data",
+        Some(_) if (0x80..=0xc1).contains(&byte) || byte >= 0xf5 => "invalid start byte",
+        Some(_) => "invalid continuation byte",
+    };
+    let line_start = memchr::memrchr(b'\n', &bytes[..at]).map_or(0, |newline| newline + 1);
+    let line = memchr::memchr_iter(b'\n', &bytes[..at]).count() + 1;
+    let column = at - line_start + 1;
+    Some(Unparsed {
+        digest: crate::sourcemap::content_digest(&bytes),
+        class: "SyntaxError".to_owned(),
+        message: format!(
+            "(unicode error) 'utf-8' codec can't decode byte 0x{byte:02x} in position {at}: \
+             {reason}"
+        ),
+        line: Some(line),
+        column: Some(column),
+        end_line: Some(line),
+        end_column: Some(column),
     })
 }
 

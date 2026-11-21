@@ -237,12 +237,26 @@ pub struct Refusal {
     diagnostics: Vec<String>,
 }
 
+/// a `.by` module whose source does not parse, which raises its `SyntaxError` as python raises
+/// one for a `.py` that does not parse, as it is imported
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct UnparsedModule {
+    /// the file asked about, as it was named
+    source: PathBuf,
+    unparsed: crate::emit::Unparsed,
+    /// the parser's error, one line, as a refusal carries the checker's, see
+    /// [`Retranspile::refusing_unparsed`]
+    #[serde(skip)]
+    diagnostics: Vec<String>,
+}
+
 /// what became of one module of a [`retranspile`]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum Retranspile {
     Transpiled(Retranspiled),
     Directory(Directory),
+    Unparsed(UnparsedModule),
     Refused(Refusal),
 }
 
@@ -259,6 +273,22 @@ impl Retranspile {
 
     pub fn is_refused(&self) -> bool {
         matches!(self, Self::Refused(_))
+    }
+
+    /// the answer, with a module whose source does not parse refused, for its parser's error: what
+    /// a client that swaps a module into a running program reads, which cannot swap in one python
+    /// would raise a `SyntaxError` for importing. the runner, which raises that `SyntaxError`,
+    /// reads [`Retranspile::Unparsed`] itself
+    #[must_use]
+    pub fn refusing_unparsed(self) -> Self {
+        match self {
+            Self::Unparsed(unparsed) => Self::Refused(Refusal {
+                refused: format!("`{}` does not parse", unparsed.source.display()),
+                source: unparsed.source,
+                diagnostics: unparsed.diagnostics,
+            }),
+            other => other,
+        }
     }
 
     /// the answer as `by retranspile` prints it, a line of json, and as the run directory records
@@ -576,6 +606,20 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                 continue;
             }
         };
+        // what does not parse is a `SyntaxError` as it is imported, as python raises one, whatever
+        // else the program checks with
+        if let Some(unparsed) = crate::emit::unparsed(&db, source.1) {
+            let diagnostics = by_transforms::source_syntax_error(&*db, source.1)
+                .map(|error| crate::emit::transpile_failure_diagnostic(source.1, &error))
+                .into_iter()
+                .collect::<Vec<_>>();
+            outcomes.push(Retranspile::Unparsed(UnparsedModule {
+                source: file.clone(),
+                unparsed,
+                diagnostics: render_diagnostics(&*db, &diagnostics),
+            }));
+            continue;
+        }
         if !blocking.is_empty() {
             outcomes.push(refuse(
                 file,
@@ -674,6 +718,9 @@ mod tests {
                 }
                 Retranspile::Directory(directory) => {
                     format!("directory {}", directory.source.display())
+                }
+                Retranspile::Unparsed(unparsed) => {
+                    format!("unparsed {}", unparsed.source.display())
                 }
             })
             .collect();

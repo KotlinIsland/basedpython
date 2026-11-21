@@ -208,6 +208,9 @@ pub enum ParseErrorType {
 
     /// An unexpected indentation was found during parsing.
     UnexpectedIndentation,
+    /// basedpython: a clause or a declaration was not followed by the indented block it takes,
+    /// which python raises as an `IndentationError`. carries the rendered message
+    ExpectedIndentedBlock(String),
     /// The statement being parsed cannot be `async`.
     UnexpectedTokenAfterAsync(TokenKind),
     /// Ipython escape command was found
@@ -341,6 +344,7 @@ impl std::fmt::Display for ParseErrorType {
             }
             ParseErrorType::ExpectedExpression => f.write_str("Expected an expression"),
             ParseErrorType::UnexpectedIndentation => f.write_str("Unexpected indentation"),
+            ParseErrorType::ExpectedIndentedBlock(message) => f.write_str(message),
             ParseErrorType::InvalidAssignmentTarget => f.write_str("Invalid assignment target"),
             ParseErrorType::InvalidAnnotatedAssignmentTarget => {
                 f.write_str("Invalid annotated assignment target")
@@ -442,6 +446,9 @@ pub enum LexicalErrorType {
     MissingUnicodeRbrace,
     /// The indentation is not consistent.
     IndentationError,
+    /// basedpython: an indentation that tabs and spaces measure in different orders, which python
+    /// raises as a `TabError`
+    TabError,
     /// An unrecognized token was encountered.
     UnrecognizedToken { tok: char },
     /// An f-string error containing the [`InterpolatedStringErrorType`].
@@ -485,6 +492,7 @@ impl std::fmt::Display for LexicalErrorType {
             Self::IndentationError => {
                 write!(f, "unindent does not match any outer indentation level")
             }
+            Self::TabError => write!(f, "inconsistent use of tabs and spaces in indentation"),
             Self::UnrecognizedToken { tok } => {
                 write!(f, "Got unexpected token {tok}")
             }

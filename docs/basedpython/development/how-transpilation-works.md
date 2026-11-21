@@ -517,13 +517,27 @@ otherwise list a `FileFinder`'s, which `_ByDirectoryFinder` is to everything tha
 
 a module the program imports that the project's files leave out
 (`imported_modules_beside`) is checked for nothing, as the checker checks it for
-nothing, and one whose source does not parse (`by_transforms::source_syntax_error`) is
-not transpiled: `_by_project.UNPARSED` holds the digest of its source and where the
-parser found the error, and its loader, `_ByUnparsedLoader`, raises that `SyntaxError`
-as its code, which python's loader of a `.py` raises as it compiles one. python leaves
+nothing, and one whose source python could not compile is not transpiled: one the parser
+finds an error in, one with syntax the python it targets does not have that the lowering
+keeps, as python reports both as it compiles a module
+(`by_transforms::first_source_syntax_error`), and one that is not utf-8, which the checker
+reads a `.by` as, a coding declaration or none. `_by_project.UNPARSED` holds the digest of
+its source, the class of python's exception it is — `IndentationError` for the parser's
+errors of indentation, `TabError` for an indentation its tabs and spaces measure in
+different orders, `SyntaxError` for the rest, a table from the parser's kinds of error —
+and where the error is, worded as the parser words it, which python words otherwise; a
+null byte is python's own refusal of the source, at no place in it. its loader,
+`_ByUnparsedLoader`, raises that exception as its code, which python's loader of a `.py` raises as it compiles one. python leaves
 out of the traceback the frames of its import machinery that called its own compile, and
 the runner's traceback leaves out those that called by's loader. a source saved since is
-asked of `by` as one added is. a transpile refused for any other reason is the
+asked of `by` as one added is, and `by retranspile` answers one it finds does not parse,
+whether the checker reports nothing of it or it is one of the project's own, with where its
+error is (`Retranspile::Unparsed`), which `_ask_by` adds to `_UNPARSED`: a module added,
+imported by a computed name, or saved with a source that does not parse raises its
+`SyntaxError` as it is imported or reloaded. the language server's `by/retranspile`, which a
+debugger reloading a saved module asks, answers such a module as a refusal, with the parser's
+error among its diagnostics (`Retranspile::refusing_unparsed`): there is no transpile to swap
+in. a transpile refused for any other reason is the
 transpiler's, and refuses the run, as for any module of the program
 
 ### a python the program starts

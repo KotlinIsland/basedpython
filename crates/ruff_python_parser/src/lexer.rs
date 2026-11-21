@@ -184,7 +184,7 @@ impl<'src> Lexer<'src> {
                 Ok(_) => {}
                 Err(_) => {
                     return self.push_error(LexicalError::new(
-                        LexicalErrorType::IndentationError,
+                        LexicalErrorType::TabError,
                         self.token_range(),
                     ));
                 }
@@ -345,7 +345,7 @@ impl<'src> Lexer<'src> {
                 Some(TokenKind::Indent)
             }
             Err(_) => Some(self.push_error(LexicalError::new(
-                LexicalErrorType::IndentationError,
+                LexicalErrorType::TabError,
                 self.token_range(),
             ))),
         }

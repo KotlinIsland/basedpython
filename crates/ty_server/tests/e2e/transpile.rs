@@ -729,3 +729,60 @@ fn retranspiling_a_document_that_is_not_a_file_refuses_each_module() -> Result<(
     }
     Ok(())
 }
+
+/// A saved module whose source does not parse is no transpile a reload can swap into the program:
+/// it is refused, with the parser's error at its place in the `.by`, as a module the program does
+/// not check with is refused with the checker's.
+#[test]
+fn retranspiling_a_module_that_does_not_parse_refuses_it_for_the_parse_error() -> Result<()> {
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_file("project/main.by", "import mod\n")?
+        .with_file("project/mod.by", "V: int = 1\n")?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    let root = dunce::canonicalize(server.file_path("project").as_std_path())?;
+    let cache = server.file_path("cache");
+    std::fs::create_dir_all(cache.as_std_path())?;
+    // a run of the project, as `by run` publishes one into the run cache
+    let project = by_stage::project::DiscoveredProject::discover(&root)?;
+    let (db, _, _, root) = by_stage::project::build_run_project_db(&project, None)?;
+    let roots = by_stage::project::module_roots(&db, &root);
+    let record = by_stage::retranspile::RunRecord::new(
+        &root,
+        &roots,
+        &RuntimeLayout::unshipped(),
+        &Config::default(),
+        &db,
+        Vec::new(),
+    )?
+    .render()?;
+    let run = by_stage::run_cache::RunCache::open(cache.as_std_path(), &root)?.publish(|_| {
+        Ok(vec![(
+            std::path::PathBuf::from(by_stage::retranspile::RUN_RECORD_FILENAME),
+            record.clone(),
+        )])
+    })?;
+    std::fs::write(root.join("mod.by"), "V = (2\n")?;
+
+    let answer = server.send_request_await::<Retranspile>(RetranspileParams {
+        text_documents: vec![TextDocumentIdentifier {
+            uri: server.file_uri("project/mod.by"),
+        }],
+        run_directory: run.dir().to_path_buf(),
+    });
+    let refused = answer[0]["refused"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not refused: {answer}"));
+    assert!(refused.ends_with("mod.by` does not parse"), "{answer}");
+    let diagnostics = answer[0]["diagnostics"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no diagnostics: {answer}"));
+    assert_eq!(diagnostics.len(), 1, "{answer}");
+    let diagnostic = diagnostics[0].as_str().unwrap_or_default();
+    assert!(
+        diagnostic.ends_with("mod.by:2:1: error[invalid-syntax] unexpected EOF while parsing"),
+        "{answer}"
+    );
+    Ok(())
+}

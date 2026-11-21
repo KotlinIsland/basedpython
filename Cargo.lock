@@ -441,6 +441,7 @@ dependencies = [
  "dunce",
  "jiff",
  "libc",
+ "memchr",
  "rayon",
  "ruff_db",
  "ruff_python_ast",

@@ -5201,6 +5201,10 @@ class _ByModuleLoader(_bootstrap_external.FileLoader, _bootstrap_external.Source
     def get_code(self, fullname):
         held = _BOOT.hold()
         key = _current_key(self.path)
+        # a `.by` saved since the run started whose source no longer parses: python raises its
+        # `SyntaxError` as it imports or reloads a `.py` that does not
+        if _unparsed(self.path):
+            raise _syntax_error(self.path)
         compile_source = _in_place_compiler(fullname, self.path)
         try:
             code = _by_code(key, compile_source, self.path)
@@ -5330,12 +5334,19 @@ class _ByUnparsedLoader(_ByModuleLoader):
     `SyntaxError` the parser found in it, at its place in the `.by`."""
 
     def get_code(self, fullname):
-        error = _UNPARSED[_by_key(self.path)]
-        text = _source_line(self.path, error["line"]) or None
-        location = (self.path, error["line"], error["column"], text)
-        if sys.version_info >= (3, 10):
-            location += (error["end_line"], error["end_column"])
-        raise SyntaxError(error["message"], location)
+        raise _syntax_error(self.path)
+
+
+def _syntax_error(path):
+    # the exception python raises for the `.by` at `path`, whose source does not parse: a
+    # `SyntaxError`, or the `IndentationError` or `TabError` it is
+    error = _UNPARSED[_by_key(path)]
+    line = error["line"]
+    text = (_source_line(path, line) or None) if line is not None else None
+    location = (path, line, error["column"], text)
+    if sys.version_info >= (3, 10):
+        location += (error["end_line"], error["end_column"])
+    return getattr(builtins, error["class"])(error["message"], location)
 
 
 def _unparsed(path):
@@ -5435,7 +5446,7 @@ class _ByDirectoryFinder(_bootstrap_external.FileFinder):
         if (
             _by_key(found) in _BY_SOURCES
             or _unparsed(found)
-            or (tail in listed and os.path.isfile(found) and _added(found))
+            or (tail in listed and os.path.isfile(found) and (_added(found) or _unparsed(found)))
         ):
             return _by_module_spec(fullname, os.path.join(package_dir, "__init__.by"), package_dir)
         if spec is not None and spec.loader is not None and spec.submodule_search_locations:
@@ -5446,7 +5457,11 @@ class _ByDirectoryFinder(_bootstrap_external.FileFinder):
         ):
             return _directory_package_spec(fullname, package_dir)
         module = os.path.join(self._by_real, tail + ".by")
-        if module in _BY_SOURCES or _unparsed(module) or (tail + ".by" in listed and _added(module)):
+        if (
+            module in _BY_SOURCES
+            or _unparsed(module)
+            or (tail + ".by" in listed and (_added(module) or _unparsed(module)))
+        ):
             return _by_module_spec(fullname, os.path.join(self.path, tail + ".by"))
         return spec
 
@@ -5717,13 +5732,20 @@ def _retranspiled(by_path, key):
     autoreloader starts one for each save, loads each of them in turn."""
     real = _by_key(by_path)
     attempt = (real, _held(by_path))
+    if _unparsed(by_path):
+        return key
     if attempt not in _UNTRANSPILABLE:
         # each named to `by` as the module was found, which a link out of the project can make
         # another path than the one it is kept under here
         asked, named = [attempt], [by_path]
         if key is not None:
             for other, other_key in list(_BY_SOURCES.items()):
-                if other == real or other_key in _STALE or _matches(other_key, other):
+                if (
+                    other == real
+                    or other_key in _STALE
+                    or _matches(other_key, other)
+                    or _unparsed(other)
+                ):
                     continue
                 saved = (other, _held(other))
                 if saved not in _UNTRANSPILABLE:
@@ -5733,6 +5755,9 @@ def _retranspiled(by_path, key):
         new = _BY_SOURCES.get(real)
         if new is not None and new != key:
             return new
+        # one whose source does not parse raises its `SyntaxError` as it is imported
+        if _unparsed(by_path):
+            return key
     failure = _UNTRANSPILABLE.get(attempt, "")
     if key is not None:
         _STALE.add(key)
@@ -5764,6 +5789,13 @@ def _ask_by(asked, paths):
         answers, failure = _retranspile_answers(result, len(paths))
     for index, attempt in enumerate(asked):
         answer = answers[index] if answers is not None else None
+        if answer is not None and "unparsed" in answer:
+            _UNPARSED[attempt[0]] = answer["unparsed"]
+            # why, should the file be saved again before it is imported
+            _UNTRANSPILABLE[attempt] = (
+                f"{answer['unparsed']['class']}: {answer['unparsed']['message']}"
+            )
+            continue
         if answer is not None and "key" in answer:
             new = answer["key"]
             SOURCEMAP[new] = (answer["byPath"], answer["lines"])

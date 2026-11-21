@@ -132,7 +132,12 @@ impl BackgroundRequestHandler for RetranspileRequestHandler {
             ));
         };
         match answered {
-            Ok(answers) => Ok(answers),
+            // a module whose source does not parse is no transpile to swap into the program, and is
+            // refused for the parser's error, as one the program does not check with is
+            Ok(answers) => Ok(answers
+                .into_iter()
+                .map(Retranspile::refusing_unparsed)
+                .collect()),
             // the operation failing rather than refusing: the run's record could not be read, a
             // transpile could not be written. a client has one shape to read, so it is answered
             // as a refusal of each module, with the error's own sentence

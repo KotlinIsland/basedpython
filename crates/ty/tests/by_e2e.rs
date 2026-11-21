@@ -4557,54 +4557,6 @@ fn run_in_place_leaves_os_exec_the_interpreter_s_own() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "yes\n", "{stderr}");
 }
 
-/// a python run in place of a python of the program, which takes over the descriptor of the run
-/// directory's lock it is handed, takes the lock again later without changing the `sys.path` its
-/// program reads, as it imports what it takes the lock with as it starts
-#[cfg(unix)]
-#[test]
-fn run_in_place_takes_the_lock_again_without_changing_sys_path() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
-    fs::write(dir.path().join("late.by"), "V: int = 1\n").unwrap();
-    fs::write(
-        dir.path().join("again.py"),
-        "import os\n\
-         import sys\n\
-         \n\
-         # what `sys.path` is whenever anything is imported\n\
-         seen = []\n\
-         class Watch:\n    \
-             def find_spec(self, name, path=None, target=None):\n        \
-                 seen.append(list(sys.path))\n        \
-                 return None\n\
-         sys.meta_path.insert(0, Watch())\n\
-         path = list(sys.path)\n\
-         boot = sys.modules['_by_boot']\n\
-         # what a daemon closing every descriptor it inherited does\n\
-         os.close(boot._HELD[0])\n\
-         import late\n\
-         print(late.V, all(each == path for each in seen))\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("main.by"),
-        "import os\n\
-         import sys\n\
-         \n\
-         os.execv(sys.executable, [sys.executable, 'again.py'])\n",
-    )
-    .unwrap();
-
-    let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "1 True\n",
-        "{stderr}"
-    );
-}
-
 /// a program that puts calls of its own in `os` and `_thread`, as gevent's and eventlet's monkey
 /// patching do, has a module saved while it runs transpiled again all the same: by's code makes
 /// the interpreter's own calls, and starts `by` with no descriptor of the program's but its
@@ -4688,6 +4640,54 @@ fn run_in_place_starts_by_with_its_standard_descriptors_alone() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         format!("0 False {environment}\n"),
+        "{stderr}"
+    );
+}
+
+/// a python run in place of a python of the program, which takes over the descriptor of the run
+/// directory's lock it is handed, takes the lock again later without changing the `sys.path` its
+/// program reads, as it imports what it takes the lock with as it starts
+#[cfg(unix)]
+#[test]
+fn run_in_place_takes_the_lock_again_without_changing_sys_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(dir.path().join("late.by"), "V: int = 1\n").unwrap();
+    fs::write(
+        dir.path().join("again.py"),
+        "import os\n\
+         import sys\n\
+         \n\
+         # what `sys.path` is whenever anything is imported\n\
+         seen = []\n\
+         class Watch:\n    \
+             def find_spec(self, name, path=None, target=None):\n        \
+                 seen.append(list(sys.path))\n        \
+                 return None\n\
+         sys.meta_path.insert(0, Watch())\n\
+         path = list(sys.path)\n\
+         boot = sys.modules['_by_boot']\n\
+         # what a daemon closing every descriptor it inherited does\n\
+         os.close(boot._HELD[0])\n\
+         import late\n\
+         print(late.V, all(each == path for each in seen))\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import os\n\
+         import sys\n\
+         \n\
+         os.execv(sys.executable, [sys.executable, 'again.py'])\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1 True\n",
         "{stderr}"
     );
 }
@@ -6419,6 +6419,105 @@ fn run_in_place_raises_a_syntax_error_importing_an_excluded_module_that_does_not
     );
     assert!(!traceback.contains("importlib"), "{stderr}");
     assert!(!stderr.contains("transpiler"), "{stderr}");
+}
+
+/// a module whose source does not parse raises its `SyntaxError` as python raises one, however the
+/// program meets it: imported by a computed name, which the checker does not see, or reloaded once
+/// saved with an error, at the `.by` line of it
+#[test]
+fn run_in_place_raises_a_syntax_error_from_a_module_found_not_to_parse_while_it_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"site\"\nversion = \"0\"\n\n[tool.ty.src]\nexclude = [\"ext\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("ext")).unwrap();
+    fs::write(dir.path().join("ext/__init__.by"), "").unwrap();
+    fs::write(dir.path().join("ext/broken.by"), "def f(:\n").unwrap();
+    fs::write(dir.path().join("mod.by"), "V: int = 1\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import importlib\n\
+         \n\
+         import mod\n\
+         \n\
+         for name in ['ext.' + 'broken']:\n    \
+             try:\n        \
+                 importlib.import_module(name)\n    \
+             except SyntaxError as error:\n        \
+                 print(name, error.lineno, error.msg)\n\
+         with open(mod.__file__ ?? '', 'w') as saved:\n    \
+             saved.write('V = (2\\n')\n\
+         try:\n    \
+             importlib.reload(mod)\n\
+         except SyntaxError as error:\n    \
+             print('mod', error.lineno, error.msg)\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "ext.broken 1 Expected a parameter or the end of the parameter list\n\
+         mod 2 unexpected EOF while parsing\n",
+        "{stderr}"
+    );
+}
+
+/// a module added while the program runs that python could not compile raises what python raises
+/// as it imports it: a `SyntaxError` for syntax the python it runs on does not have, and for a
+/// source that is not utf-8, `IndentationError` and `TabError` for indentation, and the refusal of
+/// a null byte, which names no line
+#[test]
+fn run_in_place_raises_python_s_exception_for_a_module_added_that_python_could_not_compile() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(
+        dir.path().join("main.by"),
+        "import importlib\n\
+         import os\n\
+         \n\
+         cases = {\n    \
+             'newer': b'x = t\"a\"\\n',\n    \
+             'latin': b\"x = '\\xe9'\\n\",\n    \
+             'indent': b'x = 1\\n    y = 2\\n',\n    \
+             'tabs': b'if True:\\n\\tx = 1\\n \\ty = 2\\n',\n    \
+             'null': b'x = 1\\x00\\n',\n\
+         }\n\
+         for name, source in cases.items():\n    \
+             with open(name + '.by', 'wb') as written:\n        \
+                 written.write(source)\n    \
+             importlib.invalidate_caches()\n    \
+             try:\n        \
+                 importlib.import_module(name)\n    \
+             except SyntaxError as error:\n        \
+                 print(name, type(error).__name__, error.lineno)\n    \
+             os.remove(name + '.by')\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    // a template string is python 3.14's
+    let newer = Command::new(&python)
+        .args(["-c", "import sys; print(sys.version_info >= (3, 14))"])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "True");
+    let expected = format!(
+        "{}latin SyntaxError 1\nindent IndentationError 2\ntabs TabError 3\nnull SyntaxError None\n",
+        if newer { "" } else { "newer SyntaxError 1\n" }
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected,
+        "{stderr}"
+    );
 }
 
 /// a virtual environment kept in the project is the environment's, not the project's: no module
