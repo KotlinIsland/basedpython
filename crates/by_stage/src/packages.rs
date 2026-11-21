@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ruff_db::Db as _;
-use ruff_db::system::SystemPath;
+use ruff_db::system::{SystemPath, SystemPathBuf};
 use ty_module_resolver::PACKAGE_INITIALIZERS;
 use ty_project::{Db as _, ProjectDatabase};
 
@@ -122,25 +122,24 @@ pub fn directory_packages<'a>(
     packages
 }
 
-/// The source roots a distribution's packages come from.
-///
-/// The project root is always a module root — it is what lets `tests/` and a
-/// script beside it resolve their imports — but for a src-layout project it is
-/// not where the *distribution* lives. `src/app` is a package of this project;
-/// `tests` beside it is not something anyone installs. So when the project
-/// declares somewhere for its modules to live, that is where they live, and the
-/// root counts only when it is the only answer.
-fn packaging_roots(roots: &[PathBuf], root: &Path) -> Vec<PathBuf> {
-    let declared: Vec<PathBuf> = roots
-        .iter()
-        .filter(|candidate| candidate.as_path() != root)
-        .cloned()
-        .collect();
-    if declared.is_empty() {
-        vec![root.to_path_buf()]
-    } else {
-        declared
-    }
+/// The source roots a distribution's packages come from, of the project `db` holds rooted at
+/// `root`, as [`ty_module_resolver::packaging_roots`] says, which the wheel rule of `by check` asks
+/// of too.
+fn packaging_roots(db: &ProjectDatabase, root: &Path) -> Vec<PathBuf> {
+    let Some(system_root) = SystemPath::from_std_path(root) else {
+        return vec![root.to_path_buf()];
+    };
+    let environment = db.project().program(db).resolver_environment(db);
+    ty_module_resolver::packaging_roots(
+        environment
+            .search_paths(db)
+            .first_party_roots()
+            .map(SystemPath::to_path_buf),
+        system_root,
+    )
+    .into_iter()
+    .map(SystemPathBuf::into_std_path_buf)
+    .collect()
 }
 
 /// a top-level package the build produced
@@ -153,8 +152,13 @@ pub struct StagedPackage {
 }
 
 /// The top-level packages the build produced, as a distribution would ship them.
-pub fn staged_packages(staging: &Staging, roots: &[PathBuf], root: &Path) -> Vec<StagedPackage> {
-    let packaging = packaging_roots(roots, root);
+pub fn staged_packages(
+    db: &ProjectDatabase,
+    staging: &Staging,
+    roots: &[PathBuf],
+    root: &Path,
+) -> Vec<StagedPackage> {
+    let packaging = packaging_roots(db, root);
     // what each path was produced from, which says the root it came out of and the module it is:
     // the file it was written from, or for a directory package's initializer, which is produced
     // from no file, the initializer of the directory it initializes

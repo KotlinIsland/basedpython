@@ -669,3 +669,44 @@ fn a_file_named_twice_is_answered_once() {
     assert!(ok, "{answer}");
     assert_eq!(answer["files"].as_array().unwrap().len(), 1, "{answer}");
 }
+
+/// A file staged again into a tree is the project as it now is, which the tree then holds: a `.py`
+/// added at the project root of a mirror, ahead of the module root `src` whose package of its name
+/// the checker reads, is refused as `by build` refuses the project
+#[test]
+fn a_file_the_build_would_refuse_the_project_for_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"p\"\nversion = \"0.1.0\"\nrequires-python = \">=3.13\"\n\
+         [tool.ty.environment]\nroot = [\"src\", \".\"]\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+    std::fs::write(dir.path().join("src/app/__init__.by"), "X = 1\n").unwrap();
+    let built = by_command()
+        .args(["build", "--out", "build", "--layout", "mirror"])
+        .current_dir(dir.path())
+        .status()
+        .expect("`by build` should run");
+    assert!(built.success(), "`by build` failed");
+
+    std::fs::write(dir.path().join("app.py"), "X = 2\n").unwrap();
+    let (ok, answer) = restage(dir.path(), "app.py");
+    assert!(!ok, "{answer}");
+    assert!(
+        answer
+            .refused()
+            .contains("while once the project is laid out, python imports `app` from"),
+        "{answer}"
+    );
+    let rebuilt = by_command()
+        .args(["build", "--out", "build", "--layout", "mirror"])
+        .current_dir(dir.path())
+        .output()
+        .expect("`by build` should run");
+    assert!(
+        !rebuilt.status.success(),
+        "`by build` refuses the project too"
+    );
+}

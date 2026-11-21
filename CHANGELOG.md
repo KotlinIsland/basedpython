@@ -60,6 +60,10 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
     from it, provides for another module than the checker reads. two module roots providing one
     name are no longer reported where python, searching them in the checker's order, takes the
     one the checker reads
+- `unshippable-first-party-module` asks the same of a project packaged with `basedpython.build`
+    as a wheel installs it: a package two packaging roots provide, one named as a module of the
+    standard library's, and an import, in a module the wheel ships, of one it does not ship.
+    `uv build` refuses to package what it reports
 
 ### django
 

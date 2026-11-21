@@ -1781,6 +1781,8 @@ fn script_dependency_changes() -> anyhow::Result<()> {
             # requires-python = ">=3.12"
             # [tool.ty.environment]
             # extra-paths = ["../dependencies"]
+            # [tool.ty.rules]
+            # shadowed-first-party-module = "ignore"
             # ///
             from dependency import value
             result: int = value
@@ -1796,7 +1798,7 @@ fn script_dependency_changes() -> anyhow::Result<()> {
 
     assert_snapshot!(
         case.render_diagnostics(&case.db().check()),
-        @r#"script.py:8:15: error[invalid-assignment] Object of type `Literal["wrong"]` is not assignable to `int`"#
+        @r#"script.py:10:15: error[invalid-assignment] Object of type `Literal["wrong"]` is not assignable to `int`"#
     );
     Ok(())
 }
@@ -1895,6 +1897,9 @@ fn nested_search_path_picks_up_missed_dependency_edit() -> anyhow::Result<()> {
             r#"
             [tool.ty.environment]
             extra-paths = ["../dependencies"]
+
+            [tool.ty.rules]
+            shadowed-first-party-module = "ignore"
             "#,
         )
     })?;
@@ -1917,6 +1922,9 @@ fn nested_search_path_picks_up_missed_dependency_edit() -> anyhow::Result<()> {
         r#"
         [tool.ty.environment]
         extra-paths = ["../dependencies/pkg"]
+
+        [tool.ty.rules]
+        shadowed-first-party-module = "ignore"
         "#,
     )?;
     let changes = case.take_watch_changes(event_for_file("pyproject.toml"));

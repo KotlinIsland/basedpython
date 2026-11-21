@@ -1463,7 +1463,8 @@ fn run_and_build_refuse_a_module_check_reads_and_the_build_leaves_out() {
 /// a module `by check` resolves where python, importing from the tree, finds nothing of its name
 /// is refused by `by run` and `by build` even where no other directory provides the name: one of
 /// an extra search path outside the project, which the build never lays out, and one an ignore
-/// file hides, which it never transpiles
+/// file hides, which it never transpiles. `by check` reports the module of the extra search path
+/// at its import, no file of it being one `by check` checks
 #[test]
 fn run_and_build_refuse_a_module_the_build_never_lays_out() {
     struct Layout {
@@ -1473,6 +1474,8 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
         /// the module the program imports, which python finds nothing of
         module: &'static str,
         main: &'static str,
+        /// whether `by check` reports the module at its import
+        reported_at_import: bool,
     }
     let layouts = [
         Layout {
@@ -1481,6 +1484,7 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
             files: &[("../shared/helpers.py", "v = \"shared\"\n")],
             module: "helpers",
             main: "src/main.by",
+            reported_at_import: true,
         },
         Layout {
             name: "ignored",
@@ -1488,6 +1492,7 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
             files: &[(".ignore", "src/gen.by\n"), ("src/gen.by", "v = \"gen\"\n")],
             module: "gen",
             main: "src/main.by",
+            reported_at_import: false,
         },
     ];
     for Layout {
@@ -1496,6 +1501,7 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
         files,
         module,
         main,
+        reported_at_import,
     } in layouts
     {
         let scratch = Scratch::new(format_args!("by_cli_never_laid_out_{name}"));
@@ -1532,6 +1538,24 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
                 && stderr.contains(&format!("python finds no `{module}` to import"))
         };
 
+        if reported_at_import {
+            let checked = by(&[
+                "check",
+                "--error",
+                "shadowed-first-party-module",
+                "--output-format",
+                "concise",
+            ]);
+            let stdout = String::from_utf8_lossy(&checked.stdout);
+            assert!(
+                !checked.status.success()
+                    && stdout.contains(&format!(
+                        "{main}:1:1: error[shadowed-first-party-module] Module `{module}`"
+                    )),
+                "{name}: `by check` reports the module at its import\n{checked:?}"
+            );
+        }
+
         let ran = by(&["run", "main"]);
         assert!(
             refused(&ran),
@@ -1542,6 +1566,205 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
         assert!(
             refused(&built),
             "{name}: `by build` refuses the module\n{built:?}"
+        );
+    }
+}
+
+/// `by run` and `by build` refuse a name `by check` reports whether or not the rule is enabled, but
+/// not one each report of which a comment suppresses, which is the checker's verdict on it: a module
+/// of an extra search path outside the project, imported in two modules, is refused while one of
+/// the imports is reported, and taken once both are suppressed, python then failing to import it
+#[test]
+fn run_and_build_take_a_name_each_report_of_which_is_suppressed() {
+    let scratch = Scratch::new("by_cli_suppressed_report");
+    let dir = scratch.join("project");
+    let write = |path: &str, contents: &str| {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    };
+    write(
+        "pyproject.toml",
+        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+         [tool.ty.environment]\nextra-paths = [\"../shared\"]\n\
+         [tool.ty.rules]\nshadowed-first-party-module = \"ignore\"\n",
+    );
+    write("../shared/helpers.py", "v = 'shared'\n");
+    write(
+        "src/main.by",
+        "import other\nimport helpers  # ty: ignore[shadowed-first-party-module]\n\n\
+         print(helpers.v, other.v)\n",
+    );
+    write("src/other.by", "import helpers\n\nv = helpers.v\n");
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+    let refused = |output: &std::process::Output| {
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .contains("`by check` resolves the module `helpers` to")
+    };
+
+    let ran = by(&["run", "main"]);
+    assert!(
+        refused(&ran),
+        "`by run` refuses the name one import reports\n{ran:?}"
+    );
+    let built = by(&["build"]);
+    assert!(refused(&built), "`by build` refuses it\n{built:?}");
+
+    write(
+        "src/other.by",
+        "import helpers  # ty: ignore[shadowed-first-party-module]\n\nv = helpers.v\n",
+    );
+    let checked = by(&["check", "--error", "shadowed-first-party-module"]);
+    assert!(checked.status.success(), "`by check` passes\n{checked:?}");
+    let ran = by(&["run", "main"]);
+    assert!(
+        !refused(&ran)
+            && String::from_utf8_lossy(&ran.stderr)
+                .contains("ModuleNotFoundError: No module named 'helpers'"),
+        "`by run` runs the program, which fails to import the name\n{ran:?}"
+    );
+    let built = by(&["build"]);
+    assert!(built.status.success(), "`by build` builds\n{built:?}");
+}
+
+/// a file below no module root runs only as a script, with its own directory at the head of
+/// `sys.path`: `by check` reports, and `by run` and `by build` refuse, a name the program it runs
+/// imports that python takes from that directory, the script importing its own name and a module
+/// it imports one of a file beside it, while a file beside a script that nothing imports is
+/// nothing to either. a mirror `by build` refuses holds no launcher to start the program with
+#[test]
+fn check_run_and_build_take_a_script_with_its_own_directory_at_the_head() {
+    struct Layout {
+        name: &'static str,
+        files: &'static [(&'static str, &'static str)],
+        script: &'static str,
+        /// the import of the script the name is reported at, and the file python takes it from,
+        /// `None` for a script that runs
+        refused: Option<(&'static str, &'static str)>,
+    }
+    let layouts = [
+        Layout {
+            name: "own_name",
+            files: &[("scripts/app.by", "import app\n\napp.main()\n")],
+            script: "scripts/app.by",
+            refused: Some(("scripts/app.by:1:1", "scripts/app.by")),
+        },
+        Layout {
+            name: "through_a_module",
+            files: &[
+                ("scripts/run.by", "import lib\n\nlib.go()\n"),
+                ("scripts/app.py", "print('tool app')\n"),
+                ("src/lib.by", "import app\n\n\ndef go():\n    app.main()\n"),
+            ],
+            script: "scripts/run.by",
+            refused: Some(("scripts/run.by:1:1", "scripts/app.py")),
+        },
+        Layout {
+            name: "beside",
+            files: &[
+                ("scripts/deploy.by", "print('deploying')\n"),
+                ("scripts/app.py", "print('tool app')\n"),
+            ],
+            script: "scripts/deploy.by",
+            refused: None,
+        },
+    ];
+    for Layout {
+        name,
+        files,
+        script,
+        refused,
+    } in layouts
+    {
+        let scratch = Scratch::new(format_args!("by_cli_script_head_{name}"));
+        let dir = scratch.join("project");
+        for (path, contents) in files.iter().copied().chain([
+            (
+                "pyproject.toml",
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+                 [tool.ty.environment]\nroot = [\"src\"]\n\
+                 [tool.ty.rules]\nshadowed-first-party-module = \"ignore\"\n",
+            ),
+            (
+                "src/app/__init__.by",
+                "def main():\n    print('app main')\n",
+            ),
+        ]) {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        let by = |args: &[&str]| {
+            by_command()
+                .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("failed to spawn by")
+        };
+        let checked = by(&[
+            "check",
+            "--error",
+            "shadowed-first-party-module",
+            "--output-format",
+            "concise",
+        ]);
+        let ran = by(&["run", script]);
+        let built = by(&["build", "--layout", "mirror"]);
+        let launcher = dir.join("build").join("_by_launch.py");
+        let Some((at, taken)) = refused else {
+            assert!(
+                checked.status.success(),
+                "{name}: `by check` passes\n{checked:?}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&ran.stdout),
+                "deploying\n",
+                "{name}: `by run` runs the script\n{ran:?}"
+            );
+            assert!(
+                built.status.success(),
+                "{name}: `by build` builds\n{built:?}"
+            );
+            assert!(launcher.is_file(), "{name}: the tree holds its launcher");
+            continue;
+        };
+        let stdout = String::from_utf8_lossy(&checked.stdout);
+        assert!(
+            !checked.status.success()
+                && stdout.contains(&format!(
+                    "{at}: error[shadowed-first-party-module] Module `app`"
+                )),
+            "{name}: `by check` reports the name at the script's import\n{checked:?}"
+        );
+        let refuses = |output: &std::process::Output| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            !output.status.success()
+                && stderr.contains(&format!("`{}` runs", canonical(&dir.join(script))))
+                && stderr.contains(&format!(
+                    "python imports `app` from `{}`",
+                    canonical(&dir.join(taken))
+                ))
+                && stderr.contains("the script's own directory")
+                && !stderr.contains("the project root for a module run")
+        };
+        assert!(refuses(&ran), "{name}: `by run` refuses the name\n{ran:?}");
+        assert!(ran.stdout.is_empty(), "{name}: nothing ran\n{ran:?}");
+        assert!(
+            refuses(&built),
+            "{name}: `by build` refuses the name\n{built:?}"
+        );
+        assert!(
+            !launcher.exists(),
+            "{name}: the refused tree holds no launcher"
         );
     }
 }
@@ -13271,6 +13494,39 @@ fn a_python_path_naming_a_module_root_is_that_root() {
     );
 }
 
+/// a build whose check fails still writes its tree, for a debugger to read, but no launcher in a
+/// mirror: nothing starts the program the build refused
+#[test]
+fn a_build_whose_check_fails_writes_no_launcher() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n",
+            ),
+            ("main.by", "x: int = 'one'\nprint(x)\n"),
+        ],
+    );
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["build", "--layout", "mirror"])
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    assert!(!output.status.success(), "the check fails\n{output:?}");
+    let tree = dir.path().join("build");
+    assert!(
+        tree.join("main.py").is_file(),
+        "the tree is written\n{output:?}"
+    );
+    assert!(
+        !tree.join("_by_launch.py").exists(),
+        "the tree holds no launcher\n{output:?}"
+    );
+}
+
 /// the launcher starts the program as plain python with the project's search paths on `PYTHONPATH`
 /// starts it: the project's `sitecustomize` runs in the program and in every python it starts, and
 /// a module it cannot find is python's own `No module named` and exit status
@@ -13368,6 +13624,81 @@ fn the_launcher_starts_the_program_as_plain_python_with_the_search_paths_does() 
     assert!(
         raised_err.contains("ValueError: boom") && !raised_err.contains("_by_launch.py"),
         "{raised_err}"
+    );
+}
+
+/// a project packaged with `basedpython.build` is asked of as a wheel installs it: a module the
+/// wheel ships that imports one it does not ship is reported by `by check` as
+/// `unshippable-first-party-module`, and the build the backend packages from refuses it, whether or
+/// not the rule is enabled, while the project without that import builds, naming its package
+#[test]
+fn check_and_the_wheel_build_refuse_an_import_the_wheel_does_not_ship() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = tempfile::tempdir().expect("tempdir");
+    let configuration = |rule: &str| {
+        format!(
+            "[build-system]\nrequires = [\"basedpython\"]\nbuild-backend = \"basedpython.build\"\n\n\
+             [project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+             [tool.ty.environment]\nroot = [\"src\", \"lib\"]\n\
+             [tool.ty.rules]\nunshippable-first-party-module = \"{rule}\"\n"
+        )
+    };
+    write_project(
+        dir.path(),
+        &[
+            ("lib/helpers.by", "X: int = 1\n"),
+            ("src/app/__init__.by", "import helpers\n\nY = helpers.X\n"),
+        ],
+    );
+    fs::write(dir.path().join("pyproject.toml"), configuration("error")).unwrap();
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to spawn by")
+    };
+    let wheel_build = |by: &dyn Fn(&[&str]) -> std::process::Output| {
+        by(&[
+            "build",
+            "--layout",
+            "wheel",
+            "--print-manifest",
+            "--out",
+            out.path().to_str().unwrap(),
+        ])
+    };
+    let checked = by(&["check", "--output-format", "concise"]);
+    let stdout = String::from_utf8_lossy(&checked.stdout);
+    assert!(
+        !checked.status.success()
+            && stdout.contains(
+                "error[unshippable-first-party-module] Module `helpers` resolves to another \
+                 module once the project is installed from its wheel"
+            ),
+        "{checked:?}"
+    );
+
+    fs::write(dir.path().join("pyproject.toml"), configuration("ignore")).unwrap();
+    let built = wheel_build(&by);
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        !built.status.success() && stderr.contains("python finds no `helpers` to import"),
+        "{built:?}"
+    );
+
+    fs::write(dir.path().join("src/app/__init__.by"), "Y: int = 1\n").unwrap();
+    fs::write(dir.path().join("pyproject.toml"), configuration("error")).unwrap();
+    let checked = by(&["check"]);
+    assert!(checked.status.success(), "{checked:?}");
+    let built = wheel_build(&by);
+    assert!(built.status.success(), "{built:?}");
+    assert!(
+        String::from_utf8_lossy(&built.stdout)
+            .lines()
+            .any(|line| line == "package app"),
+        "{built:?}"
     );
 }
 

@@ -20,6 +20,8 @@ use ty_python_semantic::dependencies::{DependencyGroup, DependencyManifest, Grou
 #[derive(Deserialize, Serialize, Debug, Default, Clone, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub struct PyProject {
+    /// PEP 518 build system: the backend that packages the project.
+    pub build_system: Option<BuildSystem>,
     /// PEP 621-compliant project metadata.
     pub project: Option<Project>,
     /// Tool-specific metadata.
@@ -250,6 +252,14 @@ impl PyProject {
         }
         Ok(pyproject)
     }
+}
+
+/// PEP 518 and PEP 517 build system (`build-system`).
+#[derive(Deserialize, Serialize, Debug, Default, Clone, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct BuildSystem {
+    /// the module that packages the project, `basedpython.build` for one basedpython packages
+    pub(crate) build_backend: Option<String>,
 }
 
 /// PEP 621 project metadata (`project`).

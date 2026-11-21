@@ -4,10 +4,11 @@
 project root, and give the program the extra search paths, its own `PYTHONPATH` and the first-party
 roots on `sys.path`, in the order `by check` searches them, before the standard library and the
 installed packages. Ahead of them all, python searches the directory it puts at the head of
-`sys.path`, which is the project root for a module run as `python -m` runs one from there. In each
-directory, python imports a package before a module of one name and a module before a namespace
-package, and never reads a stub. `by check` searches the same directories, but the project root only
-where it is a root and in its place among them, and takes the first module or package it finds.
+`sys.path`, which is the project root for a module run as `python -m` runs one from there, and the
+script's own directory for a script. In each directory, python imports a package before a module of
+one name and a module before a namespace package, and never reads a stub. `by check` searches the
+same directories, but the project root only where it is a root and in its place among them, and
+takes the first module or package it finds.
 
 Where the two take a module name for different modules, a program `by check` passes would run other
 code than the code it checked, and where python finds nothing of a module `by check` resolves, the
@@ -1311,4 +1312,135 @@ v = 1  # error: [shadowed-first-party-module]
 from util import helpers  # no diagnostic
 
 reveal_type(helpers.h)  # revealed: Literal["helpers"]
+```
+
+## A script below no root
+
+A file below no module root is no module an import of `by check` can name, so it runs only as a
+script, and python runs a script with its own directory at the head of `sys.path`. Here
+`scripts/app.py` imports `app`, which `by check` reads as the package of `lib`, while python imports
+the script itself from its directory.
+
+```toml
+[environment]
+root = ["lib"]
+```
+
+`lib/app/__init__.py`:
+
+```py
+def main() -> None: ...
+```
+
+`scripts/app.py`:
+
+```py
+# snapshot: shadowed-first-party-module
+import app
+
+app.main()
+```
+
+```snapshot
+error[shadowed-first-party-module]: Module `app` resolves to another module once the project is built
+ --> src/scripts/app.py:2:1
+  |
+2 | import app
+  | ^^^^^^^^^^
+info: `by check` resolves `app` to `/src/lib/app/__init__.py`
+info: once `by build` or `by run` lays the project out, python imports `app` from `/src/scripts/app.py`
+info: python searches the directory at the head of `sys.path`, the script's own directory, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+```
+
+## An import only a type checker runs
+
+An import in `if TYPE_CHECKING:` never runs in the program, so python never takes the name it names.
+
+```toml
+[environment]
+root = ["lib"]
+```
+
+`lib/app/__init__.py`:
+
+```py
+def main() -> None: ...
+```
+
+`scripts/app.py`:
+
+```py
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import app  # no diagnostic
+```
+
+## The program a script runs
+
+Each module the script's program imports is imported with the script's directory at the head of
+`sys.path` too. Here `lib/tasks.py` imports `app`, which python takes from the module beside the
+script, so the name is reported at the import of the script that brings `lib/tasks.py` in.
+
+```toml
+[environment]
+root = ["lib"]
+```
+
+`lib/app/__init__.py`:
+
+```py
+def main() -> None: ...
+```
+
+`lib/tasks.py`:
+
+```py
+import app  # no diagnostic
+
+def go() -> None:
+    app.main()
+```
+
+`scripts/app.py`:
+
+```py
+print("a tool")
+```
+
+`scripts/run.py`:
+
+```py
+import tasks  # error: [shadowed-first-party-module]
+
+tasks.go()
+```
+
+## A module beside a script
+
+A module beside a script that its program never imports is nothing to the script.
+
+```toml
+[environment]
+root = ["lib"]
+```
+
+`lib/app/__init__.py`:
+
+```py
+def main() -> None: ...
+```
+
+`scripts/app.py`:
+
+```py
+print("a tool")
+```
+
+`scripts/deploy.py`:
+
+```py
+import sys  # no diagnostic
+
+print("deploying", sys.argv)
 ```

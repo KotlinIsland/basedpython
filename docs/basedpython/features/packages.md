@@ -95,7 +95,9 @@ config/__init__.by
 with `lib` and the project root both module roots, `by check` takes `config` from
 the root it searches first, while python, searching the project root first,
 imports the package. such a module is reported as `shadowed-first-party-module`,
-and `by build` and `by run` refuse the project. renaming or removing one of the
+and `by build` and `by run` refuse the project, unless a suppression comment
+suppresses each report of it. an import in `if TYPE_CHECKING:`, which the
+program never runs, is not asked about. renaming or removing one of the
 two settles it; keeping the one the checker resolves out of the build with
 `build.exclude` does not, as the checker still resolves it
 
@@ -135,11 +137,43 @@ a module of a module root below another is a module of both, as it is to python:
 `src/inner/mod.by` of the roots `src` and `src/inner` is `mod`, and `inner.mod`
 too, and imported by both names it runs twice
 
-`by run` given a script by its path checks the names it imports with the
-script's own directory at the head of `sys.path`, as python runs it. the checker
-cannot know which files will be run as scripts, and neither can the build, so a
-built program run as a script of another directory has that directory at the
-head of its `sys.path` with nothing to say whether it shadows a module
+a file below no module root and no extra search path is no module an import can
+name, so it runs only as a script, with its own directory at the head of
+`sys.path`. the checker asks every name the program it starts imports, the
+script's imports and those of each module of the project it imports in turn,
+with that directory first, and reports one python takes otherwise at the import
+of the script that brings it in: a `scripts/app.by` that imports `app`, a package
+of `src`, imports itself. `by build` refuses the same, and `by run` given a
+script by its path refuses what its own program imports, and nothing of a file
+beside it that the program never imports
+
+neither the checker nor the build can know of a module run by its path as a
+script: it has its own directory at the head of `sys.path`, where the checker
+reads it as a module, with the project root there. `by run` given one refuses a
+name its program takes otherwise, while a built program started from its launcher
+by such a path has nothing to say so. nor can either follow what the standard
+library or the installed packages import: a module beside a script that one of
+them imports is imported in its place
+
+## a name a wheel installs differently
+
+a wheel installs the packages of the project's packaging roots — the module roots
+it declares, or the project root where it declares none — into one directory among
+the installed packages, which python searches after `PYTHONPATH` and the standard
+library, and ships no module outside a package. for a project whose
+`pyproject.toml` names `basedpython.build` as its build backend, the checker
+reports, as `unshippable-first-party-module`:
+
+- a name two packaging roots provide, which the wheel installs into one
+    directory, where python takes it otherwise than the checker, which reads the
+    first root's
+- a package named as a module of the standard library's, which python imports
+    ahead of the installed wheel
+- an import, in a module the wheel ships, of a first-party module it does not
+    ship: one at the top of a packaging root, or below no packaging root
+
+`uv build` refuses to package such a project, whether or not the rule is enabled,
+asking the same question, unless a suppression comment suppresses each report
 
 ## writing an `__init__.by` anyway
 

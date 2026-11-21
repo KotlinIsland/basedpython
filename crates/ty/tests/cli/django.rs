@@ -11,7 +11,9 @@ use insta_cmd::assert_cmd_snapshot;
 ///
 /// `django` is written *outside* the project root and reached through an extra
 /// search path, which is what makes it an installed package rather than source of
-/// the project's own — the same difference site-packages makes.
+/// the project's own — the same difference site-packages makes. a build never lays
+/// out such a path, which `shadowed-first-party-module` reports at each import of
+/// it, and which these tests are not about
 fn django_project(files: &[(&str, &str)]) -> anyhow::Result<CliTest> {
     let mut all: Vec<(&str, &str)> = vec![
         (
@@ -19,6 +21,9 @@ fn django_project(files: &[(&str, &str)]) -> anyhow::Result<CliTest> {
             r#"
             [environment]
             extra-paths = ["../libs"]
+
+            [rules]
+            shadowed-first-party-module = "ignore"
             "#,
         ),
         (
@@ -219,6 +224,7 @@ fn a_template_rule_is_configured_like_any_other() -> anyhow::Result<()> {
             extra-paths = ["../libs"]
 
             [rules]
+            shadowed-first-party-module = "ignore"
             unclosed-template-block = "warn"
             unknown-template-filter = "ignore"
             "#,

@@ -45,7 +45,7 @@ use by_stage::sourcemap::{
     BY_SOURCEMAP_FILENAME, OwnCode, TracebackEntry, sourcemap_module, stage_module,
     write_sourcemap_module,
 };
-use by_stage::staging::{Staging, TreeLayout, laid_out_transpile};
+use by_stage::staging::{RunStart, Staging, TreeLayout, laid_out_transpile};
 use by_stage::verbatim::stage_verbatim;
 
 /// The transpile config for a command whose `--min-version` is optional.
@@ -404,17 +404,12 @@ pub(crate) fn stage_in_place(
     if !matches!(status, ExitStatus::Success) {
         return Ok(Err(status));
     }
-    // the directory the program has at the head of `sys.path`: the project root for a module, as
-    // `python -m` run there has, and a script's own directory for a script
-    let head_directory = match &entry {
-        Some(Entry::Script(script)) => script
-            .file
-            .parent()
-            .map_or_else(|| root.clone(), Path::to_path_buf),
-        Some(Entry::Module(_)) | None => root.clone(),
+    let start = match &entry {
+        Some(Entry::Script(script)) => RunStart::Script(script.file.clone()),
+        Some(Entry::Module(_)) | None => RunStart::Module,
     };
-    let in_place = by_stage::staging::lay_out_modules(&db, &root, &roots, &head_directory)?;
-    let head: Vec<PathBuf> = vec![head_directory.clone()];
+    let in_place = by_stage::staging::lay_out_modules(&db, &root, &roots, &start)?;
+    let head: Vec<PathBuf> = vec![start.head(&root)];
     // a module is built as named below the directory at the head of `sys.path` or a directory of
     // the search path, the nearest holding it
     let search_path: Vec<PathBuf> = head
@@ -473,7 +468,7 @@ pub(crate) fn stage_in_place(
             ..config.clone()
         },
         &db,
-        &head_directory,
+        &start,
     )?
     .render()?;
     let boot = boot_module(config.min_version);
@@ -1019,7 +1014,7 @@ fn stage_by_typed_markers(
     // know
     let marker = ty_module_resolver::Marker::render(&exported, analysis.compatibility);
 
-    for package in staged_packages(staging, roots, root) {
+    for package in staged_packages(db, staging, roots, root) {
         staging.write(
             &package.directory.join(ty_module_resolver::BY_TYPED),
             None,
@@ -1449,7 +1444,10 @@ pub(crate) fn cmd_build(
         &BuildRecord::new(&root, &roots, false, &layout, &config)?.with_search_path(search_path),
     )?;
     if print_manifest {
-        print_build_manifest(&staging, &roots, &root, &requirements)?;
+        print_build_manifest(&db, &staging, &roots, &root, &requirements)?;
+    }
+    if !matches!(status, Ok(ExitStatus::Success)) {
+        staging.withdraw_launcher();
     }
     staging.finish(&db, &root)?;
 
@@ -1496,6 +1494,7 @@ fn launcher_of(layout: TreeLayout) -> Option<PathBuf> {
 /// to "what is this project", instead of a second one that has to be kept in step.
 #[allow(clippy::print_stdout)]
 fn print_build_manifest(
+    db: &ProjectDatabase,
     staging: &Staging,
     roots: &[PathBuf],
     root: &Path,
@@ -1508,7 +1507,7 @@ fn print_build_manifest(
         let relative = input.strip_prefix(root).unwrap_or(input);
         writeln!(stdout, "input {}", relative.display())?;
     }
-    for package in staged_packages(staging, roots, root) {
+    for package in staged_packages(db, staging, roots, root) {
         writeln!(stdout, "package {}", package.name)?;
     }
     // lowering for an older python can put a name in the output that only
@@ -2027,6 +2026,9 @@ pub(crate) fn cmd_compile(
     // no source produces — an importable module nobody wrote. a tree the compile
     // gave up on part of the way holds only some of the modules, so which ones python
     // would import from it is asked of a finished one only
+    if compiling.is_err() || !matches!(transpiled, Ok(ExitStatus::Success)) {
+        staging.withdraw_launcher();
+    }
     match &compiling {
         Ok(()) => staging.finish(&db, &root)?,
         Err(_) => staging.write_manifest()?,

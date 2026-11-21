@@ -73,6 +73,10 @@ pub struct ProjectMetadata {
 
     #[cfg_attr(test, serde(skip))]
     use_uv: UseUv,
+
+    /// the build backend the project's `pyproject.toml` names in its `build-system` table
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    build_backend: Option<String>,
 }
 
 impl ProjectMetadata {
@@ -89,6 +93,7 @@ impl ProjectMetadata {
             fallback_options: None,
             uv_workspace: UvWorkspace::default(),
             use_uv: UseUv::Off,
+            build_backend: None,
         }
     }
 
@@ -120,6 +125,7 @@ impl ProjectMetadata {
             fallback_options: None,
             uv_workspace: UvWorkspace::default(),
             use_uv: UseUv::from_system(system),
+            build_backend: None,
         })
     }
 
@@ -140,6 +146,7 @@ impl ProjectMetadata {
             &FallibleStrategy,
         )?;
         metadata.configuration_source = configuration_source;
+        metadata.build_backend = build_backend_of(pyproject);
         Ok(metadata)
     }
 
@@ -175,6 +182,7 @@ impl ProjectMetadata {
             fallback_options: None,
             uv_workspace: UvWorkspace::default(),
             use_uv: UseUv::Off,
+            build_backend: None,
         })
     }
 
@@ -347,6 +355,7 @@ impl ProjectMetadata {
             })?;
 
             metadata.configuration_source = ConfigurationSource::Ty;
+            metadata.build_backend = pyproject.as_ref().and_then(build_backend_of);
             return Ok(Some(metadata));
         }
 
@@ -363,6 +372,11 @@ impl ProjectMetadata {
             )?;
 
         Ok(Some(metadata))
+    }
+
+    /// the build backend the project's `pyproject.toml` names, `None` where it names none
+    pub(crate) fn build_backend(&self) -> Option<&str> {
+        self.build_backend.as_deref()
     }
 
     /// Overrides which uv integrations are enabled for this project.
@@ -709,6 +723,11 @@ pub enum ProjectMetadataError {
         source: Box<ConfigurationFileError>,
         path: SystemPathBuf,
     },
+}
+
+/// the build backend `pyproject` names in its `build-system` table
+fn build_backend_of(pyproject: &PyProject) -> Option<String> {
+    pyproject.build_system.as_ref()?.build_backend.clone()
 }
 
 #[cfg(test)]

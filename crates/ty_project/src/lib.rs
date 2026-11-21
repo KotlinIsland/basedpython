@@ -41,6 +41,9 @@ pub use uv::{
     uv_test_env_vars,
 };
 
+/// the build backend basedpython packages a project into a wheel with
+const BASEDPYTHON_BUILD_BACKEND: &str = "basedpython.build";
+
 pub mod api_lock;
 pub mod build_output;
 mod db;

@@ -432,6 +432,8 @@ fn refreshes_script_dependency_after_rewatch() -> Result<()> {
         # /// script
         # [tool.ty.environment]
         # extra-paths = ["../dependencies"]
+        # [tool.ty.rules]
+        # shadowed-first-party-module = "ignore"
         # ///
         from dependency import value
         result: int = value
@@ -522,7 +524,7 @@ fn refreshes_script_dependency_after_rewatch() -> Result<()> {
     server.acknowledge_request(refresh_id);
     assert_snapshot!(
         condensed_document_diagnostic_snapshot(server.document_diagnostic_request(script, None)),
-        @r#"6:14..6:19[ERROR]: Object of type `Literal["wrong"]` is not assignable to `int`"#
+        @r#"8:14..8:19[ERROR]: Object of type `Literal["wrong"]` is not assignable to `int`"#
     );
     Ok(())
 }
@@ -684,6 +686,9 @@ fn nested_search_path_picks_up_missed_dependency_edit() -> Result<()> {
                 r#"
                 [tool.ty.environment]
                 extra-paths = ["../dependencies"]
+
+                [tool.ty.rules]
+                shadowed-first-party-module = "ignore"
                 "#,
             )
             .trim_start(),
@@ -729,6 +734,9 @@ fn nested_search_path_picks_up_missed_dependency_edit() -> Result<()> {
             r#"
             [tool.ty.environment]
             extra-paths = ["../dependencies/pkg"]
+
+            [tool.ty.rules]
+            shadowed-first-party-module = "ignore"
             "#,
         )
         .trim_start(),

@@ -1,13 +1,15 @@
 //! the module names `by check` and python, importing from the tree `by build` lays the project out
 //! in, resolve to different modules
 //!
-//! `by build`, `by run` and `by compile` lay every module root inside the project out in one
-//! directory, a file below no root relative to the project root, and run python with that
-//! directory first on `sys.path`, followed by `PYTHONPATH`, the standard library and the installed
-//! packages. `by check` searches the extra search paths (`PYTHONPATH` among them), then the
-//! first-party roots, then the standard library and the installed packages, editable installs
-//! among them. the two can take a name from different places, and a program `by check` passes
-//! would then run a module other than the one checked, or fail to import one `by check` resolved
+//! `by build`, `by run` and `by compile` lay the project out as a mirror of itself, every file at
+//! its path below the project root, and run python with the directory at the head of `sys.path`
+//! first, the project root for a module and a script's own directory for a script, followed by
+//! the project's extra paths, the program's own `PYTHONPATH` and the module roots, the order
+//! `by check` reads them in, then the standard library and the installed packages. `by check`
+//! searches the extra search paths (`PYTHONPATH` among them), then the first-party roots, then the
+//! standard library and the installed packages, editable installs among them, and never the
+//! head. the two can take a name from different places, and a program `by check` passes would
+//! then run a module other than the one checked, or fail to import one `by check` resolved
 //!
 //! so for a name, `by check`'s answer is asked of its own resolver, and python's is worked out
 //! from the tree as the build lays it out ([`Tree`]), searched as python's import system searches
@@ -35,7 +37,7 @@
 
 use std::cell::RefCell;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -43,11 +45,12 @@ use ruff_db::PythonFile;
 use ruff_db::files::{File, FilePath, directory_listing, system_path_to_file};
 use ruff_db::parsed::parsed_module;
 use ruff_db::system::{FileType, SystemPath, SystemPathBuf};
-use ruff_python_ast::Stmt;
+use ruff_python_ast::helpers::{is_not_type_checking_condition, is_type_checking_condition};
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+use ruff_python_ast::{PythonVersion, Stmt};
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_text_size::{Ranged, TextRange};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::module::{Module, ModuleKind};
 use crate::resolve::{BUILD_MANIFEST, UNBUILT_DIRECTORIES, resolve_module_after_first_party};
@@ -331,15 +334,132 @@ impl Tree for LaidOutTree<'_> {
 /// how the build lays the project out, and so where python looks for its modules
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PythonSearch<'a> {
-    /// every module root laid out in one directory, each file below the deepest root holding it
-    /// and each file below none relative to the project root, which python searches before
-    /// `PYTHONPATH`
-    Merged,
     /// every file at its path below the project root, each search path of the checker's inside
     /// the project its own directory, searched in the checker's order after `PYTHONPATH`, and
     /// `head`, where there is one, ahead of them all: the directory python puts at the head of
     /// `sys.path`, the project root for a module run and a script's own directory for a script
     Mirror { head: Option<&'a SystemPath> },
+    /// the packages of the packaging roots `roots` laid out in one directory, as a wheel installs
+    /// them among the installed packages, which python searches after `PYTHONPATH` and the
+    /// standard library ([`WheelTree`])
+    Wheel { roots: &'a [SystemPathBuf] },
+}
+
+/// the roots a wheel of the project rooted at `project_root` ships packages from, of its first-party
+/// roots `first_party`: those it declares, and the project root only where it is the only one, which
+/// otherwise holds what is no part of the distribution, its `tests` and its scripts
+pub fn packaging_roots(
+    first_party: impl IntoIterator<Item = SystemPathBuf>,
+    project_root: &SystemPath,
+) -> Vec<SystemPathBuf> {
+    let first_party: Vec<SystemPathBuf> = first_party
+        .into_iter()
+        .filter(|root| root.starts_with(project_root))
+        .collect();
+    let declared: Vec<SystemPathBuf> = first_party
+        .iter()
+        .filter(|root| root.as_path() != project_root)
+        .cloned()
+        .collect();
+    if declared.is_empty() && !first_party.is_empty() {
+        vec![project_root.to_path_buf()]
+    } else {
+        declared
+    }
+}
+
+/// the tree a wheel of the project installs, worked out from the project's files as
+/// [`PredictedTree`] works out the build's: the packages of the packaging roots laid out in one
+/// directory, a package of two roots one package, and nothing at the top of it but packages, as a
+/// wheel ships no module outside a package
+pub struct WheelTree<'a> {
+    inner: PredictedTree<'a>,
+    roots: &'a [SystemPathBuf],
+}
+
+impl<'a> WheelTree<'a> {
+    pub fn new(
+        db: &dyn Db,
+        resolver_environment: ResolverEnvironment<'a>,
+        project_root: &'a SystemPath,
+        roots: &'a [SystemPathBuf],
+        leaves_out: &'a LeavesOut<'a>,
+    ) -> Self {
+        Self {
+            inner: PredictedTree::new(
+                db,
+                resolver_environment,
+                Some(project_root),
+                PythonSearch::Wheel { roots },
+                leaves_out,
+            ),
+            roots,
+        }
+    }
+
+    /// how python searches it
+    pub fn search(&self) -> PythonSearch<'a> {
+        PythonSearch::Wheel { roots: self.roots }
+    }
+
+    /// whether the wheel ships the project file `path`: one below a package at the top of a
+    /// packaging root
+    pub fn ships(&self, db: &dyn Db, path: &SystemPath) -> bool {
+        let top = self.listing(db, &[]);
+        self.roots.iter().any(|root| {
+            let Ok(below) = path.strip_prefix(root) else {
+                return false;
+            };
+            let mut names = below.components();
+            matches!(
+                (names.next(), names.next()),
+                (Some(package), Some(_)) if top.contains_key(package.as_str())
+            ) && !self.inner.leaves_out(db, path, BuildInput::File)
+        })
+    }
+
+    /// whether the directory of the tree `name`, at its top, is a package
+    fn is_package(&self, db: &dyn Db, name: &str) -> bool {
+        self.inner
+            .listing(db, &[name.to_owned()])
+            .contains_key("__init__.py")
+    }
+}
+
+impl Tree for WheelTree<'_> {
+    fn listing(&self, db: &dyn Db, directory: &[String]) -> BTreeMap<String, TreeEntry> {
+        let listing = self.inner.listing(db, directory);
+        if !directory.is_empty() {
+            return listing;
+        }
+        listing
+            .into_iter()
+            .filter(|(name, entry)| {
+                matches!(entry, TreeEntry::Directory(_)) && self.is_package(db, name)
+            })
+            .collect()
+    }
+
+    fn leaves_out(&self, db: &dyn Db, path: &SystemPath, input: BuildInput) -> bool {
+        if self.inner.leaves_out(db, path, input) {
+            return true;
+        }
+        // what is at the top of a packaging root and no package is no part of the wheel
+        let at_top = path
+            .parent()
+            .is_some_and(|parent| self.roots.iter().any(|root| root.as_path() == parent));
+        at_top
+            && match input {
+                BuildInput::Directory => path
+                    .file_name()
+                    .is_none_or(|name| !self.is_package(db, name)),
+                _ => true,
+            }
+    }
+
+    fn canonical(&self, db: &dyn Db, path: &SystemPath) -> SystemPathBuf {
+        self.inner.canonical(db, path)
+    }
 }
 
 /// the tree the build would lay the project out in, worked out from the project's files: each
@@ -369,17 +489,16 @@ impl<'a> PredictedTree<'a> {
         leaves_out: &'a LeavesOut<'a>,
     ) -> Self {
         let mut bases = match (project_root, search) {
+            (_, PythonSearch::Wheel { roots }) => roots.to_vec(),
             (Some(project_root), PythonSearch::Mirror { .. }) => vec![project_root.to_path_buf()],
-            (Some(project_root), PythonSearch::Merged) => {
-                placement_roots(db, resolver_environment, project_root)
-            }
-            (None, _) => resolver_environment
+            (None, PythonSearch::Mirror { .. }) => resolver_environment
                 .search_paths(db)
                 .first_party_roots()
                 .map(SystemPath::to_path_buf)
                 .collect(),
         };
         if let Some(project_root) = project_root
+            && !matches!(search, PythonSearch::Wheel { .. })
             && !bases.iter().any(|base| base.as_path() == project_root)
         {
             bases.push(project_root.to_path_buf());
@@ -590,6 +709,9 @@ enum PythonDirectory {
     /// the standard library and the installed packages, which `by check` searches in the same
     /// order after its first-party roots, and which python searches last
     Rest,
+    /// the standard library alone, which python searches ahead of a wheel installed among the
+    /// installed packages
+    Stdlib,
 }
 
 impl PythonDirectory {
@@ -602,6 +724,7 @@ impl PythonDirectory {
             }
             PythonDirectory::System(path) => PythonDirectory::System(path.join(name)),
             PythonDirectory::Rest => PythonDirectory::Rest,
+            PythonDirectory::Stdlib => PythonDirectory::Stdlib,
         }
     }
 }
@@ -653,8 +776,12 @@ enum Imported {
     /// a namespace package of these portions, and no others, the standard library's and the
     /// installed packages' where [`PythonDirectory::Rest`] is one
     Namespace(Vec<PythonDirectory>),
-    /// a builtin module, which python imports before it searches any directory
-    Builtin,
+    /// a builtin module, which python imports before it searches any directory, of the version
+    /// it is one from where the version checked for has none of the name
+    Builtin(Option<PythonVersion>),
+    /// a module of the standard library's, of the version it is one from where the version
+    /// checked for has none of the name, which python imports ahead of the installed packages
+    Stdlib(Option<PythonVersion>),
     /// a module or package of the standard library or the installed packages, as `by check`
     /// resolves it there, which python finds after nothing in the tree or `PYTHONPATH`
     Installed,
@@ -791,7 +918,7 @@ impl Walk<'_, '_> {
                     }
                 }
             }
-            PythonDirectory::Rest => {}
+            PythonDirectory::Rest | PythonDirectory::Stdlib => {}
         }
         let listing = Rc::new(listing);
         self.listings
@@ -824,16 +951,26 @@ impl Walk<'_, '_> {
     /// `path` for it: the directories of its parent package, or for a name at the top, the tree,
     /// `PYTHONPATH` and the rest of `sys.path`
     fn import(&self, name: &ModuleName, path: &[PythonDirectory], module: &str) -> Imported {
-        if name.components().nth(1).is_none()
-            && ruff_python_stdlib::sys::is_builtin_module(
-                self.resolver_environment.python_version(self.db).minor,
-                name.as_str(),
-            )
+        let top = name.components().nth(1).is_none();
+        if top
+            && let Some(version) =
+                self.first_version(ruff_python_stdlib::sys::is_builtin_module, name)
         {
-            return Imported::Builtin;
+            return Imported::Builtin(self.newer(version));
         }
         let mut portions = Vec::new();
         for directory in path {
+            if *directory == PythonDirectory::Stdlib {
+                // a module of the standard library's, which python imports before a module of its
+                // name the installed packages hold
+                if top
+                    && let Some(version) =
+                        self.first_version(ruff_python_stdlib::sys::is_known_standard_library, name)
+                {
+                    return Imported::Stdlib(self.newer(version));
+                }
+                continue;
+            }
             if *directory == PythonDirectory::Rest {
                 // what `by check` resolves the name to in the directories python searches last,
                 // where a module or a package comes before the portions found before them
@@ -873,6 +1010,21 @@ impl Walk<'_, '_> {
         } else {
             Imported::Namespace(portions)
         }
+    }
+
+    /// the first version of python the program can run on that `is` says has the top-level module
+    /// `name`, `None` for none. a program can run on every version from the one checked for to the
+    /// newest, so a name any of them has is one python can take from there
+    fn first_version(&self, is: fn(u8, &str) -> bool, name: &ModuleName) -> Option<PythonVersion> {
+        let checked = self.resolver_environment.python_version(self.db);
+        PythonVersion::iter()
+            .filter(|version| *version >= checked)
+            .find(|version| is(version.minor, name.as_str()))
+    }
+
+    /// `version`, where it is newer than the version checked for, which has none of what it has
+    fn newer(&self, version: PythonVersion) -> Option<PythonVersion> {
+        (version != self.resolver_environment.python_version(self.db)).then_some(version)
     }
 
     /// whether python can import a module from `directory` or from a directory below it, which a
@@ -985,7 +1137,7 @@ impl Walk<'_, '_> {
             ) => Agreement::Disagreement,
             (_, Checked::Unresolved) => Agreement::Settled,
             (
-                Imported::Builtin,
+                Imported::Builtin(None) | Imported::Stdlib(None),
                 Checked::File { first: false, .. } | Checked::Directory { first: false, .. },
             ) => Agreement::Settled,
             (
@@ -1360,6 +1512,10 @@ fn walk_of<'db, 'a>(
             providers.push(project_root.to_path_buf());
         }
     }
+    // a wheel installs what its packaging roots provide, and nothing else of the project
+    if let PythonSearch::Wheel { roots: packaging } = search {
+        providers = packaging.to_vec();
+    }
     let path = python_search_path(db, resolver_environment, project_root, search, python_path);
     let walk = Walk {
         db,
@@ -1429,6 +1585,11 @@ fn python_search_path(
 ) -> Vec<PythonDirectory> {
     let mut path = Vec::new();
     match (search, project_root) {
+        (PythonSearch::Wheel { .. }, _) => {
+            path.extend(python_path.iter().cloned().map(PythonDirectory::System));
+            path.push(PythonDirectory::Stdlib);
+            path.push(PythonDirectory::Tree(Vec::new()));
+        }
         (PythonSearch::Mirror { head }, Some(project_root)) => {
             let in_tree = |path: &SystemPath| -> PythonDirectory {
                 match path.strip_prefix(project_root) {
@@ -1480,10 +1641,74 @@ fn python_search_path(
     path
 }
 
-/// every module an import statement of `file` names, with the statement: the module of an
-/// `import`, and of a `from ... import`, a relative one resolved against `file`, with each name it
-/// imports from it, which is a submodule where `by check` resolves one, at any depth of the file,
-/// in source order
+/// the directory python puts at the head of `sys.path` running the project file `path`, where
+/// `by check` reads it as a script: a file below no first-party root and no extra search path is no
+/// module an import of `by check` can name, and runs only as python runs a script, with its own
+/// directory at the head. `None` for a file below one, which runs as a module, with the project root
+/// at the head
+pub fn script_head<'a>(
+    db: &dyn Db,
+    resolver_environment: ResolverEnvironment<'_>,
+    path: &'a SystemPath,
+) -> Option<&'a SystemPath> {
+    let is_module = search_paths(db, resolver_environment, ModuleResolveMode::Typing)
+        .filter(|search_path| search_path.is_first_party() || search_path.is_extra())
+        .filter_map(|search_path| search_path.as_system_path())
+        .any(|root| path.starts_with(root));
+    if is_module { None } else { path.parent() }
+}
+
+/// every module the program a script runs imports, with the import statement of the script it is
+/// imported through: what the script imports, and what each module it imports of the project's
+/// first-party roots and extra search paths imports in turn, a package before the modules inside
+/// it, as python imports them, in the order first imported
+///
+/// the imports of a module of the standard library or the installed packages are not followed:
+/// what `by check` reads of one is a stub, or a source python may not run as it reads it
+pub fn program_imports(
+    db: &dyn Db,
+    resolver_environment: ResolverEnvironment<'_>,
+    script: File,
+) -> Vec<(ModuleName, TextRange)> {
+    let mut found = Vec::new();
+    let mut seen: FxHashSet<File> = FxHashSet::from_iter([script]);
+    let mut queue: VecDeque<(File, Option<TextRange>)> = VecDeque::from([(script, None)]);
+    while let Some((file, through)) = queue.pop_front() {
+        for (name, range) in imported_names(db, resolver_environment, file) {
+            let through = through.unwrap_or(range);
+            let mut qualified: Option<ModuleName> = None;
+            for component in name.components() {
+                let Some(component) = ModuleName::new(component) else {
+                    break;
+                };
+                let current = match qualified {
+                    Some(mut parent) => {
+                        parent.extend(&component);
+                        parent
+                    }
+                    None => component,
+                };
+                if let Some(module) = resolve_module_confident(db, resolver_environment, &current)
+                    && module.search_path(db).is_some_and(|search_path| {
+                        search_path.is_first_party() || search_path.is_extra()
+                    })
+                    && let Some(imported) = module.file(db)
+                    && seen.insert(imported)
+                {
+                    queue.push_back((imported, Some(through)));
+                }
+                qualified = Some(current);
+            }
+            found.push((name, through));
+        }
+    }
+    found
+}
+
+/// every module an import statement of `file` that the program can run names, with the statement:
+/// the module of an `import`, and of a `from ... import`, a relative one resolved against `file`,
+/// with each name it imports from it, which is a submodule where `by check` resolves one, at any
+/// depth of the file, in source order
 pub fn imported_names(
     db: &dyn Db,
     resolver_environment: ResolverEnvironment<'_>,
@@ -1516,6 +1741,29 @@ pub fn imported_names(
                                 name.extend(&submodule);
                                 self.found.push((name, import.range()));
                             }
+                        }
+                    }
+                }
+                // a clause the program never runs, as `TYPE_CHECKING` is false to it, imports
+                // nothing: one of `TYPE_CHECKING`, and every clause after one of
+                // `not TYPE_CHECKING`, which the program takes
+                Stmt::If(node) => {
+                    let mut after_not = is_not_type_checking_condition(&node.test);
+                    if !is_type_checking_condition(&node.test) {
+                        self.visit_body(&node.body);
+                    }
+                    for clause in &node.elif_else_clauses {
+                        let type_checking = match &clause.test {
+                            Some(test) if is_type_checking_condition(test) => true,
+                            Some(test) if is_not_type_checking_condition(test) => {
+                                let type_checking = after_not;
+                                after_not = true;
+                                type_checking
+                            }
+                            _ => after_not,
+                        };
+                        if !type_checking {
+                            self.visit_body(&clause.body);
                         }
                     }
                 }
@@ -1575,8 +1823,12 @@ pub enum Import {
     /// one of these files, which the build lays out at one path
     Collision(Box<[SystemPathBuf]>),
     Namespace,
-    /// the builtin module of the name, which python imports before it searches any directory
-    Builtin,
+    /// the builtin module of the name, which python imports before it searches any directory, of
+    /// the version of python it is one from where the version checked for has none
+    Builtin(Option<PythonVersion>),
+    /// the standard library's module of the name, which python imports ahead of the installed
+    /// packages, of the version of python it is one from where the version checked for has none
+    Stdlib(Option<PythonVersion>),
     /// what the standard library or the installed packages provide, for nothing in the tree or
     /// `PYTHONPATH`
     Installed,
@@ -1608,8 +1860,14 @@ impl Import {
                 )
             }
             Import::Namespace => format!("python imports `{name}` as a namespace package"),
-            Import::Builtin => format!(
-                "python imports the builtin module `{name}`, before it searches any directory"
+            Import::Builtin(since) => format!(
+                "python imports the builtin module `{name}`{}, before it searches any directory",
+                from_version(*since)
+            ),
+            Import::Stdlib(since) => format!(
+                "python imports the standard library's module `{name}`{}, ahead of the installed \
+                 packages",
+                from_version(*since)
             ),
             Import::Installed => format!(
                 "python finds no `{name}` in the tree or `PYTHONPATH`, and imports the one the \
@@ -1620,18 +1878,40 @@ impl Import {
     }
 }
 
-/// how python searches a mirror of the project, as a clause
-pub const MIRROR_IMPORT_RULE: &str = "python searches the directory at the head of `sys.path`, \
-    the project root for a module run, ahead of the project's search paths, which `by run` and the \
-    build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory \
-    it imports a package before a module of one name and a module before a namespace package, and \
-    never reads a stub";
+/// of a module python has from the version `since` on, which the version checked for has not, a
+/// clause saying so, and nothing for one it has
+fn from_version(since: Option<PythonVersion>) -> String {
+    since.map_or_else(String::new, |since| {
+        format!(", which python {since} and later have")
+    })
+}
 
-/// how python searches the tree, as a clause
-pub const IMPORT_RULE: &str = "the build lays the project's module roots out in one directory, \
-    which python searches before `PYTHONPATH`, the standard library and the installed packages, \
-    and in each directory it imports a package before a module of one name and a module before a \
-    namespace package, and never reads a stub";
+/// how python searches a mirror of the project with `$head` at the head of `sys.path`, as a clause
+macro_rules! mirror_import_rule {
+    ($head:literal) => {
+        concat!(
+            "python searches the directory at the head of `sys.path`, ",
+            $head,
+            ", ahead of the project's search paths, which `by run` and the build's launcher put on \
+             `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a \
+             package before a module of one name and a module before a namespace package, and \
+             never reads a stub"
+        )
+    };
+}
+
+/// how python searches a mirror of the project a module of it runs from, as a clause
+pub const MIRROR_IMPORT_RULE: &str = mirror_import_rule!("the project root for a module run");
+
+/// how python searches a mirror of the project a script of it runs from, as a clause
+pub const SCRIPT_IMPORT_RULE: &str = mirror_import_rule!("the script's own directory");
+
+/// how python searches an installed wheel of the project, as a clause
+pub const WHEEL_IMPORT_RULE: &str = "a wheel installs the packages of the project's packaging roots \
+    into one directory among the installed packages, which python searches after `PYTHONPATH` and \
+    the standard library, and ships no module outside a package, and in each directory python \
+    imports a package before a module of one name and a module before a namespace package, and \
+    never reads a stub";
 
 /// a module name `by check` resolves to another module than python imports from the tree the
 /// build lays the project out in
@@ -1664,7 +1944,8 @@ impl ShadowedModule {
                 Origin::Collision(files) => Import::Collision(files.clone()),
             },
             Imported::Namespace(_) => Import::Namespace,
-            Imported::Builtin => Import::Builtin,
+            Imported::Builtin(since) => Import::Builtin(*since),
+            Imported::Stdlib(since) => Import::Stdlib(*since),
             Imported::Installed => Import::Installed,
             Imported::Nothing => Import::Nothing,
         };

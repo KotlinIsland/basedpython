@@ -41,9 +41,18 @@ which declares a module the program gets by other means, as an extension module 
 project. A namespace package python finds nothing of is no disagreement of its own: the names inside
 it are asked about in turn.
 
+A file below no module root and no extra search path is no module an import can name, so it runs
+only as a script, with its own directory at the head. Each name the program it starts imports, what
+the script imports and what each module of the project it imports imports in turn, is asked about
+with that directory first, and reported at the import of the script that brings it in.
+
 `by build` and `by run` refuse a project with such a module, whether or not the rule is enabled,
-asking the same question of the project as they lay it out. `by run` given a script by its path asks
-it with the script's own directory at the head, which `by check` cannot know of.
+asking the same question of the project as they lay it out, unless a suppression comment suppresses
+each report of it. An import in `if TYPE_CHECKING:`, which the program never runs, is not asked
+about. `by run` given a script by its path asks it of the names that script's program imports, with
+the script's own directory at the head, even of a module of a module root, which `by check` reads as
+a module, with the project root at the head. A module of the standard library or the installed
+packages imports what it imports unasked.
 
 ## Examples
 

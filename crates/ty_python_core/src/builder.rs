@@ -6,8 +6,8 @@ use except_handlers::{ExceptionContextStackManager, ExceptionHandlers};
 use itertools::Itertools;
 use ruff_python_ast::helpers::{
     BindingKeyword, Truthiness, any_over_expr, binding_keyword, callable_parameter_label,
-    is_dotted_name, last_bound_parameter, parameter_modifiers, predicate_guard, return_guards,
-    statement_expression_values,
+    is_not_type_checking_condition, is_type_checking_condition, last_bound_parameter,
+    parameter_modifiers, predicate_guard, return_guards, statement_expression_values,
 };
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
@@ -3021,7 +3021,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         fn resolve_to_literal(node: &ast::Expr) -> Option<bool> {
             match node {
                 ast::Expr::BooleanLiteral(ast::ExprBooleanLiteral { value, .. }) => Some(*value),
-                node if is_if_type_checking(node) => Some(true),
+                node if is_type_checking_condition(node) => Some(true),
                 ast::Expr::NumberLiteral(ast::ExprNumberLiteral {
                     value: ast::Number::Int(n),
                     ..
@@ -6445,10 +6445,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
                 let is_outer_block_in_type_checking = self.in_type_checking_block;
 
-                let if_block_in_type_checking = is_if_type_checking(&node.test);
+                let if_block_in_type_checking = is_type_checking_condition(&node.test);
 
                 // Track if we're in a chain that started with "not TYPE_CHECKING"
-                let mut is_in_not_type_checking_chain = is_if_not_type_checking(&node.test);
+                let mut is_in_not_type_checking_chain = is_not_type_checking_condition(&node.test);
 
                 self.in_type_checking_block =
                     if_block_in_type_checking || is_outer_block_in_type_checking;
@@ -6508,10 +6508,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
                     // Determine if this clause is in type checking context
                     let clause_in_type_checking = if let Some((_, elif_test)) = clause_test {
-                        if is_if_type_checking(elif_test) {
+                        if is_type_checking_condition(elif_test) {
                             // This block has "TYPE_CHECKING" condition
                             true
-                        } else if is_if_not_type_checking(elif_test) {
+                        } else if is_not_type_checking_condition(elif_test) {
                             // This block has "not TYPE_CHECKING" condition so we update the chain state for future blocks
                             is_in_not_type_checking_chain = true;
                             false
@@ -9075,29 +9075,6 @@ fn literal_iterable_truthiness(expr: &ast::Expr) -> Truthiness {
         | ast::Expr::BytesLiteral(_) => Truthiness::from_expr(expr, |_| false),
         _ => Truthiness::Unknown,
     }
-}
-
-/// Returns if the expression is a `TYPE_CHECKING` expression.
-fn is_if_type_checking(expr: &ast::Expr) -> bool {
-    match expr {
-        ast::Expr::Name(ast::ExprName { id, .. }) => id == "TYPE_CHECKING",
-        ast::Expr::Attribute(ast::ExprAttribute { value, attr, .. }) => {
-            attr == "TYPE_CHECKING" && is_dotted_name(value)
-        }
-        _ => false,
-    }
-}
-
-/// Returns if the expression is a `not TYPE_CHECKING` expression.
-fn is_if_not_type_checking(expr: &ast::Expr) -> bool {
-    matches!(
-        expr,
-        ast::Expr::UnaryOp(ast::ExprUnaryOp {
-            op: ast::UnaryOp::Not,
-            operand,
-            ..
-        }) if is_if_type_checking(operand)
-    )
 }
 
 /// Whether an expression can create a "fluid" specialization when bound to a name: a

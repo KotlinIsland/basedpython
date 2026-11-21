@@ -25,6 +25,14 @@ pub trait Db: ModuleResolverDb {
         None
     }
 
+    /// basedpython: whether the project is packaged into a wheel by basedpython's build backend,
+    /// `basedpython.build`, as the `build-system` of its `pyproject.toml` names it. a wheel installs
+    /// the packages of every module root into one directory, which `by check` then asks python's
+    /// imports of
+    fn packaged_as_wheel(&self) -> bool {
+        false
+    }
+
     /// basedpython: whether the project's configuration has `by build` leave the path `path` of
     /// the project out of the tree it lays the project out in, which says nothing of it is a
     /// module of the program. a database of no project has no configuration to say so

@@ -104,6 +104,12 @@ app/main.by
 app/by.typed
 ```
 
+the wheel holds the packages of the packaging roots alone, the module roots the
+project declares, or the project root where it declares none: a module outside a
+package is not shipped, and an import of one from a module the wheel ships, or a
+package two roots provide, is reported by `by check` and refused by `uv build`
+(see [a name a wheel installs differently](features/packages.md#a-name-a-wheel-installs-differently))
+
 python only ever imports the `.py`. the `.by` is there for the next basedpython
 project along — see [depending on a basedpython
 library](#depending-on-a-basedpython-library)

@@ -729,6 +729,12 @@ impl ty_python_core::Db for ProjectDatabase {
             .is_some_and(|project| crate::build_output::leaves_out(self, project, path, input))
     }
 
+    fn packaged_as_wheel(&self) -> bool {
+        self.project.is_some_and(|project| {
+            project.metadata(self).build_backend() == Some(crate::BASEDPYTHON_BUILD_BACKEND)
+        })
+    }
+
     fn block_scoped_declarations(&self, file: File) -> bool {
         file_settings(self, file)
             .analysis(self)
@@ -1233,6 +1239,8 @@ mod tests {
                 # /// script
                 # [tool.ty.environment]
                 # extra-paths = ['../external']
+                # [tool.ty.rules]
+                # shadowed-first-party-module = 'ignore'
                 # ///
                 import dependency
                 ",

@@ -2,7 +2,7 @@ use crate::config::{Analysis, Experimental, Lowering, Rules, ScriptOptions};
 use camino::{Utf8Component, Utf8PathBuf};
 use ruff_db::Db as SourceDb;
 use ruff_db::diagnostic::{Diagnostic, Severity};
-use ruff_db::files::{File, Files};
+use ruff_db::files::{File, Files, system_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::{
     DbWithWritableSystem, InMemorySystem, OsSystem, System, SystemPath, SystemPathBuf, WhichResult,
@@ -190,6 +190,24 @@ impl ty_python_core::Db for Db {
 
     fn project_root(&self) -> Option<&SystemPath> {
         Some(SystemPath::new("/src"))
+    }
+
+    /// as the `build-system` of a `pyproject.toml` the test writes at the project root names it
+    fn packaged_as_wheel(&self) -> bool {
+        let Ok(file) = system_path_to_file(self, "/src/pyproject.toml") else {
+            return false;
+        };
+        let text = source_text(self, file);
+        toml::from_str::<toml::Table>(text.as_str())
+            .ok()
+            .and_then(|table| {
+                table
+                    .get("build-system")?
+                    .get("build-backend")?
+                    .as_str()
+                    .map(|backend| backend == "basedpython.build")
+            })
+            .unwrap_or(false)
     }
 
     fn block_scoped_declarations(&self, file: File) -> bool {

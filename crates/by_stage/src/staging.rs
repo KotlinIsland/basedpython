@@ -12,13 +12,16 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use ruff_db::files::system_path_to_file;
+use ruff_db::files::{File, system_path_to_file};
 use ruff_db::system::SystemPath;
 use ty_module_resolver::{
-    BuildInput, IMPORT_RULE, LaidOutTree, MIRROR_IMPORT_RULE, Origin, PythonSearch, imported_names,
-    shadowed_imports, shadowed_modules,
+    BuildInput, LaidOutTree, MIRROR_IMPORT_RULE, ModuleName, Origin, PythonSearch,
+    SCRIPT_IMPORT_RULE, ShadowedModule, WHEEL_IMPORT_RULE, WheelTree, imported_names,
+    left_out_by_the_build, packaging_roots, program_imports, script_head, shadowed_imports,
+    shadowed_modules,
 };
 use ty_project::{Db as _, ProjectDatabase};
+use ty_python_semantic::suppressed_reports;
 
 use crate::packages::{stage_package_initializers, staged_packages};
 use crate::project::{BY_SOURCES, project_sources};
@@ -63,23 +66,6 @@ impl TreeLayout {
     pub(crate) fn recorded_before_mirrors() -> Self {
         TreeLayout::Wheel
     }
-
-    /// how python searches a tree of this layout for a program with `head` at the head of
-    /// `sys.path`
-    fn python_search(self, head: &SystemPath) -> PythonSearch<'_> {
-        match self {
-            TreeLayout::Wheel => PythonSearch::Merged,
-            TreeLayout::Mirror => PythonSearch::Mirror { head: Some(head) },
-        }
-    }
-
-    /// how python searches it, as a clause
-    fn import_rule(self) -> &'static str {
-        match self {
-            TreeLayout::Wheel => IMPORT_RULE,
-            TreeLayout::Mirror => MIRROR_IMPORT_RULE,
-        }
-    }
 }
 
 /// An output tree being written.
@@ -100,9 +86,33 @@ pub struct Staging {
     writes: bool,
     /// how the files are laid out, which says how python searches the tree
     layout: TreeLayout,
-    /// the directory python puts at the head of `sys.path` in a mirror, where it is not the
-    /// project root: a script's own directory
-    head: Option<PathBuf>,
+    /// how a program run in place out of the tree is started, `None` for a build, whose program
+    /// any of its scripts can start
+    start: Option<RunStart>,
+}
+
+/// how a program run in place is started, which says what python puts at the head of `sys.path`
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RunStart {
+    /// a module, as `python -m` run in the project root runs one, with the project root at the
+    /// head
+    Module,
+    /// the project file, as `python path/to/file.py` runs one, with its own directory at the head
+    Script(PathBuf),
+}
+
+impl RunStart {
+    /// the directory python puts at the head of `sys.path` for a program of the project rooted at
+    /// `root`
+    pub fn head(&self, root: &Path) -> PathBuf {
+        match self {
+            RunStart::Module => root.to_path_buf(),
+            RunStart::Script(file) => file
+                .parent()
+                .map_or_else(|| root.to_path_buf(), Path::to_path_buf),
+        }
+    }
 }
 
 impl Staging {
@@ -115,7 +125,7 @@ impl Staging {
             initializers: BTreeMap::new(),
             writes: true,
             layout: TreeLayout::default(),
-            head: None,
+            start: None,
         }
     }
 
@@ -127,13 +137,15 @@ impl Staging {
         }
     }
 
-    /// a tree that is never written: each file laid out in it is only recorded where it lands,
-    /// and refused where a build would refuse it, for a command that runs the project where it
-    /// is rather than from a tree ([`lay_out_modules`])
-    fn unwritten(head: &Path) -> Self {
+    /// a tree laid out as `layout` that is never written: each file laid out in it is only
+    /// recorded where it lands, and refused where a build would refuse it, for a command that
+    /// runs the project where it is rather than from a tree, which `start` starts
+    /// ([`lay_out_modules`]), or that asks what a build would refuse, `start` being `None`
+    fn unwritten(start: Option<&RunStart>, layout: TreeLayout) -> Self {
         Self {
             writes: false,
-            head: Some(head.to_path_buf()),
+            start: start.cloned(),
+            layout,
             ..Self::new(Path::new(""))
         }
     }
@@ -346,11 +358,24 @@ impl Staging {
     /// from it, would take a module name for another module than `by check` resolves it to in
     /// the project `db` holds, rooted at `root`, or find nothing of one `by check` resolves
     ///
-    /// the tree is recorded whatever it holds, so that the next build prunes it
-    pub fn finish(self, db: &ProjectDatabase, root: &Path) -> anyhow::Result<()> {
+    /// the tree is recorded whatever it holds, so that the next build prunes it, but a tree that
+    /// is refused keeps no launcher, so that nothing starts the program it refuses
+    pub fn finish(mut self, db: &ProjectDatabase, root: &Path) -> anyhow::Result<()> {
         let shadowed = shadowed_module(db, root, &self);
+        if shadowed.is_err() {
+            self.withdraw_launcher();
+        }
         self.write_manifest()?;
         shadowed
+    }
+
+    /// take the launcher out of the tree, of a build that refuses the program, which a tree it
+    /// still writes, for a debugger to read, then gives nothing to start it with
+    pub fn withdraw_launcher(&mut self) {
+        let launcher = Path::new(crate::launch::BY_LAUNCH_FILENAME);
+        if self.written.remove(launcher).is_some() && self.writes {
+            let _ = fs::remove_file(self.out.join(launcher));
+        }
     }
 
     /// the tree as python sees it: every file laid out from a project file, at its path in the
@@ -437,11 +462,15 @@ impl Staging {
 /// rooted at `root`, to another module than python imports from the tree `staging` lays out, or
 /// that python finds nothing of there, as a refusal, and failing that, the first such name one of
 /// the program's modules imports, as a module the build leaves out or lays out under another name
-/// ([`shadowed_imports`])
+/// ([`shadowed_imports`]), and failing that, the first such name the program of a script imports,
+/// with the script's own directory at the head of `sys.path` ([`program_imports`]): of every script
+/// of the project for a build, which any of them can start, of none for a run of a module, and of
+/// the one it runs for a run of a script
 ///
 /// it is the computation `by check` reports such a name with as `shadowed-first-party-module`,
 /// over the tree as a build laid it out, or would lay it out for a run in place
-/// ([`lay_out_modules`])
+/// ([`lay_out_modules`]). a module, which runs with the project root at the head, is asked about
+/// with it there, and a script with its own directory there, as `by check` asks about each
 fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyhow::Result<()> {
     let Some(root) = SystemPath::from_std_path(root) else {
         anyhow::bail!(
@@ -467,47 +496,191 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
         }
     }
     let environment = db.project().program(db).resolver_environment(db);
+    if staging.layout == TreeLayout::Wheel {
+        return unshippable_module(db, root);
+    }
     let tree = staging.tree(db);
-    let head = match staging.head.as_deref().map(SystemPath::from_std_path) {
-        Some(Some(head)) => head,
-        Some(None) => anyhow::bail!(
-            "the directory `{}` is no UTF-8 path, so which module python imports from the \
-             project cannot be checked against the one `by check` resolves",
-            staging.head.as_deref().unwrap_or(Path::new("")).display()
-        ),
-        None => root,
+    let refuse = |module: &ShadowedModule, script: Option<&Path>| -> anyhow::Error {
+        let name = module.name();
+        let (running, rule) = match script {
+            Some(script) => (
+                format!(" and `{}` runs", script.display()),
+                SCRIPT_IMPORT_RULE,
+            ),
+            None => (String::new(), MIRROR_IMPORT_RULE),
+        };
+        anyhow::anyhow!(
+            "{}, while once the project is laid out{running}, {} — {rule}, so the program would \
+             not run the module that was checked: rename, move or remove one of them",
+            module.checked().describe(&format!("the module `{name}`")),
+            module.imported().describe(name),
+        )
     };
-    let search = staging.layout.python_search(head);
-    let mut shadowed = shadowed_modules(db, environment, Some(root), search, &tree);
-    if shadowed.is_empty() {
-        // each name the program's modules import, as python imports it from the tree
-        let imported: Vec<_> = staging
-            .laid_out()
-            .filter(|(_, source)| {
-                matches!(
-                    source.extension().and_then(std::ffi::OsStr::to_str),
-                    Some("by" | "py")
-                )
+    let waived = Waived::of(db, root, false);
+    let module_run = PythonSearch::Mirror { head: Some(root) };
+    if let Some(module) = waived.first(&shadowed_modules(
+        db,
+        environment,
+        Some(root),
+        module_run,
+        &tree,
+    )) {
+        return Err(refuse(module, None));
+    }
+    let program: Vec<File> = staging
+        .laid_out()
+        .filter(|(_, source)| {
+            matches!(
+                source.extension().and_then(std::ffi::OsStr::to_str),
+                Some("by" | "py")
+            )
+        })
+        .filter_map(|(_, source)| system_path_to_file(db, SystemPath::from_std_path(source)?).ok())
+        .collect();
+    let head_of = |file: File| {
+        file.path(db)
+            .as_system_path()
+            .and_then(|path| script_head(db, environment, path))
+    };
+    // each name a module imports, as python imports it from the tree
+    let imported: Vec<_> = program
+        .iter()
+        .filter(|file| head_of(**file).is_none())
+        .flat_map(|file| imported_names(db, environment, *file))
+        .map(|(name, _)| name)
+        .collect();
+    if let Some(module) = waived.first(&shadowed_imports(
+        db,
+        environment,
+        Some(root),
+        module_run,
+        &tree,
+        imported,
+    )) {
+        return Err(refuse(module, None));
+    }
+    let scripts: Vec<(File, &SystemPath)> = match &staging.start {
+        None => program
+            .iter()
+            .filter_map(|file| Some((*file, head_of(*file)?)))
+            .collect(),
+        Some(RunStart::Module) => Vec::new(),
+        Some(RunStart::Script(script)) => {
+            let Some(path) = SystemPath::from_std_path(script) else {
+                anyhow::bail!(
+                    "the script `{}` is no UTF-8 path, so which module python imports from the \
+                     project cannot be checked against the one `by check` resolves",
+                    script.display()
+                );
+            };
+            let file = system_path_to_file(db, path)
+                .with_context(|| format!("could not read the script `{}`", script.display()))?;
+            path.parent().map(|head| (file, head)).into_iter().collect()
+        }
+    };
+    for (script, head) in scripts {
+        let imported = program_imports(db, environment, script)
+            .into_iter()
+            .map(|(name, _)| name);
+        let search = PythonSearch::Mirror { head: Some(head) };
+        if let Some(module) = waived.first(&shadowed_imports(
+            db,
+            environment,
+            Some(root),
+            search,
+            &tree,
+            imported,
+        )) {
+            let script = script
+                .path(db)
+                .as_system_path()
+                .map(SystemPath::as_std_path);
+            return Err(refuse(module, script));
+        }
+    }
+    Ok(())
+}
+
+/// the first module name that `by check` resolves, in the project `db` holds rooted at `root`, to
+/// another module than python imports once a wheel of the project is installed, or that python finds
+/// nothing of there, as a refusal, and failing that, the first such name a module the wheel ships
+/// imports, as one the wheel does not ship: what `by check` reports as
+/// `unshippable-first-party-module` of a project packaged with `basedpython.build`, asked of the
+/// tree it predicts as a wheel would install it, so that packaging refuses what the check reports
+fn unshippable_module(db: &ProjectDatabase, root: &SystemPath) -> anyhow::Result<()> {
+    let environment = db.project().program(db).resolver_environment(db);
+    let project = db.project();
+    let leaves_out = |path: &SystemPath, input: BuildInput| {
+        left_out_by_the_build(db, root, path, input)
+            || ty_project::build_output::leaves_out(db, project, path, input)
+    };
+    let roots = packaging_roots(
+        environment
+            .search_paths(db)
+            .first_party_roots()
+            .map(SystemPath::to_path_buf),
+        root,
+    );
+    let tree = WheelTree::new(db, environment, root, &roots, &leaves_out);
+    let waived = Waived::of(db, root, true);
+    let shadowed = shadowed_modules(db, environment, Some(root), tree.search(), &tree);
+    let mut found = waived.first(&shadowed);
+    let imports;
+    if found.is_none() {
+        // each name the modules the wheel ships import
+        let imported: Vec<_> = project_sources(db, &["by", "py"], root.as_std_path(), None)
+            .into_iter()
+            .filter(|(source, _)| {
+                SystemPath::from_std_path(source).is_some_and(|source| tree.ships(db, source))
             })
-            .filter_map(|(_, source)| {
-                system_path_to_file(db, SystemPath::from_std_path(source)?).ok()
-            })
-            .flat_map(|file| imported_names(db, environment, file))
+            .flat_map(|(_, file)| imported_names(db, environment, file))
             .map(|(name, _)| name)
             .collect();
-        shadowed = shadowed_imports(db, environment, Some(root), search, &tree, imported);
+        imports = shadowed_imports(db, environment, Some(root), tree.search(), &tree, imported);
+        found = waived.first(&imports);
     }
-    let Some(module) = shadowed.first() else {
+    let Some(module) = found else {
         return Ok(());
     };
     let name = module.name();
     anyhow::bail!(
-        "{}, while once the project is laid out, {} — {}, so the program would not run the module \
-         that was checked: rename, move or remove one of them",
+        "{}, while once a wheel of the project is installed, {} — {WHEEL_IMPORT_RULE}, so the \
+         installed program would not run the module that was checked: rename, move or remove one \
+         of them",
         module.checked().describe(&format!("the module `{name}`")),
         module.imported().describe(name),
-        staging.layout.import_rule(),
     )
+}
+
+/// the names `by check` reports of the project `db` holds rooted at `root`, as
+/// `unshippable-first-party-module` where `wheel` and as `shadowed-first-party-module` otherwise,
+/// each report of which a suppression comment suppresses: the checker's verdict leaves such a name
+/// to the author, and the build refuses only what the checker reports
+struct Waived(BTreeSet<ModuleName>);
+
+impl Waived {
+    fn of(db: &ProjectDatabase, root: &SystemPath, wheel: bool) -> Self {
+        let program = db.project().program(db);
+        // each name reported, with whether every report of it so far is suppressed
+        let mut reported: BTreeMap<ModuleName, bool> = BTreeMap::new();
+        for (_, file) in project_sources(db, &["by", "py"], root.as_std_path(), None) {
+            let file = program.program_file(db, file);
+            for (name, suppressed) in suppressed_reports(db, file, wheel) {
+                *reported.entry(name).or_insert(true) &= suppressed;
+            }
+        }
+        Self(
+            reported
+                .into_iter()
+                .filter_map(|(name, suppressed)| suppressed.then_some(name))
+                .collect(),
+        )
+    }
+
+    /// the first of `found` the checker does not leave to the author
+    fn first<'a>(&self, found: &'a [ShadowedModule]) -> Option<&'a ShadowedModule> {
+        found.iter().find(|module| !self.0.contains(module.name()))
+    }
 }
 
 /// the top-level modules of by's own: those a build writes at the top of its tree, and those a
@@ -529,8 +702,8 @@ pub const OWN_MODULE_NAMES: [&str; 9] = [
 /// Lay the project's modules out as a build lays them out, writing nothing, to refuse what a build
 /// refuses: two files of the project that build to one path, as a `.by` beside a `.py` of the same
 /// name does, or to a path the build writes a file of its own at, a module name `by check` resolves
-/// to another module than python would import from the project with `head` at the head of
-/// `sys.path` (`shadowed_module`), and a module named as one of by's own ([`OWN_MODULE_NAMES`]).
+/// to another module than python would import from the project the program `start` starts runs
+/// from (`shadowed_module`), and a module named as one of by's own ([`OWN_MODULE_NAMES`]).
 ///
 /// `by run` builds no tree, so the build's own staging lays the project out in one that is never
 /// written (`Staging::unwritten`): the project's `.by` sources at their transpiles, every file the
@@ -538,43 +711,23 @@ pub const OWN_MODULE_NAMES: [&str; 9] = [
 /// package, the `by.typed` marker of each package it ships, its launcher, sourcemap and record.
 /// the tree is a mirror of the project, so it is asked about as `by build` asks about the one it
 /// wrote ([`Staging::finish`]), with the directory the run puts at the head of `sys.path`, the
-/// project root for a module and a script's own directory for a script: a program run in place is
-/// refused where its build would be, and never runs a module the build would not.
+/// project root for a module and a script's own directory for a script ([`RunStart::head`]): a
+/// program run in place is refused where its build would be, and never runs a module the build
+/// would not.
 ///
 /// What a program run in place needs of the tree is answered ([`InPlaceLayout`]).
 pub fn lay_out_modules(
     db: &ProjectDatabase,
     root: &Path,
     roots: &[PathBuf],
-    head: &Path,
+    start: &RunStart,
 ) -> anyhow::Result<InPlaceLayout> {
-    let mut layout = Staging::unwritten(head);
-    // where a build puts the runtime's copies, which it records for each module it transpiles
-    let mut runtime = RuntimeLayout::shipped_in(layout.layout, root);
-    for (source, _) in project_sources(db, BY_SOURCES, root, None) {
-        let relative = laid_out_transpile(layout.layout, roots, root, &source);
-        layout.claim(&relative, Some(&source))?;
-        let module = transpiled_module_path(roots, root, &source);
-        if let Some(package) = runtime.package_of(&module, &source, db) {
-            runtime.record(&package);
-        }
-    }
-    stage_verbatim(db, root, roots, &mut layout)?;
-    stage_package_initializers(db, &mut layout)?;
-    for relative in runtime.files() {
-        layout.write(&relative, None, "")?;
-    }
-    for package in staged_packages(&layout, roots, root) {
-        layout.write(
-            &package.directory.join(ty_module_resolver::BY_TYPED),
-            None,
-            "",
-        )?;
-    }
-    layout.write(Path::new(crate::launch::BY_LAUNCH_FILENAME), None, "")?;
-    layout.write(Path::new(BY_SOURCEMAP_FILENAME), None, "")?;
-    layout.write(Path::new(BY_BUILD_FILENAME), None, "")?;
-    shadowed_module(db, root, &layout)?;
+    let (layout, runtime) = lay_out_unwritten(
+        db,
+        root,
+        roots,
+        Staging::unwritten(Some(start), TreeLayout::Mirror),
+    )?;
     let search_path = SystemPath::from_std_path(root).map(|system_root| {
         ty_module_resolver::mirror_search_path(
             db,
@@ -593,7 +746,8 @@ pub fn lay_out_modules(
         .map(|path| path.as_std_path().to_path_buf())
         .collect();
     // the directories a name at the top is looked for in: the head, then the search path
-    let searched: Vec<&Path> = std::iter::once(head)
+    let head = start.head(root);
+    let searched: Vec<&Path> = std::iter::once(head.as_path())
         .chain(extra.iter().map(PathBuf::as_path))
         .chain(module_roots.iter().map(PathBuf::as_path))
         .collect();
@@ -641,6 +795,58 @@ pub fn lay_out_modules(
         extra,
         roots: module_roots,
     })
+}
+
+/// refuse what a build of the project rooted at `root`, with the module roots `roots`, laid out as
+/// `layout`, would refuse, writing nothing: a tree a build wrote, into which a file of the project
+/// is staged again, is refused where the build would now refuse the project, any of its scripts
+/// starting the program
+pub(crate) fn refuse_as_a_build_would(
+    db: &ProjectDatabase,
+    root: &Path,
+    roots: &[PathBuf],
+    layout: TreeLayout,
+) -> anyhow::Result<()> {
+    lay_out_unwritten(db, root, roots, Staging::unwritten(None, layout)).map(|_| ())
+}
+
+/// lay the project out in `layout`, a tree that is never written, as a build lays it out, and
+/// refuse it where a build would, with the runtime's copies it records
+fn lay_out_unwritten(
+    db: &ProjectDatabase,
+    root: &Path,
+    roots: &[PathBuf],
+    mut layout: Staging,
+) -> anyhow::Result<(Staging, RuntimeLayout)> {
+    // where a build puts the runtime's copies, which it records for each module it transpiles
+    let mut runtime = RuntimeLayout::shipped_in(layout.layout, root);
+    for (source, _) in project_sources(db, BY_SOURCES, root, None) {
+        let relative = laid_out_transpile(layout.layout, roots, root, &source);
+        layout.claim(&relative, Some(&source))?;
+        let module = transpiled_module_path(roots, root, &source);
+        if let Some(package) = runtime.package_of(&module, &source, db) {
+            runtime.record(&package);
+        }
+    }
+    stage_verbatim(db, root, roots, &mut layout)?;
+    stage_package_initializers(db, &mut layout)?;
+    for relative in runtime.files() {
+        layout.write(&relative, None, "")?;
+    }
+    for package in staged_packages(db, &layout, roots, root) {
+        layout.write(
+            &package.directory.join(ty_module_resolver::BY_TYPED),
+            None,
+            "",
+        )?;
+    }
+    if layout.layout == TreeLayout::Mirror {
+        layout.write(Path::new(crate::launch::BY_LAUNCH_FILENAME), None, "")?;
+    }
+    layout.write(Path::new(BY_SOURCEMAP_FILENAME), None, "")?;
+    layout.write(Path::new(BY_BUILD_FILENAME), None, "")?;
+    shadowed_module(db, root, &layout)?;
+    Ok((layout, runtime))
 }
 
 /// what a program run in place needs of the mirror a build would lay the project out in
@@ -1062,9 +1268,9 @@ mod tests {
         assert!(!directory.path().join("gone.py").exists());
     }
 
-    /// the refusal `finish` makes of a project whose files are `files`, laid out at the paths
-    /// `laid_out` gives them below the top of the tree, or `None` where it accepts the tree
-    fn refusal(files: &[(&str, &str)], laid_out: &[(&str, &str)]) -> Option<(String, PathBuf)> {
+    /// the refusal `finish` makes of a tree laid out as a wheel installs a project whose files are
+    /// `files`, or `None` where it accepts the project
+    fn wheel_refusal(files: &[(&str, &str)]) -> Option<(String, PathBuf)> {
         let project = tempfile::tempdir().expect("tempdir");
         for (path, contents) in files {
             let path = project.path().join(path);
@@ -1077,71 +1283,55 @@ mod tests {
             crate::project::build_project_db(&discovered, crate::project::BY_SOURCES, None)
                 .expect("a project db");
         let out = tempfile::tempdir().expect("tempdir");
-        // laid out by module, as a wheel installs the project, which every module root lays its
-        // files out into one directory of
-        let mut staging = Staging::laid_out_as(out.path(), TreeLayout::Wheel);
-        for (destination, source) in laid_out {
-            staging
-                .copy(Path::new(destination), &root.join(source))
-                .expect("a copy");
-        }
-        staging
+        Staging::laid_out_as(out.path(), TreeLayout::Wheel)
             .finish(&db, &root)
             .err()
             .map(|error| (error.to_string(), root))
     }
 
-    /// python imports the package a tree laid out by module holds before the module of its name,
-    /// which `by check` takes from the root it searches first
+    /// python imports the package a wheel installs before the module of its name `by check` takes
+    /// from the root it searches first, which no package ships
     #[test]
-    fn a_module_python_imports_otherwise_than_check_is_refused() {
-        let (message, root) = refusal(
-            &[
-                (
-                    "pyproject.toml",
-                    "[project]\nname = \"s\"\nversion = \"0\"\n\
-                     [tool.ty.environment]\nroot = [\"lib\", \".\"]\n",
-                ),
-                ("lib/util.py", "v = 1\n"),
-                ("util/__init__.py", "v = 2\n"),
-            ],
-            &[
-                ("util.py", "lib/util.py"),
-                ("util/__init__.py", "util/__init__.py"),
-            ],
-        )
+    fn a_module_a_wheel_installs_otherwise_than_check_reads_is_refused() {
+        let (message, root) = wheel_refusal(&[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"s\"\nversion = \"0\"\n\
+                 [tool.ty.environment]\nroot = [\"lib\", \"vendor\"]\n",
+            ),
+            ("lib/util.py", "v = 1\n"),
+            ("vendor/util/__init__.py", "v = 2\n"),
+        ])
         .expect("a refusal");
         assert_eq!(
             message,
             format!(
-                "`by check` resolves the module `util` to `{}`, while once the project is laid \
-                 out, python imports `util` from `{}` — {IMPORT_RULE}, so the program would not \
-                 run the module that was checked: rename, move or remove one of them",
+                "`by check` resolves the module `util` to `{}`, while once a wheel of the project \
+                 is installed, python imports `util` from `{}` — {WHEEL_IMPORT_RULE}, so the \
+                 installed program would not run the module that was checked: rename, move or \
+                 remove one of them",
                 root.join("lib").join("util.py").display(),
-                root.join("util").join("__init__.py").display(),
+                root.join("vendor")
+                    .join("util")
+                    .join("__init__.py")
+                    .display(),
             )
         );
     }
 
-    /// an extra search path inside the project is laid out as a module root, which `by check`
-    /// searches before the first-party roots
+    /// an extra search path inside the project is no packaging root, while `by check` searches it
+    /// before the module roots
     #[test]
-    fn a_module_of_an_extra_search_path_inside_the_project_is_refused_beside_a_package() {
-        let (message, _) = refusal(
-            &[
-                (
-                    "pyproject.toml",
-                    "[project]\nname = \"s\"\nversion = \"0\"\n\
-                     [tool.ty.environment]\nroot = [\".\"]\nextra-paths = [\"vendor\"]\n",
-                ),
-                ("vendor/util.py", "v = 1\n"),
-                ("util/__init__.py", "v = 2\n"),
-            ],
-            &[
-                ("util.py", "vendor/util.py"),
-                ("util/__init__.py", "util/__init__.py"),
-            ],
-        )
+    fn a_module_of_an_extra_search_path_inside_the_project_is_refused_beside_a_shipped_package() {
+        let (message, _) = wheel_refusal(&[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"s\"\nversion = \"0\"\n\
+                 [tool.ty.environment]\nroot = [\".\"]\nextra-paths = [\"vendor\"]\n",
+            ),
+            ("vendor/util.py", "v = 1\n"),
+            ("util/__init__.py", "v = 2\n"),
+        ])
         .expect("a refusal");
         assert!(
             message.starts_with("`by check` resolves the module `util` to `")
@@ -1150,24 +1340,39 @@ mod tests {
         );
     }
 
-    /// a file left out of the tree is no module python imports, and the tree as laid out is what
-    /// is asked about: without the package, python imports the module `by check` resolves
+    /// a module the wheel does not ship is no refusal while no module it ships imports it
     #[test]
-    fn a_module_python_and_check_both_take_is_accepted() {
+    fn a_module_the_wheel_does_not_ship_and_nothing_shipped_imports_is_accepted() {
         assert_eq!(
-            refusal(
-                &[
-                    (
-                        "pyproject.toml",
-                        "[project]\nname = \"s\"\nversion = \"0\"\n\
-                         [tool.ty.environment]\nroot = [\"lib\", \".\"]\n",
-                    ),
-                    ("lib/util.py", "v = 1\n"),
-                    ("util/__init__.py", "v = 2\n"),
-                ],
-                &[("util.py", "lib/util.py")],
-            ),
+            wheel_refusal(&[
+                (
+                    "pyproject.toml",
+                    "[project]\nname = \"s\"\nversion = \"0\"\n\
+                     [tool.ty.environment]\nroot = [\"lib\", \".\"]\n",
+                ),
+                ("lib/util.py", "v = 1\n"),
+                ("util/__init__.py", "v = 2\n"),
+            ]),
             None
+        );
+    }
+
+    /// a module the wheel ships that imports one it does not ship would fail to, installed
+    #[test]
+    fn an_import_of_a_module_the_wheel_does_not_ship_is_refused() {
+        let (message, _) = wheel_refusal(&[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"s\"\nversion = \"0\"\n\
+                 [tool.ty.environment]\nroot = [\"src\", \".\"]\n",
+            ),
+            ("src/app/__init__.py", "import config\n"),
+            ("config.py", "v = 1\n"),
+        ])
+        .expect("a refusal");
+        assert!(
+            message.contains("python finds no `config` to import"),
+            "{message}"
         );
     }
 

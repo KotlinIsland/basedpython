@@ -49,7 +49,7 @@ use crate::sourcemap::{
     BY_SOURCEMAP_FILENAME, RewriteRefusal, TracebackEntry, content_digest, describe_module,
     rewrite_sourcemap_entry, sourcemap_build, sourcemap_key_for,
 };
-use crate::staging::{laid_out_transpile, transpiled_module_path};
+use crate::staging::{laid_out_transpile, refuse_as_a_build_would, transpiled_module_path};
 use crate::verbatim::verbatim_destination;
 
 /// What one file's slot in the tree should now contain.
@@ -306,6 +306,17 @@ pub fn restage(
 
     if !refusals.is_empty() {
         return Ok(Restage::Refused(Refused { refusals }));
+    }
+    // a file staged again is the project as it now is, which the tree then holds: it is refused
+    // where a build of that project would be, as a `.py` added beside a package the tree lays out
+    // ahead of it, which the program would import in its place
+    if let Err(error) = refuse_as_a_build_would(
+        db,
+        &tree.record.project_root,
+        &tree.record.module_roots,
+        tree.record.layout,
+    ) {
+        return Ok(Restage::refuse(format!("{error:#}")));
     }
     let remap = merged != existing_map;
     Ok(Restage::Ready(RestagedSet {

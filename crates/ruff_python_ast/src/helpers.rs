@@ -3218,6 +3218,32 @@ pub fn is_dotted_name(expr: &ast::Expr) -> bool {
     }
 }
 
+/// basedpython: whether the condition `expr` is `TYPE_CHECKING`, by its name or as an attribute of
+/// a dotted name, as `typing.TYPE_CHECKING`, which a type checker takes for true and the program
+/// finds false
+pub fn is_type_checking_condition(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Name(ast::ExprName { id, .. }) => id == "TYPE_CHECKING",
+        ast::Expr::Attribute(ast::ExprAttribute { value, attr, .. }) => {
+            attr == "TYPE_CHECKING" && is_dotted_name(value)
+        }
+        _ => false,
+    }
+}
+
+/// basedpython: whether the condition `expr` is `not TYPE_CHECKING`, see
+/// [`is_type_checking_condition`]
+pub fn is_not_type_checking_condition(expr: &ast::Expr) -> bool {
+    matches!(
+        expr,
+        ast::Expr::UnaryOp(ast::ExprUnaryOp {
+            op: ast::UnaryOp::Not,
+            operand,
+            ..
+        }) if is_type_checking_condition(operand)
+    )
+}
+
 /// The synthetic marker decorator the parser attaches to a `type def`.
 ///
 /// A `type def` is parsed as an ordinary [`crate::StmtFunctionDef`] tagged with

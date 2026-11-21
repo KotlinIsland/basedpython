@@ -38,7 +38,7 @@ use crate::restage::{render_diagnostics, transpile_for_running};
 use crate::run_cache::RunDirectory;
 use crate::runtime::RuntimeLayout;
 use crate::sourcemap::{content_digest, pack_columns, pack_line_map};
-use crate::staging::lay_out_modules;
+use crate::staging::{RunStart, lay_out_modules};
 use crate::stamps::{CLOCK_STAMPS, fill_discovered};
 
 /// the file of a run directory recording what its modules were transpiled with
@@ -69,23 +69,24 @@ pub struct RunRecord {
     /// none: a module transpiled again is checked with the configuration of that directory, and
     /// with none where the run had none, whatever the environment now says
     user_config_directory: Option<PathBuf>,
-    /// the directory the program has at the head of `sys.path`, the project root for a module and
-    /// a script's own directory for a script: a module transpiled again is refused where python,
-    /// searching it first, would import another module than the checker reads
-    head: PathBuf,
+    /// how the program was started, which says the directory it has at the head of `sys.path`, the
+    /// project root for a module and a script's own directory for a script: a module transpiled
+    /// again is refused where python, searching it first, would import another module than the
+    /// checker reads
+    start: RunStart,
 }
 
 impl RunRecord {
     /// the record of a run of the project rooted at `root`, with the module roots `roots`, its
     /// runtime laid out as `runtime`, transpiled with `config`, and checked in `checked`, the db
-    /// whose environment and `PYTHONPATH` it records, with `head` at the head of `sys.path`
+    /// whose environment and `PYTHONPATH` it records, of a program `start` starts
     pub fn new(
         root: &Path,
         roots: &[PathBuf],
         runtime: &RuntimeLayout,
         config: &Config,
         checked: &ProjectDatabase,
-        head: &Path,
+        start: &RunStart,
     ) -> anyhow::Result<Self> {
         let environment = checked
             .project()
@@ -128,7 +129,7 @@ impl RunRecord {
                 .filter(|(name, _)| name != EnvVars::PYTHONPATH)
                 .collect(),
             user_config_directory,
-            head: head.to_path_buf(),
+            start: start.clone(),
         })
     }
 
@@ -559,7 +560,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         &db,
         &record.build.project_root,
         &record.build.module_roots,
-        &record.head,
+        &record.start,
     );
     // a directory of the mirror is the project directory at the same path: one the build lays
     // nothing out below is none
