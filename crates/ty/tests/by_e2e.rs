@@ -4669,6 +4669,96 @@ fn run_in_place_hands_nothing_to_this_python_kept_from_its_boot() {
     }
 }
 
+/// an exception the program does not catch is reported as python reports it, with none of by's
+/// frames, by python's own excepthook, which imports the program's `traceback` from python 3.13
+/// on, as python's does, and none before
+#[test]
+fn run_in_place_reports_an_uncaught_exception_as_python_does() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(
+        dir.path().join("traceback.by"),
+        "print('the project traceback')\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "def f() -> None:\n    raise ValueError('boom')\n\n\nf()\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let main = canonical(&dir.path().join("main.by"));
+    let traceback = &stderr[stderr.find("Traceback").expect(&stderr)..];
+    let frames: Vec<&str> = traceback
+        .lines()
+        .filter(|line| line.starts_with("  File "))
+        .collect();
+    assert_eq!(
+        frames,
+        [
+            format!("  File \"{main}\", line 5, in <module>"),
+            format!("  File \"{main}\", line 2, in f"),
+        ],
+        "{stderr}"
+    );
+    assert!(traceback.ends_with("ValueError: boom\n"), "{stderr}");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let imports_traceback = Command::new(&python)
+        .args(["-c", "import sys; print(sys.version_info >= (3, 13))"])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "True");
+    assert_eq!(
+        stdout,
+        if imports_traceback {
+            "the project traceback\n"
+        } else {
+            ""
+        },
+        "{stderr}"
+    );
+}
+
+/// `by retranspile` starts all the same when a descriptor it would have closed in it is closed as
+/// it starts, by a hook of the program's or another thread: its descriptors are listed again
+#[cfg(unix)]
+#[test]
+fn run_in_place_starts_by_when_a_descriptor_closes_as_it_starts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(dir.path().join("mod.by"), "V: int = 1\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import importlib\n\
+         import os\n\
+         import sys\n\
+         \n\
+         import mod\n\
+         \n\
+         read, write = os.pipe()\n\
+         os.set_inheritable(write, True)\n\
+         def close_once(event: str, args: tuple[object, ...]) -> None:\n    \
+             global write\n    \
+             if event == 'os.posix_spawn' and write is not None:\n        \
+                 os.close(write)\n        \
+                 write = None\n\
+         sys.addaudithook(close_once)\n\
+         with open(mod.__file__ ?? '', 'w') as saved:\n    \
+             saved.write('V: int = 2\\n')\n\
+         mod = importlib.reload(mod)\n\
+         print(mod.V)\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "2\n", "{stderr}");
+}
+
 /// a program that puts calls of its own in `os` and `_thread`, as gevent's and eventlet's monkey
 /// patching do, has a module saved while it runs transpiled again all the same: by's code makes
 /// the interpreter's own calls, and starts `by` with no descriptor of the program's but its

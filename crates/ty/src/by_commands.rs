@@ -3765,6 +3765,7 @@ class _Native:
             "waitpid",
             "waitstatus_to_exitcode",
             "POSIX_SPAWN_CLOSE",
+            "POSIX_SPAWN_CLOSEFROM",
             "POSIX_SPAWN_DUP2",
             "POSIX_SPAWN_OPEN",
         ):
@@ -4148,11 +4149,12 @@ const UNPACK_PLACEHOLDER: &str = "# the unpacking of the map's entries\n";
 
 /// the python `by` writes into the run directory to run the program, none of which is the
 /// program's: what a traceback and a profile leave out
-const MACHINERY_FILES: [&str; 4] = [
+const MACHINERY_FILES: [&str; 5] = [
     BY_RUNNER_FILENAME,
     BY_REPL_FILENAME,
     BY_PYTEST_PLUGIN_FILENAME,
     BY_COVERAGE_PLUGIN_FILENAME,
+    BY_BOOT_PATH,
 ];
 
 /// the modules of by's own at the top of a run's directory, beside the runtime's, which the runner
@@ -4497,39 +4499,43 @@ def _is_project_file(filename):
     return real.startswith(_ROOT + os.sep) and real not in _MACHINERY
 
 
-def _rewrite(frames, checked):
-    # drop what ran before the program's first frame. an input to a `by repl` session is the
-    # program's own as much as a module of the project is
+def _program_frames(filenames):
+    """Which of the frames named `filenames`, a traceback's from the outermost in, are the
+    program's, by their indices: none of those that ran before its first, which by's own started,
+    none of by's own, and none of python's import machinery that called by's loader."""
+    # an input to a `by repl` session is the program's own as much as a module of the project is
     first = next(
         (
-            i
-            for i, f in enumerate(frames)
-            if os.path.realpath(f.filename) in _BY_MAP
-            or _by_key(f.filename) in _BY_SOURCES
-            or _is_project_file(f.filename)
-            or f.filename.startswith(_SESSION_INPUT)
+            index
+            for index, filename in enumerate(filenames)
+            if os.path.realpath(filename) in _BY_MAP
+            or _by_key(filename) in _BY_SOURCES
+            or _is_project_file(filename)
+            or filename.startswith(_SESSION_INPUT)
         ),
-        None,
+        0,
     )
-    if first is not None:
-        frames = frames[first:]
+    kept = list(range(first, len(filenames)))
     # python leaves out of a traceback the frames of its import machinery that called its loader's
     # compile of a module, as it leaves out those that ran the module: a module of the program that
     # cannot be compiled, as one whose source does not parse, raised out of by's loader, is
     # reported as python reports a `.py` that cannot be, by the import that asked for it
-    loading = len(frames)
-    while loading > 0 and os.path.realpath(frames[loading - 1].filename) in _MACHINERY:
+    loading = len(kept)
+    while loading > 0 and os.path.realpath(filenames[kept[loading - 1]]) in _MACHINERY:
         loading -= 1
     importing = loading
-    while importing > 0 and frames[importing - 1].filename in _IMPORT_MACHINERY:
+    while importing > 0 and filenames[kept[importing - 1]] in _IMPORT_MACHINERY:
         importing -= 1
-    if loading < len(frames):
-        frames = frames[:importing] + frames[loading:]
+    kept = kept[:importing] + kept[loading:]
     # by's own frames are never the program's, whether or not one of the program's was told
     # apart above, as a hand-written `.py` run as `__main__` is not: above the program's frames
     # they are what started it, and below, what it called without knowing it, the loader the
     # runner puts on each `.by` module and the standard input `by repl` reads its lines through
-    frames = [f for f in frames if os.path.realpath(f.filename) not in _MACHINERY]
+    return [index for index in kept if os.path.realpath(filenames[index]) not in _MACHINERY]
+
+
+def _rewrite(frames, checked):
+    frames = [frames[index] for index in _program_frames([f.filename for f in frames])]
     out = []
     for f in frames:
         compiled_from = _BY_SOURCES.get(_by_key(f.filename))
@@ -4669,6 +4675,17 @@ def runs_transpiled_code(tb):
 
 
 def _excepthook(etype, evalue, tb):
+    """Report an exception the program did not catch as python does, with the excepthook python
+    has: by's own frames, and those that ran before the program's first, left out of its
+    traceback and of each exception chained to it. A `.by` module's frames are already at its
+    lines. It reads no module of python's that python's own excepthook does not: `traceback`,
+    which it imports from python 3.13 on, as the program would, and none before.
+
+    A frame whose own location is not the one to report is the exception: one at the lines of a
+    `.by` saved over since, which no longer has them, and one at those of the generated python
+    of a `.by` saved since the run started, which stands for a `.by` line. Python's excepthook
+    can only print where a frame is, so a traceback with one of those is formatted by
+    `format_exception`, which imports `traceback` to do it."""
     # python prints the traceback once the program has ended, so printing it is not measured.
     # a profile cannot leave it out afterwards: `pstats` keeps one total for each caller of a
     # function, so the program's calls to a function the traceback calls too, and to what that
@@ -4678,6 +4695,13 @@ def _excepthook(etype, evalue, tb):
     if profiler is not None:
         profiler.disable()
     try:
+        tb = _trimmed(tb)
+        _trim_chained(evalue, {id(evalue)})
+        if evalue is not None:
+            evalue.__traceback__ = tb
+        if _located_as_run(evalue, tb, {}, {id(evalue)}):
+            sys.__excepthook__(etype, evalue, tb)
+            return
         try:
             text = format_exception(etype, evalue, tb)
         except Exception:
@@ -4689,6 +4713,57 @@ def _excepthook(etype, evalue, tb):
     finally:
         if profiler is not None:
             profiler.enable()
+
+
+def _located_as_run(error, tb, checked, seen):
+    # whether every frame of `tb`, and of each exception python reports with `error`, is where
+    # the program's traceback names it (see `_excepthook`)
+    while tb is not None:
+        filename = tb.tb_frame.f_code.co_filename
+        compiled_from = _BY_SOURCES.get(_by_key(filename))
+        if compiled_from is not None and not _still_current(compiled_from, filename, checked):
+            return False
+        if os.path.realpath(filename) in _BY_MAP:
+            return False
+        tb = tb.tb_next
+    for chained in (
+        getattr(error, "__cause__", None),
+        getattr(error, "__context__", None),
+        *(getattr(error, "exceptions", None) or ()),
+    ):
+        if isinstance(chained, BaseException) and id(chained) not in seen:
+            seen.add(id(chained))
+            if not _located_as_run(chained, chained.__traceback__, checked, seen):
+                return False
+    return True
+
+
+def _trimmed(tb):
+    # the traceback `tb` with only the program's frames (see `_program_frames`), relinked
+    entries = []
+    while tb is not None:
+        entries.append(tb)
+        tb = tb.tb_next
+    kept = [entries[index] for index in _program_frames([e.tb_frame.f_code.co_filename for e in entries])]
+    for entry, after in zip(kept, kept[1:]):
+        entry.tb_next = after
+    if kept:
+        kept[-1].tb_next = None
+    return kept[0] if kept else None
+
+
+def _trim_chained(error, seen):
+    # every exception python reports with `error`, its cause, the one it was raised while
+    # handling, and an exception group's, each with only the program's frames
+    for chained in (
+        getattr(error, "__cause__", None),
+        getattr(error, "__context__", None),
+        *(getattr(error, "exceptions", None) or ()),
+    ):
+        if isinstance(chained, BaseException) and id(chained) not in seen:
+            seen.add(id(chained))
+            chained.__traceback__ = _trimmed(chained.__traceback__)
+            _trim_chained(chained, seen)
 
 
 def _varint(out, value):
@@ -6025,6 +6100,7 @@ def _run_by(arguments):
             native.start_new_thread(read_errors, ())
         except BaseException:
             native.close(read_err)
+            native.close(read_out)
             raise
         try:
             out = _read_all(read_out)
@@ -6045,31 +6121,58 @@ def _spawn(arguments, write_out, write_err):
     # windows its handle
     if os.name == "nt":
         return _spawn_windows(arguments, write_out, write_err)
+    import errno
+
     native = _BOOT.native
-    return native.posix_spawn(
-        arguments[0],
-        arguments,
-        # the environment this process has, `os.putenv`'s among it, as `subprocess` passes it on,
-        # which `posix_spawn` takes from python 3.13 on, and before it the program's `os.environ`
-        None if sys.version_info >= (3, 13) else os.environ,
-        file_actions=[
-            (native.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
-            (native.POSIX_SPAWN_DUP2, write_out, 1),
-            (native.POSIX_SPAWN_DUP2, write_err, 2),
-            *((native.POSIX_SPAWN_CLOSE, fd) for fd in _inheritable_descriptors()),
-        ],
-    )
+    standard = [
+        (native.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+        (native.POSIX_SPAWN_DUP2, write_out, 1),
+        (native.POSIX_SPAWN_DUP2, write_err, 2),
+    ]
+    # the environment this process has, `os.putenv`'s among it, as `subprocess` passes it on,
+    # which `posix_spawn` takes from python 3.13 on, and before it the program's `os.environ`
+    environment = None if sys.version_info >= (3, 13) else os.environ
+    # every descriptor past the standard ones closed in the program started, as `subprocess` closes
+    # them: in one action where python has it, and otherwise each the program would inherit
+    if hasattr(native, "POSIX_SPAWN_CLOSEFROM"):
+        return native.posix_spawn(
+            arguments[0],
+            arguments,
+            environment,
+            file_actions=[*standard, (native.POSIX_SPAWN_CLOSEFROM, 3)],
+        )
+    listed = None
+    while True:
+        closing = _inheritable_descriptors()
+        try:
+            return native.posix_spawn(
+                arguments[0],
+                arguments,
+                environment,
+                file_actions=[*standard, *((native.POSIX_SPAWN_CLOSE, fd) for fd in closing)],
+            )
+        except OSError as error:
+            # one of them was closed after they were listed, by another of the program's threads
+            # or a signal's handler, which `posix_spawn` refuses to close again: listed anew, until
+            # the listing is one it refused already, which listing again cannot change
+            if error.errno != errno.EBADF or closing == listed:
+                raise
+            listed = closing
 
 
 def _inheritable_descriptors():
     # the descriptors past the standard ones that a program this process starts would inherit,
     # which `subprocess` closes in it: those `/dev/fd` lists, or every one there can be where it
-    # lists none
+    # lists none, as many as `subprocess` takes there can be where the system does not say
     native = _BOOT.native
     try:
         found = [int(name) for name in native.listdir("/dev/fd") if name.isdigit()]
     except OSError:
-        found = range(3, native.sysconf("SC_OPEN_MAX"))
+        try:
+            most = native.sysconf("SC_OPEN_MAX")
+        except (OSError, ValueError):
+            most = -1
+        found = range(3, most if most > 0 else 256)
     inheritable = []
     for fd in found:
         if fd < 3:

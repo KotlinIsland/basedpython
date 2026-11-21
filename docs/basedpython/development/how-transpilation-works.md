@@ -491,11 +491,14 @@ state of the process's:
     gevent's and eventlet's monkey patching do, which defer a close until a loop of theirs
     runs, or start a greenlet nothing switches to
 - the sourcemap is unpacked without `re`
-- `traceback` is imported once the runner reports an error, as python's own excepthook
-    imports it from python 3.13 on, without changing the `sys.path` a thread of the program
-    can be reading: the program's when it has one, and when it is not the standard library's,
-    python's own excepthook reports the error. the modules the lock is taken with are
-    imported privately by the first `hold()`, as the python starts. `pkgutil` is told how to
+- an exception the program does not catch is reported by python's own excepthook
+    (`sys.__excepthook__`), given a traceback the runner left its own frames out of, and
+    those that ran before the program's first (`_trimmed`, relinking `tb_next`), in each
+    exception chained to it too: `traceback` is imported as python imports it to report
+    one, from python 3.13 on, and never before. `_by_runner.format_exception`, which the
+    pytest plugin and a session report an error with, imports it as they do. the modules
+    the lock is taken with are imported privately by the first `hold()`, as the python
+    starts. `pkgutil` is told how to
     list a `_ByDirectoryFinder`'s modules once the program imports it (`_ByFinder`), and
     `_ByFinder.find_distributions` makes a distribution with the `importlib.metadata` that
     asks for it
