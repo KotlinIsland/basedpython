@@ -1632,6 +1632,18 @@ pub fn mirror_search_path(
     found
 }
 
+/// the names of the directories from `project_root` down to `path`, the directory of a mirror of
+/// the project `path` is laid out at, `None` for a path outside the project
+pub fn below_root(project_root: &SystemPath, path: &SystemPath) -> Option<Vec<String>> {
+    let relative = path.strip_prefix(project_root).ok()?;
+    Some(
+        relative
+            .components()
+            .map(|component| component.as_str().to_owned())
+            .collect(),
+    )
+}
+
 /// the directories python searches for a top-level name, in order, for the project laid out as
 /// `search` says: `PYTHONPATH` being `python_path`
 fn python_search_path(
@@ -1650,14 +1662,9 @@ fn python_search_path(
         }
         (PythonSearch::Mirror { head, .. }, Some(project_root)) => {
             let in_tree = |path: &SystemPath| -> PythonDirectory {
-                match path.strip_prefix(project_root) {
-                    Ok(relative) => PythonDirectory::Tree(
-                        relative
-                            .components()
-                            .map(|component| component.as_str().to_owned())
-                            .collect(),
-                    ),
-                    Err(_) => PythonDirectory::System(path.to_path_buf()),
+                match below_root(project_root, path) {
+                    Some(relative) => PythonDirectory::Tree(relative),
+                    None => PythonDirectory::System(path.to_path_buf()),
                 }
             };
             let mirror = mirror_search_path(db, resolver_environment, project_root);

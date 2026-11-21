@@ -31,9 +31,9 @@ pub use resolve::{ModuleResolveMode, SearchPathIterator, search_paths};
 pub use shadowing::{
     BuildInput, Import, LaidOutTree, MIRROR_IMPORT_RULE, MirrorSearchPath, Origin, PredictedTree,
     PythonSearch, Resolution, SCRIPT_IMPORT_RULE, ShadowedModule, Started, Tree, TreeEntry,
-    WHEEL_IMPORT_RULE, WheelTree, imported_names, left_out_by_the_build, mirror_search_path,
-    packaging_roots, placement_roots, program_imports, script_head, shadowed_imports,
-    shadowed_modules, started_either_way,
+    WHEEL_IMPORT_RULE, WheelTree, below_root, imported_names, left_out_by_the_build,
+    mirror_search_path, packaging_roots, placement_roots, program_imports, script_head,
+    shadowed_imports, shadowed_modules, started_either_way,
 };
 
 mod by_typed;

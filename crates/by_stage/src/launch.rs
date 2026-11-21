@@ -37,9 +37,8 @@ pub fn mirror_search_path(db: &ProjectDatabase, root: &Path) -> SearchPathRecord
     let relative = |paths: &[ruff_db::system::SystemPathBuf]| -> Vec<String> {
         paths
             .iter()
-            .filter_map(|path| path.strip_prefix(system_root).ok())
-            .map(|relative| {
-                let names: Vec<&str> = relative.components().map(|name| name.as_str()).collect();
+            .filter_map(|path| ty_module_resolver::below_root(system_root, path))
+            .map(|names| {
                 if names.is_empty() {
                     ".".to_owned()
                 } else {
