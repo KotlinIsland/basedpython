@@ -402,28 +402,28 @@ takes the lock looks for the run directory once it holds it, so it either keeps 
 directory or finds it gone, and then imports nothing of the program's
 
 `by run` starts the runner with `--path DIR` for the directory at the head of `sys.path`:
-for a module, the top of the tree the build would lay the project out in, named by the
-first module root a file is laid out from, and for a script its own directory. the
-runner puts it where python put its own directory. the tree comes from the build's own
-staging, in a tree that is never written (`by_stage::staging::lay_out_modules`,
-`InPlaceLayout`): `_by_project.py`'s `TREE` holds each directory of the tree with the
-project directories laid out in it, and `MODULES` every project file laid out as a
-module. the entries at the head of `sys.path` are counted as python puts them
+the project root for a module, as `python -m` run there has, and for a script its own
+directory. the runner puts it where python put its own directory, and the project's search
+paths after the `PYTHONPATH` entries it was started with: `_by_project.py`'s `EXTRA_PATHS`,
+the extra paths of the project's configuration, ahead of them, and its `ROOTS`, the module
+roots, behind them, in the order the checker reads them, with an editable install left where
+its `.pth` puts it among the installed packages, as the launcher of a build's mirror of the project puts them. what the build
+would lay out comes from the build's own staging, in a tree that is never written
+(`by_stage::staging::lay_out_modules`, `InPlaceLayout`): `_by_project.py`'s `DIRECTORIES`
+holds every project directory the build lays out, and `MODULES` every project file laid out
+as a module. the entries at the head of `sys.path` are counted as python puts them
 (`_by_boot.HEAD`): the runner's directory, which python puts there for the script it runs
 but under `-P` or `PYTHONSAFEPATH`, and in a python the program starts none, since python
 puts the one for how it was started there once `site`, which runs the `sitecustomize`,
 has run. the runner reads `_by_project` and `_by_sourcemap` by their paths, which it
 finds on `sys.path` only while python puts its directory at the head. it puts a path
-hook in front of python's, which serves every project directory laid out in the tree,
-wherever `sys.path` holds it, as the directory of the tree it is laid out in, with a
-`_ByTreeFinder`: it asks a `_ByDirectoryFinder` of each project directory laid out
-there, and takes what one finds only where the build lays it out there, a module file
-of `MODULES` or a `.by` added since the run started that `by` answered is one of the
-program, and a package's `__path__` is the project directories of its directory of the
-tree. a directory laid out at another place of the tree, a module root below another, is
-none of it, and a directory made since the run started is one once a `.by` module in it
-is. nothing else of the project is on `sys.path`: a python on whose `sys.path` no
-directory of the tree is finds nothing of it, as one the built program starts does. a
+hook in front of python's, which serves every project directory the build lays out,
+wherever `sys.path` holds it, with a `_ByProjectFinder`: a `_ByDirectoryFinder` that
+takes what it finds only where the build lays it out, a module file of `MODULES` or a
+`.by` added since the run started that `by` answered is one of the program, a package or a
+portion of a namespace package of `DIRECTORIES`, or a directory made since the run started
+that `by` answers the build lays out. a python the program starts is given the search paths
+through its `PYTHONPATH`, behind the run's `boot/`. a
 `_ByDirectoryFinder`: python's own `FileFinder`, which also finds
 
 - a package with an `__init__.by`, then one with python's own initializer, then a
@@ -737,7 +737,7 @@ each flag and behaviour of `by run` and `by repl`, and what a run in place makes
 | the check gate, `--min-version`, `--python`, the lowering flags (`--soundness`, `--stamp`, …) | as `by build` checks and lowers, on the interpreter the program runs on: `prepare_run`                                     |
 | `by run MODULE`, a package's `__main__`, `run.main`                                           | `python -m` semantics, the project's directories on `sys.path` where the checker reads them                                |
 | a project with no `.by` source                                                                | runs as one with any: nothing is transpiled, and a `.by` added while it runs is                                            |
-| `by run path/to/file`                                                                         | script semantics, the file's own directory first, then the same place below each other module root                         |
+| `by run path/to/file`                                                                         | script semantics, the file's own directory first, then the project's directories where the checker reads them              |
 | program arguments, the working directory, the exit code, signals                              | the program's, in the directory `by run` was run in                                                                        |
 | `__file__`, `__path__`, `importlib.resources`, data files beside a module                     | the project's own                                                                                                          |
 | what the program writes                                                                       | lands in the project, where python puts it                                                                                 |

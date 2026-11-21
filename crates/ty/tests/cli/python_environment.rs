@@ -1907,8 +1907,9 @@ fn default_root_src_layout() -> anyhow::Result<()> {
 }
 
 /// a module the project root and its `src` both provide is reported in the package python imports
-/// in place of the module `by check` resolves the name to: `by build` and `by run` lay both roots
-/// out in one directory, where python imports the package, and refuse the project
+/// in place of the module `by check` resolves the name to: python, running the program from the
+/// project root, searches it first and imports the package, and `by build` and `by run` refuse
+/// the project
 #[test]
 fn default_root_src_layout_module_both_roots_provide() -> anyhow::Result<()> {
     let case = CliTest::with_files([
@@ -1937,7 +1938,7 @@ fn default_root_src_layout_module_both_roots_provide() -> anyhow::Result<()> {
       | ^
     info: `by check` resolves `x` to `<temp_dir>/src/x.by`
     info: once `by build` or `by run` lays the project out, python imports `x` from `<temp_dir>/x/__init__.by`
-    info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+    info: python searches the directory at the head of `sys.path`, the project root for a module run, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
 
     Found 1 diagnostic
 
@@ -2209,7 +2210,7 @@ fn default_root_python_package_pyi() -> anyhow::Result<()> {
       | ^
     info: `by check` resolves `python` to the stub `<temp_dir>/python/__init__.pyi`
     info: once `by build` or `by run` lays the project out, python imports `python` as a namespace package
-    info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+    info: python searches the directory at the head of `sys.path`, the project root for a module run, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
 
     error[unresolved-import]: Cannot resolve imported module `bar`
      --> python/test_bar.py:3:6

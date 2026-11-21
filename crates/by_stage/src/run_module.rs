@@ -1,8 +1,8 @@
 //! Which file `by run <module>` executes, which module a file runs as, and what `by run
 //! path/to/file.py` runs.
 //!
-//! `by run` puts every module root of the project at the head of `sys.path` and hands the name
-//! to `runpy` there. So a name means what the project's resolver makes of it,
+//! `by run` puts every module root of the project on `sys.path`, where the checker reads them, and
+//! hands the name to `runpy` there. So a name means what the project's resolver makes of it,
 //! restricted to the module roots the build stages — and an editor asking "what
 //! does `by run app.cli` run" or "what do I pass `by run` to run this file" has
 //! to be told that, not a walk of the directory tree that agrees with it most of
@@ -33,7 +33,7 @@ use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::Db as _;
 
 use crate::project::{BY_SOURCES, module_roots, project_sources, resolved_directory};
-use crate::staging::{TreeLayout, placement_base};
+use crate::staging::TreeLayout;
 use crate::verbatim::verbatim_destination;
 
 /// The module `by run` executes when none is named: the project's `run.main`.
@@ -279,40 +279,6 @@ pub fn run_argument(
         argument: PathBuf::from(argument),
         absolute,
     }))
-}
-
-/// The directories at the head of `sys.path` for a program `by run` runs `entry` of, in a
-/// project rooted at `root` whose directories the checker resolves an import against ahead of the
-/// standard library are `roots` (see [`crate::project::SearchRoots`]): the project's own
-/// directories that python puts at the head for how the program starts, ahead of what the checker
-/// reads, which the runner puts after them.
-///
-/// A module runs as `python -m` runs one, with its module tree, which is `roots`, on `sys.path`,
-/// and the runner puts them where the checker reads them, so nothing is at the head. A file runs
-/// as python runs a script, with its own directory there, and after it the directory at the same
-/// place below every other root, which a build lays out into one with it: a `script.by` at the
-/// root of a src-layout project imports `src/pkg` as `pkg`, as the checker reads it.
-pub fn search_path(entry: &Entry, roots: &[PathBuf], root: &Path) -> Vec<PathBuf> {
-    match entry {
-        Entry::Module(_) => Vec::new(),
-        Entry::Script(script) => {
-            let Some(directory) = script.file.parent() else {
-                return Vec::new();
-            };
-            let mut path = vec![directory.to_path_buf()];
-            if let Some(below) = placement_base(roots, root, directory)
-                .and_then(|base| directory.strip_prefix(base).ok())
-            {
-                path.extend(
-                    roots
-                        .iter()
-                        .map(|other| other.join(below))
-                        .filter(|other| other != directory && other.is_dir()),
-                );
-            }
-            path
-        }
-    }
 }
 
 /// Whether the build stages `file`, as the module a `.by` source transpiles to, or as a copy of

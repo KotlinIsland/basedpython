@@ -50,10 +50,11 @@ build/
 └── pyproject.toml
 ```
 
-the tree mirrors the module tree, so `pkg/sub/dup.by` lands at
-`build/pkg/sub/dup.cpython-313-darwin.so`, and `build/` can go on `sys.path` as it stands. python's
-finder prefers an extension to source, which is what makes `hot` native and `main` interpreted
-here. `-o DIR` writes somewhere else
+the tree mirrors the project, with each extension beside the python of its module, so
+`src/pkg/sub/dup.by` lands at `build/src/pkg/sub/dup.cpython-313-darwin.so`, and the program is
+started as `by build`'s is, through `build/_by_launch.py`, which gives it the module roots on
+`sys.path`. python's finder prefers an extension to source, which is what makes `hot` native and
+`main` interpreted here. `-o DIR` writes somewhere else
 
 `build/` is a mirror of the last run: what that run did not write is taken back, so an extension
 never outlives the module it was built from

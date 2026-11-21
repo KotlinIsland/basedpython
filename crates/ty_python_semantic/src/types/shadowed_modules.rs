@@ -13,8 +13,8 @@ use ruff_db::parsed::parsed_module;
 use ruff_db::system::SystemPath;
 use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::{
-    BuildInput, IMPORT_RULE, PredictedTree, PythonSearch, ResolverEnvironment, ShadowedModule,
-    imported_names, left_out_by_the_build, shadowed_imports, shadowed_modules,
+    BuildInput, MIRROR_IMPORT_RULE, PredictedTree, PythonSearch, ResolverEnvironment,
+    ShadowedModule, imported_names, left_out_by_the_build, shadowed_imports, shadowed_modules,
 };
 use ty_python_core::{ProgramFile, global_scope};
 
@@ -40,20 +40,20 @@ fn shadowed_first_party_modules<'db>(
         db,
         resolver_environment,
         project_root,
-        PythonSearch::Merged,
+        PythonSearch::Mirror { head: project_root },
         &leaves_out,
     );
     shadowed_modules(
         db,
         resolver_environment,
         project_root,
-        PythonSearch::Merged,
+        PythonSearch::Mirror { head: project_root },
         &tree,
     )
 }
 
 /// every name `file` imports that `by check` resolves to another module than python would import
-/// from the tree the build lays the project out in, each with the first import of it, or of a
+/// from the mirror the build lays the project out in, each with the first import of it, or of a
 /// module below it, in the file
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
 fn shadowed_imports_of<'db>(
@@ -70,7 +70,7 @@ fn shadowed_imports_of<'db>(
         db,
         resolver_environment,
         project_root,
-        PythonSearch::Merged,
+        PythonSearch::Mirror { head: project_root },
         &leaves_out,
     );
     let imports = imported_names(db, resolver_environment, file.file(db));
@@ -78,7 +78,7 @@ fn shadowed_imports_of<'db>(
         db,
         resolver_environment,
         project_root,
-        PythonSearch::Merged,
+        PythonSearch::Mirror { head: project_root },
         &tree,
         imports.iter().map(|(name, _)| name.clone()),
     )
@@ -162,7 +162,7 @@ pub(crate) fn report_shadowed_module(
             "once `by build` or `by run` lays the project out, {}",
             module.imported().describe(name)
         ));
-        diagnostic.info(IMPORT_RULE);
+        diagnostic.info(MIRROR_IMPORT_RULE);
     }
     diagnostics.extend(&context.finish());
 }

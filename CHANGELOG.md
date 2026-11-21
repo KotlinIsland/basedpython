@@ -16,12 +16,11 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
     and every run still going need, and the cache of a project that has not run for 30 days is
     collected. every python running a program out of the cache keeps what it runs out of there, a
     child that outlives the program among them
-- the program and every python it starts import the project's modules from the tree `by build`
-    would lay the project out in, where python would put the directory of that tree: the top of
-    it for a module run, the directory of the tree a file run by its path is laid out in, and
-    nothing of it for a python started elsewhere or with `-P`, so a module of a module root below
-    another, a package two module roots hold a directory of and a computed import resolve as in
-    the built program
+- the program and every python it starts import the project's modules as plain python does
+    with the project's search paths on `PYTHONPATH`: its extra paths, the `PYTHONPATH` it was
+    started with and its module roots, in the order the checker reads them, behind the directory
+    python puts first, the project root for a module run and a script's own directory for a file
+    run by its path, which `by run` checks the program's imports against
 - a `.by` saved while the program runs is transpiled again as a module is next imported from it,
     or reloaded, when the program checks with it as `by run` would check it: an edit that breaks a
     module importing it keeps the transpile it had. a `.by` added while the program runs is
@@ -31,12 +30,11 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
     `--doctest-modules` and the `setup_module` of an `__init__.by` too, in each of its import
     modes. running pytest needs pytest 8.0 or later, and an older one is refused, saying so
 - a module of the project named as one of the standard library's is the project's, as the
-    checker reads it, in the program and in every python it starts that finds the tree. under `--coverage`, coverage.py and every module
+    checker reads it, in the program and in every python it starts. under `--coverage`, coverage.py and every module
     it imports stay imported from the environment, so a project module named as one of those is
     the environment's
-- a module the program imports that the build leaves out, as one the configuration excludes, or
-    lays out under another name, as a module of a module root below another, is reported as
-    `shadowed-first-party-module`, and refused by `by run` as by `by build`
+- a module the program imports that the build leaves out, as one the configuration excludes, is
+    reported as `shadowed-first-party-module`, and refused by `by run` as by `by build`
 - `--in-build`, which ran the program in a staged copy of the project, is refused, saying what
     replaces it, and `--in-place` is taken as what `by run` and `by repl` always do
 - `by command-line-flags` prints the flags this `by` takes, for an editor that starts one on a run
@@ -44,7 +42,23 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
 - a project with no `.by` source runs as python runs it, where it was refused with
     `no .by files found`: a django project written in python runs `by run manage.py migrate`,
     its tests and `runserver`, and a `.by` added while it runs is imported. `by build` builds such
-    a project too, into its module tree, as `by compile` does
+    a project too, as `by compile` does
+
+### `by build` and `by compile`
+
+- [`by build`](https://kotlinisland.github.io/basedpython/cli-reference/#by-build) mirrors the
+    project file for file: `src/app/main.by` lands at `build/src/app/main.py`, and a `templates/`
+    or `manage.py` at the project root at the top of `build/`, so `__file__`-relative paths,
+    resource readers, metadata scans and scripts find in the built program what they find in the
+    project. `build/_by_launch.py`, plain python the build writes, starts the program with the
+    project's search paths on `sys.path` in the order the checker reads them, as `by run` does,
+    and `_by_build.json` records the tree's `layout` and its `searchPath`. `by compile` writes
+    each extension beside the python of its module
+- `shadowed-first-party-module` reports a name python takes from elsewhere once the project is
+    laid out as a mirror: one the project root, which python searches first for a module run
+    from it, provides for another module than the checker reads. two module roots providing one
+    name are no longer reported where python, searching them in the checker's order, takes the
+    one the checker reads
 
 ### django
 

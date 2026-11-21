@@ -83,9 +83,10 @@ impl RuntimeLayout {
         }
     }
 
-    /// how the tree this is the runtime layout of lays the project out
+    /// how the tree this is the runtime layout of lays the project out: a program `by run` runs is
+    /// run from the project's own directories, as a mirror of the project lays them out
     pub(crate) fn tree_layout(&self) -> TreeLayout {
-        if self.mirror_of.is_some() {
+        if self.mirror_of.is_some() || self.root_copy {
             TreeLayout::Mirror
         } else {
             TreeLayout::Wheel

@@ -2317,10 +2317,10 @@ instead, from the same reading the transpiler and the checker use:
 | `by/syntaxOutline` | a document's suites, clause keywords, declared names, lists and strings     |
 
 `by/buildOutput` maps both ways: given a `.by` it names the file the build writes
-it to, given a file in the build directory it names the source. the path inside
-the build follows the *module* tree, not the directory tree, so a src-layout
-project's `src/pkg/main.by` is `build/pkg/main.py` — which is why this is the
-build's answer rather than a path an editor can assemble
+it to, given a file in the build directory it names the source. the build mirrors
+the project, so a src-layout project's `src/pkg/main.by` is `build/src/pkg/main.py`;
+an editor asks rather than assembling the path, as only the build knows which
+files it carries
 
 an editor that runs the build itself, for a *build project* action, takes the
 build's diagnostics from its output rather than reading them as prose:

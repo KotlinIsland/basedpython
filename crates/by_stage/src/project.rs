@@ -676,49 +676,6 @@ pub fn module_roots(db: &ProjectDatabase, cwd: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// the directories of the project the checker resolves an import against ahead of the standard
-/// library, each kind in the order the checker reads it, as absolute paths
-///
-/// python puts the standard library and the environment's installed packages on `sys.path`
-/// itself, where the checker reads them, so these are all a program run in place puts there. of
-/// the [`module_roots`], they leave out the installed packages of a virtual environment kept in the
-/// project, which the checker reads after the standard library
-#[derive(Debug)]
-pub struct SearchRoots {
-    /// the extra paths, `environment.extra-paths` and then those of `PYTHONPATH`, which the
-    /// checker reads ahead of the first-party roots
-    pub extra: Vec<PathBuf>,
-    /// the first-party module roots
-    pub first_party: Vec<PathBuf>,
-}
-
-impl SearchRoots {
-    /// every one of them, in the order the checker reads them
-    pub fn in_order(&self) -> Vec<PathBuf> {
-        self.extra
-            .iter()
-            .chain(&self.first_party)
-            .cloned()
-            .collect()
-    }
-}
-
-/// the [`SearchRoots`] of the project `db` holds, rooted at `cwd`: only those inside it, as for
-/// [`module_roots`]
-pub fn search_roots(db: &ProjectDatabase, cwd: &Path) -> SearchRoots {
-    let search_paths = db.project().program(db).search_paths(db);
-    let inside = |paths: &mut dyn Iterator<Item = &SystemPath>| -> Vec<PathBuf> {
-        paths
-            .map(|path| PathBuf::from(path.as_str()))
-            .filter(|path| path.starts_with(cwd))
-            .collect()
-    };
-    SearchRoots {
-        extra: inside(&mut search_paths.extra_paths()),
-        first_party: inside(&mut search_paths.first_party_roots()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{BY_SOURCES, DiscoveredProject, build_project_db, is_hidden_within};

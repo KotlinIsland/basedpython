@@ -1019,15 +1019,6 @@ impl SearchPaths {
             .filter_map(|path| path.as_system_path())
     }
 
-    /// basedpython: returns the extra search paths, which come ahead of the first-party roots:
-    /// the configured `extra-paths`, then the entries of `PYTHONPATH`.
-    pub fn extra_paths(&self) -> impl Iterator<Item = &SystemPath> {
-        self.static_paths
-            .iter()
-            .filter(|path| path.is_extra())
-            .filter_map(SearchPath::as_system_path)
-    }
-
     /// Returns the configured roots for first-party modules.
     pub fn first_party_roots(&self) -> impl Iterator<Item = &SystemPath> {
         self.static_paths

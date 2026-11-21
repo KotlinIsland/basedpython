@@ -180,7 +180,7 @@ pub struct BuildRecord {
     pub(crate) runtime_at_root: bool,
     /// how the tree lays the project out, which decides where every file of it is. defaulted,
     /// because a tree written before mirrors existed was laid out by module
-    #[serde(default)]
+    #[serde(default = "TreeLayout::recorded_before_mirrors")]
     pub(crate) layout: TreeLayout,
     /// the directories of the tree the program is given on `sys.path`, relative to it, `/` between
     /// their names, `.` the top

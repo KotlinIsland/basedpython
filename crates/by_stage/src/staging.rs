@@ -50,26 +50,31 @@ pub enum TreeLayout {
     /// every module root laid out in one directory, each file below the deepest root holding it
     /// and each file below none relative to the project root, as a wheel installs a project's
     /// packages
-    #[default]
     Wheel,
     /// every file at its path below the project root, as the project is: a module root is a
     /// directory of the tree, which the program is given on `PYTHONPATH` in the order the checker
     /// reads them
+    #[default]
     Mirror,
 }
 
 impl TreeLayout {
-    /// how python searches a tree of this layout for a program run as a module, with the project
-    /// root, rooted at `root`, at the head of `sys.path`
-    pub(crate) fn python_search(self, root: &SystemPath) -> PythonSearch<'_> {
+    /// the layout of a tree whose record names none, which was written before mirrors were
+    pub(crate) fn recorded_before_mirrors() -> Self {
+        TreeLayout::Wheel
+    }
+
+    /// how python searches a tree of this layout for a program with `head` at the head of
+    /// `sys.path`
+    fn python_search(self, head: &SystemPath) -> PythonSearch<'_> {
         match self {
             TreeLayout::Wheel => PythonSearch::Merged,
-            TreeLayout::Mirror => PythonSearch::Mirror { head: Some(root) },
+            TreeLayout::Mirror => PythonSearch::Mirror { head: Some(head) },
         }
     }
 
     /// how python searches it, as a clause
-    pub(crate) fn import_rule(self) -> &'static str {
+    fn import_rule(self) -> &'static str {
         match self {
             TreeLayout::Wheel => IMPORT_RULE,
             TreeLayout::Mirror => MIRROR_IMPORT_RULE,
@@ -95,10 +100,13 @@ pub struct Staging {
     writes: bool,
     /// how the files are laid out, which says how python searches the tree
     layout: TreeLayout,
+    /// the directory python puts at the head of `sys.path` in a mirror, where it is not the
+    /// project root: a script's own directory
+    head: Option<PathBuf>,
 }
 
 impl Staging {
-    pub fn new(out: &Path) -> Self {
+    pub(crate) fn new(out: &Path) -> Self {
         Self {
             out: out.to_path_buf(),
             written: BTreeMap::new(),
@@ -107,6 +115,7 @@ impl Staging {
             initializers: BTreeMap::new(),
             writes: true,
             layout: TreeLayout::default(),
+            head: None,
         }
     }
 
@@ -121,9 +130,10 @@ impl Staging {
     /// a tree that is never written: each file laid out in it is only recorded where it lands,
     /// and refused where a build would refuse it, for a command that runs the project where it
     /// is rather than from a tree ([`lay_out_modules`])
-    fn unwritten() -> Self {
+    fn unwritten(head: &Path) -> Self {
         Self {
             writes: false,
+            head: Some(head.to_path_buf()),
             ..Self::new(Path::new(""))
         }
     }
@@ -343,45 +353,6 @@ impl Staging {
         shadowed
     }
 
-    /// each directory of the tree, by its path below the top of the tree with `/` between its
-    /// names, with the project directories laid out in it: the directory of each file laid out
-    /// from a project file, and of each initializer written for a directory package, and every
-    /// directory between it and the top of the tree
-    fn tree_directories(&self) -> BTreeMap<String, BTreeSet<PathBuf>> {
-        let from_directories = self
-            .initializers()
-            .map(|(destination, directory)| (destination, directory.join("__init__.py")));
-        let laid_out: Vec<(&Path, PathBuf)> = self
-            .laid_out()
-            .map(|(destination, source)| (destination, source.to_path_buf()))
-            .chain(from_directories)
-            .collect();
-        let mut directories: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
-        for (destination, source) in &laid_out {
-            for (built, project) in destination
-                .ancestors()
-                .skip(1)
-                .zip(source.ancestors().skip(1))
-            {
-                let Some(built) = built
-                    .components()
-                    .map(|component| component.as_os_str().to_str())
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    break;
-                };
-                directories
-                    .entry(built.join("/"))
-                    .or_default()
-                    .insert(project.to_path_buf());
-                if built.is_empty() {
-                    break;
-                }
-            }
-        }
-        directories
-    }
-
     /// the tree as python sees it: every file laid out from a project file, at its path in the
     /// tree, and every initializer written for a directory package, of the project `db` holds
     fn tree<'db>(&self, db: &'db ProjectDatabase) -> LaidOutTree<'db> {
@@ -497,7 +468,16 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
     }
     let environment = db.project().program(db).resolver_environment(db);
     let tree = staging.tree(db);
-    let search = staging.layout.python_search(root);
+    let head = match staging.head.as_deref().map(SystemPath::from_std_path) {
+        Some(Some(head)) => head,
+        Some(None) => anyhow::bail!(
+            "the directory `{}` is no UTF-8 path, so which module python imports from the \
+             project cannot be checked against the one `by check` resolves",
+            staging.head.as_deref().unwrap_or(Path::new("")).display()
+        ),
+        None => root,
+    };
+    let search = staging.layout.python_search(head);
     let mut shadowed = shadowed_modules(db, environment, Some(root), search, &tree);
     if shadowed.is_empty() {
         // each name the program's modules import, as python imports it from the tree
@@ -534,7 +514,8 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
 /// program `by run` runs imports by name ahead of anything on `sys.path`. a module of the project
 /// of one of these names, a file or a package, is refused by `by build` and `by run` alike: the
 /// program could never import it, or a build would ship one of by's own under its name
-pub const OWN_MODULE_NAMES: [&str; 8] = [
+pub const OWN_MODULE_NAMES: [&str; 9] = [
+    "_by_launch",
     "_by_runner",
     "_by_sourcemap",
     "_by_project",
@@ -547,28 +528,29 @@ pub const OWN_MODULE_NAMES: [&str; 8] = [
 
 /// Lay the project's modules out as a build lays them out, writing nothing, to refuse what a build
 /// refuses: two files of the project that build to one path, as a `.by` beside a `.py` of the same
-/// name or a `.by` at the same place below two module roots do, or to a path the build writes a
-/// file of its own at, a module name `by check` resolves to another module than python would
-/// import from the tree (`shadowed_module`), and a module named as one of by's own
-/// ([`OWN_MODULE_NAMES`]).
+/// name does, or to a path the build writes a file of its own at, a module name `by check` resolves
+/// to another module than python would import from the project with `head` at the head of
+/// `sys.path` (`shadowed_module`), and a module named as one of by's own ([`OWN_MODULE_NAMES`]).
 ///
 /// `by run` builds no tree, so the build's own staging lays the project out in one that is never
 /// written (`Staging::unwritten`): the project's `.by` sources at their transpiles, every file the
 /// build carries over, the initializer of each directory package, the runtime's copy in each
-/// package, the `by.typed` marker of each package it ships, its sourcemap and its record. the
-/// tree is then asked about as `by build` asks about the one it wrote ([`Staging::finish`]), so a
-/// program run in place is refused where its build would be, and never runs a module the build
-/// would not.
+/// package, the `by.typed` marker of each package it ships, its launcher, sourcemap and record.
+/// the tree is a mirror of the project, so it is asked about as `by build` asks about the one it
+/// wrote ([`Staging::finish`]), with the directory the run puts at the head of `sys.path`, the
+/// project root for a module and a script's own directory for a script: a program run in place is
+/// refused where its build would be, and never runs a module the build would not.
 ///
 /// What a program run in place needs of the tree is answered ([`InPlaceLayout`]).
 pub fn lay_out_modules(
     db: &ProjectDatabase,
     root: &Path,
     roots: &[PathBuf],
+    head: &Path,
 ) -> anyhow::Result<InPlaceLayout> {
-    let mut layout = Staging::unwritten();
+    let mut layout = Staging::unwritten(head);
     // where a build puts the runtime's copies, which it records for each module it transpiles
-    let mut runtime = RuntimeLayout::shipped();
+    let mut runtime = RuntimeLayout::shipped_in(layout.layout, root);
     for (source, _) in project_sources(db, BY_SOURCES, root, None) {
         let relative = laid_out_transpile(layout.layout, roots, root, &source);
         layout.claim(&relative, Some(&source))?;
@@ -589,80 +571,101 @@ pub fn lay_out_modules(
             "",
         )?;
     }
+    layout.write(Path::new(crate::launch::BY_LAUNCH_FILENAME), None, "")?;
     layout.write(Path::new(BY_SOURCEMAP_FILENAME), None, "")?;
     layout.write(Path::new(BY_BUILD_FILENAME), None, "")?;
     shadowed_module(db, root, &layout)?;
-    let mut directories = layout.tree_directories();
-    // the project root, which files below no module root are laid out relative to, is the top of
-    // the tree, laid out file or not: it is where the program runs, as the top of the tree is in
-    // the built program, and a python the program starts in it finds the tree there. a module root
-    // is one only where the build lays a file out of it, which it does of none of a virtual
-    // environment kept in the project, whose installed packages are a search path
-    directories
-        .entry(String::new())
-        .or_default()
-        .insert(root.to_path_buf());
-    // a project directory is laid out at one place of the tree: each file of it lands at its path
-    // below the deepest module root holding it, or below the project root, and so do they all
-    let mut placed: BTreeMap<&Path, &str> = BTreeMap::new();
-    for (directory, projects) in &directories {
-        for project in projects {
-            if let Some(other) = placed.insert(project, directory) {
-                anyhow::bail!(
-                    "internal error: the project directory `{}` is laid out both at `{other}` and \
-                     at `{directory}` of the tree",
-                    project.display()
-                );
+    let search_path = SystemPath::from_std_path(root).map(|system_root| {
+        ty_module_resolver::mirror_search_path(
+            db,
+            db.project().program(db).resolver_environment(db),
+            system_root,
+        )
+    });
+    let extra: Vec<PathBuf> = search_path
+        .iter()
+        .flat_map(|found| found.extra.iter())
+        .map(|path| path.as_std_path().to_path_buf())
+        .collect();
+    let module_roots: Vec<PathBuf> = search_path
+        .iter()
+        .flat_map(|found| found.roots.iter())
+        .map(|path| path.as_std_path().to_path_buf())
+        .collect();
+    // the directories a name at the top is looked for in: the head, then the search path
+    let searched: Vec<&Path> = std::iter::once(head)
+        .chain(extra.iter().map(PathBuf::as_path))
+        .chain(module_roots.iter().map(PathBuf::as_path))
+        .collect();
+    let laid_out: Vec<(PathBuf, PathBuf)> = layout
+        .laid_out()
+        .map(|(destination, source)| (destination.to_path_buf(), source.to_path_buf()))
+        .chain(layout.initializers().map(|(destination, directory)| {
+            (destination.to_path_buf(), directory.join("__init__.py"))
+        }))
+        .collect();
+    // every project directory the mirror holds a file below, and every directory between it and
+    // the project root
+    let mut directories: BTreeSet<PathBuf> = BTreeSet::from([root.to_path_buf()]);
+    for (_, source) in &laid_out {
+        for directory in source.ancestors().skip(1) {
+            if !directory.starts_with(root) || !directories.insert(directory.to_path_buf()) {
+                break;
             }
         }
     }
+    let top_level: BTreeSet<String> = laid_out
+        .iter()
+        .flat_map(|(destination, source)| {
+            let is_module = top_level_module(destination).is_some();
+            searched.iter().filter_map(move |directory| {
+                let below = source.strip_prefix(directory).ok()?;
+                is_module
+                    .then(|| top_level_module(below).map(str::to_owned))
+                    .flatten()
+            })
+        })
+        .collect();
     Ok(InPlaceLayout {
         runtime_packages: runtime
             .files()
-            .filter_map(|file| {
-                let parent = file.parent()?;
-                parent
-                    .components()
-                    .map(|component| component.as_os_str().to_str())
-                    .collect::<Option<Vec<_>>>()
-                    .map(|names| names.join("/"))
-            })
+            .filter_map(|file| Some(root.join(file.parent()?)))
             .collect(),
-        directories: directories
-            .into_iter()
-            .map(|(directory, projects)| (directory, projects.into_iter().collect()))
-            .collect(),
+        directories,
         modules: layout
             .laid_out()
             .filter(|(destination, _)| top_level_module(destination).is_some())
             .map(|(_, source)| source.to_path_buf())
             .collect(),
-        top_level: layout
-            .laid_out()
-            .filter_map(|(destination, _)| top_level_module(destination))
-            .map(str::to_owned)
-            .collect(),
+        top_level,
+        extra,
+        roots: module_roots,
     })
 }
 
-/// what a program run in place needs of the tree a build would lay the project out in
+/// what a program run in place needs of the mirror a build would lay the project out in
 pub struct InPlaceLayout {
-    /// each directory of the tree, by its path below the top of the tree with `/` between its
-    /// names, the top the empty path, with the project directories the build lays out in it: a
-    /// program run in place imports from these as python imports from the one directory of the
-    /// tree, and a package's `__path__` is its directories
-    pub directories: BTreeMap<String, Vec<PathBuf>>,
+    /// every project directory the build lays out a file below, every directory between it and
+    /// the project root, and the project root: a directory none of these is, one the build leaves
+    /// out, is no package of the program run in place
+    pub directories: BTreeSet<PathBuf>,
     /// every project file the build lays out as a module, a `.by` source by what it transpiles
-    /// to: a file of a directory of the tree that is none of these, one the build leaves out, is
-    /// no module of the program run in place
+    /// to: a file of a laid out directory that is none of these, one the build leaves out, is no
+    /// module of the program run in place
     pub modules: BTreeSet<PathBuf>,
-    /// the top-level modules of the tree, a project module named as one of the standard
-    /// library's among them, which nothing of by's imports before the program does
+    /// the names python finds at the top: the modules of the head and the search path, a project
+    /// module named as one of the standard library's among them, which nothing of by's imports
+    /// before the program does
     pub top_level: BTreeSet<String>,
-    /// each directory of the tree a build writes its copy of the runtime in, as
-    /// [`InPlaceLayout::directories`] names it, which a program run in place imports the one copy
-    /// beside its runner as
-    pub runtime_packages: BTreeSet<String>,
+    /// each project directory a build writes its copy of the runtime in, which a program run in
+    /// place imports the one copy beside its runner as
+    pub runtime_packages: BTreeSet<PathBuf>,
+    /// the extra paths of the project's configuration inside it, which the program is given on
+    /// `PYTHONPATH` ahead of the entries it was started with
+    pub extra: Vec<PathBuf>,
+    /// the module roots and editable installs inside the project, which the program is given
+    /// behind them
+    pub roots: Vec<PathBuf>,
 }
 
 /// the top-level module the file the tree holds at `destination` is part of, `None` for a file
@@ -729,7 +732,7 @@ fn portable(path: &Path) -> String {
 /// project's `src/pkg/main.by` is the module `pkg.main`, so it has to land at
 /// `pkg/main.py`. A file outside every module root keeps its place relative
 /// to the project.
-pub(crate) fn relative_destination(roots: &[PathBuf], root: &Path, source: &Path) -> PathBuf {
+fn relative_destination(roots: &[PathBuf], root: &Path, source: &Path) -> PathBuf {
     module_relative_path(roots, root, source)
 }
 
@@ -776,11 +779,7 @@ pub(crate) fn module_relative_path(roots: &[PathBuf], root: &Path, source: &Path
 
 /// The directory [`relative_destination`] places `source` relative to: the deepest module root
 /// holding it, else the project root. `None` for a source below neither, whose whole path is kept
-pub(crate) fn placement_base<'a>(
-    roots: &'a [PathBuf],
-    root: &'a Path,
-    source: &Path,
-) -> Option<&'a Path> {
+fn placement_base<'a>(roots: &'a [PathBuf], root: &'a Path, source: &Path) -> Option<&'a Path> {
     // a nested root shadows the one containing it, whatever order the roots come in
     roots
         .iter()
@@ -802,17 +801,12 @@ pub fn laid_out_root(layout: TreeLayout, roots: &[PathBuf], root: &Path, source:
     }
 }
 
-/// What a transpiled source is called in the output.
+/// What a transpiled source is called in a tree laid out as `layout` says
+/// (`laid_out_destination`).
 ///
 /// A stub stays a stub: `.byi` transpiles to `.pyi`, not to `.py`. Emitting a
 /// stub as a module would put a body-less definition where python expects the
 /// implementation, and it would shadow the real module at runtime.
-pub fn transpiled_destination(roots: &[PathBuf], root: &Path, source: &Path) -> PathBuf {
-    relative_destination(roots, root, source).with_extension(transpiled_extension(source))
-}
-
-/// What a transpiled source is called in a tree laid out as `layout` says
-/// (`laid_out_destination`).
 pub fn laid_out_transpile(
     layout: TreeLayout,
     roots: &[PathBuf],
@@ -846,7 +840,8 @@ mod tests {
 
     #[test]
     fn a_module_root_is_stripped() {
-        let destination = transpiled_destination(
+        let destination = laid_out_transpile(
+            TreeLayout::Wheel,
             &roots(&["/p/src"]),
             Path::new("/p"),
             Path::new("/p/src/pkg/main.by"),
@@ -856,7 +851,8 @@ mod tests {
 
     #[test]
     fn the_deepest_root_wins() {
-        let destination = transpiled_destination(
+        let destination = laid_out_transpile(
+            TreeLayout::Wheel,
             &roots(&["/p/src/inner", "/p/src"]),
             Path::new("/p"),
             Path::new("/p/src/inner/pkg/main.by"),
@@ -867,7 +863,8 @@ mod tests {
     /// the roots `module_roots` gives come deepest first, and a list from anywhere else need not
     #[test]
     fn the_deepest_root_wins_whatever_the_order() {
-        let destination = transpiled_destination(
+        let destination = laid_out_transpile(
+            TreeLayout::Wheel,
             &roots(&["/p/src", "/p/src/inner"]),
             Path::new("/p"),
             Path::new("/p/src/inner/pkg/main.by"),
@@ -891,7 +888,8 @@ mod tests {
     /// directory entirely, so every emitted file lands outside it
     #[test]
     fn a_root_that_does_not_match_still_yields_a_relative_path() {
-        let destination = transpiled_destination(
+        let destination = laid_out_transpile(
+            TreeLayout::Wheel,
             &roots(&["/other/src"]),
             Path::new("/other"),
             Path::new("/p/pkg/main.by"),
@@ -907,8 +905,12 @@ mod tests {
     /// body-less definition where python imports the implementation
     #[test]
     fn a_stub_transpiles_to_a_stub() {
-        let destination =
-            transpiled_destination(&roots(&["/p"]), Path::new("/p"), Path::new("/p/a.byi"));
+        let destination = laid_out_transpile(
+            TreeLayout::Wheel,
+            &roots(&["/p"]),
+            Path::new("/p"),
+            Path::new("/p/a.byi"),
+        );
         assert_eq!(destination, PathBuf::from("a.pyi"));
     }
 
@@ -1075,7 +1077,9 @@ mod tests {
             crate::project::build_project_db(&discovered, crate::project::BY_SOURCES, None)
                 .expect("a project db");
         let out = tempfile::tempdir().expect("tempdir");
-        let mut staging = Staging::new(out.path());
+        // laid out by module, as a wheel installs the project, which every module root lays its
+        // files out into one directory of
+        let mut staging = Staging::laid_out_as(out.path(), TreeLayout::Wheel);
         for (destination, source) in laid_out {
             staging
                 .copy(Path::new(destination), &root.join(source))
@@ -1087,8 +1091,8 @@ mod tests {
             .map(|error| (error.to_string(), root))
     }
 
-    /// python imports the package the tree holds before the module of its name, which `by check`
-    /// takes from the root it searches first
+    /// python imports the package a tree laid out by module holds before the module of its name,
+    /// which `by check` takes from the root it searches first
     #[test]
     fn a_module_python_imports_otherwise_than_check_is_refused() {
         let (message, root) = refusal(

@@ -32,7 +32,7 @@ fn path_of(answer: &serde_json::Value, key: &str) -> Option<SystemPathBuf> {
 }
 
 #[test]
-fn a_source_in_a_src_layout_is_built_into_its_module_path() -> Result<()> {
+fn a_source_in_a_src_layout_is_built_at_its_path_in_the_project() -> Result<()> {
     let pyproject = SystemPath::new("pyproject.toml");
     let main = SystemPath::new("src/pkg/main.by");
 
@@ -49,7 +49,7 @@ fn a_source_in_a_src_layout_is_built_into_its_module_path() -> Result<()> {
 
     let root = server.file_path(SystemPath::new(""));
     let build = root.join("build");
-    let generated = build.join("pkg").join("main.py");
+    let generated = build.join("src").join("pkg").join("main.py");
 
     let uri = server.file_uri(main);
     let answer = ask(&mut server, &uri);
@@ -68,7 +68,7 @@ fn a_source_in_a_src_layout_is_built_into_its_module_path() -> Result<()> {
     assert_eq!(path_of(&answer, "source"), None);
 
     // and back again, for a generated file that has never been written
-    let uri = server.file_uri(SystemPath::new("build/pkg/main.py"));
+    let uri = server.file_uri(SystemPath::new("build/src/pkg/main.py"));
     let back = ask(&mut server, &uri);
     assert_eq!(
         path_of(&back, "source").as_deref(),

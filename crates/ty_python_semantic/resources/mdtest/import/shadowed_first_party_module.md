@@ -1,11 +1,13 @@
 # Modules the build lays out differently
 
-`by build`, `by run` and `by compile` lay every module root inside the project out in one directory,
-and a file below no root relative to the project root, and python imports from that directory before
-`PYTHONPATH`, the standard library and the installed packages. In it, python imports a package
-before a module of one name and a module before a namespace package, and never reads a stub.
-`by check` instead searches the extra search paths and then the first-party roots, in order, and
-takes the first module or package it finds.
+`by build`, `by run` and `by compile` lay the project out as it is, every file at its path below the
+project root, and give the program the extra search paths, its own `PYTHONPATH` and the first-party
+roots on `sys.path`, in the order `by check` searches them, before the standard library and the
+installed packages. Ahead of them all, python searches the directory it puts at the head of
+`sys.path`, which is the project root for a module run as `python -m` runs one from there. In each
+directory, python imports a package before a module of one name and a module before a namespace
+package, and never reads a stub. `by check` searches the same directories, but the project root only
+where it is a root and in its place among them, and takes the first module or package it finds.
 
 Where the two take a module name for different modules, a program `by check` passes would run other
 code than the code it checked, and where python finds nothing of a module `by check` resolves, the
@@ -45,7 +47,7 @@ error[shadowed-first-party-module]: Module `config` resolves to another module o
   | ^
 info: `by check` resolves `config` to `/src/lib/config.by`
 info: once `by build` or `by run` lays the project out, python imports `config` from `/src/config/__init__.by`
-info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+info: python searches the directory at the head of `sys.path`, the project root for a module run, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
 ```
 
 `main.by`:
@@ -58,7 +60,7 @@ reveal_type(debug)  # revealed: False
 
 ## Two packages of one name
 
-Python makes one package of the two, holding the modules of both, while `by check` takes the package
+Python searches the project root first and imports its package, while `by check` takes the package
 from the first root.
 
 ```toml
@@ -88,9 +90,8 @@ reveal_type(common.name)  # revealed: Literal["lib"]
 
 ## A module three roots provide
 
-Python imports the package before either module, in the one directory, while `by check` takes the
-module of `lib`. The module of `vendor` is neither, and is not reported; the build refuses it beside
-the module of `lib` as two files it lays out at one path.
+Python searches the project root first and imports the package before either module, while
+`by check` takes the module of `lib`. The module of `vendor` is neither, and is not reported.
 
 ```toml
 [environment]
@@ -124,14 +125,15 @@ error[shadowed-first-party-module]: Module `config` resolves to another module o
   | ^
 info: `by check` resolves `config` to `/src/lib/config.py`
 info: once `by build` or `by run` lays the project out, python imports `config` from `/src/config/__init__.py`
-info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+info: python searches the directory at the head of `sys.path`, the project root for a module run, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
 ```
 
 ## A package without an initializer
 
 A directory holding a basedpython module below a package root is a package, which the build gives an
-initializer, so python imports it before a module of its name. The build writes the initializer, so
-the name is reported in the module `by check` resolves it to.
+initializer, so python, searching the project root first, imports it before the module of its name
+in `lib`. The build writes the initializer, so the name is reported in the module `by check`
+resolves it to.
 
 ```toml
 [environment]
@@ -159,7 +161,8 @@ z = 1
 ## A package without an initializer, with a stub for one
 
 A stub for the initializer of such a directory describes the package, and the build still gives the
-directory the initializer python imports, so python imports the package all the same.
+directory the initializer python imports. With the project root searched first by both, python and
+`by check` both take the module of the name there, and neither reads the package.
 
 ```toml
 [environment]
@@ -170,7 +173,7 @@ package-roots = ["src"]
 `util.by`:
 
 ```by
-x = 1  # error: [shadowed-first-party-module]
+x = 1  # no diagnostic
 ```
 
 `src/util/__init__.byi`:
@@ -187,8 +190,8 @@ y = 1  # no diagnostic
 
 ## A package without an initializer, searched first
 
-Where `by check` resolves the name to such a package, it takes the package python imports, and the
-module of the name beside it is read by neither.
+Where `by check` searches the root holding such a package first, it resolves the name to the
+package, while python, searching the project root first, imports the module of the name there.
 
 ```toml
 [environment]
@@ -205,7 +208,7 @@ y = 1  # no diagnostic
 `util.by`:
 
 ```by
-x = 1  # no diagnostic
+x = 1  # error: [shadowed-first-party-module]
 ```
 
 `main.by`:
@@ -361,10 +364,9 @@ import tools.lint  # no diagnostic
 
 ## An editable install inside the project
 
-An editable install of a directory of the project is laid out as a module root of its own, though
-`by check` searches it only after the first-party roots and the installed packages. Here `by check`
-takes `utils` from `src`, while python imports the package of the editable install before the module
-of its name.
+An editable install of a directory of the project stays where its `.pth` puts it, among the
+installed packages, where `by check` searches it too. Here both take `utils` from `src`, and neither
+reads the package of the editable install.
 
 ```toml
 [environment]
@@ -398,7 +400,7 @@ v = "module"
 `packages/core/src/utils/__init__.py`:
 
 ```py
-v = 1  # error: [shadowed-first-party-module]
+v = 1  # no diagnostic
 ```
 
 `src/main.py`:
@@ -411,10 +413,10 @@ reveal_type(utils.v)  # revealed: Literal["module"]
 
 ## A name inside a namespace package of the installed packages
 
-A namespace package can have portions in the installed packages and in the tree. `by check` never
+A namespace package can have portions in the installed packages and in the project. `by check` never
 searches the project root unless it is a root, so here it takes `acme.util` from the installed
-packages, while python searches the portion the build lays out from the project root first, and
-imports the project's `acme/util.py`.
+packages, while python searches the portion in the project root first, and imports the project's
+`acme/util.py`.
 
 ```toml
 [environment]
@@ -492,10 +494,8 @@ import plugins.extra  # error: [unresolved-import]
 
 ## A package and a portion of a namespace package
 
-The build lays the portion's modules out in the package's directory, where python can import them as
-modules of the package. `by check` takes the package alone, and so resolves no module of the
-portion: an import of one is reported as unresolved, and python and `by check` agree on every name
-`by check` resolves.
+Python takes the package, wherever the portion is on `sys.path`, and so imports no module of the
+portion, and neither does `by check`: an import of one is reported as unresolved.
 
 ```toml
 [environment]
@@ -645,9 +645,9 @@ debug = False  # error: [shadowed-first-party-module]
 
 ## A name inside a stub package and its implementation package
 
-Python searches the package's one directory for a name inside it, where a stub module beside a
-portion of a namespace package is no module python imports: python makes a namespace package of the
-portion, while `by check` reads the stub module.
+Python searches the package's directories for a name inside it, where a stub module beside a portion
+of a namespace package is no module python imports: python makes a namespace package of the portion,
+while `by check` reads the stub module.
 
 ```toml
 [environment]
@@ -783,8 +783,7 @@ argv = 1  # no diagnostic
 ## Two stubs of one name
 
 `by check` reads the stub of the root it searches first, and python imports the implementation and
-never reads a stub, so the two agree. The build refuses the two stubs all the same, as two files it
-lays out at one path.
+never reads a stub, so the two agree.
 
 ```toml
 [environment]
@@ -834,7 +833,7 @@ error[shadowed-first-party-module]: Module `plugins` resolves to another module 
   | ^
 info: `by check` resolves `plugins` to the stub `/src/lib/plugins.pyi`
 info: once `by build` or `by run` lays the project out, python imports `plugins` as a namespace package
-info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+info: python searches the directory at the head of `sys.path`, the project root for a module run, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
 ```
 
 `plugins/extra.py`:
@@ -875,26 +874,27 @@ error[shadowed-first-party-module]: Module `fast` resolves to another module onc
   | ^
 info: `by check` resolves `fast` to a namespace package
 info: once `by build` or `by run` lays the project out, python imports `fast` from `/src/lib/fast.cpython-313-darwin.so`
-info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+info: python searches the directory at the head of `sys.path`, the project root for a module run, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
 ```
 
 ## A source module and an extension module
 
 Python imports an extension module before a source module of its name, while `by check`, which
-cannot read the extension module, resolves the name to the source module. The extension module is no
-file `by check` checks, so the clash is reported in the source module.
+cannot read the extension module, resolves the name to the source module. Here python searches the
+project root first, where the extension module is. The extension module is no file `by check`
+checks, so the clash is reported in the source module.
 
 ```toml
 [environment]
 root = ["lib", "."]
 ```
 
-`lib/fast.cpython-313-darwin.so`:
+`fast.cpython-313-darwin.so`:
 
 ```text
 ```
 
-`fast.py`:
+`lib/fast.py`:
 
 ```py
 # snapshot: shadowed-first-party-module
@@ -903,13 +903,34 @@ x = 1
 
 ```snapshot
 error[shadowed-first-party-module]: Module `fast` resolves to another module once the project is built
- --> src/fast.py:2:1
+ --> src/lib/fast.py:2:1
   |
 2 | x = 1
   | ^
-info: `by check` resolves `fast` to `/src/fast.py`
-info: once `by build` or `by run` lays the project out, python imports `fast` from `/src/lib/fast.cpython-313-darwin.so`
-info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+info: `by check` resolves `fast` to `/src/lib/fast.py`
+info: once `by build` or `by run` lays the project out, python imports `fast` from `/src/fast.cpython-313-darwin.so`
+info: python searches the directory at the head of `sys.path`, the project root for a module run, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+```
+
+## A source module searched before an extension module
+
+With the source module in the project root, python searches it first and imports it, which is the
+module `by check` resolves the name to, the extension module being one it cannot read.
+
+```toml
+[environment]
+root = ["lib", "."]
+```
+
+`lib/quick.cpython-313-darwin.so`:
+
+```text
+```
+
+`quick.py`:
+
+```py
+x = 1  # no diagnostic
 ```
 
 ## A package with a compiled initializer and an extension module
@@ -1032,8 +1053,10 @@ import tools.extra  # error: [unresolved-import]
 
 ## A stub package holding a source module, searched first
 
-With the stub package's root searched first, `by check` reads the stub package for the package
-python imports, and the source module inside it, which python imports through the package.
+With the stub package's root searched first, `by check` reads the stub package, and the source
+module inside it. Python, searching the project root first, imports the package there, which holds
+no module of the name, so the program would fail to import the module `by check` resolves, which is
+reported there.
 
 ```toml
 [environment]
@@ -1055,7 +1078,7 @@ x: int
 `lib/tools/extra.py`:
 
 ```py
-y = 1  # no diagnostic
+y = 1  # error: [shadowed-first-party-module]
 ```
 
 `main.py`:
@@ -1260,10 +1283,10 @@ import src  # no diagnostic
 
 ## A module below no root
 
-The build lays a file below no module root out relative to the project root, in the one directory it
-lays the roots out in, though `by check` never searches the project root unless it is a root. Here
-`by check` reads `util` as a namespace package of `lib`, while python imports `util.py`, a module,
-before the portion beside it.
+A file below no module root is in the project root, which python searches first for a program run
+from it, though `by check` never searches the project root unless it is a root. Here `by check`
+reads `util` as a namespace package of `lib`, while python imports `util.py`, a module, before the
+portion beside it.
 
 ```toml
 [environment]

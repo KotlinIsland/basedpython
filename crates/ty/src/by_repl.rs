@@ -124,6 +124,7 @@ pub(crate) fn cmd_repl(
     let port = listener.local_addr()?.port();
     let token = token();
     let mut command = Command::new(&interpreter.path);
+    crate::by_commands::runner_environment(&mut command, &run);
     command.arg(run.dir().join(BY_REPL_FILENAME));
     for directory in &head {
         command.arg("--path").arg(directory);

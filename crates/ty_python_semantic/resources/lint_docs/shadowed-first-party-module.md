@@ -11,36 +11,39 @@ the project.
 
 ## Why is this bad?
 
-`by build`, `by run` and `by compile` lay every module root inside the project out in one directory,
-and each file below no module root relative to the project root, and run python with that directory
-first on `sys.path`, followed by `PYTHONPATH`, the standard library and the installed packages. In
+`by build`, `by run` and `by compile` lay the project out as it is, every file at its path below the
+project root, and the program is given the project's search paths on `PYTHONPATH` in the order
+`by check` reads them: `environment.extra-paths`, then the program's own `PYTHONPATH`, then the
+`environment.root` entries. Ahead of them all, python puts the directory a program runs from: the
+project root for a module run as `python -m` runs one, and a script's own directory for a script. In
 each directory, python imports a package before a module of one name, an extension module before a
-source and a module before a namespace package, and it never reads a stub. `by check` instead
-searches `environment.extra-paths` and `PYTHONPATH`, then the `environment.root` entries in order,
-then the standard library and the installed packages, editable installs among them, and takes the
-first module or package it finds. Where the two take a name for different modules, the program runs
-other code than the code that was checked.
+source and a module before a namespace package, and it never reads a stub. `by check` searches the
+same directories but the project root at the head, and takes the first module or package it finds.
+Where the two take a name for different modules, the program runs other code than the code that was
+checked: a name the project root provides is python's first, while `by check` reads it from the
+project root only where the project root is a module root, and only in its place among them.
 
 The two agree where they take the same module file or the same package, and where `by check` reads a
 stub (`.pyi` or `.byi`) of the kind of module python imports: a stub module for a module, a stub
 package for a package. So a module in one root beside a namespace package in another, or a stub in
-one root beside its implementation in another, is not reported. Inside a package that python makes
-of the directories of more than one root, `by check` resolves only the modules of the package it
-takes, and an import of another is reported as unresolved.
+one root beside its implementation in another, is not reported. A package of one root and a
+directory of its name in another are one package to neither: both take the first, and an import of a
+module of the other is reported as unresolved.
 
 A module `by check` resolves where python finds nothing of its name is reported too, as a program
 `by check` passes would fail to import it: one of an extra search path or a module root outside the
-project, which the build never lays out (python searches only the directories `PYTHONPATH` names,
-after the tree), and a source an ignore file hides, which the build never transpiles. Not so a
-module the build leaves out by a rule: one the project excludes, or `build.exclude` does where it is
-no basedpython source, one in a hidden directory or in one named `build`, `out`, `target`, `env`,
-`site-packages` or `__pycache__`, and a symlink, which `by check` reads through and the build never
-lays out, which says it is no module of the program. Nor a stub, which declares a module the program
-gets by other means, as an extension module built after the project. A namespace package python
-finds nothing of is no disagreement of its own: the names inside it are asked about in turn.
+project, which the build never lays out, and a source an ignore file hides, which the build never
+transpiles. Not so a module the build leaves out by a rule: one the project excludes, or
+`build.exclude` does where it is no basedpython source, one in a hidden directory or in one named
+`build`, `out`, `target`, `env`, `site-packages` or `__pycache__`, and a symlink, which `by check`
+reads through and the build never lays out, which says it is no module of the program. Nor a stub,
+which declares a module the program gets by other means, as an extension module built after the
+project. A namespace package python finds nothing of is no disagreement of its own: the names inside
+it are asked about in turn.
 
 `by build` and `by run` refuse a project with such a module, whether or not the rule is enabled,
-asking the same question of the tree as they lay it out.
+asking the same question of the project as they lay it out. `by run` given a script by its path asks
+it with the script's own directory at the head, which `by check` cannot know of.
 
 ## Examples
 
@@ -61,5 +64,6 @@ debug = False
 debug = True  # error
 ```
 
-Rename or remove one of the two modules. Keeping the module `by check` resolves out of the build
-with `build.exclude` is no fix, as `by check` still resolves it.
+Run from the project root, python imports the package, while `by check` reads `lib` first. Rename or
+remove one of the two modules. Keeping the module `by check` resolves out of the build with
+`build.exclude` is no fix, as `by check` still resolves it.

@@ -62,15 +62,18 @@ is already there sets that up and writes nothing else
 not only its `.by` files:
 
 ```text
-src/app/main.by        ->  build/app/main.py
-src/app/helper.py      ->  build/app/helper.py
-src/app/settings.json  ->  build/app/settings.json
-src/app/py.typed       ->  build/app/py.typed
+src/app/main.by        ->  build/src/app/main.py
+src/app/helper.py      ->  build/src/app/helper.py
+src/app/settings.json  ->  build/src/app/settings.json
+src/app/py.typed       ->  build/src/app/py.typed
+templates/base.html    ->  build/templates/base.html
 ```
 
 a `.by` file is transpiled; everything else is carried across unchanged, to the
-same place. the one rearrangement is the source root — `src/app/main.by` is the
-module `app.main`, so it lands at `app/main.py` and not at `src/app/main.py`
+same place, so a path a module works out from its `__file__` leads where it does in
+the project. the module roots stay directories, so the program is started through
+`build/_by_launch.py`, which gives it them on `sys.path` as `by run` does (see
+[`by build`](cli-reference.md#by-build))
 
 `build/` is a mirror, not a pile: what a previous build wrote and this one did not
 is deleted, so a module you renamed does not go on being importable

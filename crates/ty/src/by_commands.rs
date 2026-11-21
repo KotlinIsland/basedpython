@@ -340,11 +340,9 @@ pub(crate) struct InPlaceRun {
     pub(crate) run: PublishedRun,
     /// what runs as `__main__`: the module or file `by run` runs, or the one a session starts in
     pub(crate) entry: Option<Entry>,
-    /// the project's directories at the head of `sys.path`, where python puts the directory of
-    /// the tree a build lays the project out in for how the program starts: a module runs as
-    /// `python -m` runs one in the tree, with the top of the tree there, which is the project
-    /// root, and a file as python runs a script, with its own directory there, which the runner
-    /// serves as the directory of the tree it is laid out in
+    /// the directory at the head of `sys.path`, where python puts it for how the program starts:
+    /// a module runs as `python -m` run in the project root runs one, with the project root there,
+    /// and a file as python runs a script, with its own directory there
     pub(crate) head: Vec<PathBuf>,
 }
 
@@ -376,7 +374,6 @@ pub(crate) fn stage_in_place(
         Ok(prepared) => prepared,
         Err(status) => return Ok(Err(status)),
     };
-    let search_roots = by_stage::project::search_roots(&db, &root);
     let mut cache = RunCache::open(&cache_root, &root)?;
     let mut entries: Vec<TracebackEntry> = Vec::new();
     // one copy of the runtime, beside the runner: no module of the project has a copy beside it
@@ -407,49 +404,35 @@ pub(crate) fn stage_in_place(
     if !matches!(status, ExitStatus::Success) {
         return Ok(Err(status));
     }
-    let in_place = by_stage::staging::lay_out_modules(&db, &root, &roots)?;
-    // the top of the tree is named by the module root the checker searches first that a build
-    // lays a file out of there, `src` of a src-layout project
-    let head = match &entry {
-        Some(Entry::Script(script)) => script.file.parent().map(Path::to_path_buf),
-        Some(Entry::Module(_)) | None => Some(
-            search_roots
-                .first_party
-                .iter()
-                .find(|first| {
-                    in_place
-                        .directories
-                        .get("")
-                        .is_some_and(|top| top.contains(first))
-                })
-                .cloned()
-                .unwrap_or_else(|| root.clone()),
-        ),
-    }
-    .into_iter()
-    .collect();
-    let ordered_roots = search_roots.in_order();
-    let search_path = match &entry {
-        Some(entry) => by_stage::run_module::search_path(entry, &ordered_roots, &root),
-        None => Vec::new(),
+    // the directory the program has at the head of `sys.path`: the project root for a module, as
+    // `python -m` run there has, and a script's own directory for a script
+    let head_directory = match &entry {
+        Some(Entry::Script(script)) => script
+            .file
+            .parent()
+            .map_or_else(|| root.clone(), Path::to_path_buf),
+        Some(Entry::Module(_)) | None => root.clone(),
     };
+    let in_place = by_stage::staging::lay_out_modules(&db, &root, &roots, &head_directory)?;
+    let head: Vec<PathBuf> = vec![head_directory.clone()];
+    // a module is built as named below the directory at the head of `sys.path` or a directory of
+    // the search path, the nearest holding it
+    let search_path: Vec<PathBuf> = head
+        .iter()
+        .chain(&in_place.extra)
+        .chain(&in_place.roots)
+        .cloned()
+        .collect();
     let extensions = match &entry {
         Some(entry) if compiled => {
             // no added context: every way `probe` fails names the interpreter
             let toolchain = by_build::Toolchain::probe(&interpreter.path)?;
-            // a module run's modules are built as named below its module tree, and a script's
-            // below the directories at the head of `sys.path` alone: one it imports through a
-            // module root runs its transpile
-            let named_below = match entry {
-                Entry::Module(_) => &ordered_roots,
-                Entry::Script(_) => &search_path,
-            };
             compile_in_place(
                 &mut cache,
                 &db,
                 &entries,
                 entry,
-                named_below,
+                &search_path,
                 &toolchain,
                 &running_compile_options(&project, config.clone()),
             )?
@@ -471,6 +454,8 @@ pub(crate) fn stage_in_place(
             modules: &in_place.modules,
             top_level: &in_place.top_level,
             runtime_packages: &in_place.runtime_packages,
+            extra: &in_place.extra,
+            roots: &in_place.roots,
             by: &std::env::current_exe()
                 .context("could not find the `by` executable a program runs to transpile again")?,
             extensions: &extensions,
@@ -488,6 +473,7 @@ pub(crate) fn stage_in_place(
             ..config.clone()
         },
         &db,
+        &head_directory,
     )?
     .render()?;
     let boot = boot_module(config.min_version);
@@ -739,6 +725,7 @@ pub(crate) fn cmd_run(
     };
     let entry = entry.context("a program runs what it is given or the configured entry point")?;
     let mut command = interpreter_command(&interpreter.path, launcher);
+    runner_environment(&mut command, &run);
     command.arg(run.dir().join(BY_RUNNER_FILENAME));
     for directory in &head {
         command.arg("--path").arg(directory);
@@ -788,6 +775,24 @@ pub(crate) fn cmd_run(
     drop(run);
     drop(signals);
     std::process::exit(code);
+}
+
+/// start the program's own python, which runs `command`, with the run's `boot` directory at the head
+/// of its `PYTHONPATH`, so that python's `site` runs the run's `sitecustomize` rather than the first
+/// one of the program's search paths, which the runner runs once it has given the program the
+/// import support, as the run's `sitecustomize` does in a python the program starts
+pub(crate) fn runner_environment(command: &mut Command, run: &PublishedRun) {
+    let boot = run.dir().join("boot");
+    let inherited = std::env::var_os(ty_static::EnvVars::PYTHONPATH);
+    let paths = std::iter::once(boot).chain(
+        inherited
+            .iter()
+            .flat_map(|inherited| std::env::split_paths(inherited).collect::<Vec<_>>()),
+    );
+    if let Ok(joined) = std::env::join_paths(paths) {
+        command.env(ty_static::EnvVars::PYTHONPATH, joined);
+    }
+    command.env("_BY_RUNNER", "1");
 }
 
 /// where the runner `command` starts writes what it measured for `--coverage`, which it is told,
@@ -1028,11 +1033,8 @@ fn stage_by_typed_markers(
     Ok(())
 }
 
-/// The dotted module name a file laid out at `relative` will be imported under.
-///
-/// The tree the generated python is written into *is* the module tree — every
-/// file lands at [`transpiled_destination`] — so the name is that path with its
-/// separators turned into dots. `pkg/__init__.py` is the package `pkg` itself,
+/// The dotted module name a file at `relative`, below a directory of `sys.path`, will be
+/// imported under: that path with its separators turned into dots. `pkg/__init__.py` is the package `pkg` itself,
 /// which is the name a class defined in it reports as its `__module__`.
 ///
 /// `None` when the path names no module: nothing but `__init__.py` at the root,
@@ -3577,17 +3579,22 @@ struct RunProject<'a> {
     /// the directories the checker reads as packages without an initializer, which the runner
     /// imports as packages whose initializer is empty
     packages: &'a BTreeSet<PathBuf>,
-    /// each directory of the tree a build lays the project out in, with the project directories
-    /// laid out in it, see [`by_stage::staging::InPlaceLayout::directories`]
-    directories: &'a BTreeMap<String, Vec<PathBuf>>,
+    /// the project directories a build lays out, see
+    /// [`by_stage::staging::InPlaceLayout::directories`]
+    directories: &'a BTreeSet<PathBuf>,
     /// the project files the build lays out as modules, see
     /// [`by_stage::staging::InPlaceLayout::modules`]
     modules: &'a BTreeSet<PathBuf>,
-    /// the top-level modules of the tree, see [`by_stage::staging::InPlaceLayout::top_level`]
+    /// the names python finds at the top, see [`by_stage::staging::InPlaceLayout::top_level`]
     top_level: &'a BTreeSet<String>,
-    /// the directories of the tree a build writes its copy of the runtime in, see
+    /// the project directories a build writes its copy of the runtime in, see
     /// [`by_stage::staging::InPlaceLayout::runtime_packages`]
-    runtime_packages: &'a BTreeSet<String>,
+    runtime_packages: &'a BTreeSet<PathBuf>,
+    /// the extra paths the program is given ahead of its own `PYTHONPATH`, see
+    /// [`by_stage::staging::InPlaceLayout::extra`]
+    extra: &'a [PathBuf],
+    /// the module roots it is given behind it, see [`by_stage::staging::InPlaceLayout::roots`]
+    roots: &'a [PathBuf],
     /// the `by` that transpiled the program, which transpiles a `.by` saved while it runs again
     by: &'a Path,
     /// the modules `--compiled` built extensions of
@@ -3627,33 +3634,23 @@ fn project_module(root: &Path, project: &RunProject<'_>) -> anyhow::Result<Strin
          ROOT = {}\n\
          IN_PLACE = True\n\
          PACKAGES = {}\n\
-         TREE = {}\n\
+         DIRECTORIES = {}\n\
          MODULES = {}\n\
          TOP_LEVEL = {}\n\
          RUNTIME_PACKAGES = {}\n\
+         EXTRA_PATHS = {}\n\
+         ROOTS = {}\n\
          BY = {}\n\
          EXTENSIONS = {}\n\
          BUILD_MANIFEST = {}\n",
         serde_json::to_string(&root.display().to_string())?,
         paths(&mut project.packages.iter())?,
-        serde_json::to_string(
-            &project
-                .directories
-                .iter()
-                .map(|(directory, projects)| {
-                    (
-                        directory,
-                        projects
-                            .iter()
-                            .map(|path| path.display().to_string())
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>()
-        )?,
+        paths(&mut project.directories.iter())?,
         paths(&mut project.modules.iter())?,
         serde_json::to_string(&project.top_level)?,
-        serde_json::to_string(&project.runtime_packages)?,
+        paths(&mut project.runtime_packages.iter())?,
+        paths(&mut project.extra.iter())?,
+        paths(&mut project.roots.iter())?,
         serde_json::to_string(&project.by.display().to_string())?,
         serde_json::to_string(&extensions)?,
         serde_json::to_string(ty_module_resolver::BUILD_MANIFEST)?,
@@ -4072,17 +4069,37 @@ def _after_boot():
 
 def _chain(after):
     # the next `sitecustomize` on `sys.path` after this directory, `after`. one ahead of it would
-    # have been imported in place of this one, and has run already
+    # have been imported in place of this one, and has run already. then the first
+    # `usercustomize` of them, which python's `site` imports after the `sitecustomize` where the
+    # user's site directory is enabled, and which it found none of where it is a module root's,
+    # the module roots not being on `sys.path` yet
     import _frozen_importlib
     import _frozen_importlib_external
 
-    spec = _frozen_importlib_external.PathFinder.find_spec("sitecustomize", after)
-    if spec is None or spec.loader is None:
-        return
-    module = _frozen_importlib.module_from_spec(spec)
-    # what `import sitecustomize` gives from here on, as it would without this one
-    sys.modules["sitecustomize"] = module
-    spec.loader.exec_module(module)
+    for name in ("sitecustomize", "usercustomize"):
+        if name == "usercustomize" and (
+            name in sys.modules or not getattr(sys.modules.get("site"), "ENABLE_USER_SITE", False)
+        ):
+            continue
+        spec = _frozen_importlib_external.PathFinder.find_spec(name, after)
+        if spec is None or spec.loader is None:
+            continue
+        module = _frozen_importlib.module_from_spec(spec)
+        # what `import sitecustomize` gives from here on, as it would without this one
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+
+
+# set in the environment of the program's own python, which `by run` starts on its runner with this
+# directory at the head of its PYTHONPATH: the runner gives it the import support, and then runs the
+# next `sitecustomize` on its `sys.path` as this does in a python the program starts
+RUNNER = "_BY_RUNNER"
+
+
+def chain(after):
+    """Run the first `sitecustomize` of the directories `after`, and the first `usercustomize` where
+    python's `site` imports one, as python's `site` would have run them in place of this one."""
+    _chain(after)
 
 
 def boot():
@@ -4091,6 +4108,8 @@ def boot():
     if _BOOTED:
         return
     _BOOTED = True
+    if os.environ.get(RUNNER) is not None:
+        return
     after = _after_boot()
     try:
         if sys.version_info[:2] >= _MIN_VERSION:
@@ -4281,7 +4300,8 @@ _SHA256 = _sha256_maker()
 
 
 from _by_project import (
-    BUILD_MANIFEST, BY, EXTENSIONS, MODULES, PACKAGES, ROOT, RUNTIME_PACKAGES, TOP_LEVEL, TREE,
+    BUILD_MANIFEST, BY, DIRECTORIES, EXTENSIONS, EXTRA_PATHS, MODULES, PACKAGES, ROOT, ROOTS,
+    RUNTIME_PACKAGES, TOP_LEVEL,
 )
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
@@ -4373,24 +4393,17 @@ _OWN_DISTRIBUTIONS = []
 _ROOT = os.path.realpath(ROOT)
 # the directories the checker reads as packages without an initializer
 _BY_PACKAGES = set(map(_by_key, PACKAGES))
-# each directory of the tree a build lays the project out in, by its path below the top of the tree,
-# the top the empty path, with the project directories laid out in it: what the program imports
-# from the one directory of the tree it imports from these, and a package's `__path__` is them. a
-# directory a `.by` module added since the run started makes a package of is added as `by` answers
-# it is one (see `_ByTreeFinder`)
-_TREE = {directory: [os.path.realpath(path) for path in paths] for directory, paths in TREE.items()}
-# the directory of the tree each project directory is laid out in
-_TREE_OF = {}
-for _directory, _paths in _TREE.items():
-    for _path in _paths:
-        _TREE_OF.setdefault(_path, _directory)
-# every project file the build lays out as a module: a file in a directory of the tree that is none
-# of these is one the build leaves out, which the program cannot import, but for a file added since
+# every project directory a build lays out, the project root among them: a directory that is none
+# of these is one the build leaves out, which is no package of the program, but for a directory
+# made since the run started, which `by` answers the build would lay out (see `_laid_out_directory`)
+_LAID_OUT = set(map(os.path.realpath, DIRECTORIES))
+# every project file the build lays out as a module: a file in a laid out directory that is none of
+# these is one the build leaves out, which the program cannot import, but for a file added since
 # the run started, which `by` answers the build would lay out
 _MODULES = set(map(_by_key, MODULES))
-# the directories of the tree a build writes its copy of the runtime in, whose `_by_runtime` the
+# the project directories a build writes its copy of the runtime in, whose `_by_runtime` the
 # program run in place imports as the one beside the runner
-_RUNTIME_PACKAGES = frozenset(RUNTIME_PACKAGES)
+_RUNTIME_PACKAGES = frozenset(map(os.path.realpath, RUNTIME_PACKAGES))
 _RUNTIME_MODULE = "_by_runtime"
 # each `.by` module `by run --compiled` built an extension of, with the name it was built for,
 # the extension and the digest of the `.by` it was built from
@@ -5277,7 +5290,7 @@ def _tell_pkgutil(module):
     register = getattr(getattr(module, "iter_importer_modules", None), "register", None)
     if register is not None:
         register(_ByDirectoryFinder, _iter_by_directory_modules)
-        register(_ByTreeFinder, _iter_tree_modules)
+        register(_ByProjectFinder, _iter_project_modules)
 
 
 # the types of loader that compile a module themselves, each with how it compiles one and
@@ -5586,91 +5599,62 @@ class _ByDirectoryFinder(_bootstrap_external.FileFinder):
         return spec
 
 
-class _ByTreeFinder:
-    """The finder of a directory of the tree a build lays the project out in, which the program
-    run in place imports from as python imports from that directory: every project directory laid
-    out in it is searched, and a module of the project the build leaves out, which the built
-    program cannot import, is not found. `sys.path` holds the tree where python puts the tree's
-    directory in the built program, served by this: the top of the tree, the project root, for a
-    module run as `python -m` runs one, and for a file run as a script, the directory of the tree
-    its own directory is laid out in.
-
-    A package's `__path__` is the project directories laid out in its directory of the tree, so a
-    package two module roots each hold a directory of holds the modules of both, as the one
-    directory the build makes of them does. A `.by` module, and a directory a `.by` makes a
-    package, added since the run started, is found as `by` answers it is a module of the program
-    (see `_added`)."""
-
-    def __init__(self, directory, path):
-        self.directory = directory
-        self.path = path
-        self._finders = [_ByDirectoryFinder(project, project) for project in _TREE[directory]]
-
-    def invalidate_caches(self):
-        for finder in self._finders:
-            finder.invalidate_caches()
+class _ByProjectFinder(_ByDirectoryFinder):
+    """The finder of a directory of the project a build lays out, which a program run in place
+    imports from as python imports from the same directory of the build's mirror of the project: a
+    module, a package and a portion of a namespace package the build leaves out, which the built
+    program cannot import, is not found, and a package the build writes its copy of the runtime in
+    has the one beside the runner as its `_by_runtime`. A `.by` module, and a directory a `.by`
+    makes a package, added since the run started, is found as `by` answers it is a module of the
+    program (see `_added`)."""
 
     def find_spec(self, fullname, target=None):
         tail = fullname.rpartition(".")[2]
-        inside = self.directory + "/" + tail if self.directory else tail
-        # the directories python would make a namespace package of that no directory of the tree
-        # is: made since the run started, which a module added in them, that `by` answers is one
-        # of the program, makes a directory of the tree
-        made = []
-        for finder in self._finders:
-            spec = finder.find_spec(fullname, target)
-            if spec is None:
-                continue
-            # a directory the tree lays out at another place, a module root below another, is
-            # none of this one's
-            if spec.loader is None:
-                made.extend(
-                    path
-                    for path in map(_real_directory, spec.submodule_search_locations or ())
-                    if path not in _TREE_OF
-                )
-                continue
-            if spec.submodule_search_locations is not None:
-                found = _real_directory(spec.submodule_search_locations[0])
-                if _TREE_OF.get(found, inside) != inside:
-                    continue
-                if inside not in _TREE:
-                    if not _added_package_spec(found, spec):
-                        continue
-                    _TREE[inside] = [found]
-                    _TREE_OF.setdefault(found, inside)
-                spec.submodule_search_locations[:] = _TREE[inside]
+        spec = super().find_spec(fullname, target)
+        if spec is not None and spec.loader is None:
+            # a portion of a namespace package, which is one only where the build lays it out
+            portions = [
+                path
+                for path in spec.submodule_search_locations or ()
+                if _laid_out_directory(_real_directory(path))
+            ]
+            if not portions:
+                return None
+            spec.submodule_search_locations = portions
+            return spec
+        if spec is not None and spec.submodule_search_locations is not None:
+            found = _real_directory(spec.submodule_search_locations[0])
+            if found in _LAID_OUT or _added_package_spec(found, spec):
+                _LAID_OUT.add(found)
                 return spec
-            if _laid_out(spec.origin):
-                return spec
-        if tail == _RUNTIME_MODULE and self.directory in _RUNTIME_PACKAGES:
+            return None
+        if spec is not None and _laid_out(spec.origin):
+            return spec
+        if tail == _RUNTIME_MODULE and self._by_real in _RUNTIME_PACKAGES:
             # the build's copy of the runtime in this package, which is the one beside the runner
             return _bootstrap_external.spec_from_file_location(
                 fullname, os.path.join(_RUN_DIR, _RUNTIME_MODULE + ".py")
             )
-        portions = _TREE.get(inside)
-        if portions is None:
-            # a directory made since the run started is one of the tree only where `by` answers
-            # the build would lay it out there: one left out, or above a module root, is none
-            made = [portion for portion in made if _placed(portion) == inside]
-            if not made:
-                return None
-            portions = _TREE[inside] = made
-            for portion in made:
-                _TREE_OF[portion] = inside
-        # a directory of the tree with no initializer: a portion of a namespace package, as the
-        # one directory of the tree is to python
-        spec = _bootstrap.ModuleSpec(fullname, None, is_package=True)
-        spec.submodule_search_locations = list(portions)
-        return spec
+        return None
 
     def iter_modules(self, prefix=""):
-        return _iter_tree_modules(self, prefix)
+        return _iter_project_modules(self, prefix)
+
+
+def _laid_out_directory(directory):
+    # whether the project directory `directory` is one the build lays out: one of `DIRECTORIES`, or
+    # one made since the run started below one of them that `by` answers the build lays out
+    if directory in _LAID_OUT:
+        return True
+    if os.path.dirname(directory) not in _LAID_OUT or _placed(directory) is None:
+        return False
+    _LAID_OUT.add(directory)
+    return True
 
 
 def _added_package_spec(directory, spec):
-    # whether `spec`, of a package in `directory`, which no directory of the tree is, is one a
-    # `.by` added since the run started makes: its initializer a `.by` `by` answered is a module of
+    # whether `spec`, of a package in `directory`, which no laid out directory is, is one a `.by`
+    # added since the run started makes: its initializer a `.by` `by` answered is a module of
     # the program, or a directory `by` answered is a package without one
     initializer = spec.origin or ""
     return (os.path.basename(initializer) == "__init__.by" and _laid_out(initializer)) or (
@@ -5679,8 +5663,8 @@ def _added_package_spec(directory, spec):
 
 
 def _laid_out(path):
-    # whether the module file at `path`, of a project directory laid out in the tree, is one the
-    # build lays out: one of `MODULES`, a `.by` added since the run started that `by` answered is
+    # whether the module file at `path`, of a laid out project directory, is one the build lays
+    # out: one of `MODULES`, a `.by` added since the run started that `by` answered is
     # one, or another file added since that `by` answers the build would lay out
     key = _by_key(path or "")
     if key in _MODULES or key in _BY_SOURCES or _unparsed(path or ""):
@@ -5690,17 +5674,17 @@ def _laid_out(path):
     return _placed(key) is not None
 
 
-# what `by` answered of each path asked where the build would lay it out, with the modification
-# time it had then: the directory of the tree for a directory, `""` for a file the build lays out
-# as a module, and `None` for neither
+# what `by` answered of each path asked whether the build would lay it out, with the modification
+# time it had then: its path below the project root for a directory, `""` for a file the build
+# lays out as a module, and `None` for neither
 _PLACED = {}
 
 
 def _placed(path):
-    """Where a build would lay `path` out, a directory or a module file of the project made since
-    the run started, as `by` answers it: the directory of the tree for a directory, `""` for a file
-    it lays out as a module, and `None` where it lays none of it out. Asked again once the path
-    has changed."""
+    """Whether a build would lay `path` out, a directory or a module file of the project made since
+    the run started, as `by` answers it: its path below the project root for a directory, `""` for
+    a file it lays out as a module, and `None` where it lays none of it out. Asked again once the
+    path has changed."""
     try:
         modified = os.stat(path).st_mtime
     except OSError:
@@ -5726,21 +5710,18 @@ def _placed(path):
     return placed
 
 
-def _iter_tree_modules(importer, prefix=""):
-    """What `pkgutil.iter_modules` lists of a directory of the tree a program run in place
-    imports from: the modules and packages of every project directory laid out in it that its
-    finder finds, each once, in the order of their names."""
+def _iter_project_modules(importer, prefix=""):
+    """What `pkgutil.iter_modules` lists of a laid out directory of the project a program run in
+    place imports from: the modules and packages its finder finds, as python lists a directory's,
+    and the build's copy of the runtime where it writes one."""
     listed = set()
     found = []
-    for finder in importer._finders:
-        for name, is_package in _iter_by_directory_modules(finder, ""):
-            if name in listed:
-                continue
-            listed.add(name)
-            spec = importer.find_spec(name)
-            if spec is not None and spec.loader is not None:
-                found.append((name, is_package))
-    if importer.directory in _RUNTIME_PACKAGES and _RUNTIME_MODULE not in listed:
+    for name, is_package in _iter_by_directory_modules(importer, ""):
+        listed.add(name)
+        spec = importer.find_spec(name)
+        if spec is not None and spec.loader is not None:
+            found.append((name, is_package))
+    if importer._by_real in _RUNTIME_PACKAGES and _RUNTIME_MODULE not in listed:
         found.append((_RUNTIME_MODULE, False))
     for name, is_package in sorted(found):
         yield prefix + name, is_package
@@ -5762,12 +5743,10 @@ class _ByScriptFinder:
     def __init__(self, path, real):
         self.path = path
         directory = os.path.dirname(path)
-        tree = _TREE_OF.get(os.path.realpath(directory))
-        self._by_directory = (
-            _ByDirectoryFinder(directory, os.path.dirname(real))
-            if tree is None
-            else _ByTreeFinder(tree, directory)
+        finder = (
+            _ByProjectFinder if os.path.realpath(directory) in _LAID_OUT else _ByDirectoryFinder
         )
+        self._by_directory = finder(directory, os.path.dirname(real))
 
     def find_spec(self, fullname, target=None):
         if fullname == "__main__":
@@ -5778,8 +5757,8 @@ class _ByScriptFinder:
         self._by_directory.invalidate_caches()
 
     def iter_modules(self, prefix=""):
-        if isinstance(self._by_directory, _ByTreeFinder):
-            return _iter_tree_modules(self._by_directory, prefix)
+        if isinstance(self._by_directory, _ByProjectFinder):
+            return _iter_project_modules(self._by_directory, prefix)
         return _iter_by_directory_modules(self._by_directory, prefix)
 
 
@@ -5842,25 +5821,24 @@ def _iter_by_directory_modules(importer, prefix=""):
 
 
 def _install_finders():
-    """Find the modules of a program run in place in the tree a build would lay the project out in:
-    a path hook in front of python's that serves each project directory laid out in the tree as
-    that directory of the tree (see `_ByTreeFinder`), wherever `sys.path` holds it, and each `.by`
-    run as a script by its path, and `pkgutil`'s listing of them."""
+    """Find the modules of a program run in place as a build's mirror of the project holds them: a
+    path hook in front of python's that serves each project directory the build lays out (see
+    `_ByProjectFinder`), wherever `sys.path` holds it, and each `.by` run as a script by its path,
+    and `pkgutil`'s listing of them."""
 
     def finder(path):
         real = os.path.realpath(path or os.getcwd())
-        directory = _TREE_OF.get(real)
-        if directory is not None and os.path.isdir(real):
-            return _ByTreeFinder(directory, path)
+        if os.path.isdir(real) and _laid_out_directory(real):
+            return _ByProjectFinder(path, real)
         key = _by_key(path or os.getcwd())
         if key in _BY_SOURCES:
             return _ByScriptFinder(path, key)
         raise ImportError("no basedpython module is in " + repr(path))
 
     sys.path_hooks.insert(0, finder)
-    # a finder python already made for a directory of the tree, before there was the hook
+    # a finder python already made for a laid out directory, before there was the hook
     for entry in list(sys.path_importer_cache):
-        if isinstance(entry, str) and os.path.realpath(entry or os.getcwd()) in _TREE_OF:
+        if isinstance(entry, str) and os.path.realpath(entry or os.getcwd()) in _LAID_OUT:
             del sys.path_importer_cache[entry]
     # a `pkgutil` imported already, by what python ran as it started, is told now, and one imported
     # later as it is (see `_ByFinder`)
@@ -5868,44 +5846,63 @@ def _install_finders():
         _tell_pkgutil(sys.modules["pkgutil"])
 
 
-def _install_in_place(search_path):
-    """Run the program in place: with `search_path`, where python puts the directory of the tree a
-    build lays the project out in for how the program starts, at the head of `sys.path` where
-    python put this file's, and the project's modules found in the tree, by it and by every python
-    it starts (see `_install_finders`).
+def _install_in_place(head):
+    """Run the program in place: with `head`, the directory python puts at the head of `sys.path`
+    for how the program starts, there where python put this file's, the project's search paths
+    where `by check` reads them, and its modules found as the build's mirror of the project holds
+    them, by it and by every python it starts (see `_install_finders`).
 
-    A python the program starts gets the import support through the `sitecustomize` in the run
-    directory's `boot`, which is at the head of its `PYTHONPATH`, and finds the tree where python
-    puts the directory it starts in or the script it runs: the project root, a directory of the
-    project, or nothing of it under `-P`. A python started with `-E`, `-I` or `-S`, or with an
-    environment that leaves `PYTHONPATH` out, runs no `sitecustomize` of the run's, and gets
-    nothing of the program's: python imports a `.py` module of a project directory on its
-    `sys.path` from where it is, and no `.by` one."""
+    The search paths are the extra paths of the project's configuration, the entries of the
+    `PYTHONPATH` the program was started with, and the module roots, in that order, after the
+    head and ahead of the standard library and the installed packages: a python the program starts
+    is given them through its `PYTHONPATH`, as the built program's launcher gives them, behind the
+    `boot` directory of the run, whose `sitecustomize` gives it the import support. A python started
+    with `-E`, `-I` or `-S` reads no `PYTHONPATH`, and gets nothing of the program's, as one the
+    built program starts so gets nothing of the project.
+
+    `by run` starts this python with that `boot` directory at the head of its `PYTHONPATH`, so
+    python's `site` runs the run's `sitecustomize` and no other, and once the import support is in
+    place this runs the next `sitecustomize` on `sys.path`, the project's where a module root holds
+    one, as the run's `sitecustomize` runs it in a python the program starts."""
     # the directory holding this file, which python put first, holds none of the program's
     if sys.path and os.path.realpath(sys.path[0] or os.getcwd()) == _RUN_DIR:
         sys.path_importer_cache.pop(sys.path.pop(0), None)
-    # under `-P` or `PYTHONSAFEPATH` python puts no directory at the head of `sys.path` for how it
-    # was started, and the built program finds nothing of the tree there either
-    if not getattr(sys.flags, "safe_path", False):
-        sys.path[0:0] = search_path
-    else:
-        search_path = []
+    # under `-P` or `PYTHONSAFEPATH` python puts no directory at the head of `sys.path`
+    if getattr(sys.flags, "safe_path", False):
+        head = []
+    boot = os.path.join(_RUN_DIR, "boot")
+    given = "" if sys.flags.ignore_environment else os.environ.get("PYTHONPATH", "")
+    given = [entry for entry in given.split(os.pathsep) if entry]
+    # python put the entries of `PYTHONPATH` next, the run's `boot` and then the program's own, and
+    # then the installation's
+    rest = sys.path[len(given) :]
+    inherited = [
+        entry for entry in given if os.path.realpath(entry or os.getcwd()) != os.path.realpath(boot)
+    ]
+    os.environ.pop(_BOOT.RUNNER, None)
+    path = list(head)
+    seen = set(os.path.realpath(entry or os.getcwd()) for entry in path)
+    for entry in [*EXTRA_PATHS, *inherited, *ROOTS]:
+        real = os.path.realpath(entry or os.getcwd())
+        if real not in seen:
+            seen.add(real)
+            path.append(entry)
+    sys.path[:] = path + rest
+    os.environ["PYTHONPATH"] = os.pathsep.join([boot, *EXTRA_PATHS, *inherited, *ROOTS])
     global _INSTALLATION
-    _INSTALLATION = sys.path[_BOOT.installation_start(len(search_path)) :]
-    inherited = os.environ.get("PYTHONPATH")
-    os.environ["PYTHONPATH"] = os.pathsep.join(
-        [os.path.join(_RUN_DIR, "boot"), *([inherited] if inherited else [])]
-    )
+    _INSTALLATION = sys.path[_BOOT.installation_start(len(head)) :]
     _install_finders()
+    # as python's `site` would have searched them, the head not being there yet
+    _BOOT.chain([*EXTRA_PATHS, *inherited, *ROOTS, *rest])
 
 
 def install_in_child():
     """Give a python the program run in place starts its import support, as `_install_in_place`
     gives the program's own: `_by_boot` calls this as python starts, before the python runs what it
     was started for. by's own modules, which the program's import, are found as they are in the
-    program, and nothing else of it changes: its `sys.path` is python's, which holds the tree where
-    python puts the directory it starts in or the script it runs, and an exception it does not
-    catch is reported by python, which names a `.by` module's frames at its lines already."""
+    program, and nothing else of it changes: its `sys.path` is python's, which holds the project's
+    search paths where its `PYTHONPATH` puts them, and an exception it does not catch is reported by
+    python, which names a `.by` module's frames at its lines already."""
     sys.meta_path.insert(0, _ByFinder())
     global _INSTALLATION
     _INSTALLATION = sys.path[_BOOT.installation_start() :]

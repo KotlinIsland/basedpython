@@ -754,6 +754,7 @@ fn retranspiling_a_module_that_does_not_parse_refuses_it_for_the_parse_error() -
         &RuntimeLayout::unshipped(),
         &Config::default(),
         &db,
+        &root,
     )?
     .render()?;
     let run = by_stage::run_cache::RunCache::open(cache.as_std_path(), &root)?.publish(|_| {

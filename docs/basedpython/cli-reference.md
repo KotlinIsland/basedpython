@@ -132,26 +132,28 @@ and no bytecode is written beside it, where it would be the cache of a `.py` of 
 name. a `.py` module of the project is imported by python from where it is, and
 python writes its bytecode where it always does. a module the program imports that the
 build leaves out — one the project's configuration or the build excludes, a link, one
-in the build's output — or lays out under another name, as a module of a module root
-below another, is one the built program cannot import: the checker reports the import
-as `shadowed-first-party-module`, and `by run` refuses it as `by build` does, whether
-or not that rule is enabled
+in the build's output — is one the built program cannot import: the checker reports the
+import as `shadowed-first-party-module`, and `by run` refuses it as `by build` does,
+whether or not that rule is enabled
 
-the program imports the project's modules from the tree `by build` would lay the
-project out in, and nothing else of the project, as the built program does: python
-finds a module of the project only in a directory of that tree, which holds the files
-the build lays out there from every module root, the project's own files where they are
-in the project. a module name runs as `python -m` runs one in the tree, with the top of
-the tree at the head of `sys.path`, named by the first module root, `src` of a
-src-layout project, and a path runs the file as a script, with its own directory at the
-head of `sys.path`, which holds what the directory of the tree it is laid out in holds:
-the files of that place below every module root, and nothing above it. a module of a
-module root below another is a module of its own root alone, however the program
-computes its name, a package two module roots each hold a directory of holds the modules
-of both, and a module the build leaves out is none. a project's module named as one of
-the standard library's is the project's, as in the built program, where the tree is
-ahead of the standard library, and the installed packages, a virtual environment's kept
-in the project among them, are where python puts them. by's own import support imports none of
+the program imports the project's modules from the project's own directories, as plain
+python imports them with the project's search paths on `sys.path`, and as the built
+program, a mirror of the project, imports them from its own: the extra paths of the
+project's configuration, then the entries of the `PYTHONPATH` the program was started
+with, then the module roots, in the order the checker reads them, ahead of the standard
+library and the installed packages. ahead of them all is the directory python puts at the
+head of `sys.path`: a module name runs as `python -m` run in the project root runs one,
+with the project root there, and a path runs the file as a script, with its own
+directory there. `by run` given a path checks the names the program imports with that
+directory at the head, so a module beside the script that shadows one the checker reads
+is refused. a module the build leaves out is none of the program's, and a module of a
+module root below another is a module of both, by either name, as it is to python. a
+project's module named as one of the standard library's is the project's, as the search
+paths are ahead of the standard library, and the installed packages, a virtual
+environment's kept in the project among them, are where python puts them. a flat
+project's root is on `sys.path` twice for a python started in it, once where python puts
+it and once as a module root on `PYTHONPATH`, as it is for plain python given that
+`PYTHONPATH`; the program itself has it once. by's own import support imports none of
 the standard library's modules into the program but `warnings`, through which python
 reports what compiling a module warns of, which a project module of its name loses to,
 as it does when python is given `-W`, `PYTHONWARNINGS` or `-X dev`.
@@ -160,7 +162,8 @@ basedpython module — is imported as a package whose `__init__` is empty, rathe
 the namespace package python would make of it: its `__path__` is a list, and its
 `__file__` names that `__init__.py` in the directory, which is not there. a project in
 which a `.by` and a `.py` are one module is refused, and so is one with a module named
-as one of by's own the program imports, `_by_runtime`, `_by_runner` or `_by_boot`
+as one of by's own the program imports, `_by_runtime`, `_by_runner`, `_by_boot` or
+`_by_launch`
 
 each module's transpile is kept under the digest of its `.by` path and its python,
 so a run that transpiles a module as an earlier run did reads the earlier run's
@@ -187,16 +190,15 @@ child started with `sys.executable` through `subprocess`, the workers of
 program again in a child each time a module it imported is saved. a child gets the
 import support through its environment: `by run` puts a directory of its cache at the
 head of the program's `PYTHONPATH`, and python's `site` imports the `sitecustomize`
-there as the child starts, which runs the environment's own `sitecustomize` after it,
-and never one of the project's, as none runs in the program. the child's `sys.path` is
-python's for how it was started, and holds the tree where python puts the directory a
-child of the built program would find the tree in: a child started in the project root,
-as the program runs there, with `-c` or `-m`, has the top of the tree at the head of its
-`sys.path`, one started in a directory of the project has the directory of the tree it is
-laid out in there, one that runs a file of the project by its path has the directory of
-the tree that file's directory is laid out in, and one started elsewhere, or with `-P`
-or `PYTHONSAFEPATH`, has nothing of the tree, as no directory of it is on its `sys.path`.
-so each process imports a module as the built program would, and a
+there as the child starts, which runs the next `sitecustomize` on the child's
+`sys.path` after it: the project's, where a module root holds one, as plain python given
+the project's search paths runs it, or else the environment's. the program itself runs
+none of the project's, having started before it had them. the project's search paths
+follow it on the `PYTHONPATH`, as the built program's launcher puts them there, so the
+child's `sys.path` is python's for how it was started, with the directory it starts in,
+or the one of the script it runs, at its head, or none of them under `-P` or
+`PYTHONSAFEPATH`, and the search paths behind it. so each process imports a module as
+the built program would, and a
 `.by` run as a script by its path, as spawn runs the
 program's `__main__` again, runs its transpile at its lines rather than being read as
 python. python runs it as it runs a zip file by its path: the file is the entry at the
@@ -479,8 +481,9 @@ reach for when one file is mid-edit
 artifacts and exit status answer different questions. everything that could be
 emitted is emitted, sourcemap and package markers included; the exit status says
 whether anything was *reported*. so a build that prints an error exits 1 while
-still leaving a usable `build/`, and `by build && pytest build/tests` runs the tests
-only against a tree the checker had nothing to say about. when a reported
+still leaving a usable `build/`, and
+`by build && python build/_by_launch.py -m pytest build/tests` runs the tests only
+against a tree the checker had nothing to say about. when a reported
 diagnostic is fatal the exit status is 101 instead, as it is for `by check`. the
 fatal one is `panic`, reported when `by` itself panicked while checking or
 transpiling a file, so a script can tell a crash in `by` from a problem in the
@@ -488,13 +491,28 @@ code. `by run`, `by compile` and `by transpile <dir>` answer the same way
 
 writes the transpiled python to the project root's `build/` — wherever in the
 project it is run, as `by compile` does too; `--out DIR` names another directory,
-relative to where you typed it — mirroring the *module* tree. a
-src-layout project's `src/package_name/main.by` is the module
-`package_name.main`, so it lands at `build/package_name/main.py` — `build/` is a
-directory you can put on `sys.path` as it stands, and `run.main` names a module
-the same way an import does. the build leaves a `.by-manifest` at the top of what
-it writes, which keeps the output out of the project: `by check` does not check
-it, and `by generate-api-file` does not describe it
+relative to where you typed it — mirroring the project file for file: a
+src-layout project's `src/package_name/main.by` lands at
+`build/src/package_name/main.py`, and a `templates/` or a `manage.py` at the
+project root lands at the top of `build/`, so a path a module works out from its
+`__file__` leads where it leads in the project. the module roots are directories
+of the tree, as they are of the project, and the program is given them as `by run`
+gives them: `build/_by_launch.py`, plain python the build writes, starts it with the
+project's extra paths, the `PYTHONPATH` it was given and the module roots on
+`sys.path`, in the order the checker reads them, and gives every python it starts
+them through `PYTHONPATH`:
+
+```sh
+python build/_by_launch.py -m package_name.main   # a module, from the top of the tree
+python build/_by_launch.py build/manage.py check  # a script, from its own directory
+python build/_by_launch.py                        # the project's `run.main`
+```
+
+the same, without the launcher, is `PYTHONPATH=build/src python -m package_name.main`
+run in `build/`, for the module roots `_by_build.json` names as its `searchPath`. a
+copy of `build/` runs wherever it is put. the build leaves a `.by-manifest` at the
+top of what it writes, which keeps the output out of the project: `by check` does not
+check it, and `by generate-api-file` does not describe it
 
 alongside the python it writes `build/_by_sourcemap.py`, mapping each generated
 line back to the `.by` line it came from, with a digest of both files so a tool
@@ -517,11 +535,12 @@ by compile --licence-recheck    # re-ask, at runtime, every lookup a call skippe
 by compile --no-verify-install  # leave out the import-time install check
 ```
 
-the output directory mirrors the *module* tree, the way `by build`'s does: the
-package member `pkg/sub/dup.py` lands at `build/pkg/sub/dup.cpython-313-darwin.so`,
-and the package `pkg/sub/__init__.py` at
-`build/pkg/sub/__init__.cpython-313-darwin.so` — so `build/` can go on `sys.path` as
-it stands and every module imports under the dotted name it was compiled as
+the output directory mirrors the project, the way `by build`'s does, with each
+extension beside the python of its module: the package member `src/pkg/sub/dup.py`
+of a src-layout project lands at `build/src/pkg/sub/dup.cpython-313-darwin.so`,
+and the package `src/pkg/sub/__init__.py` at
+`build/src/pkg/sub/__init__.cpython-313-darwin.so` — so the program the launcher
+starts imports every module under the dotted name it was compiled as
 
 **`by compile` writes everything `by build` writes, and the extensions as well.**
 a compiled module is not a program on its own: it reads its templates and

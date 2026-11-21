@@ -3,18 +3,17 @@
 //! An editor needs this for everything that relates a `.by` to what it becomes: opening the
 //! generated module, going back from a generated module to its source, keeping the output out of
 //! the editor's own index, telling a test runner not to collect a second copy of every test. Each of
-//! those used to be an editor's guess — `out/<path relative to the project>.py` — and every part of
-//! that guess went wrong: the directory is `build`, and the path inside it follows the *module*
-//! tree, not the directory tree (see [`crate::staging::transpiled_destination`]). The build is the
-//! only thing that knows, so this is the build's answer, asked of the same database and the same
-//! file set a build reads.
+//! those used to be an editor's guess — `out/<path relative to the project>.py` — and the guess
+//! went wrong: the directory is `build`, and only the build knows which files it carries (see
+//! [`crate::staging::laid_out_transpile`]). So this is the build's answer, asked of the same
+//! database and the same file set a build reads.
 
 use std::path::{Path, PathBuf};
 
 use ty_project::{Db as _, ProjectDatabase};
 
 use crate::project::{BY_SOURCES, module_roots, project_sources};
-use crate::staging::transpiled_destination;
+use crate::staging::{TreeLayout, laid_out_transpile};
 
 /// The directory `by build` and `by compile` write to when they are not given `--out`, relative
 /// to the project root — see [`default_build_directory`].
@@ -68,7 +67,7 @@ pub fn build_output(db: &ProjectDatabase, path: &Path) -> BuildOutput {
         .iter()
         .map(|(source, _)| {
             let source = canonical(source);
-            let destination = transpiled_destination(&roots, &root, &source);
+            let destination = laid_out_transpile(TreeLayout::default(), &roots, &root, &source);
             (source, destination)
         })
         .collect();

@@ -1439,7 +1439,7 @@ print(other_undefined)  # error: unresolved-reference
       | ^^^^^^^^^^^^^^
     info: `by check` resolves `library` to `<temp_dir>/bazel-out/k8-fastbuild/bin/library.py`
     info: once `by build` or `by run` lays the project out, python finds no `library` to import
-    info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+    info: python searches the directory at the head of `sys.path`, the project root for a module run, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
 
     error[unresolved-reference]: Name `undefined_var` used when not defined
      --> main.py:5:7
@@ -1464,7 +1464,7 @@ print(other_undefined)  # error: unresolved-reference
       | ^^^^^^^^^^^^^^
     info: `by check` resolves `library` to `<temp_dir>/bazel-out/k8-fastbuild/bin/library.py`
     info: once `by build` or `by run` lays the project out, python finds no `library` to import
-    info: the build lays the project's module roots out in one directory, which python searches before `PYTHONPATH`, the standard library and the installed packages, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+    info: python searches the directory at the head of `sys.path`, the project root for a module run, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
 
     error[unresolved-reference]: Name `undefined_var` used when not defined
      --> main.py:5:7

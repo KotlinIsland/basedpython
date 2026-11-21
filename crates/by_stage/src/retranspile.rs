@@ -69,18 +69,23 @@ pub struct RunRecord {
     /// none: a module transpiled again is checked with the configuration of that directory, and
     /// with none where the run had none, whatever the environment now says
     user_config_directory: Option<PathBuf>,
+    /// the directory the program has at the head of `sys.path`, the project root for a module and
+    /// a script's own directory for a script: a module transpiled again is refused where python,
+    /// searching it first, would import another module than the checker reads
+    head: PathBuf,
 }
 
 impl RunRecord {
     /// the record of a run of the project rooted at `root`, with the module roots `roots`, its
     /// runtime laid out as `runtime`, transpiled with `config`, and checked in `checked`, the db
-    /// whose environment and `PYTHONPATH` it records
+    /// whose environment and `PYTHONPATH` it records, with `head` at the head of `sys.path`
     pub fn new(
         root: &Path,
         roots: &[PathBuf],
         runtime: &RuntimeLayout,
         config: &Config,
         checked: &ProjectDatabase,
+        head: &Path,
     ) -> anyhow::Result<Self> {
         let environment = checked
             .project()
@@ -123,6 +128,7 @@ impl RunRecord {
                 .filter(|(name, _)| name != EnvVars::PYTHONPATH)
                 .collect(),
             user_config_directory,
+            head: head.to_path_buf(),
         })
     }
 
@@ -549,15 +555,26 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
     // what a build would lay out, which a module of the program is only where it does: a project
     // `by run` would refuse, holding two files that are one module, a `.by` added beside a `.py`
     // among them, transpiles no module, as either of the two would shadow the other
-    let layout = lay_out_modules(&db, &record.build.project_root, &record.build.module_roots);
+    let layout = lay_out_modules(
+        &db,
+        &record.build.project_root,
+        &record.build.module_roots,
+        &record.head,
+    );
+    // a directory of the mirror is the project directory at the same path: one the build lays
+    // nothing out below is none
     let tree_of = |directory: &Path| -> Option<String> {
         let wanted = dunce::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
         let layout = layout.as_ref().ok()?;
-        layout
-            .directories
-            .iter()
-            .find(|(_, projects)| projects.contains(&wanted))
-            .map(|(tree, _)| tree.clone())
+        if !layout.directories.contains(&wanted) {
+            return None;
+        }
+        let below = wanted.strip_prefix(&record.build.project_root).ok()?;
+        let names: Option<Vec<&str>> = below
+            .components()
+            .map(|component| component.as_os_str().to_str())
+            .collect();
+        Some(names?.join("/"))
     };
     let mut asked: Vec<Asked<'_>> = Vec::with_capacity(files.len());
     for file in files {

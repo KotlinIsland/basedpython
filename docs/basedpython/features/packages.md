@@ -76,12 +76,16 @@ in `src/` is built as it would be as a project of its own. the member's other
 layout directories are module roots as [`environment.root`](../configuration.md)
 describes, and its own directory is not one
 
-## a name the build lays out differently
+## a name python takes from elsewhere
 
-the build lays every module root out in one directory, and a file below no root
-relative to the project root, and python imports from that directory before
-`PYTHONPATH`, the standard library and the installed packages. a name two roots
-provide can then be another module to python than to the checker:
+the build lays the project out as it is, every file at its path below the
+project root, and the program is given the project's search paths on
+`sys.path` in the order the checker reads them: `environment.extra-paths`, then
+the program's own `PYTHONPATH`, then the module roots, all ahead of the standard
+library and the installed packages. ahead of them, python puts the directory
+the program runs from: the project root for a module run as `python -m` runs
+one there, and a script's own directory for a script. a name the project root
+provides can then be another module to python than to the checker:
 
 ```text
 lib/config.by
@@ -89,12 +93,11 @@ config/__init__.by
 ```
 
 with `lib` and the project root both module roots, `by check` takes `config` from
-the root it searches first, while python imports the package, which it takes
-before a module of one name. such a module is reported as
-`shadowed-first-party-module`, and `by build` and `by run` refuse the project.
-renaming or removing one of the two settles it; keeping the one the checker
-resolves out of the build with `build.exclude` does not, as the checker still
-resolves it
+the root it searches first, while python, searching the project root first,
+imports the package. such a module is reported as `shadowed-first-party-module`,
+and `by build` and `by run` refuse the project. renaming or removing one of the
+two settles it; keeping the one the checker resolves out of the build with
+`build.exclude` does not, as the checker still resolves it
 
 python and the checker agree on a name where they take the same module or
 package, and where the checker reads a stub (`.pyi` or `.byi`) of the kind of
@@ -106,10 +109,9 @@ module python imports, so these are not reported:
     the checker cannot read
 - a stub in one root and its implementation in another, of the same kind: a stub
     module for a module, or a stub package for a package
-- a package in one root and directories of its name in others: python imports
-    the package, holding the modules of every one of them, and the checker the
-    package alone, so it reports an import of one of the others' modules as
-    unresolved
+- a package in one root and directories of its name in others: both take the
+    first, and neither imports a module of the others, so the checker reports an
+    import of one as unresolved
 
 a module the checker resolves where python finds nothing of its name is reported
 and refused too, as the program would fail to import it: one of an extra search
@@ -118,15 +120,26 @@ source an ignore file hides, which the build never transpiles. a module the buil
 leaves out by a rule is not: one the project excludes, or `build.exclude` does
 where it is no `.by` source, which the build transpiles all the same, one in a
 directory named `build`, `out`, `target`, `env` or `__pycache__`, and a symlink,
-which the checker reads through, which says it is no module of the program. an import of one passes the checker and fails when the
-program runs. nor is a stub with nothing of its name where python looks, which
-declares a module the program gets by other means
+which the checker reads through, which says it is no module of the program. an
+import of one passes the checker and fails when the program runs. nor is a stub
+with nothing of its name where python looks, which declares a module the program
+gets by other means
 
 a namespace package the checker reads where python finds nothing, such as a
 directory of bytecode caches, is not reported itself: the modules inside it are,
 where python finds nothing of them either. an editable install of a directory of
-the project is laid out as a module root, though the checker searches it only
-after the installed packages
+the project stays where its `.pth` puts it, among the installed packages, where
+the checker reads it too
+
+a module of a module root below another is a module of both, as it is to python:
+`src/inner/mod.by` of the roots `src` and `src/inner` is `mod`, and `inner.mod`
+too, and imported by both names it runs twice
+
+`by run` given a script by its path checks the names it imports with the
+script's own directory at the head of `sys.path`, as python runs it. the checker
+cannot know which files will be run as scripts, and neither can the build, so a
+built program run as a script of another directory has that directory at the
+head of its `sys.path` with nothing to say whether it shadows a module
 
 ## writing an `__init__.by` anyway
 
