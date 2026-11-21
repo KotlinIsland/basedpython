@@ -212,7 +212,16 @@ pub fn by_command() -> Command {
 /// `command` reading its user-level configuration from a directory that holds none, as
 /// `CliTest`'s commands do. a `by` started by another program, as a merge driver is by `git`,
 /// inherits it from the command that started that program
+///
+/// it inherits nothing of git's environment either: under `git rebase --exec` the tests run with
+/// `GIT_DIR` and its kin naming the repository the rebase is in, which the `git` and `by init` of
+/// a test would otherwise write to in place of the repository it made
 pub fn without_user_configuration(command: &mut Command) -> &mut Command {
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|name| name.starts_with("GIT_")) {
+            command.env_remove(&name);
+        }
+    }
     command.env(
         user_config_directory_env_var(),
         Path::new(env!("CARGO_TARGET_TMPDIR")).join("no_user_configuration"),

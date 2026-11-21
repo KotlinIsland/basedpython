@@ -17638,6 +17638,59 @@ fn git_in(dir: &Path, args: &[&str]) -> std::process::Output {
         .expect("failed to spawn git")
 }
 
+/// the tests' commands drop the git environment the tests run with: a test run by a `git` that
+/// names its own repository in `GIT_DIR`, as `git rebase --exec` does, sets up the repository it
+/// makes, and leaves the one `GIT_DIR` names as it was
+#[test]
+fn a_test_run_with_a_git_environment_leaves_its_repository_alone() {
+    let repository = tempfile::tempdir().expect("tempdir");
+    git_in(repository.path(), &["init", "-q"]);
+    let config = repository.path().join(".git").join("config");
+    let before = fs::read_to_string(&config).unwrap();
+    let ran = Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--ignored",
+            "--exact",
+            "a_repository_a_test_sets_up_is_its_own",
+        ])
+        .env("GIT_DIR", repository.path().join(".git"))
+        .env("GIT_WORK_TREE", repository.path())
+        .output()
+        .expect("failed to spawn the test binary");
+    assert!(ran.status.success(), "{ran:?}");
+    assert!(
+        String::from_utf8_lossy(&ran.stdout).contains("1 passed"),
+        "{ran:?}"
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), before);
+}
+
+/// what [`a_test_run_with_a_git_environment_leaves_its_repository_alone`] runs with a git
+/// environment naming another repository
+#[test]
+#[ignore = "run by a_test_run_with_a_git_environment_leaves_its_repository_alone"]
+fn a_repository_a_test_sets_up_is_its_own() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    git_in(dir.path(), &["init", "-q", "-b", "main"]);
+    git_in(dir.path(), &["config", "user.email", "test@example.com"]);
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"s\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    let set_up = by_command()
+        .args(["init", "--git-merge"])
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    assert!(set_up.status.success(), "{set_up:?}");
+    let config = fs::read_to_string(dir.path().join(".git").join("config")).unwrap();
+    assert!(
+        config.contains("test@example.com") && config.contains("merge-driver"),
+        "{config}"
+    );
+}
+
 /// `git` in `dir`, reading the repository's configuration and no other
 fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
