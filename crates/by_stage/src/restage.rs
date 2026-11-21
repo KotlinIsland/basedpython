@@ -49,7 +49,7 @@ use crate::sourcemap::{
     BY_SOURCEMAP_FILENAME, RewriteRefusal, TracebackEntry, content_digest, describe_module,
     rewrite_sourcemap_entry, sourcemap_build, sourcemap_key_for,
 };
-use crate::staging::transpiled_destination;
+use crate::staging::{transpiled_destination, transpiled_module_path};
 use crate::verbatim::verbatim_destination;
 
 /// What one file's slot in the tree should now contain.
@@ -379,11 +379,11 @@ fn restage_transpiled(
     // which copy of the runtime a module imports depends on whether its directory is a package,
     // and a module added beside it since the build can make it one. the module would import a
     // copy, and a package, the tree does not have
-    if let Some(package) = tree
-        .record
-        .runtime_layout()
-        .package_of(&relative, source, db)
-        && !tree.directory.join(package.file()).is_file()
+    if let Some(package) = tree.record.runtime_layout().package_of(
+        &transpiled_module_path(&tree.record.module_roots, &tree.record.project_root, source),
+        source,
+        db,
+    ) && !tree.directory.join(package.file()).is_file()
     {
         return Ok(Err(refuse_file(
             file,

@@ -1016,7 +1016,7 @@ fn stage_by_typed_markers(
 
     for package in staged_packages(staging, roots, root) {
         staging.write(
-            &Path::new(&package).join(ty_module_resolver::BY_TYPED),
+            &package.directory.join(ty_module_resolver::BY_TYPED),
             None,
             &marker,
         )?;
@@ -1478,7 +1478,7 @@ fn print_build_manifest(
         writeln!(stdout, "input {}", relative.display())?;
     }
     for package in staged_packages(staging, roots, root) {
-        writeln!(stdout, "package {package}")?;
+        writeln!(stdout, "package {}", package.name)?;
     }
     // lowering for an older python can put a name in the output that only
     // `typing_extensions` has there. nothing in the source says so, so nothing

@@ -14,7 +14,7 @@ use ruff_db::system::SystemPath;
 use ty_module_resolver::PACKAGE_INITIALIZERS;
 use ty_project::{Db as _, ProjectDatabase};
 
-use crate::staging::Staging;
+use crate::staging::{Staging, module_relative_path};
 
 /// whether the project directory `directory` is a package once built: it has an initializer of
 /// its own, or it is a directory package the build writes one for
@@ -143,31 +143,50 @@ fn packaging_roots(roots: &[PathBuf], root: &Path) -> Vec<PathBuf> {
     }
 }
 
+/// a top-level package the build produced
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StagedPackage {
+    /// the name it is imported by
+    pub name: String,
+    /// its directory, relative to the top of the tree
+    pub directory: PathBuf,
+}
+
 /// The top-level packages the build produced, as a distribution would ship them.
-pub fn staged_packages(staging: &Staging, roots: &[PathBuf], root: &Path) -> Vec<String> {
+pub fn staged_packages(staging: &Staging, roots: &[PathBuf], root: &Path) -> Vec<StagedPackage> {
     let packaging = packaging_roots(roots, root);
-    // what each path was produced from, which says the root it came out of: the file it was
-    // written from, or for a directory package's initializer, which is produced from no file,
-    // the directory it initializes
+    // what each path was produced from, which says the root it came out of and the module it is:
+    // the file it was written from, or for a directory package's initializer, which is produced
+    // from no file, the initializer of the directory it initializes
     let origins = staging
         .entries()
-        .filter_map(|(destination, source)| Some((destination, source?)))
-        .chain(staging.initializers());
-    let mut packages: Vec<String> = origins
+        .filter_map(|(destination, source)| Some((destination, source?.to_path_buf())))
+        .chain(
+            staging
+                .initializers()
+                .map(|(destination, directory)| (destination, directory.join("__init__.py"))),
+        );
+    let mut packages: Vec<StagedPackage> = origins
         .filter(|(_, origin)| {
             packaging
                 .iter()
                 .any(|candidate| origin.starts_with(candidate))
         })
-        .filter_map(|(destination, _)| {
-            let mut components = destination.components();
+        .filter_map(|(destination, origin)| {
+            let module = module_relative_path(roots, root, &origin);
+            let mut components = module.components();
             let package = components.next()?;
             let rest: PathBuf = components.collect();
             matches!(
                 rest.to_str(),
                 Some("__init__.py" | "__init__.pyi" | "__init__.by" | "__init__.byi")
             )
-            .then(|| package.as_os_str().to_str().map(str::to_owned))
+            .then(|| {
+                Some(StagedPackage {
+                    name: package.as_os_str().to_str()?.to_owned(),
+                    directory: destination.parent()?.to_path_buf(),
+                })
+            })
             .flatten()
         })
         .collect();

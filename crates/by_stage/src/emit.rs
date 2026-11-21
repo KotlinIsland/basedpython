@@ -32,7 +32,7 @@ use ty_python_semantic::Db as _;
 
 use crate::project::Rebuilder;
 use crate::runtime::{RuntimeLayout, RuntimePackage};
-use crate::staging::transpiled_destination;
+use crate::staging::transpiled_module_path;
 
 /// How much of the check outcome blocks emitting output.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,7 +178,7 @@ pub fn check_and_transpile(
             by_path,
             file: *file,
             runtime_package: layout.and_then(|layout| {
-                layout.package_of(&transpiled_destination(roots, root, by_path), by_path, db)
+                layout.package_of(&transpiled_module_path(roots, root, by_path), by_path, db)
             }),
         })
         .collect();

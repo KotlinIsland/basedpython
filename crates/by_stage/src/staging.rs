@@ -520,7 +520,8 @@ pub fn lay_out_modules(
     for (source, _) in project_sources(db, BY_SOURCES, root, None) {
         let relative = transpiled_destination(roots, root, &source);
         layout.claim(&relative, Some(&source))?;
-        if let Some(package) = runtime.package_of(&relative, &source, db) {
+        let module = transpiled_module_path(roots, root, &source);
+        if let Some(package) = runtime.package_of(&module, &source, db) {
             runtime.record(&package);
         }
     }
@@ -531,7 +532,7 @@ pub fn lay_out_modules(
     }
     for package in staged_packages(&layout, roots, root) {
         layout.write(
-            &Path::new(&package).join(ty_module_resolver::BY_TYPED),
+            &package.directory.join(ty_module_resolver::BY_TYPED),
             None,
             "",
         )?;
@@ -678,6 +679,12 @@ fn portable(path: &Path) -> String {
 /// sensibly be set to. A file outside every module root keeps its place relative
 /// to the project.
 pub(crate) fn relative_destination(roots: &[PathBuf], root: &Path, source: &Path) -> PathBuf {
+    module_relative_path(roots, root, source)
+}
+
+/// `source`'s path below the module root holding it ([`placement_base`]), which names the module
+/// it is: `src/pkg/main.by` of a src-layout project is `pkg/main.by`, the module `pkg.main`
+pub(crate) fn module_relative_path(roots: &[PathBuf], root: &Path, source: &Path) -> PathBuf {
     let relative = placement_base(roots, root, source)
         .and_then(|base| source.strip_prefix(base).ok())
         .unwrap_or(source);
@@ -716,11 +723,21 @@ pub(crate) fn placement_base<'a>(
 /// stub as a module would put a body-less definition where python expects the
 /// implementation, and it would shadow the real module at runtime.
 pub fn transpiled_destination(roots: &[PathBuf], root: &Path, source: &Path) -> PathBuf {
-    let extension = match source.extension().and_then(std::ffi::OsStr::to_str) {
+    relative_destination(roots, root, source).with_extension(transpiled_extension(source))
+}
+
+/// the module path of what `source` transpiles to, below the module root holding it
+/// ([`module_relative_path`])
+pub(crate) fn transpiled_module_path(roots: &[PathBuf], root: &Path, source: &Path) -> PathBuf {
+    module_relative_path(roots, root, source).with_extension(transpiled_extension(source))
+}
+
+/// the extension of what `source` transpiles to: a stub stays a stub
+fn transpiled_extension(source: &Path) -> &'static str {
+    match source.extension().and_then(std::ffi::OsStr::to_str) {
         Some("byi") => "pyi",
         _ => "py",
-    };
-    relative_destination(roots, root, source).with_extension(extension)
+    }
 }
 
 #[cfg(test)]
