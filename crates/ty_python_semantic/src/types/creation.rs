@@ -351,6 +351,45 @@ pub(crate) fn class_statement<'db>(
     })
 }
 
+/// whether python makes the class `inner` defines as it runs the class statement of the class
+/// `outer` defines: `inner`'s statement stands in `outer`'s body, nested in other class bodies
+/// or blocks at most, and not in a function, which runs only when it is called. so it holds for
+/// a model a function makes, and the `Meta` its body defines
+#[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
+pub(crate) fn made_while_making<'db>(
+    db: &'db dyn Db,
+    outer: Definition<'db>,
+    inner: Definition<'db>,
+) -> bool {
+    let file = outer.program_file(db);
+    if inner.program_file(db) != file {
+        return false;
+    }
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let (Some(outer_class), Some(inner_class)) =
+        (outer.kind(db).as_class(), inner.kind(db).as_class())
+    else {
+        return false;
+    };
+    let index = semantic_index(db, file);
+    let lazy_scope = |scope: FileScopeId| {
+        index
+            .ancestor_scopes(scope)
+            .find(|(_, scope)| {
+                matches!(
+                    scope.kind(),
+                    ScopeKind::Function | ScopeKind::Lambda | ScopeKind::TypeAlias
+                )
+            })
+            .map(|(scope, _)| scope)
+    };
+    outer_class
+        .node(&module)
+        .range()
+        .contains_range(inner_class.node(&module).range())
+        && lazy_scope(outer.file_scope(db)) == lazy_scope(inner.file_scope(db))
+}
+
 /// the path from the body of the module `file` down to its statement that starts at `start`
 ///
 /// a module's statements are the same in every reading of it, so this is keyed by the parse
@@ -427,15 +466,16 @@ pub(crate) struct CertainlyRunIndex {
 }
 
 impl CertainlyRunIndex {
-    /// indexes `statements`, all of the module `file`
+    /// indexes `statements`, all of the module `file`, each with its position among those
+    /// indexed
     pub(crate) fn new(
         db: &dyn Db,
         file: PythonFile<'_>,
-        statements: impl IntoIterator<Item = Statement>,
+        statements: impl IntoIterator<Item = (usize, Statement)>,
     ) -> Self {
         let mut by_block: FxHashMap<(u32, u32), Vec<Filed>> = FxHashMap::default();
         let mut by_try_body: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
-        for (number, statement) in statements.into_iter().enumerate() {
+        for (number, statement) in statements {
             let path = statement_path(db, file, statement.start);
             // the decision may be made at a depth only where every step below it is one of a
             // block run to its end

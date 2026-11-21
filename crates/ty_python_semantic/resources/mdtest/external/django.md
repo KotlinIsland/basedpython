@@ -2526,6 +2526,59 @@ def _(lid: Lid):
     reveal_type(lid.base_ptr)  # revealed: Unknown
 ```
 
+### Models a module makes wherever their class statements are
+
+django registers every model class python creates, wherever its class statement is and whatever name
+ends up bound to it: a model in another class's body, and one whose name the module deletes later,
+declare their relations all the same, and a model nested in a class body is created when that body
+runs. A model a function makes is created only if the function is called, so the accessor its
+relation adds may or may not exist, but its own `Meta` is still read: its relation is named
+`visits`, and no other name.
+
+```py
+from django.db import models
+
+class Club(models.Model):
+    name = models.CharField(max_length=10)
+
+class Holder:
+    class Member(models.Model):
+        club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="members")
+
+class Guest(models.Model):
+    club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="guests")
+
+del Guest
+
+class Lamp(models.Model):
+    club = models.ForeignKey(
+        Club,
+        on_delete=models.CASCADE,
+        related_name="lamps" if Club.members is not None else "no",
+    )
+
+def make_visit():
+    class Visit(models.Model):
+        club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name="visits")
+
+        class Meta:
+            ordering = ["club"]
+
+    return Visit
+
+def _(club: Club):
+    club.members  # no diagnostic
+    club.guests  # no diagnostic
+    club.visits  # no diagnostic
+    Club.objects.filter(members__id=1, guests__id=1, lamps__id=1)  # no diagnostic
+
+    # error: [invalid-field-lookup] "Model `Club` has no field `no` (in lookup `no__id`)"
+    Club.objects.filter(no__id=1)
+
+    # error: [unresolved-attribute] "Object of type `Club` has no attribute `nope`"
+    club.nope
+```
+
 ### A relation whose target can't be resolved
 
 A relation to a model named by a string may point at any model of its module, so its query name is

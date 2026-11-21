@@ -15,14 +15,15 @@ use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashMap;
 use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::ScopeId;
 use ty_python_core::{
-    CreationReading, Program, ProgramFile, ReadingGuard, Truthiness, global_scope, place_table,
-    semantic_index, use_def_map,
+    CreationReading, Program, ProgramFile, ReadingGuard, Truthiness, place_table, semantic_index,
+    use_def_map,
 };
 
 use crate::place::{Place, known_module_symbol, place_from_bindings};
@@ -912,12 +913,8 @@ fn reads_class<'db>(
     model: StaticClassLiteral<'db>,
     class: StaticClassLiteral<'db>,
 ) -> bool {
-    let nested = class_statement(db, model.definition(db))
-        .zip(class_statement(db, class.definition(db)))
-        .is_some_and(|(outer, inner): (Statement, Statement)| {
-            outer.file == inner.file && outer.start <= inner.start && inner.end <= outer.end
-        });
-    nested || knows(db, model, class)
+    creation::made_while_making(db, model.definition(db), class.definition(db))
+        || knows(db, model, class)
 }
 
 /// whether what django adds to `model` may be worked out from what it adds to
@@ -2457,39 +2454,68 @@ fn concrete_model<'db>(
     None
 }
 
-/// the models of the module `file`, a file of the creation readings, that its
-/// module-level class statements make, each with its class statement
+/// a model a class statement of a module makes
+#[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+struct ModuleModel<'db> {
+    model: StaticClassLiteral<'db>,
+    /// the class statement, where python runs it as it executes the module: in
+    /// the module's body, a class body or a block of a compound statement.
+    /// `None` for one in a function body, which makes a model only when the
+    /// function is called, if it ever is, and as often as it is
+    statement: Option<Statement>,
+}
+
+/// the models of the module `file`, a file of the creation readings: every
+/// class statement of it whose class is a model, in the order they stand in
+///
+/// django registers each model class python creates, wherever its statement
+/// is and whatever name ends up bound to it, so each class statement is one
+/// model, a class nested in another's body and one whose name is bound again
+/// later included
 ///
 /// a relation declared in another module is not among those of a module's
 /// models: a project-wide index of relations was deliberately deferred for its
 /// incrementality cost (see `docs/basedpython/frameworks/django.md`)
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-fn module_models<'db>(
-    db: &'db dyn Db,
-    file: ProgramFile<'db>,
-) -> Box<[(StaticClassLiteral<'db>, Statement)]> {
+fn module_models<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[ModuleModel<'db>]> {
     let _reading = ReadingGuard::enter(db, file.program(db));
-    // enumerate the module's class *definitions* structurally rather than
-    // resolving every global symbol
-    let global = global_scope(db, file);
-    let use_def = use_def_map(db, global);
-    let mut models = Vec::new();
-    for (_, bindings) in use_def.all_end_of_scope_symbol_bindings() {
-        for binding in bindings {
-            if let DefinitionState::Defined(definition) = binding.binding
-                && definition.kind(db).as_class().is_some()
-                && let Some(statement) = class_statement(db, definition)
-                && let Type::ClassLiteral(ClassLiteral::Static(model)) =
-                    binding_type(db, definition)
-                && is_model(db, model)
-                && !model.is_known(db, KnownClass::DjangoModel)
-            {
-                models.push((model, statement));
-            }
-        }
-    }
-    models.sort_by_key(|(_, statement)| statement.start);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let index = semantic_index(db, file);
+    let mut statements = ClassStatements::default();
+    statements.visit_body(module.suite());
+    let models: Vec<ModuleModel<'db>> = statements
+        .classes
+        .into_iter()
+        .filter_map(|class| {
+            let definition = index.try_definition(class)?;
+            let Type::ClassLiteral(ClassLiteral::Static(model)) = binding_type(db, definition)
+            else {
+                return None;
+            };
+            (is_model(db, model) && !model.is_known(db, KnownClass::DjangoModel)).then(|| {
+                ModuleModel {
+                    model,
+                    statement: class_statement(db, definition),
+                }
+            })
+        })
+        .collect();
     models.into_boxed_slice()
+}
+
+/// every class statement of a module, at any depth
+#[derive(Default)]
+struct ClassStatements<'ast> {
+    classes: Vec<&'ast ast::StmtClassDef>,
+}
+
+impl<'ast> StatementVisitor<'ast> for ClassStatements<'ast> {
+    fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+        if let ast::Stmt::ClassDef(class) = statement {
+            self.classes.push(class);
+        }
+        walk_stmt(self, statement);
+    }
 }
 
 /// the relations `source`, a class of the creation readings, declares when it
@@ -2973,7 +2999,7 @@ fn reverse_accessors<'db>(
     // an accessor django may add is given too, where no certain one has its name
     let relations = module_relations(db, class.program_file(db));
     for certain in [true, false] {
-        for (_, relation) in relations {
+        for relation in relations {
             if relation.certain == certain
                 && let Some((name, accessor)) = reverse_accessor_of(relation, class)
             {
@@ -3040,10 +3066,10 @@ fn reverse_accessor_up_to<'db>(
     let models = module_models(db, file);
     let mut uncertain = None;
     for (model, relation) in candidates {
-        let Some((model, _)) = models.get(model) else {
+        let Some(model) = models.get(model) else {
             continue;
         };
-        let Some(relation) = model_relations(db, *model).get(relation) else {
+        let Some(relation) = model_relations(db, model.model).get(relation) else {
             continue;
         };
         let Some((_, accessor)) = reverse_accessor_of(relation, class) else {
@@ -3086,9 +3112,9 @@ fn accessor_run<'db>(
             }
         }
     } else if let Some(position) = module_model_index(db, file).entry(list, offset)
-        && let Some((model, _)) = module_models(db, file).get(position)
+        && let Some(model) = module_models(db, file).get(position)
     {
-        for (index, relation) in model_relations(db, *model).iter().enumerate() {
+        for (index, relation) in model_relations(db, model.model).iter().enumerate() {
             if let Some((name, _)) = &relation.accessor {
                 accessors
                     .entry(name.clone())
@@ -3136,17 +3162,14 @@ fn relations_up_to<'db>(
 ) -> Vec<&'db DeclaredRelation<'db>> {
     let file = class.program_file(db);
     let Some(horizon) = horizon else {
-        return module_relations(db, file)
-            .iter()
-            .map(|(_, relation)| relation)
-            .collect();
+        return module_relations(db, file).iter().collect();
     };
     let models = module_models(db, file);
     module_model_index(db, file)
         .run_before(db, file.python_file(db), horizon)
         .into_iter()
         .filter_map(|position| models.get(position))
-        .flat_map(|(model, _)| model_relations(db, *model).iter())
+        .flat_map(|model| model_relations(db, model.model).iter())
         .collect()
 }
 
@@ -3160,24 +3183,29 @@ fn module_model_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Certainly
         file.python_file(db),
         module_models(db, file)
             .iter()
-            .map(|(_, statement)| *statement),
+            .enumerate()
+            .filter_map(|(position, model)| Some((position, model.statement?))),
     )
 }
 
 /// the relations every model of the module `file`, a file of the creation
-/// readings, declares, each with the class statement of the model declaring it
+/// readings, declares
+///
+/// a model a function body makes is made only if the function is called, so
+/// django may or may not register its relations
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-fn module_relations<'db>(
-    db: &'db dyn Db,
-    file: ProgramFile<'db>,
-) -> Box<[(Statement, DeclaredRelation<'db>)]> {
+fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[DeclaredRelation<'db>]> {
     let _reading = ReadingGuard::enter(db, file.program(db));
     module_models(db, file)
         .iter()
-        .flat_map(|(model, statement)| {
-            model_relations(db, *model)
+        .flat_map(|model| {
+            let made_at_import = model.statement.is_some();
+            model_relations(db, model.model)
                 .iter()
-                .map(|relation| (*statement, relation.clone()))
+                .map(move |relation| DeclaredRelation {
+                    certain: relation.certain && made_at_import,
+                    ..relation.clone()
+                })
         })
         .collect()
 }
