@@ -113,8 +113,10 @@ if os.name == 'nt':
 cc = (get('CC') or 'cc').split()
 print(json.dumps({
     'cc': cc,
-    'include': [p for p in {sysconfig.get_paths()['include'],
-                            sysconfig.get_paths()['platinclude']} if p],
+    # in a fixed order, which a set's, by the hash of each path, is not: the order is part of an
+    # extension's compile command, and so of the key a run caches the extension under
+    'include': [p for p in dict.fromkeys([sysconfig.get_paths()['include'],
+                                          sysconfig.get_paths()['platinclude']]) if p],
     'libdir': [p for p in [get('LIBDIR'), get('LIBPL')] if p],
     'libs': libs,
     'ext_suffix': get('EXT_SUFFIX') or '.so',
