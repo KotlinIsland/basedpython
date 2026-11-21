@@ -139,10 +139,10 @@ pub(super) fn completion_list<'db>(
                 // an import is not the only edit a completion can need: a
                 // name completed inside a plain string also brings the `f`
                 // that makes the string an f-string
-                let additional_text_edits: Vec<TextEdit> = import_edit
+                let mut additional_text_edits: Vec<TextEdit> = import_edit
                     .iter()
                     .cloned()
-                    .chain(comp.additional_edit.as_ref().and_then(to_text_edit))
+                    .chain(comp.additional_edits.iter().filter_map(to_text_edit))
                     .collect();
 
                 let label = comp.label().to_string();
@@ -206,10 +206,13 @@ pub(super) fn completion_list<'db>(
                     let range = replace
                         .to_lsp_range(db, file, snapshot.encoding())?
                         .local_range();
-                    Some(lsp_types::CompletionItemTextEdit::TextEdit(TextEdit {
-                        range,
-                        new_text,
-                    }))
+                    let mut edit = TextEdit { range, new_text };
+                    fold_insertions_at_start(
+                        &mut edit,
+                        &mut additional_text_edits,
+                        comp.insert_text_format == CompletionInsertTextFormat::Snippet,
+                    );
+                    Some(lsp_types::CompletionItemTextEdit::TextEdit(edit))
                 });
 
                 CompletionItem {
@@ -240,6 +243,35 @@ pub(super) fn completion_list<'db>(
         item_defaults: None,
         apply_kind: None,
     }
+}
+
+/// the additional edits inserting where `main` starts, written into `main` instead
+///
+/// LSP has a completion's additional edits not overlap its main edit, "including the same insert
+/// position", and a client that holds to that drops the ones that do: `IntelliJ`'s did, so the import
+/// of a completion taken on a file's first line, which goes at the very start of the file where the
+/// completion's own edit starts too, was lost. an insertion there reads the same as a prefix of
+/// `main`'s text, escaped when that text is a snippet
+fn fold_insertions_at_start(main: &mut TextEdit, additional: &mut Vec<TextEdit>, snippet: bool) {
+    let start = main.range.start;
+    let mut prefix = String::new();
+    additional.retain(|edit| {
+        let at_start = edit.range.start == start && edit.range.end == start;
+        if at_start {
+            if snippet {
+                for character in edit.new_text.chars() {
+                    if matches!(character, '\\' | '$' | '}') {
+                        prefix.push('\\');
+                    }
+                    prefix.push(character);
+                }
+            } else {
+                prefix.push_str(&edit.new_text);
+            }
+        }
+        !at_start
+    });
+    main.new_text.insert_str(0, &prefix);
 }
 
 /// what a completion's text can be written for: snippets, and how the client indents the new
@@ -423,5 +455,47 @@ fn ty_kind_to_lsp_kind(kind: CompletionKind) -> CompletionItemKind {
         Event => CompletionItemKind::Event,
         Operator => CompletionItemKind::Operator,
         TypeParameter => CompletionItemKind::TypeParameter,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lsp_types::{Position, Range, TextEdit};
+
+    use super::fold_insertions_at_start;
+
+    fn edit(start: (u32, u32), end: (u32, u32), text: &str) -> TextEdit {
+        TextEdit {
+            range: Range::new(Position::new(start.0, start.1), Position::new(end.0, end.1)),
+            new_text: text.to_string(),
+        }
+    }
+
+    /// an insertion where the main edit starts is written into it, in order, and one anywhere
+    /// else is left an additional edit
+    #[test]
+    fn insertions_at_the_start_are_folded_in() {
+        let mut main = edit((0, 0), (0, 6), "class ${1:MyEnum}(Enum):");
+        let mut additional = vec![
+            edit((0, 0), (0, 0), "from enum import Enum\n"),
+            edit((3, 0), (3, 0), "x = 1\n"),
+            edit((0, 0), (0, 0), "a = '$}\\'\n"),
+        ];
+        fold_insertions_at_start(&mut main, &mut additional, true);
+        assert_eq!(
+            main.new_text,
+            "from enum import Enum\na = '\\$\\}\\\\'\nclass ${1:MyEnum}(Enum):"
+        );
+        assert_eq!(additional, vec![edit((3, 0), (3, 0), "x = 1\n")]);
+    }
+
+    /// plain text is written as it is
+    #[test]
+    fn plain_text_is_not_escaped() {
+        let mut main = edit((0, 0), (0, 3), "f()");
+        let mut additional = vec![edit((0, 0), (0, 0), "a = '$'\n")];
+        fold_insertions_at_start(&mut main, &mut additional, false);
+        assert_eq!(main.new_text, "a = '$'\nf()");
+        assert!(additional.is_empty());
     }
 }

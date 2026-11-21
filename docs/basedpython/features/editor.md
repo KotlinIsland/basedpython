@@ -110,6 +110,23 @@ at module level, `main` completes to the whole [entry point](main-function.md)
 definition, with `async main` beside it. once the module defines one, the name
 completes to it like any other
 
+### python classes
+
+a python file does not have `enum class`, `data class` or `protocol`, so where a
+statement starts `enum`, `dataclass` and `protocol` complete to the class python
+writes for each, with its imports:
+
+```python
+from enum import Enum, auto
+
+class MyEnum(Enum):
+    VALUE = auto()
+```
+
+the imports are placed as any other import is: a file that imports `enum` writes
+`enum.Enum` and imports nothing, one that imports `Enum` from it gets `auto` added
+to that import
+
 ### keywords
 
 every keyword a statement may open with is offered wherever it is valid, whether
@@ -125,20 +142,25 @@ they are offered at the start of a statement only — after `async` the plain
 
 ### overriding
 
-in a class body, every superclass member the class does not define is offered
-as the whole header an override would be written with:
+in a class body, once a name is begun, every superclass member the class does not
+define is offered as the whole declaration an override of it is written with —
+the one *override methods* writes, its types spelled and imported for the file —
+with its body selected to type over, as kotlin offers `override fun`:
 
 ```by
 class B(A):
     override def greet(self, name: str) -> str:
+        return super.greet(name)
 ```
 
-`object`'s members are left out
+a method that leaves out its return annotation is overridden without one, and
+`object`'s members are offered too, as `__eq__`, `__hash__` and `__repr__` are
+overridden all the time
 
 the name of a `def` written in a class body completes the same way, as the rest
-of the header: `def gre` offers `greet(self, name: str) -> str:`. in a `.by`
-file, taking it also writes `override` before the `def`, unless it is there
-already
+of the declaration: `def gre` offers `greet(self, name: str) -> str:`. in a `.by`
+file, taking it also writes the modifiers the override needs before the `def` —
+`override`, and `class`, `static` or `async` where the method is one
 
 ### types
 

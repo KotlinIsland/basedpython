@@ -569,7 +569,7 @@ impl Workspace {
                 let edits: Vec<TextEdit> = comp
                     .import
                     .iter()
-                    .chain(comp.additional_edit.iter())
+                    .chain(comp.additional_edits.iter())
                     .map(|edit| {
                         let range = Range::from_text_range(
                             edit.range(),

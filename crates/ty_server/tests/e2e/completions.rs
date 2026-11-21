@@ -43,23 +43,8 @@ walktr
               "character": 6
             }
           },
-          "newText": "walktree()"
-        },
-        "additionalTextEdits": [
-          {
-            "range": {
-              "start": {
-                "line": 0,
-                "character": 0
-              },
-              "end": {
-                "line": 0,
-                "character": 0
-              }
-            },
-            "newText": "from inspect import walktree\n\n"
-          }
-        ]
+          "newText": "from inspect import walktree\n\nwalktree()"
+        }
       }
     ]
     "#);
@@ -859,23 +844,8 @@ TypedDi<CURSOR>
               "character": 7
             }
           },
-          "newText": "TypedDict"
-        },
-        "additionalTextEdits": [
-          {
-            "range": {
-              "start": {
-                "line": 0,
-                "character": 0
-              },
-              "end": {
-                "line": 0,
-                "character": 0
-              }
-            },
-            "newText": "from typing import TypedDict\n\n"
-          }
-        ]
+          "newText": "from typing import TypedDict\n\nTypedDict"
+        }
       },
       {
         "label": "is_typeddict (import typing)",
@@ -893,23 +863,8 @@ TypedDi<CURSOR>
               "character": 7
             }
           },
-          "newText": "is_typeddict()"
-        },
-        "additionalTextEdits": [
-          {
-            "range": {
-              "start": {
-                "line": 0,
-                "character": 0
-              },
-              "end": {
-                "line": 0,
-                "character": 0
-              }
-            },
-            "newText": "from typing import is_typeddict\n\n"
-          }
-        ]
+          "newText": "from typing import is_typeddict\n\nis_typeddict()"
+        }
       },
       {
         "label": "TypedDict (import typing_extensions)",
@@ -927,23 +882,8 @@ TypedDi<CURSOR>
               "character": 7
             }
           },
-          "newText": "TypedDict"
-        },
-        "additionalTextEdits": [
-          {
-            "range": {
-              "start": {
-                "line": 0,
-                "character": 0
-              },
-              "end": {
-                "line": 0,
-                "character": 0
-              }
-            },
-            "newText": "from typing_extensions import TypedDict\n\n"
-          }
-        ]
+          "newText": "from typing_extensions import TypedDict\n\nTypedDict"
+        }
       },
       {
         "label": "TypedDictFallback (import _typeshed._type_checker_internals)",
@@ -961,23 +901,8 @@ TypedDi<CURSOR>
               "character": 7
             }
           },
-          "newText": "TypedDictFallback()"
-        },
-        "additionalTextEdits": [
-          {
-            "range": {
-              "start": {
-                "line": 0,
-                "character": 0
-              },
-              "end": {
-                "line": 0,
-                "character": 0
-              }
-            },
-            "newText": "from _typeshed._type_checker_internals import TypedDictFallback\n\n"
-          }
-        ]
+          "newText": "from _typeshed._type_checker_internals import TypedDictFallback\n\nTypedDictFallback()"
+        }
       },
       {
         "label": "is_typeddict (import typing_extensions)",
@@ -995,23 +920,8 @@ TypedDi<CURSOR>
               "character": 7
             }
           },
-          "newText": "is_typeddict()"
-        },
-        "additionalTextEdits": [
-          {
-            "range": {
-              "start": {
-                "line": 0,
-                "character": 0
-              },
-              "end": {
-                "line": 0,
-                "character": 0
-              }
-            },
-            "newText": "from typing_extensions import is_typeddict\n\n"
-          }
-        ]
+          "newText": "from typing_extensions import is_typeddict\n\nis_typeddict()"
+        }
       },
       {
         "label": "_FilterConfigurationTypedDict (import logging.config)",
@@ -1029,23 +939,8 @@ TypedDi<CURSOR>
               "character": 7
             }
           },
-          "newText": "_FilterConfigurationTypedDict()"
-        },
-        "additionalTextEdits": [
-          {
-            "range": {
-              "start": {
-                "line": 0,
-                "character": 0
-              },
-              "end": {
-                "line": 0,
-                "character": 0
-              }
-            },
-            "newText": "from logging.config import _FilterConfigurationTypedDict\n\n"
-          }
-        ]
+          "newText": "from logging.config import _FilterConfigurationTypedDict\n\n_FilterConfigurationTypedDict()"
+        }
       },
       {
         "label": "_FormatterConfigurationTypedDict (import logging.config)",
@@ -1063,23 +958,8 @@ TypedDi<CURSOR>
               "character": 7
             }
           },
-          "newText": "_FormatterConfigurationTypedDict"
-        },
-        "additionalTextEdits": [
-          {
-            "range": {
-              "start": {
-                "line": 0,
-                "character": 0
-              },
-              "end": {
-                "line": 0,
-                "character": 0
-              }
-            },
-            "newText": "from logging.config import _FormatterConfigurationTypedDict\n\n"
-          }
-        ]
+          "newText": "from logging.config import _FormatterConfigurationTypedDict\n\n_FormatterConfigurationTypedDict"
+        }
       },
       {
         "label": "_typeshed.dbapi (import _typeshed.dbapi)",
@@ -1097,23 +977,8 @@ TypedDi<CURSOR>
               "character": 7
             }
           },
-          "newText": "_typeshed.dbapi"
-        },
-        "additionalTextEdits": [
-          {
-            "range": {
-              "start": {
-                "line": 0,
-                "character": 0
-              },
-              "end": {
-                "line": 0,
-                "character": 0
-              }
-            },
-            "newText": "import _typeshed.dbapi\n\n"
-          }
-        ]
+          "newText": "import _typeshed.dbapi\n\n_typeshed.dbapi"
+        }
       }
     ]
     "#);

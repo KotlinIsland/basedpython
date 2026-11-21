@@ -210,6 +210,88 @@ pub fn override_members(
     Some(MemberOverrides { edits, selection })
 }
 
+/// an override of one member, written for a completion: the declaration
+/// [`override_members`] would write for it, as the text a completion inserts
+#[derive(Debug, Clone)]
+pub(crate) struct OverrideCompletion {
+    pub(crate) name: Name,
+    /// the superclass it is inherited from
+    pub(crate) superclass: Name,
+    /// what comes before the name: the modifiers and `def`, `override class def `
+    pub(crate) modifiers: String,
+    /// the first line of the declaration from its name on, without its colon:
+    /// `area(self) -> float`
+    pub(crate) signature: String,
+    /// every line of the declaration but its body, from the name on: an
+    /// overloaded method's overloads and implementation, each line after the
+    /// first written in full and at the first's indentation
+    pub(crate) header: String,
+    /// the body, `return super.area()`, which goes one level in from the header
+    pub(crate) body: String,
+    /// one level of indentation, as the file writes it
+    pub(crate) indent: String,
+    /// the imports the declaration's types and defaults need
+    pub(crate) imports: Vec<Edit>,
+}
+
+/// the overrides the class whose definition is `class_range` could declare,
+/// each written for a completion at `offset` in its body, in MRO order of the
+/// superclass each is inherited from
+///
+/// what is written is what [`override_members`] writes, so a completion and
+/// the action agree: the parameters and return type as the class inherits them,
+/// spelled and imported for the file, and nothing it does not inherit — a method
+/// that leaves out its return annotation gets none. empty in a file that is not
+/// basedpython source, whose overrides are written another way
+pub(crate) fn override_completions(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    class_range: TextRange,
+    offset: TextSize,
+) -> Vec<OverrideCompletion> {
+    let Some(context) = Context::new(db, file) else {
+        return Vec::new();
+    };
+    let mut classes = Classes::default();
+    classes.visit_body(&context.parsed.syntax().body);
+    let Some(class) = classes
+        .found
+        .into_iter()
+        .find(|class| class.range() == class_range)
+    else {
+        return Vec::new();
+    };
+    let indent = context.stylist.indentation().to_string();
+    context
+        .inherited_methods(class)
+        .iter()
+        .filter_map(|method| {
+            // each its own speller, so each carries only the imports it needs
+            let ((declaration, signature), imports) =
+                with_annotation_speller(db, file, |speller| {
+                    let writer = Writer::new(&context, speller, class, offset);
+                    (writer.declaration(method), writer.signature(method))
+                });
+            let modifiers = modifiers(method);
+            let (body, header) = declaration.lines.split_last()?;
+            let header = header.join("\n");
+            Some(OverrideCompletion {
+                name: method.name.clone(),
+                superclass: method.superclass_name.clone(),
+                header: header.strip_prefix(&modifiers)?.to_string(),
+                body: body.strip_prefix(&indent)?.to_string(),
+                signature,
+                modifiers,
+                indent: indent.clone(),
+                imports: imports
+                    .into_iter()
+                    .map(|import| Edit::range_replacement(import.new_text, import.range))
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
 /// what the two questions read about the file they are asked of
 struct Context<'db> {
     db: &'db dyn Db,

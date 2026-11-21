@@ -26,7 +26,7 @@ use ty_module_resolver::{
 use ty_python_core::{ProgramFile, semantic_index};
 use ty_python_semantic::HasType;
 use ty_python_semantic::dependencies::{self, ImportStanding};
-use ty_python_semantic::importer::{ImportRequest, Importer, MembersInScope};
+use ty_python_semantic::importer::{ImportAction, ImportRequest, Importer, MembersInScope};
 use ty_python_semantic::types::format::{SpecLanguage, spec_language};
 use ty_python_semantic::types::ide_support::{
     ValueUse, call_result_assignable_to, context_sensitive_members, declared_assignment_type,
@@ -46,6 +46,7 @@ use crate::django_template::django_string_completions;
 use crate::docstring::Docstring;
 use crate::goto::Definitions;
 use crate::import_order;
+use crate::override_members;
 use crate::symbols::QueryPattern;
 use crate::{Db, all_symbols, signature_help};
 use ruff_db::files::File;
@@ -243,7 +244,6 @@ pub fn completion<'db>(
                 );
                 add_override_completions(
                     &context.cursor,
-                    &model,
                     source_type,
                     capabilities,
                     &mut completions,
@@ -251,6 +251,15 @@ pub fn completion<'db>(
                 add_main_completion(
                     &parsed,
                     &source,
+                    &context.cursor,
+                    source_type,
+                    capabilities,
+                    &mut completions,
+                );
+                add_python_class_completions(
+                    &parsed,
+                    &source,
+                    scoped.node,
                     &context.cursor,
                     source_type,
                     capabilities,
@@ -653,13 +662,15 @@ pub struct Completion<'db> {
     /// An import statement to insert (or ensure is already
     /// present) when this completion is selected.
     pub import: Option<Edit>,
-    /// a further edit the client should apply along with this completion,
+    /// further edits the client should apply along with this completion,
     /// without which the completion would not mean what it says
     ///
-    /// a name completed inside the braces of a plain string is the one that
-    /// needs this: `"hello {na"` only reads `name` as a name once the string
-    /// carries the `f` that makes it an f-string, so that `f` rides along
-    pub additional_edit: Option<Edit>,
+    /// a name completed inside the braces of a plain string is one that needs
+    /// this: `"hello {na"` only reads `name` as a name once the string carries
+    /// the `f` that makes it an f-string, so that `f` rides along. an override
+    /// brings the modifiers before a `def` already written, and every import
+    /// its types need
+    pub additional_edits: Vec<Edit>,
     /// Whether this suggestion came from builtins or not.
     ///
     /// At time of writing (2025-06-26), this information
@@ -721,7 +732,7 @@ struct CompletionBuilder<'db> {
     kind: Option<CompletionKind>,
     module_name: Option<&'db ModuleName>,
     import: Option<Edit>,
-    additional_edit: Option<Edit>,
+    additional_edits: Vec<Edit>,
     builtin: bool,
     is_context_specific: bool,
     is_type_check_only: bool,
@@ -750,7 +761,7 @@ impl<'db> CompletionBuilder<'db> {
             kind: None,
             module_name: None,
             import: None,
-            additional_edit: None,
+            additional_edits: Vec::new(),
             builtin: false,
             is_context_specific: false,
             is_type_check_only: false,
@@ -896,7 +907,7 @@ impl<'db> CompletionBuilder<'db> {
             module_name: self.module_name,
             module_dependency_kind: self.module_dependency_kind,
             import: self.import,
-            additional_edit: self.additional_edit,
+            additional_edits: self.additional_edits,
             builtin: self.builtin,
             is_type_check_only: self.is_type_check_only,
             is_context_specific: self.is_context_specific,
@@ -963,7 +974,12 @@ impl<'db> CompletionBuilder<'db> {
     }
 
     fn additional_edit(mut self, edit: Edit) -> CompletionBuilder<'db> {
-        self.additional_edit = Some(edit);
+        self.additional_edits.push(edit);
+        self
+    }
+
+    fn additional_edits(mut self, edits: impl IntoIterator<Item = Edit>) -> CompletionBuilder<'db> {
+        self.additional_edits.extend(edits);
         self
     }
 
@@ -3354,57 +3370,76 @@ fn add_extension_completions<'db>(
 }
 
 /// basedpython: adds the superclass members a class could override, each as
-/// the whole `def` header it would be written with.
+/// the whole declaration it would be written with, the way kotlin offers
+/// `override fun bar() {...}` in a class body
 ///
-/// Offered wherever a member can be declared in a class body — the modifier
-/// keyword the completion list already carries says `override`, and this says
-/// what there is to override.
-fn add_override_completions<'db>(
+/// Offered wherever a member can be declared in a class body, once a name has
+/// been begun — the modifier keyword the completion list already carries says
+/// `override`, and this says what there is to override. the declaration is the
+/// one *Override Methods* writes ([`override_members::override_completions`]),
+/// its body a tab stop to type over
+fn add_override_completions(
     cursor: &ContextCursor<'_>,
-    model: &SemanticModel<'db>,
     source_type: PySourceType,
     capabilities: CompletionCapabilities,
-    completions: &mut Completions<'db>,
+    completions: &mut Completions<'_>,
 ) {
-    let env = &model.program_environment();
     if !source_type.is_basedpython()
+        || completions.query.will_match_everything()
         || !cursor.is_at_statement_start()
         || !cursor.is_in_class_body()
     {
         return;
     }
-    let Some(class) = cursor
-        .enclosing_class_body()
-        .and_then(|class| class.inferred_type(model))
-    else {
+    let Some(class) = cursor.enclosing_class_body() else {
         return;
     };
 
-    for member in overridable_members(model.db(), env, class) {
-        let header = format!("override def {}{}:", member.name, member.signature);
-        let body = if capabilities.snippets { "$0" } else { "" };
-        let builder = Completion::builder(member.name.as_str())
-            .kind(CompletionKind::Method)
-            .label(format!("override def {}", member.name))
-            .ty(member.ty)
-            .detail(format!("override {}", member.superclass))
-            .documentation(format!("override `{}.{}`", member.superclass, member.name))
-            .context_specific(true);
-        completions.add(if capabilities.snippets {
-            builder.snippet(format!("{header}\n{body}"))
-        } else {
-            builder.insert(header)
-        });
+    let (db, file) = (completions.db, completions.program_file);
+    for member in override_members::override_completions(db, file, class.range(), cursor.offset) {
+        let declaration = format!("{}{}", member.modifiers, member.header);
+        let builder = override_completion(&member, capabilities, &declaration)
+            .label(format!("{}{}", member.modifiers, member.signature));
+        completions.add(builder);
+    }
+}
+
+/// the completion writing `member`'s override as `declaration` — its header
+/// lines, from wherever the completion starts — followed by its body
+fn override_completion<'db>(
+    member: &override_members::OverrideCompletion,
+    capabilities: CompletionCapabilities,
+    declaration: &str,
+) -> CompletionBuilder<'db> {
+    let builder = Completion::builder(member.name.as_str())
+        .kind(CompletionKind::Method)
+        .detail(format!("override {}", member.superclass))
+        .documentation(format!("override `{}.{}`", member.superclass, member.name))
+        .context_specific(true)
+        .additional_edits(member.imports.iter().cloned());
+    // the body goes one level in from the header: the client indents every
+    // line as the line the completion is taken on, so this is the level the
+    // body is written at. a client that takes snippets gets it as a tab stop,
+    // selected to type over
+    if capabilities.snippets {
+        builder.snippet(format!(
+            "{}\n{}${{1:{}}}$0",
+            escape_snippet(declaration),
+            member.indent,
+            escape_snippet(&member.body)
+        ))
+    } else {
+        builder.insert(format!("{declaration}\n{}{}", member.indent, member.body))
     }
 }
 
 /// the superclass members a class could override, offered at the name of a
-/// `def` written in its body, each as the rest of the header it would be
+/// `def` written in its body, each as the rest of the declaration it would be
 /// written with: `def are` completes to `def area(self) -> float:`
 ///
-/// in a basedpython file an override says so, and `missing-override-decorator`
-/// holds one that does not to it, so the completion also writes `override`
-/// before the `def` when it is not there already
+/// in a basedpython file the declaration is the one *Override Methods* writes,
+/// and the modifiers it needs — `override`, `class`, `async` — replace those
+/// written before the `def`. in python the header is all there is to write
 fn add_override_name_completions<'db>(
     model: &SemanticModel<'db>,
     class: &ast::StmtClassDef,
@@ -3414,35 +3449,47 @@ fn add_override_name_completions<'db>(
     capabilities: CompletionCapabilities,
     completions: &mut Completions<'db>,
 ) {
+    if source_type.is_basedpython() {
+        // the modifiers already written before the `def`, which the override's own replace
+        let written = cursor
+            .tokens_before
+            .iter()
+            .rev()
+            .skip_while(|token| token.range() != def_keyword)
+            .skip(1)
+            .filter(|token| !token.kind().is_trivia())
+            .take_while(|token| METHOD_MODIFIERS.contains(&&cursor.source[token.range()]))
+            .last()
+            .map_or(def_keyword.start(), Ranged::start);
+        let written = TextRange::new(written, def_keyword.end());
+        let (db, file) = (completions.db, completions.program_file);
+        for member in override_members::override_completions(db, file, class.range(), cursor.offset)
+        {
+            let mut builder = override_completion(&member, capabilities, &member.header)
+                .label(member.signature.clone());
+            let modifiers = member.modifiers.trim_end();
+            if &cursor.source[written] != modifiers {
+                builder = builder
+                    .additional_edit(Edit::range_replacement(modifiers.to_string(), written));
+            }
+            completions.add(builder);
+        }
+        return;
+    }
+
     let env = &model.program_environment();
     let Some(class) = class.inferred_type(model) else {
         return;
     };
-    let says_override = cursor
-        .tokens_before
-        .iter()
-        .rev()
-        .skip_while(|token| token.range() != def_keyword)
-        .skip(1)
-        .find(|token| !token.kind().is_trivia())
-        .is_some_and(|token| &cursor.source[token.range()] == "override");
-    let write_override = source_type.is_basedpython() && !says_override;
-
     for member in overridable_members(model.db(), env, class) {
         let header = format!("{}{}:", member.name, member.signature);
-        let mut builder = Completion::builder(member.name.as_str())
+        let builder = Completion::builder(member.name.as_str())
             .kind(CompletionKind::Method)
             .label(format!("{}{}", member.name, member.signature))
             .ty(member.ty)
             .detail(format!("override {}", member.superclass))
             .documentation(format!("override `{}.{}`", member.superclass, member.name))
             .context_specific(true);
-        if write_override {
-            builder = builder.additional_edit(Edit::insertion(
-                "override ".to_string(),
-                def_keyword.start(),
-            ));
-        }
         completions.add(if capabilities.snippets {
             builder.snippet(format!("{header}\n$0"))
         } else {
@@ -3450,6 +3497,19 @@ fn add_override_name_completions<'db>(
         });
     }
 }
+
+/// the words a method's declaration may open with before its `def`
+const METHOD_MODIFIERS: &[&str] = &[
+    "override",
+    "protected",
+    "private",
+    "public",
+    "final",
+    "abstract",
+    "class",
+    "static",
+    "async",
+];
 
 /// A statement opener the completion list has to carry itself.
 ///
@@ -3714,6 +3774,147 @@ fn add_main_completion(
             builder.snippet(format!("{body}$0"))
         } else {
             builder.insert(body)
+        });
+    }
+}
+
+/// A class a python file writes by hand where basedpython has a keyword for
+/// it — `enum class`, `data class`, `protocol` — completed whole, with the
+/// imports it needs.
+struct PythonClassSnippet {
+    /// what is typed for it, and its label
+    name: &'static str,
+    detail: &'static str,
+    /// the names it imports, as `(module, member)`
+    imports: &'static [(&'static str, &'static str)],
+    /// the class in [snippet syntax], with `{0}`, `{1}`, … where each of
+    /// [`Self::imports`] is written, as the importer says to write it, and
+    /// `{indent}` for one level of the file's indentation
+    ///
+    /// [snippet syntax]: https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#snippet_syntax
+    template: &'static str,
+}
+
+const PYTHON_CLASS_SNIPPETS: &[PythonClassSnippet] = &[
+    PythonClassSnippet {
+        name: "enum",
+        detail: "Enum class",
+        imports: &[("enum", "Enum"), ("enum", "auto")],
+        template: "class ${1:MyEnum}({0}):\n{indent}${2:VALUE} = {1}()$0",
+    },
+    PythonClassSnippet {
+        name: "dataclass",
+        detail: "dataclass",
+        imports: &[("dataclasses", "dataclass")],
+        template: "@{0}\nclass ${1:MyData}:\n{indent}${2:field}: ${3:int}$0",
+    },
+    PythonClassSnippet {
+        name: "protocol",
+        detail: "Protocol class",
+        imports: &[("typing", "Protocol")],
+        template: "class ${1:MyProtocol}({0}):\n{indent}def ${2:method}(self) -> ${3:None}: ...$0",
+    },
+];
+
+impl PythonClassSnippet {
+    /// the class with each import written as `names` says, as a snippet or as
+    /// the plain text a client without snippets is given, its placeholders'
+    /// defaults in place of the placeholders
+    fn expand(&self, names: &[&str], indent: &str, snippets: bool) -> String {
+        let mut text = self.template.replace("{indent}", indent);
+        for (index, name) in names.iter().enumerate() {
+            text = text.replace(&format!("{{{index}}}"), name);
+        }
+        if snippets {
+            return text;
+        }
+        let mut plain = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(dollar) = rest.find('$') {
+            plain.push_str(&rest[..dollar]);
+            rest = &rest[dollar + 1..];
+            if let Some(placeholder) = rest.strip_prefix('{') {
+                let colon = placeholder.find(':').map_or(0, |colon| colon + 1);
+                let close = placeholder.find('}').unwrap_or(placeholder.len());
+                plain.push_str(&placeholder[colon.min(close)..close]);
+                rest = placeholder.get(close + 1..).unwrap_or("");
+            } else {
+                rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            }
+        }
+        plain.push_str(rest);
+        plain
+    }
+}
+
+/// python: adds the classes basedpython has a keyword for, `enum`, `dataclass`
+/// and `protocol`, each written whole with the imports it needs
+///
+/// a python file's counterparts of basedpython's `enum class`, `data class` and
+/// `protocol`, which a `.py` is not written in. the imports are part of the
+/// completion rather than left to an unresolved-reference fix: the class is
+/// unusable without them, and a name like `Enum` is one other modules export
+/// too, so the fix would ask which. the importer says how each name is written,
+/// so a file that already has `import enum` gets `enum.Enum` and no new import,
+/// one that has `from enum import Enum` gets `auto` added to it, and a file
+/// whose own `Enum` an import would shadow keeps it
+fn add_python_class_completions(
+    parsed: &ParsedModuleRef,
+    source: &SourceText,
+    node: AnyNodeRef<'_>,
+    cursor: &ContextCursor<'_>,
+    source_type: PySourceType,
+    capabilities: CompletionCapabilities,
+    completions: &mut Completions<'_>,
+) {
+    // offered for what has been begun, as an import is: every statement start
+    // listing three classes would bury what is in scope
+    if !matches!(source_type, PySourceType::Python | PySourceType::Ipynb)
+        || !cursor.is_at_statement_start()
+        || completions.query.will_match_everything()
+    {
+        return;
+    }
+    let matching: Vec<_> = PYTHON_CLASS_SNIPPETS
+        .iter()
+        .filter(|snippet| completions.query.is_match(snippet.name))
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+
+    let importer = import_order::importer(completions.db, completions.program_file, parsed);
+    let members = importer.members_in_scope_at(node, node.start());
+    let stylist = Stylist::from_tokens(parsed.tokens(), source.as_str());
+    let indent = stylist.indentation().as_str();
+    for snippet in matching {
+        let actions: Vec<_> = snippet
+            .imports
+            .iter()
+            .map(|&(module, member)| {
+                importer.import(ImportRequest::import_from(module, member), &members)
+            })
+            .collect();
+        // placed together, so a file that imports none of them gets a single
+        // `from enum import Enum, auto`
+        let mut edits = importer.combined_edits(&actions).into_iter();
+        let import = edits.next();
+
+        let names: Vec<&str> = actions.iter().map(ImportAction::symbol_text).collect();
+        let builder = Completion::builder(snippet.name)
+            .kind(CompletionKind::Snippet)
+            .label(snippet.name)
+            .detail(snippet.detail)
+            .documentation(format!(
+                "```python\n{}\n```",
+                snippet.expand(&names, indent, false)
+            ))
+            .import(import)
+            .additional_edits(edits);
+        completions.add(if capabilities.snippets {
+            builder.snippet(snippet.expand(&names, indent, true))
+        } else {
+            builder.insert(snippet.expand(&names, indent, false))
         });
     }
 }
@@ -8522,7 +8723,12 @@ class<CURSOR>
 
         assert_snapshot!(
             builder.skip_keywords().skip_builtins().skip_auto_import().build().snapshot(),
-            @"classy_variable_name",
+            @"
+            classy_variable_name
+            @dataclass
+            class MyData:
+                field: int
+            ",
         );
     }
 
@@ -13751,6 +13957,118 @@ if foo:
         );
     }
 
+    /// the python class snippets, as the only completions kept
+    fn python_class_snippets(file: &str, source: &str) -> CompletionTestBuilder {
+        CursorTest::builder()
+            .source(file, source)
+            .completion_test_builder()
+            .skip_auto_import()
+            .filter(|c| c.kind == Some(CompletionKind::Snippet))
+    }
+
+    /// python: `enum` completes to a whole `Enum` class, and brings the import
+    /// of both names it writes as one statement.
+    #[test]
+    fn python_enum_completion() {
+        let builder = python_class_snippets("main.py", "enu<CURSOR>");
+        assert_eq!(
+            builder.build().apply("enum"),
+            "from enum import Enum, auto\n\nclass MyEnum(Enum):\n    VALUE = auto()"
+        );
+    }
+
+    /// A name the file already imports from `enum` is not imported again: the
+    /// other is added to the same statement.
+    #[test]
+    fn python_enum_completion_adds_to_an_import() {
+        let builder = python_class_snippets("main.py", "from enum import Enum\n\nenu<CURSOR>");
+        assert_eq!(
+            builder.build().apply("enum"),
+            "from enum import Enum, auto\n\nclass MyEnum(Enum):\n    VALUE = auto()"
+        );
+    }
+
+    /// A file that imports the module writes the names through it, and needs no
+    /// import.
+    #[test]
+    fn python_enum_completion_under_a_module_import() {
+        let builder = python_class_snippets("main.py", "import enum\n\nenu<CURSOR>");
+        assert_eq!(
+            builder.build().apply("enum"),
+            "import enum\n\nclass MyEnum(enum.Enum):\n    VALUE = enum.auto()"
+        );
+    }
+
+    /// The indentation is the file's own.
+    #[test]
+    fn python_enum_completion_indents_as_the_file_does() {
+        let builder =
+            python_class_snippets("main.py", "import enum\n\nif True:\n  x = 1\nenu<CURSOR>");
+        assert_eq!(
+            inserted_text(&builder.build(), "enum"),
+            "class MyEnum(enum.Enum):\n  VALUE = enum.auto()"
+        );
+    }
+
+    /// python: `dataclass` completes to a decorated class, with its import.
+    #[test]
+    fn python_dataclass_completion() {
+        let builder = python_class_snippets("main.py", "datacl<CURSOR>");
+        assert_eq!(
+            builder.build().apply("dataclass"),
+            "from dataclasses import dataclass\n\n@dataclass\nclass MyData:\n    field: int"
+        );
+    }
+
+    /// python: `protocol` completes to a `Protocol` class with a method to fill in.
+    #[test]
+    fn python_protocol_completion() {
+        let builder = python_class_snippets("main.py", "protoc<CURSOR>");
+        assert_eq!(
+            builder.build().apply("protocol"),
+            "from typing import Protocol\n\nclass MyProtocol(Protocol):\n    def method(self) -> None: ..."
+        );
+    }
+
+    /// The tab stops of each, for a client that takes snippets.
+    #[test]
+    fn python_class_snippets_with_tab_stops() {
+        let enum_ = python_class_snippets("main.py", "enu<CURSOR>").snippets_support(true);
+        assert_eq!(
+            inserted_text(&enum_.build(), "enum"),
+            "class ${1:MyEnum}(Enum):\n    ${2:VALUE} = auto()$0"
+        );
+        let data = python_class_snippets("main.py", "datacl<CURSOR>").snippets_support(true);
+        assert_eq!(
+            inserted_text(&data.build(), "dataclass"),
+            "@dataclass\nclass ${1:MyData}:\n    ${2:field}: ${3:int}$0"
+        );
+        let protocol = python_class_snippets("main.py", "protoc<CURSOR>").snippets_support(true);
+        assert_eq!(
+            inserted_text(&protocol.build(), "protocol"),
+            "class ${1:MyProtocol}(Protocol):\n    def ${2:method}(self) -> ${3:None}: ...$0"
+        );
+    }
+
+    /// Only where a statement starts: `x = enu` is a name being written.
+    #[test]
+    fn python_enum_completion_only_at_statement_start() {
+        python_class_snippets("main.py", "x = enu<CURSOR>")
+            .build()
+            .not_contains("enum");
+    }
+
+    /// A basedpython file has its own `enum class`, and a stub declares rather
+    /// than defines.
+    #[test]
+    fn python_enum_completion_is_python_only() {
+        for file in ["main.by", "main.byi", "main.pyi"] {
+            python_class_snippets(file, "enu<CURSOR>")
+                .build()
+                .not_contains("enum");
+        }
+    }
+
     /// The entry point is a basedpython construct; python has its own idiom.
     #[test]
     fn main_completion_is_basedpython_only() {
@@ -14050,7 +14368,12 @@ if foo:
         let test = builder.build();
         assert_snapshot!(
             test.snapshot(),
-            @"override def greet(self, name: str) -> str:"
+            @"
+        override def greet(self, name: str) -> str:
+            return super.greet(name)
+        override def __getattribute__(self, name: str, /) -> Any:
+            return super.__getattribute__(name)
+        "
         );
     }
 
@@ -14074,14 +14397,15 @@ if foo:
             .expect("`total` is offered");
         assert_eq!(
             total.insert.as_deref(),
-            Some("total(self, rate: float) -> float:")
+            Some("total(self, rate: float) -> float:\n    return super.total(rate)")
         );
         assert_eq!(
             total
-                .additional_edit
-                .as_ref()
-                .and_then(|edit| edit.content()),
-            Some("override ")
+                .additional_edits
+                .iter()
+                .map(|edit| edit.content())
+                .collect::<Vec<_>>(),
+            [Some("override def")]
         );
     }
 
@@ -14099,7 +14423,7 @@ if foo:
             .find(|completion| completion.name == "total")
             .expect("`total` is offered");
         assert_eq!(total.insert.as_deref(), Some("total(self) -> int:"));
-        assert!(total.additional_edit.is_none());
+        assert!(total.additional_edits.is_empty());
     }
 
     /// a `def` that already says `override` is not given a second one, and a
@@ -14119,7 +14443,7 @@ if foo:
             .iter()
             .find(|completion| completion.name == "total")
             .expect("`total` is offered");
-        assert!(total.additional_edit.is_none());
+        assert!(total.additional_edits.is_empty());
 
         assert!(
             completion_test_builder("def to<CURSOR>")
@@ -14127,6 +14451,97 @@ if foo:
                 .completions()
                 .is_empty()
         );
+    }
+
+    /// a method that leaves out its return annotation is overridden without
+    /// one: a basedpython `def` without one already says it returns `None`, and
+    /// the completion writes what *Override Methods* writes. the body is a tab
+    /// stop one level in from the header, where its user goes on writing
+    #[test]
+    fn override_completion_writes_no_return_it_does_not_inherit() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                "class A:\n    def foo(self): ...\n    def bar(self): ...\n\n\nclass B(A):\n    def f<CURSOR>",
+            )
+            .completion_test_builder()
+            .skip_auto_import()
+            .snippets_support(true);
+        let test = test.build();
+        let foo = test
+            .completions()
+            .iter()
+            .find(|completion| completion.name == "foo")
+            .expect("`foo` is offered");
+        assert_eq!(foo.label(), "foo(self)");
+        assert_eq!(
+            foo.insert.as_deref(),
+            Some("foo(self):\n    ${1:super.foo()}$0")
+        );
+    }
+
+    /// the statement-start completion writes the whole declaration, modifiers
+    /// and all: a class method's `class`, an async one's `async` and `await`
+    #[test]
+    fn override_completion_writes_the_modifiers() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                "class A:\n    class def make(cls) -> int:\n        return 1\n    async def load(self) -> int:\n        return 1\n\nclass B(A):\n    ma<CURSOR>",
+            )
+            .completion_test_builder()
+            .skip_auto_import()
+            .filter(|c| c.detail.as_deref().is_some_and(|d| d.starts_with("override")));
+        let test = test.build();
+        assert_eq!(
+            inserted_text(&test, "make"),
+            "override class def make(cls) -> int:\n    return super.make()"
+        );
+    }
+
+    /// at a `def`'s name the modifiers written before it are replaced by the
+    /// ones the override needs, so a class method gets its `class` too
+    #[test]
+    fn override_name_completion_writes_the_modifiers() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                "class A:\n    class def make(cls) -> int:\n        return 1\n\nclass B(A):\n    override def ma<CURSOR>",
+            )
+            .completion_test_builder()
+            .skip_auto_import();
+        let test = test.build();
+        assert_eq!(
+            test.apply("make"),
+            "class A:\n    class def make(cls) -> int:\n        return 1\n\nclass B(A):\n    override class def make(cls) -> int:\n    return super.make()"
+        );
+    }
+
+    /// a type the file does not reach yet is imported with the override
+    #[test]
+    fn override_completion_imports_what_it_names() {
+        let test = CursorTest::builder()
+            .source(
+                "shapes.by",
+                "from pathlib import Path\n\nclass Shape:\n    def save(self, to: Path) -> Path:\n        return to\n",
+            )
+            .source(
+                "main.by",
+                "from shapes import Shape\n\nclass Square(Shape):\n    sa<CURSOR>",
+            )
+            .completion_test_builder()
+            .skip_auto_import()
+            .filter(|c| c.detail.as_deref().is_some_and(|d| d.starts_with("override")));
+        let test = test.build();
+        assert_snapshot!(test.apply("save"), @"
+        from pathlib import Path
+
+        from shapes import Shape
+
+        class Square(Shape):
+            override def save(self, to: Path) -> Path:
+            return super.save(to)
+        ");
     }
 
     /// A member the class already defines is not one it can add.
@@ -14144,10 +14559,11 @@ if foo:
             .not_contains("shared");
     }
 
-    /// `object`'s members are inherited by everything and almost never meant
-    /// to be overridden.
+    /// nothing is offered on a line not yet begun: every class could override
+    /// `object`'s members, and listing them on every empty line would bury the
+    /// rest. once a name is begun they are offered, as kotlin offers `equals`.
     #[test]
-    fn basedpython_override_completions_skip_object() {
+    fn basedpython_override_completions_wait_for_a_name() {
         let builder = CursorTest::builder()
             .source("main.by", "class A:\n    <CURSOR>")
             .completion_test_builder()
@@ -14158,6 +14574,16 @@ if foo:
                     .is_some_and(|d| d.starts_with("override"))
             });
         assert_snapshot!(builder.build().snapshot(), @"<No completions found after filtering out completions>");
+
+        let typed = CursorTest::builder()
+            .source("main.by", "class A:\n    __eq<CURSOR>")
+            .completion_test_builder()
+            .skip_auto_import()
+            .filter(|c| c.name == "__eq__" && c.detail.as_deref() == Some("override object"));
+        assert_snapshot!(typed.build().snapshot(), @"
+        override def __eq__(self, value: object, /) -> bool:
+            return super.__eq__(value)
+        ");
     }
 
     #[test]
@@ -14169,6 +14595,26 @@ if foo:
         .filter(|c| c.detail.as_deref().is_some_and(|d| d.starts_with("override")))
         .build()
         .not_contains("greet");
+    }
+
+    /// basedpython: the label is the header `override` and all.
+    #[test]
+    fn basedpython_override_completion_label() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                "class A:\n    def greet(self, name: str) -> str:\n        return name\n\nclass B(A):\n    gre<CURSOR>",
+            )
+            .completion_test_builder()
+            .skip_auto_import()
+            .filter(|c| c.detail.as_deref().is_some_and(|d| d.starts_with("override")));
+        let test = test.build();
+        let greet = test
+            .completions()
+            .iter()
+            .find(|c| c.name == "greet")
+            .expect("`greet` is offered");
+        assert_eq!(greet.label(), "override def greet(self, name: str) -> str");
     }
 
     /// basedpython: a type is written with words python has no keyword for.
@@ -17323,7 +17769,7 @@ raise <CURSOR>
             for edit in completion
                 .import
                 .iter()
-                .chain(completion.additional_edit.iter())
+                .chain(completion.additional_edits.iter())
             {
                 edits.push((
                     edit.range(),
