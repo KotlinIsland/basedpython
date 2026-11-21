@@ -23,6 +23,11 @@ Where the two take a name for different modules, the program runs other code tha
 checked: a name the project root provides is python's first, while `by check` reads it from the
 project root only where the project root is a module root, and only in its place among them.
 
+Python imports some modules of the standard library as it starts, before the program runs, such as
+`os` and the `stat` it imports, and a module run imports `runpy` first, and more with it. An import
+of one takes the module already imported, whatever a directory of `sys.path` holds, so a module of
+the project of such a name, on any version of python from the one checked for, is never imported.
+
 The two agree where they take the same module file or the same package, and where `by check` reads a
 stub (`.pyi` or `.byi`) of the kind of module python imports: a stub module for a module, a stub
 package for a package. So a module in one root beside a namespace package in another, or a stub in

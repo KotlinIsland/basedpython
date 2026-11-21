@@ -19,9 +19,9 @@ use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::{
     BuildInput, MIRROR_IMPORT_RULE, ModuleName, PredictedTree, PythonSearch, ResolverEnvironment,
-    SCRIPT_IMPORT_RULE, ShadowedModule, WHEEL_IMPORT_RULE, WheelTree, imported_names,
+    SCRIPT_IMPORT_RULE, ShadowedModule, Started, WHEEL_IMPORT_RULE, WheelTree, imported_names,
     left_out_by_the_build, packaging_roots, program_imports, script_head, shadowed_imports,
-    shadowed_modules,
+    shadowed_modules, started_either_way,
 };
 use ty_python_core::{ProgramFile, global_scope};
 
@@ -51,16 +51,24 @@ fn shadowed_first_party_modules<'db>(
         db,
         resolver_environment,
         project_root,
-        PythonSearch::Mirror { head: project_root },
+        PythonSearch::Mirror {
+            head: project_root,
+            started: Started::Module,
+        },
         &leaves_out,
     );
-    shadowed_modules(
-        db,
-        resolver_environment,
-        project_root,
-        PythonSearch::Mirror { head: project_root },
-        &tree,
-    )
+    started_either_way(|started| {
+        shadowed_modules(
+            db,
+            resolver_environment,
+            project_root,
+            PythonSearch::Mirror {
+                head: project_root,
+                started,
+            },
+            &tree,
+        )
+    })
 }
 
 /// every name `file` imports that `by check` resolves to another module than python would import
@@ -82,12 +90,15 @@ fn shadowed_imports_of<'db>(
             || db.leaves_out_of_build(path, input)
     };
     let script = script_of(db, file);
-    let head = script.map_or(project_root, Some);
+    let head = script.or(project_root);
     let tree = PredictedTree::new(
         db,
         resolver_environment,
         project_root,
-        PythonSearch::Mirror { head },
+        PythonSearch::Mirror {
+            head,
+            started: Started::Module,
+        },
         &leaves_out,
     );
     let imports = if script.is_some() {
@@ -95,22 +106,30 @@ fn shadowed_imports_of<'db>(
     } else {
         imported_names(db, resolver_environment, file.file(db))
     };
-    shadowed_imports(
-        db,
-        resolver_environment,
-        project_root,
-        PythonSearch::Mirror { head },
-        &tree,
-        imports.iter().map(|(name, _)| name.clone()),
-    )
-    .into_iter()
-    .filter_map(|module| {
-        let (_, range) = imports
-            .iter()
-            .find(|(name, _)| name.starts_with(module.name()))?;
-        Some((module, *range))
-    })
-    .collect()
+    let walk = |started| {
+        shadowed_imports(
+            db,
+            resolver_environment,
+            project_root,
+            PythonSearch::Mirror { head, started },
+            &tree,
+            imports.iter().map(|(name, _)| name.clone()),
+        )
+    };
+    let found = if script.is_some() {
+        walk(Started::Script)
+    } else {
+        started_either_way(walk)
+    };
+    found
+        .into_iter()
+        .filter_map(|module| {
+            let (_, range) = imports
+                .iter()
+                .find(|(name, _)| name.starts_with(module.name()))?;
+            Some((module, *range))
+        })
+        .collect()
 }
 
 /// the directory python puts at the head of `sys.path` running the project file `file`, where it

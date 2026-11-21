@@ -9242,7 +9242,7 @@ protocol Sized:
 `keyword.by`:
 
 ```by
-from shapes import Sized
+from shapes import Sized  # error: [shadowed-first-party-module]
 
 protocol Both(Sized):  # no diagnostic
     def both(self) -> int

@@ -7027,7 +7027,7 @@ fn run_in_place_imports_a_module_added_while_it_runs() {
     )
     .unwrap();
     fs::create_dir_all(dir.path().join("src")).unwrap();
-    fs::write(dir.path().join("src/site.by"), "NAME: str = \"site\"\n").unwrap();
+    fs::write(dir.path().join("src/pages.by"), "NAME: str = \"pages\"\n").unwrap();
     fs::write(
         dir.path().join("main.by"),
         "import importlib\n\
@@ -7112,7 +7112,7 @@ fn run_in_place_asks_again_of_a_directory_a_module_was_added_to() {
     .unwrap();
     fs::create_dir_all(dir.path().join("src/extra")).unwrap();
     fs::write(dir.path().join("src/extra/data.json"), "{}\n").unwrap();
-    fs::write(dir.path().join("src/site.by"), "NAME: str = \"site\"\n").unwrap();
+    fs::write(dir.path().join("src/pages.by"), "NAME: str = \"pages\"\n").unwrap();
     fs::write(
         dir.path().join("main.by"),
         "import importlib\n\
@@ -7153,7 +7153,7 @@ fn run_in_place_imports_nothing_while_it_answers_an_import() {
     .unwrap();
     fs::create_dir_all(dir.path().join("src/json")).unwrap();
     fs::write(dir.path().join("src/json/fixture.json"), "{}\n").unwrap();
-    fs::write(dir.path().join("src/site.by"), "NAME: str = \"site\"\n").unwrap();
+    fs::write(dir.path().join("src/pages.by"), "NAME: str = \"pages\"\n").unwrap();
     fs::write(
         dir.path().join("main.by"),
         "import importlib\n\

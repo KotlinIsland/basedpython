@@ -101,6 +101,12 @@ program never runs, is not asked about. renaming or removing one of the
 two settles it; keeping the one the checker resolves out of the build with
 `build.exclude` does not, as the checker still resolves it
 
+python imports some modules of the standard library as it starts, before the
+program runs, such as `os` and the `stat` it imports, and a module run imports
+`runpy` first, and more with it. an import of one takes the module already
+imported, so a module of the project of such a name, on any version of python
+from the one checked for, is reported and refused too
+
 python and the checker agree on a name where they take the same module or
 package, and where the checker reads a stub (`.pyi` or `.byi`) of the kind of
 module python imports, so these are not reported:

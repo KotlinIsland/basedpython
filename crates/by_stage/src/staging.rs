@@ -16,9 +16,9 @@ use ruff_db::files::{File, system_path_to_file};
 use ruff_db::system::SystemPath;
 use ty_module_resolver::{
     BuildInput, LaidOutTree, MIRROR_IMPORT_RULE, ModuleName, Origin, PythonSearch,
-    SCRIPT_IMPORT_RULE, ShadowedModule, WHEEL_IMPORT_RULE, WheelTree, imported_names,
+    SCRIPT_IMPORT_RULE, ShadowedModule, Started, WHEEL_IMPORT_RULE, WheelTree, imported_names,
     left_out_by_the_build, packaging_roots, program_imports, script_head, shadowed_imports,
-    shadowed_modules,
+    shadowed_modules, started_either_way,
 };
 use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::suppressed_reports;
@@ -517,14 +517,14 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
         )
     };
     let waived = Waived::of(db, root, false);
-    let module_run = PythonSearch::Mirror { head: Some(root) };
-    if let Some(module) = waived.first(&shadowed_modules(
-        db,
-        environment,
-        Some(root),
-        module_run,
-        &tree,
-    )) {
+    // a program started from the project root, as a module or as a script there
+    let from_root = |started| PythonSearch::Mirror {
+        head: Some(root),
+        started,
+    };
+    if let Some(module) = waived.first(&started_either_way(|started| {
+        shadowed_modules(db, environment, Some(root), from_root(started), &tree)
+    })) {
         return Err(refuse(module, None));
     }
     let program: Vec<File> = staging
@@ -549,14 +549,16 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
         .flat_map(|file| imported_names(db, environment, *file))
         .map(|(name, _)| name)
         .collect();
-    if let Some(module) = waived.first(&shadowed_imports(
-        db,
-        environment,
-        Some(root),
-        module_run,
-        &tree,
-        imported,
-    )) {
+    if let Some(module) = waived.first(&started_either_way(|started| {
+        shadowed_imports(
+            db,
+            environment,
+            Some(root),
+            from_root(started),
+            &tree,
+            imported.iter().cloned(),
+        )
+    })) {
         return Err(refuse(module, None));
     }
     let scripts: Vec<(File, &SystemPath)> = match &staging.start {
@@ -582,7 +584,10 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
         let imported = program_imports(db, environment, script)
             .into_iter()
             .map(|(name, _)| name);
-        let search = PythonSearch::Mirror { head: Some(head) };
+        let search = PythonSearch::Mirror {
+            head: Some(head),
+            started: Started::Script,
+        };
         if let Some(module) = waived.first(&shadowed_imports(
             db,
             environment,

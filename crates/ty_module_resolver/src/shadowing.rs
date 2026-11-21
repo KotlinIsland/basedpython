@@ -337,12 +337,52 @@ pub enum PythonSearch<'a> {
     /// every file at its path below the project root, each search path of the checker's inside
     /// the project its own directory, searched in the checker's order after `PYTHONPATH`, and
     /// `head`, where there is one, ahead of them all: the directory python puts at the head of
-    /// `sys.path`, the project root for a module run and a script's own directory for a script
-    Mirror { head: Option<&'a SystemPath> },
+    /// `sys.path`, the project root for a module run and a script's own directory for a script,
+    /// which `started` says the program is
+    Mirror {
+        head: Option<&'a SystemPath>,
+        started: Started,
+    },
     /// the packages of the packaging roots `roots` laid out in one directory, as a wheel installs
     /// them among the installed packages, which python searches after `PYTHONPATH` and the
     /// standard library ([`WheelTree`])
     Wheel { roots: &'a [SystemPathBuf] },
+}
+
+/// how python starts the program of a mirror, which says what it has imported before the program
+/// runs, whatever directory of `sys.path` holds a module of the name
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Started {
+    /// as `python -m` runs a module, which imports `runpy` first
+    Module,
+    /// as `python path/to/script.py` runs a script
+    Script,
+}
+
+impl Started {
+    /// whether python, on the version of the minor version given, has imported the top-level
+    /// module of the standard library's of the name given before the program runs
+    fn imported_before(self) -> fn(u8, &str) -> bool {
+        match self {
+            Started::Module => ruff_python_stdlib::sys::is_imported_before_a_module,
+            Started::Script => ruff_python_stdlib::sys::is_imported_before_a_script,
+        }
+    }
+}
+
+/// what `walk` finds of a program started from the project root either way python starts one: a
+/// module run as `python -m` runs one there, and a script there, which python has imported other
+/// modules before. a name found either way, as `walk` gives it the first way it finds it
+pub fn started_either_way(
+    walk: impl Fn(Started) -> Box<[ShadowedModule]>,
+) -> Box<[ShadowedModule]> {
+    let mut found = walk(Started::Module).into_vec();
+    for module in walk(Started::Script) {
+        if !found.iter().any(|known| known.name() == module.name()) {
+            found.push(module);
+        }
+    }
+    found.into_boxed_slice()
 }
 
 /// the roots a wheel of the project rooted at `project_root` ships packages from, of its first-party
@@ -782,6 +822,9 @@ enum Imported {
     /// a module of the standard library's, of the version it is one from where the version
     /// checked for has none of the name, which python imports ahead of the installed packages
     Stdlib(Option<PythonVersion>),
+    /// a module of the standard library's python has imported as it starts, before the program
+    /// runs, of the version it does so from where the version checked for does not
+    Started(Option<PythonVersion>),
     /// a module or package of the standard library or the installed packages, as `by check`
     /// resolves it there, which python finds after nothing in the tree or `PYTHONPATH`
     Installed,
@@ -880,6 +923,9 @@ struct Walk<'db, 'a> {
     /// whether the names asked about are ones the program imports, of which one the build leaves
     /// out is no less a module of the program for it (see [`Walk::missing`])
     imported: bool,
+    /// how python starts the program of a mirror, `None` for an installed wheel's, whose modules
+    /// python searches for after the standard library's
+    started: Option<Started>,
 }
 
 impl Walk<'_, '_> {
@@ -957,6 +1003,12 @@ impl Walk<'_, '_> {
                 self.first_version(ruff_python_stdlib::sys::is_builtin_module, name)
         {
             return Imported::Builtin(self.newer(version));
+        }
+        if top
+            && let Some(started) = self.started
+            && let Some(version) = self.first_version(started.imported_before(), name)
+        {
+            return Imported::Started(self.newer(version));
         }
         let mut portions = Vec::new();
         for directory in path {
@@ -1136,8 +1188,10 @@ impl Walk<'_, '_> {
                 _,
             ) => Agreement::Disagreement,
             (_, Checked::Unresolved) => Agreement::Settled,
+            // `by check` takes it from the standard library or the installed packages too, of
+            // whichever version
             (
-                Imported::Builtin(None) | Imported::Stdlib(None),
+                Imported::Builtin(_) | Imported::Stdlib(_) | Imported::Started(_),
                 Checked::File { first: false, .. } | Checked::Directory { first: false, .. },
             ) => Agreement::Settled,
             (
@@ -1525,6 +1579,10 @@ fn walk_of<'db, 'a>(
         listings: RefCell::default(),
         found: Vec::new(),
         imported,
+        started: match search {
+            PythonSearch::Mirror { started, .. } => Some(started),
+            PythonSearch::Wheel { .. } => None,
+        },
     };
     (walk, providers, path)
 }
@@ -1590,7 +1648,7 @@ fn python_search_path(
             path.push(PythonDirectory::Stdlib);
             path.push(PythonDirectory::Tree(Vec::new()));
         }
-        (PythonSearch::Mirror { head }, Some(project_root)) => {
+        (PythonSearch::Mirror { head, .. }, Some(project_root)) => {
             let in_tree = |path: &SystemPath| -> PythonDirectory {
                 match path.strip_prefix(project_root) {
                     Ok(relative) => PythonDirectory::Tree(
@@ -1829,6 +1887,10 @@ pub enum Import {
     /// the standard library's module of the name, which python imports ahead of the installed
     /// packages, of the version of python it is one from where the version checked for has none
     Stdlib(Option<PythonVersion>),
+    /// the standard library's module of the name, which python has imported as it starts, before
+    /// the program runs, of the version of python it does so from where the version checked for
+    /// does not
+    Started(Option<PythonVersion>),
     /// what the standard library or the installed packages provide, for nothing in the tree or
     /// `PYTHONPATH`
     Installed,
@@ -1863,6 +1925,11 @@ impl Import {
             Import::Builtin(since) => format!(
                 "python imports the builtin module `{name}`{}, before it searches any directory",
                 from_version(*since)
+            ),
+            Import::Started(since) => format!(
+                "python has imported the standard library's module `{name}` as it starts{}, \
+                 before the program runs",
+                since.map_or_else(String::new, |since| format!(" on python {since}"))
             ),
             Import::Stdlib(since) => format!(
                 "python imports the standard library's module `{name}`{}, ahead of the installed \
@@ -1946,6 +2013,7 @@ impl ShadowedModule {
             Imported::Namespace(_) => Import::Namespace,
             Imported::Builtin(since) => Import::Builtin(*since),
             Imported::Stdlib(since) => Import::Stdlib(*since),
+            Imported::Started(since) => Import::Started(*since),
             Imported::Installed => Import::Installed,
             Imported::Nothing => Import::Nothing,
         };

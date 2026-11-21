@@ -1314,6 +1314,80 @@ from util import helpers  # no diagnostic
 reveal_type(helpers.h)  # revealed: Literal["helpers"]
 ```
 
+## A module python imports as it starts
+
+Python imports some modules of the standard library as it starts, before the program runs, `stat`
+among them, which `os` imports, and an import of one takes the module already imported, whatever a
+directory of `sys.path` holds.
+
+`stat.py`:
+
+```py
+# snapshot: shadowed-first-party-module
+def hello() -> str:
+    return "the project's"
+```
+
+```snapshot
+error[shadowed-first-party-module]: Module `stat` resolves to another module once the project is built
+ --> src/stat.py:2:1
+  |
+2 | def hello() -> str:
+  | ^
+info: `by check` resolves `stat` to `/src/stat.py`
+info: once `by build` or `by run` lays the project out, python has imported the standard library's module `stat` as it starts, before the program runs
+info: python searches the directory at the head of `sys.path`, the project root for a module run, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+```
+
+`main.py`:
+
+```py
+import stat
+
+stat.hello()
+```
+
+## A module a newer python imports as it starts
+
+A program runs on every version of python from the one checked for, so a module is reported where
+any of them imports one of its name as it starts: python 3.11 imports `threading` so for a module
+run.
+
+```toml
+[environment]
+python-version = "3.10"
+```
+
+`threading.py`:
+
+```py
+# snapshot: shadowed-first-party-module
+def current() -> None: ...
+```
+
+```snapshot
+error[shadowed-first-party-module]: Module `threading` resolves to another module once the project is built
+ --> src/threading.py:2:1
+  |
+2 | def current() -> None: ...
+  | ^
+info: `by check` resolves `threading` to `/src/threading.py`
+info: once `by build` or `by run` lays the project out, python has imported the standard library's module `threading` as it starts on python 3.11, before the program runs
+info: python searches the directory at the head of `sys.path`, the project root for a module run, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+```
+
+## A module python imports as it starts a module run
+
+A module run imports `runpy` first, and with it `types`, which a script started from the project
+root, as `python main.py` there, has not imported: a module run takes the standard library's, and a
+script the project's, which `by check` takes for neither.
+
+`types.py`:
+
+```py
+X = 1  # error: [shadowed-first-party-module]
+```
+
 ## A script below no root
 
 A file below no module root is no module an import of `by check` can name, so it runs only as a

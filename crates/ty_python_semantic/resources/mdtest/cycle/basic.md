@@ -1472,7 +1472,7 @@ working out `Base`'s metaclass through `str`, which is where the two directions 
 `_collections_abc.py`:
 
 ```py
-def meta(name, bases, namespace): ...
+def meta(name, bases, namespace): ...  # error: [shadowed-first-party-module]
 
 class Base(metaclass=meta): ...
 class Sequence(Base): ...
@@ -1514,7 +1514,7 @@ def getline(lineno):
 `warnings.py`:
 
 ```py
-import linecache
+import linecache  # error: [shadowed-first-party-module]
 
 line = linecache.getline(1)
 
@@ -1603,7 +1603,7 @@ class Flag(Enum, boundary=STRICT):
 `_collections_abc.py`:
 
 ```py
-from abc import ABCMeta
+from abc import ABCMeta  # error: [shadowed-first-party-module]
 
 GenericAlias = type(list[int])
 
