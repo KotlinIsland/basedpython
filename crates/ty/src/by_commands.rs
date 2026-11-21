@@ -35,7 +35,7 @@ use by_stage::project::{
     build_project_db, build_project_db_for, build_run_project_db, may_contain_sources,
     module_roots, source_files,
 };
-use by_stage::record::{BuildRecord, parse_soundness, stage_build_record};
+use by_stage::record::{BuildRecord, SearchPathRecord, parse_soundness, stage_build_record};
 use by_stage::retranspile::{RUN_RECORD_FILENAME, Retranspile, RunRecord};
 use by_stage::run_cache::{self, PublishedRun, RunCache};
 use by_stage::run_module::Entry;
@@ -45,7 +45,7 @@ use by_stage::sourcemap::{
     BY_SOURCEMAP_FILENAME, OwnCode, TracebackEntry, sourcemap_module, stage_module,
     write_sourcemap_module,
 };
-use by_stage::staging::{Staging, transpiled_destination};
+use by_stage::staging::{Staging, TreeLayout, laid_out_transpile};
 use by_stage::verbatim::stage_verbatim;
 
 /// The transpile config for a command whose `--min-version` is optional.
@@ -1371,8 +1371,10 @@ pub(crate) fn cmd_build(
     lowering: &LoweringArgs,
     out: Option<&Path>,
     print_manifest: bool,
+    layout: Option<TreeLayout>,
     output_format: OutputFormat,
 ) -> anyhow::Result<ExitStatus> {
+    let layout_of_tree = layout.unwrap_or_default();
     let cwd = std::env::current_dir().context("failed to get current directory")?;
     let project = ResolvedProject::discover(&cwd)?;
     let mut config = version_config(min_version, Some(&project))?;
@@ -1386,14 +1388,14 @@ pub(crate) fn cmd_build(
         build_project_db(&project.discovered, BY_SOURCES, Some(&out))?;
     let file_count = handles.len();
     let roots = module_roots(&db, &root);
-    let mut staging = Staging::new(&out);
+    let mut staging = Staging::laid_out_as(&out, layout_of_tree);
     // `build/` outlives the build that wrote it — it is what a test runner, a
     // debugger or an editor plugin sees — so the sourcemap goes with it. this is
     // the directory where a `.by` really can be saved after the transpile, which
     // is what the digests beside the map are for
     let mut entries: Vec<TracebackEntry> = Vec::new();
     let mut requirements = by_transforms::RuntimeRequirements::default();
-    let mut layout = RuntimeLayout::shipped();
+    let mut layout = RuntimeLayout::shipped_in(layout_of_tree, &root);
     let status = render_check_and_transpile(
         &db,
         &handles,
@@ -1408,7 +1410,7 @@ pub(crate) fn cmd_build(
             root: &root,
         },
         |emitted| {
-            let relative = transpiled_destination(&roots, &root, emitted.by_path);
+            let relative = laid_out_transpile(layout_of_tree, &roots, &root, emitted.by_path);
             let entry = stage_module(&mut staging, &relative, emitted)?;
             eprintln!(
                 "{} -> {}",
@@ -1426,14 +1428,15 @@ pub(crate) fn cmd_build(
     stage_package_initializers(&db, &mut staging)?;
     stage_runtime(&mut staging, &layout, &requirements)?;
     stage_by_typed_markers(&db, &mut staging, &roots, &root)?;
-    // a build is not started through anything of by's: it is imported, or run as python runs
-    // any module
+    let search_path = stage_tree_start(&db, &mut staging, &root)?;
+    // a tree laid out by module is not started through anything of by's: it is imported, or run
+    // as python runs any module. a mirror is started through its launcher
     write_sourcemap_module(
         &mut staging,
         &entries,
         &OwnCode {
-            launcher: None,
-            files: layout.files().collect(),
+            launcher: launcher_of(layout_of_tree),
+            files: layout.files().chain(launcher_of(layout_of_tree)).collect(),
         },
     )?;
     // `build/` outlives the build that wrote it and is what a debugger, a test
@@ -1441,7 +1444,7 @@ pub(crate) fn cmd_build(
     // `run` tree does. no entry module: a build is not pointed at one
     stage_build_record(
         &mut staging,
-        &BuildRecord::new(&root, &roots, false, &layout, &config)?,
+        &BuildRecord::new(&root, &roots, false, &layout, &config)?.with_search_path(search_path),
     )?;
     if print_manifest {
         print_build_manifest(&staging, &roots, &root, &requirements)?;
@@ -1454,6 +1457,32 @@ pub(crate) fn cmd_build(
     }
     eprintln!("\nbuild complete ({file_count} files)");
     Ok(ExitStatus::Success)
+}
+
+/// what a program started from the tree `staging` lays out is given on `sys.path`, and, for a
+/// mirror, the launcher that gives it to it, of the project `db` holds, rooted at `root`
+fn stage_tree_start(
+    db: &ProjectDatabase,
+    staging: &mut Staging,
+    root: &Path,
+) -> anyhow::Result<SearchPathRecord> {
+    match staging.layout() {
+        TreeLayout::Wheel => Ok(SearchPathRecord {
+            extra: Vec::new(),
+            roots: vec![".".to_owned()],
+        }),
+        TreeLayout::Mirror => {
+            let search_path = by_stage::launch::mirror_search_path(db, root);
+            let main = by_stage::run_module::configured_main(db);
+            by_stage::launch::stage_launcher(staging, &search_path, main.as_deref())?;
+            Ok(search_path)
+        }
+    }
+}
+
+/// the launcher of a tree laid out as `layout` says, relative to it: a mirror's
+fn launcher_of(layout: TreeLayout) -> Option<PathBuf> {
+    (layout == TreeLayout::Mirror).then(|| PathBuf::from(by_stage::launch::BY_LAUNCH_FILENAME))
 }
 
 /// Report what the build read and what it produced, as `<kind> <value>` lines.
@@ -1619,7 +1648,8 @@ pub(crate) fn cmd_compile(
     // the output tree. `by_build` lays the artefacts out itself, so they are
     // recorded rather than written through this — but they belong in the same
     // manifest as everything else, or nothing ever takes a stale one back
-    let mut staging = Staging::new(&out_dir);
+    let layout_of_tree = TreeLayout::default();
+    let mut staging = Staging::laid_out_as(&out_dir, layout_of_tree);
 
     // one database for the whole project, which is what the output tree is written from: every
     // module of it reaches the tree, as `by build` would write it
@@ -1763,7 +1793,7 @@ pub(crate) fn cmd_compile(
         .collect();
     let mut entries: Vec<TracebackEntry> = Vec::new();
     let mut requirements = by_transforms::RuntimeRequirements::default();
-    let mut layout = RuntimeLayout::shipped();
+    let mut layout = RuntimeLayout::shipped_in(layout_of_tree, &root);
     let emitted = by_stage::emit::check_and_transpile(
         &db,
         &transpilable,
@@ -1777,7 +1807,7 @@ pub(crate) fn cmd_compile(
             root: &root,
         },
         |emitted| {
-            let relative = transpiled_destination(&roots, &root, emitted.by_path);
+            let relative = laid_out_transpile(layout_of_tree, &roots, &root, emitted.by_path);
             entries.push(stage_module(&mut staging, &relative, emitted)?);
             Ok(())
         },
@@ -1883,16 +1913,23 @@ pub(crate) fn cmd_compile(
                 &source,
             ));
 
+            // the artefacts are written below the directory of the tree the module's root is laid
+            // out at, at the path its name gives: beside the module's python
+            let module_out = out_dir.join(by_stage::staging::laid_out_root(
+                layout_of_tree,
+                &roots,
+                &root,
+                path,
+            ));
             let built = match if emit_c_only {
-                by_build::emit_lowered(lowered, &source, Some(&toolchain), &out_dir, &options)
+                by_build::emit_lowered(lowered, &source, Some(&toolchain), &module_out, &options)
             } else {
-                by_build::build_lowered(lowered, &source, &toolchain, &out_dir, &options).inspect(
-                    |built| {
+                by_build::build_lowered(lowered, &source, &toolchain, &module_out, &options)
+                    .inspect(|built| {
                         if let Some(extension) = &built.artifact.extension {
                             eprintln!("{} -> {}", path.display(), extension.display());
                         }
-                    },
-                )
+                    })
             }
             .with_context(|| format!("could not compile {}", path.display()))
             {
@@ -1954,9 +1991,13 @@ pub(crate) fn cmd_compile(
         if let Err(error) = stage_by_typed_markers(&db, &mut staging, &roots, &root) {
             break 'compiling Err(error);
         }
+        let search_path = match stage_tree_start(&db, &mut staging, &root) {
+            Ok(search_path) => search_path,
+            Err(error) => break 'compiling Err(error),
+        };
         let own = OwnCode {
-            launcher: None,
-            files: layout.files().collect(),
+            launcher: launcher_of(layout_of_tree),
+            files: layout.files().chain(launcher_of(layout_of_tree)).collect(),
         };
         if let Err(error) = write_sourcemap_module(&mut staging, &entries, &own) {
             break 'compiling Err(error);
@@ -1970,7 +2011,8 @@ pub(crate) fn cmd_compile(
         let holds_extensions = !emit_c_only && compiled > 0;
         if let Err(error) = stage_build_record(
             &mut staging,
-            &BuildRecord::new(&root, &roots, holds_extensions, &layout, &tree_config)?,
+            &BuildRecord::new(&root, &roots, holds_extensions, &layout, &tree_config)?
+                .with_search_path(search_path),
         ) {
             break 'compiling Err(error);
         }

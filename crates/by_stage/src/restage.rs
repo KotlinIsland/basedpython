@@ -49,7 +49,7 @@ use crate::sourcemap::{
     BY_SOURCEMAP_FILENAME, RewriteRefusal, TracebackEntry, content_digest, describe_module,
     rewrite_sourcemap_entry, sourcemap_build, sourcemap_key_for,
 };
-use crate::staging::{transpiled_destination, transpiled_module_path};
+use crate::staging::{laid_out_transpile, transpiled_module_path};
 use crate::verbatim::verbatim_destination;
 
 /// What one file's slot in the tree should now contain.
@@ -360,8 +360,12 @@ fn restage_transpiled(
 
     // the path the *db* holds, not the caller's spelling of it, so the destination
     // is computed against roots recorded in the same form
-    let relative =
-        transpiled_destination(&tree.record.module_roots, &tree.record.project_root, source);
+    let relative = laid_out_transpile(
+        tree.record.layout,
+        &tree.record.module_roots,
+        &tree.record.project_root,
+        source,
+    );
 
     let Some(key) = sourcemap_key_for(map, &relative) else {
         return Ok(Err(refuse_file(
@@ -531,6 +535,7 @@ pub(crate) fn transpile_for_running(
 fn restage_verbatim(tree: &Tree<'_>, file: &Path) -> anyhow::Result<Result<Restaged, Refusal>> {
     let Some(relative) = verbatim_destination(
         tree.db,
+        tree.record.layout,
         &tree.record.project_root,
         &tree.record.module_roots,
         tree.directory,

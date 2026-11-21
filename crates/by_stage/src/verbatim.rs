@@ -22,7 +22,7 @@ use ty_project::build_output::leaves_out;
 use ty_project::{Db, ProjectDatabase};
 use walkdir::WalkDir;
 
-use crate::staging::{Staging, relative_destination};
+use crate::staging::{Staging, TreeLayout, laid_out_destination};
 
 /// One file carried into the output unchanged.
 struct Verbatim {
@@ -38,6 +38,7 @@ struct Verbatim {
 /// the project is not an input to itself.
 fn verbatim_files(
     db: &ProjectDatabase,
+    layout: TreeLayout,
     root: &Path,
     roots: &[PathBuf],
     out: &Path,
@@ -88,7 +89,7 @@ fn verbatim_files(
             continue;
         }
         found.push(Verbatim {
-            relative: relative_destination(roots, root, path),
+            relative: laid_out_destination(layout, roots, root, path),
             source: path.to_path_buf(),
         });
     }
@@ -103,7 +104,7 @@ pub fn stage_verbatim(
     staging: &mut Staging,
 ) -> anyhow::Result<()> {
     let out = staging.out().to_path_buf();
-    for file in verbatim_files(db, root, roots, &out) {
+    for file in verbatim_files(db, staging.layout(), root, roots, &out) {
         staging.copy(&file.relative, &file.source)?;
     }
     Ok(())
@@ -117,13 +118,14 @@ pub fn stage_verbatim(
 /// refusal: a path the build never wrote is not a slot in the tree.
 pub(crate) fn verbatim_destination(
     db: &ProjectDatabase,
+    layout: TreeLayout,
     root: &Path,
     roots: &[PathBuf],
     out: &Path,
     path: &Path,
 ) -> Option<PathBuf> {
     let wanted = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    verbatim_files(db, root, roots, out)
+    verbatim_files(db, layout, root, roots, out)
         .into_iter()
         .find(|file| {
             file.source == wanted

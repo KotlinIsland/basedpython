@@ -62,6 +62,7 @@
 
 pub mod emit;
 pub mod interpreter;
+pub mod launch;
 pub mod layout;
 pub mod packages;
 pub mod project;

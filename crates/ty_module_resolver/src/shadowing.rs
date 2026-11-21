@@ -1373,6 +1373,51 @@ fn walk_of<'db, 'a>(
     (walk, providers, path)
 }
 
+/// the directories of the project a program of a mirror is given on `PYTHONPATH` by `by run` and
+/// by the launcher a build writes, as [`PythonSearch::Mirror`] says python searches them
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MirrorSearchPath {
+    /// the extra paths of the project's configuration inside the project, which the checker reads
+    /// first: ahead of the program's own `PYTHONPATH`
+    pub extra: Vec<SystemPathBuf>,
+    /// the first-party roots, which the checker reads after `PYTHONPATH`: behind the program's own
+    /// entries
+    pub roots: Vec<SystemPathBuf>,
+}
+
+/// the [`MirrorSearchPath`] of the project rooted at `project_root`, each kind in the order the
+/// checker reads it: of the search paths inside the project the configuration gives, those the
+/// checker reads ahead of the standard library, whatever `PYTHONPATH` repeats of them, which the
+/// program is given by whatever starts it. an editable install is none of them: its `.pth` puts it
+/// among the installed packages, where the checker reads it too
+pub fn mirror_search_path(
+    db: &dyn Db,
+    resolver_environment: ResolverEnvironment<'_>,
+    project_root: &SystemPath,
+) -> MirrorSearchPath {
+    let mut found = MirrorSearchPath::default();
+    for search_path in resolver_environment.search_paths(db).configured() {
+        let Some(system) = search_path.as_system_path() else {
+            continue;
+        };
+        if !system.starts_with(project_root)
+            || found
+                .extra
+                .iter()
+                .chain(&found.roots)
+                .any(|known| known.as_path() == system)
+        {
+            continue;
+        }
+        if search_path.is_extra() {
+            found.extra.push(system.to_path_buf());
+        } else if search_path.is_first_party() {
+            found.roots.push(system.to_path_buf());
+        }
+    }
+    found
+}
+
 /// the directories python searches for a top-level name, in order, for the project laid out as
 /// `search` says: `PYTHONPATH` being `python_path`
 fn python_search_path(
@@ -1382,53 +1427,53 @@ fn python_search_path(
     search: PythonSearch<'_>,
     python_path: &[SystemPathBuf],
 ) -> Vec<PythonDirectory> {
-    let in_tree = |path: &SystemPath| -> Option<PythonDirectory> {
-        let relative = path.strip_prefix(project_root?).ok()?;
-        Some(PythonDirectory::Tree(
-            relative
-                .components()
-                .map(|component| component.as_str().to_owned())
-                .collect(),
-        ))
-    };
     let mut path = Vec::new();
-    match search {
-        PythonSearch::Merged => {
-            path.push(PythonDirectory::Tree(Vec::new()));
-            path.extend(python_path.iter().cloned().map(PythonDirectory::System));
-        }
-        PythonSearch::Mirror { head } => {
-            // python puts the head first, then `PYTHONPATH`, which holds the extra paths the
-            // checker reads first and then the first-party roots: `by run` and the launcher a build
-            // writes give it the extra paths of the project's configuration, the user's own
-            // entries and the module roots, in the checker's order
-            if let Some(head) = head {
-                path.extend(
-                    in_tree(head).or_else(|| Some(PythonDirectory::System(head.to_path_buf()))),
-                );
-            }
-            for search_path in search_paths(db, resolver_environment, ModuleResolveMode::Typing) {
-                let Some(system) = search_path.as_system_path() else {
-                    continue;
-                };
-                if !(search_path.is_extra()
-                    || search_path.is_first_party()
-                    || search_path.is_editable())
-                {
-                    continue;
+    match (search, project_root) {
+        (PythonSearch::Mirror { head }, Some(project_root)) => {
+            let in_tree = |path: &SystemPath| -> PythonDirectory {
+                match path.strip_prefix(project_root) {
+                    Ok(relative) => PythonDirectory::Tree(
+                        relative
+                            .components()
+                            .map(|component| component.as_str().to_owned())
+                            .collect(),
+                    ),
+                    Err(_) => PythonDirectory::System(path.to_path_buf()),
                 }
-                let directory = if python_path.iter().any(|entry| entry.as_path() == system) {
-                    PythonDirectory::System(system.to_path_buf())
-                } else if let Some(directory) = in_tree(system) {
-                    directory
-                } else {
-                    // a search path outside the project, which nothing lays out
-                    continue;
-                };
+            };
+            let mirror = mirror_search_path(db, resolver_environment, project_root);
+            // an entry of the program's own `PYTHONPATH` that is one of the project's search paths
+            // is that directory of the mirror, whose `.by` modules python imports there too
+            let is_search_path = |entry: &SystemPath| {
+                mirror
+                    .extra
+                    .iter()
+                    .chain(&mirror.roots)
+                    .any(|known| known.as_path() == entry)
+            };
+            // python puts the head first, then `PYTHONPATH`: the extra paths of the project's
+            // configuration, the program's own entries, then the module roots
+            let directories = head
+                .map(in_tree)
+                .into_iter()
+                .chain(mirror.extra.iter().map(|path| in_tree(path)))
+                .chain(python_path.iter().map(|entry| {
+                    if is_search_path(entry) {
+                        in_tree(entry)
+                    } else {
+                        PythonDirectory::System(entry.clone())
+                    }
+                }))
+                .chain(mirror.roots.iter().map(|path| in_tree(path)));
+            for directory in directories {
                 if !path.contains(&directory) {
                     path.push(directory);
                 }
             }
+        }
+        _ => {
+            path.push(PythonDirectory::Tree(Vec::new()));
+            path.extend(python_path.iter().cloned().map(PythonDirectory::System));
         }
     }
     path.push(PythonDirectory::Rest);
@@ -1574,6 +1619,13 @@ impl Import {
         }
     }
 }
+
+/// how python searches a mirror of the project, as a clause
+pub const MIRROR_IMPORT_RULE: &str = "python searches the directory at the head of `sys.path`, \
+    the project root for a module run, ahead of the project's search paths, which `by run` and the \
+    build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory \
+    it imports a package before a module of one name and a module before a namespace package, and \
+    never reads a stub";
 
 /// how python searches the tree, as a clause
 pub const IMPORT_RULE: &str = "the build lays the project's module roots out in one directory, \

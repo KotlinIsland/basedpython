@@ -283,6 +283,11 @@ pub(crate) enum Command {
         /// `package <name>` for every top-level package that came out.
         #[arg(long)]
         print_manifest: bool,
+        /// How the tree lays the project out: `wheel` lays every module root out in one
+        /// directory, as a wheel installs the project's packages, and `mirror` keeps every file
+        /// at its path in the project.
+        #[arg(long, value_name = "LAYOUT", hide = true)]
+        layout: Option<BuildLayout>,
         /// The format to print the build's diagnostics in, as `by check` takes it.
         ///
         /// They go to stderr whatever the format, among the lines saying what
@@ -957,6 +962,15 @@ impl clap::Args for RulesArg {
 }
 
 /// The defaults that `rules` and `analysis` start from.
+/// how `by build` lays the project out in its tree
+#[derive(Copy, Clone, Hash, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
+pub(crate) enum BuildLayout {
+    /// every module root in one directory, as a wheel installs the project's packages
+    Wheel,
+    /// every file at its path in the project
+    Mirror,
+}
+
 #[derive(Copy, Clone, Hash, Debug, PartialEq, Eq, PartialOrd, Ord, Default, clap::ValueEnum)]
 pub enum TypeCheckingPreset {
     /// Enable every diagnostic, and every analysis option that buys soundness (default).

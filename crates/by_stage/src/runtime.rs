@@ -41,6 +41,7 @@ use std::path::{Component, Path, PathBuf};
 use ty_project::ProjectDatabase;
 
 use crate::packages::is_package;
+use crate::staging::TreeLayout;
 
 /// the copies a build writes
 ///
@@ -49,11 +50,14 @@ use crate::packages::is_package;
 /// wrote, and an edit that newly reaches for a helper has to find the copy there
 #[derive(Debug, Default)]
 pub struct RuntimeLayout {
-    /// each package holding a copy, the tree's root as the empty name
-    packages: BTreeSet<String>,
+    /// the directory of the tree of each package holding a copy, the tree's root as the empty path
+    packages: BTreeSet<PathBuf>,
     /// whether every module imports the copy at the tree's root, as in a tree nothing ships,
     /// rather than its package's, or having the definitions pasted in
     root_copy: bool,
+    /// the project root of a tree laid out as a mirror of it, where a package's directory is its
+    /// path below the project root rather than its name
+    mirror_of: Option<PathBuf>,
 }
 
 impl RuntimeLayout {
@@ -63,11 +67,28 @@ impl RuntimeLayout {
         Self::default()
     }
 
+    /// [`Self::shipped`], of a tree of the project rooted at `root` laid out as `layout` says
+    pub fn shipped_in(layout: TreeLayout, root: &Path) -> Self {
+        Self {
+            mirror_of: (layout == TreeLayout::Mirror).then(|| root.to_path_buf()),
+            ..Self::default()
+        }
+    }
+
     /// the layout of what nothing ships, a program `by run` runs: one copy, beside the runner
     pub fn unshipped() -> Self {
         Self {
-            packages: BTreeSet::new(),
             root_copy: true,
+            ..Self::default()
+        }
+    }
+
+    /// how the tree this is the runtime layout of lays the project out
+    pub(crate) fn tree_layout(&self) -> TreeLayout {
+        if self.mirror_of.is_some() {
+            TreeLayout::Mirror
+        } else {
+            TreeLayout::Wheel
         }
     }
 
@@ -85,34 +106,48 @@ impl RuntimeLayout {
         db: &ProjectDatabase,
     ) -> Option<RuntimePackage> {
         if self.root_copy {
-            return Some(RuntimePackage(String::new()));
+            return Some(RuntimePackage {
+                name: String::new(),
+                directory: PathBuf::new(),
+            });
         }
-        RuntimePackage::of(relative, source, db)
+        RuntimePackage::of(relative, source, db, self.mirror_of.as_deref())
     }
 
     /// record that a module importing `package`'s copy was transpiled, whether or
     /// not the transpile succeeded
     pub(crate) fn record(&mut self, package: &RuntimePackage) {
-        self.packages.insert(package.0.clone());
+        self.packages.insert(package.directory.clone());
     }
 
-    /// where each copy goes within the module tree
+    /// where each copy goes within the tree
     pub fn files(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.packages
             .iter()
-            .map(|package| Path::new(package).join(by_transforms::runtime::FILE_NAME))
+            .map(|package| package.join(by_transforms::runtime::FILE_NAME))
     }
 }
 
 /// the package whose copy of the runtime a module imports
 #[derive(Debug)]
-pub(crate) struct RuntimePackage(String);
+pub(crate) struct RuntimePackage {
+    /// the name it is imported by, empty for the tree's root
+    name: String,
+    /// its directory of the tree
+    directory: PathBuf,
+}
 
 impl RuntimePackage {
     /// the package `source`, landing at `relative` in the module tree, imports the
     /// runtime from — or `None` for a module in no package, which gets the
-    /// definitions pasted in
-    fn of(relative: &Path, source: &Path, db: &ProjectDatabase) -> Option<Self> {
+    /// definitions pasted in. in a tree laid out as a mirror of the project rooted at `mirror_of`,
+    /// its directory is its path below the project root
+    fn of(
+        relative: &Path,
+        source: &Path,
+        db: &ProjectDatabase,
+        mirror_of: Option<&Path>,
+    ) -> Option<Self> {
         let mut components = relative.components();
         let first = components.next()?;
         // a `relative` of one component is the module's own file name: it sits at
@@ -122,23 +157,31 @@ impl RuntimePackage {
             return None;
         };
         let package = package.to_str()?;
-        if !is_package(db, &module_tree_base(relative, source).join(package)) {
+        let project_directory = module_tree_base(relative, source).join(package);
+        if !is_package(db, &project_directory) {
             return None;
         }
-        Some(Self(package.to_owned()))
+        let directory = match mirror_of {
+            Some(root) => project_directory.strip_prefix(root).ok()?.to_path_buf(),
+            None => PathBuf::from(package),
+        };
+        Some(Self {
+            name: package.to_owned(),
+            directory,
+        })
     }
 
-    /// where the copy is within the module tree
+    /// where the copy is within the tree
     pub(crate) fn file(&self) -> PathBuf {
-        Path::new(&self.0).join(by_transforms::runtime::FILE_NAME)
+        self.directory.join(by_transforms::runtime::FILE_NAME)
     }
 
     /// the module the copy is imported as
     pub(crate) fn module(&self) -> String {
-        if self.0.is_empty() {
+        if self.name.is_empty() {
             by_transforms::runtime::MODULE_NAME.to_owned()
         } else {
-            format!("{}.{}", self.0, by_transforms::runtime::MODULE_NAME)
+            format!("{}.{}", self.name, by_transforms::runtime::MODULE_NAME)
         }
     }
 }

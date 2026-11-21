@@ -33,7 +33,7 @@ use by_transforms::config::FloatLiteralLowering;
 use by_transforms::config::{Config, PythonVersion};
 
 use crate::runtime::RuntimeLayout;
-use crate::staging::Staging;
+use crate::staging::{Staging, TreeLayout};
 
 /// The name of the record, at the root of the output tree.
 pub(crate) const BY_BUILD_FILENAME: &str = "_by_build.json";
@@ -178,7 +178,27 @@ pub struct BuildRecord {
     /// build did. defaulted, because a tree written before root copies existed pasted them in
     #[serde(default)]
     pub(crate) runtime_at_root: bool,
+    /// how the tree lays the project out, which decides where every file of it is. defaulted,
+    /// because a tree written before mirrors existed was laid out by module
+    #[serde(default)]
+    pub(crate) layout: TreeLayout,
+    /// the directories of the tree the program is given on `sys.path`, relative to it, `/` between
+    /// their names, `.` the top
+    #[serde(default)]
+    pub(crate) search_path: SearchPathRecord,
     pub(crate) config: ConfigRecord,
+}
+
+/// the directories of a tree a program run from it is given on `sys.path`, each kind in the order
+/// the checker reads it, relative to the tree
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchPathRecord {
+    /// the extra paths of the project's configuration, which go ahead of the program's own
+    /// `PYTHONPATH`
+    pub extra: Vec<String>,
+    /// the module roots, which go behind it
+    pub roots: Vec<String>,
 }
 
 impl BuildRecord {
@@ -201,6 +221,11 @@ impl BuildRecord {
             module_roots: module_roots.to_vec(),
             compiled,
             runtime_at_root: runtime.is_unshipped(),
+            layout: runtime.tree_layout(),
+            search_path: SearchPathRecord {
+                extra: Vec::new(),
+                roots: vec![".".to_owned()],
+            },
             config: ConfigRecord {
                 min_version: config.min_version.to_string(),
                 soundness: spell_soundness(config.soundness),
@@ -210,6 +235,15 @@ impl BuildRecord {
                 stamps: config.stamps.clone(),
             },
         })
+    }
+
+    /// the record, with the directories of the tree the program is given on `sys.path`
+    #[must_use]
+    pub fn with_search_path(self, search_path: SearchPathRecord) -> Self {
+        Self {
+            search_path,
+            ..self
+        }
     }
 
     /// The record as it is written into the tree: pretty-printed, newline
@@ -251,7 +285,7 @@ impl BuildRecord {
         if self.runtime_at_root {
             RuntimeLayout::unshipped()
         } else {
-            RuntimeLayout::shipped()
+            RuntimeLayout::shipped_in(self.layout, &self.project_root)
         }
     }
 
@@ -626,6 +660,8 @@ mod tests {
             module_roots: Vec::new(),
             compiled: false,
             runtime_at_root: false,
+            layout: crate::staging::TreeLayout::Wheel,
+            search_path: super::SearchPathRecord::default(),
             config: ConfigRecord {
                 min_version: "three point twelve".to_owned(),
                 soundness: "none".to_owned(),

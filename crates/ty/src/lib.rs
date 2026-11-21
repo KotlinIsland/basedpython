@@ -225,6 +225,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             wheels,
             out,
             print_manifest,
+            layout,
             output_format,
             lowering,
         } => {
@@ -236,6 +237,10 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
                     &lowering,
                     out.as_deref(),
                     print_manifest,
+                    layout.map(|layout| match layout {
+                        args::BuildLayout::Wheel => by_stage::staging::TreeLayout::Wheel,
+                        args::BuildLayout::Mirror => by_stage::staging::TreeLayout::Mirror,
+                    }),
                     output_format.map(Into::into).unwrap_or_default(),
                 )
             }

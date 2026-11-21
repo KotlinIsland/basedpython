@@ -512,7 +512,7 @@ pub(crate) fn rewrite_sourcemap_entry(
 }
 
 /// Render a string as a python string literal (double-quoted, minimal escaping).
-fn py_str_literal(s: &str) -> String {
+pub(crate) fn py_str_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {

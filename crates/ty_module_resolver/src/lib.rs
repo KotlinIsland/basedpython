@@ -29,9 +29,9 @@ pub use list::{all_modules, list_modules, modules_where};
 pub use module_glob::{ModuleGlobError, ModuleGlobSet, ModuleGlobSetBuilder, ModuleNameMatch};
 pub use resolve::{ModuleResolveMode, SearchPathIterator, search_paths};
 pub use shadowing::{
-    BuildInput, IMPORT_RULE, Import, LaidOutTree, Origin, PredictedTree, PythonSearch, Resolution,
-    ShadowedModule, Tree, TreeEntry, imported_names, left_out_by_the_build, placement_roots,
-    shadowed_imports, shadowed_modules,
+    BuildInput, IMPORT_RULE, Import, LaidOutTree, MIRROR_IMPORT_RULE, MirrorSearchPath, Origin,
+    PredictedTree, PythonSearch, Resolution, ShadowedModule, Tree, TreeEntry, imported_names,
+    left_out_by_the_build, mirror_search_path, placement_roots, shadowed_imports, shadowed_modules,
 };
 
 mod by_typed;

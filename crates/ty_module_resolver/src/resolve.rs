@@ -759,6 +759,10 @@ pub struct SearchPaths {
 
     /// the directories of `PYTHONPATH`, which are also among the extra search paths
     python_path: Box<[SystemPathBuf]>,
+
+    /// the extra search paths and then the first-party roots of the configuration, whatever
+    /// `PYTHONPATH` repeats of them, which it would otherwise take the place of
+    configured: Box<[SearchPath]>,
 }
 
 impl fmt::Debug for SearchPaths {
@@ -774,6 +778,7 @@ impl fmt::Debug for SearchPaths {
             package_roots,
             namespace_packages,
             python_path,
+            configured: _,
         } = self;
 
         f.debug_struct("SearchPaths")
@@ -819,6 +824,7 @@ impl SearchPaths {
         } = settings;
 
         let mut static_paths = vec![];
+        let mut configured = vec![];
 
         for path in extra_paths {
             let path = canonicalize(path, system);
@@ -830,6 +836,7 @@ impl SearchPaths {
                     tracing::debug!("Skipping invalid extra search-path: {err}");
                 },
             )?;
+            configured.extend(path.clone());
             static_paths.extend(path);
         }
 
@@ -859,6 +866,7 @@ impl SearchPaths {
                     tracing::debug!("Skipping invalid first-party search-path: {err}");
                 },
             )?;
+            configured.extend(path.clone());
             static_paths.extend(path);
         }
 
@@ -978,6 +986,7 @@ impl SearchPaths {
             package_roots: package_roots.clone().into_boxed_slice(),
             namespace_packages: namespace_packages.clone().into_boxed_slice(),
             python_path: python_path_directories.into_boxed_slice(),
+            configured: configured.into_boxed_slice(),
         })
     }
 
@@ -994,6 +1003,7 @@ impl SearchPaths {
             package_roots: Box::default(),
             namespace_packages: Box::default(),
             python_path: Box::default(),
+            configured: Box::default(),
         }
     }
 
@@ -1077,6 +1087,12 @@ impl SearchPaths {
 
     /// Returns the directories of `PYTHONPATH`, which python searches after the directory of the
     /// program and before the standard library.
+    /// the extra search paths and then the first-party roots of the configuration, whatever
+    /// `PYTHONPATH` repeats of them
+    pub(crate) fn configured(&self) -> &[SearchPath] {
+        &self.configured
+    }
+
     pub(crate) fn python_path(&self) -> &[SystemPathBuf] {
         &self.python_path
     }

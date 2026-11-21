@@ -250,7 +250,16 @@ def _stage(staging: Path, python_version: str | None = None) -> Staged:
     guess wrong, since a directory in the output is not necessarily something the
     project ships.
     """
-    arguments = ["build", "--out", str(staging), "--print-manifest"]
+    # a wheel installs every module root's packages into one directory, and the tree it is
+    # packaged from is laid out the same way
+    arguments = [
+        "build",
+        "--out",
+        str(staging),
+        "--print-manifest",
+        "--layout",
+        "wheel",
+    ]
     if python_version:
         arguments += ["--min-version", python_version]
 
