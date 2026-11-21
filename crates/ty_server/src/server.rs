@@ -8,10 +8,10 @@ use crate::session::{ClientName, InitializationOptions, Session, warn_about_unkn
 use anyhow::Context;
 use lsp_server::{Connection, ErrorCode, Message, Response};
 use lsp_types::{
-    ClientCapabilities, InitializeParams, MessageType, Uri, WorkspaceFolders,
+    ClientCapabilities, InitializeParams, MessageType, WorkspaceFolders,
     WorkspaceFoldersInitializeParams,
 };
-use ruff_db::system::{System, SystemPathBuf};
+use ruff_db::system::{System, SystemPath, SystemPathBuf};
 use std::num::NonZeroUsize;
 use std::panic::{PanicHookInfo, RefUnwindSafe};
 use std::sync::Arc;
@@ -134,46 +134,38 @@ impl Server {
         // Get workspace URLs without settings - settings will come from workspace/configuration
         let workspace_urls = workspace_folders
             .and_then(|folders| {
-                if let WorkspaceFolders::WorkspaceFolderList(folders) = folders
-                    && !folders.is_empty()
-                {
+                if let WorkspaceFolders::WorkspaceFolderList(folders) = folders {
                     Some(folders)
                 } else {
                     None
                 }
             })
-            .map(|folders| {
-                folders
-                    .into_iter()
-                    .map(|folder| folder.uri)
-                    .collect::<Vec<_>>()
-            })
-            .or_else(|| {
-                let current_dir = native_system
-                    .current_directory()
-                    .as_std_path()
-                    .to_path_buf();
-                tracing::warn!(
-                    "No workspace(s) were provided during initialization. \
-                    Using the current working directory from the fallback system as a \
-                    default workspace: {}",
-                    current_dir.display()
-                );
-                let uri = Uri::from_file_path(current_dir).ok()?;
-                Some(vec![uri])
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Failed to get the current working directory while creating a \
-                    default workspace."
-                )
-            })?;
+            .unwrap_or_default()
+            .into_iter()
+            .map(|folder| folder.uri)
+            .collect::<Vec<_>>();
+
+        let session = Session::new(
+            resolved_client_capabilities,
+            position_encoding,
+            workspace_urls,
+            initialization_options,
+            native_system,
+            ClientName::from(client_info),
+            in_test,
+            watch_file_system,
+            by,
+        )?;
 
         let project_server_listener = project_server_directory.and_then(|directory| {
             ProjectServerListener::spawn(
                 main_loop_sender.clone(),
                 &directory,
-                workspace_roots(&workspace_urls),
+                session
+                    .workspaces()
+                    .roots()
+                    .map(SystemPath::to_path_buf)
+                    .collect(),
                 version,
             )
             // not being reachable from a command line is not a reason to fail to start: it
@@ -191,17 +183,7 @@ impl Server {
             main_loop_receiver,
             main_loop_sender,
             _project_server_listener: project_server_listener,
-            session: Session::new(
-                resolved_client_capabilities,
-                position_encoding,
-                workspace_urls,
-                initialization_options,
-                native_system,
-                ClientName::from(client_info),
-                in_test,
-                watch_file_system,
-                by,
-            )?,
+            session,
         })
     }
 
@@ -229,17 +211,6 @@ impl Server {
             })
             .unwrap_or_default()
     }
-}
-
-/// The workspace URIs as paths, dropping any that does not name one.
-///
-/// Only for the discovery record, which is a filter on which servers a command line bothers
-/// to ask. A URI that is not a file path names nothing a command line could be running in.
-fn workspace_roots(workspace_urls: &[Uri]) -> Vec<SystemPathBuf> {
-    workspace_urls
-        .iter()
-        .filter_map(|uri| SystemPathBuf::from_path_buf(uri.to_file_path().ok()?).ok())
-        .collect()
 }
 
 type PanicHook = Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send>;

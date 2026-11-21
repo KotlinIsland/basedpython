@@ -18,7 +18,7 @@ impl Request for EntryPoint {
     const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
 }
 
-enum TestItems {}
+pub(crate) enum TestItems {}
 
 impl Request for TestItems {
     type Params = Value;

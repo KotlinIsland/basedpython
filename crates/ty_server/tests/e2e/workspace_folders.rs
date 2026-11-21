@@ -1,18 +1,23 @@
+use std::fmt::Write as _;
+
 use anyhow::{Context, Result};
 use insta::assert_snapshot;
 use lsp_types::{
-    Contents, DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticRequest,
+    Contents, DidCloseTextDocumentNotification, DidCloseTextDocumentParams,
+    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticRequest,
     PartialResultParams, Position, RegistrationRequest, TextDocumentContentChangeEvent,
     TextDocumentIdentifier, UnregistrationRequest, Uri, WorkDoneProgressParams,
     WorkspaceDiagnosticReport,
 };
 use ruff_db::system::{SystemPath, SystemVirtualPath};
 use ruff_python_trivia::textwrap::dedent;
+use serde_json::{Value, json};
 use ty_server::{ClientOptions, DiagnosticMode, GlobalOptions, WorkspaceOptions};
 
 use crate::diagnostic_snapshots::{
     condensed_document_diagnostic_snapshot, condensed_workspace_diagnostic_snapshot,
 };
+use crate::program_model::TestItems;
 use crate::{
     TestServer, TestServerBuilder,
     pull_diagnostics::{
@@ -476,8 +481,8 @@ fn add_existing_workspace_folder_is_no_op() -> Result<()> {
     Ok(())
 }
 
-/// Tests that if we add a workspace folder that has already been
-/// added, then it's a no-op and things still work.
+/// Tests that removing the only workspace folder leaves the server's
+/// working directory, here an empty one, as its workspace.
 #[test]
 fn remove_only_workspace() -> Result<()> {
     let root1 = SystemPath::new("root1");
@@ -485,12 +490,14 @@ fn remove_only_workspace() -> Result<()> {
         .with_initialization_options(
             &ClientOptions::default().with_diagnostic_mode(DiagnosticMode::Workspace),
         )
+        .with_current_directory(SystemPath::new("editor"))?
         .with_file(root1.join("main.py"), "does_not_exist()")?
         .with_workspace(root1, None)?
         .build()
         .wait_until_workspaces_are_initialized();
 
     server.change_workspace_folders([], [root1]);
+    server = server.wait_until_workspaces_are_initialized();
 
     let workspace_diagnostics = get_expected_empty_workspace_diagnostics_and_shutdown(server);
     assert_snapshot!(
@@ -1025,6 +1032,85 @@ fn global_settings_change() -> Result<()> {
     Ok(())
 }
 
+/// a server the editor started before it had a folder to give, in `editor/`: the working directory
+/// is its workspace until the client names one
+fn start_without_workspace_folders(files: &[(&str, &str)]) -> Result<TestServer> {
+    let mut builder = TestServerBuilder::new()?
+        .with_initialization_options(
+            &ClientOptions::default().with_diagnostic_mode(DiagnosticMode::Workspace),
+        )
+        .with_current_directory(SystemPath::new("editor"))?;
+    for (path, content) in files {
+        builder = builder.with_file(path, content)?;
+    }
+    Ok(builder.build().wait_until_workspaces_are_initialized())
+}
+
+/// the files the editor's directory and two projects hold: a test in each, an undefined name in
+/// the editor's directory and the first project, and in the first project a configuration that
+/// makes an undefined name a warning
+const EDITOR_AND_PROJECTS: &[(&str, &str)] = &[
+    (
+        "editor/test_editor.py",
+        "def test_editor():\n    pass\n\nmissing\n",
+    ),
+    (
+        "project/test_project.py",
+        "def test_project():\n    pass\n\nmissing\n",
+    ),
+    (
+        "project/ty.toml",
+        "[rules]\nunresolved-reference = 'warn'\n",
+    ),
+    ("other/test_other.py", "def test_other():\n    pass\n"),
+];
+
+/// what the server answers about the whole workspace, and about files that are no project's own:
+/// the tests every project holds, the tests of one file, every project's diagnostics, and the
+/// diagnostics of an unsaved document, which belongs to no project's directory and is checked in
+/// the server's first project
+fn workspace_answers(server: &mut TestServer) -> Result<String> {
+    let root = server
+        .file_uri("")
+        .as_str()
+        .trim_end_matches('/')
+        .to_owned();
+    let relative = |uri: &str| uri.replace(&root, "<root>");
+
+    let all = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer for every project");
+    let mut out = String::from("tests:\n");
+    for file in all["files"].as_array().into_iter().flatten() {
+        let ids: Vec<&str> = file["tests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|test| test["id"].as_str())
+            .collect();
+        let uri = relative(file["uri"].as_str().unwrap_or_default());
+        writeln!(out, "\t{uri} {ids:?}")?;
+    }
+
+    let one = server.send_request_await::<TestItems>(
+        json!({ "uri": server.file_uri("project/test_project.py") }),
+    );
+    let one = one.map_or(Value::Null, |one| one["files"][0]["tests"][0]["id"].clone());
+    writeln!(out, "tests of test_project.py: {one}")?;
+
+    let diagnostics =
+        condensed_workspace_diagnostic_snapshot(server.workspace_diagnostic_request(None, None));
+    writeln!(out, "diagnostics:\n{}", relative(&diagnostics))?;
+
+    let untitled = Uri::parse("untitled:Untitled-1")?;
+    server.open_virtual_text_document(SystemVirtualPath::new(untitled.as_str()), "missing\n", 1)?;
+    write!(out, "untitled: {}", untitled_diagnostics(server, &untitled))?;
+    server.send_notification::<DidCloseTextDocumentNotification>(DidCloseTextDocumentParams {
+        text_document: TextDocumentIdentifier { uri: untitled },
+    });
+    Ok(out)
+}
+
 /// the diagnostics of the unsaved document `uri`
 fn untitled_diagnostics(server: &mut TestServer, uri: &Uri) -> String {
     condensed_document_diagnostic_snapshot(server.send_request_await::<DocumentDiagnosticRequest>(
@@ -1036,6 +1122,171 @@ fn untitled_diagnostics(server: &mut TestServer, uri: &Uri) -> String {
             partial_result_params: PartialResultParams::default(),
         },
     ))
+}
+
+/// a folder the client adds after starting the server without one is a project exactly as a
+/// folder given at initialization is, and the working directory the server stood in with stops
+/// being one: its tests and diagnostics are not the workspace's, and an unsaved document is
+/// checked in the folder's project rather than in it
+#[test]
+fn folder_added_after_starting_without_workspace_folders() -> Result<()> {
+    let project = SystemPath::new("project");
+    let mut server = start_without_workspace_folders(EDITOR_AND_PROJECTS)?;
+
+    server.add_workspace_folder(project, None)?;
+    server.change_workspace_folders([project], []);
+    server = server.wait_until_workspaces_are_initialized();
+    let late = workspace_answers(&mut server)?;
+
+    assert_snapshot!(late, @r#"
+    tests:
+    	<root>/project/test_project.py ["test_project"]
+    tests of test_project.py: "test_project"
+    diagnostics:
+    <root>/project/test_project.py
+    	3:0..3:7[WARNING]: Name `missing` used when not defined
+    untitled: 0:0..0:7[WARNING]: Name `missing` used when not defined
+    "#);
+
+    let mut fresh = TestServerBuilder::new()?
+        .with_initialization_options(
+            &ClientOptions::default().with_diagnostic_mode(DiagnosticMode::Workspace),
+        )
+        .with_current_directory(SystemPath::new("editor"))?
+        .with_files(EDITOR_AND_PROJECTS.iter().copied())?
+        .with_workspace(project, None)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    assert_eq!(late, workspace_answers(&mut fresh)?);
+
+    Ok(())
+}
+
+/// a working directory that holds the folder the client adds is not a second project over the
+/// same files: each test and each diagnostic is reported once
+#[test]
+fn folder_added_inside_the_working_directory() -> Result<()> {
+    let project = SystemPath::new("project");
+    let mut server = TestServerBuilder::new()?
+        .with_initialization_options(
+            &ClientOptions::default().with_diagnostic_mode(DiagnosticMode::Workspace),
+        )
+        .with_files(EDITOR_AND_PROJECTS.iter().copied())?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.add_workspace_folder(project, None)?;
+    server.change_workspace_folders([project], []);
+    server = server.wait_until_workspaces_are_initialized();
+
+    assert_snapshot!(workspace_answers(&mut server)?, @r#"
+    tests:
+    	<root>/project/test_project.py ["test_project"]
+    tests of test_project.py: "test_project"
+    diagnostics:
+    <root>/project/test_project.py
+    	3:0..3:7[WARNING]: Name `missing` used when not defined
+    untitled: 0:0..0:7[WARNING]: Name `missing` used when not defined
+    "#);
+
+    Ok(())
+}
+
+/// two folders added at once are two projects, and the working directory is neither
+#[test]
+fn two_folders_added_after_starting_without_workspace_folders() -> Result<()> {
+    let project = SystemPath::new("project");
+    let other = SystemPath::new("other");
+    let mut server = start_without_workspace_folders(EDITOR_AND_PROJECTS)?;
+
+    server.add_workspace_folder(project, None)?;
+    server.add_workspace_folder(other, None)?;
+    server.change_workspace_folders([project, other], []);
+    server = server.wait_until_workspaces_are_initialized();
+
+    assert_snapshot!(workspace_answers(&mut server)?, @r#"
+    tests:
+    	<root>/other/test_other.py ["test_other"]
+    	<root>/project/test_project.py ["test_project"]
+    tests of test_project.py: "test_project"
+    diagnostics:
+    <root>/project/test_project.py
+    	3:0..3:7[WARNING]: Name `missing` used when not defined
+    untitled: 0:0..0:7[ERROR]: Name `missing` used when not defined
+    "#);
+
+    Ok(())
+}
+
+/// once the client has removed every folder it named, it names none, as when it started the
+/// server without any: the working directory is the workspace again
+#[test]
+fn removing_the_last_folder_returns_to_the_working_directory() -> Result<()> {
+    let project = SystemPath::new("project");
+    let mut server = start_without_workspace_folders(EDITOR_AND_PROJECTS)?;
+
+    server.add_workspace_folder(project, None)?;
+    server.change_workspace_folders([project], []);
+    server = server.wait_until_workspaces_are_initialized();
+
+    server.change_workspace_folders([], [project]);
+    server = server.wait_until_workspaces_are_initialized();
+
+    assert_snapshot!(workspace_answers(&mut server)?, @r#"
+    tests:
+    	<root>/editor/test_editor.py ["test_editor"]
+    tests of test_project.py: null
+    diagnostics:
+    <root>/editor/test_editor.py
+    	3:0..3:7[ERROR]: Name `missing` used when not defined
+    untitled: 0:0..0:7[ERROR]: Name `missing` used when not defined
+    "#);
+
+    Ok(())
+}
+
+/// a folder the client adds that is the working directory the server already stands in is the
+/// same project, taken over by the client rather than made again
+#[test]
+fn folder_added_that_is_the_working_directory() -> Result<()> {
+    let project = SystemPath::new("project");
+    let mut server = TestServerBuilder::new()?
+        .with_initialization_options(
+            &ClientOptions::default().with_diagnostic_mode(DiagnosticMode::Workspace),
+        )
+        .with_current_directory(project)?
+        .with_files(EDITOR_AND_PROJECTS.iter().copied())?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.add_workspace_folder(project, None)?;
+    server.change_workspace_folders([project], []);
+
+    assert_snapshot!(workspace_answers(&mut server)?, @r#"
+    tests:
+    	<root>/project/test_project.py ["test_project"]
+    tests of test_project.py: "test_project"
+    diagnostics:
+    <root>/project/test_project.py
+    	3:0..3:7[WARNING]: Name `missing` used when not defined
+    untitled: 0:0..0:7[WARNING]: Name `missing` used when not defined
+    "#);
+
+    // the client named it, so removing it leaves the client naming none: the working directory
+    // is asked about again, as a workspace of the server's own
+    server.change_workspace_folders([], [project]);
+    server = server.wait_until_workspaces_are_initialized();
+    assert_snapshot!(workspace_answers(&mut server)?, @r#"
+    tests:
+    	<root>/project/test_project.py ["test_project"]
+    tests of test_project.py: "test_project"
+    diagnostics:
+    <root>/project/test_project.py
+    	3:0..3:7[WARNING]: Name `missing` used when not defined
+    untitled: 0:0..0:7[WARNING]: Name `missing` used when not defined
+    "#);
+
+    Ok(())
 }
 
 /// the diagnostics of an open file of the project, which a server checking open files only

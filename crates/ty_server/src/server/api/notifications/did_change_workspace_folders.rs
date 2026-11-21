@@ -34,12 +34,9 @@ impl SyncNotificationHandler for DidChangeWorkspaceFoldersHandler {
             to_remove = format_workspace_folders(&params.event.removed),
         );
 
-        let mut added_workspace_folder = false;
         for folder in params.event.added {
             match session.register_workspace_folder(folder.uri.clone()) {
-                Ok(true) => {
-                    added_workspace_folder = true;
-                }
+                Ok(true) => {}
                 Ok(false) => {
                     tracing::debug!(
                         "Workspace folder `{uri}` has already been added",
@@ -73,9 +70,9 @@ impl SyncNotificationHandler for DidChangeWorkspaceFoldersHandler {
                 );
             }
         }
-        if added_workspace_folder {
-            session.request_uninitialized_workspace_folder_configurations(client);
-        }
+        // an added folder needs its configuration, and so does the working directory when the
+        // last folder the client named was removed
+        session.request_uninitialized_workspace_folder_configurations(client);
         Ok(())
     }
 }

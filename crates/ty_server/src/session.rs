@@ -230,6 +230,15 @@ impl Session {
         let mut workspaces = Workspaces::default();
         // Register workspaces with default settings - they'll be initialized with real settings
         // when workspace/configuration response is received
+        if workspace_uris.is_empty() {
+            tracing::warn!(
+                "No workspace(s) were provided during initialization. \
+                Using the current working directory from the fallback system as a \
+                default workspace: {}",
+                native_system.current_directory()
+            );
+            workspaces.register_working_directory(working_directory_uri(&*native_system)?)?;
+        }
         for uri in workspace_uris {
             workspaces.register(uri)?;
         }
@@ -891,6 +900,7 @@ impl Session {
             }
             self.initialize_workspace_folder(client, &uri, options.workspace);
         }
+        self.discard_superseded_working_directory(client);
         self.synchronize_open_documents();
 
         if let Some(global_options) = global_options {
@@ -1293,6 +1303,10 @@ impl Session {
     /// This removes the workspace folder and its associated project database,
     /// and clears diagnostics for any documents that were in the workspace.
     ///
+    /// Removing the last folder the client named registers the working directory as the
+    /// workspace, which the caller then has to request the configuration of, as for an added
+    /// folder.
+    ///
     /// # Errors
     ///
     /// This returns an error if the workspace folder has already been removed
@@ -1314,7 +1328,34 @@ impl Session {
             self.workspaces.unregister(&workspace_path),
             "Workspace not found: {uri}",
         );
+        self.discard_workspace(client, &workspace_path);
+        self.synchronize_open_documents();
 
+        // a client that has removed every folder it named names none, as one that started the
+        // server without any: the working directory is the workspace again, and is configured
+        // like any workspace once the caller asks for the configurations it lacks
+        if self.workspaces.is_empty() {
+            self.workspaces
+                .register_working_directory(working_directory_uri(&*self.native_system)?)?;
+        }
+
+        Ok(())
+    }
+
+    /// removes the working directory's workspace once a workspace folder the client named has
+    /// been initialized: see [`Workspaces::working_directory`]
+    fn discard_superseded_working_directory(&mut self, client: &Client) {
+        if let Some(root) = self.workspaces.unregister_superseded_working_directory() {
+            tracing::info!(
+                "Removing the working directory `{root}` as a workspace, now that the client \
+                 has named a workspace folder"
+            );
+            self.discard_workspace(client, &root);
+        }
+    }
+
+    /// removes the project of an unregistered workspace, and clears the diagnostics of its files
+    fn discard_workspace(&mut self, client: &Client, workspace_path: &SystemPath) {
         // Note that it is somewhat unclear whether we actually need to
         // clear diagnostics here. It seems that, at least in the case
         // of VS Code, it will auto-clear any diagnostics not found in
@@ -1330,7 +1371,7 @@ impl Session {
         // See: https://github.com/astral-sh/ruff/pull/22953#discussion_r2745255350
 
         // Remove the associated project database.
-        if let Some(project_state) = self.projects.remove(&workspace_path) {
+        if let Some(project_state) = self.projects.remove(workspace_path) {
             // Clear diagnostics for any files that had pushed diagnostics in this project.
             for file_uri in project_state.untracked_files_with_pushed_diagnostics {
                 self.clear_diagnostics(client, &file_uri);
@@ -1343,7 +1384,7 @@ impl Session {
             .text_document_handles()
             .filter_map(|doc| {
                 if let AnySystemPath::System(ref path) = *doc.notebook_or_file_path()
-                    && path.starts_with(&workspace_path)
+                    && path.starts_with(workspace_path)
                 {
                     Some(doc)
                 } else {
@@ -1354,12 +1395,9 @@ impl Session {
         for doc in documents_to_clear {
             self.clear_diagnostics_if_needed(&doc, client);
         }
-        self.synchronize_open_documents();
 
         self.update_file_watcher(client);
         self.bump_revision();
-
-        Ok(())
     }
 
     pub(crate) fn clear_diagnostics_if_needed(
@@ -2190,13 +2228,24 @@ impl ClientName {
 #[derive(Debug, Default)]
 pub(crate) struct Workspaces {
     workspaces: BTreeMap<SystemPathBuf, Workspace>,
+
+    /// the root of the workspace the server made of its own working directory, registered while
+    /// the client names no workspace folder of its own
+    ///
+    /// a client that starts the server before it has a folder to give, as an intellij ide does for a
+    /// folder opened for the first time, sends none at initialization and adds the folder later.
+    /// the working directory only stands in for the folders the client has not named: once it
+    /// names one, the working directory is no workspace of the client's, and once it has removed
+    /// every folder it named it names none again, as when it started the server
+    working_directory: Option<SystemPathBuf>,
 }
 
 impl Workspaces {
-    /// Registers a new workspace with the given URI and default settings for the workspace.
+    /// Registers a workspace folder the client named, with default settings for the workspace.
     ///
     /// This returns `true` when this workspace is added and `false`
-    /// when it has already been added.
+    /// when it has already been added, which includes a folder that is the working directory
+    /// the server stood in with: that workspace is the client's from now on.
     ///
     /// It's the caller's responsibility to later call
     /// [`Session::request_uninitialized_workspace_folder_configurations`] with
@@ -2215,6 +2264,9 @@ impl Workspaces {
             .map_err(|_| anyhow!("Workspace URI is not valid UTF8"))?;
 
         if self.workspaces.contains_key(&system_path) {
+            if self.working_directory.as_ref() == Some(&system_path) {
+                self.working_directory = None;
+            }
             return Ok(false);
         }
 
@@ -2229,11 +2281,56 @@ impl Workspaces {
         Ok(true)
     }
 
-    /// Unregisters a workspace folder at the given path.
+    /// registers the server's working directory, `uri`, as the workspace while the client names
+    /// none: see [`Self::working_directory`]
+    fn register_working_directory(&mut self, uri: Uri) -> anyhow::Result<()> {
+        let path = uri
+            .to_file_path()
+            .map_err(|()| anyhow!("Working directory URI is not a directory: {uri:?}"))?;
+        let system_path = SystemPathBuf::from_path_buf(path)
+            .map_err(|_| anyhow!("Working directory URI is not valid UTF8"))?;
+        self.register(uri)?;
+        self.working_directory = Some(system_path);
+        Ok(())
+    }
+
+    /// unregisters the working directory's workspace once a workspace folder the client named
+    /// has been initialized, from when it is the client's folders that are the workspace, and
+    /// returns its root
     ///
-    /// Returns `true` if the workspace was removed, `false` if it wasn't found.
+    /// not before: until the client's folder has a project, the working directory's is the only
+    /// one the session has
+    fn unregister_superseded_working_directory(&mut self) -> Option<SystemPathBuf> {
+        let working_directory = self.working_directory.as_deref()?;
+        let superseded = self.workspaces.iter().any(|(root, workspace)| {
+            root.as_path() != working_directory && workspace.is_initialized()
+        });
+        if !superseded {
+            return None;
+        }
+        let root = self.working_directory.take()?;
+        self.workspaces.remove(&root);
+        Some(root)
+    }
+
+    /// Unregisters a workspace folder the client named at the given path.
+    ///
+    /// Returns `true` if the workspace was removed, `false` if it wasn't found. The working
+    /// directory's workspace is never one the client named, so it is not found.
     fn unregister(&mut self, path: &SystemPath) -> bool {
+        if self.working_directory.as_deref() == Some(path) {
+            return false;
+        }
         self.workspaces.remove(path).is_some()
+    }
+
+    /// the root of every registered workspace
+    pub(crate) fn roots(&self) -> impl Iterator<Item = &SystemPath> {
+        self.workspaces.keys().map(SystemPathBuf::as_path)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.workspaces.is_empty()
     }
 
     /// Returns a reference to the workspace for the given path, [`None`] if there's no workspace
@@ -2864,6 +2961,16 @@ fn open_document_in_project(db: &mut ProjectDatabase, document: &OpenDocumentHan
             }
         }
     }
+}
+
+/// the server's working directory as a workspace URI, see [`Workspaces::working_directory`]
+fn working_directory_uri(system: &dyn System) -> anyhow::Result<Uri> {
+    Uri::from_file_path(system.current_directory().as_std_path()).map_err(|()| {
+        anyhow!(
+            "Failed to get the current working directory while creating a \
+            default workspace."
+        )
+    })
 }
 
 /// Warns about unknown options received by the server.
