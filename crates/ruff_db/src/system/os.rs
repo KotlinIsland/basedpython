@@ -34,6 +34,19 @@ struct OsSystemInner {
     /// environment, `None` answered as unset
     env_vars: BTreeMap<String, Option<String>>,
 
+    /// every environment variable asked for, with what it was answered as, `None` for unset: what
+    /// a command that reproduces this system's reading of a project pins (see
+    /// [`OsSystem::env_vars_read`])
+    env_vars_read: std::sync::Mutex<BTreeMap<String, Option<String>>>,
+
+    /// the user's configuration directory as given rather than found from the environment, `Some`
+    /// of `None` answered as there being none, see [`OsSystem::pinning_user_config_directory`]
+    user_config_directory: Option<Option<SystemPathBuf>>,
+
+    /// the user's configuration directory as this system first found it from the environment,
+    /// see [`OsSystem::user_config_directory_found`]
+    user_config_directory_found: std::sync::Mutex<Option<Option<SystemPathBuf>>>,
+
     /// Overrides the user's configuration directory for testing.
     /// This is an `Option<Option<..>>` to allow setting an override of `None`.
     #[cfg(feature = "testing")]
@@ -43,6 +56,90 @@ struct OsSystemInner {
 impl OsSystem {
     pub fn new(cwd: impl AsRef<SystemPath>) -> Self {
         Self::with_env_vars(cwd, BTreeMap::new())
+    }
+
+    fn find_user_config_directory(&self) -> Option<SystemPathBuf> {
+        // the directory etcetera's xdg strategy answers: `$XDG_CONFIG_HOME` when it is absolute,
+        // and otherwise `.config` in the home directory, which the `home` crate takes from a
+        // `$HOME` that is set and not empty, and otherwise from the password database. the
+        // variables are read as this system answers them, pinned or not, but not recorded as read:
+        // what the user's configuration depends on is the directory found, which a command
+        // reproducing this system pins in their place (`Self::pinning_user_config_directory`)
+        #[cfg(not(windows))]
+        {
+            if let Ok(config) = self.env_var_unrecorded("XDG_CONFIG_HOME")
+                && std::path::Path::new(&config).is_absolute()
+            {
+                return Some(SystemPathBuf::from(config));
+            }
+            let home = match self.env_var_unrecorded("HOME") {
+                Ok(home) if !home.is_empty() => PathBuf::from(home),
+                // what `home` falls back to, as `std` does: the password database's entry
+                _ => std::env::home_dir()?,
+            };
+            SystemPathBuf::from_path_buf(home.join(".config")).ok()
+        }
+
+        #[cfg(windows)]
+        {
+            use etcetera::BaseStrategy as _;
+
+            let strategy = etcetera::base_strategy::choose_base_strategy().ok()?;
+            SystemPathBuf::from_path_buf(strategy.config_dir()).ok()
+        }
+    }
+
+    /// the environment variable `name` as this system answers it, pinned or from the process's
+    /// environment, without recording it as read
+    fn env_var_unrecorded(&self, name: &str) -> std::result::Result<String, std::env::VarError> {
+        match self.inner.env_vars.get(name) {
+            Some(Some(value)) => Ok(value.clone()),
+            Some(None) => Err(std::env::VarError::NotPresent),
+            None => std::env::var(name),
+        }
+    }
+
+    /// this system answering the user's configuration directory as `directory`, `None` as there
+    /// being none, whatever the environment says: for a command that reproduces another
+    /// process's reading of a project, which found that directory
+    #[must_use]
+    pub fn pinning_user_config_directory(self, directory: Option<SystemPathBuf>) -> Self {
+        let inner = OsSystemInner {
+            cwd: self.inner.cwd.clone(),
+            env_vars: self.inner.env_vars.clone(),
+            user_config_directory: Some(directory),
+            ..Default::default()
+        };
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// the user's configuration directory this system found from the environment, `None` until
+    /// it was asked for, and `Some(None)` where there was none
+    pub fn user_config_directory_found(&self) -> Option<Option<SystemPathBuf>> {
+        self.inner
+            .user_config_directory_found
+            .lock()
+            .ok()
+            .and_then(|found| found.clone())
+    }
+
+    /// the environment variables this system answers as given, `None` as unset, see
+    /// [`Self::with_env_vars`]
+    pub fn env_vars(&self) -> &BTreeMap<String, Option<String>> {
+        &self.inner.env_vars
+    }
+
+    /// every environment variable this system, or a clone of it, has been asked for, with what it
+    /// answered, `None` for unset: everything of the environment a reading of a project through
+    /// it depends on, which [`Self::with_env_vars`] answers as it did
+    pub fn env_vars_read(&self) -> BTreeMap<String, Option<String>> {
+        self.inner
+            .env_vars_read
+            .lock()
+            .map(|read| read.clone())
+            .unwrap_or_default()
     }
 
     /// a system that answers each of `env_vars` as given, `None` as unset, whatever the process's
@@ -132,7 +229,12 @@ impl System for OsSystem {
     }
 
     fn which(&self, name: &str) -> WhichResult {
-        let path = which::which(name).map_err(|err| match err {
+        let path = which::which_in(
+            name,
+            self.env_var("PATH").ok(),
+            self.current_directory().as_std_path(),
+        )
+        .map_err(|err| match err {
             which::Error::CannotFindBinaryPath => WhichError::CannotFindBinaryPath,
             which::Error::CannotGetCurrentDirAndPathListEmpty => {
                 WhichError::CannotGetCurrentDirAndPathListEmpty
@@ -164,10 +266,19 @@ impl System for OsSystem {
             return directory_override;
         }
 
-        use etcetera::BaseStrategy as _;
-
-        let strategy = etcetera::base_strategy::choose_base_strategy().ok()?;
-        SystemPathBuf::from_path_buf(strategy.config_dir()).ok()
+        if let Some(given) = &self.inner.user_config_directory {
+            return given.clone();
+        }
+        if let Ok(found) = self.inner.user_config_directory_found.lock()
+            && let Some(found) = found.as_ref()
+        {
+            return found.clone();
+        }
+        let found = self.find_user_config_directory();
+        if let Ok(mut slot) = self.inner.user_config_directory_found.lock() {
+            *slot = Some(found.clone());
+        }
+        found
     }
 
     /// Returns an absolute cache directory on the system.
@@ -236,11 +347,11 @@ impl System for OsSystem {
     }
 
     fn env_var(&self, name: &str) -> std::result::Result<String, std::env::VarError> {
-        match self.inner.env_vars.get(name) {
-            Some(Some(value)) => Ok(value.clone()),
-            Some(None) => Err(std::env::VarError::NotPresent),
-            None => std::env::var(name),
+        let value = self.env_var_unrecorded(name);
+        if let Ok(mut read) = self.inner.env_vars_read.lock() {
+            read.insert(name.to_owned(), value.as_ref().ok().cloned());
         }
+        value
     }
 
     fn dyn_clone(&self) -> Box<dyn System> {
@@ -585,6 +696,31 @@ mod tests {
             DirectoryEntry::new(tempdir_path.join("a/foo"), FileType::Directory),
         ];
         assert_eq!(sorted_contents, expected_contents)
+    }
+
+    #[test]
+    fn a_home_set_empty_or_unset_leaves_the_user_configuration_directory_absolute() {
+        // etcetera's xdg strategy takes the home directory from a `$HOME` that is set and not
+        // empty, and otherwise from the password database: never `.config` in whatever directory
+        // the command runs in, and never no directory at all
+        let tempdir = TempDir::new().unwrap();
+        let cwd = SystemPath::from_std_path(tempdir.path()).unwrap();
+        for home in [Some(String::new()), None] {
+            let system = OsSystem::with_env_vars(
+                cwd,
+                BTreeMap::from([
+                    ("XDG_CONFIG_HOME".to_owned(), None),
+                    ("HOME".to_owned(), home.clone()),
+                ]),
+            );
+            let directory = system.user_config_directory();
+            assert!(
+                directory
+                    .as_ref()
+                    .is_some_and(|directory| directory.as_std_path().is_absolute()),
+                "{home:?}: {directory:?}"
+            );
+        }
     }
 
     #[test]

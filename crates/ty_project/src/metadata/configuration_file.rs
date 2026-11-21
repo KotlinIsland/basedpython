@@ -45,17 +45,7 @@ impl ConfigurationFile {
     /// Returns `None` if the file does not exist or if the concept of user-level configurations
     /// doesn't exist on `system`.
     pub(crate) fn user(system: &dyn System) -> Result<Option<Self>, ConfigurationFileError> {
-        let Some(configuration_directory) = system.user_config_directory() else {
-            return Ok(None);
-        };
-
-        // each file lives in the directory named after it: `ty/ty.toml`, `basedpython/basedpython.toml`
-        let candidates = CONFIG_FILE_NAMES.iter().map(|name| {
-            let directory = SystemPath::new(name).file_stem().unwrap_or(name);
-            configuration_directory.join(directory).join(name)
-        });
-
-        for path in candidates {
+        for path in user_configuration_candidates(system) {
             tracing::debug!("Searching for a user-level configuration at `{path}`");
 
             let Ok(config_str) = system.read_to_string(&path) else {
@@ -100,4 +90,20 @@ pub enum ConfigurationFileError {
         source: std::io::Error,
         path: SystemPathBuf,
     },
+}
+
+/// the files a user-level configuration is looked for in, in order, as `system` answers where its
+/// user's configuration directory is: each in the directory named after it, `ty/ty.toml` and
+/// `basedpython/basedpython.toml` among them, none without such a directory
+pub fn user_configuration_candidates(system: &dyn System) -> Vec<SystemPathBuf> {
+    let Some(configuration_directory) = system.user_config_directory() else {
+        return Vec::new();
+    };
+    CONFIG_FILE_NAMES
+        .iter()
+        .map(|name| {
+            let directory = SystemPath::new(name).file_stem().unwrap_or(name);
+            configuration_directory.join(directory).join(name)
+        })
+        .collect()
 }

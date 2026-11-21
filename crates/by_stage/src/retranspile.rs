@@ -25,7 +25,7 @@ use by_transforms::config::Config;
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use ruff_db::Db as _;
 use ruff_db::system::FileType;
-use ruff_db::system::{SystemPath, SystemPathBuf};
+use ruff_db::system::{OsSystem, SystemPath, SystemPathBuf};
 use sha2::{Digest, Sha256};
 use ty_project::{Db as _, ProjectDatabase};
 use ty_static::EnvVars;
@@ -60,6 +60,15 @@ pub struct RunRecord {
     /// it was checked with none: a module transpiled again is checked with them, not with the
     /// `PYTHONPATH` of whatever asks
     python_path: Option<Vec<PathBuf>>,
+    /// every other environment variable reading the project asked for as the run started, with
+    /// what it was, `None` for unset: the user's configuration directory, `TY_UV`, a variable a
+    /// configuration value names. a module transpiled again is checked with them as they were,
+    /// whatever the program has set since
+    environment_variables: BTreeMap<String, Option<String>>,
+    /// the user's configuration directory the run read a configuration from, `None` where it read
+    /// none: a module transpiled again is checked with the configuration of that directory, and
+    /// with none where the run had none, whatever the environment now says
+    user_config_directory: Option<PathBuf>,
 }
 
 impl RunRecord {
@@ -92,10 +101,28 @@ impl RunRecord {
                 })
                 .collect()
         });
+        let os = system.as_any().downcast_ref::<OsSystem>();
+        let read = os.map(OsSystem::env_vars_read).unwrap_or_default();
+        // the directory counts only where a configuration was read from it: with none, where the
+        // environment would have found one makes no difference to the run
+        let user_config_directory = os
+            .and_then(OsSystem::user_config_directory_found)
+            .flatten()
+            .filter(|_| {
+                ty_project::metadata::user_configuration_candidates(system)
+                    .iter()
+                    .any(|candidate| system.is_file(candidate))
+            })
+            .map(SystemPathBuf::into_std_path_buf);
         Ok(Self {
             build: BuildRecord::new(root, roots, false, runtime, config)?,
             environment,
             python_path,
+            environment_variables: read
+                .into_iter()
+                .filter(|(name, _)| name != EnvVars::PYTHONPATH)
+                .collect(),
+            user_config_directory,
         })
     }
 
@@ -112,10 +139,9 @@ impl RunRecord {
                     .context("the run's `PYTHONPATH` cannot be written as one again")
             })
             .transpose()?;
-        Ok(PinnedVariables::from([(
-            EnvVars::PYTHONPATH.to_owned(),
-            python_path,
-        )]))
+        let mut pinned = self.environment_variables.clone();
+        pinned.insert(EnvVars::PYTHONPATH.to_owned(), python_path);
+        Ok(pinned)
     }
 
     /// the text of [`RUN_RECORD_FILENAME`]
@@ -504,8 +530,16 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                 .with_context(|| format!("non-utf8 path: {}", environment.display()))
         })
         .transpose()?;
-    let (db, sources, rebuilder, _) =
-        build_recorded_run_project_db(&record.build.project_root, environment, record.pinned()?)?;
+    let (db, sources, rebuilder, _) = build_recorded_run_project_db(
+        &record.build.project_root,
+        environment,
+        record.pinned()?,
+        record
+            .user_config_directory
+            .as_deref()
+            .and_then(SystemPath::from_std_path)
+            .map(SystemPath::to_path_buf),
+    )?;
     let copies: Vec<String> = record
         .build
         .runtime_layout()
@@ -697,10 +731,20 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
             .map(|file| found_by(&db, file))
             .collect();
         // a check that read a file as something it does not hold is no answer for later
-        match inputs {
-            Some(inputs) => check.inputs = inputs,
-            None => return Ok(outcomes),
+        let Some(mut inputs) = inputs else {
+            return Ok(outcomes);
+        };
+        // the user's configuration, which the db reads around itself, holds for as long as each
+        // file it is looked for in holds what it held, none of them among them
+        for candidate in ty_project::metadata::user_configuration_candidates(db.system()) {
+            let path = SystemPath::absolute(candidate, db.system().current_directory())
+                .into_std_path_buf();
+            let Some(found) = found_now(&path) else {
+                return Ok(outcomes);
+            };
+            inputs.push((path, found));
         }
+        check.inputs = inputs;
     }
     if fresh || added {
         run.store_check(&serde_json::to_string(&check).context("could not render a check")?)?;

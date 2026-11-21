@@ -7402,6 +7402,169 @@ fn retranspile_checks_a_module_with_the_python_path_the_run_recorded() {
     );
 }
 
+/// a module added while the program runs is checked with every environment variable reading the
+/// project asked for as the run started, as it was then, whatever the program has set since: a
+/// configuration value's `$EXTRA`, and the user's configuration directory
+#[test]
+fn run_in_place_checks_a_module_added_with_the_environment_the_run_started_with() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let empty = tempfile::tempdir().expect("tempdir");
+    let strict = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(empty.path().join("ty")).unwrap();
+    fs::write(empty.path().join("ty/ty.toml"), "").unwrap();
+    fs::create_dir_all(strict.path().join("ty")).unwrap();
+    fs::write(
+        strict.path().join("ty/ty.toml"),
+        "[rules]\nused-underscore-name = \"error\"\n",
+    )
+    .unwrap();
+    write_project(
+        dir.path(),
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                 [tool.ty.environment]\nextra-paths = [\"$EXTRA\"]\n",
+            ),
+            ("vendor_a/dep.py", "X = 1\n"),
+            ("vendor_b/other.py", "Y = 2\n"),
+            (
+                "main.by",
+                "import importlib\nimport os\nimport pathlib\nimport sys\n\n\
+                 os.environ['EXTRA'] = 'vendor_b'\n\
+                 os.environ['XDG_CONFIG_HOME'] = sys.argv[1]\n\
+                 pathlib.Path('added.by').write_text('import dep\\n\\n_x = dep.X\\nVALUE = _x + 2\\n')\n\
+                 importlib.invalidate_caches()\n\
+                 print(importlib.import_module('added').VALUE)\n",
+            ),
+        ],
+    );
+    let output = in_place(dir.path(), cache.path())
+        .env("EXTRA", "vendor_a")
+        .env("XDG_CONFIG_HOME", empty.path())
+        .arg("main")
+        .arg(strict.path())
+        .output()
+        .expect("failed to spawn by");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n", "{stderr}");
+}
+
+/// a check of a module added while the program runs that a later run of the program finds in its
+/// run directory is answered again only while the user's configuration it was made with still
+/// holds: a configuration made strict since has the module checked again, and refused
+#[test]
+fn run_in_place_checks_a_module_added_again_once_the_user_s_configuration_changes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let configuration = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(configuration.path().join("ty")).unwrap();
+    fs::write(configuration.path().join("ty/ty.toml"), "").unwrap();
+    write_project(
+        dir.path(),
+        &[(
+            "main.by",
+            "import importlib\nimport pathlib\n\n\
+             pathlib.Path('added.by').write_text('_x = 1\\nVALUE = _x + 2\\n')\n\
+             importlib.invalidate_caches()\n\
+             print(importlib.import_module('added').VALUE)\n",
+        )],
+    );
+    let run = || {
+        let _ = fs::remove_file(dir.path().join("added.by"));
+        in_place(dir.path(), cache.path())
+            .env("XDG_CONFIG_HOME", configuration.path())
+            .arg("main")
+            .output()
+            .expect("failed to spawn by")
+    };
+    let first = run();
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(String::from_utf8_lossy(&first.stdout), "3\n", "{stderr}");
+
+    fs::write(
+        configuration.path().join("ty/ty.toml"),
+        "[rules]\nused-underscore-name = \"error\"\n",
+    )
+    .unwrap();
+    let second = run();
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        !second.status.success(),
+        "the module was imported:\n{stderr}"
+    );
+    assert!(stderr.contains("used-underscore-name"), "{stderr}");
+}
+
+/// with `HOME` set empty, the user's configuration directory is the home directory's `.config`,
+/// as etcetera finds it from the password database, and never the `.config` of the directory `by`
+/// runs in: a project's own `.config/ty/ty.toml` is no user configuration
+#[test]
+fn check_reads_no_user_configuration_from_the_project_under_an_empty_home() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            (
+                ".config/ty/ty.toml",
+                "[rules]\nused-underscore-name = \"error\"\n",
+            ),
+            ("main.by", "_x = 1\nprint(_x)\n"),
+        ],
+    );
+    let output = by_command()
+        .env_remove("XDG_CONFIG_HOME")
+        .env("HOME", "")
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .arg("check")
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("error[used-underscore-name]"),
+        "the project's .config was read as the user's:\n{stdout}"
+    );
+}
+
+/// a run directory is the same whatever `HOME` is where no user configuration is read: the
+/// directory the environment would find one in makes no difference to the run
+#[test]
+fn run_in_place_keeps_one_run_directory_whatever_home_is_without_a_user_configuration() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let homes = [
+        tempfile::tempdir().expect("tempdir"),
+        tempfile::tempdir().expect("tempdir"),
+    ];
+    write_project(dir.path(), &[("main.by", "print(1)\n")]);
+    for home in &homes {
+        let output = in_place(dir.path(), cache.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", home.path())
+            .arg("main")
+            .output()
+            .expect("failed to spawn by");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "by run failed:\n{stderr}");
+    }
+    let runs: Vec<_> = walkdir::WalkDir::new(cache.path())
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_dir()
+                && entry
+                    .path()
+                    .parent()
+                    .is_some_and(|parent| parent.ends_with("runs"))
+        })
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+}
+
 /// what `by retranspile` printed: one json answer a line, in the order the files were named
 fn retranspile_answers(output: &std::process::Output) -> Vec<serde_json::Value> {
     String::from_utf8_lossy(&output.stdout)

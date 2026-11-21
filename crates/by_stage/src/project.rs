@@ -230,12 +230,11 @@ pub fn discover_project(path: &SystemPath, system: &dyn System) -> anyhow::Resul
 #[derive(Clone)]
 pub struct DiscoveredProject {
     metadata: ProjectMetadata,
-    /// the directory it was discovered from, canonical, which the system its databases read
-    /// through starts in
-    cwd: SystemPathBuf,
-    /// the environment variables it was read with as a command pinned them, which its databases
-    /// read it with too, see [`PinnedVariables`]
-    pinned: PinnedVariables,
+    /// the system it was read through, which starts in the directory it was discovered from,
+    /// canonical, with the environment variables a command pinned answered
+    /// as pinned (see [`PinnedVariables`]), which its databases read through too: every
+    /// environment variable reading the project asks for is asked of it, and recorded there
+    system: OsSystem,
 }
 
 impl DiscoveredProject {
@@ -250,22 +249,34 @@ impl DiscoveredProject {
     /// are spelled as a user spells them. a path that needs the prefix (one longer than 260
     /// characters, or naming a reserved device or ending in a dot) keeps it
     pub fn discover(start: &Path) -> anyhow::Result<Self> {
-        Self::discover_pinned(start, PinnedVariables::new())
+        Self::discover_pinned(
+            start,
+            PinnedVariables::new(),
+            &UserConfigDirectory::FromEnvironment,
+        )
     }
 
     /// [`Self::discover`], reading the project with the environment variables `pinned` as a
-    /// command pinned them, whatever this process's environment holds
-    pub fn discover_pinned(start: &Path, pinned: PinnedVariables) -> anyhow::Result<Self> {
+    /// command pinned them, whatever this process's environment holds, and the user's
+    /// configuration looked for where `user_config_directory` says
+    fn discover_pinned(
+        start: &Path,
+        pinned: PinnedVariables,
+        user_config_directory: &UserConfigDirectory,
+    ) -> anyhow::Result<Self> {
         let canonical = dunce::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
         let cwd = SystemPath::from_std_path(&canonical)
             .with_context(|| format!("non-utf8 path: {}", canonical.display()))?
             .to_path_buf();
-        let metadata = discover_project(&cwd, &OsSystem::with_env_vars(&cwd, pinned.clone()))?;
-        Ok(Self {
-            metadata,
-            cwd,
-            pinned,
-        })
+        let system = OsSystem::with_env_vars(&cwd, pinned);
+        let system = match user_config_directory {
+            UserConfigDirectory::Pinned(directory) => {
+                system.pinning_user_config_directory(directory.clone())
+            }
+            UserConfigDirectory::FromEnvironment => system,
+        };
+        let metadata = discover_project(&cwd, &system)?;
+        Ok(Self { metadata, system })
     }
 
     pub fn metadata(&self) -> &ProjectMetadata {
@@ -296,6 +307,15 @@ where
 /// without django registers a checker that answers with nothing, and pays nothing
 pub fn register_checkers(db: &mut ProjectDatabase) {
     db.set_checker(Arc::new(ty_ide::DjangoChecker));
+}
+
+/// where reading a project looks for the user's configuration
+enum UserConfigDirectory {
+    /// where the environment says, as `by check` looks
+    FromEnvironment,
+    /// in the directory a command reproducing another process's reading found it in, none for
+    /// none, whatever the environment now says
+    Pinned(Option<SystemPathBuf>),
 }
 
 /// environment variables a project is read with as a command pins them, whatever the process's
@@ -481,7 +501,7 @@ pub fn build_project_db_for(
     python_version: Option<PythonVersion>,
     only: Option<&[PathBuf]>,
 ) -> anyhow::Result<ProjectBuild> {
-    let system = OsSystem::with_env_vars(&project.cwd, project.pinned.clone());
+    let system = project.system.clone();
     let mut project_metadata = project.metadata.clone();
     let python_version = python_version
         .map(|version| {
@@ -550,7 +570,7 @@ pub fn build_project_db_for(
         metadata,
         root: sys_root.to_path_buf(),
         included,
-        pinned: project.pinned.clone(),
+        pinned: project.system.env_vars().clone(),
     };
     Ok((
         FrozenProjectDatabase(db),
@@ -615,14 +635,23 @@ pub fn build_run_project_db(
 }
 
 /// [`build_run_project_db`] as a run recorded it: the project `by run` started in `cwd` ran,
-/// checked against the python environment `python`, with the environment variables `pinned` as
-/// the run had them rather than as this process has them
+/// checked against the python environment `python`, with the environment variables `pinned` and
+/// the user's configuration directory `user_config_directory`, `None` for none, as the run had
+/// them rather than as this process has them
 pub(crate) fn build_recorded_run_project_db(
     cwd: &Path,
     python: Option<&SystemPath>,
     pinned: PinnedVariables,
+    user_config_directory: Option<SystemPathBuf>,
 ) -> anyhow::Result<ProjectBuild> {
-    build_run_project_db(&DiscoveredProject::discover_pinned(cwd, pinned)?, python)
+    build_run_project_db(
+        &DiscoveredProject::discover_pinned(
+            cwd,
+            pinned,
+            &UserConfigDirectory::Pinned(user_config_directory),
+        )?,
+        python,
+    )
 }
 
 /// The project's first-party module roots, longest first, as absolute paths.

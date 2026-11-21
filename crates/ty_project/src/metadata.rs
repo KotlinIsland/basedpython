@@ -1,5 +1,6 @@
 use compact_str::CompactString;
 pub(crate) use configuration_file::CONFIG_FILE_NAMES;
+pub use configuration_file::user_configuration_candidates;
 use configuration_file::{ConfigurationFile, ConfigurationFileError};
 use ruff_db::diagnostic::{Annotation, Diagnostic, Span};
 use ruff_db::files::FileRootKind;

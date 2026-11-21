@@ -585,8 +585,15 @@ again by the `by` that transpiled the run (`_by_project.py`'s `BY`), as
 `by retranspile RUN_DIR FILE…` (`by_stage::retranspile`), asked once for it and every
 other module of the map saved since. it reads what the run was transpiled with from
 `_by_run.json`, which also records the python environment the project was checked
-against and the directories of the `PYTHONPATH` it was checked with, so that whatever
-environment asks, the program is checked in the run's. it checks the whole program out
+against, the directories of the `PYTHONPATH` it was checked with, and every other
+environment variable reading the project asked for as the run started, with what it was:
+the user's configuration directory, `TY_UV`, a variable a configuration value names. each
+is asked of the system the project and its db are read through
+(`ruff_db::system::OsSystem::env_vars_read`), the user's configuration directory among
+them, and pinned as it was, so that whatever environment asks, and whatever the program
+has set since, the program is checked in the run's. a check `by retranspile` keeps in the
+run directory is answered again only while every file it looked up holds what it held, the
+files the user's configuration is looked for in among them. it checks the whole program out
 of the project as it is now with the gate `by run` uses, since a module that checks on
 its own can break one importing it, transpiles the module as a re-stage does
 (`by_stage::restage::transpile_for_running`), and writes it to the run directory's
