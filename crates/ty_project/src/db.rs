@@ -729,6 +729,12 @@ impl ty_python_core::Db for ProjectDatabase {
             .is_some_and(|project| crate::build_output::leaves_out(self, project, path, input))
     }
 
+    fn project_distribution(&self) -> Option<String> {
+        // a wheel is packaged only of a project whose `pyproject.toml` names it
+        self.project
+            .map(|project| project.metadata(self).name().to_owned())
+    }
+
     fn packaged_as_wheel(&self) -> bool {
         self.project.is_some_and(|project| {
             project.metadata(self).build_backend() == Some(crate::BASEDPYTHON_BUILD_BACKEND)

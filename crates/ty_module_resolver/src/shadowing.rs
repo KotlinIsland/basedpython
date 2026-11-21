@@ -52,6 +52,7 @@ use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::distributions::{DistributionName, distribution_index};
 use crate::module::{Module, ModuleKind};
 use crate::resolve::{BUILD_MANIFEST, UNBUILT_DIRECTORIES, resolve_module_after_first_party};
 use crate::{
@@ -345,8 +346,12 @@ pub enum PythonSearch<'a> {
     },
     /// the packages of the packaging roots `roots` laid out in one directory, as a wheel installs
     /// them among the installed packages, which python searches after `PYTHONPATH` and the
-    /// standard library ([`WheelTree`])
-    Wheel { roots: &'a [SystemPathBuf] },
+    /// standard library ([`WheelTree`]), which every other distribution installed into the
+    /// environment checked installs into too, of which `distribution` is the project's own
+    Wheel {
+        roots: &'a [SystemPathBuf],
+        distribution: Option<&'a DistributionName>,
+    },
 }
 
 /// how python starts the program of a mirror, which says what it has imported before the program
@@ -415,6 +420,8 @@ pub fn packaging_roots(
 pub struct WheelTree<'a> {
     inner: PredictedTree<'a>,
     roots: &'a [SystemPathBuf],
+    /// the project's own distribution, whose files of an earlier install the wheel replaces
+    distribution: Option<&'a DistributionName>,
 }
 
 impl<'a> WheelTree<'a> {
@@ -423,6 +430,7 @@ impl<'a> WheelTree<'a> {
         resolver_environment: ResolverEnvironment<'a>,
         project_root: &'a SystemPath,
         roots: &'a [SystemPathBuf],
+        distribution: Option<&'a DistributionName>,
         leaves_out: &'a LeavesOut<'a>,
     ) -> Self {
         Self {
@@ -430,16 +438,23 @@ impl<'a> WheelTree<'a> {
                 db,
                 resolver_environment,
                 Some(project_root),
-                PythonSearch::Wheel { roots },
+                PythonSearch::Wheel {
+                    roots,
+                    distribution,
+                },
                 leaves_out,
             ),
             roots,
+            distribution,
         }
     }
 
     /// how python searches it
     pub fn search(&self) -> PythonSearch<'a> {
-        PythonSearch::Wheel { roots: self.roots }
+        PythonSearch::Wheel {
+            roots: self.roots,
+            distribution: self.distribution,
+        }
     }
 
     /// whether the wheel ships the project file `path`: one below a package at the top of a
@@ -529,7 +544,7 @@ impl<'a> PredictedTree<'a> {
         leaves_out: &'a LeavesOut<'a>,
     ) -> Self {
         let mut bases = match (project_root, search) {
-            (_, PythonSearch::Wheel { roots }) => roots.to_vec(),
+            (_, PythonSearch::Wheel { roots, .. }) => roots.to_vec(),
             (Some(project_root), PythonSearch::Mirror { .. }) => vec![project_root.to_path_buf()],
             (None, PythonSearch::Mirror { .. }) => resolver_environment
                 .search_paths(db)
@@ -825,6 +840,9 @@ enum Imported {
     /// a module of the standard library's python has imported as it starts, before the program
     /// runs, of the version it does so from where the version checked for does not
     Started(Option<PythonVersion>),
+    /// what the wheel installs at the top of the directory of the installed packages, where
+    /// these distributions installed one of the name too, one overwriting the other's files
+    Clash(Box<[DistributionName]>),
     /// a module or package of the standard library or the installed packages, as `by check`
     /// resolves it there, which python finds after nothing in the tree or `PYTHONPATH`
     Installed,
@@ -926,6 +944,15 @@ struct Walk<'db, 'a> {
     /// how python starts the program of a mirror, `None` for an installed wheel's, whose modules
     /// python searches for after the standard library's
     started: Option<Started>,
+    /// for an installed wheel, what it is installed beside, `None` for a mirror
+    installed: Option<InstalledWheel>,
+}
+
+/// a wheel installed into the directory of the installed packages
+struct InstalledWheel {
+    /// the project's own distribution, which alone may have installed a name the wheel installs
+    /// at the top of that directory
+    own: Option<DistributionName>,
 }
 
 impl Walk<'_, '_> {
@@ -1036,7 +1063,24 @@ impl Walk<'_, '_> {
                 }
                 break;
             }
-            match self.find(directory, module) {
+            let found = self.find(directory, module);
+            if top
+                && matches!(directory, PythonDirectory::Tree(path) if path.is_empty())
+                && matches!(found, Found::Package { .. } | Found::Module(_))
+                && let Some(installed) = &self.installed
+            {
+                let others: Vec<DistributionName> =
+                    distribution_index(self.db, self.resolver_environment)
+                        .owners_of_top_level(module)
+                        .iter()
+                        .filter(|owner| installed.own.as_ref() != Some(*owner))
+                        .cloned()
+                        .collect();
+                if !others.is_empty() {
+                    return Imported::Clash(others.into_boxed_slice());
+                }
+            }
+            match found {
                 Found::Package {
                     initializer,
                     directory,
@@ -1567,7 +1611,10 @@ fn walk_of<'db, 'a>(
         }
     }
     // a wheel installs what its packaging roots provide, and nothing else of the project
-    if let PythonSearch::Wheel { roots: packaging } = search {
+    if let PythonSearch::Wheel {
+        roots: packaging, ..
+    } = search
+    {
         providers = packaging.to_vec();
     }
     let path = python_search_path(db, resolver_environment, project_root, search, python_path);
@@ -1582,6 +1629,12 @@ fn walk_of<'db, 'a>(
         started: match search {
             PythonSearch::Mirror { started, .. } => Some(started),
             PythonSearch::Wheel { .. } => None,
+        },
+        installed: match search {
+            PythonSearch::Mirror { .. } => None,
+            PythonSearch::Wheel { distribution, .. } => Some(InstalledWheel {
+                own: distribution.cloned(),
+            }),
         },
     };
     (walk, providers, path)
@@ -1898,6 +1951,9 @@ pub enum Import {
     /// the program runs, of the version of python it does so from where the version checked for
     /// does not
     Started(Option<PythonVersion>),
+    /// what the wheel installs into the directory of the installed packages, where these
+    /// distributions installed one of the name too
+    Clash(Box<[DistributionName]>),
     /// what the standard library or the installed packages provide, for nothing in the tree or
     /// `PYTHONPATH`
     Installed,
@@ -1938,6 +1994,24 @@ impl Import {
                  before the program runs",
                 since.map_or_else(String::new, |since| format!(" on python {since}"))
             ),
+            Import::Clash(owners) => {
+                let mut names = String::new();
+                for (index, owner) in owners.iter().enumerate() {
+                    if index > 0 {
+                        names.push_str(if index + 1 == owners.len() {
+                            " and "
+                        } else {
+                            ", "
+                        });
+                    }
+                    let _ = write!(names, "`{owner}`");
+                }
+                format!(
+                    "the wheel installs `{name}` into the directory of the installed packages, \
+                     where the distribution {names} installed one of the name too, and installing \
+                     one overwrites the other's files"
+                )
+            }
             Import::Stdlib(since) => format!(
                 "python imports the standard library's module `{name}`{}, ahead of the installed \
                  packages",
@@ -2021,6 +2095,7 @@ impl ShadowedModule {
             Imported::Builtin(since) => Import::Builtin(*since),
             Imported::Stdlib(since) => Import::Stdlib(*since),
             Imported::Started(since) => Import::Started(*since),
+            Imported::Clash(owners) => Import::Clash(owners.clone()),
             Imported::Installed => Import::Installed,
             Imported::Nothing => Import::Nothing,
         };

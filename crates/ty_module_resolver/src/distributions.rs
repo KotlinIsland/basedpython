@@ -125,7 +125,7 @@ pub struct DistributionIndex {
 impl DistributionIndex {
     /// The distributions that install `top_level`, which is a directory name or
     /// a module file's stem directly inside `site-packages`.
-    fn owners_of_top_level(&self, top_level: &str) -> &[DistributionName] {
+    pub(crate) fn owners_of_top_level(&self, top_level: &str) -> &[DistributionName] {
         self.owners.get(top_level).map_or(&[], |owners| owners)
     }
 

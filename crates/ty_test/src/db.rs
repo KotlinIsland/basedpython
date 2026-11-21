@@ -192,6 +192,18 @@ impl ty_python_core::Db for Db {
         Some(SystemPath::new("/src"))
     }
 
+    /// as the `project` table of a `pyproject.toml` the test writes at the project root names it
+    fn project_distribution(&self) -> Option<String> {
+        let file = system_path_to_file(self, "/src/pyproject.toml").ok()?;
+        let text = source_text(self, file);
+        toml::from_str::<toml::Table>(text.as_str())
+            .ok()?
+            .get("project")?
+            .get("name")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
     /// as the `build-system` of a `pyproject.toml` the test writes at the project root names it
     fn packaged_as_wheel(&self) -> bool {
         let Ok(file) = system_path_to_file(self, "/src/pyproject.toml") else {

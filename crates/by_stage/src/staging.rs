@@ -15,10 +15,10 @@ use anyhow::Context;
 use ruff_db::files::{File, system_path_to_file};
 use ruff_db::system::SystemPath;
 use ty_module_resolver::{
-    BuildInput, LaidOutTree, MIRROR_IMPORT_RULE, ModuleName, Origin, PythonSearch,
-    SCRIPT_IMPORT_RULE, ShadowedModule, Started, WHEEL_IMPORT_RULE, WheelTree, imported_names,
-    left_out_by_the_build, packaging_roots, program_imports, script_head, shadowed_imports,
-    shadowed_modules, started_either_way,
+    BuildInput, DistributionName, LaidOutTree, MIRROR_IMPORT_RULE, ModuleName, Origin,
+    PythonSearch, SCRIPT_IMPORT_RULE, ShadowedModule, Started, WHEEL_IMPORT_RULE, WheelTree,
+    imported_names, left_out_by_the_build, packaging_roots, program_imports, script_head,
+    shadowed_imports, shadowed_modules, started_either_way,
 };
 use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::suppressed_reports;
@@ -626,7 +626,16 @@ fn unshippable_module(db: &ProjectDatabase, root: &SystemPath) -> anyhow::Result
             .map(SystemPath::to_path_buf),
         root,
     );
-    let tree = WheelTree::new(db, environment, root, &roots, &leaves_out);
+    let distribution = ty_python_core::Db::project_distribution(db)
+        .map(|name: String| DistributionName::new(&name));
+    let tree = WheelTree::new(
+        db,
+        environment,
+        root,
+        &roots,
+        distribution.as_ref(),
+        &leaves_out,
+    );
     let waived = Waived::of(db, root, true);
     let shadowed = shadowed_modules(db, environment, Some(root), tree.search(), &tree);
     let mut found = waived.first(&shadowed);

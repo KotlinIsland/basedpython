@@ -18,10 +18,10 @@ use ruff_db::parsed::parsed_module;
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::{
-    BuildInput, MIRROR_IMPORT_RULE, ModuleName, PredictedTree, PythonSearch, ResolverEnvironment,
-    SCRIPT_IMPORT_RULE, ShadowedModule, Started, WHEEL_IMPORT_RULE, WheelTree, imported_names,
-    left_out_by_the_build, packaging_roots, program_imports, script_head, shadowed_imports,
-    shadowed_modules, started_either_way,
+    BuildInput, DistributionName, MIRROR_IMPORT_RULE, ModuleName, PredictedTree, PythonSearch,
+    ResolverEnvironment, SCRIPT_IMPORT_RULE, ShadowedModule, Started, WHEEL_IMPORT_RULE, WheelTree,
+    imported_names, left_out_by_the_build, packaging_roots, program_imports, script_head,
+    shadowed_imports, shadowed_modules, started_either_way,
 };
 use ty_python_core::{ProgramFile, global_scope};
 
@@ -225,7 +225,17 @@ fn unshippable_first_party_modules<'db>(
     let leaves_out = |path: &SystemPath, input: BuildInput| {
         left_out_by_the_build(db, project_root, path, input) || db.leaves_out_of_build(path, input)
     };
-    let tree = WheelTree::new(db, resolver_environment, project_root, roots, &leaves_out);
+    let distribution = db
+        .project_distribution()
+        .map(|name| DistributionName::new(&name));
+    let tree = WheelTree::new(
+        db,
+        resolver_environment,
+        project_root,
+        roots,
+        distribution.as_ref(),
+        &leaves_out,
+    );
     shadowed_modules(
         db,
         resolver_environment,
@@ -252,7 +262,17 @@ fn unshippable_imports_of<'db>(
     let leaves_out = |path: &SystemPath, input: BuildInput| {
         left_out_by_the_build(db, project_root, path, input) || db.leaves_out_of_build(path, input)
     };
-    let tree = WheelTree::new(db, resolver_environment, project_root, roots, &leaves_out);
+    let distribution = db
+        .project_distribution()
+        .map(|name| DistributionName::new(&name));
+    let tree = WheelTree::new(
+        db,
+        resolver_environment,
+        project_root,
+        roots,
+        distribution.as_ref(),
+        &leaves_out,
+    );
     let Some(path) = file.file(db).path(db).as_system_path() else {
         return Box::default();
     };

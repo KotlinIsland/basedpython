@@ -177,6 +177,9 @@ reports, as `unshippable-first-party-module`:
     first root's
 - a package named as a module of the standard library's, which python imports
     ahead of the installed wheel
+- a package another distribution of the checked environment installs too, other
+    than the project's own: the wheel installs into the same directory, and
+    installing one overwrites the other's files
 - an import, in a module the wheel ships, of a first-party module it does not
     ship: one at the top of a packaging root, or below no packaging root
 

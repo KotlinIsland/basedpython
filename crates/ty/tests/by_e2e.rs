@@ -13702,6 +13702,93 @@ fn check_and_the_wheel_build_refuse_an_import_the_wheel_does_not_ship() {
     );
 }
 
+/// a wheel installs its packages into the directory every other distribution of the environment
+/// installed into: a package the project ships that another distribution installed too is
+/// reported by `by check` and refused by the build the backend packages from, as installing the
+/// one overwrites the other's files, while one the project's own earlier install put there is not
+#[test]
+fn check_and_the_wheel_build_refuse_a_package_another_distribution_installs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = tempfile::tempdir().expect("tempdir");
+    let Some(site_packages) = environment_with_pth(&dir.path().join(".venv"), "") else {
+        return;
+    };
+    // an installed `django`, and the project's own earlier install of `app`
+    for (path, contents) in [
+        ("django/__init__.py", "VERSION = (6, 0)\n"),
+        (
+            "django-6.0.dist-info/RECORD",
+            "django/__init__.py,,\ndjango-6.0.dist-info/RECORD,,\n",
+        ),
+        (
+            "django-6.0.dist-info/METADATA",
+            "Name: django\nVersion: 6.0\n",
+        ),
+        ("app/__init__.py", "Y = 1\n"),
+        (
+            "s-0.dist-info/RECORD",
+            "app/__init__.py,,\ns-0.dist-info/RECORD,,\n",
+        ),
+        ("s-0.dist-info/METADATA", "Name: s\nVersion: 0\n"),
+    ] {
+        let path = site_packages.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[build-system]\nrequires = [\"basedpython\"]\nbuild-backend = \"basedpython.build\"\n\n\
+         [project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+         [tool.ty.environment]\nroot = [\"src\"]\n",
+    )
+    .unwrap();
+    write_project(
+        dir.path(),
+        &[
+            ("src/app/__init__.by", "Y: int = 1\n"),
+            ("src/django/__init__.by", "MINE: int = 1\n"),
+        ],
+    );
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to spawn by")
+    };
+    let wheel_build = || {
+        by(&[
+            "build",
+            "--layout",
+            "wheel",
+            "--out",
+            out.path().to_str().unwrap(),
+        ])
+    };
+    let checked = by(&["check", "--output-format", "concise"]);
+    let stdout = String::from_utf8_lossy(&checked.stdout);
+    assert!(
+        !checked.status.success()
+            && stdout.contains("error[unshippable-first-party-module] Module `django`")
+            && !stdout.contains("Module `app`"),
+        "{checked:?}"
+    );
+    let built = wheel_build();
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        !built.status.success()
+            && stderr.contains("where the distribution `django` installed one of the name too"),
+        "{built:?}"
+    );
+
+    fs::remove_dir_all(dir.path().join("src/django")).unwrap();
+    let checked = by(&["check"]);
+    assert!(checked.status.success(), "{checked:?}");
+    let built = wheel_build();
+    assert!(built.status.success(), "{built:?}");
+}
+
 /// `build/` outlives the build that wrote it — a test runner, a debugger or an
 /// editor reads it later — so it is the tree where a `.by` really can be saved
 /// after the transpile, and the one that needs the digests to say so

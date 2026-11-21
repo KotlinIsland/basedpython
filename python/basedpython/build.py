@@ -762,12 +762,28 @@ def _run_by(*arguments: str) -> str:
         [executable, *arguments],
         stdout=subprocess.PIPE,
         check=False,
+        env=_checked_environment(),
     )
     if completed.returncode != 0:
         raise BuildError(
             f"`by {' '.join(arguments)}` failed with exit code {completed.returncode}"
         )
     return completed.stdout.decode("utf-8")
+
+
+def _checked_environment() -> dict[str, str]:
+    """The environment `by` runs in: this process's, but for the virtual environment a build
+    frontend runs this backend in and names as the active one.
+
+    That environment holds the build's requirements, and is never one the wheel is installed
+    into: the project is checked against its own environment, as `by check` run in the project
+    checks it, so that what the build refuses is what the check reports, a package another
+    distribution there installs too among it."""
+    environment = dict(os.environ)
+    active = environment.get("VIRTUAL_ENV")
+    if active and Path(active).resolve() == Path(sys.prefix).resolve():
+        del environment["VIRTUAL_ENV"]
+    return environment
 
 
 def _by_executable() -> str:

@@ -33,6 +33,13 @@ pub trait Db: ModuleResolverDb {
         false
     }
 
+    /// basedpython: the name of the distribution the project's `pyproject.toml` declares, whose
+    /// own files of an earlier install a wheel of the project replaces rather than clashes with,
+    /// `None` for a database of no project or one that declares none
+    fn project_distribution(&self) -> Option<String> {
+        None
+    }
+
     /// basedpython: whether the project's configuration has `by build` leave the path `path` of
     /// the project out of the tree it lays the project out in, which says nothing of it is a
     /// module of the program. a database of no project has no configuration to say so
