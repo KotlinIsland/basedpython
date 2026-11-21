@@ -15,7 +15,7 @@ use anyhow::Context;
 use ruff_db::files::system_path_to_file;
 use ruff_db::system::SystemPath;
 use ty_module_resolver::{
-    BuildInput, IMPORT_RULE, LaidOutTree, Origin, imported_names, shadowed_imports,
+    BuildInput, IMPORT_RULE, LaidOutTree, Origin, PythonSearch, imported_names, shadowed_imports,
     shadowed_modules,
 };
 use ty_project::{Db as _, ProjectDatabase};
@@ -447,7 +447,7 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
     }
     let environment = db.project().program(db).resolver_environment(db);
     let tree = staging.tree(db);
-    let mut shadowed = shadowed_modules(db, environment, Some(root), &tree);
+    let mut shadowed = shadowed_modules(db, environment, Some(root), PythonSearch::Merged, &tree);
     if shadowed.is_empty() {
         // each name the program's modules import, as python imports it from the tree
         let imported: Vec<_> = staging
@@ -464,7 +464,14 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
             .flat_map(|file| imported_names(db, environment, file))
             .map(|(name, _)| name)
             .collect();
-        shadowed = shadowed_imports(db, environment, Some(root), &tree, imported);
+        shadowed = shadowed_imports(
+            db,
+            environment,
+            Some(root),
+            PythonSearch::Merged,
+            &tree,
+            imported,
+        );
     }
     let Some(module) = shadowed.first() else {
         return Ok(());

@@ -13,8 +13,8 @@ use ruff_db::parsed::parsed_module;
 use ruff_db::system::SystemPath;
 use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::{
-    BuildInput, IMPORT_RULE, PredictedTree, ResolverEnvironment, ShadowedModule, imported_names,
-    left_out_by_the_build, shadowed_imports, shadowed_modules,
+    BuildInput, IMPORT_RULE, PredictedTree, PythonSearch, ResolverEnvironment, ShadowedModule,
+    imported_names, left_out_by_the_build, shadowed_imports, shadowed_modules,
 };
 use ty_python_core::{ProgramFile, global_scope};
 
@@ -36,8 +36,20 @@ fn shadowed_first_party_modules<'db>(
         project_root.is_some_and(|root| left_out_by_the_build(db, root, path, input))
             || db.leaves_out_of_build(path, input)
     };
-    let tree = PredictedTree::new(db, resolver_environment, project_root, &leaves_out);
-    shadowed_modules(db, resolver_environment, project_root, &tree)
+    let tree = PredictedTree::new(
+        db,
+        resolver_environment,
+        project_root,
+        PythonSearch::Merged,
+        &leaves_out,
+    );
+    shadowed_modules(
+        db,
+        resolver_environment,
+        project_root,
+        PythonSearch::Merged,
+        &tree,
+    )
 }
 
 /// every name `file` imports that `by check` resolves to another module than python would import
@@ -54,12 +66,19 @@ fn shadowed_imports_of<'db>(
         project_root.is_some_and(|root| left_out_by_the_build(db, root, path, input))
             || db.leaves_out_of_build(path, input)
     };
-    let tree = PredictedTree::new(db, resolver_environment, project_root, &leaves_out);
+    let tree = PredictedTree::new(
+        db,
+        resolver_environment,
+        project_root,
+        PythonSearch::Merged,
+        &leaves_out,
+    );
     let imports = imported_names(db, resolver_environment, file.file(db));
     shadowed_imports(
         db,
         resolver_environment,
         project_root,
+        PythonSearch::Merged,
         &tree,
         imports.iter().map(|(name, _)| name.clone()),
     )

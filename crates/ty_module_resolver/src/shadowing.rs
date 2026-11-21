@@ -328,6 +328,20 @@ impl Tree for LaidOutTree<'_> {
     }
 }
 
+/// how the build lays the project out, and so where python looks for its modules
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PythonSearch<'a> {
+    /// every module root laid out in one directory, each file below the deepest root holding it
+    /// and each file below none relative to the project root, which python searches before
+    /// `PYTHONPATH`
+    Merged,
+    /// every file at its path below the project root, each search path of the checker's inside
+    /// the project its own directory, searched in the checker's order after `PYTHONPATH`, and
+    /// `head`, where there is one, ahead of them all: the directory python puts at the head of
+    /// `sys.path`, the project root for a module run and a script's own directory for a script
+    Mirror { head: Option<&'a SystemPath> },
+}
+
 /// the tree the build would lay the project out in, worked out from the project's files: each
 /// file below a placement root at its path below the deepest one holding it, and each file below
 /// none at its path below the project root
@@ -351,11 +365,15 @@ impl<'a> PredictedTree<'a> {
         db: &dyn Db,
         resolver_environment: ResolverEnvironment<'a>,
         project_root: Option<&'a SystemPath>,
+        search: PythonSearch<'_>,
         leaves_out: &'a LeavesOut<'a>,
     ) -> Self {
-        let mut bases = match project_root {
-            Some(project_root) => placement_roots(db, resolver_environment, project_root),
-            None => resolver_environment
+        let mut bases = match (project_root, search) {
+            (Some(project_root), PythonSearch::Mirror { .. }) => vec![project_root.to_path_buf()],
+            (Some(project_root), PythonSearch::Merged) => {
+                placement_roots(db, resolver_environment, project_root)
+            }
+            (None, _) => resolver_environment
                 .search_paths(db)
                 .first_party_roots()
                 .map(SystemPath::to_path_buf)
@@ -1203,9 +1221,11 @@ pub fn shadowed_modules(
     db: &dyn Db,
     resolver_environment: ResolverEnvironment<'_>,
     project_root: Option<&SystemPath>,
+    search: PythonSearch<'_>,
     tree: &dyn Tree,
 ) -> Box<[ShadowedModule]> {
-    let (mut walk, providers, path) = walk_of(db, resolver_environment, project_root, tree, false);
+    let (mut walk, providers, path) =
+        walk_of(db, resolver_environment, project_root, search, tree, false);
     walk.level(None, &providers, &path);
     walk.found.into_boxed_slice()
 }
@@ -1227,10 +1247,11 @@ pub fn shadowed_imports(
     db: &dyn Db,
     resolver_environment: ResolverEnvironment<'_>,
     project_root: Option<&SystemPath>,
+    search: PythonSearch<'_>,
     tree: &dyn Tree,
     imported: impl IntoIterator<Item = ModuleName>,
 ) -> Box<[ShadowedModule]> {
-    let (mut walk, _, top) = walk_of(db, resolver_environment, project_root, tree, true);
+    let (mut walk, _, top) = walk_of(db, resolver_environment, project_root, search, tree, true);
     // what each name asked about leaves python to search for the names inside it, `None` where
     // nothing below it needs asking about
     let mut asked: FxHashMap<ModuleName, Option<Vec<PythonDirectory>>> = FxHashMap::default();
@@ -1306,6 +1327,7 @@ fn walk_of<'db, 'a>(
     db: &'db dyn Db,
     resolver_environment: ResolverEnvironment<'db>,
     project_root: Option<&SystemPath>,
+    search: PythonSearch<'_>,
     tree: &'a dyn Tree,
     imported: bool,
 ) -> (Walk<'db, 'a>, Vec<SystemPathBuf>, Vec<PythonDirectory>) {
@@ -1338,10 +1360,7 @@ fn walk_of<'db, 'a>(
             providers.push(project_root.to_path_buf());
         }
     }
-    let path: Vec<PythonDirectory> = std::iter::once(PythonDirectory::Tree(Vec::new()))
-        .chain(python_path.iter().cloned().map(PythonDirectory::System))
-        .chain(std::iter::once(PythonDirectory::Rest))
-        .collect();
+    let path = python_search_path(db, resolver_environment, project_root, search, python_path);
     let walk = Walk {
         db,
         resolver_environment,
@@ -1352,6 +1371,68 @@ fn walk_of<'db, 'a>(
         imported,
     };
     (walk, providers, path)
+}
+
+/// the directories python searches for a top-level name, in order, for the project laid out as
+/// `search` says: `PYTHONPATH` being `python_path`
+fn python_search_path(
+    db: &dyn Db,
+    resolver_environment: ResolverEnvironment<'_>,
+    project_root: Option<&SystemPath>,
+    search: PythonSearch<'_>,
+    python_path: &[SystemPathBuf],
+) -> Vec<PythonDirectory> {
+    let in_tree = |path: &SystemPath| -> Option<PythonDirectory> {
+        let relative = path.strip_prefix(project_root?).ok()?;
+        Some(PythonDirectory::Tree(
+            relative
+                .components()
+                .map(|component| component.as_str().to_owned())
+                .collect(),
+        ))
+    };
+    let mut path = Vec::new();
+    match search {
+        PythonSearch::Merged => {
+            path.push(PythonDirectory::Tree(Vec::new()));
+            path.extend(python_path.iter().cloned().map(PythonDirectory::System));
+        }
+        PythonSearch::Mirror { head } => {
+            // python puts the head first, then `PYTHONPATH`, which holds the extra paths the
+            // checker reads first and then the first-party roots: `by run` and the launcher a build
+            // writes give it the extra paths of the project's configuration, the user's own
+            // entries and the module roots, in the checker's order
+            if let Some(head) = head {
+                path.extend(
+                    in_tree(head).or_else(|| Some(PythonDirectory::System(head.to_path_buf()))),
+                );
+            }
+            for search_path in search_paths(db, resolver_environment, ModuleResolveMode::Typing) {
+                let Some(system) = search_path.as_system_path() else {
+                    continue;
+                };
+                if !(search_path.is_extra()
+                    || search_path.is_first_party()
+                    || search_path.is_editable())
+                {
+                    continue;
+                }
+                let directory = if python_path.iter().any(|entry| entry.as_path() == system) {
+                    PythonDirectory::System(system.to_path_buf())
+                } else if let Some(directory) = in_tree(system) {
+                    directory
+                } else {
+                    // a search path outside the project, which nothing lays out
+                    continue;
+                };
+                if !path.contains(&directory) {
+                    path.push(directory);
+                }
+            }
+        }
+    }
+    path.push(PythonDirectory::Rest);
+    path
 }
 
 /// every module an import statement of `file` names, with the statement: the module of an
