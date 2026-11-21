@@ -3834,25 +3834,29 @@ def privately(*names):
     return tuple(modules)
 
 
-# the modules the lock is taken with, imported the first time it is
+# the modules the lock is taken with, imported by the first `hold()`, which is before the program
+# runs: imported later, `privately` would change the `sys.path` and `sys.modules` the program is
+# using
 _LOCKING = None
+
+
+def _locking():
+    global _LOCKING
+    if _LOCKING is None:
+        _LOCKING = privately("ctypes", "ctypes.wintypes") if os.name == "nt" else privately("fcntl")
+    return _LOCKING
 
 
 def _lock_shared(fd):
     # the lock `by` takes on the file, which is `flock`'s, and `LockFileEx`'s over the whole file
     # on windows, where python has no call for one that is shared
-    global _LOCKING
     if os.name != "nt":
-        if _LOCKING is None:
-            _LOCKING = privately("fcntl")
-        (fcntl,) = _LOCKING
+        (fcntl,) = _locking()
         fcntl.flock(fd, fcntl.LOCK_SH)
         return
     import msvcrt
 
-    if _LOCKING is None:
-        _LOCKING = privately("ctypes", "ctypes.wintypes")
-    ctypes, _ = _LOCKING
+    ctypes, _ = _locking()
     wintypes = ctypes.wintypes
 
     class Overlapped(ctypes.Structure):
@@ -3885,7 +3889,7 @@ def _still_held():
     # can close it, as a daemon closing every descriptor it inherited does, and open another file
     # on the number it had
     try:
-        found = os.fstat(_HELD[0])
+        found = native.fstat(_HELD[0])
     except OSError:
         return False
     return (found.st_dev, found.st_ino) == _HELD[1]
@@ -3898,42 +3902,42 @@ def hold():
     the program started can outlive the program and the `by` that ran it, and holds it itself.
 
     Asked again, it takes the lock again when this python closed the descriptor it held it
-    through. A python that runs another program in its place, by `os.exec*`, hands it the
-    descriptor, which a python takes over (see `_exec_holding`), and no process it starts
-    inherits it."""
+    through. One that runs this python again in its place hands that one the descriptor (see
+    `_hand_over`), and no other process inherits it."""
     global _HELD
     if _HELD is not None:
         if _still_held():
             return True
         _HELD = None
+    _locking()
     project = os.path.dirname(os.path.dirname(_RUN))
     lock = os.path.join(project, "locks", os.path.basename(_RUN))
     fd = _handed(lock)
     if fd is None:
         try:
-            fd = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o666)
+            fd = native.open(lock, os.O_RDONLY | os.O_CREAT, 0o666)
         except OSError:
             return False
         try:
             _lock_shared(fd)
         except OSError:
-            os.close(fd)
+            native.close(fd)
             return False
     try:
-        opened = os.fstat(fd)
+        opened = native.fstat(fd)
     except OSError:
-        os.close(fd)
+        native.close(fd)
         return False
     if not os.path.isfile(os.path.join(_RUN, "_by_runner.py")):
-        os.close(fd)
+        native.close(fd)
         return False
     _HELD = (fd, (opened.st_dev, opened.st_ino))
-    _exec_holding()
+    _watch_execs()
     return True
 
 
-# the environment variable through which a python that runs another program in its place hands it
-# the descriptor it holds the run directory's lock through, as `<descriptor>:<device>:<inode>`
+# the environment variable through which a python hands the python it runs again in its place the
+# descriptor it holds the run directory's lock through, as `<descriptor>:<device>:<inode>`
 _HANDED = "_BY_RUN_LOCK"
 
 
@@ -3946,8 +3950,8 @@ def _handed(lock):
         return None
     try:
         fd, device, inode = (int(part) for part in handed.split(":"))
-        found = os.fstat(fd)
-        expected = os.stat(lock)
+        found = native.fstat(fd)
+        expected = native.stat(lock)
     except (ValueError, OSError):
         return None
     if (found.st_dev, found.st_ino) != (device, inode) or (
@@ -3955,46 +3959,85 @@ def _handed(lock):
         expected.st_ino,
     ) != (device, inode):
         return None
-    os.set_inheritable(fd, False)
+    native.set_inheritable(fd, False)
     return fd
 
 
-_EXEC_HOLDING = False
+# the audit events python raises as it starts a program, in this process's place or in one of its
+# own, before it does
+_STARTING = frozenset(
+    (
+        "os.exec",
+        "os.fork",
+        "os.forkpty",
+        "os.posix_spawn",
+        "os.spawn",
+        "os.startfile",
+        "os.system",
+        "pty.spawn",
+        "subprocess.Popen",
+    )
+)
+# whether the descriptor is handed to the program python is about to run in this one's place
+_HANDING = False
+_WATCHING = False
 
 
-def _exec_holding():
-    """Have `os.execv` and `os.execve`, through which each of `os.exec*` runs a program in this
-    python's place, hand that program the descriptor this python holds the run directory's lock
-    through, so a python it is holds the run directory from the moment this one ends: the
-    descriptor is inherited only across that exec, and the python takes it over, where one it
+def _watch_execs():
+    # an audit hook, which leaves `os.exec*` the interpreter's own, its signature, its pickling and
+    # its errors among them
+    global _WATCHING
+    if not _WATCHING and os.name != "nt" and hasattr(sys, "addaudithook"):
+        _WATCHING = True
+        sys.addaudithook(_hand_over)
+
+
+def _hand_over(event, args):
+    """Hand the descriptor this python holds the run directory through to this python run again in
+    its place by `os.exec*`, so it holds the run directory from the moment this one ends: the
+    descriptor is inheritable across that exec alone, and the python takes it over, where one it
     opened anew would be a second, and a gap before it took the lock would let the cache collect
-    the run directory. Nothing else inherits it, a program this python starts as a process of
-    its own among them, which takes the lock itself if it is a python of the program's."""
-    global _EXEC_HOLDING
-    if _EXEC_HOLDING:
+    the run directory.
+
+    The program run in its place is this python when the exec runs this interpreter with the
+    environment this process has, as `os.execv` and every `os.exec*` given no environment do: it
+    imports the run's `boot` through the PYTHONPATH it inherits. Any other program, or an
+    environment the program gave, which `by` adds nothing to, gets nothing: a python of the program
+    started so takes the lock itself, as one it starts as a process of its own does. Once python
+    starts any other program, an exec having failed, the descriptor is no longer inheritable.
+
+    On windows, an exec is a new process, and the lock the process that started it took is
+    released as it ends, whatever handles it passed on, so nothing is handed over."""
+    global _HANDING
+    if event not in _STARTING:
         return
-    _EXEC_HOLDING = True
-    execute = os.execve
+    try:
+        hand = event == "os.exec" and _runs_this_python(*args)
+        if hand == _HANDING:
+            return
+        if hand:
+            fd, (device, inode) = _HELD
+            native.putenv(_HANDED, "%d:%d:%d" % (fd, device, inode))
+            native.set_inheritable(fd, True)
+        else:
+            native.unsetenv(_HANDED)
+            if _HELD is not None and _still_held():
+                native.set_inheritable(_HELD[0], False)
+        _HANDING = hand
+    except Exception:
+        # an audit hook that raises fails what python was about to do
+        pass
 
-    def execve(path, args, env):
-        if _HELD is None or not _still_held():
-            return execute(path, args, env)
-        fd, (device, inode) = _HELD
-        handed = dict(env)
-        handed[_HANDED] = "%d:%d:%d" % (fd, device, inode)
-        os.set_inheritable(fd, True)
-        try:
-            return execute(path, args, handed)
-        finally:
-            os.set_inheritable(fd, False)
 
-    def execv(path, args):
-        return execve(path, args, os.environ)
-
-    execve.__doc__ = execute.__doc__
-    execv.__doc__ = os.execv.__doc__
-    os.execve = execve
-    os.execv = execv
+def _runs_this_python(path, args, env):
+    # whether an exec of `path` with `env`, `None` for the environment this process has, runs this
+    # interpreter with it
+    if env is not None or _HELD is None or not _still_held() or isinstance(path, int):
+        return False
+    try:
+        return bool(sys.executable) and os.path.samefile(path, sys.executable)
+    except (OSError, TypeError, ValueError):
+        return False
 
 
 def _load(name, path):

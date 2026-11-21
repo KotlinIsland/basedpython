@@ -364,13 +364,18 @@ its canonical path:
     directory and by every python running the program, the program's own and each it
     starts, which `_by_boot` takes it in before it reads anything else of the run
     directory, and its modification time is when it last started one. a python that
-    runs another program in its place, through `os.execv` or `os.execve`, which every
-    `os.exec*` goes through, hands it the descriptor it holds the lock through (named in
-    `_BY_RUN_LOCK` in that program's environment alone), so the run directory is held
-    until that one ends, and a python takes the descriptor over rather than opening a
-    second. no other process inherits it: one a python starts takes the lock itself if it
-    is one of the program's, and one that is not, a shell `os.system` runs say, holds
-    nothing. one that closes the descriptor, as a daemon closing every descriptor it
+    runs this interpreter again in its place with the environment it has, as `os.execv`
+    and every `os.exec*` given no environment do, hands it the descriptor it holds the
+    lock through (named in `_BY_RUN_LOCK`, which it puts in the process's environment
+    for that exec alone), so the run directory is held until that one ends, and the
+    python takes the descriptor over rather than opening a second. `_by_boot` sees the
+    exec through python's audit hook for it (`_hand_over`), which leaves `os.exec*` the
+    interpreter's own. no other process inherits the descriptor: another program run in
+    its place, or one given an environment of the program's, which nothing is added to,
+    and one a python starts, which takes the lock itself if it is one of the program's.
+    on windows, where an exec starts a new process, and the lock a process took is
+    released as it ends whatever handles it passed on, nothing is handed over, and the
+    python run in its place takes the lock as it starts. one that closes the descriptor, as a daemon closing every descriptor it
     inherited does, takes the lock again before it next reads a module out of the cache:
     from then on it holds the run directory, unless the cache collected it meanwhile,
     when the python reads what the cache still holds of it, and a module it holds

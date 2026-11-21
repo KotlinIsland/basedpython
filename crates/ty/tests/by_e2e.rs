@@ -4406,47 +4406,202 @@ fn run_in_place_a_child_that_closed_its_hold_is_told_its_run_directory_was_colle
     );
 }
 
-/// a python of the program that runs another program in its place, through `os.execv`, holds its
-/// run directory until that one ends, which inherits the descriptor the hold was taken through,
-/// whatever program it is: there is no moment between the two at which nothing holds it
+/// a python of the program that runs itself again in its place, through `os.execv`, holds its run
+/// directory until the one in its place ends, which takes over the descriptor the hold was taken
+/// through: there is no moment between the two at which nothing holds it. another program run in
+/// its place holds nothing
 #[cfg(unix)]
 #[test]
 fn run_in_place_a_program_holds_its_run_directory_across_exec() {
+    for (program, held) in [
+        (
+            "[sys.executable, sys.executable, '-c', 'import os, time\\nopen(\"ready\", \"w\").close()\\nwhile not os.path.exists(\"go\"):\\n    time.sleep(0.05)']",
+            true,
+        ),
+        (
+            "['/bin/sh', 'sh', '-c', 'touch ready; while [ ! -f go ]; do sleep 0.05; done']",
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+        fs::write(
+            dir.path().join("main.by"),
+            format!(
+                "import os\n\
+                 import sys\n\
+                 \n\
+                 boot = sys.modules['_by_boot']\n\
+                 project = os.path.dirname(os.path.dirname(boot._RUN))\n\
+                 with open('lock', 'w') as lock:\n    \
+                     lock.write(os.path.join(project, 'locks', os.path.basename(boot._RUN)))\n\
+                 program = {program}\n\
+                 os.execv(program[0], program[1:])\n"
+            ),
+        )
+        .unwrap();
+        let mut by = in_place(dir.path(), cache.path())
+            .arg("main")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn by");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !dir.path().join("ready").exists() {
+            assert!(Instant::now() < deadline, "the program did not exec");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // `by` holds the run directory while the program runs, and the program in its place is
+        // all that can hold it once `by` is gone
+        by.kill().unwrap();
+        by.wait().unwrap();
+        let lock = fs::read_to_string(dir.path().join("lock")).unwrap();
+        let taken = fs::File::open(&lock).unwrap().try_lock();
+        fs::write(dir.path().join("go"), "").unwrap();
+        assert_eq!(
+            matches!(taken, Err(fs::TryLockError::WouldBlock)),
+            held,
+            "{program}: {lock}: {taken:?}"
+        );
+    }
+}
+
+/// what a python of the program hands the python run in its place is no part of a program it
+/// starts otherwise: an environment the program gave an exec is passed on as it is, and neither
+/// it nor another program run in its place inherits the descriptor of the run directory's lock
+#[cfg(unix)]
+#[test]
+fn run_in_place_hands_nothing_to_an_exec_given_an_environment_or_another_program() {
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let count = "import os, sys\n\
+                 lock = os.stat(sys.argv[1])\n\
+                 held = 0\n\
+                 for fd in range(256):\n    \
+                     try:\n        \
+                         found = os.fstat(fd)\n    \
+                     except OSError:\n        \
+                         continue\n    \
+                     held += (found.st_dev, found.st_ino) == (lock.st_dev, lock.st_ino)\n\
+                 print(held, sorted(name for name in os.environ if name.startswith('_BY')))\n";
+    for exec in [
+        "os.execve(sys.executable, [sys.executable, 'count.py', lock], {'ONLY': '1'})",
+        "os.execv('/bin/sh', ['sh', '-c', f'exec {sys.executable} -I count.py {lock}'])",
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("count.py"), count).unwrap();
+        fs::write(
+            dir.path().join("main.by"),
+            format!(
+                "import os\n\
+                 import sys\n\
+                 \n\
+                 boot = sys.modules['_by_boot']\n\
+                 lock = os.path.join(os.path.dirname(os.path.dirname(boot._RUN)), 'locks', os.path.basename(boot._RUN))\n\
+                 {exec}\n"
+            ),
+        )
+        .unwrap();
+        let output = run_in_place(dir.path(), cache.path(), &["main"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{exec}: by run failed:\n{stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "0 []\n",
+            "{exec}: {stderr}"
+        );
+    }
+}
+
+/// `os.execv` and `os.execve` are the interpreter's own in a program run in place, which takes
+/// their keywords, pickles, and passes the environment `os.putenv` changed on to the program run
+/// in its place
+#[cfg(unix)]
+#[test]
+fn run_in_place_leaves_os_exec_the_interpreter_s_own() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "import os\n\
+         import pickle\n\
+         import posix\n\
          import sys\n\
          \n\
-         boot = sys.modules['_by_boot']\n\
-         project = os.path.dirname(os.path.dirname(boot._RUN))\n\
-         with open('lock', 'w') as lock:\n    \
-             lock.write(os.path.join(project, 'locks', os.path.basename(boot._RUN)))\n\
-         os.execv('/bin/sh', ['sh', '-c', 'touch ready; while [ ! -f go ]; do sleep 0.05; done'])\n",
+         print(os.execv == posix.execv, os.execve == posix.execve, pickle.loads(pickle.dumps(os.execv)) == os.execv)\n\
+         os.putenv('PUT_ONLY', 'yes')\n\
+         sys.stdout.flush()\n\
+         os.execve(sys.executable, argv=[sys.executable, '-c', 'import os; print(os.environ.get(\"PUT_ONLY\"))'], env=dict(os.environ, PUT_ONLY='given'))\n",
     )
     .unwrap();
-    let mut by = in_place(dir.path(), cache.path())
-        .arg("main")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to spawn by");
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while !dir.path().join("ready").exists() {
-        assert!(Instant::now() < deadline, "the program did not exec");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // `by` holds the run directory while the program runs, and the program in its place is all
-    // that holds it once `by` is gone
-    by.kill().unwrap();
-    by.wait().unwrap();
-    let lock = fs::read_to_string(dir.path().join("lock")).unwrap();
-    let taken = fs::File::open(&lock).unwrap().try_lock();
-    fs::write(dir.path().join("go"), "").unwrap();
-    assert!(
-        matches!(taken, Err(fs::TryLockError::WouldBlock)),
-        "nothing held {lock}: {taken:?}"
+    fs::write(
+        dir.path().join("put.by"),
+        "import os\n\
+         import sys\n\
+         \n\
+         os.putenv('PUT_ONLY', 'yes')\n\
+         os.execv(sys.executable, [sys.executable, '-c', 'import os; print(os.environ.get(\"PUT_ONLY\"))'])\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "True True True\ngiven\n",
+        "{stderr}"
+    );
+    let output = run_in_place(dir.path(), cache.path(), &["put"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "yes\n", "{stderr}");
+}
+
+/// a python run in place of a python of the program, which takes over the descriptor of the run
+/// directory's lock it is handed, takes the lock again later without changing the `sys.path` its
+/// program reads, as it imports what it takes the lock with as it starts
+#[cfg(unix)]
+#[test]
+fn run_in_place_takes_the_lock_again_without_changing_sys_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    fs::write(dir.path().join("late.by"), "V: int = 1\n").unwrap();
+    fs::write(
+        dir.path().join("again.py"),
+        "import os\n\
+         import sys\n\
+         \n\
+         # what `sys.path` is whenever anything is imported\n\
+         seen = []\n\
+         class Watch:\n    \
+             def find_spec(self, name, path=None, target=None):\n        \
+                 seen.append(list(sys.path))\n        \
+                 return None\n\
+         sys.meta_path.insert(0, Watch())\n\
+         path = list(sys.path)\n\
+         boot = sys.modules['_by_boot']\n\
+         # what a daemon closing every descriptor it inherited does\n\
+         os.close(boot._HELD[0])\n\
+         import late\n\
+         print(late.V, all(each == path for each in seen))\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import os\n\
+         import sys\n\
+         \n\
+         os.execv(sys.executable, [sys.executable, 'again.py'])\n",
+    )
+    .unwrap();
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1 True\n",
+        "{stderr}"
     );
 }
 
