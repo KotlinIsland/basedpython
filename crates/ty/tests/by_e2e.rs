@@ -14353,6 +14353,119 @@ fn check_and_the_wheel_build_ship_a_declared_namespace_package() {
     );
 }
 
+/// an editable install imports from the tree `by build` writes what a wheel of the project
+/// installs, where the wheel installs it, among the installed packages: an installed
+/// distribution's `helpers` is imported, not the module of the project root the wheel does not
+/// ship, nothing of the tree but the shipped packages is importable, a declared namespace package
+/// takes the portion another distribution installs along with its own, and a package a rebuild
+/// adds is imported without installing the project again. the editable wheel is rewritten by the
+/// backend itself
+#[test]
+fn an_editable_install_imports_what_a_wheel_installs() {
+    let scratch = Scratch::new("by_cli_editable_install");
+    let project = scratch.join("project");
+    let site = scratch.join("site-packages");
+    write_project(
+        &project,
+        &[
+            (
+                "pyproject.toml",
+                "[build-system]\nrequires = [\"basedpython\"]\nbuild-backend = \"basedpython.build\"\n\n\
+                 [project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n\
+                 [tool.ty.environment]\nroot = [\"src\", \".\"]\nnamespace-packages = [\"src/acme\"]\n",
+            ),
+            (
+                "src/app/__init__.by",
+                "def main() -> str:\n    return \"app\"\n",
+            ),
+            ("src/acme/thing.by", "T: str = \"thing\"\n"),
+            ("helpers.py", "H = \"project\"\n"),
+            ("tests/test_app.py", "import app\n"),
+        ],
+    );
+    // what the environment installs beside the project: a distribution of a top-level `helpers`,
+    // and another portion of the namespace package
+    write_project(
+        &site,
+        &[
+            ("helpers/__init__.py", "H = \"distribution\"\n"),
+            ("acme/other.py", "O = \"other\"\n"),
+        ],
+    );
+    let built = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .arg("build")
+        .current_dir(&project)
+        .output()
+        .expect("failed to spawn by");
+    assert!(built.status.success(), "{built:?}");
+
+    // the editable wheel the packaging backend hands back: a `.pth` and the record of it
+    let wheel = scratch.join("s-0-py3-none-any.whl");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let backend = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python");
+    let rewrite = "\
+import sys, zipfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import basedpython.build as backend
+wheel, tree, site = map(Path, sys.argv[2:])
+with zipfile.ZipFile(wheel, 'w') as archive:
+    archive.writestr('s.pth', '/nowhere\\n')
+    archive.writestr('s-0.dist-info/RECORD', 's.pth,sha256=x,9\\ns-0.dist-info/RECORD,,\\n')
+backend._point_at_tree(wheel, tree)
+zipfile.ZipFile(wheel).extractall(site)
+";
+    let rewritten = without_user_configuration(&mut Command::new(&python))
+        .args(["-c", rewrite])
+        .arg(&backend)
+        .arg(&wheel)
+        .arg(project.join("build"))
+        .arg(&site)
+        .current_dir(&project)
+        .output()
+        .expect("python runs");
+    assert!(rewritten.status.success(), "{rewritten:?}");
+
+    let import = |program: &str| {
+        let output = without_user_configuration(&mut Command::new(&python))
+            .args(["-I", "-c"])
+            .arg(format!(
+                "import site, sys\nsite.addsitedir(sys.argv[1])\n{program}"
+            ))
+            .arg(&site)
+            .current_dir(&scratch)
+            .output()
+            .expect("python runs");
+        assert!(output.status.success(), "{program}\n{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert_eq!(
+        import(
+            "import app, helpers, acme.thing, acme.other\n\
+             print(app.main(), helpers.H, acme.thing.T, acme.other.O)\n\
+             print(app.__file__.endswith('build/src/app/__init__.py'.replace('/', __import__('os').sep)))\n\
+             for name in ['tests', 'src', 'scripts', '_by_launch', '_by_sourcemap']:\n\
+             \x20   try:\n\
+             \x20       __import__(name)\n\
+             \x20       print('imported', name)\n\
+             \x20   except ImportError:\n\
+             \x20       pass\n"
+        ),
+        "app distribution thing other\nTrue\n"
+    );
+
+    write_project(&project, &[("src/extra/__init__.by", "E: int = 1\n")]);
+    let rebuilt = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .arg("build")
+        .current_dir(&project)
+        .output()
+        .expect("failed to spawn by");
+    assert!(rebuilt.status.success(), "{rebuilt:?}");
+    assert_eq!(import("import extra\nprint(extra.E)\n"), "1\n");
+}
+
 /// a wheel installs its packages into the directory every other distribution of the environment
 /// installed into: a package the project ships that another distribution installed too is
 /// reported by `by check` and refused by the build the backend packages from, as installing the

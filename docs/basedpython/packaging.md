@@ -282,9 +282,19 @@ uv sync
 
 installs the project pointing at `build/` — `by build`'s own output directory, so
 a plain `by build` is what refreshes an editable install. run it after editing, the same way any compiled language
-rebuilds before its changes are visible. `build/` mirrors the project, so the install's
-`.pth` names each of its module roots there, `build/src` of a src-layout project, in the
-order the checker reads them
+rebuilds before its changes are visible, a package the build adds included
+
+an editable install imports what a wheel of the project installs, where the wheel
+installs it: the packages of its packaging roots and the namespace packages it
+declares there, among the installed packages, each from `build/`. that is what
+`by check` asks of an installed project (see
+[a name a wheel installs differently](features/packages.md#a-name-a-wheel-installs-differently)).
+the rest of `build/` mirrors the project too, its tests, its scripts and the modules
+at the top of the project root, but none of it is something an install of the
+project imports, so none of it is importable through one: a top-level `helpers.py`
+of the project is not the `helpers` of the environment, any more than it is once
+the wheel is installed. the install's `.pth` runs an import hook it ships beside it,
+which reads what to import from the build, rather than naming directories of it
 
 ## a single-module project
 

@@ -186,6 +186,11 @@ pub struct BuildRecord {
     /// their names, `.` the top
     #[serde(default)]
     pub(crate) search_path: SearchPathRecord,
+    /// the top-level packages a wheel of the project installs, each with the directories of the
+    /// tree that hold it, relative to the tree, `/` between their names, `.` the top: what an
+    /// editable install of the project imports from the tree, which reads this as it starts
+    #[serde(default)]
+    pub(crate) installs: BTreeMap<String, Vec<String>>,
     pub(crate) config: ConfigRecord,
 }
 
@@ -226,6 +231,7 @@ impl BuildRecord {
                 extra: Vec::new(),
                 roots: vec![".".to_owned()],
             },
+            installs: BTreeMap::new(),
             config: ConfigRecord {
                 min_version: config.min_version.to_string(),
                 soundness: spell_soundness(config.soundness),
@@ -244,6 +250,13 @@ impl BuildRecord {
             search_path,
             ..self
         }
+    }
+
+    /// the record, with the top-level packages a wheel of the project installs, each with the
+    /// directories of the tree that hold it
+    #[must_use]
+    pub fn with_installs(self, installs: BTreeMap<String, Vec<String>>) -> Self {
+        Self { installs, ..self }
     }
 
     /// The record as it is written into the tree: pretty-printed, newline
@@ -662,6 +675,7 @@ mod tests {
             runtime_at_root: false,
             layout: crate::staging::TreeLayout::Wheel,
             search_path: super::SearchPathRecord::default(),
+            installs: BTreeMap::new(),
             config: ConfigRecord {
                 min_version: "three point twelve".to_owned(),
                 soundness: "none".to_owned(),

@@ -27,7 +27,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
-import json
 import os
 import re
 import shutil
@@ -136,11 +135,11 @@ def build_editable(
     # an editable install is a pointer at a directory, so the directory has to
     # outlive the build. it is the same one `by build` writes, which is what
     # makes the install editable at all: transpiled python is what gets imported,
-    # and re-running the build is what updates it. that tree mirrors the
-    # project, its module roots directories of it, so the install's `.pth`
-    # names each of them, in the order `by check` reads them, as the tree's
-    # launcher gives them to a program. the editable wheel itself, all but its
-    # `.pth`, is packaged from a tree laid out as a wheel installs the project
+    # and re-running the build is what updates it. the tree mirrors the whole
+    # project, so the install does not put its directories on `sys.path`: it
+    # imports from it what a wheel of the project installs, where the wheel
+    # installs it (see `_editable.py`). the editable wheel itself, all but that,
+    # is packaged from a tree laid out as a wheel installs the project
     tree = Path.cwd() / EDITABLE_STAGING_DIRECTORY
     target = _target_version(config_settings)
     arguments = ["build", "--out", str(tree)]
@@ -151,7 +150,7 @@ def build_editable(
         editable = _delegate(
             "build_editable", staging, wheel_directory, config_settings
         )
-    _point_at_mirror(Path(wheel_directory) / editable, tree)
+    _point_at_tree(Path(wheel_directory) / editable, tree)
     if target is None:
         return editable
     # an editable wheel is a pointer, but it is still selected on its tag, so it
@@ -159,17 +158,10 @@ def build_editable(
     return _retag(Path(wheel_directory) / editable, target)
 
 
-def _point_at_mirror(wheel: Path, tree: Path) -> None:
-    """Have the `.pth` of the editable `wheel` name the directories of `tree` a
-    program run from it is given on `sys.path`, which its `_by_build.json`
-    records as its `searchPath`: the extra paths, then the module roots."""
-    record = json.loads((tree / "_by_build.json").read_text(encoding="utf-8"))
-    search_path = record["searchPath"]
-    lines = [
-        str((tree / Path(*entry.split("/"))).resolve()) + "\n"
-        for entry in [*search_path["extra"], *search_path["roots"]]
-    ]
-    pth = "".join(lines).encode("utf-8")
+def _point_at_tree(wheel: Path, tree: Path) -> None:
+    """Have the editable `wheel` import the project from `tree`, which `by build`
+    wrote: its `.pth` runs the import hook it ships beside it, one module per
+    project, so that two editable installs in one environment keep theirs apart."""
     entries = _read_wheel(wheel)
     pointers = [
         entry for entry in entries if "/" not in entry and entry.endswith(".pth")
@@ -178,12 +170,32 @@ def _point_at_mirror(wheel: Path, tree: Path) -> None:
         raise BuildError(
             "the editable wheel does not hold exactly one `.pth` to point at the build"
         )
+    name = _normalized_name(_read_project_metadata(Path.cwd())["name"])
+    hook, pth = _editable_files(name, tree)
     info, _ = entries[pointers[0]]
     entries[pointers[0]] = (info, pth)
+    hook_entry = f"_by_editable_{name}.py"
+    if hook_entry in entries:
+        raise BuildError(f"the editable wheel already holds a `{hook_entry}`")
+    hook_info = zipfile.ZipInfo(hook_entry, date_time=info.date_time)
+    hook_info.external_attr = info.external_attr
+    hook_info.compress_type = zipfile.ZIP_DEFLATED
+    entries[hook_entry] = (hook_info, hook)
     record_entry = _dist_info_entry(entries, "RECORD")
     record_info, recorded = entries[record_entry]
-    entries[record_entry] = (record_info, _rerecord(recorded, pointers[0], pth))
+    recorded = _rerecord(recorded, pointers[0], pth)
+    recorded = _record_added(recorded, hook_entry, hook)
+    entries[record_entry] = (record_info, recorded)
     _write_wheel(wheel, entries)
+
+
+def _editable_files(name: str, tree: Path) -> tuple[bytes, bytes]:
+    """The import hook an editable install of the project `name` ships, and the
+    `.pth` that runs it for `tree`."""
+    hook = (Path(__file__).parent / "_editable.py").read_bytes()
+    module = f"_by_editable_{name}"
+    pth = f"import {module}; {module}.install({str(tree.resolve())!r})\n"
+    return hook, pth.encode("utf-8")
 
 
 def build_sdist(
@@ -504,6 +516,19 @@ def _rerecord(record: bytes, path: str, payload: bytes) -> bytes:
     if not seen:
         raise BuildError(f"`RECORD` does not mention `{path}`")
     return "".join(rewritten).encode("utf-8")
+
+
+def _record_added(record: bytes, path: str, payload: bytes) -> bytes:
+    """`RECORD` with a line for `path`, a file added to the wheel, which an
+    installer verifies like any other."""
+    digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=")
+    line = f"{path},sha256={digest.decode('ascii')},{len(payload)}\n"
+    lines = record.decode("utf-8").splitlines(keepends=True)
+    if any(existing.split(",")[0] == path for existing in lines):
+        raise BuildError(f"`RECORD` already mentions `{path}`")
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    return ("".join([line, *lines])).encode("utf-8")
 
 
 # ── delegation ───────────────────────────────────────────────────────────────

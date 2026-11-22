@@ -30,7 +30,7 @@ use by_stage::emit::{
 };
 use by_stage::interpreter::{Interpreter, discover_interpreter};
 use by_stage::packages::{
-    PackageKind, directory_packages, marked_directories, stage_package_initializers,
+    PackageKind, directory_packages, installs, marked_directories, stage_package_initializers,
     staged_packages,
 };
 use by_stage::project::{
@@ -1423,28 +1423,17 @@ pub(crate) fn cmd_build(
     // the sourcemap and the package markers describe the tree that was written,
     // so they are staged whether or not something was reported — a `build/` a
     // debugger cannot read is worse than one built from a partial check
-    stage_verbatim(&db, &root, &roots, &mut staging)?;
-    stage_package_initializers(&db, &mut staging)?;
-    stage_runtime(&mut staging, &layout, &requirements)?;
-    stage_by_typed_markers(&db, &mut staging, &roots, &root)?;
-    let search_path = stage_tree_start(&db, &mut staging, &root)?;
-    // a tree laid out by module is not started through anything of by's: it is imported, or run
-    // as python runs any module. a mirror is started through its launcher
-    write_sourcemap_module(
-        &mut staging,
-        &entries,
-        &OwnCode {
-            launcher: launcher_of(layout_of_tree),
-            files: layout.files().chain(launcher_of(layout_of_tree)).collect(),
-        },
-    )?;
-    // `build/` outlives the build that wrote it and is what a debugger, a test
-    // runner or an editor plugin later reads, so it carries the same record a
-    // `run` tree does. no entry module: a build is not pointed at one
-    stage_build_record(
-        &mut staging,
-        &BuildRecord::new(&root, &roots, false, &layout, &config)?.with_search_path(search_path),
-    )?;
+    RestOfTree {
+        db: &db,
+        root: &root,
+        roots: &roots,
+        layout: &layout,
+        requirements: &requirements,
+        entries: &entries,
+        config: &config,
+        compiled: false,
+    }
+    .stage(&mut staging)?;
     if print_manifest {
         print_build_manifest(&db, &staging, &roots, &root, &requirements)?;
     }
@@ -1459,6 +1448,61 @@ pub(crate) fn cmd_build(
     }
     eprintln!("\nbuild complete ({file_count} files)");
     Ok(ExitStatus::Success)
+}
+
+/// everything of a tree but the modules written into it, which `by build` and `by compile` write
+/// the same: the files carried over, the initializers, the runtime, the markers, what starts a
+/// program from it, and the record of it, which an editable install imports from
+struct RestOfTree<'a> {
+    db: &'a ProjectDatabase,
+    root: &'a Path,
+    roots: &'a [PathBuf],
+    layout: &'a RuntimeLayout,
+    requirements: &'a by_transforms::RuntimeRequirements,
+    entries: &'a [TracebackEntry],
+    config: &'a Config,
+    /// whether the tree holds modules compiled to native extensions
+    compiled: bool,
+}
+
+impl RestOfTree<'_> {
+    fn stage(self, staging: &mut Staging) -> anyhow::Result<()> {
+        let Self {
+            db,
+            root,
+            roots,
+            layout,
+            requirements,
+            entries,
+            config,
+            compiled,
+        } = self;
+        stage_verbatim(db, root, roots, staging)?;
+        stage_package_initializers(db, staging)?;
+        stage_runtime(staging, layout, requirements)?;
+        stage_by_typed_markers(db, staging, roots, root)?;
+        let search_path = stage_tree_start(db, staging, root)?;
+        // a tree laid out by module is not started through anything of by's: it is imported, or
+        // run as python runs any module. a mirror is started through its launcher
+        let launcher = launcher_of(staging.layout());
+        write_sourcemap_module(
+            staging,
+            entries,
+            &OwnCode {
+                launcher: launcher.clone(),
+                files: layout.files().chain(launcher).collect(),
+            },
+        )?;
+        // the tree outlives the command that wrote it and is what a debugger, a test runner or an
+        // editor plugin later reads, so it carries the same record a `run` tree does. no entry
+        // module: neither command is pointed at one
+        stage_build_record(
+            staging,
+            &BuildRecord::new(root, roots, compiled, layout, config)?
+                .with_search_path(search_path)
+                .with_installs(installs(&staged_packages(db, staging, roots, root))),
+        )
+    }
 }
 
 /// what a program started from the tree `staging` lays out is given on `sys.path`, and, for a
@@ -1651,6 +1695,7 @@ pub(crate) fn cmd_compile(
     let out_dir = output_dir(&cwd, output, &project);
     let mut compiled = 0usize;
     let mut declined_total = 0usize;
+
     // one database for the whole project, which is what the output tree is written from: every
     // module of it reaches the tree, as `by build` would write it
     let (db, claimed, rebuilder, root) =
@@ -1985,41 +2030,25 @@ pub(crate) fn cmd_compile(
         // the tree has to be finished either way — `stage_verbatim` in particular
         // is where a file the project keeps on top of an artefact is reported,
         // which is a failure this change deliberately introduced
-        if let Err(error) = stage_verbatim(&db, &root, &roots, &mut staging) {
-            break 'compiling Err(error);
-        }
-        if let Err(error) = stage_package_initializers(&db, &mut staging) {
-            break 'compiling Err(error);
-        }
-        if let Err(error) = stage_runtime(&mut staging, &layout, &requirements) {
-            break 'compiling Err(error);
-        }
-        if let Err(error) = stage_by_typed_markers(&db, &mut staging, &roots, &root) {
-            break 'compiling Err(error);
-        }
-        let search_path = match stage_tree_start(&db, &mut staging, &root) {
-            Ok(search_path) => search_path,
-            Err(error) => break 'compiling Err(error),
-        };
-        let own = OwnCode {
-            launcher: launcher_of(layout_of_tree),
-            files: layout.files().chain(launcher_of(layout_of_tree)).collect(),
-        };
-        if let Err(error) = write_sourcemap_module(&mut staging, &entries, &own) {
-            break 'compiling Err(error);
-        }
-        // whether the tree actually *holds* extensions, which is the question a
+        //
+        // whether the tree actually *holds* extensions is the question a
         // reader of the record is asking — `--emit-c-only` writes the generated C
         // and stops, so its tree is as replaceable one file at a time as a
         // `by build`'s. the generated `.c` beside it is then a description of the
         // source at the time it was written, and a later re-stage does not
         // regenerate it; nothing loads it, so the two are allowed to drift
-        let holds_extensions = !emit_c_only && compiled > 0;
-        if let Err(error) = stage_build_record(
-            &mut staging,
-            &BuildRecord::new(&root, &roots, holds_extensions, &layout, &tree_config)?
-                .with_search_path(search_path),
-        ) {
+        if let Err(error) = (RestOfTree {
+            db: &db,
+            root: &root,
+            roots: &roots,
+            layout: &layout,
+            requirements: &requirements,
+            entries: &entries,
+            config: &tree_config,
+            compiled: !emit_c_only && compiled > 0,
+        })
+        .stage(&mut staging)
+        {
             break 'compiling Err(error);
         }
         Ok(())

@@ -219,3 +219,26 @@ pub fn marked_directories(staging: &Staging, packages: &[StagedPackage]) -> BTre
     }
     marked
 }
+
+/// each of the packages `packages` by name, with the directories of the tree holding it, in the
+/// form the build record keeps them: relative to the tree, `/` between their names, `.` the top
+pub fn installs(packages: &[StagedPackage]) -> BTreeMap<String, Vec<String>> {
+    let mut installs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for package in packages {
+        let parent = package.directory.parent().unwrap_or(Path::new(""));
+        let names: Vec<&str> = parent
+            .components()
+            .filter_map(|component| component.as_os_str().to_str())
+            .collect();
+        let holder = if names.is_empty() {
+            ".".to_owned()
+        } else {
+            names.join("/")
+        };
+        let holders = installs.entry(package.name.clone()).or_default();
+        if !holders.contains(&holder) {
+            holders.push(holder);
+        }
+    }
+    installs
+}
