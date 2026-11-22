@@ -35143,10 +35143,7 @@ fn generic_functions_and_classes_agree() {
     // *not* erased is the namespace — `Box[int]` has to keep working, and a type
     // built in C answers that through `__class_getitem__`.
     //
-    // the alias *class* differs and is not compared: this hands back the
-    // `types.GenericAlias` a builtin generic gives, where `class Box[T]:` inherits
-    // `Generic`'s and gives a `typing._GenericAlias`. everything either is asked —
-    // `get_origin`, `get_args`, `__origin__`, `str` — answers the same
+    // the alias is the one `Generic` makes, which is what `class Box[T]:` inherits
     agree_python(
         "generics",
         "\
@@ -35187,7 +35184,8 @@ class Pair[A, B]:
             "(lambda b: (b.get(), b.replaced('x'), b.get()))(m.Box(5))",
             "m.Box(5).value",
             "m.Pair(1, 'y').swapped()",
-            // the alias is the same one `list[int]` produces
+            "type(m.Box[int]).__name__",
+            "m.Box[int] is m.Box[int]",
             "str(m.Box[int])",
             "str(m.Pair[int, str])",
             "__import__('typing').get_args(m.Box[int])",
@@ -49762,5 +49760,83 @@ class Small(Box):
              print([type(c.__dict__['__init__']).__name__ for c in (m.Box,)], type(m.Small.__init__).__name__)\n",
         ),
         "['wrapper_descriptor'] wrapper_descriptor"
+    );
+}
+
+#[test]
+fn a_compiled_generic_class_answers_a_subscript_as_generic_does() {
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 13))) {
+        return;
+    }
+    // what `Box[...]` answers is worked out from the class's type parameters: a default is
+    // filled in, a pack takes what is left, a parameter specification takes a list, `None` is
+    // its type and a string a forward reference, too many are refused, and an alias over a
+    // type variable takes the argument later. an alias made by the class's own hand knew
+    // none of it
+    let Some(compiled) = agree_python_built(
+        "genericalias",
+        "\
+from typing import TypeVar
+
+V = TypeVar('V')
+
+
+class Box[T]:
+    def __init__(self, x: T) -> None:
+        self.x = x
+
+
+class Second[A, B = str]:
+    pass
+
+
+class Pack[A, *Ts]:
+    pass
+
+
+class Spec[**P]:
+    pass
+
+
+class Child(Box):
+    pass
+
+
+class Deeper[T](Child):
+    pass
+
+
+class Plain:
+    def at(self) -> int:
+        return 1
+",
+        &[
+            "[(a, type(a).__name__, a.__args__) for a in (m.Box[int], m.Box[None], m.Box['Later'])]",
+            "(m.Second[int], m.Second[int, bytes])",
+            "(m.Pack[int], m.Pack[int, str, bytes], m.Pack[int, *tuple[str, ...]])",
+            "(m.Spec[int, str], m.Spec[[int, str]], m.Spec[...])",
+            "[str(_capture(lambda: c[int, str])) for c in (m.Box, m.Child, m.Plain)]",
+            "(m.Box[m.V], m.Box[m.V].__parameters__, m.Box[m.V][int], m.Box[list[m.V]][int])",
+            "(m.Box.__parameters__, m.Child.__parameters__, m.Deeper.__parameters__)",
+            "(m.Deeper[int], str(_capture(lambda: m.Child[int])))",
+            "(m.Box[int] == m.Box[int], m.Box[int] is m.Box[int], m.Box[int] | None)",
+            "(m.Box[int](3).x, m.Box[int](3).__orig_class__, type(m.Box[int](3)) is m.Box)",
+            "(lambda p: p.loads(p.dumps(m.Box[int])))(__import__('pickle'))",
+            "hasattr(m.Plain, '__parameters__')",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_genericalias as m\n\
+             print([type(vars(c)['__class_getitem__']).__name__ for c in (m.Box, m.Second, m.Pack)])\n",
+        ),
+        "['classmethod_descriptor', 'classmethod_descriptor', 'classmethod_descriptor']"
     );
 }

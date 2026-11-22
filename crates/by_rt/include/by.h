@@ -5047,6 +5047,55 @@ static inline int By_ClassGetitemIsGeneric(PyObject *module_dict, const char *na
     return answer;
 }
 
+/* `cls[item]` for a generic class, as `Generic`'s `__class_getitem__` answers it
+ *
+ * what it answers is worked out from `cls.__parameters__` alone, which
+ * [`By_CarryTypeParameters`] gives an emitted class, so it is called with the class itself:
+ * from 3.12 the method is one written in C that refuses a class `Generic` is not a base of,
+ * and what it calls is the function below */
+static inline PyObject *By_GenericClassGetitem(PyObject *cls, PyObject *item) {
+    static PyObject *subscript = NULL;
+    if (subscript == NULL) {
+        PyObject *typing = PyImport_ImportModule("typing");
+        if (typing == NULL) return NULL;
+#if PY_VERSION_HEX >= 0x030C0000
+        subscript = PyObject_GetAttrString(typing, "_generic_class_getitem");
+#else
+        {
+            PyObject *generic = PyObject_GetAttrString(typing, "Generic");
+            PyObject *bound = generic == NULL
+                                  ? NULL
+                                  : PyObject_GetAttrString(generic, "__class_getitem__");
+            if (bound != NULL) subscript = PyObject_GetAttrString(bound, "__func__");
+            Py_XDECREF(bound);
+            Py_XDECREF(generic);
+        }
+#endif
+        Py_DECREF(typing);
+        if (subscript == NULL) return NULL;
+    }
+    return PyObject_CallFunctionObjArgs(subscript, cls, item, NULL);
+}
+
+/* the type parameters a class statement gave a class, carried off the twin's class
+ *
+ * `Generic` writes them as the class is made, for a class that declares some and for one
+ * that only extends such a class and has none. an emitted generic class has no `Generic`
+ * among its bases to write them */
+static inline int By_CarryTypeParameters(PyObject *twin, PyObject *type) {
+    PyObject *parameters;
+    if (twin == NULL || type == NULL) return 0;
+    if (!PyType_Check(twin) || !PyType_Check(type) || twin == type) return 0;
+    if (((PyTypeObject *)twin)->tp_dict == NULL || ((PyTypeObject *)type)->tp_dict == NULL)
+        return 0;
+    parameters = PyDict_GetItemString(((PyTypeObject *)twin)->tp_dict, "__parameters__");
+    if (parameters == NULL) return PyErr_Occurred() ? -1 : 0;
+    if (PyDict_SetItemString(((PyTypeObject *)type)->tp_dict, "__parameters__", parameters) < 0)
+        return -1;
+    PyType_Modified((PyTypeObject *)type);
+    return 0;
+}
+
 /* [`By_BuildClass`] for a generic class that publishes a `__class_getitem__` in place of
  * `Generic`'s, which hands back the interpreted definition where a base brings one that
  * python finds first */

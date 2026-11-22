@@ -1951,18 +1951,38 @@ fn builds_on_a_generic_entry(module: &ModuleIr, class: &ClassIr) -> bool {
     class.base.is_some() && publishes_class_getitem(module, class)
 }
 
+/// whether a class this module emits takes the type parameters its `class` statement gave it
+/// from its interpreted definition
+///
+/// what `Generic` would have written on it: the class declares type parameters, or extends one
+/// of ours that does
+fn carries_type_parameters(module: &ModuleIr, class: &ClassIr) -> bool {
+    let mut current = Some(class);
+    // bounded by the class count, for the reason [`inherits_layout`] gives
+    for _ in 0..=module.classes.len() {
+        let Some(candidate) = current else {
+            return false;
+        };
+        if publishes_class_getitem(module, candidate) {
+            return true;
+        }
+        current = in_module_base(module, candidate);
+    }
+    false
+}
+
 /// `Box[int]` on a class this module emits
 ///
 /// a class written in python answers a subscript through the `__class_getitem__`
-/// the `class Box[T]:` syntax gives it. a type built in C has to say so itself,
-/// and the alias it hands back is the same one `list[int]` produces
+/// the `class Box[T]:` syntax gives it. a type built in C has to say so itself, and it
+/// says what that one does
 fn emit_class_getitem(module: &ModuleIr, class: &ClassIr, type_name: &str) -> String {
     if !publishes_class_getitem(module, class) {
         return String::new();
     }
     format!(
         "static PyObject *{type_name}_class_getitem(PyObject *cls, PyObject *item) {{\n\
-         \x20   return Py_GenericAlias(cls, item);\n}}\n"
+         \x20   return By_GenericClassGetitem(cls, item);\n}}\n"
     )
 }
 
@@ -12878,6 +12898,13 @@ fn emit_module_init(module: &ModuleIr) -> String {
         // existed, which is why this is not written where the construction is
         if let Some(slot) = slot {
             let _ = writeln!(installed, "    by_type[{slot}] = {type_name}_OBJ;");
+            // before anything can subscript the class, which a constant copied below may
+            if carries_type_parameters(module, class) {
+                let _ = writeln!(
+                    installed,
+                    "    if (By_CarryTypeParameters(by_twin[{slot}], {type_name}_OBJ) < 0) return -1;"
+                );
+            }
         }
         // the awaitable `__anext__` hands back is a type of its own, and an unreadied
         // type has no `tp_free` — `PyObject_New` on one segfaults rather than failing
