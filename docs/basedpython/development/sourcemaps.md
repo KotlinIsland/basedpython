@@ -237,6 +237,7 @@ BY_CODE = [
     "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_runner.py",
     "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_runtime.py",
     "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_sourcemap.py",
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_teamcity.py",
     "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/boot/_by_boot.py",
     "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/boot/sitecustomize.py",
 ]

@@ -20627,6 +20627,7 @@ fn run_declares_by_s_own_python_in_the_tree() {
         "_by_runner.py",
         "_by_runtime.py",
         "_by_sourcemap.py",
+        "_by_teamcity.py",
         "boot/_by_boot.py",
         "boot/sitecustomize.py",
     ]
