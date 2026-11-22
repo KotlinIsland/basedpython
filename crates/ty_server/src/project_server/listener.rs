@@ -142,11 +142,17 @@ impl Listener {
         {
             return;
         }
-        self.record.roots = roots.map(SystemPath::to_path_buf).collect();
-        if let Err(error) = self.registration.update(&self.record) {
-            tracing::warn!(
-                "Failed to publish the workspace roots for command-line requests: {error}"
-            );
+        // recorded only once it is on disk, so that a failed write is tried again with the next
+        // change of the session's, rather than never
+        let mut record = self.record.clone();
+        record.roots = roots.map(SystemPath::to_path_buf).collect();
+        match self.registration.update(&record) {
+            Ok(()) => self.record = record,
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to publish the workspace roots for command-line requests: {error}"
+                );
+            }
         }
     }
 }

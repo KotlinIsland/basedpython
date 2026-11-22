@@ -88,12 +88,22 @@ impl Registration {
     /// over a live server
     pub(crate) fn update(&self, record: &Record) -> std::io::Result<()> {
         let staging = self.path.with_extension("json.partial");
-        let mut file = std::fs::File::create(&staging)?;
-        restrict_to_owner(&file)?;
-        file.write_all(&serde_json::to_vec(record)?)?;
-        file.flush()?;
-        std::fs::rename(&staging, &self.path)
+        let written =
+            write_owner_only(&staging, record).and_then(|()| std::fs::rename(&staging, &self.path));
+        if written.is_err() {
+            // it carries the token, and nothing else ever removes it
+            let _ = std::fs::remove_file(&staging);
+        }
+        written
     }
+}
+
+/// writes `record` to `path`, readable by this user only
+fn write_owner_only(path: &Path, record: &Record) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    restrict_to_owner(&file)?;
+    file.write_all(&serde_json::to_vec(record)?)?;
+    file.flush()
 }
 
 /// The token is the whole of the access control, so nobody else may read the file.
@@ -205,5 +215,38 @@ fn read_record(path: &Path) -> Option<Record> {
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_db::system::SystemPath;
+    use tempfile::TempDir;
+
+    use super::{Record, publish};
+    use crate::project_server::protocol::{Build, PROTOCOL};
+
+    /// a rewrite that fails takes away the file it was staged in, which holds the token
+    #[test]
+    fn a_failed_update_leaves_no_staged_record() {
+        let directory = TempDir::new().expect("a temporary directory");
+        let directory_path = SystemPath::from_std_path(directory.path()).expect("a UTF-8 path");
+        let record = Record {
+            protocol: PROTOCOL,
+            build: Build::current("0.0.0"),
+            port: 1,
+            token: "token".to_owned(),
+            roots: Vec::new(),
+        };
+        let registration = publish(directory_path, &record).expect("a published record");
+
+        // a directory, with something in it, cannot be renamed over
+        std::fs::remove_file(&registration.path).expect("the record to be removable");
+        std::fs::create_dir_all(registration.path.join("occupied")).expect("a directory");
+
+        assert!(registration.update(&record).is_err());
+        assert!(!registration.path.with_extension("json.partial").exists());
+
+        std::fs::remove_dir_all(&registration.path).expect("the directory to be removable");
     }
 }
