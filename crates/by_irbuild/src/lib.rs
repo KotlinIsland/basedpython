@@ -18,8 +18,10 @@ mod module_private;
 pub mod shims;
 pub mod single_file;
 mod surface;
+mod twin;
 
 pub use single_file::{module_from_source, module_from_source_at};
+pub use twin::Database;
 
 /// which language a source is written in
 ///
@@ -38,14 +40,16 @@ pub enum Language {
 ///
 /// a [`Language`] converts into one, so every caller with nothing more to say goes on
 /// passing the language it always passed
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct LowerOptions {
     pub language: Language,
-    /// which of the runtime soundness checks the interpreted build makes a compiled
-    /// module makes too — the positions the fallback is transpiled with, so that both
-    /// builds check the same values in the same places. a `.py` source is its own
-    /// fallback and makes none
-    pub soundness: by_transforms::SoundnessPositions,
+    /// what the module's interpreted definitions are transpiled with, but for the version,
+    /// which is the one the module is analysed at. a `.py` source is its own interpreted
+    /// definitions
+    ///
+    /// a compiled frame makes the runtime soundness checks it asks for, so that both builds
+    /// check the same values in the same places, and one of a `.py` source makes none
+    pub fallback: by_transforms::Config,
     /// have each licensed direct call re-ask, at runtime, the lookup it skips — and
     /// abort where the two disagree. see [`by_ir::ops::Op::LicenceHolds`]
     ///
@@ -66,10 +70,7 @@ impl From<Language> for LowerOptions {
     fn from(language: Language) -> Self {
         Self {
             language,
-            soundness: match language {
-                Language::BasedPython => by_transforms::Config::default().soundness,
-                Language::Python => by_transforms::SoundnessPositions::none(),
-            },
+            fallback: by_transforms::Config::default(),
             recheck_licences: false,
             bind_functions_early: false,
         }
@@ -122,7 +123,6 @@ impl Language {
     }
 }
 
-use std::borrow::Cow;
 use std::fmt::Write;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -146,6 +146,7 @@ use ruff_python_ast::{
 };
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use twin::Twin;
 use ty_python_semantic::ProgramEnvironment;
 use ty_python_semantic::RuntimeSpelling;
 use ty_python_semantic::types::soundness::{CheckKind, CheckTarget};
@@ -160,8 +161,11 @@ use ty_python_semantic::{HasType, LoweringModel, SemanticModel};
 /// `module_name` is the **dotted** name python imports the module as, because
 /// that is what a class in it has to answer for `__module__` — see
 /// [`by_ir::ModuleName`]
-pub fn build_module(
-    db: &dyn ty_python_semantic::Db,
+///
+/// the module holds the python its interpreted definitions come from too, transpiled out of
+/// the same database
+pub fn build_module<'a>(
+    database: impl Into<Database<'a>>,
     env: &ProgramEnvironment<'_>,
     model: &LoweringModel<'_>,
     suite: &[Stmt],
@@ -170,11 +174,28 @@ pub fn build_module(
 ) -> ModuleIr {
     let LowerOptions {
         language,
-        soundness,
+        fallback,
         recheck_licences,
         bind_functions_early,
     } = options.into();
+    let database = database.into();
+    let db = database.db;
+    let target = database.target_version(model);
     let mut module = ModuleIr::new(module_name);
+    let twin = match language {
+        Language::BasedPython => match Twin::of(database, model, suite, &fallback, target) {
+            Ok(twin) => Some(twin),
+            Err(untranspiled) => {
+                module.untranspiled = Some(untranspiled);
+                None
+            }
+        },
+        Language::Python => None,
+    };
+    let soundness = match language {
+        Language::BasedPython => fallback.soundness,
+        Language::Python => by_transforms::SoundnessPositions::none(),
+    };
     // where the interpreted build checks a value it cannot trust, decided once for the
     // whole module, so every frame lowered below makes the same checks in the same places
     let source = ruff_db::source::source_text(db, model.file());
@@ -183,17 +204,13 @@ pub fn build_module(
     let underscores = by_transforms::repeated_underscore_lowerings(model, suite);
     let written = by_transforms::WrittenNames::new(source.as_str()).with_lowerings(&underscores);
     let soundness = by_transforms::soundness_sites(model, written, suite, soundness);
-    let private = module_private::ModulePrivate::of(
-        model,
-        source.as_str(),
-        model.program_file().python_version(db),
-    );
+    let private = module_private::ModulePrivate::of(model, source.as_str(), target);
     let types = evaluated_types::EvaluatedTypes::of(
         model,
         language,
         source.as_str(),
-        suite,
-        model.program_file().python_version(db),
+        target,
+        twin.as_ref(),
     );
 
     // a call is only lowered natively when the callee is a module-level function
@@ -878,7 +895,7 @@ pub fn build_module(
         &disturbed_definitions(suite),
         &carries_a_written_decorator,
     );
-    module.twin_imports = types.twin_imports();
+    module.fallback_source = twin.map(|twin| twin.python);
     module
 }
 
@@ -4447,52 +4464,6 @@ pub fn with_bound_records(source: &str, module: &ModuleIr) -> Result<String, Str
         out.insert_str(start, "__build_class__(");
     }
     Ok(out)
-}
-
-/// the `.by` text of `module`, with the imports its twin makes for what compiled frames read
-///
-/// the interpreted build's transpile writes them ahead of the module's body, so they stand
-/// before every statement but the docstring and the `__future__` imports, which have to come
-/// first. the transpile that writes the twin makes of them what it makes of any import, so
-/// when each runs, and what an import error is raised from, is as it is there
-pub fn with_twin_imports<'s>(source: &'s str, module: &ModuleIr) -> Cow<'s, str> {
-    if module.twin_imports.is_empty() {
-        return Cow::Borrowed(source);
-    }
-    let parsed =
-        ruff_python_parser::parse_unchecked_source(source, Language::BasedPython.source_type());
-    let leading = parsed
-        .suite()
-        .iter()
-        .enumerate()
-        .take_while(|(index, statement)| match statement {
-            Stmt::Expr(node) => *index == 0 && node.value.is_string_literal_expr(),
-            Stmt::ImportFrom(node) => {
-                node.level == 0 && node.module.as_deref() == Some("__future__")
-            }
-            _ => false,
-        })
-        .count();
-    // the helpers those imports are lowered to stand after the line the docstring and the
-    // `__future__` imports end on, so the imports do too
-    let (leading, body) = parsed.suite().split_at(leading);
-    let mut before = leading.last().map(Ranged::end);
-    let begins_a_line = body.iter().find(|statement| {
-        let gap = before.map(|end| &source[TextRange::new(end, statement.start())]);
-        before = Some(statement.end());
-        gap.is_none_or(|gap| gap.contains(['\n', '\r']))
-    });
-    let Some(first) = begins_a_line else {
-        return Cow::Borrowed(source);
-    };
-    let at = first.start().to_usize();
-    let mut out = source[..at].to_string();
-    for import in &module.twin_imports {
-        out.push_str(&import.statement());
-        out.push('\n');
-    }
-    out.push_str(&source[at..]);
-    Cow::Owned(out)
 }
 
 /// the attributes each emitted class publishes as a `property`

@@ -143,7 +143,7 @@ fn arith_module() -> ModuleIr {
         promoted: Vec::new(),
         lines: None,
         fallback_source: None,
-        twin_imports: Vec::new(),
+        untranspiled: None,
         fallback_code: None,
         shims: None,
         verify_install: true,
@@ -214,7 +214,7 @@ fn fib_module() -> ModuleIr {
         promoted: Vec::new(),
         lines: None,
         fallback_source: None,
-        twin_imports: Vec::new(),
+        untranspiled: None,
         fallback_code: None,
         shims: None,
         verify_install: true,
@@ -371,7 +371,7 @@ fn division_floors_like_python_and_raises_on_zero() {
         promoted: Vec::new(),
         lines: None,
         fallback_source: None,
-        twin_imports: Vec::new(),
+        untranspiled: None,
         fallback_code: None,
         shims: None,
         verify_install: true,
@@ -432,7 +432,7 @@ fn floats_are_unboxed_and_exclude_int() {
         promoted: Vec::new(),
         lines: None,
         fallback_source: None,
-        twin_imports: Vec::new(),
+        untranspiled: None,
         fallback_code: None,
         shims: None,
         verify_install: true,
@@ -509,7 +509,7 @@ fn calls_between_compiled_functions_stay_native() {
         promoted: Vec::new(),
         lines: None,
         fallback_source: None,
-        twin_imports: Vec::new(),
+        untranspiled: None,
         fallback_code: None,
         shims: None,
         verify_install: true,
@@ -773,7 +773,7 @@ def total(a: list[int]) -> int:
 /// producing ill-formed ir, and an unannotated parameter with a default being given a
 /// `double` representation — both of which failed the *build*, which is the property
 /// this pins
-fn a_stdlib_module_compiles_without_a_hard_failure(name: &str) {
+fn a_stdlib_module_compiles_without_a_hard_failure(name: &str, language: by_irbuild::Language) {
     let Some((python, toolchain)) = environment() else {
         return;
     };
@@ -803,7 +803,10 @@ fn a_stdlib_module_compiles_without_a_hard_failure(name: &str) {
         module.as_str(),
         &toolchain,
         &dir.join(&module),
-        &Options::default(),
+        &Options {
+            language,
+            ..Options::default()
+        },
     ) {
         Ok(built) => {
             // a decline is fine however it was reached — including one the verifier
@@ -832,7 +835,10 @@ macro_rules! corpus {
         $(
             #[test]
             fn $test() {
-                a_stdlib_module_compiles_without_a_hard_failure($path);
+                a_stdlib_module_compiles_without_a_hard_failure(
+                    $path,
+                    by_irbuild::Language::BasedPython,
+                );
             }
         )*
     };
@@ -857,12 +863,18 @@ corpus! {
     symtable_compiles_without_a_hard_failure => "symtable.py",
     warnings_compiles_without_a_hard_failure => "warnings.py",
     dataclasses_compiles_without_a_hard_failure => "dataclasses.py",
-    fractions_compiles_without_a_hard_failure => "fractions.py",
     shutil_compiles_without_a_hard_failure => "shutil.py",
     json_encoder_compiles_without_a_hard_failure => "json/encoder.py",
     json_decoder_compiles_without_a_hard_failure => "json/decoder.py",
     email_utils_compiles_without_a_hard_failure => "email/utils.py",
     urllib_parse_compiles_without_a_hard_failure => "urllib/parse.py",
+}
+
+/// as [`corpus`], read as the python it is: it chains an identity with `type` calls, which a
+/// `.by` source would read as a type test, and one of those is not to be chained
+#[test]
+fn fractions_compiles_without_a_hard_failure() {
+    a_stdlib_module_compiles_without_a_hard_failure("fractions.py", by_irbuild::Language::Python);
 }
 
 #[test]

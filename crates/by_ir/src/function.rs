@@ -1304,10 +1304,9 @@ pub struct ModuleIr {
     /// declined functions exist, and the natively compiled functions are then
     /// installed over the top of their interpreted definitions
     pub fallback_source: Option<String>,
-    /// the modules a compiled frame reads by a name the interpreted build's transpile binds
-    /// them under, and the source need not — see [`TwinImport`]. module init's twin binds
-    /// them too, so that a frame reads a name of the module's own
-    pub twin_imports: Vec<TwinImport>,
+    /// why a `.by` module has no [`Self::fallback_source`], where its transpile failed. such a
+    /// module is not built
+    pub untranspiled: Option<Untranspiled>,
     /// the same program, already compiled by the interpreter this artefact is
     /// being built for, when the build had one to ask.
     ///
@@ -1343,27 +1342,12 @@ pub struct ModuleIr {
     pub follow_recursion_limit: bool,
 }
 
-/// an import the interpreted build writes ahead of a module's body, for what a lowering of
-/// the module reads
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TwinImport {
-    /// the dotted name of the module imported
-    pub module: String,
-    /// what is read to reach it: the name it is bound under, or its own dotted name, read off
-    /// its root
-    pub local: String,
-}
-
-impl TwinImport {
-    /// the statement that makes it
-    pub fn statement(&self) -> String {
-        let Self { module, local } = self;
-        if module == local {
-            format!("import {module}")
-        } else {
-            format!("import {module} as {local}")
-        }
-    }
+/// why a module could not be transpiled
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Untranspiled {
+    pub message: String,
+    /// the byte offsets in the `.by` source of what it is about, where that is known
+    pub range: Option<(u32, u32)>,
 }
 
 /// what the artefact has to do to publish a module's forwarders
@@ -1847,7 +1831,7 @@ impl ModuleIr {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
-            twin_imports: Vec::new(),
+            untranspiled: None,
             fallback_code: None,
             shims: None,
             verify_install: true,

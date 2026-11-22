@@ -22,8 +22,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+by_stage = { workspace = true }
 ruff_db = { workspace = true }
 ruff_python_ast = { workspace = true }
+tempfile = { workspace = true }
 ty_project = { workspace = true, features = ["testing"] }
 ty_python_semantic = { workspace = true }
 

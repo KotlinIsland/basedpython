@@ -30,7 +30,8 @@ use std::process::Command;
 
 use by_build::{Options, Toolchain, build_lowered, build_source};
 use by_ir::ModuleName;
-use by_transforms::Config;
+use by_transforms::runtime::with_told_rows;
+use by_transforms::{Config, RuntimeRequirements};
 use ruff_db::files::system_path_to_file;
 use ruff_db::parsed::parsed_module;
 use ruff_db::system::{DbWithWritableSystem, SystemPathBuf};
@@ -1859,21 +1860,24 @@ impl AgreeingProject {
         };
         let db = database();
         let mut declined = Vec::new();
+        let mut interpreted = Vec::new();
+        let mut program = RuntimeRequirements::default();
         std::fs::create_dir_all(&*built.interpreted).expect("the directory is created");
         for (name, source) in modules {
             let file =
                 system_path_to_file(&db, format!("/{name}.by")).expect("the module is there");
             let rebuild = || Some(Box::new(database()) as Box<dyn ty_python_semantic::Db>);
-            let transpiled = by_transforms::transpile_typed(&db, file, &config, Some(&rebuild))
-                .expect("the module transpiles");
-            std::fs::write(built.interpreted.join(format!("{name}.py")), transpiled)
-                .expect("the interpreted module is written");
+            let (transpiled, _, _, requirements) =
+                by_transforms::transpile_typed_with_report(&db, file, &config, Some(&rebuild))
+                    .expect("the module transpiles");
+            interpreted.push((name, transpiled));
+            program.merge(requirements);
 
             let program_file = db.program_file(file);
             let parsed = parsed_module(&db, program_file.python_file(&db)).load(&db);
             let model = LoweringModel::new(&db, program_file);
             let lowered = by_irbuild::build_module(
-                &db,
+                by_irbuild::Database::rebuilt_by(&db, &rebuild),
                 &model.program_environment(),
                 &model,
                 parsed.suite(),
@@ -1896,6 +1900,13 @@ impl AgreeingProject {
                     return None;
                 }
             }
+        }
+        for (name, python) in interpreted {
+            // a module holding its helpers says of the classes of a stub what the whole program
+            // reads of them
+            let python = with_told_rows(&python, program.told().values()).unwrap_or(python);
+            std::fs::write(built.interpreted.join(format!("{name}.py")), python)
+                .expect("the interpreted module is written");
         }
         let names: Vec<&str> = declined.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
@@ -51093,8 +51104,8 @@ True False",
 
 #[test]
 fn a_type_test_of_an_imported_alias_in_a_module_the_transpiler_rewrites_first() {
-    // an `enum class` is rewritten before the types in the module are read, so the transpile the
-    // compiler asks reads this module on its own and has nothing to say of the alias
+    // an `enum class` is rewritten before the types in the module are read, which are then read
+    // out of a second database of the project
     let Some(project) = AgreeingProject::new(
         "typetestimportedenum",
         &[
@@ -51132,6 +51143,115 @@ print(m.one(shapes.Square()), m.one(held.Thing()))
 (True, False) (False, True) 1 1
 (True, False) (False, True)",
     );
+}
+
+#[test]
+fn a_definition_left_to_the_interpreter_is_lowered_knowing_the_modules_it_reads() {
+    // what each of these is written as is decided by what it names is where it is declared, the
+    // last module's after its `enum class` is rewritten
+    const USES: &str = "\
+from shapes import Box, Round, made
+
+def tested(x: object) -> bool:
+    return x is list[Round]
+
+def named() -> str:
+    return str(Box[(int, str)])
+
+def taken() -> object:
+    return made[int]()
+";
+    let after_an_enum = format!("{USES}\nenum class Own:\n    case One, Two\n");
+    let Some(project) = AgreeingProject::new(
+        "twinknowing",
+        &[
+            (
+                "shapes",
+                "\
+class Circle:
+    pass
+
+type Round = Circle
+
+class Box[T]:
+    var x: T
+
+    def __init__(self, x: T):
+        self.x = x
+
+def made[T]() -> object:
+    return T
+",
+            ),
+            ("m", USES),
+            ("n", &after_an_enum),
+        ],
+        &["made", "tested", "named", "tested", "named", "Own"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import shapes, m, n
+for each in (m, n):
+    print(tried(each.tested, [shapes.Circle()]), tried(each.named), tried(each.taken))
+",
+        "\
+False shapes.Box[tuple[int, str]] <class 'int'>
+False shapes.Box[tuple[int, str]] <class 'int'>",
+    );
+}
+
+#[test]
+fn a_test_a_module_makes_for_another_knows_the_classes_the_other_reads() {
+    // what is asked about `Mapping` is asked by `asks`, which never reads it, of a type `m` does
+    let Some(project) = AgreeingProject::new(
+        "twintold",
+        &[
+            (
+                "asks",
+                "\
+def check[T](x: object) -> bool:
+    return x is T
+
+def own(x: object) -> bool:
+    return x is tuple[int, str]
+",
+            ),
+            (
+                "held",
+                "\
+from collections.abc import Mapping
+
+class Nums[T](Mapping[str, T]):
+    def __getitem__(self, i):
+        raise KeyError(i)
+
+    def __len__(self):
+        return 0
+
+    def __iter__(self):
+        return iter(())
+",
+            ),
+            (
+                "m",
+                "\
+from collections.abc import Mapping
+from asks import check
+from held import Nums
+
+def answers() -> object:
+    n = Nums[bool]()
+    return (check[Mapping[str, int]](n), check[Mapping[str, str]](n))
+",
+            ),
+        ],
+        &["check", "own", "Nums"],
+    ) else {
+        return;
+    };
+    project.agree("import m\nprint(m.answers())\n", "(True, False)");
 }
 
 #[test]

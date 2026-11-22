@@ -126,7 +126,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
-            twin_imports: Vec::new(),
+            untranspiled: None,
             fallback_code: None,
             shims: None,
             verify_install: true,

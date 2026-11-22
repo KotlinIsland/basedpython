@@ -10,6 +10,8 @@
 use ruff_db::files::{File, system_path_to_file};
 use ruff_db::system::{DbWithWritableSystem, SystemPathBuf};
 use ruff_python_ast::{PythonVersion, Stmt};
+use ruff_ranged_value::RangedValue;
+use ty_project::metadata::options::{LoweringOptions, Options};
 use ty_project::{ProjectMetadata, TestDb};
 use ty_python_semantic::{LoweringModel, ProgramEnvironment};
 
@@ -42,32 +44,16 @@ pub(crate) fn with_source_in<T>(
         &[Stmt],
     ) -> T,
 ) -> T {
-    with_source_at(source, language, PythonVersion::latest_ty(), f)
+    with_source_at(source, language, PythonVersion::latest_ty(), false, f)
 }
 
-/// as [`with_source`], with a module named `beside` that is `other` for it to import
+/// as [`with_source`], analysed at `python_version`, with a module named `beside` that is
+/// `other` for it to import
 #[cfg(test)]
 pub(crate) fn with_source_beside<T>(
     beside: &str,
     other: &str,
     source: &str,
-    f: impl FnOnce(
-        &dyn ty_python_semantic::Db,
-        &ProgramEnvironment<'_>,
-        &LoweringModel<'_>,
-        &[Stmt],
-    ) -> T,
-) -> T {
-    let (mut db, file) = make_db(source, Language::BasedPython, PythonVersion::latest_ty());
-    db.write_file(format!("/{beside}.by"), other)
-        .expect("write failed");
-    with_file(&db, file, f)
-}
-
-/// as [`with_source_in`], with the module analysed at `python_version`
-fn with_source_at<T>(
-    source: &str,
-    language: Language,
     python_version: PythonVersion,
     f: impl FnOnce(
         &dyn ty_python_semantic::Db,
@@ -76,7 +62,27 @@ fn with_source_at<T>(
         &[Stmt],
     ) -> T,
 ) -> T {
-    let (db, file) = make_db(source, language, python_version);
+    let (mut db, file) = make_db(source, Language::BasedPython, python_version, false);
+    db.write_file(format!("/{beside}.by"), other)
+        .expect("write failed");
+    with_file(&db, file, f)
+}
+
+/// as [`with_source_in`], with the module analysed at `python_version`, and read as one whose
+/// python is written for other python tools to read if `compatibility`
+fn with_source_at<T>(
+    source: &str,
+    language: Language,
+    python_version: PythonVersion,
+    compatibility: bool,
+    f: impl FnOnce(
+        &dyn ty_python_semantic::Db,
+        &ProgramEnvironment<'_>,
+        &LoweringModel<'_>,
+        &[Stmt],
+    ) -> T,
+) -> T {
+    let (db, file) = make_db(source, language, python_version, compatibility);
     with_file(&db, file, f)
 }
 
@@ -97,11 +103,24 @@ fn with_file<T>(
     f(db, &env, &model, parsed.suite())
 }
 
-fn make_db(source: &str, language: Language, python_version: PythonVersion) -> (TestDb, File) {
-    let mut db = TestDb::new(ProjectMetadata::new(
+fn make_db(
+    source: &str,
+    language: Language,
+    python_version: PythonVersion,
+    compatibility: bool,
+) -> (TestDb, File) {
+    let mut metadata = ProjectMetadata::new(
         ruff_python_ast::name::Name::new_static(""),
         SystemPathBuf::from("/"),
-    ));
+    );
+    metadata.set_override_options(Options {
+        lowering: Some(LoweringOptions {
+            compatibility: Some(RangedValue::cli(compatibility)),
+            ..LoweringOptions::default()
+        }),
+        ..Options::default()
+    });
+    let mut db = TestDb::new(metadata);
     db.init_program_with_python_version(python_version)
         .expect("program init failed");
     // the extension is what tells the parser which language this is
@@ -139,6 +158,7 @@ pub fn module_from_source_at(
         source,
         options.language,
         python_version,
+        options.fallback.compatibility,
         |db, env, model, suite| crate::build_module(db, env, model, suite, module_name, options),
     )
 }

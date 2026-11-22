@@ -14,19 +14,16 @@
 //! helper, and a name bound further down is quoted. so one is lowered only where the transpiler
 //! leaves it as it is written, which is asked of the transpile rather than worked out here
 
-use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 
-use by_ir::function::TwinImport;
 use by_ir::ops::ExactClass;
 use by_transforms::columns::{ColumnOrigin, Columns, LineColumns};
-use by_transforms::runtime;
-use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{self as ast, Expr, PythonVersion, Stmt};
 use ruff_source_file::{LineIndex, OneIndexed};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use ty_python_semantic::types::call_type_forms::CallTypeForm;
-use ty_python_semantic::types::ide_support::{ImportAliasResolution, definitions_for_name};
 use ty_python_semantic::types::{SpecialFormType, Type};
 use ty_python_semantic::{
     HasType, LoweringModel, ParametricIsPlan, RuntimeSpelling, SemanticModel, TargetSpelling,
@@ -34,6 +31,7 @@ use ty_python_semantic::{
 
 use crate::Language;
 use crate::mapper::{Decline, Lowered};
+use crate::twin::Twin;
 
 /// what only a [`LoweringModel`] answers, whose lifetime a frame being lowered cannot name
 trait LoweringQuestions {
@@ -59,14 +57,13 @@ pub(crate) struct EvaluatedTypes<'a> {
     language: Language,
     /// the module's text
     source: &'a str,
-    suite: &'a [Stmt],
-    /// the version the module is analysed at, which its interpreted build is transpiled for
-    python_version: PythonVersion,
-    /// what the transpile leaves as it is written, asked for the first time a type expression
-    /// is lowered. `None` where the transpile fails
+    /// the version the module is transpiled for
+    target: PythonVersion,
+    /// the python of the interpreted build, where there is one
+    twin: Option<&'a Twin>,
+    /// what that python has as it is written, asked for the first time a type expression is
+    /// lowered. `None` where there is no such python
     written: OnceCell<Option<LeftAsWritten>>,
-    /// what a frame reads to reach each module it reads that the source need not import
-    imported: RefCell<BTreeMap<String, String>>,
 }
 
 /// the test python makes of a value for `x is T`
@@ -131,97 +128,30 @@ pub(crate) enum TestTarget {
 }
 
 impl<'a> EvaluatedTypes<'a> {
-    /// the type expressions of the module `model` reads, whose text is `source`, analysed at
-    /// `python_version`
+    /// the type expressions of the module `model` reads, whose text is `source`, transpiled for
+    /// `target` to `twin`
     pub(crate) fn of(
         model: &'a LoweringModel<'_>,
         language: Language,
         source: &'a str,
-        suite: &'a [Stmt],
-        python_version: PythonVersion,
+        target: PythonVersion,
+        twin: Option<&'a Twin>,
     ) -> Self {
         Self {
             model,
             lowering: model,
             language,
             source,
-            suite,
-            python_version,
+            target,
+            twin,
             written: OnceCell::new(),
-            imported: RefCell::default(),
         }
     }
 
     fn written(&self) -> Option<&LeftAsWritten> {
         self.written
-            .get_or_init(|| {
-                let config = by_transforms::Config {
-                    min_version: self.python_version,
-                    // an import is read for the module it names and what it binds it under,
-                    // whenever it is made
-                    lazy_imports: false,
-                    ..by_transforms::Config::default()
-                };
-                // the transpile asks for the project again only where it rewrites the module
-                // before it reads the types in it, and then reads a module that stands alone
-                let alone = Cell::new(false);
-                let rebuild = || {
-                    alone.set(true);
-                    None
-                };
-                let (python, lines, columns, _) = by_transforms::transpile_typed_with_report(
-                    self.model.db(),
-                    self.model.file(),
-                    &config,
-                    Some(&rebuild),
-                )
-                .ok()?;
-                let alone = alone.get() && self.imports_beyond_the_standard_library();
-                LeftAsWritten::of(self.source, &python, &lines, &columns, alone)
-            })
+            .get_or_init(|| LeftAsWritten::of(self.source, self.twin?))
             .as_ref()
-    }
-
-    /// whether the module imports one a module standing alone does not see
-    fn imports_beyond_the_standard_library(&self) -> bool {
-        struct Imports<'a, 'db> {
-            model: &'a SemanticModel<'db>,
-            found: bool,
-        }
-        impl Imports<'_, '_> {
-            fn import(&mut self, module: Option<&str>, level: u32) {
-                let db = self.model.db();
-                self.found |= self
-                    .model
-                    .resolve_module(module, level)
-                    .is_some_and(|module| {
-                        module
-                            .file(db)
-                            .is_none_or(|file| !file.path(db).is_vendored_path())
-                    });
-            }
-        }
-        impl<'a> Visitor<'a> for Imports<'_, '_> {
-            fn visit_stmt(&mut self, stmt: &'a Stmt) {
-                match stmt {
-                    Stmt::Import(node) => {
-                        for alias in &node.names {
-                            self.import(Some(alias.name.as_str()), 0);
-                        }
-                    }
-                    Stmt::ImportFrom(node) => {
-                        self.import(node.module.as_deref(), node.level);
-                    }
-                    _ => walk_stmt(self, stmt),
-                }
-            }
-        }
-        let mut imports = Imports {
-            model: self.model,
-            found: false,
-        };
-        imports.visit_body(self.suite);
-        imports.found
     }
 
     /// refuse `expr`, a type expression, where the python that runs is not the text the source
@@ -230,17 +160,11 @@ impl<'a> EvaluatedTypes<'a> {
         if self.language == Language::Python {
             return Ok(());
         }
-        if self.left_as_written(expr)?.alone && !self.names_only_the_standard_library(expr) {
-            return Err(Decline::new(
-                "a type expression naming something of the project is not lowered in a module \
-                 the transpiler rewrites before it reads the types in it",
-            ));
-        }
-        Ok(())
+        self.left_as_written(expr)
     }
 
-    /// what the transpile left as it is written, `expr` among it
-    fn left_as_written(&self, expr: &Expr) -> Lowered<&LeftAsWritten> {
+    /// refuse `expr` where the transpile does not leave it as it is written
+    fn left_as_written(&self, expr: &Expr) -> Lowered<()> {
         let Some(written) = self.written() else {
             return Err(Decline::new(
                 "a type expression is not lowered in a module the transpiler does not write",
@@ -251,39 +175,7 @@ impl<'a> EvaluatedTypes<'a> {
                 "a type expression the transpiler writes as other python is not lowered",
             ));
         }
-        Ok(written)
-    }
-
-    fn names_only_the_standard_library(&self, expr: &Expr) -> bool {
-        struct Names<'a, 'db> {
-            model: &'a SemanticModel<'db>,
-            elsewhere: bool,
-        }
-        impl<'a> Visitor<'a> for Names<'_, '_> {
-            fn visit_expr(&mut self, expr: &'a Expr) {
-                if let Expr::Name(name) = expr {
-                    let db = self.model.db();
-                    let definitions = definitions_for_name(
-                        self.model,
-                        name.id.as_str(),
-                        name.into(),
-                        ImportAliasResolution::ResolveAliases,
-                    );
-                    self.elsewhere |= definitions.is_empty()
-                        || definitions.iter().any(|definition| {
-                            let file = definition.focus_range(db).file();
-                            !file.path(db).is_vendored_path()
-                        });
-                }
-                walk_expr(self, expr);
-            }
-        }
-        let mut names = Names {
-            model: self.model,
-            elsewhere: false,
-        };
-        names.visit_expr(expr);
-        !names.elsewhere
+        Ok(())
     }
 
     /// the test python makes for `node`, a type test, or `None` where it is an ordinary
@@ -364,7 +256,7 @@ impl<'a> EvaluatedTypes<'a> {
                 _ => None,
             })
             .ok_or_else(unnamed)?;
-        let local = self.imported(module);
+        let local = self.imported(module).ok_or_else(unnamed)?;
         Ok(TestTarget::Named(
             local
                 .split('.')
@@ -374,50 +266,13 @@ impl<'a> EvaluatedTypes<'a> {
         ))
     }
 
-    /// what a frame reads to reach `module`, which the module's twin then imports it under
+    /// what a frame reads to reach `module`
     ///
-    /// the interpreted build's transpile imports the module once, ahead of the module's body,
-    /// under a name of the module's own where that is what it already binds. which name it is
-    /// says whether the rest of the program can put another object there
-    fn imported(&self, module: &str) -> String {
-        if let Some(local) = self.imported.borrow().get(module) {
-            return local.clone();
-        }
-        let local = self
-            .written()
-            .and_then(|written| written.imports.get(module).cloned())
-            .unwrap_or_else(|| self.unspelled(module));
-        self.imported
-            .borrow_mut()
-            .insert(module.to_owned(), local.clone());
-        local
-    }
-
-    /// a name for `module` that nothing in this module spells, for one whose transpile read the
-    /// types in it without the project, and so says nothing of the modules they are in
-    fn unspelled(&self, module: &str) -> String {
-        let stem = module.replace('.', "_");
-        let defined = runtime::definition_lines();
-        let mut number = 2;
-        loop {
-            let name = format!("{stem}{number}");
-            if !self.source.contains(&name) && !defined.contains_key(name.as_str()) {
-                return name;
-            }
-            number += 1;
-        }
-    }
-
-    /// the imports the module's twin makes for what the frames lowered so far read
-    pub(crate) fn twin_imports(&self) -> Vec<TwinImport> {
-        self.imported
-            .borrow()
-            .iter()
-            .map(|(module, local)| TwinImport {
-                module: module.clone(),
-                local: local.clone(),
-            })
-            .collect()
+    /// the transpile imports the module once, ahead of the module's body, under a name of the
+    /// module's own where that is what it already binds. which name it is says whether the rest
+    /// of the program can put another object there
+    fn imported(&self, module: &str) -> Option<&str> {
+        self.written()?.imports.get(module).map(String::as_str)
     }
 
     /// whether subscripting `value` specializes it, so that the checker reads the slice as type
@@ -434,9 +289,7 @@ impl<'a> EvaluatedTypes<'a> {
     /// `value` is a function that keeps no type arguments
     pub(crate) fn erases(&self, value: &Expr) -> bool {
         self.language == Language::BasedPython
-            && self
-                .lowering
-                .erases_type_arguments(value, self.python_version)
+            && self.lowering.erases_type_arguments(value, self.target)
     }
 
     /// whether subscripting `value` is `Annotated[...]`, whose first argument alone is a type
@@ -522,27 +375,19 @@ fn is_a_type_form_shape(expr: &Expr) -> bool {
 /// the expressions a transpile left as the source holds them, by where the source holds them
 struct LeftAsWritten {
     expressions: HashSet<TextRange>,
-    /// whether the transpile read the module without the project modules it imports, so that it
-    /// says nothing of an expression that names one
-    alone: bool,
     /// what the python reads to reach each module the transpile imports for a lowering of its
     /// own, by the dotted name of the module
     imports: HashMap<String, String>,
 }
 
 impl LeftAsWritten {
-    /// `lines` holds the line of `source` each line of `python` comes of, and `None` for a line
-    /// the transpile wrote, numbered by `\n` alone
-    fn of(
-        source: &str,
-        python: &str,
-        lines: &[Option<u32>],
-        columns: &Columns,
-        alone: bool,
-    ) -> Option<Self> {
+    fn of(source: &str, twin: &Twin) -> Option<Self> {
+        let Twin { python, origins } = twin;
+        let (lines, columns) = origins.as_ref()?;
         let parsed = ruff_python_parser::parse_module(python).ok()?;
-        let written_by_the_transpile = |import: &ast::StmtImport| {
-            let above = &python[..import.start().to_usize()];
+        // a line of the python that comes of none of the source's, numbered by `\n` alone
+        let written_by_the_transpile = |statement: &Stmt| {
+            let above = &python[..statement.start().to_usize()];
             lines
                 .get(above.matches('\n').count())
                 .is_some_and(Option::is_none)
@@ -550,15 +395,8 @@ impl LeftAsWritten {
         let imports = parsed
             .suite()
             .iter()
-            .filter_map(|stmt| match stmt {
-                Stmt::Import(import) if written_by_the_transpile(import) => Some(&import.names),
-                _ => None,
-            })
-            .flatten()
-            .map(|alias| {
-                let local = alias.asname.as_ref().unwrap_or(&alias.name);
-                (alias.name.to_string(), local.to_string())
-            })
+            .filter(|statement| written_by_the_transpile(statement))
+            .flat_map(imported_modules)
             .collect();
         let mut collect = Collect {
             origins: Origins {
@@ -570,12 +408,38 @@ impl LeftAsWritten {
             },
             left: Self {
                 expressions: HashSet::new(),
-                alone,
                 imports,
             },
         };
         collect.visit_body(parsed.suite());
         Some(collect.left)
+    }
+}
+
+/// what the transpiler writes a module import as where it is made on first use
+const LAZY_MODULE: &str = "_lazy_module";
+
+/// each module `statement` imports, by its dotted name, and what is read to reach it
+fn imported_modules(statement: &Stmt) -> Vec<(String, String)> {
+    match statement {
+        Stmt::Import(import) => import
+            .names
+            .iter()
+            .map(|alias| {
+                let local = alias.asname.as_ref().unwrap_or(&alias.name);
+                (alias.name.to_string(), local.to_string())
+            })
+            .collect(),
+        Stmt::Assign(assign)
+            if let [Expr::Name(local)] = assign.targets.as_slice()
+                && let Expr::Call(call) = &*assign.value
+                && let Expr::Name(callee) = &*call.func
+                && callee.id == LAZY_MODULE
+                && let [Expr::StringLiteral(module)] = &*call.arguments.args =>
+        {
+            vec![(module.value.to_string(), local.id.to_string())]
+        }
+        _ => Vec::new(),
     }
 }
 

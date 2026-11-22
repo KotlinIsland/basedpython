@@ -345,16 +345,24 @@ needs whatever that python needs at import time. that turns out to be nothing
 extra, but only because the transpiler is configured the same way `by build`
 configures it: the [lazy-import pass](../../features/lazy-imports.md) binds
 `JustFloat = float` locally rather than emitting a `from ty_extensions import …`
-that has no module behind it. the one setting that differs is the deferral of `from`
-imports, which is off: below 3.15 a deferred `from` import binds nothing where it
-is written, and the compiled functions read the module's globals by name
+that has no module behind it
 
-this is a sharp edge worth naming. transpiling for the fallback with a
-*different* config than the interpreted build uses produces an extension that
-fails to import, and it fails at module init — so every function in it is gone,
-not just the declined ones. the driver uses `Config::default()` for exactly this
-reason, and the differential harness transpiles its interpreted leg the same way
-so the two legs stay the same program
+it is the python `by build` has for the module on that interpreter: transpiled out of
+the database the module is lowered from, since what a construct is lowered to can
+depend on a type another module declares. what differs is where its helpers are and
+what it says as it is imported:
+
+- `from` imports are made where they are written. below 3.15 a deferred one binds
+    nothing there, and the compiled functions read the module's globals by name
+- the runtime helpers are in it, where `by build` can write one copy beside a package
+- it says which classes of a stub the module reads as types, where `by build` says what
+    the whole program reads in each file that holds the helpers. the table they all go
+    in is one per process, so a type test sees what every module imported so far reads
+
+a module that does not transpile is not built. transpiling for the fallback with a
+*different* config than the interpreted build uses can produce an extension that
+fails to import, and it fails at module init — so every function in it is gone, not
+just the declined ones
 
 ### the entry-point problem, which we do not have
 

@@ -11,6 +11,8 @@ use by_ir::print::{print_function, print_module};
 use by_ir::rtype::RType;
 use by_ir::verify::verify_module;
 
+use ruff_python_ast::PythonVersion;
+
 use crate::single_file::{with_source, with_source_beside, with_source_in};
 
 /// whether any block holds an op matching `predicate`
@@ -13141,83 +13143,73 @@ def test(x: object) -> bool:
 fn a_type_test_of_an_imported_alias_reads_what_it_names_off_its_module() {
     // what the alias names is in no scope of this module's, and the transpiler reads it off the
     // module that has it, which it imports ahead of the module's body
-    let (module, transpiled) = with_source_beside(
-        "shapes",
-        "\
+    for (python_version, import) in [
+        (PythonVersion::PY313, "shapes = _lazy_module(\"shapes\")"),
+        (PythonVersion::PY315, "lazy import shapes"),
+    ] {
+        let module = with_source_beside(
+            "shapes",
+            "\
 class Circle:
     class Edge:
         pass
 
 type Round = Circle | Circle.Edge
 ",
-        "\
+            "\
 from shapes import Round
 
 def test(x: object) -> bool:
     return x is Round
 ",
-        |db, env, model, suite| {
-            let config = by_transforms::Config {
-                lazy_imports: false,
-                ..by_transforms::Config::default()
-            };
-            (
-                crate::build_module(db, env, model, suite, "app", crate::Language::BasedPython),
-                by_transforms::transpile_typed(db, model.file(), &config, None),
-            )
-        },
-    );
-    let rendered = print_module(&module);
-    assert_eq!(rendered.matches("global shapes").count(), 2, "{rendered}");
-    assert_eq!(rendered.matches("isinstance").count(), 2, "{rendered}");
-    assert!(rendered.contains(".Edge"), "{rendered}");
-    assert!(!rendered.contains("import"), "{rendered}");
+            python_version,
+            |db, env, model, suite| {
+                crate::build_module(db, env, model, suite, "app", crate::Language::BasedPython)
+            },
+        );
+        let rendered = print_module(&module);
+        assert_eq!(rendered.matches("global shapes").count(), 2, "{rendered}");
+        assert_eq!(rendered.matches("isinstance").count(), 2, "{rendered}");
+        assert!(rendered.contains(".Edge"), "{rendered}");
+        assert!(!rendered.contains("import"), "{rendered}");
 
-    let [import] = module.twin_imports.as_slice() else {
-        panic!("the twin imports `shapes` alone: {:?}", module.twin_imports);
-    };
-    let transpiled = transpiled.expect("the module transpiles");
-    assert!(
-        transpiled.lines().any(|line| line == import.statement()),
-        "{transpiled}"
-    );
+        // and the module's own python, which runs before any frame does, is what imports it
+        let twin = module.fallback_source.expect("the module transpiles");
+        assert_eq!(
+            twin.lines().filter(|line| *line == import).count(),
+            1,
+            "{twin}"
+        );
+    }
 }
 
 #[test]
-fn the_imports_a_twin_makes_stand_after_what_has_to_come_first() {
-    let module = |source: &str| {
-        let mut module = crate::ModuleIr::new("app");
-        module.twin_imports = vec![
-            by_ir::function::TwinImport {
-                module: "a.b".to_string(),
-                local: "a.b".to_string(),
+fn a_module_rewritten_before_its_types_are_read_needs_its_project_again() {
+    // the types of a module holding an `enum class` are read out of a second database of the
+    // project, and one lowered from a database nothing opens again would be read without it
+    let untranspiled = |source: &str| {
+        with_source_beside(
+            "shapes",
+            "type Round = list[int]\n",
+            source,
+            PythonVersion::latest_ty(),
+            |db, env, model, suite| {
+                crate::build_module(db, env, model, suite, "app", crate::Language::BasedPython)
+                    .untranspiled
+                    .map(|untranspiled| untranspiled.message)
             },
-            by_ir::function::TwinImport {
-                module: "c".to_string(),
-                local: "c2".to_string(),
-            },
-        ];
-        crate::with_twin_imports(source, &module).into_owned()
+        )
     };
-    let imports = "import a.b\nimport c as c2\n";
-    for (leading, body) in [
-        ("", "def f(): pass\n"),
-        ("# a comment\n", "x = 'one'\n"),
-        ("\u{feff}", "x = 1\n"),
-        ("'what it is'\n\n", "@d\nclass C: pass\n"),
-        (
-            "'what it is'\nfrom __future__ import annotations\n# a comment\n",
-            "import sys\n",
-        ),
-        // the transpiler's helpers stand after the whole line the docstring is on
-        ("'what it is'; x = [\n    1]; y = 1\r\n", "z = 1\n"),
-        ("'what it is'\n", "'not what it is'\n"),
-    ] {
-        assert_eq!(
-            module(&format!("{leading}{body}")),
-            format!("{leading}{imports}{body}"),
-        );
-    }
+    let enumeration = "enum class Colour:\n    case RED, BLUE\n";
+    assert_eq!(untranspiled(enumeration), None);
+    assert_eq!(untranspiled("from shapes import Round\n"), None);
+    let refused = untranspiled(&format!("from shapes import Round\n\n{enumeration}"));
+    assert!(
+        refused
+            .as_ref()
+            .is_some_and(|message| message.contains("could not be read again")),
+        "{refused:?}"
+    );
 }
 
 #[test]

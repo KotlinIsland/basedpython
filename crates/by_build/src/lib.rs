@@ -250,14 +250,7 @@ impl Options {
     pub fn lowering(&self) -> by_irbuild::LowerOptions {
         by_irbuild::LowerOptions {
             language: self.language,
-            // the checks the interpreted fallback is transpiled with, and a `.py` source
-            // is its own fallback
-            soundness: match self.language {
-                by_irbuild::Language::BasedPython => {
-                    self.fallback.clone().unwrap_or_default().soundness
-                }
-                by_irbuild::Language::Python => by_transforms::SoundnessPositions::none(),
-            },
+            fallback: self.fallback.clone().unwrap_or_default(),
             recheck_licences: self.recheck_licences,
             bind_functions_early: self.bind_functions_early,
         }
@@ -428,30 +421,7 @@ fn finish(
         anyhow::anyhow!("the `{pass}` pass produced ill-formed IR:\n  {detail}")
     })?;
 
-    // the default config on purpose, except for the target version and the
-    // deferral of `from` imports: the lazy-import pass is what binds
-    // `JustFloat = float` locally instead of emitting a
-    // `from ty_extensions import ...` that has no module behind it
-    //
-    // the module is analysed at the interpreter's version, as the compiled half is: a
-    // lowering that asks what a name is, such as the conversion a `frozendict`
-    // annotation makes on 3.15, has to be answered by the interpreter's builtins rather
-    // than by ty's newest python's. a `.py` source is already what runs: it is its own
-    // fallback
-    let twin = if options.language == by_irbuild::Language::Python {
-        source.to_string()
-    } else {
-        let mut config = fallback_config(options, toolchain);
-        // the compiled functions read the module's globals by name, and a deferred
-        // `from` import is in them only once something has read it
-        config.defer_from_imports = false;
-        // the transpile reads the module on its own, so it makes none of the imports a lowering
-        // that knows the project reads
-        let source = by_irbuild::with_twin_imports(source, &module);
-        by_transforms::transpile_analysed_at(&source, &config, config.min_version).map_err(
-            |error| anyhow::anyhow!("could not transpile for the interpreted fallback: {error}"),
-        )?
-    };
+    let twin = interpreted_source(&mut module, source, options)?;
     // a decorator module init applies to the native definition would otherwise run here
     // too, over the twin's — once for each definition rather than once for the name
     let twin = by_irbuild::without_init_decorators(&twin, &module)
@@ -480,6 +450,32 @@ fn finish(
     module.fallback_code = toolchain.and_then(|toolchain| toolchain.marshal(&twin));
     module.fallback_source = Some(twin);
     Ok(module)
+}
+
+/// the python the module's interpreted definitions come from
+///
+/// a `.py` source is already what runs. a `.by` one is transpiled where it is lowered, out of the
+/// database it is lowered from, so that it is the python the interpreted build has for it
+fn interpreted_source(module: &mut ModuleIr, source: &str, options: &Options) -> Result<String> {
+    if options.language == by_irbuild::Language::Python {
+        return Ok(source.to_string());
+    }
+    if let Some(untranspiled) = module.untranspiled.take() {
+        let at = match (untranspiled.range, &module.lines) {
+            (Some((start, _)), Some(lines)) => {
+                format!("{}:{}: ", lines.path, lines.line(start))
+            }
+            _ => String::new(),
+        };
+        bail!(
+            "could not transpile for the interpreted fallback: {at}{}",
+            untranspiled.message
+        );
+    }
+    module
+        .fallback_source
+        .take()
+        .context("the module was lowered without the python of its interpreted definitions")
 }
 
 /// a build, plus what it could not lower natively
@@ -763,7 +759,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
-            twin_imports: Vec::new(),
+            untranspiled: None,
             fallback_code: None,
             shims: None,
             verify_install: true,
@@ -818,5 +814,45 @@ mod tests {
         .unwrap();
         let twin = module.fallback_source.unwrap_or_default();
         assert!(twin.contains("frozendict()"), "{twin}");
+    }
+
+    #[test]
+    fn the_twin_of_a_module_on_its_own_is_transpiled_as_its_options_say() {
+        let twin = |compatibility: bool| {
+            lower(
+                "protocol Named:\n    def name(self) -> str: ...\n",
+                "twin_options",
+                &Options {
+                    fallback: Some(by_transforms::Config {
+                        compatibility,
+                        ..by_transforms::Config::default()
+                    }),
+                    ..Options::default()
+                },
+                None,
+            )
+            .unwrap()
+            .fallback_source
+            .unwrap_or_default()
+        };
+        let (own, compatible) = (twin(false), twin(true));
+        assert!(compatible.contains("class Named(Protocol)"), "{compatible}");
+        assert!(!own.contains("(Protocol)"), "{own}");
+    }
+
+    #[test]
+    fn a_module_that_does_not_transpile_is_refused_where_the_transpile_refuses_it() {
+        let error = lower(
+            "import json\n\ndef _lazy_module():\n    return json\n",
+            "refused",
+            &Options::default(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.starts_with("could not transpile for the interpreted fallback: refused.by:3: "),
+            "{error}"
+        );
     }
 }
