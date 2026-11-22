@@ -51254,6 +51254,132 @@ def answers() -> object:
     project.agree("import m\nprint(m.answers())\n", "(True, False)");
 }
 
+/// what the checker, rather than python, makes of a name, a call or an attribute
+const READ_BY_TYPE: &str = "\
+def matched(c: Color) -> str:
+    match c:
+        case Red:
+            return 'red'
+        case Green | Blue:
+            return 'other'
+
+def argument() -> str:
+    return paint(Blue)
+
+def returned() -> Color:
+    return Blue
+
+def declared() -> str:
+    c: Color = Green
+    return c.name
+
+def filled(context theme: Theme) -> str:
+    return rendered('a')
+
+def converted() -> float:
+    return heated(1)
+
+def display() -> str:
+    x: frozenset[int] = {1}
+    return type(x).__name__
+
+def area(s: Shape) -> int:
+    return s.area()
+
+def added() -> int:
+    return (Square(1) + Square(2)).side
+";
+
+const READ_BY_TYPE_FROM: &str = "\
+enum class Color:
+    case Red, Green, Blue
+
+class Kelvin:
+    init(let degrees: float)
+
+    @classmethod
+    def __from__(cls, value: int) -> Self:
+        return cls(float(value))
+
+class Theme:
+    init(let name: str)
+
+protocol Shape:
+    def area(self) -> int: ...
+
+class Square:
+    init(let side: int)
+
+extension Square(Shape):
+    def area(self) -> int:
+        return self.side * self.side
+
+    def __add__(self, other: Square) -> Square:
+        return Square(self.side + other.side)
+
+def rendered(text: str, context theme: Theme) -> str:
+    return text + theme.name
+
+def heated(k: Kelvin) -> float:
+    return k.degrees
+
+def paint(c: Color) -> str:
+    return c.name
+";
+
+#[test]
+fn what_is_read_by_its_type_is_read_so_in_a_compiled_module() {
+    let beside = format!("{READ_BY_TYPE_FROM}\n{READ_BY_TYPE}");
+    let importing = format!(
+        "\
+import lib
+from lib import Color, Kelvin, Shape, Square, Theme, heated, paint, rendered
+
+{READ_BY_TYPE}"
+    );
+    let asked = "\
+import m, lib
+print([m.matched(c) for c in (lib.Color.Red, lib.Color.Blue)], m.argument(), m.returned())
+print(m.declared(), m.filled(theme=lib.Theme('b')), m.converted(), m.display())
+print(m.area(lib.Square(3)), m.added())
+";
+    let answered = "\
+['red', 'other'] Blue Color.Blue
+Green ab 1.0 frozenset
+9 3";
+    let declared = ["Color", "Kelvin", "Theme", "Shape", "Square", "Square"];
+    // each declines for what it takes, which is one of those
+    let taking = ["rendered", "heated"];
+    let read = [
+        "matched",
+        "argument",
+        "returned",
+        "declared",
+        "filled",
+        "converted",
+        "display",
+        "area",
+        "added",
+    ];
+    if let Some(project) = AgreeingProject::new(
+        "readbytype",
+        &[("lib", READ_BY_TYPE_FROM), ("m", &importing)],
+        &[&declared[..], &taking, &read].concat(),
+    ) {
+        project.agree(asked, answered);
+    }
+    if let Some(project) = AgreeingProject::new(
+        "readbytypebeside",
+        &[("m", &beside)],
+        &[&declared[..], &read, &taking].concat(),
+    ) {
+        project.agree(
+            &asked.replace("import m, lib", "import m\nlib = m"),
+            answered,
+        );
+    }
+}
+
 #[test]
 fn a_type_test_imports_the_module_its_class_is_in_when_python_does() {
     // `held` is imported by nothing but the test, so it runs at the first one that reads it
