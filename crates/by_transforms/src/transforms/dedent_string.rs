@@ -1,13 +1,13 @@
 //! strips common indentation from triple-quoted multiline strings
 
-use ruff_python_ast::str::{Dedent, dedent};
+use ruff_python_ast::str::{Dedent, dedent, normalize_newlines};
 use ruff_python_ast::str_prefix::AnyStringPrefix;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{
     AnyStringFlags, Expr, InterpolatedStringElement, InterpolatedStringElements, ModModule, Stmt,
     StringFlags,
 };
-use ruff_text_size::{Ranged, TextRange, TextSize};
+use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 
 use ty_python_semantic::fstring_fields::FStringFields;
 
@@ -28,7 +28,6 @@ impl AstPass for DedentString<'_> {
         let mut state = State {
             source: self.source,
             fields: &ctx.fstring_fields,
-            edits: Vec::new(),
             templates: Vec::new(),
             strings: Vec::new(),
             reads_text: false,
@@ -38,7 +37,6 @@ impl AstPass for DedentString<'_> {
             state.visit_stmt(stmt);
         }
         let State {
-            edits,
             templates,
             strings,
             reads_text,
@@ -48,7 +46,6 @@ impl AstPass for DedentString<'_> {
         if reads_text {
             ctx.runtime.insert(crate::runtime::TEXT);
         }
-        ctx.text_edits.extend(edits);
         ctx.template_edits.extend(templates);
         ctx.template_edits.extend(
             strings
@@ -64,7 +61,6 @@ struct State<'src> {
     /// where a literal sits in an f-string's replacement field, which before python 3.12
     /// holds no line continuation
     fields: &'src FStringFields,
-    edits: Vec<(TextRange, String)>,
     /// a literal written to hold the text of the runs its dedent keeps, copied from the source
     templates: Vec<(TextRange, Vec<Fragment>)>,
     /// a plain literal written as the string it holds, where it has no literal spelling
@@ -112,25 +108,35 @@ impl State<'_> {
         runs: &[TextRange],
         plain: bool,
     ) {
-        let content: String = runs.iter().map(|run| &self.source[*run]).collect();
+        let content: String = runs
+            .iter()
+            .map(|run| normalize_newlines(&self.source[*run]))
+            .collect();
         let quote_char = flags.quote_style().as_char();
         let opener = &self.source[TextRange::at(string.start(), flags.opener_len())];
+        let mut written = vec![Fragment::Lit(opener.to_owned())];
         if !content.ends_with(quote_char) {
-            self.edits
-                .push((string, format!("{opener}{content}{}", flags.quote_str())));
+            push_runs(self.source, runs, &mut written);
+            written.push(Fragment::Lit(flags.quote_str().to_owned()));
+            self.templates.push((string, written));
         } else if plain {
             self.strings.push((string, content));
         } else if let AnyStringPrefix::Format(_) = flags.prefix() {
-            let text = content.trim_end_matches(quote_char);
-            let quotes = &content[text.len()..];
-            self.edits.push((
-                string,
-                format!(
-                    "{opener}{text}{{{}}}{}",
-                    super::ast_driver::text_call(quotes),
-                    flags.quote_str()
-                ),
-            ));
+            let quotes = &content[content.trim_end_matches(quote_char).len()..];
+            // a run ends at the end of a line, so the quotes ending the text end the last one
+            if let Some((last, runs)) = runs.split_last() {
+                push_runs(self.source, runs, &mut written);
+                let text = last.sub_end(quotes.text_len());
+                if !text.is_empty() {
+                    written.push(Fragment::Src(text));
+                }
+            }
+            written.push(Fragment::Lit(format!(
+                "{{{}}}{}",
+                super::ast_driver::text_call(quotes),
+                flags.quote_str()
+            )));
+            self.templates.push((string, written));
             self.reads_text = true;
         } else {
             self.errors.push(format!(
@@ -138,6 +144,23 @@ impl State<'_> {
                 field before python 3.12 cannot hold",
                 content.escape_debug()
             ));
+        }
+    }
+}
+
+/// the text of `runs`, each passed through from `source`. a run ends its own line, so the `\r`
+/// ending one is written as the `\n` python reads it as: before the `\n` a blank line leaves it
+/// would read as one line ending with it
+fn push_runs(source: &str, runs: &[TextRange], fragments: &mut Vec<Fragment>) {
+    for run in runs.iter().filter(|run| !run.is_empty()) {
+        match source[*run].strip_suffix('\r') {
+            Some(line) => {
+                if !line.is_empty() {
+                    fragments.push(Fragment::Src(TextRange::at(run.start(), line.text_len())));
+                }
+                fragments.push(Fragment::Lit("\n".to_owned()));
+            }
+            None => fragments.push(Fragment::Src(*run)),
         }
     }
 }
@@ -239,11 +262,10 @@ fn dedented_literal(
     // the runs and the literal text are both in source order, so one pass over each
     // finds the literal text every character of the runs is in
     let mut literals = literals.map(|literals| literals.into_iter().peekable());
-    for run in runs {
-        if !raw {
-            fragments.push(Fragment::Src(*run));
-            continue;
-        }
+    if !raw {
+        push_runs(source, runs, &mut fragments);
+    }
+    for run in runs.iter().filter(|_| raw) {
         let mut copied = run.start();
         for (index, c) in source[*run].char_indices() {
             let offset = run.start() + TextSize::try_from(index).unwrap_or_default();
@@ -267,9 +289,7 @@ fn dedented_literal(
                 copied = offset;
             }
         }
-        if copied < run.end() {
-            fragments.push(Fragment::Src(TextRange::new(copied, run.end())));
-        }
+        push_runs(source, &[TextRange::new(copied, run.end())], &mut fragments);
     }
     fragments.push(Fragment::Lit(format!("\\\n{quote}")));
     fragments
@@ -330,6 +350,31 @@ mod tests {
             out.contains("text = f\"\"\"{f'''it{y}{_by_text(39, 39)}'''}\"\"\""),
             "{out}"
         );
+    }
+
+    /// what lowers in the replacement field of such a literal is written in it
+    #[test]
+    fn a_dedent_in_an_f_string_value_keeps_what_lowers_in_it() {
+        for (source, written) in [
+            (
+                "y: int? = 1\ntext = f\"\"\"{f'''\n    a {y ?? 2\n      } b\n    c\n    '''}\"\"\"\n",
+                "text = f\"\"\"{f'''a {y if y is not None else 2\n      } b\nc'''}\"\"\"\n",
+            ),
+            (
+                "y: int? = 1\ntext = f\"\"\"{f'''\n    a {y ?? 2}\n    b''\n    '''}\"\"\"\n",
+                "text = f\"\"\"{f'''a {y if y is not None else 2}\nb{_by_text(39, 39)}'''}\"\"\"\n",
+            ),
+        ] {
+            let out = transpile(
+                source,
+                &Config {
+                    min_version: crate::PythonVersion::PY311,
+                    ..Config::test_default()
+                },
+            )
+            .unwrap();
+            assert!(out.contains(written), "{out}");
+        }
     }
 
     #[test]
