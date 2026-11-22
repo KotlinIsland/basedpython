@@ -753,4 +753,20 @@ mod tests {
         let out = check("cast = 5\nb = cast\n");
         assert!(!out.contains("_checked_cast"), "got:\n{out}");
     }
+
+    /// the parentheses around a target are the cast's, which replaces them with the target
+    #[test]
+    fn a_parenthesized_target_is_replaced_whole() {
+        let out = check(
+            "def f(o: object):\n    a = o cast! (int | str)\n    b = o cast? (int\n        | str)\n    \
+             return (o cast (object)) is None\n",
+        );
+        for line in [
+            "    a = _checked_cast(o, (int, str))\n",
+            "    b = _try_cast(o, (int, str))\n",
+            "cast(object, o)",
+        ] {
+            assert!(out.contains(line), "`{line}` is missing from:\n{out}");
+        }
+    }
 }

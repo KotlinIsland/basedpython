@@ -5,6 +5,13 @@ d = x cast? int | str
 e = f() cast! int
 g = (a + b) cast? SomeClass
 j = x cast! int
+k = x cast! (int | str)
+l = (x cast (  int )) is None
+m = f(x cast? (int), x)
+n = x cast (
+    # why
+    int | str
+)
 
 
 def h(v: object) -> int:

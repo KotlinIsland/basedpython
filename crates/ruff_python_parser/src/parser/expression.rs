@@ -653,7 +653,8 @@ impl<'src> Parser<'src> {
                 );
                 let value_expr = left.expr;
                 let type_expr = right.expr;
-                let args_range = TextRange::new(operator_range.end(), type_expr.range().end());
+                // the target may be parenthesized, and its parentheses are the cast's
+                let args_range = self.node_range(operator_range.end());
                 let func = Expr::Name(ast::ExprName {
                     range: operator_range,
                     id: Name::new_static("cast"),
