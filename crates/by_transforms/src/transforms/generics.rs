@@ -1222,7 +1222,12 @@ impl<'src> GenericPolyfill<'src> {
         // and typevar / private-alias renames are collected into one substitution
         // set so the lowering below honours both, rather than picking one and
         // silently losing the other.
-        let folded = self.subsume_within(alias.value.range());
+        // what another pass wrote of the value reads each name as the source does
+        let folded: Vec<(TextRange, String)> = self
+            .subsume_within(alias.value.range())
+            .into_iter()
+            .map(|(range, text)| (range, apply_renames_to_rendered(&text, &rename_map)))
+            .collect();
         let mut value_renames: Vec<Fix> = Vec::new();
         // a rename inside a folded operation went with the operand it renamed —
         // `type X[T: A] = T.a` folds to `int`, which mentions no `T` to rename
@@ -3655,6 +3660,35 @@ mod tests {
                 class Foo(Generic[_T]): ...
             "},
         );
+    }
+
+    /// a value another lowering writes whole reads the alias's own type parameters too, by the
+    /// names the polyfill declares them under
+    #[test]
+    fn a_polyfilled_alias_renames_what_another_lowering_wrote() {
+        let config = Config {
+            min_version: PythonVersion::PY311,
+            ..Config::test_default()
+        };
+        for (value, written) in [
+            ("(int) -> Q", "Callable[[int], _Q]"),
+            ("map[int] | Q", "_by_subscript(map, int) | _Q"),
+            (
+                "(KW[R=map[int]]) -> Q",
+                "Callable[[KW[int, _by_subscript(map, int)]], _Q]",
+            ),
+            ("KW[R=int] | Q", "KW[int, int] | _Q"),
+        ] {
+            let out = transpile(
+                &format!("class KW[T = int, R = str]: ...\ntype D[Q] = {value}\n"),
+                &config,
+            )
+            .unwrap();
+            assert!(
+                out.contains(&format!("\"D\", {written}, type_params=(_Q,))")),
+                "{out}"
+            );
+        }
     }
 
     #[test]
