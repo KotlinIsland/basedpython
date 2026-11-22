@@ -422,11 +422,14 @@ its `.pth` puts it among the installed packages, as the launcher of a build's mi
 would lay out comes from the build's own staging, in a tree that is never written
 (`by_stage::staging::lay_out_modules`, `InPlaceLayout`): `_by_project.py`'s `DIRECTORIES`
 holds every project directory the build lays out, and `MODULES` every project file laid out
-as a module. the entries at the head of `sys.path` are counted as python puts them
-(`_by_boot.HEAD`): the runner's directory, which python puts there for the script it runs
-but under `-P` or `PYTHONSAFEPATH`, and in a python the program starts none, since python
-puts the one for how it was started there once `site`, which runs the `sitecustomize`,
-has run. the runner reads `_by_project` and `_by_sourcemap` by their paths, which it
+as a module. which entries of `sys.path` are the `PYTHONPATH`'s is told by their paths, as
+python spells them (`_by_boot.python_path`), and not by how many there are: python puts one
+that is named twice there once, and a debugger can have moved one. what by's own code
+imports comes from the installation's directories (`_by_boot.installed`): the standard
+library's, which python says where they are, whatever the `PYTHONPATH` names, then the
+installed packages', the ones `site` says and the entries `sys.path` holds after the standard
+library's, without the program's search paths, one of which an editable install's `.pth` puts
+among them. they are taken once, before the program runs. the runner reads `_by_project` and `_by_sourcemap` by their paths, which it
 finds on `sys.path` only while python puts its directory at the head. it puts a path
 hook in front of python's, which serves every project directory the build lays out,
 wherever `sys.path` holds it, with a `_ByProjectFinder`: a `_ByDirectoryFinder` that
@@ -475,7 +478,7 @@ module of its name loses to. python imports it itself as it starts when given `-
 state of the process's:
 
 - what the import support uses as it answers an import, it imports privately (`_privately`):
-    from the installation's entries of `sys.path`, and left out of `sys.modules` with each
+    from the installation's directories, and left out of `sys.modules` with each
     module it imported, as it is loaded. those are leaves, which import none but the
     interpreter's own modules: `opcode`, which `_instructions` reads a class body's bytecode
     with in place of `dis`, `_json`, which `_from_json` and `_to_json` read and write json

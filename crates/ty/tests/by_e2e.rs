@@ -8188,6 +8188,240 @@ fn run_in_place_reads_extra_paths_python_path_and_module_roots_ahead_of_the_stan
     );
 }
 
+/// the entries of a `PYTHONPATH` are on the program's `sys.path` as python puts them there, each
+/// once and absolute, ahead of every entry of the installation's, run in place and built
+#[test]
+fn a_program_has_its_python_path_as_python_does() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let elsewhere = tempdir().expect("tempdir");
+    let shown = "print([p for p in sys.path if os.path.realpath(p) not in drop])\n";
+    write_project(
+        dir.path(),
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"paths\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n",
+            ),
+            (
+                "main.by",
+                &format!(
+                    "import os\nimport sys\n\ndrop = [os.path.realpath(os.curdir), os.path.dirname(os.path.realpath(__file__))]\n{shown}"
+                ),
+            ),
+        ],
+    );
+    fs::create_dir_all(dir.path().join("relative")).unwrap();
+    let built = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .env_remove("PYTHONPATH")
+        .arg("build")
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    assert!(built.status.success(), "{built:?}");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let (first, second) = (elsewhere.path().join("first"), elsewhere.path().join("x"));
+    for entries in [
+        vec![first.clone(), first.clone(), first.clone(), first.clone()],
+        vec![first, PathBuf::new(), second.clone()],
+        vec![PathBuf::from("relative"), second],
+        vec![],
+    ] {
+        let python_path = std::env::join_paths(&entries).unwrap();
+        let run = |command: &mut Command| {
+            let output = command
+                .env("PYTHONPATH", &python_path)
+                .current_dir(dir.path())
+                .output()
+                .expect("failed to spawn");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{entries:?}:\n{stderr}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        let plain = run(Command::new(&python).args([
+            "-c",
+            &format!("import os\nimport sys\ndrop = [os.path.realpath(os.curdir)]\n{shown}"),
+        ]));
+        let in_place = run(in_place(dir.path(), cache.path()).args(["--python", &python, "main"]));
+        assert_eq!(in_place, plain, "{entries:?}");
+        let launched = run(Command::new(&python).args(["build/_by_launch.py", "-m", "main"]));
+        assert_eq!(launched, plain, "{entries:?}");
+    }
+}
+
+/// a python the program starts with the directories of the standard library and of the installed
+/// packages on its `PYTHONPATH` too, as one given the program's whole `sys.path` is, imports the
+/// project's modules, and by's own code imports the standard library's module of a name the project
+/// has one of
+#[test]
+fn run_in_place_finds_the_standard_library_a_python_path_names() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"named\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n",
+            ),
+            ("opcode.py", "SHADOW = True\n"),
+            (
+                "shown.by",
+                "class Shown:\n    def it(self) -> str:\n        return \"shown\"\n",
+            ),
+            (
+                "main.by",
+                "import os\n\
+                 import subprocess\n\
+                 import sys\n\
+                 \n\
+                 code = \"import shown, opcode; print(shown.Shown().it(), opcode.SHADOW)\"\n\
+                 library = os.path.dirname(os.__file__)\n\
+                 given = os.environ[\"PYTHONPATH\"]\n\
+                 for entries in ([given, library], [given, *sys.path], [given, given, given]):\n    \
+                     env = {**os.environ, \"PYTHONPATH\": os.pathsep.join(entries)}\n    \
+                     child = subprocess.run([sys.executable, \"-c\", code], env=env, capture_output=True, text=True)\n    \
+                     print(child.stdout.strip(), child.stderr.strip())\n",
+            ),
+        ],
+    );
+
+    let output = run_in_place(dir.path(), cache.path(), &["main"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "shown True \n".repeat(3),
+        "{stderr}"
+    );
+}
+
+/// a launcher that runs the program in its own python can put a directory it gives the program's
+/// children on the `PYTHONPATH` anywhere on `sys.path`, as a debugger does: by's own code still
+/// imports the standard library's modules, and none of the directory's
+#[cfg(unix)]
+#[test]
+fn run_in_place_finds_the_standard_library_whatever_a_launcher_puts_on_the_search_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let given = tempdir().expect("tempdir");
+    fs::write(given.path().join("opcode.py"), "SHADOW = True\n").unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "class Shown:\n    def it(self) -> str:\n        return \"shown\"\n\nprint(Shown().it())\n",
+    )
+    .unwrap();
+    let launcher = dir.path().join("launcher");
+    fs::write(
+        &launcher,
+        r#"#!/bin/sh
+python="$1"
+shift
+exec "$python" -c '
+import os, sys
+given, at, runner = os.environ["GIVEN"], os.environ["AT"], sys.argv[1]
+sys.argv = sys.argv[1:]
+sys.path[0] = os.path.dirname(runner)
+os.environ["PYTHONPATH"] = given + os.pathsep + os.environ["PYTHONPATH"]
+for index in at.split():
+    sys.path.insert(int(index) % (len(sys.path) + 1), given)
+__file__ = runner
+exec(compile(open(runner).read(), runner, "exec"), globals())
+' "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for at in ["", "-1", "1", "-3", "1 -1"] {
+        let output = in_place(dir.path(), cache.path())
+            .env("GIVEN", given.path())
+            .env("AT", at)
+            .arg("--launcher")
+            .arg(&launcher)
+            .arg("main")
+            .output()
+            .expect("failed to spawn by");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "shown\n",
+            "at `{at}`:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// a program is measured in an environment that has the project installed as an editable one, whose
+/// `.pth` file puts a module root among the installed packages
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_measures_a_program_installed_editably() {
+    let (python, importable) = coverage_interpreter();
+    if !importable {
+        eprintln!("skipping: {python} cannot import coverage");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let environment = tempdir().expect("tempdir");
+    let venv = environment.path().join("venv");
+    let created = Command::new(&python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&venv)
+        .output()
+        .expect("failed to spawn python");
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let interpreter = venv.join(if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python"
+    });
+    let printed = |python: &Path, code: &str| {
+        let output = Command::new(python)
+            .args(["-c", code])
+            .output()
+            .expect("failed to spawn python");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let installed = printed(
+        &interpreter,
+        "import site; print(site.getsitepackages()[-1])",
+    );
+    let coverage = printed(
+        Path::new(&python),
+        "import coverage, os; print(os.path.dirname(os.path.dirname(coverage.__file__)))",
+    );
+    fs::write(
+        Path::new(&installed).join("project.pth"),
+        format!("{coverage}\n{}\n", canonical(dir.path())),
+    )
+    .unwrap();
+    fs::write(dir.path().join("main.by"), "print(\"measured\")\n").unwrap();
+
+    let output = in_place(dir.path(), cache.path())
+        .arg("--python")
+        .arg(&interpreter)
+        .args(["--coverage", "coverage.json", "main"])
+        .output()
+        .expect("failed to spawn by");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "measured\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// a module a `PYTHONPATH` entry and a module root both provide is refused: the checker takes it
 /// from the `PYTHONPATH`, and a build, which lays the module roots out ahead of it, from the root.
 /// the check reports it as `shadowed-first-party-module`, and with that rule off, a run in place

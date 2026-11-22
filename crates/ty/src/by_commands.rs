@@ -789,7 +789,9 @@ pub(crate) fn cmd_run(
 /// import support, as the run's `sitecustomize` does in a python the program starts
 pub(crate) fn runner_environment(command: &mut Command, run: &PublishedRun) {
     let boot = run.dir().join("boot");
-    let inherited = std::env::var_os(ty_static::EnvVars::PYTHONPATH);
+    // python reads an empty one as none, and an empty entry as the working directory
+    let inherited =
+        std::env::var_os(ty_static::EnvVars::PYTHONPATH).filter(|inherited| !inherited.is_empty());
     let paths = std::iter::once(boot).chain(
         inherited
             .iter()
@@ -5222,32 +5224,85 @@ _RUN = os.path.dirname(_BOOT)
 # of the file it was opened on, which it holds until it ends or closes the descriptor
 _HELD = None
 _BOOTED = False
-# how many entries python has put at the head of `sys.path` for how it was started, a script's own
-# directory or the working directory, ahead of the PYTHONPATH's: none while `site` runs the
-# `sitecustomize` beside this, since python puts them there once it has run. the runner, which
-# loads this itself where python runs it as a script, says how many python put for it
-HEAD = 0
+# the installation's directories, where by's own code imports from (see `installed`)
+INSTALLATION = None
 
 
-def installation_start(head=None):
-    """Where the installation's entries begin on `sys.path`, the standard library's and then the
-    environment's installed packages: after the `head` entries at its head, `HEAD` unless given,
-    and the PYTHONPATH's, which python puts after them."""
-    python_path = os.environ.get("PYTHONPATH")
-    given = set(
-        os.path.realpath(entry or os.curdir)
-        for entry in (python_path.split(os.pathsep) if python_path else [])
-    )
-    start = min(HEAD if head is None else head, len(sys.path))
-    for index in range(start, len(sys.path)):
-        if os.path.realpath(sys.path[index] or os.curdir) in given:
-            start = index + 1
-    return start
+def _real(path):
+    return os.path.normcase(os.path.realpath(path or os.curdir))
 
 
-def privately(*names):
+def python_path():
+    """The entries of the PYTHONPATH as python puts them on `sys.path`: absolute, an empty one the
+    working directory, and each once. None where python reads no PYTHONPATH, or it is empty."""
+    given = "" if sys.flags.ignore_environment else os.environ.get("PYTHONPATH", "")
+    entries = []
+    spelled = set()
+    for entry in given.split(os.pathsep) if given else []:
+        entry = os.path.abspath(entry)
+        if os.path.normcase(entry) not in spelled:
+            spelled.add(os.path.normcase(entry))
+            entries.append(entry)
+    return entries
+
+
+def _standard_library():
+    # where python has its own `os`, which it imports as it starts, and where it looks for the
+    # library's extension modules, whatever `sys.path` holds
+    source = os.path.dirname(os.__file__)
+    if os.name == "nt":
+        return [source, os.path.join(sys.base_exec_prefix, "DLLs")]
+    version = os.path.basename(source)
+    return [
+        source,
+        os.path.join(sys.base_exec_prefix, getattr(sys, "platlibdir", "lib"), version, "lib-dynload"),
+    ]
+
+
+def _site_packages():
+    # none under `-S`, with which python imports no `site`
+    site = sys.modules.get("site")
+    if site is None:
+        return []
+    directories = list(site.getsitepackages())
+    if site.ENABLE_USER_SITE:
+        directories.append(site.getusersitepackages())
+    return directories
+
+
+def installation(given):
+    """The directories of the installation, the standard library's first: those python says it has,
+    and what `sys.path` holds after the standard library's, where python and its `site` put the
+    installed packages, but for the entries `given`, which the program is given."""
+    library = _standard_library()
+    told = set(_real(entry) for entry in library)
+    packages = set(_real(entry) for entry in _site_packages())
+    given = set(_real(entry) for entry in given)
+    directories = dict((_real(entry), entry) for entry in library)
+    reached = False
+    for entry in sys.path:
+        real = _real(entry)
+        if real in told:
+            reached = True
+            # as python spells it, which is what python's finder of it is kept by
+            directories[real] = entry
+        elif real in packages or reached and real not in given:
+            directories.setdefault(real, entry)
+    return list(directories.values())
+
+
+def installed():
+    """The directories of the installation, as they were when by's code first asked: a program, a
+    `sitecustomize` or a debugger changes `sys.path` as it likes."""
+    global INSTALLATION
+    if INSTALLATION is None:
+        INSTALLATION = installation(python_path())
+    return INSTALLATION
+
+
+def privately_found(*names):
     """The standard library's modules `names`, for by's own code alone: imported from the
-    installation's entries of `sys.path`, and left out of `sys.modules` with every module they
+    installation's directories, and left out of `sys.modules` with every module they
     imported, so the program imports each of them as it would were there no `by`, as the project's
     own module where the checker reads one of that name. Each is one that holds none of the
     process's state, which a second copy is no different from the first in, and `None` for one the
@@ -5255,7 +5310,7 @@ def privately(*names):
     is one python imported as it started, or the interpreter's own."""
     saved = sys.path[:]
     before = set(sys.modules)
-    sys.path[:] = saved[installation_start() :]
+    sys.path[:] = installed()
     modules = []
     try:
         for name in names:
@@ -5270,6 +5325,18 @@ def privately(*names):
         for name in set(sys.modules) - before:
             del sys.modules[name]
     return tuple(modules)
+
+
+def privately(*names):
+    """`privately_found`, of modules by's code cannot do without."""
+    modules = privately_found(*names)
+    missing = [name for name, module in zip(names, modules) if module is None]
+    if missing:
+        raise ImportError(
+            "by runs a program with " + ", ".join(missing) + " of the standard library, which is in "
+            "none of the installation's directories: " + os.pathsep.join(installed())
+        )
+    return modules
 
 
 # the modules the lock is taken with, imported by the first `hold()`, which is before the program
@@ -5688,20 +5755,12 @@ import stat
 import sys
 
 
-# the installation's entries of `sys.path` once the tree is put at its head (see
-# `_install_in_place`), and `None` before
-_INSTALLATION = None
-
-
 def _on_installation(call):
-    """What `call()` answers with `sys.path` holding only the installation's entries, the standard
-    library's and the environment's installed packages: what it imports is found there rather
-    than in a directory of the project's, which the checker reads a module of that name in."""
+    """What `call()` answers with `sys.path` holding only the installation's directories, the
+    standard library's and the environment's installed packages: what it imports is found there
+    rather than in a directory of the project's, which the checker reads a module of that name in."""
     saved = sys.path[:]
-    if _INSTALLATION is None:
-        sys.path[:] = saved[_BOOT.installation_start() :]
-    else:
-        sys.path[:] = _INSTALLATION
+    sys.path[:] = _BOOT.installed()
     try:
         return call()
     finally:
@@ -5734,9 +5793,6 @@ def _hold_run_directory():
         boot = _bootstrap.module_from_spec(spec)
         spec.loader.exec_module(boot)
         sys.modules["_by_boot"] = boot
-        # python runs this as a script, and puts its directory at the head of `sys.path`, but
-        # under `-P` or `PYTHONSAFEPATH`
-        boot.HEAD = 0 if getattr(sys.flags, "safe_path", False) else 1
     if not boot.hold():
         sys.stderr.write(
             f"by: the run cache no longer holds {boot._RUN}, which the program runs out of\n"
@@ -5759,12 +5815,13 @@ for _name in ("_by_project", "_by_sourcemap"):
 # as it starts: three leaves, each of which imports none but the interpreter's own modules, so
 # that what a child of the program costs to start is its own. a sha-256 is openssl's, as `hashlib`
 # makes it, and python's own on an installation without openssl
-_OPCODE, _JSON = _privately("opcode", "_json")
+(_OPCODE,) = _privately("opcode")
+(_JSON,) = _BOOT.privately_found("_json")
 
 
 def _sha256_maker():
     for name, maker in (("_hashlib", "openssl_sha256"), ("_sha2", "sha256"), ("_sha256", "sha256")):
-        (module,) = _privately(name)
+        (module,) = _BOOT.privately_found(name)
         if hasattr(module, maker):
             return getattr(module, maker)
     return None
@@ -7510,14 +7567,18 @@ def _install_in_place(head):
     if getattr(sys.flags, "safe_path", False):
         head = []
     boot = os.path.join(_RUN_DIR, "boot")
-    given = "" if sys.flags.ignore_environment else os.environ.get("PYTHONPATH", "")
-    given = [entry for entry in given.split(os.pathsep) if entry]
-    # python put the entries of `PYTHONPATH` next, the run's `boot` and then the program's own, and
-    # then the installation's
-    rest = sys.path[len(given) :]
-    inherited = [
-        entry for entry in given if os.path.realpath(entry or os.getcwd()) != os.path.realpath(boot)
+    # the entries of `PYTHONPATH`, the run's `boot` and then the program's own, as python put them on
+    # `sys.path`, and what else it holds, the installation's
+    given = _BOOT.python_path()
+    spelled = set(os.path.normcase(entry) for entry in given)
+    rest = [
+        entry for entry in sys.path if os.path.normcase(os.path.abspath(entry)) not in spelled
     ]
+    inherited = [entry for entry in given if _BOOT._real(entry) != _BOOT._real(boot)]
+    # and as they are written, which a python the program starts reads: one that is empty, or
+    # relative, is in the directory that python starts in
+    written = os.environ["PYTHONPATH"].split(os.pathsep) if given else []
+    written = [entry for entry in written if _BOOT._real(entry) != _BOOT._real(boot)]
     os.environ.pop(_BOOT.RUNNER, None)
     path = list(head)
     seen = set(os.path.realpath(entry or os.getcwd()) for entry in path)
@@ -7527,9 +7588,10 @@ def _install_in_place(head):
             seen.add(real)
             path.append(entry)
     sys.path[:] = path + rest
-    os.environ["PYTHONPATH"] = os.pathsep.join([boot, *EXTRA_PATHS, *inherited, *ROOTS])
-    global _INSTALLATION
-    _INSTALLATION = sys.path[_BOOT.installation_start(len(head)) :]
+    os.environ["PYTHONPATH"] = os.pathsep.join([boot, *EXTRA_PATHS, *written, *ROOTS])
+    # which holds none of the search paths, one of which can be an installed one: an editable
+    # install puts a project's directory among the installed packages'
+    _BOOT.INSTALLATION = _BOOT.installation([*EXTRA_PATHS, *inherited, *ROOTS])
     _install_finders()
     # as python's `site` would have searched them, the head not being there yet
     _BOOT.chain([*EXTRA_PATHS, *inherited, *ROOTS, *rest])
@@ -7543,8 +7605,6 @@ def install_in_child():
     search paths where its `PYTHONPATH` puts them, and an exception it does not catch is reported by
     python, which names a `.by` module's frames at its lines already."""
     sys.meta_path.insert(0, _ByFinder())
-    global _INSTALLATION
-    _INSTALLATION = sys.path[_BOOT.installation_start() :]
     _install_finders()
 
 

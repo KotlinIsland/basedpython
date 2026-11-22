@@ -127,9 +127,16 @@ def install(head):
     python put this file's, or nothing under `-P`."""
     extra, roots = _absolute(EXTRA), _absolute(ROOTS)
     given = "" if sys.flags.ignore_environment else os.environ.get("PYTHONPATH", "")
-    inherited = [entry for entry in given.split(os.pathsep) if entry]
+    written = given.split(os.pathsep) if given else []
+    # as python puts them on `sys.path`: absolute, an empty one the working directory
+    inherited = [os.path.abspath(entry) for entry in written]
     started = 0 if sys.flags.safe_path else 1
-    rest = sys.path[started + len(inherited) :]
+    spelled = {os.path.normcase(entry) for entry in inherited}
+    rest = [
+        entry
+        for entry in sys.path[started:]
+        if os.path.normcase(os.path.abspath(entry)) not in spelled
+    ]
     path = [] if sys.flags.safe_path else [head]
     seen = {_real(entry) for entry in path}
     for entry in extra + inherited + roots:
@@ -137,7 +144,7 @@ def install(head):
             seen.add(_real(entry))
             path.append(entry)
     sys.path[:] = path + rest
-    os.environ["PYTHONPATH"] = os.pathsep.join(extra + inherited + roots)
+    os.environ["PYTHONPATH"] = os.pathsep.join(extra + written + roots)
     # python's `site` imported the first `sitecustomize` and `usercustomize` on a `sys.path` without
     # the search paths. one of them now ahead of it is the one it imports with them
     search = extra + inherited + roots + rest
