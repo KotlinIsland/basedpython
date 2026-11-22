@@ -20,6 +20,7 @@
 //! `int` and a finalizer otherwise. [`Held`] is what the function knows about that, at
 //! each point
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -295,16 +296,17 @@ fn body_effects(
     // that exit lets go of every register the frame owns. what is known at every point of
     // the function at once is what holds wherever that happens
     let mut everywhere: Option<Held> = None;
+    let mut written = Vec::new();
     for (index, block) in function.blocks.iter().enumerate() {
         let Some(mut held) = entries.get(&BlockId(index)).cloned() else {
             continue;
         };
-        everywhere = Some(everywhere.map_or_else(|| held.clone(), |known| known.meet(&held)));
+        let everywhere = everywhere.get_or_insert_with(|| held.clone());
+        everywhere.meet_with(&held);
         for op in &block.ops {
             runs |= call_runs_python(summaries, function, op, &held)
                 .unwrap_or_else(|| op_itself_runs_python(function, op, &held));
-            held.step(function, op);
-            everywhere = everywhere.map(|known| known.meet(&held));
+            held.step_throughout(function, op, everywhere, &mut written);
         }
         held.step_terminator(&block.terminator);
         if let Terminator::Return(value) = &block.terminator {
@@ -370,20 +372,18 @@ enum State {
 /// what frees it. a register this knows nothing about may hold anything
 #[derive(Clone, Debug)]
 pub(crate) struct Held {
-    states: HashMap<RegisterId, State>,
+    /// by register, and nothing for one nothing is known of
+    states: Vec<Option<State>>,
+    /// whether a register can be known to hold an [`State::Element`] — one that says so and
+    /// is wrong costs a walk of the registers, and one that does not say so is never wrong
+    has_elements: bool,
     /// the parameters the frame never writes
-    unwritten: HashSet<RegisterId>,
+    unwritten: Arc<HashSet<RegisterId>>,
     /// what the native calls the function makes answer with, where it is known
     summaries: Option<Arc<Summaries>>,
     /// the guards known to stand here, because the region was entered through a test of them
     /// and nothing since can have run python
     standing: Arc<BTreeSet<Guard>>,
-}
-
-impl PartialEq for Held {
-    fn eq(&self, other: &Self) -> bool {
-        self.states == other.states && self.unwritten == other.unwritten
-    }
 }
 
 impl Held {
@@ -419,10 +419,11 @@ impl Held {
             }
         }
         Self {
-            states: (function.param_count..function.registers.len())
-                .map(|index| (RegisterId(index), State::Empty))
+            states: (0..function.registers.len())
+                .map(|index| (index >= function.param_count).then_some(State::Empty))
                 .collect(),
-            unwritten,
+            has_elements: false,
+            unwritten: Arc::new(unwritten),
             summaries,
             standing: Arc::default(),
         }
@@ -458,7 +459,21 @@ impl Held {
     /// take `register` to hold an exact `kind`, because something tested it and nothing
     /// has written it since
     pub(crate) fn assume_exact(&mut self, register: RegisterId, kind: Kind) {
-        self.states.insert(register, State::Exact(kind));
+        self.set(register, Some(State::Exact(kind)));
+    }
+
+    /// what is known of `register`
+    fn state(&self, register: RegisterId) -> Option<State> {
+        self.states.get(register.0).copied().flatten()
+    }
+
+    /// take `state` to be what is known of `register`
+    fn set(&mut self, register: RegisterId, state: Option<State>) {
+        if self.states.len() <= register.0 {
+            self.states.resize(register.0 + 1, None);
+        }
+        self.states[register.0] = state;
+        self.has_elements |= state == Some(State::Element);
     }
 
     /// the kind of exact value `value` is, where it is one
@@ -466,8 +481,8 @@ impl Held {
     /// a literal is built by the module as the builtin it spells
     fn exact_kind(&self, function: &Function, value: &Value) -> Option<Kind> {
         match value {
-            Value::Register(register) => match self.states.get(register) {
-                Some(State::Exact(kind)) => Some(*kind),
+            Value::Register(register) => match self.state(*register) {
+                Some(State::Exact(kind)) => Some(kind),
                 _ => function
                     .register(*register)
                     .and_then(|decl| no_reference_kind(&decl.ty)),
@@ -486,7 +501,7 @@ impl Held {
             .register(register)
             .is_some_and(|decl| holds_no_reference(&decl.ty))
             || self.unwritten.contains(&register)
-            || match self.states.get(&register) {
+            || match self.state(register) {
                 Some(State::Exact(kind)) => kind.has_no_finalizer(),
                 Some(State::Empty | State::Pinned | State::Element | State::Inert) => true,
                 None => false,
@@ -502,6 +517,12 @@ impl Held {
 
     /// what is known after `op` has run
     pub(crate) fn step(&mut self, function: &Function, op: &Op) {
+        self.step_noting(function, op, &mut Vec::new());
+    }
+
+    /// [`Self::step`], leaving the registers it wrote to in `written`
+    fn step_noting(&mut self, function: &Function, op: &Op, written: &mut Vec<RegisterId>) {
+        written.clear();
         // a list changes only through python code or a call, and an element read before is
         // then no longer known to be held by it
         let lists_may_change =
@@ -515,7 +536,7 @@ impl Held {
                         index,
                         ..
                     } if self.unwritten.contains(container)
-                        && self.states.get(container) == Some(&State::Exact(Kind::List))
+                        && self.state(*container) == Some(State::Exact(Kind::List))
                         && self.exact_kind(function, index) == Some(Kind::Int) =>
                     {
                         Some(State::Element)
@@ -527,7 +548,7 @@ impl Held {
                     | Op::Move {
                         src: Value::Register(src),
                         ..
-                    } if self.states.get(src) == Some(&State::Pinned)
+                    } if self.state(*src) == Some(State::Pinned)
                         || self.unwritten.contains(src) =>
                     {
                         Some(State::Pinned)
@@ -537,8 +558,14 @@ impl Held {
             };
             (dest, state)
         });
-        if lists_may_change {
-            self.states.retain(|_, state| *state != State::Element);
+        if lists_may_change && self.has_elements {
+            for (index, state) in self.states.iter_mut().enumerate() {
+                if *state == Some(State::Element) {
+                    *state = None;
+                    written.push(RegisterId(index));
+                }
+            }
+            self.has_elements = false;
         }
         match op {
             Op::Move {
@@ -550,64 +577,75 @@ impl Held {
                 value: Value::Register(src),
                 path,
             } if path.is_empty() => {
-                self.states.insert(*src, State::Empty);
+                self.set(*src, Some(State::Empty));
+                written.push(*src);
             }
             _ => {}
         }
         if let Some(register) = op.unbinds() {
-            self.states.insert(register, State::Empty);
+            self.set(register, Some(State::Empty));
+            written.push(register);
         }
         if let Some((dest, state)) = produced {
-            match state {
-                Some(state) => self.states.insert(dest, state),
-                None => self.states.remove(&dest),
-            };
+            self.set(dest, state);
+            written.push(dest);
         }
         // a function known to stand resolves to nothing to call
         match op {
             Op::ResolveFunction { dest, name }
                 if self.standing.contains(&Guard::Function(name.clone())) =>
             {
-                self.states.insert(*dest, State::Empty);
+                self.set(*dest, Some(State::Empty));
+                written.push(*dest);
             }
             Op::FunctionStood { dest, .. } => {
-                self.states.insert(*dest, State::Empty);
+                self.set(*dest, Some(State::Empty));
+                written.push(*dest);
             }
             _ => {}
+        }
+    }
+
+    /// [`Self::step`], taking away from `throughout`, which is known at every point so far,
+    /// what is not known after `op` too
+    fn step_throughout(
+        &mut self,
+        function: &Function,
+        op: &Op,
+        throughout: &mut Self,
+        written: &mut Vec<RegisterId>,
+    ) {
+        self.step_noting(function, op, written);
+        for register in written {
+            let met = meet_states(throughout.state(*register), self.state(*register));
+            throughout.set(*register, met);
         }
     }
 
     /// what is known after `terminator` has run
     pub(crate) fn step_terminator(&mut self, terminator: &Terminator) {
         if let Some(dest) = terminator.dest() {
-            self.states.remove(&dest);
+            self.set(dest, None);
         }
     }
 
     /// what is known on a path that could have come from either
     pub(crate) fn meet(&self, other: &Self) -> Self {
-        Self {
-            states: self
-                .states
-                .iter()
-                .filter_map(|(register, state)| {
-                    let theirs = other.states.get(register)?;
-                    let inert = |state: &State| {
-                        !matches!(state, State::Exact(kind) if !kind.has_no_finalizer())
-                    };
-                    if theirs == state {
-                        Some((*register, *state))
-                    } else if inert(state) && inert(theirs) {
-                        Some((*register, State::Inert))
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
-            unwritten: self.unwritten.clone(),
-            summaries: self.summaries.clone(),
-            standing: Arc::clone(&self.standing),
+        let mut met = self.clone();
+        met.meet_with(other);
+        met
+    }
+
+    /// take away what is not known of `other` too, saying whether that was anything
+    fn meet_with(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (index, state) in self.states.iter_mut().enumerate() {
+            let met = meet_states(*state, other.states.get(index).copied().flatten());
+            changed |= met != *state;
+            *state = met;
         }
+        self.has_elements &= other.has_elements;
+        changed
     }
 
     /// what is known at the entry to each block reached from `start`, where `held` is what
@@ -621,18 +659,33 @@ impl Held {
         held: Self,
         within: impl Fn(BlockId) -> bool,
     ) -> HashMap<BlockId, Self> {
+        // a block is stepped through once everything that flows into it has been, but for the
+        // ways back round a loop, so a join is not stepped through once for each way into it
+        let order = flow_order(function, start, &within);
+        let position: HashMap<BlockId, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, index))
+            .collect();
         let mut entries: HashMap<BlockId, Self> = HashMap::new();
         entries.insert(start, held);
-        let mut pending = vec![start];
-        while let Some(id) = pending.pop() {
-            let (Some(block), Some(entry)) = (function.block(id), entries.get(&id).cloned()) else {
+        let mut pending = BTreeSet::from([0]);
+        let mut written = Vec::new();
+        while let Some(next) = pending.pop_first() {
+            let id = order[next];
+            let (Some(block), Some(mut known)) = (function.block(id), entries.get(&id).cloned())
+            else {
                 continue;
             };
-            let mut known = entry.clone();
-            let mut throughout = entry;
+            // what a handler is given is kept only where there is one to give it to
+            let mut throughout = block.error_target.map(|_| known.clone());
             for op in &block.ops {
-                known.step(function, op);
-                throughout = throughout.meet(&known);
+                match &mut throughout {
+                    Some(throughout) => {
+                        known.step_throughout(function, op, throughout, &mut written);
+                    }
+                    None => known.step_noting(function, op, &mut written),
+                }
             }
             known.step_terminator(&block.terminator);
             // the exception edge is the last of the successors, and it carries only what
@@ -641,24 +694,24 @@ impl Held {
             if block.error_target.is_some() {
                 normal.pop();
             }
-            let mut flows: Vec<(BlockId, Self)> = normal
-                .into_iter()
-                .map(|successor| (successor, known.clone()))
-                .collect();
-            if let Some(handler) = block.error_target {
-                flows.push((handler, throughout));
-            }
+            let handler = block.error_target.zip(throughout.as_ref());
+            let flows = normal
+                .iter()
+                .map(|successor| (*successor, &known))
+                .chain(handler);
             for (successor, facts) in flows {
-                if !within(successor) {
+                let Some(at) = position.get(&successor) else {
                     continue;
-                }
-                let merged = match entries.get(&successor) {
-                    None => facts,
-                    Some(existing) => existing.meet(&facts),
                 };
-                if entries.get(&successor) != Some(&merged) {
-                    entries.insert(successor, merged);
-                    pending.push(successor);
+                let changed = match entries.entry(successor) {
+                    Entry::Occupied(mut entry) => entry.get_mut().meet_with(facts),
+                    Entry::Vacant(entry) => {
+                        entry.insert(facts.clone());
+                        true
+                    }
+                };
+                if changed {
+                    pending.insert(*at);
                 }
             }
         }
@@ -728,6 +781,56 @@ impl Held {
             }
             _ => None,
         }
+    }
+}
+
+/// the blocks reached from `start` through the ones `within` says are part of the region,
+/// each after everything that flows into it but for the ways back round a loop
+fn flow_order(
+    function: &Function,
+    start: BlockId,
+    within: &impl Fn(BlockId) -> bool,
+) -> Vec<BlockId> {
+    let successors = |id: BlockId| {
+        function
+            .block(id)
+            .map(BasicBlock::successors)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|successor| within(*successor))
+            .collect::<Vec<_>>()
+    };
+    let mut order = Vec::new();
+    let mut seen = HashSet::from([start]);
+    let mut open = vec![(start, successors(start))];
+    while let Some((id, left)) = open.last_mut() {
+        let id = *id;
+        match left.pop() {
+            Some(successor) => {
+                if seen.insert(successor) {
+                    open.push((successor, successors(successor)));
+                }
+            }
+            None => {
+                order.push(id);
+                open.pop();
+            }
+        }
+    }
+    order.reverse();
+    order
+}
+
+/// what is known of a register that may be in either state
+fn meet_states(ours: Option<State>, theirs: Option<State>) -> Option<State> {
+    let (ours, theirs) = (ours?, theirs?);
+    let inert = |state| !matches!(state, State::Exact(kind) if !kind.has_no_finalizer());
+    if ours == theirs {
+        Some(ours)
+    } else if inert(ours) && inert(theirs) {
+        Some(State::Inert)
+    } else {
+        None
     }
 }
 
@@ -1015,7 +1118,7 @@ mod tests {
 
     use std::collections::BTreeSet;
 
-    use super::{Effects, Guard, Held, Kind};
+    use super::{Effects, Guard, Held, Kind, flow_order};
 
     fn module(functions: Vec<Function>) -> ModuleIr {
         let mut module = ModuleIr::new("app");
@@ -1051,6 +1154,40 @@ mod tests {
             }
         }
         out
+    }
+
+    /// a block every way into which is stepped through first, whichever branch each comes off
+    #[test]
+    fn a_join_is_stepped_through_once_for_all_the_ways_into_it() {
+        // `if a: ... elif a: ... elif a: ...` and so on, every arm of which leaves for the one
+        // exit, which is followed by as long a chain again
+        let mut builder = FunctionBuilder::new("chain", RType::BIT);
+        let asked = builder.param("a", RType::BIT);
+        for _ in 0..2 {
+            let exit = builder.new_block();
+            for _ in 0..50 {
+                let next = builder.new_block();
+                builder.terminate(Terminator::Branch {
+                    cond: Value::Register(asked),
+                    then_block: exit,
+                    else_block: next,
+                });
+                builder.switch_to(next);
+            }
+            builder.terminate(Terminator::Goto(exit));
+            builder.switch_to(exit);
+        }
+        builder.terminate(Terminator::Return(Value::Register(asked)));
+        let function = builder.finish();
+
+        let order = flow_order(&function, Function::entry(), &|_| true);
+        assert_eq!(order.len(), function.blocks.len());
+        let position = |id: &BlockId| order.iter().position(|other| other == id);
+        for id in &order {
+            for successor in function.blocks[id.index()].successors() {
+                assert!(position(id) < position(&successor), "{id:?} {successor:?}");
+            }
+        }
     }
 
     /// `def scale(x: float) -> float: return x * 2.0`

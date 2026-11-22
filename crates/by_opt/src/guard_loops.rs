@@ -637,26 +637,25 @@ fn successors_within(function: &Function, id: BlockId, inside: &HashSet<BlockId>
 pub(crate) fn natural_loop(function: &Function, header: BlockId) -> Vec<BlockId> {
     let everywhere = reachable_avoiding(function, Function::entry(), None);
     let around = reachable_avoiding(function, Function::entry(), Some(header));
-    let latches: Vec<BlockId> = everywhere
-        .iter()
-        .copied()
-        .filter(|id| !around.contains(id))
+    let latches: Vec<BlockId> = (0..function.blocks.len())
+        .map(BlockId)
+        .filter(|id| everywhere[id.index()] && !around[id.index()])
         .filter(|id| function.blocks[id.index()].successors().contains(&header))
         .collect();
     if latches.is_empty() {
         return Vec::new();
     }
+    let mut entered_from: Vec<Vec<BlockId>> = vec![Vec::new(); function.blocks.len()];
+    for (from, block) in function.blocks.iter().enumerate() {
+        for successor in block.successors() {
+            entered_from[successor.index()].push(BlockId(from));
+        }
+    }
     let mut body: HashSet<BlockId> = HashSet::from([header]);
     let mut queue = latches;
     while let Some(id) = queue.pop() {
-        if !body.insert(id) {
-            continue;
-        }
-        for (from, block) in function.blocks.iter().enumerate() {
-            let from = BlockId(from);
-            if !body.contains(&from) && block.successors().contains(&id) {
-                queue.push(from);
-            }
+        if body.insert(id) {
+            queue.extend(&entered_from[id.index()]);
         }
     }
     let mut body: Vec<BlockId> = body.into_iter().collect();
@@ -665,20 +664,16 @@ pub(crate) fn natural_loop(function: &Function, header: BlockId) -> Vec<BlockId>
 }
 
 /// the blocks reachable from `start` without passing through `avoiding`
-fn reachable_avoiding(
-    function: &Function,
-    start: BlockId,
-    avoiding: Option<BlockId>,
-) -> HashSet<BlockId> {
-    let mut seen = HashSet::new();
+fn reachable_avoiding(function: &Function, start: BlockId, avoiding: Option<BlockId>) -> Vec<bool> {
+    let mut seen = vec![false; function.blocks.len()];
     if Some(start) == avoiding {
         return seen;
     }
-    seen.insert(start);
+    seen[start.index()] = true;
     let mut queue = vec![start];
     while let Some(id) = queue.pop() {
         for next in function.blocks[id.index()].successors() {
-            if Some(next) != avoiding && seen.insert(next) {
+            if Some(next) != avoiding && !std::mem::replace(&mut seen[next.index()], true) {
                 queue.push(next);
             }
         }

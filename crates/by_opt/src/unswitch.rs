@@ -245,38 +245,44 @@ fn loop_blocks(function: &Function, header: BlockId) -> Vec<BlockId> {
 
 /// every block that is both reachable from `header` and can reach it again
 fn cycle_through(function: &Function, header: BlockId) -> Vec<BlockId> {
-    let forward = reachable(function, header, false);
-    let backward = reachable(function, header, true);
-    (0..function.blocks.len())
+    let blocks = function.blocks.len();
+    let mut entered_from: Vec<Vec<BlockId>> = vec![Vec::new(); blocks];
+    let forward = reachable(blocks, header, |id| {
+        let successors = function
+            .block(id)
+            .map(BasicBlock::successors)
+            .unwrap_or_default();
+        for successor in &successors {
+            if let Some(from) = entered_from.get_mut(successor.index()) {
+                from.push(id);
+            }
+        }
+        successors
+    });
+    let backward = reachable(blocks, header, |id| entered_from[id.index()].clone());
+    (0..blocks)
         .map(BlockId)
-        .filter(|id| forward.contains(id) && backward.contains(id))
+        .filter(|id| forward[id.index()] && backward[id.index()])
         .collect()
 }
 
-/// the blocks reachable from `start`, following edges backwards when `reverse`
-fn reachable(function: &Function, start: BlockId, reverse: bool) -> Vec<BlockId> {
-    let edges = |id: BlockId| -> Vec<BlockId> {
-        if !reverse {
-            return function
-                .block(id)
-                .map(BasicBlock::successors)
-                .unwrap_or_default();
-        }
-        (0..function.blocks.len())
-            .map(BlockId)
-            .filter(|from| {
-                function
-                    .block(*from)
-                    .is_some_and(|block| block.successors().contains(&id))
-            })
-            .collect()
-    };
-    let mut seen = vec![start];
+/// which of a function's `blocks` are reachable from `start` by `edges`, which is asked once of
+/// each
+fn reachable(
+    blocks: usize,
+    start: BlockId,
+    mut edges: impl FnMut(BlockId) -> Vec<BlockId>,
+) -> Vec<bool> {
+    let mut seen = vec![false; blocks];
     let mut queue = vec![start];
+    if let Some(seen) = seen.get_mut(start.index()) {
+        *seen = true;
+    }
     while let Some(id) = queue.pop() {
         for next in edges(id) {
-            if !seen.contains(&next) {
-                seen.push(next);
+            if let Some(seen) = seen.get_mut(next.index())
+                && !std::mem::replace(seen, true)
+            {
                 queue.push(next);
             }
         }
