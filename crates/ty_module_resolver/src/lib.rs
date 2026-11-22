@@ -23,7 +23,8 @@ pub use typeshed::{PyVersionRange, TypeshedVersions, TypeshedVersionsParseError}
 
 pub use by_typed::{BY_TYPED, ExportIndex, Marker, built_marker, export_index};
 pub use distributions::{
-    DistributionIndex, DistributionName, RequirementIndex, distribution_index, requirement_index,
+    DistributionIndex, DistributionName, EntryPoint, EntryPointIndex, RequirementIndex,
+    distribution_index, entry_point_index, requirement_index,
 };
 pub use editable_hook::BUILD_RECORD;
 pub use list::{all_modules, list_modules, modules_where};

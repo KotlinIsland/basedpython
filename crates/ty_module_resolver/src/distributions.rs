@@ -19,6 +19,8 @@ use std::collections::VecDeque;
 use crate::db::Db;
 use crate::environment::ResolverEnvironment;
 use crate::module::Module;
+use crate::path::SearchPath;
+use crate::resolve::{ModuleResolveMode, search_paths};
 
 /// The name of a distribution, as `pyproject.toml` and `site-packages` spell it.
 ///
@@ -453,6 +455,172 @@ fn index_site_packages(
     }
 }
 
+/// an entry point a distribution's metadata declares, as `importlib.metadata`
+/// reads it from `entry_points.txt`
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
+pub struct EntryPoint {
+    /// the name the entry point is registered under within its group
+    pub name: Box<str>,
+    /// the object reference, `module` or `module:attribute.path`, optionally
+    /// followed by `[extras]`
+    pub value: Box<str>,
+}
+
+impl EntryPoint {
+    /// the module and the attribute path that loading this entry point imports
+    /// and looks up, or `None` when the value is not an object reference, in
+    /// which case `importlib.metadata` fails to load it
+    ///
+    /// the attribute path is empty when the module itself is the object
+    pub fn object_reference(&self) -> Option<(&str, Vec<&str>)> {
+        // `importlib.metadata.EntryPoint.pattern`:
+        // `(?P<module>[\w.]+)\s*(:\s*(?P<attr>[\w.]*)\s*)?((?P<extras>\[.*\])\s*)?$`
+        let is_reference_char = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+
+        let value = self.value.as_ref();
+        let module_end = value
+            .find(|c: char| !is_reference_char(c))
+            .unwrap_or(value.len());
+        let module = &value[..module_end];
+        if module.is_empty() {
+            return None;
+        }
+
+        let mut rest = value[module_end..].trim_start();
+        let mut attribute = "";
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let after_colon = after_colon.trim_start();
+            let attribute_end = after_colon
+                .find(|c: char| !is_reference_char(c))
+                .unwrap_or(after_colon.len());
+            attribute = &after_colon[..attribute_end];
+            rest = after_colon[attribute_end..].trim_start();
+        }
+        let has_extras = rest.starts_with('[') && rest.trim_end().ends_with(']');
+        if !rest.is_empty() && !has_extras {
+            return None;
+        }
+
+        let attributes = attribute
+            .split('.')
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        Some((module, attributes))
+    }
+}
+
+/// the entry points of every distribution installed into the environment,
+/// keyed by group
+#[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize)]
+pub struct EntryPointIndex {
+    groups: FxHashMap<Box<str>, Box<[EntryPoint]>>,
+}
+
+impl EntryPointIndex {
+    /// the entry points in `group`, from every distribution that declares one
+    ///
+    /// `importlib.metadata` yields distributions in the order the filesystem
+    /// lists each search path's directory, which is not something the metadata
+    /// records, so the order here only makes the answer deterministic: a caller
+    /// must not read a registration order into it
+    pub fn group(&self, group: &str) -> &[EntryPoint] {
+        self.groups
+            .get(group)
+            .map_or(&[], |entry_points| entry_points)
+    }
+}
+
+/// the entry points declared by every distribution `importlib.metadata` finds,
+/// which looks in each directory of `sys.path`: every search path but the
+/// standard library's, where a legacy editable install leaves its `.egg-info`
+/// in the source directory a `.pth` file adds
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+pub fn entry_point_index<'db>(
+    db: &'db dyn Db,
+    resolver_environment: ResolverEnvironment<'db>,
+) -> EntryPointIndex {
+    let _span = tracing::debug_span!("entry_point_index").entered();
+
+    let mut groups: FxHashMap<Box<str>, Vec<EntryPoint>> = FxHashMap::default();
+
+    let mut seen = FxHashSet::default();
+    for directory in search_paths(db, resolver_environment, ModuleResolveMode::Runtime)
+        .filter(|path| !path.is_standard_library())
+        .filter_map(SearchPath::as_system_path)
+    {
+        if seen.insert(directory) {
+            index_entry_points(db, directory, &mut groups);
+        }
+    }
+
+    EntryPointIndex {
+        groups: groups
+            .into_iter()
+            .map(|(group, entry_points)| (group, entry_points.into_boxed_slice()))
+            .collect(),
+    }
+}
+
+fn index_entry_points(
+    db: &dyn Db,
+    directory: &SystemPath,
+    groups: &mut FxHashMap<Box<str>, Vec<EntryPoint>>,
+) {
+    let Ok(listing) = directory_listing(db, directory) else {
+        tracing::debug!("Failed to list `{directory}` when indexing entry points");
+        return;
+    };
+
+    let mut metadata_directories: Vec<&str> = listing
+        .iter()
+        .filter(|(name, file_type)| {
+            // a link to a directory is as good as one
+            !file_type.is_file() && (name.ends_with(".dist-info") || name.ends_with(".egg-info"))
+        })
+        .map(|(name, _)| name)
+        .collect();
+    metadata_directories.sort_unstable();
+
+    for name in metadata_directories {
+        let path = directory.join(name).join("entry_points.txt");
+        // most distributions declare no entry points and so have no file
+        let Ok(file) = system_path_to_file(db, &path) else {
+            continue;
+        };
+        for (group, entry_point) in parse_entry_points(&source_text(db, file)) {
+            groups
+                .entry(Box::from(group))
+                .or_default()
+                .push(entry_point);
+        }
+    }
+}
+
+/// the `(group, entry point)` pairs of an `entry_points.txt`, read as
+/// `importlib.metadata.Sectioned` reads it: every line stripped, blank lines and
+/// `#` comments skipped, a `[group]` line opening a group, and every other line
+/// split at its first `=`
+fn parse_entry_points(text: &str) -> impl Iterator<Item = (&str, EntryPoint)> {
+    let mut group = None;
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(move |line| {
+            if line.starts_with('[') && line.ends_with(']') {
+                group = Some(line.trim_matches(['[', ']']));
+                return None;
+            }
+            let (name, value) = line.split_once('=')?;
+            Some((
+                group?,
+                EntryPoint {
+                    name: Box::from(name.trim()),
+                    value: Box::from(value.trim()),
+                },
+            ))
+        })
+}
+
 /// The distribution a `<name>-<version>.dist-info` directory belongs to.
 ///
 /// The escaping a wheel applies to the name (`absl-py` becomes `absl_py`) is not
@@ -575,6 +743,56 @@ mod tests {
     fn display_keeps_the_original_spelling() {
         assert_eq!(DistributionName::new("PyJWT").as_str(), "PyJWT");
         assert_eq!(DistributionName::new("PyJWT").normalized(), "pyjwt");
+    }
+
+    #[test]
+    fn entry_points_by_group() {
+        let entry_points: Vec<_> = parse_entry_points(
+            "# comment\n[console_scripts]\ntool = tool.cli:main\n\n [pytest11] \n django = pytest_django.plugin\nbroken\n",
+        )
+        .map(|(group, entry_point)| (group, entry_point.name, entry_point.value))
+        .collect();
+        assert_eq!(
+            entry_points,
+            [
+                ("console_scripts", "tool".into(), "tool.cli:main".into()),
+                ("pytest11", "django".into(), "pytest_django.plugin".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn entry_point_object_reference() {
+        let reference = |value: &str| {
+            EntryPoint {
+                name: "name".into(),
+                value: value.into(),
+            }
+            .object_reference()
+            .map(|(module, attributes)| {
+                (
+                    module.to_owned(),
+                    attributes
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+
+        assert_eq!(
+            reference("pytest_django.plugin"),
+            Some(("pytest_django.plugin".to_owned(), vec![]))
+        );
+        assert_eq!(
+            reference("pkg.mod : Plugin.inner [extra]"),
+            Some((
+                "pkg.mod".to_owned(),
+                vec!["Plugin".to_owned(), "inner".to_owned()]
+            ))
+        );
+        assert_eq!(reference(""), None);
+        assert_eq!(reference("pkg mod"), None);
     }
 
     #[test]
