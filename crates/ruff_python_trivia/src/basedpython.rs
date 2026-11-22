@@ -1,6 +1,6 @@
 //! basedpython-specific trivia analysis.
 
-use ruff_text_size::{TextRange, TextSize};
+use ruff_text_size::{TextLen, TextRange, TextSize};
 
 /// How a triple-quoted basedpython string's body is auto-dedented.
 ///
@@ -11,10 +11,24 @@ pub enum TripleQuotedDedent<'a> {
     /// shape a dedent applies to or because its lines share no indentation.
     Unchanged,
 
-    /// The body's content lines all start with `indent`, which is stripped from
-    /// each of them. `content` is the body without its opening newline and
-    /// without the whitespace-only line the closing quotes sit on.
-    Dedents { content: &'a str, indent: &'a str },
+    /// The body's lines of text all start with `indent`, which is stripped from
+    /// each of them.
+    Dedents {
+        indent: &'a str,
+        /// the runs of the body the dedent keeps, as ranges of the body in order
+        ///
+        /// the text the string holds is these runs read one after another: each line
+        /// of text after the indent the lines share, with the newline that ends it,
+        /// except that a blank line keeps only its newline, the opening newline is
+        /// dropped, and so is the line the closing quotes sit on together with the
+        /// newline before it. a line that starts inside a replacement field is kept
+        /// whole, in the run of the line before it, so the code of a replacement field
+        /// is never split between runs. a run is never empty. what is dropped is
+        /// whitespace and nothing else, so an escape sequence never straddles two runs,
+        /// save for a `\` ending the last line, whose newline is dropped: a reader of
+        /// the string rejects that one (`ruff_python_ast::str::dedent`)
+        runs: Vec<TextRange>,
+    },
 
     /// The closing quotes are indented past the content, so there is no
     /// consistent depth to dedent to.
@@ -27,20 +41,45 @@ pub enum TripleQuotedDedent<'a> {
 /// A body is dedented when it opens on the line after the quotes and the closing
 /// quotes sit on a line of their own: together those make the closing line's
 /// indentation the depth the content is written at.
-pub fn dedent_triple_quoted_body(body: &str) -> TripleQuotedDedent<'_> {
-    let Some(body) = body.strip_prefix('\n') else {
+///
+/// `fields` are the replacement fields of an f- or t-string, braces included, as
+/// ranges of the body. a line that starts inside one continues the field's code,
+/// a string nested in it included, rather than starting a line of the string's
+/// text: it is no part of the indent the lines share, and nothing is stripped
+/// from it
+pub fn dedent_triple_quoted_body<'a>(
+    body: &'a str,
+    fields: &[TextRange],
+) -> TripleQuotedDedent<'a> {
+    let lines = body_lines(body);
+    // the body opens with a newline and closes on the line the closing quotes sit on
+    let [opening, content @ .., closing] = lines.as_slice() else {
         return TripleQuotedDedent::Unchanged;
     };
-
-    let Some((content, closing_indent)) = body.rsplit_once('\n') else {
+    if !opening.text.is_empty() || content.is_empty() {
         return TripleQuotedDedent::Unchanged;
-    };
+    }
+    // a closing line that started inside a field would hold the brace closing it, so a
+    // closing line of whitespace alone is a line of the string's text
+    let closing_indent = &body[closing.text];
     if !closing_indent.chars().all(|c| c == ' ' || c == '\t') {
         return TripleQuotedDedent::Unchanged;
     }
 
-    let lines = || content.split('\n').filter(|line| !line.trim().is_empty());
-    let indent = lines()
+    let starts_text = |line: &BodyLine| {
+        let start = line.text.start();
+        !fields
+            .iter()
+            .any(|field| field.start() < start && start < field.end())
+    };
+    let is_blank = |line: &BodyLine| body[line.text].trim().is_empty();
+    let text_lines = || {
+        content
+            .iter()
+            .filter(|line| starts_text(line) && !is_blank(line))
+            .map(|line| &body[line.text])
+    };
+    let indent = text_lines()
         .map(leading_whitespace)
         .reduce(common_prefix)
         .unwrap_or_default();
@@ -48,7 +87,7 @@ pub fn dedent_triple_quoted_body(body: &str) -> TripleQuotedDedent<'_> {
     // a closing quote indented past the actual content of the string has no
     // consistent dedent interpretation — the caller refuses rather than silently
     // producing a misaligned literal
-    if lines().next().is_some() && closing_indent.len() > indent.len() {
+    if text_lines().next().is_some() && closing_indent.len() > indent.len() {
         return TripleQuotedDedent::ClosingOverIndented;
     }
 
@@ -56,54 +95,63 @@ pub fn dedent_triple_quoted_body(body: &str) -> TripleQuotedDedent<'_> {
         return TripleQuotedDedent::Unchanged;
     }
 
-    TripleQuotedDedent::Dedents { content, indent }
+    let mut runs: Vec<TextRange> = Vec::new();
+    for (index, line) in content.iter().enumerate() {
+        let start = if !starts_text(line) {
+            line.text.start()
+        } else if is_blank(line) {
+            // a blank line is erased entirely; what is left of it is the newline that ends it
+            line.text.end()
+        } else {
+            line.text.start() + indent.text_len()
+        };
+        // the last line's newline is the one before the closing line, which is dropped
+        let end = if index + 1 < content.len() {
+            line.full_end
+        } else {
+            line.text.end()
+        };
+        if start < end {
+            // a line that starts inside a field joins the run of the line before it, which
+            // holds the rest of the field, so the code of a field is never split between runs
+            match runs.last_mut() {
+                Some(last) if last.end() == start && !starts_text(line) => {
+                    *last = TextRange::new(last.start(), end);
+                }
+                _ => runs.push(TextRange::new(start, end)),
+            }
+        }
+    }
+    TripleQuotedDedent::Dedents { indent, runs }
 }
 
-impl TripleQuotedDedent<'_> {
-    /// the runs of the body this was read from that the dedent keeps, as ranges
-    /// of the body in order, or `None` when the body is not dedented
-    ///
-    /// the text the string holds is these runs read one after another: each line
-    /// after the indent the lines share, with the newline that ends it, except
-    /// that a blank line keeps only its newline, the opening newline is dropped,
-    /// and so is the line the closing quotes sit on together with the newline
-    /// before it. a run is never empty. what is dropped is whitespace and nothing
-    /// else, so an escape sequence never straddles two runs, save for a `\` ending
-    /// the last line, whose newline is dropped: a reader of the string rejects that
-    /// one (`ruff_python_ast::str::dedent`)
-    pub fn runs(&self) -> Option<Vec<TextRange>> {
-        let Self::Dedents { content, indent } = self else {
-            return None;
-        };
+/// a line of a body
+struct BodyLine {
+    /// the line, without the newline after it
+    text: TextRange,
+    /// where the newline after it ends, which is the end of the body for the last line
+    full_end: TextSize,
+}
 
-        // `content` is the body without its opening newline and without the line
-        // the closing quotes sit on, so it starts one character in
-        let mut offset = TextSize::new(1);
-        let mut runs = Vec::new();
-        let mut lines = content.split('\n').peekable();
-        while let Some(line) = lines.next() {
-            // a blank line is erased entirely; what is left of it is the newline
-            // that ends it
-            let stripped = if line.trim().is_empty() {
-                TextSize::of(line)
-            } else {
-                TextSize::of(*indent)
-            };
-            let line_end = offset + TextSize::of(line);
-            // the newline between two lines is part of the text; the last line
-            // has none, its newline being the one before the closing line
-            let end = if lines.peek().is_some() {
-                line_end + TextSize::new(1)
-            } else {
-                line_end
-            };
-            if offset + stripped < end {
-                runs.push(TextRange::new(offset + stripped, end));
-            }
-            offset = line_end + TextSize::new(1);
-        }
-        Some(runs)
+/// the lines of `body`, the last one being whatever follows its last newline, even
+/// when that is nothing
+fn body_lines(body: &str) -> Vec<BodyLine> {
+    let mut lines = Vec::new();
+    let mut start = TextSize::default();
+    while let Some(index) = body[start.to_usize()..].find('\n') {
+        let end = start + body[start.to_usize()..][..index].text_len();
+        let full_end = end + '\n'.text_len();
+        lines.push(BodyLine {
+            text: TextRange::new(start, end),
+            full_end,
+        });
+        start = full_end;
     }
+    lines.push(BodyLine {
+        text: TextRange::new(start, body.text_len()),
+        full_end: body.text_len(),
+    });
+    lines
 }
 
 fn leading_whitespace(line: &str) -> &str {
@@ -124,12 +172,44 @@ fn common_prefix<'a>(a: &'a str, b: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
+    use ruff_text_size::{TextRange, TextSize};
+
     use super::{TripleQuotedDedent, dedent_triple_quoted_body};
+
+    /// the runs of `body`, whose replacement fields are `fields`, when it is dedented
+    fn runs(body: &str, fields: &[TextRange]) -> Option<Vec<TextRange>> {
+        match dedent_triple_quoted_body(body, fields) {
+            TripleQuotedDedent::Dedents { runs, .. } => Some(runs),
+            TripleQuotedDedent::Unchanged | TripleQuotedDedent::ClosingOverIndented => None,
+        }
+    }
 
     /// the text `body` holds once it is dedented, read off its runs
     fn dedented(body: &str) -> Option<String> {
-        let runs = dedent_triple_quoted_body(body).runs()?;
+        dedented_with_fields(body, &[])
+    }
+
+    /// the text `body`, whose replacement fields are the ones written between `{` and the
+    /// `}` matching it, holds once it is dedented, fields included
+    fn dedented_with_fields(body: &str, fields: &[TextRange]) -> Option<String> {
+        let runs = runs(body, fields)?;
         Some(runs.iter().map(|run| &body[*run]).collect())
+    }
+
+    /// the range of `field` in `body`, where it is written once
+    fn field(body: &str, field: &str) -> TextRange {
+        let start = body.find(field).expect("the field is in the body");
+        TextRange::at(
+            TextSize::try_from(start).expect("a short body"),
+            TextSize::of(field),
+        )
+    }
+
+    fn indent(body: &str) -> Option<&str> {
+        match dedent_triple_quoted_body(body, &[]) {
+            TripleQuotedDedent::Dedents { indent, .. } => Some(indent),
+            TripleQuotedDedent::Unchanged | TripleQuotedDedent::ClosingOverIndented => None,
+        }
     }
 
     #[test]
@@ -151,9 +231,7 @@ mod tests {
     #[test]
     fn runs_are_never_empty() {
         let body = "\n    a\n\n    b\n";
-        let runs = dedent_triple_quoted_body(body)
-            .runs()
-            .expect("a dedented body");
+        let runs = runs(body, &[]).expect("a dedented body");
         assert!(runs.iter().all(|run| !run.is_empty()), "{runs:?}");
     }
 
@@ -164,43 +242,64 @@ mod tests {
         assert_eq!(dedented("\n  asdf\n    "), None);
     }
 
+    /// a line that starts inside a replacement field continues its code, a string nested
+    /// in it included: nothing is stripped from it
+    #[test]
+    fn a_line_starting_inside_a_field_is_kept_whole() {
+        let body = "\n    x {'''p\n        q'''} y\n    ";
+        let fields = [field(body, "{'''p\n        q'''}")];
+        assert_eq!(
+            dedented_with_fields(body, &fields).as_deref(),
+            Some("x {'''p\n        q'''} y")
+        );
+        assert_eq!(runs(body, &fields).map(|runs| runs.len()), Some(1));
+    }
+
+    /// nor does it count towards the indent the lines of text share, however shallow it is
+    #[test]
+    fn a_line_starting_inside_a_field_is_no_part_of_the_indent() {
+        let body = "\n    a {x\n  .y\n} b\n    c\n    ";
+        let fields = [field(body, "{x\n  .y\n}")];
+        assert_eq!(
+            dedented_with_fields(body, &fields).as_deref(),
+            Some("a {x\n  .y\n} b\nc")
+        );
+        assert_eq!(
+            dedent_triple_quoted_body(body, &[]),
+            TripleQuotedDedent::ClosingOverIndented
+        );
+    }
+
+    /// the line a field opens on is a line of text, which the indent is stripped from
+    #[test]
+    fn a_line_a_field_opens_on_is_dedented() {
+        let body = "\n    {x}\n      {y\n}\n    ";
+        let fields = [field(body, "{x}"), field(body, "{y\n}")];
+        assert_eq!(
+            dedented_with_fields(body, &fields).as_deref(),
+            Some("{x}\n  {y\n}")
+        );
+    }
+
     #[test]
     fn dedents_indented_body() {
-        assert_eq!(
-            dedent_triple_quoted_body("\n    hello\n    "),
-            TripleQuotedDedent::Dedents {
-                content: "    hello",
-                indent: "    ",
-            }
-        );
+        assert_eq!(indent("\n    hello\n    "), Some("    "));
     }
 
     #[test]
     fn dedents_to_the_shallowest_line() {
-        assert_eq!(
-            dedent_triple_quoted_body("\n    a\n  b\n"),
-            TripleQuotedDedent::Dedents {
-                content: "    a\n  b",
-                indent: "  ",
-            }
-        );
+        assert_eq!(indent("\n    a\n  b\n"), Some("  "));
     }
 
     #[test]
     fn blank_lines_do_not_count_towards_the_indent() {
-        assert_eq!(
-            dedent_triple_quoted_body("\n    a\n\n    b\n    "),
-            TripleQuotedDedent::Dedents {
-                content: "    a\n\n    b",
-                indent: "    ",
-            }
-        );
+        assert_eq!(indent("\n    a\n\n    b\n    "), Some("    "));
     }
 
     #[test]
     fn body_opening_on_the_quote_line_is_unchanged() {
         assert_eq!(
-            dedent_triple_quoted_body("one line.\n    more\n    "),
+            dedent_triple_quoted_body("one line.\n    more\n    ", &[]),
             TripleQuotedDedent::Unchanged
         );
     }
@@ -208,7 +307,7 @@ mod tests {
     #[test]
     fn closing_quotes_sharing_a_line_are_unchanged() {
         assert_eq!(
-            dedent_triple_quoted_body("\n    a\n    b"),
+            dedent_triple_quoted_body("\n    a\n    b", &[]),
             TripleQuotedDedent::Unchanged
         );
     }
@@ -216,7 +315,7 @@ mod tests {
     #[test]
     fn unindented_body_is_unchanged() {
         assert_eq!(
-            dedent_triple_quoted_body("\nhello\n"),
+            dedent_triple_quoted_body("\nhello\n", &[]),
             TripleQuotedDedent::Unchanged
         );
     }
@@ -224,11 +323,11 @@ mod tests {
     #[test]
     fn whitespace_only_body_is_unchanged() {
         assert_eq!(
-            dedent_triple_quoted_body("\n    "),
+            dedent_triple_quoted_body("\n    ", &[]),
             TripleQuotedDedent::Unchanged
         );
         assert_eq!(
-            dedent_triple_quoted_body("\n\n    "),
+            dedent_triple_quoted_body("\n\n    ", &[]),
             TripleQuotedDedent::Unchanged
         );
     }
@@ -236,11 +335,11 @@ mod tests {
     #[test]
     fn closing_quotes_past_the_content() {
         assert_eq!(
-            dedent_triple_quoted_body("\n  asdf\n    "),
+            dedent_triple_quoted_body("\n  asdf\n    ", &[]),
             TripleQuotedDedent::ClosingOverIndented
         );
         assert_eq!(
-            dedent_triple_quoted_body("\nasdf\n    "),
+            dedent_triple_quoted_body("\nasdf\n    ", &[]),
             TripleQuotedDedent::ClosingOverIndented
         );
     }

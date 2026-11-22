@@ -162,8 +162,9 @@ pub(crate) struct Call {
 pub(crate) struct StringPart {
     /// The part, prefix and quotes included.
     range: Range,
-    /// How many leading characters basedpython strips from every line of the literal. Absent when
-    /// it strips nothing, which includes every python file.
+    /// How many leading characters basedpython strips from every line of the literal's text, not
+    /// one that starts inside an interpolation. Absent when it strips nothing, which includes
+    /// every python file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stripped_indent: Option<u32>,
     /// An f-string's or t-string's `{...}` interpolations, braces included.

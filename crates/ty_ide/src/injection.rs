@@ -447,7 +447,7 @@ fn content_ranges(
 ) -> Box<[TextRange]> {
     if dedents
         && let Some(part) = string.as_single_part_string()
-        && let Some(runs) = dedented_runs(source, part.range, part.flags.into())
+        && let Some(runs) = dedented_runs(source, part.range, part.flags.into(), &[])
     {
         return runs.into_boxed_slice();
     }

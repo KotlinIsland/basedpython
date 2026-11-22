@@ -52,6 +52,29 @@ equal indent is fine (content fully dedents). less indent is also fine
 (content keeps the surplus). this rule only flags the genuinely misaligned
 case
 
+## replacement fields
+
+a replacement field of an f-string or t-string is code, not text. a line that
+starts inside one continues the field, so nothing is stripped from it and its
+indentation does not count towards the indent the lines share. a string nested
+in a field keeps the text it was written with, or is dedented by its own lines
+when it has the shape of a dedented string itself:
+
+```by
+values = [1, 2]
+message = f"""
+    total: {sum(
+        values
+    )}
+    note: {"""
+        nested
+          text
+        """}
+    """
+```
+
+`message` is `"total: 3\nnote: nested\n  text"`
+
 ## relationship to PEP 750 / `textwrap.dedent`
 
 there is no runtime call, and the result is not what `textwrap.dedent` would

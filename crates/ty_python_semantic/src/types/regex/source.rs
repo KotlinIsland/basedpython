@@ -34,7 +34,7 @@ pub(crate) fn pattern_range(
             let dedented = string
                 .as_single_part_string()
                 .filter(|_| dedents)
-                .and_then(|part| dedented_runs(source, part.range, part.flags.into()));
+                .and_then(|part| dedented_runs(source, part.range, part.flags.into(), &[]));
             for part in &string.value {
                 let raw = part.flags.prefix().is_raw();
                 match &dedented {

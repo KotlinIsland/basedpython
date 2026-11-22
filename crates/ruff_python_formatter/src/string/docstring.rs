@@ -233,7 +233,7 @@ pub(crate) fn format_multiline_string(
         return normalized.fmt(f);
     }
 
-    let TripleQuotedDedent::Dedents { indent, .. } = dedent_triple_quoted_body(body) else {
+    let TripleQuotedDedent::Dedents { indent, .. } = dedent_triple_quoted_body(body, &[]) else {
         return normalized.fmt(f);
     };
 

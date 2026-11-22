@@ -54,6 +54,79 @@ def f(name: str):
         """)
 ```
 
+## replacement fields
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+A replacement field is code. A line that starts inside one continues the field rather than starting
+a line of the string's text, so nothing is stripped from it, and a string nested in the field keeps
+the text it was written with.
+
+```by
+kept = f"""
+    x {'''p
+        q'''} y
+    """
+reveal_type(kept)  # revealed: "x p\n        q y"
+assert kept == "x p\n        q y"
+```
+
+A dedented string nested in a field is dedented by its own lines.
+
+```by
+nested = f"""
+    outer {"""
+        inner
+          more
+        """} end
+    """
+reveal_type(nested)  # revealed: "outer inner\n  more end"
+assert nested == "outer inner\n  more end"
+```
+
+A line that starts inside a field plays no part in the indent the lines of text share, however
+shallow it is.
+
+```by
+shallow = f"""
+    a {'''x
+  y'''} b
+    """
+reveal_type(shallow)  # revealed: "a x\n  y b"
+assert shallow == "a x\n  y b"
+```
+
+The literal text of a raw f-string keeps its backslashes, while a string nested in one of its fields
+reads its own escapes and quotes.
+
+```by
+raw = rf"""
+    \d {'''it's
+      "\t"'''}
+    """
+reveal_type(raw)  # revealed: "\\d it's\n      \"\t\""
+assert raw == "\\d it's\n      \"\t\""
+```
+
+Code in a field can span lines, and what a lowering makes of it is kept.
+
+```by
+class A:
+    b: int = 3
+
+def describe(a: A | None) -> str:
+    return f"""
+        value {a?.
+            b} end
+        """
+
+assert describe(A()) == "value 3 end"
+assert describe(None) == "value None end"
+```
+
 ## t-strings
 
 ```toml

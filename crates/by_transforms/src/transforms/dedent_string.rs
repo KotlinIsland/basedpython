@@ -76,14 +76,16 @@ struct State<'src> {
 
 impl State<'_> {
     /// dedent the lone literal `string`, whose literal text — the text that is not a
-    /// replacement field — is `literals`, or all of its body when that is `None`
+    /// replacement field — is `literals`, or all of its body when that is `None`, and
+    /// whose replacement fields are `fields`
     fn dedent(
         &mut self,
         string: TextRange,
         flags: AnyStringFlags,
         literals: Option<Vec<TextRange>>,
+        fields: &[TextRange],
     ) {
-        match dedent(self.source, string, flags) {
+        match dedent(self.source, string, flags, fields) {
             Dedent::Unchanged => {}
             Dedent::Invalid(error) => self.errors.push(error.to_string()),
             Dedent::Runs { runs, .. } if !self.fields.holds_escapes(string) => {
@@ -149,19 +151,31 @@ impl<'ast> Visitor<'ast> for State<'_> {
         match expr {
             Expr::StringLiteral(string_expr) => {
                 if let Some(part) = string_expr.as_single_part_string() {
-                    self.dedent(part.range(), part.flags.into(), None);
+                    self.dedent(part.range(), part.flags.into(), None, &[]);
                 }
             }
             Expr::FString(string_expr) => {
                 if let Some(fstring) = string_expr.as_single_part_fstring() {
                     let literals = literal_ranges(&fstring.elements);
-                    self.dedent(fstring.range(), fstring.flags.into(), Some(literals));
+                    let fields = field_ranges(&fstring.elements);
+                    self.dedent(
+                        fstring.range(),
+                        fstring.flags.into(),
+                        Some(literals),
+                        &fields,
+                    );
                 }
             }
             Expr::TString(string_expr) => {
                 if let Some(tstring) = string_expr.as_single_part_tstring() {
                     let literals = literal_ranges(&tstring.elements);
-                    self.dedent(tstring.range(), tstring.flags.into(), Some(literals));
+                    let fields = field_ranges(&tstring.elements);
+                    self.dedent(
+                        tstring.range(),
+                        tstring.flags.into(),
+                        Some(literals),
+                        &fields,
+                    );
                 }
             }
             _ => {}
@@ -189,6 +203,11 @@ fn literal_ranges(elements: &InterpolatedStringElements) -> Vec<TextRange> {
     }
     ranges.sort_unstable_by_key(Ranged::start);
     ranges
+}
+
+/// the ranges of an f- or t-string's replacement fields, braces included
+fn field_ranges(elements: &InterpolatedStringElements) -> Vec<TextRange> {
+    elements.interpolations().map(Ranged::range).collect()
 }
 
 /// the literal `string` written so that it holds the text of `runs`, the runs of the
@@ -408,6 +427,78 @@ mod tests {
                 a = "asdf"
                 text = f"""\
                 \\w{a!r:\\>10}\
+                """
+            "#},
+        );
+    }
+
+    /// a line that starts inside a replacement field is code, which keeps every character
+    /// it was written with: a string nested there keeps its own indentation
+    #[test]
+    fn a_line_starting_in_a_field_is_left_as_written() {
+        check(
+            indoc! {r#"
+                text = f"""
+                    x {'''p
+                        q'''} y
+                    """
+            "#},
+            indoc! {r#"
+                text = f"""\
+                x {'''p
+                        q'''} y\
+                """
+            "#},
+        );
+    }
+
+    /// a dedented string nested in a replacement field is dedented by its own lines, inside
+    /// the dedent of the string around it. a field reuses the quotes around it from 3.12
+    #[test]
+    fn a_dedented_string_in_a_field_is_dedented_by_its_own_lines() {
+        check_at(
+            crate::PythonVersion::PY312,
+            indoc! {r#"
+                text = f"""
+                    outer {"""
+                        inner
+                          more
+                        """} end
+                    """
+            "#},
+            indoc! {r#"
+                text = f"""\
+                outer {"""\
+                inner
+                  more\
+                """} end\
+                """
+            "#},
+        );
+    }
+
+    /// what a lowering makes of a replacement field written over several lines lands in the
+    /// one run of source that holds all of the field
+    #[test]
+    fn a_lowering_in_a_field_over_several_lines_is_applied() {
+        check(
+            indoc! {r#"
+                class A:
+                    b: int = 3
+
+                a: A | None = A()
+                text = f"""
+                    value {a?.
+                        b} end
+                    """
+            "#},
+            indoc! {r#"
+                class A:
+                    b: int = 3
+
+                a: A | None = A()
+                text = f"""\
+                value {(None if a is None else a.b)} end\
                 """
             "#},
         );

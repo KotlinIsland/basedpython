@@ -53,16 +53,28 @@ impl StringType {
     /// a bytes literal is not dedented, and neither is a string written as
     /// several adjacent literals, so the caller passes only a lone one
     pub(crate) fn dedented(self, source: &str) -> (Self, Option<DedentError>) {
-        let (range, flags) = match &self {
+        let (range, flags, fields) = match &self {
             // a string whose escapes do not read has already been reported, and has no
             // value to dedent
             StringType::Str(literal) if literal.flags.is_invalid() => return (self, None),
-            StringType::Str(literal) => (literal.range, AnyStringFlags::from(literal.flags)),
-            StringType::FString(fstring) => (fstring.range, AnyStringFlags::from(fstring.flags)),
-            StringType::TString(tstring) => (tstring.range, AnyStringFlags::from(tstring.flags)),
+            StringType::Str(literal) => (
+                literal.range,
+                AnyStringFlags::from(literal.flags),
+                Vec::new(),
+            ),
+            StringType::FString(fstring) => (
+                fstring.range,
+                AnyStringFlags::from(fstring.flags),
+                replacement_fields(&fstring.elements),
+            ),
+            StringType::TString(tstring) => (
+                tstring.range,
+                AnyStringFlags::from(tstring.flags),
+                replacement_fields(&tstring.elements),
+            ),
             StringType::Bytes(_) => return (self, None),
         };
-        let runs = match dedent(source, range, flags) {
+        let runs = match dedent(source, range, flags, &fields) {
             Dedent::Unchanged => return (self, None),
             Dedent::Invalid(error) => return (self, Some(error)),
             Dedent::Runs { runs, .. } => runs,
@@ -92,6 +104,11 @@ impl StringType {
     }
 }
 
+/// where the replacement fields of an f- or t-string are written, braces included
+fn replacement_fields(elements: &ast::InterpolatedStringElements) -> Vec<TextRange> {
+    elements.interpolations().map(Ranged::range).collect()
+}
+
 /// the text of `within` that `runs` keep
 fn text_of(source: &str, runs: &[TextRange], within: TextRange) -> String {
     runs.iter()
@@ -100,9 +117,9 @@ fn text_of(source: &str, runs: &[TextRange], within: TextRange) -> String {
         .collect()
 }
 
-/// read again each literal element of an f- or t-string, the literal text of its
-/// format specs included, from the text the dedent keeps of it. the replacement
-/// fields are code, which the indent does not change the meaning of
+/// read again each literal element of an f- or t-string from the text the dedent
+/// keeps of it. a replacement field is code, its format spec included, which the
+/// dedent leaves as written, so only the literal elements of the string itself change
 fn dedent_literal_elements(
     source: &str,
     runs: &[TextRange],
@@ -110,21 +127,14 @@ fn dedent_literal_elements(
     elements: &mut ast::InterpolatedStringElements,
 ) {
     for element in elements.iter_mut() {
-        match element {
-            ast::InterpolatedStringElement::Literal(literal) => {
-                let text = text_of(source, runs, literal.range);
-                if text != source[literal.range]
-                    && let Ok(dedented) =
-                        StringParser::new(&text, flags, literal.range.start(), literal.range)
-                            .parse_interpolated_string_middle()
-                {
-                    literal.value = dedented.value;
-                }
-            }
-            ast::InterpolatedStringElement::Interpolation(interpolation) => {
-                if let Some(spec) = &mut interpolation.format_spec {
-                    dedent_literal_elements(source, runs, flags, &mut spec.elements);
-                }
+        if let ast::InterpolatedStringElement::Literal(literal) = element {
+            let text = text_of(source, runs, literal.range);
+            if text != source[literal.range]
+                && let Ok(dedented) =
+                    StringParser::new(&text, flags, literal.range.start(), literal.range)
+                        .parse_interpolated_string_middle()
+            {
+                literal.value = dedented.value;
             }
         }
     }

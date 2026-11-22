@@ -10,13 +10,14 @@ use crate::{AnyStringFlags, StringFlags};
 /// basedpython: the runs of the string written at `range` of `source` that its
 /// [auto-dedent](https://docs.basedpython.org/features/dedent-strings) keeps, as
 /// ranges of `source` in order, or `None` when it is not dedented or cannot be
-/// (see [`dedent`])
+/// (see [`dedent`], which says what `fields` are)
 pub fn dedented_runs(
     source: &str,
     range: TextRange,
     flags: AnyStringFlags,
+    fields: &[TextRange],
 ) -> Option<Vec<TextRange>> {
-    match dedent(source, range, flags) {
+    match dedent(source, range, flags, fields) {
         Dedent::Runs { runs, .. } => Some(runs),
         Dedent::Unchanged | Dedent::Invalid(_) => None,
     }
@@ -26,9 +27,18 @@ pub fn dedented_runs(
 /// [auto-dedented](https://docs.basedpython.org/features/dedent-strings), the one
 /// rule the parser, the checker and the transpiler all read a dedented string by
 ///
+/// `fields` are the ranges of `source` an f- or t-string's replacement fields are written
+/// at, braces included — a line that starts inside one is code, which the dedent leaves
+/// alone — and none for any other string
+///
 /// only a lone triple-quoted literal is dedented, never one of several adjacent
 /// ones, which is for the caller to know; a bytes literal never is, whatever its quotes
-pub fn dedent(source: &str, range: TextRange, flags: AnyStringFlags) -> Dedent {
+pub fn dedent(
+    source: &str,
+    range: TextRange,
+    flags: AnyStringFlags,
+    fields: &[TextRange],
+) -> Dedent {
     if !flags.is_triple_quoted() || flags.is_unclosed() || flags.is_byte_string() {
         return Dedent::Unchanged;
     }
@@ -39,7 +49,12 @@ pub fn dedent(source: &str, range: TextRange, flags: AnyStringFlags) -> Dedent {
     let Some(text) = source.get(body.start().to_usize()..body.end().to_usize()) else {
         return Dedent::Unchanged;
     };
-    let dedent = dedent_triple_quoted_body(text);
+    let fields: Vec<TextRange> = fields
+        .iter()
+        .filter(|field| body.contains_range(**field))
+        .map(|field| *field - body.start())
+        .collect();
+    let dedent = dedent_triple_quoted_body(text, &fields);
     if dedent == TripleQuotedDedent::ClosingOverIndented {
         return Dedent::Invalid(DedentError {
             kind: DedentErrorKind::ClosingOverIndented {
@@ -48,13 +63,10 @@ pub fn dedent(source: &str, range: TextRange, flags: AnyStringFlags) -> Dedent {
             range: TextRange::new(body.end(), range.end()),
         });
     }
-    let TripleQuotedDedent::Dedents { indent, .. } = dedent else {
+    let TripleQuotedDedent::Dedents { indent, runs } = dedent else {
         return Dedent::Unchanged;
     };
     let indent = indent.text_len();
-    let Some(runs) = dedent.runs() else {
-        return Dedent::Unchanged;
-    };
     let runs: Vec<TextRange> = runs.into_iter().map(|run| run + body.start()).collect();
     // a `\` ending the last line continues the string past the newline after it, which is
     // the newline the dedent drops, so there is nothing left for it to continue onto. a raw
@@ -77,12 +89,13 @@ pub fn dedent(source: &str, range: TextRange, flags: AnyStringFlags) -> Dedent {
 pub enum Dedent {
     /// the string is not dedented, and is read as written
     Unchanged,
-    /// the string is dedented by stripping `indent` from each of its lines
+    /// the string is dedented by stripping `indent` from each of its lines of text, those
+    /// that do not start inside a replacement field
     Runs {
         /// the runs of the source the dedent keeps, in order: the text the string is read
         /// from is these runs, one after another
         runs: Vec<TextRange>,
-        /// the length of the indent stripped from each line that is not blank
+        /// the length of the indent stripped from each line of text that is not blank
         indent: TextSize,
     },
     /// the string has the shape of a dedented one, but no reading of it as one

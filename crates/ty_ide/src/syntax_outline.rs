@@ -126,8 +126,9 @@ pub struct OutlineCall {
 pub struct OutlineString {
     /// The part, prefix and quotes included.
     pub range: TextRange,
-    /// How many leading characters basedpython strips from each line of this literal, when it
-    /// strips any.
+    /// How many leading characters basedpython strips from each line of this literal's text, when
+    /// it strips any. a line that starts inside an interpolation is code, and keeps every
+    /// character it was written with.
     ///
     /// the rule is [`dedent`]'s, the one the transpiler and the parser apply, so this is set
     /// exactly when the program's string differs from the literal as written: a lone
@@ -904,7 +905,7 @@ impl StringCollector<'_> {
         literal_runs: &[TextRange],
     ) {
         let dedent = if self.dedents && self.dedentable == Some(range) {
-            dedent(self.source, range, flags)
+            dedent(self.source, range, flags, &interpolations)
         } else {
             Dedent::Unchanged
         };
