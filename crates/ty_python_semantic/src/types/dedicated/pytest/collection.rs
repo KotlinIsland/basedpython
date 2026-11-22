@@ -45,7 +45,7 @@
 //! A `.by` module is a test file under the same names (`test_*.by`, `*_test.by`): it transpiles to
 //! the `.py` of the same stem, and that is what pytest collects.
 //!
-//! There are two entry points, and one view of the second for editors:
+//! There are two entry points, and two views for editors:
 //!
 //! - [`pytest_test_for_binding`] classifies one binding definition, returning `None` when it does
 //!   not satisfy the collection rules.
@@ -54,6 +54,9 @@
 //! - [`pytest_tests_in_file`] applies the same classification to bindings that are still available
 //!   at the end of their module or class scope, excluding bindings overwritten or deleted later in
 //!   that scope. It returns the collected tests in source order.
+//! - [`collected_unittest_tests`] is the same for a file another runner imports, one of
+//!   `unittest`'s such as django's, which collects the methods of `unittest.TestCase` subclasses
+//!   alone.
 //!
 //! Each [`PytestTest`] records the binding that exposes the test, its underlying function,
 //! collection kind, and directly enclosing class, if any. Consequently:
@@ -114,8 +117,29 @@ pub struct CollectedTestClass {
 /// Statically: nothing is imported or run, so this is what an editor can show before anyone asks
 /// pytest itself.
 pub fn collected_pytest_tests<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Vec<CollectedTest> {
+    placed(db, file, pytest_tests_in_file(db, file))
+}
+
+/// The tests unittest's loader collects from `file` once it has imported it, in source order.
+///
+/// These are the test methods of the `unittest.TestCase` subclasses bound at module scope. Nothing
+/// else of pytest's rules applies: which files are imported is the runner's to say, and unittest
+/// reads no `__test__` flag.
+pub fn collected_unittest_tests<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Vec<CollectedTest> {
+    placed(db, file, unittest_tests_in_file(db, file))
+}
+
+/// `tests`, collected from `file`, as an editor names and places them.
+fn placed<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    tests: &[PytestTest<'db>],
+) -> Vec<CollectedTest> {
     let module = parsed_module(db, file.python_file(db)).load(db);
-    pytest_tests_in_file(db, file)
+    tests
         .iter()
         .map(|test| {
             let mut classes = Vec::new();
@@ -153,6 +177,28 @@ pub fn pytest_tests_in_file<'db>(
         return Box::default();
     }
 
+    tests_in_file(db, file, |binding| {
+        pytest_test_for_binding(db, binding).cloned()
+    })
+}
+
+/// Returns the tests that unittest's loader collects from `file` once it has imported it.
+#[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
+fn unittest_tests_in_file<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[PytestTest<'db>]> {
+    tests_in_file(db, file, |binding| {
+        test_for_binding(db, binding, |class| {
+            is_unittest_test_class(db, class).then_some(PytestTestKind::StdlibUnittest)
+        })
+        .filter(|test| test.enclosing_class.is_some())
+    })
+}
+
+/// The tests among the bindings available at the end of each module or class scope of `file`.
+fn tests_in_file<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    test_for_binding: impl Fn(Definition<'db>) -> Option<PytestTest<'db>>,
+) -> Box<[PytestTest<'db>]> {
     let index = semantic_index(db, file);
     let module = parsed_module(db, file.python_file(db)).load(db);
     let mut tests = Vec::new();
@@ -174,7 +220,7 @@ pub fn pytest_tests_in_file<'db>(
                 resolution
                     .definitions()
                     .iter()
-                    .filter_map(|binding| pytest_test_for_binding(db, *binding).cloned()),
+                    .filter_map(|binding| test_for_binding(*binding)),
             );
         }
     }
@@ -243,6 +289,16 @@ pub(crate) fn pytest_test_for_binding<'db>(
         return None;
     }
 
+    test_for_binding(db, binding, |class| pytest_test_class_kind(db, class))
+}
+
+/// The test `binding` exposes, where `class_kind` says which classes tests are collected under and
+/// how.
+fn test_for_binding<'db>(
+    db: &'db dyn Db,
+    binding: Definition<'db>,
+    class_kind: impl Fn(Definition<'db>) -> Option<PytestTestKind>,
+) -> Option<PytestTest<'db>> {
     let symbol = binding.place(db).as_symbol()?;
     let table = place_table(db, binding.scope(db));
     let name = table.symbol(symbol).name();
@@ -253,7 +309,7 @@ pub(crate) fn pytest_test_for_binding<'db>(
     let scope = enclosing_scope(db, binding)?;
     let (kind, enclosing_class) = match scope {
         EnclosingScope::Module => (PytestTestKind::Pytest, None),
-        EnclosingScope::Class(class) => (pytest_test_class_kind(db, class)?, Some(class)),
+        EnclosingScope::Class(class) => (class_kind(class)?, Some(class)),
     };
     if name == "runTest"
         && (kind != PytestTestKind::StdlibUnittest
@@ -445,18 +501,7 @@ fn pytest_test_class_kind<'db>(
         return None;
     }
 
-    // The subtype check models `isinstance(cls, ABCMeta)`. Inheriting from ABC supplies this
-    // metaclass; @abstractmethod alone does not make a class abstract at runtime.
-    // Exclude classes with explicitly abstract members that have not been concretely overridden.
-    // Implicit abstract methods in protocols affect only type checking and are ignored here.
-    // Custom metaclass behavior is approximated.
-    if Type::ClassLiteral(class).is_subtype_of(db, &env, KnownClass::ABCMeta.to_instance(db, &env))
-        && class
-            .identity_specialization(db)
-            .abstract_methods(db)
-            .values()
-            .any(|method| method.kind.is_explicit())
-    {
+    if is_abstract(db, &env, class) {
         return None;
     }
 
@@ -470,6 +515,41 @@ fn pytest_test_class_kind<'db>(
     }
 
     has_default_pytest_constructors(db, class).then_some(PytestTestKind::Pytest)
+}
+
+/// Returns whether `definition` is a class whose methods unittest's loader collects: a
+/// `unittest.TestCase` subclass at module scope that can be instantiated.
+fn is_unittest_test_class<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    matches!(definition.kind(db), DefinitionKind::Class(_))
+        && super::is_available_definition(db, definition)
+        && matches!(
+            enclosing_scope(db, definition),
+            Some(EnclosingScope::Module)
+        )
+        && original_class_type(db, definition).is_some_and(|class| {
+            let env = ProgramEnvironment::from_file(definition.program_file(db));
+            is_unittest_test_case(db, class) && !is_abstract(db, &env, class)
+        })
+}
+
+/// Returns whether `class` cannot be instantiated at runtime.
+///
+/// The subtype check models `isinstance(cls, ABCMeta)`. Inheriting from ABC supplies this
+/// metaclass; @abstractmethod alone does not make a class abstract at runtime.
+/// Exclude classes with explicitly abstract members that have not been concretely overridden.
+/// Implicit abstract methods in protocols affect only type checking and are ignored here.
+/// Custom metaclass behavior is approximated.
+fn is_abstract<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: ClassLiteral<'db>,
+) -> bool {
+    Type::ClassLiteral(class).is_subtype_of(db, env, KnownClass::ABCMeta.to_instance(db, env))
+        && class
+            .identity_specialization(db)
+            .abstract_methods(db)
+            .values()
+            .any(|method| method.kind.is_explicit())
 }
 
 /// Returns whether `class` inherits both constructors from `object`.

@@ -1710,7 +1710,7 @@ only when their own document changes. like the other document requests it takes
 `by/testSubjects` and `by/subjectTests` answer an editor's *go to test subject*
 and *go to test*. a test exercises what it calls, as call hierarchy sees a call:
 a function or a method called by name or as an attribute, or a class
-constructed. which declarations are tests is pytest's collection, as
+constructed. which declarations are tests is pytest's collection, or django's, as
 `by/testItems` reports it. nothing goes by file names: `test_circle.by` tests
 whatever it calls, wherever that is, and the tests of a class are found whatever
 their files are called
@@ -1854,15 +1854,51 @@ refuse it, and what cannot be reported is left out. what it writes:
 ### what runs a file's tests
 
 each file `by/testItems` answers has a `runner`: `django` for `manage.py test`, and
-otherwise `pytest`. django's is the runner of a file of a django project that has no
-pytest-django, which is what sets django up for pytest. a django project is the
-directory of a script named `manage` that points `DJANGO_SETTINGS_MODULE` at a module,
-and everything below it. it has pytest-django when the distribution is installed in the
-environment the file is checked against, or when the project declares it, in its
-dependencies, an extra or a dependency group
+otherwise `pytest`, and a file of a django project has the uri of that project's
+`manage.py` as its `manage`, whichever its runner is:
 
-`manage.py test` collects `unittest` tests alone, so an item it runs is one whose
-`unittest` is `true`. a class's is `false`: it is its methods that are marked
+```json
+{
+  "files": [
+    {
+      "uri": "file:///p/backend/polls/tests.py",
+      "runner": "django",
+      "manage": "file:///p/backend/manage.py",
+      "tests": []
+    }
+  ]
+}
+```
+
+a django project is the directory of a script named `manage` that points
+`DJANGO_SETTINGS_MODULE` at a module, and everything below it. there can be several, and
+a file is in the nearest. its tests are django's to run where nothing sets django up for
+pytest, which one of these does:
+
+- pytest-django, installed in the environment the file is checked against, or declared by
+    a `pyproject.toml` between the file and the root of the checked project, in its
+    dependencies, an extra or a dependency group
+- `DJANGO_SETTINGS_MODULE` in the pytest configuration nearest the file, which is
+    pytest-django's option
+- a `conftest` of the file's, in its directory or one above it up to the root of the
+    checked project, that calls `django.setup`
+
+and the tests of a directory below `manage.py`'s are pytest's where that directory has a
+pytest configuration of its own, or a `pyproject.toml` that declares pytest
+
+the tests listed are the ones that runner collects. django's collects the methods of
+`unittest.TestCase` subclasses alone, of the files whose names match `test*.py`, the
+`tests.py` that `startapp` writes among them, and a `.by` by the name of its `.py`. a
+runner the `TEST_RUNNER` setting of the file's project names goes by another pattern
+where its `__init__` writes one out: `self.pattern = "check_*.py"` once it has called
+`super().__init__(...)`, or `super().__init__(pattern="check_*.py", ...)`. where it makes
+the pattern in some other way, or does not extend django's, the default is gone by. a
+test is listed where it is declared: a class lists none that it inherits, though it runs
+them, and a file is listed whether or not a directory above it is a package, which only a
+run that names it can reach it without
+
+an item django's runner runs is one whose `unittest` is `true`. a class's is `false`: it
+is its methods that are marked
 
 ## endpoints
 
@@ -2389,7 +2425,7 @@ instead, from the same reading the transpiler and the checker use:
 | request            | answers                                                                     |
 | ------------------ | --------------------------------------------------------------------------- |
 | `by/entryPoint`    | whether a module has a `main`, and the command line the transpiler gives it |
-| `by/testItems`     | the tests pytest collects from a document, with their node ids              |
+| `by/testItems`     | the tests collected from a document, with their node ids and their runner   |
 | `by/runModules`    | the modules `by run` can be given, and the one `run.main` names             |
 | `by/buildOutput`   | where a project's build writes, and which output came from which source     |
 | `by/syntaxOutline` | a document's suites, clause keywords, declared names, lists and strings     |

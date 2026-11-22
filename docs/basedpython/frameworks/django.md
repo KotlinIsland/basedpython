@@ -308,9 +308,10 @@ django template files get their own language support in the editor — completio
 
 ## running tests
 
-an editor runs a django project's tests with `manage.py test`, and with pytest where the
-project has pytest-django. which one is in `by/testItems`' answer for each file, and the
-run's results come from `by run manage test` itself: see
+an editor runs a django project's tests with `manage.py test`, and with pytest where
+something sets django up for it, such as pytest-django. which one is in `by/testItems`'
+answer for each file, with the `manage.py` of the project the file is in, and the run's
+results come from `by run manage test` itself: see
 [running tests in an IDE](../features/editor.md#running-tests-in-an-ide)
 
 ## running management commands

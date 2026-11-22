@@ -32,6 +32,7 @@ mod routes;
 mod semantic_tokens;
 mod signature_help;
 mod symbols;
+mod test_discovery;
 mod uses;
 
 pub use code_lens::{DjangoCodeLens, DjangoLensAction, DjangoLensTarget};
@@ -385,21 +386,21 @@ pub fn django_manage_script(db: &dyn Db) -> Option<File> {
     *project::manage_file(db, db.project())
 }
 
-/// whether the django project of one of `db`'s `manage.py` holds `file`: one in the
-/// directory its `manage.py` is in, which python imports the project's modules from,
-/// or below it
-pub(crate) fn in_django_project(db: &dyn Db, file: File) -> bool {
-    let Some(path) = file.path(db).as_system_path() else {
-        return false;
-    };
+/// whether `manage.py test` looks for tests in `file` when no label names it, by its name
+pub(crate) fn is_django_test_module(db: &dyn Db, file: File) -> bool {
+    test_discovery::is_test_module(db, file)
+}
 
-    project::manage_files(db, db.project()).any(|manage| {
-        manage
-            .path(db)
-            .as_system_path()
-            .and_then(SystemPath::parent)
-            .is_some_and(|directory| path.starts_with(directory))
-    })
+/// the `manage.py` of the django project `file` is in, the nearest whose directory
+/// `file` is in or below
+pub fn enclosing_django_manage_script(db: &dyn Db, file: File) -> Option<File> {
+    project::enclosing_manage_file(db, db.project(), file)
+}
+
+/// whether `conftest` calls `django.setup`, which makes django ready for the tests
+/// pytest then imports
+pub(crate) fn sets_django_up(db: &dyn Db, conftest: File) -> bool {
+    *project::sets_django_up(db, conftest)
 }
 
 /// the lenses `file` shows, read as a django template

@@ -9,7 +9,9 @@ use crate::script::Script;
 use crate::walk::{ProjectFilesFilter, ProjectFilesWalker};
 #[cfg(feature = "testing")]
 pub use db::testing::TestDb;
-pub use db::{ChangeResult, CheckMode, Db, ProjectDatabase, SalsaMemoryDump};
+pub use db::{
+    ChangeResult, CheckMode, Db, ProjectDatabase, SalsaMemoryDump, pyproject_dependency_manifest,
+};
 use files::{Index, Indexed, IndexedFiles};
 
 use metadata::settings::Settings;

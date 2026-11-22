@@ -1,4 +1,4 @@
-//! `by/testItems` — the tests pytest would collect, without running pytest.
+//! `by/testItems` — the tests a run would collect, without running anything.
 //!
 //! Collecting tests the way pytest does — `pytest --collect-only` — imports every test module, and
 //! importing a module runs whatever it does at the top level. That is a fine price for a user who
@@ -6,7 +6,9 @@
 //! icon or a tree. The checker already models pytest's collection rules statically
 //! ([`ty_python_semantic::collected_pytest_tests`]) — a test nested in a function is not one, a
 //! `Test` class with an `__init__` holds none, a `unittest.TestCase` method is one whatever its
-//! class is called — so this answers from that model and executes nothing.
+//! class is called — so this answers from that model and executes nothing. For a file django's
+//! runner runs the tests of, it answers from the model of that one's collection, which is
+//! unittest's: [`ty_ide::collected_tests`] picks between them.
 //!
 //! A standard `textDocument/documentSymbol` answer is not enough to derive this from: it lists
 //! declarations, and which of them pytest collects depends on inheritance, constructors, fixtures
@@ -16,7 +18,7 @@ use lsp_types::{LspRequestMethod, MessageDirection, Range, Request, Uri};
 use ruff_db::files::File;
 use ruff_text_size::TextRange;
 use ty_project::{Db as _, ProjectDatabase};
-use ty_python_semantic::{CollectedTest, Db as _, collected_pytest_tests};
+use ty_python_semantic::{CollectedTest, Db as _};
 
 use crate::PositionEncoding;
 use crate::document::ToRangeExt;
@@ -62,6 +64,10 @@ pub(crate) struct TestFile {
     /// What runs the file's tests: `pytest`, or `django` for `manage.py test`, which collects only
     /// the items that are `unittest`.
     runner: String,
+    /// The `manage.py` of the django project the file is in, whichever runs its tests. Absent for a
+    /// file that is in none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manage: Option<Uri>,
     /// The module-level classes and functions, in source order.
     tests: Vec<TestItem>,
 }
@@ -107,6 +113,7 @@ impl BackgroundRequestHandler for TestItemsHandler {
                 files: vec![TestFile {
                     uri,
                     runner: runner(db, file),
+                    manage: manage(db, file),
                     tests: test_items(db, file, encoding),
                 }],
             }));
@@ -125,6 +132,7 @@ impl BackgroundRequestHandler for TestItemsHandler {
                 files.push(TestFile {
                     uri,
                     runner: runner(db, file),
+                    manage: manage(db, file),
                     tests,
                 });
             }
@@ -140,6 +148,10 @@ fn runner(db: &ProjectDatabase, file: File) -> String {
     ty_ide::test_runner(db, file).as_str().to_owned()
 }
 
+fn manage(db: &ProjectDatabase, file: File) -> Option<Uri> {
+    file_to_uri(db, ty_ide::enclosing_django_manage_script(db, file)?)
+}
+
 /// The tests in `file`, arranged under the classes they are collected in.
 fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> Vec<TestItem> {
     let range = |range: TextRange| {
@@ -148,7 +160,7 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
             .map(|range| range.local_range())
     };
     let mut roots: Vec<TestItem> = Vec::new();
-    for test in collected_pytest_tests(db, db.program_file(file)) {
+    for test in ty_ide::collected_tests(db, db.program_file(file)) {
         let CollectedTest {
             name,
             classes,

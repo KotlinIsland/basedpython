@@ -9,8 +9,8 @@
 //! it calls something in `circle.by`, and a test of `circle.by` is found
 //! wherever it is and whatever it is called
 //!
-//! which declarations are tests is pytest's collection, as
-//! [`collected_pytest_tests`] models it. a subject is the project's own code: a
+//! which declarations are tests is what runs the file's tests to say, as
+//! [`collected_tests`] models it. a subject is the project's own code: a
 //! file the project checks that is not a test module (one tests are collected
 //! from) and not a `conftest`, which holds fixtures for tests rather than code
 //! under test
@@ -25,9 +25,10 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_python_core::ProgramFile;
 use ty_python_core::program::Program;
-use ty_python_semantic::{CollectedTest, collected_pytest_tests};
+use ty_python_semantic::CollectedTest;
 
 use crate::import_order;
+use crate::test_runner::collected_tests;
 use crate::{CallHierarchyItem, Db, SymbolKind, incoming_calls, outgoing_calls};
 use ty_python_semantic::importer::ImportRequest;
 
@@ -60,7 +61,7 @@ pub fn test_subjects(
     file: ProgramFile<'_>,
     offset: TextSize,
 ) -> Option<Vec<TestLink>> {
-    let tests = collected_pytest_tests(db, file);
+    let tests = collected_tests(db, file);
     if tests.is_empty() {
         return None;
     }
@@ -154,9 +155,9 @@ pub fn subject_tests(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> Su
     for name in subject.names() {
         for call in incoming_calls(db, file, name.start()) {
             let caller = call.from;
-            let caller_tests = collected.entry(caller.file).or_insert_with(|| {
-                collected_pytest_tests(db, ProgramFile::new(db, caller.file, program))
-            });
+            let caller_tests = collected
+                .entry(caller.file)
+                .or_insert_with(|| collected_tests(db, ProgramFile::new(db, caller.file, program)));
             let Some(test) = caller_tests
                 .iter()
                 .find(|test| test.focus_range == caller.selection_range)
@@ -342,7 +343,7 @@ fn is_test_support(db: &dyn Db, file: ProgramFile<'_>) -> bool {
         .as_system_path()
         .and_then(SystemPath::file_stem)
         .is_some_and(|stem| stem == "conftest")
-        || !collected_pytest_tests(db, file).is_empty()
+        || !collected_tests(db, file).is_empty()
 }
 
 /// a subject as a [`TestLink`], named with the classes it is declared in
@@ -483,7 +484,7 @@ fn test_directory(db: &dyn Db, file: ProgramFile<'_>) -> SystemPathBuf {
         else {
             continue;
         };
-        if collected_pytest_tests(db, ProgramFile::new(db, project_file, program)).is_empty() {
+        if collected_tests(db, ProgramFile::new(db, project_file, program)).is_empty() {
             continue;
         }
         *counts.entry(directory.to_path_buf()).or_default() += 1;

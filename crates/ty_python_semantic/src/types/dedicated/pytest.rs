@@ -606,8 +606,10 @@ mod fixtures;
 mod plugins;
 
 pub use collection::{
-    CollectedTest, CollectedTestClass, PytestTest, collected_pytest_tests, pytest_tests_in_file,
+    CollectedTest, CollectedTestClass, PytestTest, collected_pytest_tests,
+    collected_unittest_tests, pytest_tests_in_file,
 };
+pub use config::{NearestPytestConfiguration, nearest_pytest_configuration};
 pub use fixtures::{
     FixtureBinding, FixtureExposure, FixtureNameSource, fixture_bindings_for_parameter,
     fixture_exposures_for_definition, pytest_global_plugin_files,

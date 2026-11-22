@@ -70,6 +70,7 @@ pub(super) fn pytest_configurations<'db>(
                 ConfigFile::Readable {
                     controls,
                     native_toml,
+                    ..
                 } => (ConfiguredControls::Read(controls), *native_toml),
                 ConfigFile::Unreadable => (ConfiguredControls::Unreadable, false),
             };
@@ -108,6 +109,44 @@ pub(super) fn pytest_configurations<'db>(
     configurations
 }
 
+/// the option of pytest's configuration that pytest-django sets django up by
+const DJANGO_SETTINGS_OPTION: &str = "DJANGO_SETTINGS_MODULE";
+
+/// the configuration a run of a test module alone uses
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NearestPytestConfiguration {
+    /// the directory holding the configuration file
+    pub directory: SystemPathBuf,
+    /// whether it names the settings module django is set up with, which is an option of
+    /// pytest-django's
+    pub names_django_settings: bool,
+}
+
+/// the configuration pytest finds for a test module in `directory`, the first on the way up from
+/// it, and `None` where no file holds any
+pub fn nearest_pytest_configuration(
+    db: &dyn Db,
+    directory: &SystemPath,
+) -> Option<NearestPytestConfiguration> {
+    directory.ancestors().find_map(|base| {
+        CONFIG_FILE_NAMES.iter().find_map(|name| {
+            let file = system_path_to_file(db, base.join(name)).ok()?;
+            let names_django_settings = match pytest_config_file(db, file) {
+                ConfigFile::NoPytestConfiguration => return None,
+                ConfigFile::Readable {
+                    names_django_settings,
+                    ..
+                } => *names_django_settings,
+                ConfigFile::Unreadable => false,
+            };
+            Some(NearestPytestConfiguration {
+                directory: base.to_path_buf(),
+                names_django_settings,
+            })
+        })
+    })
+}
+
 /// what one configuration file says about pytest's plugins
 #[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 enum ConfigFile {
@@ -117,16 +156,19 @@ enum ConfigFile {
         controls: PluginControls,
         /// whether the configuration is native toml, which pytest reads since 9.0
         native_toml: bool,
+        /// whether it holds [`DJANGO_SETTINGS_OPTION`]
+        names_django_settings: bool,
     },
     /// the file holds pytest configuration that cannot be read, which pytest itself refuses
     Unreadable,
 }
 
 impl ConfigFile {
-    fn readable(addopts: &[String], native_toml: bool) -> Self {
+    fn readable(addopts: &[String], native_toml: bool, names_django_settings: bool) -> Self {
         Self::Readable {
             controls: PluginControls::from_arguments(addopts),
             native_toml,
+            names_django_settings,
         }
     }
 }
@@ -208,7 +250,7 @@ fn pytest_config_file(db: &dyn Db, file: File) -> ConfigFile {
         "pytest.toml" | ".pytest.toml" => pytest_toml(&text),
         // these files are pytest's configuration even when they hold none
         "pytest.ini" | ".pytest.ini" => match ini_section(&text, "pytest") {
-            ConfigFile::NoPytestConfiguration => ConfigFile::readable(&[], false),
+            ConfigFile::NoPytestConfiguration => ConfigFile::readable(&[], false, false),
             config => config,
         },
         "pyproject.toml" => pyproject_toml(&text),
@@ -233,11 +275,12 @@ fn ini_section(text: &str, section: &str) -> ConfigFile {
     let Some(section) = sections.get(section) else {
         return ConfigFile::NoPytestConfiguration;
     };
+    let names_django_settings = section.contains_key(DJANGO_SETTINGS_OPTION);
     let Some(addopts) = section.get("addopts") else {
-        return ConfigFile::readable(&[], false);
+        return ConfigFile::readable(&[], false, names_django_settings);
     };
     shell_split(addopts).map_or(ConfigFile::Unreadable, |addopts| {
-        ConfigFile::readable(&addopts, false)
+        ConfigFile::readable(&addopts, false, names_django_settings)
     })
 }
 
@@ -251,7 +294,7 @@ fn pytest_toml(text: &str) -> ConfigFile {
         Some(_) => ConfigFile::Unreadable,
         // pytest refuses options written outside any table
         None if document.values().any(|value| !value.is_table()) => ConfigFile::Unreadable,
-        None => ConfigFile::readable(&[], true),
+        None => ConfigFile::readable(&[], true, false),
     }
 }
 
@@ -279,7 +322,11 @@ fn pyproject_toml(text: &str) -> ConfigFile {
                 Some(_) => None,
             };
             addopts.map_or(ConfigFile::Unreadable, |addopts| {
-                ConfigFile::readable(&addopts, false)
+                ConfigFile::readable(
+                    &addopts,
+                    false,
+                    options.contains_key(DJANGO_SETTINGS_OPTION),
+                )
             })
         }
         Some(_) => ConfigFile::Unreadable,
@@ -296,7 +343,7 @@ fn native_toml_options(options: &toml::Table) -> ConfigFile {
         Some(_) => None,
     };
     addopts.map_or(ConfigFile::Unreadable, |addopts| {
-        ConfigFile::readable(&addopts, true)
+        ConfigFile::readable(&addopts, true, options.contains_key(DJANGO_SETTINGS_OPTION))
     })
 }
 
@@ -525,7 +572,11 @@ mod tests {
     #[test]
     fn reads_pyproject_options() {
         let blocks_django = |native_toml| {
-            ConfigFile::readable(&["-p".to_owned(), "no:django".to_owned()], native_toml)
+            ConfigFile::readable(
+                &["-p".to_owned(), "no:django".to_owned()],
+                native_toml,
+                false,
+            )
         };
         assert_eq!(
             pyproject_toml("[tool.pytest.ini_options]\naddopts = \"-p no:django\"\n"),

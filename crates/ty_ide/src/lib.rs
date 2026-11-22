@@ -93,7 +93,8 @@ pub use django_template::{
     django_references, django_rename, django_template_code_lenses, django_template_completions,
     django_template_diagnostics, django_template_document_symbols, django_template_folding_ranges,
     django_template_goto_definition, django_template_hover, django_template_inlay_hints,
-    django_template_semantic_tokens, django_template_signature_help, is_django_template_path,
+    django_template_semantic_tokens, django_template_signature_help,
+    enclosing_django_manage_script, is_django_template_path,
 };
 pub use doc_highlights::document_highlights;
 pub use docstring_stub::{DocstringFormat, DocstringStub, docstring_stub};
@@ -164,7 +165,7 @@ pub use syntax_outline::{
     SyntaxOutline, syntax_outline,
 };
 pub use test_links::{NewTest, SubjectTests, TestLink, subject_tests, test_subjects};
-pub use test_runner::{TestRunner, test_runner};
+pub use test_runner::{TestRunner, collected_tests, test_runner};
 pub use ty_python_semantic::types::ide_support::InheritedMethodKind;
 pub use type_hierarchy::{
     TypeHierarchyItem, prepare_type_hierarchy, type_hierarchy_mro, type_hierarchy_subtypes,

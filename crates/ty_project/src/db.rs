@@ -1396,6 +1396,18 @@ fn script_dependency_manifest(db: &dyn Db, file: File) -> Option<DependencyManif
 fn project_dependency_manifest(db: &dyn Db, project: Project) -> Option<DependencyManifest> {
     let path = project.root(db).join("pyproject.toml");
     let file = system_path_to_file(db, &path).ok()?;
+    read_dependency_manifest(db, file)
+}
+
+/// What the `pyproject.toml` at `file` declares its project depends on, wherever it is: one below
+/// the checked project's root is the manifest of a project inside it.
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+pub fn pyproject_dependency_manifest(db: &dyn Db, file: File) -> Option<DependencyManifest> {
+    read_dependency_manifest(db, file)
+}
+
+fn read_dependency_manifest(db: &dyn Db, file: File) -> Option<DependencyManifest> {
+    let path = file.path(db).as_system_path()?.to_path_buf();
     let source = source_text(db, file);
 
     PyProject::from_toml_str_without_spans(&source, ValueSource::File(Arc::new(path)))

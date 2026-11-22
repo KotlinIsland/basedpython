@@ -3767,6 +3767,7 @@ dependencies = [
  "bitflags",
  "compact_str",
  "get-size2",
+ "glob",
  "indexmap",
  "itertools 0.15.0",
  "memchr",

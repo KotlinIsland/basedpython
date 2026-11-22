@@ -175,6 +175,9 @@ pub(crate) const REDIRECT_CALLEE: &str = "redirect";
 /// the setting that names the module the project's url tree starts at
 const ROOT_URLCONF_SETTING: &str = "ROOT_URLCONF";
 
+/// the function of django's own that makes it ready to import models
+const SETUP_FUNCTION: &str = "setup";
+
 /// the functions that give a route a reversible name
 const URL_CALLEES: &[&str] = &["path", "re_path", "url"];
 
@@ -2252,12 +2255,85 @@ pub(crate) fn settings_file(db: &dyn Db, project: Project) -> Option<File> {
 /// point whatever it happens to be called.
 #[salsa::tracked]
 pub(crate) fn manage_file(db: &dyn Db, project: Project) -> Option<File> {
-    manage_files(db, project).next()
+    settings_source::entry_points(db, settings_naming(db, project))
+        .next()
+        .map(SettingsNaming::file)
 }
 
-/// every django project's `manage.py` among the files of `project`, in path order
-pub(crate) fn manage_files(db: &dyn Db, project: Project) -> impl Iterator<Item = File> {
-    settings_source::entry_point_files(db, settings_naming(db, project))
+/// the django project `file` is in, by what its `manage.py` names
+///
+/// a django project is the directory its `manage.py` is in, which python imports the
+/// project's modules from, and everything below it. a project can hold several, one
+/// inside another among them, and a file is in the nearest
+fn enclosing_entry_point(db: &dyn Db, project: Project, file: File) -> Option<&SettingsNaming> {
+    let path = file.path(db).as_system_path()?;
+
+    settings_source::entry_points(db, settings_naming(db, project))
+        .filter_map(|naming| {
+            let directory = naming.file().path(db).as_system_path()?.parent()?;
+            path.starts_with(directory).then_some((directory, naming))
+        })
+        .max_by_key(|(directory, _)| directory.components().count())
+        .map(|(_, naming)| naming)
+}
+
+/// the `manage.py` of the django project `file` is in
+pub(crate) fn enclosing_manage_file(db: &dyn Db, project: Project, file: File) -> Option<File> {
+    enclosing_entry_point(db, project, file).map(SettingsNaming::file)
+}
+
+/// whether `file` calls the function `django.setup`, anywhere in it
+#[salsa::tracked]
+pub(super) fn sets_django_up(db: &dyn Db, file: File) -> bool {
+    struct SetUpVisitor<'db> {
+        db: &'db dyn Db,
+        file: File,
+        found: bool,
+    }
+
+    impl<'ast> Visitor<'ast> for SetUpVisitor<'_> {
+        fn visit_expr(&mut self, expr: &'ast Expr) {
+            if let Expr::Call(call) = expr {
+                self.found |= definitions_of(self.db, self.file, &call.func)
+                    .into_iter()
+                    .filter_map(|resolved| resolved.definition())
+                    .any(|definition| {
+                        definition.name(self.db).as_deref() == Some(SETUP_FUNCTION)
+                            && file_to_module(
+                                self.db,
+                                self.db
+                                    .program_file(definition.file(self.db))
+                                    .resolver_file(self.db),
+                            )
+                            .is_some_and(|module| module.name(self.db) == DJANGO_PACKAGE)
+                    });
+            }
+            if !self.found {
+                walk_expr(self, expr);
+            }
+        }
+    }
+
+    if !source_text(db, file).contains(SETUP_FUNCTION) {
+        return false;
+    }
+
+    let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let mut visitor = SetUpVisitor {
+        db,
+        file,
+        found: false,
+    };
+    visitor.visit_body(parsed.suite());
+
+    visitor.found
+}
+
+/// the settings module of the django project `file` is in
+pub(super) fn enclosing_settings_file(db: &dyn Db, project: Project, file: File) -> Option<File> {
+    let naming = enclosing_entry_point(db, project, file)?;
+
+    settings_source::settings_file(db, std::slice::from_ref(naming))
 }
 
 /// every file of the project that names its settings module, in path order

@@ -46,6 +46,13 @@ pub struct SettingsNaming {
     module: CompactString,
 }
 
+impl SettingsNaming {
+    /// the file that names the module
+    pub fn file(&self) -> File {
+        self.file
+    }
+}
+
 /// every file of `files` that names a settings module, in path order
 ///
 /// the caller's files come in no order worth relying on, and every consumer has
@@ -98,11 +105,13 @@ pub fn settings_file(db: &dyn Db, namings: &[SettingsNaming]) -> Option<File> {
 /// the namings that are django's own entry point, the script `manage.py test`,
 /// `manage.py migrate` and the rest are run through, in path order: one for each
 /// django project among the files
-pub fn entry_point_files(db: &dyn Db, namings: &[SettingsNaming]) -> impl Iterator<Item = File> {
+pub fn entry_points<'a>(
+    db: &'a dyn Db,
+    namings: &'a [SettingsNaming],
+) -> impl Iterator<Item = &'a SettingsNaming> {
     namings
         .iter()
-        .map(|naming| naming.file)
-        .filter(move |file| is_entry_point(db, *file))
+        .filter(move |naming| is_entry_point(db, naming.file))
 }
 
 /// whether `file` is the script django's own `startproject` writes
