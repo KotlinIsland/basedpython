@@ -2070,11 +2070,21 @@ declare_lint! {
     /// found" error. A renamed or misspelled fixture leaves a parameter that
     /// no provider satisfies.
     ///
-    /// ## Off by default
-    /// Third-party plugins inject fixtures through `pytest11` entry points,
-    /// which this check does not yet discover, so it would false-positive on
-    /// any plugin-provided fixture. It ships as an opt-in lint until plugin
-    /// discovery lands.
+    /// ## Plugins
+    /// A fixture can come from a plugin rather than the project: pytest's own
+    /// plugins, the `pytest11` entry points of the installed distributions,
+    /// and the plugins `-p` in the configuration's `addopts` or a
+    /// `pytest_plugins` names. Those are searched too, and a `-p no:<name>`
+    /// or `--disable-plugin-autoload` in `addopts` is honored.
+    ///
+    /// Nothing is reported for an argument that something this check cannot
+    /// read may supply: a plugin that does not resolve or computes its
+    /// `pytest_plugins` or its fixtures, a `pytest_generate_tests` hook, an
+    /// import or assignment of that name in the module or a `conftest.py`, or
+    /// a decorator that is not a pytest mark.
+    ///
+    /// Fixtures a plugin registers while it runs cannot be seen, and neither
+    /// can the environment or command line pytest is run with.
     ///
     /// ## Example
     ///

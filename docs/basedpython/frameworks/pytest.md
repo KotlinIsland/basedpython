@@ -9,10 +9,11 @@ basedpython understands pytest's fixture system. fixture parameters are typed fr
 - fixture parameters resolve correctly by name
 - an unannotated parameter takes the fixture's type, so the body sees `int` rather than `Unknown` for a fixture returning `int` — no annotation needed just to get checking
 - fixture type mismatches are caught: if a test requests `db: Database` but the fixture provides `Connection`, you'll get a type error
-- builtin fixtures: `tmp_path`, `monkeypatch`, `capsys`, `tmp_path_factory`, and others from pytest's stubs all have their correct types
+- builtin fixtures: `tmp_path`, `monkeypatch`, `capsys`, `cache`, and every other fixture pytest's own plugins provide have their declared types
+- plugin fixtures: the fixtures of installed plugins, such as pytest-django's `client` and `db` or pytest-mock's `mocker`, resolve, take the return types they declare and go to their definitions. one that declares none stays untyped. a plugin a `conftest.py` names in `pytest_plugins` counts too, and one disabled by `-p no:<name>` or `--disable-plugin-autoload` in the configuration's `addopts` doesn't
 - yield fixtures: `Iterator[T]` and `Generator[T, ...]` unwrap to `T`
 - async fixtures: `AsyncIterator[T]` unwraps to `T`
-- fixture shadowing: fixtures in the current module take precedence over conftest
+- fixture shadowing: fixtures in the current module take precedence over conftest, and both over plugins. a name a module or conftest imports or assigns is not looked up in plugins
 - fixture name overrides: `@pytest.fixture(name="custom_name")`
 
 ### test parametrization
@@ -29,18 +30,17 @@ basedpython understands pytest's fixture system. fixture parameters are typed fr
 
 ## limitations and workarounds
 
-### plugin-provided fixtures
+### plugins that cannot be read
 
-third-party pytest plugins that inject fixtures via entry points aren't discovered. builtin fixtures work, but plugin fixtures like `django_db` or `flask_app` won't be recognized by the type checker, so an unannotated parameter requesting one stays `Unknown`.
+any fixture may come from a plugin that can't be read: one whose entry point names a compiled module, one named by a `pytest_plugins` that is computed or changed, one that makes a fixture by other means than pytest's decorator, or one that supplies arguments through a `pytest_generate_tests` hook, as pytest-asyncio does. a parameter no other fixture satisfies is then neither reported as unknown nor typed. the same goes for a test under a decorator that isn't a mark, such as `mock.patch` or hypothesis' `given`, and for a plugin blocked in native toml configuration, which only pytest 9 and later reads
 
-**workaround:** annotate the parameter explicitly:
+fixtures a plugin creates as it runs, as pytest-factoryboy's `register` does, can't be seen, and neither can a plugin registered with `pluginmanager.register`, so a parameter asking for one may be reported
 
-```by
-# from pytest-django, not recognized by the checker
-def test_user(db: DjangoDatabase):
-    user = User.objects.create(name="Alice")
-    assert user.id is not None
-```
+**workaround:** annotate the parameter explicitly
+
+### plugins chosen when pytest is run
+
+the plugins a project's files choose are read from them, but `-p` on the command line and the `PYTEST_PLUGINS`, `PYTEST_ADDOPTS` and `PYTEST_DISABLE_PLUGIN_AUTOLOAD` environment variables belong to one run, so they aren't taken into account. the configuration is the one pytest finds for a test module named on the command line
 
 ### dynamic parametrize arguments
 
