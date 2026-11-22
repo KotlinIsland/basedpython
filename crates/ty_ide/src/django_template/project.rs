@@ -2252,7 +2252,12 @@ pub(crate) fn settings_file(db: &dyn Db, project: Project) -> Option<File> {
 /// point whatever it happens to be called.
 #[salsa::tracked]
 pub(crate) fn manage_file(db: &dyn Db, project: Project) -> Option<File> {
-    settings_source::entry_point_file(db, settings_naming(db, project))
+    manage_files(db, project).next()
+}
+
+/// every django project's `manage.py` among the files of `project`, in path order
+pub(crate) fn manage_files(db: &dyn Db, project: Project) -> impl Iterator<Item = File> {
+    settings_source::entry_point_files(db, settings_naming(db, project))
 }
 
 /// every file of the project that names its settings module, in path order

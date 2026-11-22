@@ -208,6 +208,115 @@ def test_top():
     Ok(())
 }
 
+/// a server for a django project, `manage.py` in `site` beside a `tools` outside it, both with a
+/// `unittest` test. `pyproject` is the project's configuration, and `installed` names a
+/// distribution of its environment
+fn server_for_django_tests(pyproject: &str, installed: &str) -> Result<crate::TestServer> {
+    let test = "from unittest import TestCase\n\n\nclass T(TestCase):\n    def test_a(self):\n        pass\n";
+    Ok(TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_file(
+            SystemPath::new("project/pyproject.toml"),
+            format!("{pyproject}\n[tool.ty.environment]\npython = \"env\"\n"),
+        )?
+        .with_file(SystemPath::new("project/env/pyvenv.cfg"), "home = bin\n")?
+        .with_file(
+            SystemPath::new(if cfg!(windows) {
+                "project/env/Lib/site-packages"
+            } else {
+                "project/env/lib/python3.13/site-packages"
+            })
+            .join(format!("{installed}-1.0.dist-info/METADATA")),
+            format!("Name: {installed}\nVersion: 1.0\n"),
+        )?
+        .with_file(
+            SystemPath::new("project/site/manage.py"),
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'app.settings')\n",
+        )?
+        .with_file(SystemPath::new("project/site/app/settings.py"), "")?
+        .with_file(SystemPath::new("project/site/app/test_more.by"), test)?
+        .with_file(SystemPath::new("project/tools/test_tool.py"), test)?
+        .build()
+        .wait_until_workspaces_are_initialized())
+}
+
+/// what `server` says runs the tests of each file it lists tests of, for the whole project, and
+/// for each file asked about alone
+fn runners(server: &mut crate::TestServer) -> Vec<(String, String)> {
+    let response = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("the server answered nothing at all");
+    let mut runners = Vec::new();
+    for file in response["files"].as_array().into_iter().flatten() {
+        let alone = server
+            .send_request_await::<TestItems>(json!({ "uri": file["uri"] }))
+            .expect("the server answered nothing at all");
+        assert_eq!(alone["files"][0]["runner"], file["runner"], "{file:#}");
+        let uri = file["uri"].as_str().unwrap_or_default();
+        runners.push((
+            uri.rsplit('/').next().unwrap_or_default().to_owned(),
+            file["runner"].as_str().unwrap_or_default().to_owned(),
+        ));
+    }
+    runners
+}
+
+/// the tests of a django project are `manage.py test`'s when pytest-django, which sets django up
+/// for pytest, is neither installed nor declared. a django project is `manage.py`'s directory: a
+/// file of the workspace outside it is pytest's
+#[test]
+fn test_items_of_a_django_project_are_run_by_its_own_runner() -> Result<()> {
+    let mut server = server_for_django_tests(
+        "[project]\nname = \"site\"\nversion = \"0\"\ndependencies = [\"django\"]\n",
+        "django",
+    )?;
+    assert_eq!(
+        runners(&mut server),
+        [
+            ("test_more.by".to_owned(), "django".to_owned()),
+            ("test_tool.py".to_owned(), "pytest".to_owned()),
+        ]
+    );
+    Ok(())
+}
+
+/// installed is enough, whatever the project declares
+#[test]
+fn test_items_of_a_django_project_with_pytest_django_installed_are_run_by_pytest() -> Result<()> {
+    let mut server = server_for_django_tests("", "pytest_django")?;
+    for (file, runner) in runners(&mut server) {
+        assert_eq!(runner, "pytest", "{file}");
+    }
+    Ok(())
+}
+
+/// and so is declared, in any group and by any spelling, for a project whose environment is not
+/// synced yet
+#[test]
+fn test_items_of_a_django_project_declaring_pytest_django_are_run_by_pytest() -> Result<()> {
+    let mut server = server_for_django_tests(
+        "[project]\nname = \"site\"\nversion = \"0\"\n\n[dependency-groups]\ndev = [\"Pytest.Django>=4\"]\n",
+        "django",
+    )?;
+    for (file, runner) in runners(&mut server) {
+        assert_eq!(runner, "pytest", "{file}");
+    }
+    Ok(())
+}
+
+/// a `manage.py` that names no settings module is no django project's
+#[test]
+fn test_items_of_a_project_that_is_no_django_project_are_run_by_pytest() -> Result<()> {
+    let mut server = server_for_django_tests("", "django")?;
+    let manage = SystemPath::new("project/site/manage.py");
+    server.write_file(manage, "print('not django')\n")?;
+    server.did_change_watched_file(manage, lsp_types::FileChangeType::Changed);
+    for (file, runner) in runners(&mut server) {
+        assert_eq!(runner, "pytest", "{file}");
+    }
+    Ok(())
+}
+
 /// A name resolves the way the project resolves it: the configured `run.main` when none is given, a
 /// package as its `__main__`, and a file another holds the name of runs under no name at all.
 #[test]

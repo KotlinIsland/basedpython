@@ -1851,6 +1851,19 @@ refuse it, and what cannot be reported is left out. what it writes:
     nothing, as a test of the project's file it is in, and of none where that is no file of
     the project's
 
+### what runs a file's tests
+
+each file `by/testItems` answers has a `runner`: `django` for `manage.py test`, and
+otherwise `pytest`. django's is the runner of a file of a django project that has no
+pytest-django, which is what sets django up for pytest. a django project is the
+directory of a script named `manage` that points `DJANGO_SETTINGS_MODULE` at a module,
+and everything below it. it has pytest-django when the distribution is installed in the
+environment the file is checked against, or when the project declares it, in its
+dependencies, an extra or a dependency group
+
+`manage.py test` collects `unittest` tests alone, so an item it runs is one whose
+`unittest` is `true`. a class's is `false`: it is its methods that are marked
+
 ## endpoints
 
 `by/endpoints` answers an editor's endpoints view: every HTTP route the project

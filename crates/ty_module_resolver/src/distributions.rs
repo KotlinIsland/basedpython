@@ -243,6 +243,11 @@ pub struct RequirementIndex {
 }
 
 impl RequirementIndex {
+    /// Whether `distribution` is installed.
+    pub fn is_installed(&self, distribution: &DistributionName) -> bool {
+        self.requirements.contains_key(distribution)
+    }
+
     /// The installed distributions `distribution` requires.
     fn requirements_of(&self, distribution: &DistributionName) -> &[DistributionName] {
         self.requirements

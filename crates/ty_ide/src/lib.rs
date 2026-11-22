@@ -61,6 +61,7 @@ mod super_members;
 mod symbols;
 mod syntax_outline;
 mod test_links;
+mod test_runner;
 mod type_hierarchy;
 mod type_name;
 mod unwrap;
@@ -163,6 +164,7 @@ pub use syntax_outline::{
     SyntaxOutline, syntax_outline,
 };
 pub use test_links::{NewTest, SubjectTests, TestLink, subject_tests, test_subjects};
+pub use test_runner::{TestRunner, test_runner};
 pub use ty_python_semantic::types::ide_support::InheritedMethodKind;
 pub use type_hierarchy::{
     TypeHierarchyItem, prepare_type_hierarchy, type_hierarchy_mro, type_hierarchy_subtypes,

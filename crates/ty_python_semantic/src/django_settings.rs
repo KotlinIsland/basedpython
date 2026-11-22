@@ -95,13 +95,14 @@ pub fn settings_file(db: &dyn Db, namings: &[SettingsNaming]) -> Option<File> {
     .file(db)
 }
 
-/// the naming that is django's own entry point, the script `manage.py test`,
-/// `manage.py migrate` and the rest are run through
-pub fn entry_point_file(db: &dyn Db, namings: &[SettingsNaming]) -> Option<File> {
+/// the namings that are django's own entry point, the script `manage.py test`,
+/// `manage.py migrate` and the rest are run through, in path order: one for each
+/// django project among the files
+pub fn entry_point_files(db: &dyn Db, namings: &[SettingsNaming]) -> impl Iterator<Item = File> {
     namings
         .iter()
-        .find(|naming| is_entry_point(db, naming.file))
         .map(|naming| naming.file)
+        .filter(move |file| is_entry_point(db, *file))
 }
 
 /// whether `file` is the script django's own `startproject` writes

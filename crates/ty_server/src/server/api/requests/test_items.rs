@@ -59,6 +59,9 @@ pub(crate) struct TestItemsResponse {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TestFile {
     uri: Uri,
+    /// What runs the file's tests: `pytest`, or `django` for `manage.py test`, which collects only
+    /// the items that are `unittest`.
+    runner: String,
     /// The module-level classes and functions, in source order.
     tests: Vec<TestItem>,
 }
@@ -100,9 +103,12 @@ impl BackgroundRequestHandler for TestItemsHandler {
             let Some((db, file)) = project_file(snapshot, &uri) else {
                 return Ok(None);
             };
-            let tests = test_items(db, file, encoding);
             return Ok(Some(TestItemsResponse {
-                files: vec![TestFile { uri, tests }],
+                files: vec![TestFile {
+                    uri,
+                    runner: runner(db, file),
+                    tests: test_items(db, file, encoding),
+                }],
             }));
         }
 
@@ -116,7 +122,11 @@ impl BackgroundRequestHandler for TestItemsHandler {
                 let Some(uri) = file_to_uri(db, file) else {
                     continue;
                 };
-                files.push(TestFile { uri, tests });
+                files.push(TestFile {
+                    uri,
+                    runner: runner(db, file),
+                    tests,
+                });
             }
         }
         files.sort_by(|a, b| a.uri.as_str().cmp(b.uri.as_str()));
@@ -125,6 +135,10 @@ impl BackgroundRequestHandler for TestItemsHandler {
 }
 
 impl RetriableRequestHandler for TestItemsHandler {}
+
+fn runner(db: &ProjectDatabase, file: File) -> String {
+    ty_ide::test_runner(db, file).as_str().to_owned()
+}
 
 /// The tests in `file`, arranged under the classes they are collected in.
 fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> Vec<TestItem> {

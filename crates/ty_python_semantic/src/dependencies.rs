@@ -113,7 +113,7 @@ impl DependencyManifest {
     }
 
     /// Whether any group declares `distribution`.
-    fn declares(&self, distribution: &DistributionName) -> bool {
+    pub fn declares(&self, distribution: &DistributionName) -> bool {
         self.groups_declaring(distribution).next().is_some()
     }
 

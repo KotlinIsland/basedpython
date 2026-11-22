@@ -385,6 +385,23 @@ pub fn django_manage_script(db: &dyn Db) -> Option<File> {
     *project::manage_file(db, db.project())
 }
 
+/// whether the django project of one of `db`'s `manage.py` holds `file`: one in the
+/// directory its `manage.py` is in, which python imports the project's modules from,
+/// or below it
+pub(crate) fn in_django_project(db: &dyn Db, file: File) -> bool {
+    let Some(path) = file.path(db).as_system_path() else {
+        return false;
+    };
+
+    project::manage_files(db, db.project()).any(|manage| {
+        manage
+            .path(db)
+            .as_system_path()
+            .and_then(SystemPath::parent)
+            .is_some_and(|directory| path.starts_with(directory))
+    })
+}
+
 /// the lenses `file` shows, read as a django template
 ///
 /// this is the view side of the join: a template is told what renders it, which
