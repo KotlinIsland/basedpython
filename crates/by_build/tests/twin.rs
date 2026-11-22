@@ -111,6 +111,23 @@ def applied(fn: int.(str) -> None) -> None:
 
 def nested() -> int??:
     return None
+
+class Guarded:
+    protected def inner(self) -> int:
+        return 1
+
+def text() -> str:
+    return \"a\"
+",
+    ),
+    (
+        "lib/ops.by",
+        "\
+from shapes import Circle
+
+extension Circle:
+    def __add__(self, other: Circle) -> int:
+        return 2
 ",
     ),
     (
@@ -139,59 +156,163 @@ extension Square(Shape):
     ),
 ];
 
-/// the modules under test, each a feature whose lowering reads a type of another module
-const IMPORTING: &[(&str, &str)] = &[
+/// the modules under test: each a feature the transpiler lowers by a type of another module, and
+/// python it is only written as knowing that module
+const IMPORTING: &[(&str, &str, &str)] = &[
     (
-        "type_tests.by",
+        "alias_test.by",
         "\
-from shapes import Box, Round
+from shapes import Round
 
 def f(x: object) -> bool:
-    return x is Round or x is list[Round] or x is Box[int]
+    return x is Round
 ",
+        "isinstance(x, shapes.Circle) or isinstance(x, shapes.Circle.Edge)",
     ),
     (
-        "specializations.by",
+        "list_test.by",
         "\
-from shapes import Box, made, same
+from shapes import Round
+
+def f(x: object) -> bool:
+    return x is list[Round]
+",
+        "_parametric_is(x, list[Round], (0,))",
+    ),
+    (
+        "box_test.by",
+        "\
+from shapes import Box
+
+def f(x: object) -> bool:
+    return x is Box[int]
+",
+        "_parametric_is(x, Box[int], (0,))",
+    ),
+    (
+        "erased_call.by",
+        "\
+from shapes import same
 
 def f() -> object:
-    return (made[int](), same[int](1), Box[(int, str)], Box(1).kind())
+    return same[int](1)
 ",
+        "return same(1)",
     ),
     (
-        "contexts.by",
+        "tuple_argument.by",
         "\
-from lib.values import Theme, rendered
+from shapes import Box
 
-def f(context theme: Theme) -> str:
-    return rendered(\"a\")
+def f() -> object:
+    return Box[(int, str)]
 ",
+        "return Box[tuple[int, str]]",
     ),
     (
-        "conversions.by",
+        "solved.by",
         "\
-from lib.values import Kelvin, heated, length, scaled
+from shapes import Box
 
-def f(k: Kelvin) -> (float, float, int):
-    return (heated(1), scaled(k), length((1, 2)))
+def f() -> object:
+    return Box(1)
 ",
+        "return Box[int](1)",
     ),
     (
-        "extended.by",
+        "conv_from.by",
+        "\
+from lib.values import heated
+
+def f() -> float:
+    return heated(1)
+",
+        "heated(_by_conv__lib_dvalues__Kelvin.__from__(1))",
+    ),
+    (
+        "conv_into.by",
+        "\
+from lib.values import Kelvin, scaled
+
+def f(k: Kelvin) -> float:
+    return scaled(k)
+",
+        "scaled((k).__into__())",
+    ),
+    (
+        "conv_of.by",
+        "\
+from lib.values import length
+
+def f() -> int:
+    return length((1, 2))
+",
+        "length(_by_conv__lib_dvalues__Vec.__of__((1, 2)))",
+    ),
+    (
+        "conv_default.by",
+        "\
+from lib.values import Kelvin
+
+class Warm:
+    k: Kelvin = 3
+",
+        "k: Kelvin = _by_conv__lib_dvalues__Kelvin.__from__(3)",
+    ),
+    (
+        "narrowed.by",
+        "\
+from lib.values import Kelvin
+
+def f() -> Kelvin:
+    return 3
+",
+        "return _by_conv__lib_dvalues__Kelvin.__from__(3)",
+    ),
+    (
+        "ext_method.by",
         "\
 import lib.ext
 
-def f(xs: list[int]) -> (int, str):
-    return (xs.second(), \"a\".shouty)
+def f(xs: list[int]) -> int:
+    return xs.second()
 ",
+        "_by_ext__list__second(xs)",
     ),
     (
-        "enum_names.by",
+        "ext_property.by",
+        "\
+import lib.ext
+
+def f() -> str:
+    return \"a\".shouty
+",
+        "return _by_ext__str__shouty(\"a\")",
+    ),
+    (
+        "ext_operator.by",
+        "\
+import lib.ops
+from shapes import Circle
+
+def f(a: Circle, b: Circle) -> int:
+    return a + b
+",
+        "return _by_ext__Circle____add__(a, b)",
+    ),
+    (
+        "enum_value.by",
         "\
 from shapes import Color
 
 a: Color = Red
+",
+        "a: Color = Color.Red",
+    ),
+    (
+        "enum_case.by",
+        "\
+from shapes import Color
 
 def f(c: Color) -> str:
     match c:
@@ -200,44 +321,113 @@ def f(c: Color) -> str:
         case Green | Blue:
             return \"other\"
 ",
-    ),
-    // an `enum class` of its own, and a union of types told apart by their arguments, are
-    // rewritten before the types in the module are read
-    (
-        "enum_beside.by",
-        "\
-from shapes import Box, Round, made
-
-enum class Own:
-    case One, Two
-
-def f(x: object) -> object:
-    return (made[int](), Box[(int, str)], x is list[Round])
-",
+        "case Color.Green | Color.Blue:",
     ),
     (
-        "erased.by",
-        "\
-from shapes import Box
-
-def f(x: Box[int] | Box[str]) -> str:
-    return \"int\" if x is Box[int] else \"str\"
-",
-    ),
-    (
-        "inherited.by",
+        "inherited_default.by",
         "\
 from lib.calls import Base
-from shapes import Store
 
 class Derived(Base):
     override def f(self, a) -> int:
         return a
+",
+        "def f(self, a=1) -> int:",
+    ),
+    (
+        "base_args.by",
+        "\
+from shapes import Store
 
 class Names(Store):
     override def get(self, key: int) -> str:
         return \"\"
 ",
+        "class Names(Store[int, str]):",
+    ),
+    (
+        "protected_member.by",
+        "\
+from lib.calls import Guarded
+
+class Derived(Guarded):
+    def f(self) -> int:
+        return self.inner()
+",
+        "return self._inner()",
+    ),
+    (
+        "character.by",
+        "\
+from lib.calls import text
+
+def f() -> int:
+    return text().character_count
+",
+        "len(_by_graphemes(text()))",
+    ),
+    (
+        "propagate.by",
+        "\
+from lib.calls import nested
+
+def f() -> int?:
+    return nested()^
+",
+        "__by_prop_0__.value",
+    ),
+    (
+        "operand.by",
+        "\
+from shapes import Circle
+
+class Placed:
+    def __add__(self, other: Circle) -> int:
+        return 1
+",
+        "if not isinstance(other, Circle): return NotImplemented",
+    ),
+    (
+        "attribute.by",
+        "\
+from lib.calls import text
+
+class Labelled:
+    label = text()
+",
+        "label: str = text()",
+    ),
+    (
+        "context_arg.by",
+        "\
+from lib.values import Theme, rendered
+
+def f(context theme: Theme) -> str:
+    return rendered(\"a\")
+",
+        "rendered(\"a\", theme=theme)",
+    ),
+    (
+        "witness.by",
+        "\
+import lib.conforming
+from lib.interface import Shape
+
+def f(s: Shape) -> int:
+    return s.area()
+",
+        "_by_witness(s, _by_conv__lib_dinterface__Shape, \"area\")()",
+    ),
+    (
+        "soundcall.by",
+        "\
+from shapes import same
+from untyped import things
+
+def f() -> int:
+    return same(things()[0])
+",
+        "same(_soundness_check(things()[0], int))",
     ),
     (
         "patterns.by",
@@ -249,6 +439,7 @@ def f(p: Point) -> object:
         case Point(a, *_, b):
             return (a, b)
 ",
+        "case Point(a, _, b):",
     ),
     (
         "receivers.by",
@@ -260,6 +451,30 @@ def f(out: list[object]) -> None:
         out.append(imag)
         out.append(it)
 ",
+        "out.append(_by_self.imag)",
+    ),
+    (
+        "enum_beside.by",
+        "\
+from shapes import Box, Round, made
+
+enum class Own:
+    case One, Two
+
+def f(x: object) -> object:
+    return (made[int](), Box[(int, str)], x is list[Round])
+",
+        "Box[tuple[int, str]], _parametric_is(x, list[Round], (0,))",
+    ),
+    (
+        "erased.by",
+        "\
+from shapes import Box
+
+def f(x: Box[int] | Box[str]) -> str:
+    return \"int\" if x is Box[int] else \"str\"
+",
+        "_parametric_is(x, Box[int], (0,))",
     ),
     (
         "optionals.by",
@@ -269,16 +484,7 @@ from lib.calls import nested
 def f() -> object:
     return nested() ?? 1
 ",
-    ),
-    (
-        "witnesses.by",
-        "\
-import lib.conforming
-from lib.interface import Shape
-
-def f(s: Shape) -> int:
-    return s.area()
-",
+        "__by_t_0__.value if (__by_t_0__ := nested()) is not None else 1",
     ),
     (
         "checks.by",
@@ -291,6 +497,7 @@ def f() -> int:
         total += x
     return total
 ",
+        "for x in _soundness_iter(things(), int):",
     ),
 ];
 
@@ -395,7 +602,10 @@ fn a_compiled_module_holds_the_python_of_the_interpreted_build() {
         "pyproject.toml",
         "[project]\nname = \"p\"\nversion = \"0\"\n",
     );
-    for (name, source) in IMPORTED.iter().chain(IMPORTING) {
+    for (name, source) in IMPORTED {
+        write(name, source);
+    }
+    for (name, source, _) in IMPORTING {
         write(name, source);
     }
     let interpreted = interpreted(root.path());
@@ -408,11 +618,18 @@ fn a_compiled_module_holds_the_python_of_the_interpreted_build() {
         let expected = &interpreted[name];
         assert_eq!(python, expected, "{name}");
     }
-    // a module the transpiler writes the same without the project says nothing here
-    for (name, source) in IMPORTING {
-        let name = Path::new(name).display().to_string();
+    let mut unlike = Vec::new();
+    for (name, source, written) in IMPORTING {
+        let python = &interpreted[&Path::new(name).display().to_string()];
+        if !python.contains(written) {
+            unlike.push(format!("{name} is not written with `{written}`: {python}"));
+        }
+        // a module the transpiler writes the same without the project says nothing here
         let blind = by_transforms::transpile_analysed_at(source, &config(), VERSION)
             .map(|python| without_rows(&python));
-        assert_ne!(blind.as_ref(), Ok(&interpreted[&name]), "{name}");
+        if blind.is_ok_and(|blind| blind.contains(written)) {
+            unlike.push(format!("{name} is written the same without the project"));
+        }
     }
+    assert!(unlike.is_empty(), "{}", unlike.join("\n"));
 }
