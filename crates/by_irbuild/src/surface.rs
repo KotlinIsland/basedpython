@@ -24,10 +24,11 @@
 //! lowering: a marker added to the ast is meant to be answered here before it
 //! can reach a body.
 //!
-//! **type expressions are not scanned.** an annotation is read through ty rather
-//! than lowered, so a basedpython type form in one — `typeof x`, `(a: int, b: str)`,
-//! `int.() -> str`, `some T` — has already been resolved to a type by the time the
-//! lowering asks, and there is nothing left of the surface syntax to misread
+//! **annotations are not scanned.** one is read through ty rather than lowered, so a
+//! basedpython type form in one — `typeof x`, `(a: int, b: str)`, `int.() -> str`, `some T` —
+//! has already been resolved to a type by the time the lowering asks, and there is nothing left
+//! of the surface syntax to misread. a type expression the frame does evaluate is decided where
+//! it is lowered, by [`crate::evaluated_types`]
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_parameter, walk_stmt, walk_with_item};
 use ruff_python_ast::{self as ast, Expr, Parameter, PySourceType, Stmt, TypeParam, WithItem};
@@ -370,9 +371,8 @@ impl<'a> Visitor<'a> for Scanner {
             Expr::Subscript(node) if node.is_typeof || node.is_type_decoration => {
                 self.refuse("a `typeof` or decorated type stands in a value position");
             }
-            // the postfix `?` / `!` / `^` operators and the `??` / `?` infix ones are
-            // declined by the unary and binary lowerings themselves, which name the
-            // operator they refused
+            // the postfix `?` / `!` / `^` operators, the `??` / `?` infix ones and a type test
+            // are declined by the lowerings of those themselves, which name what they refused
             _ => {}
         }
         walk_expr(self, expr);

@@ -362,8 +362,12 @@ dependencies = [
  "by_opt",
  "by_rt",
  "by_transforms",
+ "ruff_db",
+ "ruff_python_ast",
  "serde",
  "serde_json",
+ "ty_project",
+ "ty_python_semantic",
 ]
 
 [[package]]

@@ -8077,6 +8077,12 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
             local(*dest),
             value_expr(src)
         ),
+        Op::IsExactly { dest, src, class } => format!(
+            "    {} = {}({});\n",
+            local(*dest),
+            class.c_check(),
+            value_expr(src)
+        ),
         Op::HoldsLayout { dest, src, class } => match module
             .classes
             .iter()
@@ -13481,6 +13487,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            twin_imports: Vec::new(),
             fallback_code: None,
             shims: None,
             verify_install: true,
@@ -14905,6 +14912,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            twin_imports: Vec::new(),
             fallback_code: None,
             shims: None,
             verify_install: true,
@@ -15394,6 +15402,7 @@ mod tests {
             }],
             lines: None,
             fallback_source: None,
+            twin_imports: Vec::new(),
             fallback_code: None,
             shims: None,
             verify_install: true,

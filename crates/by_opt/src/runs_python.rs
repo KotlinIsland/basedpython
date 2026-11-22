@@ -806,6 +806,7 @@ fn op_itself_runs_python(function: &Function, op: &Op, held: &Held) -> bool {
         | Op::Identity { .. }
         | Op::IsSequence { .. }
         | Op::IsMapping { .. }
+        | Op::IsExactly { .. }
         | Op::HoldsLayout { .. }
         | Op::LoadEllipsis { .. }
         | Op::ModuleDict { .. }

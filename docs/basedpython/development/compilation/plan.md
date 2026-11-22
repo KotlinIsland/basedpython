@@ -292,7 +292,29 @@ M0, M1 and M2 are done. what exists:
     namespace: `Box[int]` keeps working because the emitted type answers
     `__class_getitem__` itself, with the answer `Generic`'s gives. a base that brings one
     python finds ahead of `Generic`'s keeps it: one a base of ours wrote is inherited, and
-    anywhere else the class is left to its interpreted definition at import
+    anywhere else the class is left to its interpreted definition at import. an emitted class
+    has no `Generic` among its bases, so it publishes the `__init_subclass__` that gives a class
+    python derives from it the type parameters its bases spell
+
+- **type expressions** — the ones a frame evaluates: the type arguments of `Box[int](1)`
+    and those a typing construct is handed, `cast(list[int], xs)`. the checker's type for
+    each node in one is the type it denotes, so each is lowered as the object python makes
+    of it and nothing in it is laid out by its type. in a python module an expression that is
+    no type, `cast(type(x), y)`, is lowered as the value it is. in a `.by` file what runs is
+    the python the transpiler writes, so one it writes as other than the source's text —
+    `Box[1]`, `Box[(int, str)]`, `list[float]` — is declined. a module the transpiler rewrites
+    before it reads the types in it, as it does one declaring an `enum class`, is read here
+    without the project modules it imports, and one that imports any has each type expression
+    naming something of the project, the module's own classes among it, declined
+
+- **type tests** — `x is T` is lowered as the test the transpiler writes for it, where that is
+    an identity, an `isinstance`, or the class and value of a literal, and as each of those in
+    turn for a union, whose literals of one class that stand beside each other are asked of
+    after one test of the class. a class of another module is read off that module, which the
+    transpiler imports ahead of the module's body and the twin imports under the same name. a
+    test nothing at runtime can make, which the checker reports, is the `False` the transpiler
+    writes. a test of a specialization, a protocol, a callable, a `type[C]` or a
+    template literal calls what the transpiler writes for it, and is declined
 
 - **dunder slots** — `__repr__`, `__str__`, `__len__`, `__bool__`, `__hash__`, the
     six comparisons through one `tp_richcompare`, and the arithmetic pairs through

@@ -185,6 +185,14 @@ fn print_op(function: &Function, op: &Op) -> String {
         Op::IsMapping { dest, src } => {
             format!("{} = is-mapping {}", name(*dest), value(src))
         }
+        Op::IsExactly { dest, src, class } => {
+            format!(
+                "{} = is-exactly {} <{}>",
+                name(*dest),
+                value(src),
+                class.name()
+            )
+        }
         Op::HoldsLayout { dest, src, class } => {
             format!("{} = holds-layout {} <{class}>", name(*dest), value(src))
         }
@@ -1130,6 +1138,7 @@ b2:
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            twin_imports: Vec::new(),
             fallback_code: None,
             shims: None,
             verify_install: true,

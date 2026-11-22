@@ -445,7 +445,10 @@ fn finish(
         // the compiled functions read the module's globals by name, and a deferred
         // `from` import is in them only once something has read it
         config.defer_from_imports = false;
-        by_transforms::transpile_analysed_at(source, &config, config.min_version).map_err(
+        // the transpile reads the module on its own, so it makes none of the imports a lowering
+        // that knows the project reads
+        let source = by_irbuild::with_twin_imports(source, &module);
+        by_transforms::transpile_analysed_at(&source, &config, config.min_version).map_err(
             |error| anyhow::anyhow!("could not transpile for the interpreted fallback: {error}"),
         )?
     };
@@ -760,6 +763,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            twin_imports: Vec::new(),
             fallback_code: None,
             shims: None,
             verify_install: true,

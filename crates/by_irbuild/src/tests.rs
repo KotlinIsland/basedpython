@@ -11,7 +11,7 @@ use by_ir::print::{print_function, print_module};
 use by_ir::rtype::RType;
 use by_ir::verify::verify_module;
 
-use crate::single_file::with_source;
+use crate::single_file::{with_source, with_source_beside, with_source_in};
 
 /// whether any block holds an op matching `predicate`
 fn has_op(function: &by_ir::function::Function, predicate: impl Fn(&Op) -> bool) -> bool {
@@ -12988,4 +12988,292 @@ def read(h: Holder) -> int:
     return h.value
 ");
     assert!(rendered.contains("Holder.value"), "{rendered}");
+}
+
+#[test]
+fn a_type_argument_is_read_as_the_object_python_makes_of_it() {
+    // the checker's type for the `int` in `list[int]` is the type an `int` has, and a read
+    // narrowed to it would unbox the class as a number
+    let rendered = ir("\
+def made() -> object:
+    return dict[str, list[int | None]]
+");
+    assert!(!rendered.contains("unbox"), "{rendered}");
+    assert!(rendered.contains("global int"), "{rendered}");
+}
+
+#[test]
+fn a_type_parameter_in_a_specialization_is_declined() {
+    with_source_in(
+        "\
+class Box[T]:
+    def again(self) -> object:
+        return Box[T]
+",
+        crate::Language::Python,
+        |db, env, model, suite| {
+            let module = crate::build_module(db, env, model, suite, "app", crate::Language::Python);
+            let reasons: Vec<&str> = module
+                .declined
+                .iter()
+                .map(|declined| declined.reason.as_str())
+                .collect();
+            assert!(
+                reasons
+                    .iter()
+                    .any(|reason| reason.contains("`T` is a type parameter")),
+                "{reasons:?}"
+            );
+        },
+    );
+}
+
+#[test]
+fn a_type_argument_the_transpiler_writes_as_other_python_is_declined() {
+    let reason = decline(
+        "\
+def made() -> object:
+    return list[(int, str)]
+",
+    );
+    assert!(reason.contains("other python"), "{reason}");
+}
+
+#[test]
+fn a_type_test_is_lowered_as_the_test_python_makes() {
+    let rendered = ir("\
+def test(x: object) -> bool:
+    return x is int
+");
+    assert!(rendered.contains("isinstance"), "{rendered}");
+
+    // there are two `bool`s, so `type(x) is bool and x == True` is an identity
+    let rendered = ir("\
+def test(x: object) -> bool:
+    return x is True
+");
+    assert!(rendered.contains("box true"), "{rendered}");
+    assert!(rendered.contains("x is "), "{rendered}");
+    assert!(!rendered.contains("is-exactly"), "{rendered}");
+
+    for (literal, class) in [
+        ("1", "int"),
+        ("-1", "int"),
+        ("'a'", "str"),
+        ("b'a'", "bytes"),
+    ] {
+        let rendered = ir(&format!(
+            "\
+def test(x: object) -> bool:
+    return x is {literal}
+"
+        ));
+        assert!(
+            rendered.contains(&format!("is-exactly x <{class}>")),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("isinstance"), "{rendered}");
+    }
+
+    // the literals beside each other are asked of after one test of their class
+    let rendered = ir("\
+def test(x: object) -> bool:
+    return x is 'a' | 1 | 'b' | 2 | 'c'
+");
+    assert_eq!(
+        rendered.matches("is-exactly x <str>").count(),
+        1,
+        "{rendered}"
+    );
+    assert_eq!(
+        rendered.matches("is-exactly x <int>").count(),
+        1,
+        "{rendered}"
+    );
+
+    // a union is the first of its arms that holds, and an alias is the class it names
+    let rendered = ir("\
+class Named:
+    pass
+
+type Alias = Named | None
+
+def test(x: object) -> bool:
+    return x is Alias
+");
+    assert!(rendered.contains("global Named"), "{rendered}");
+    assert!(rendered.contains("isinstance"), "{rendered}");
+
+    let reason = decline(
+        "\
+def test(x: object) -> bool:
+    return x is list[int]
+",
+    );
+    assert!(reason.contains("type test"), "{reason}");
+}
+
+#[test]
+fn a_type_test_of_an_imported_alias_reads_what_it_names_off_its_module() {
+    // what the alias names is in no scope of this module's, and the transpiler reads it off the
+    // module that has it, which it imports ahead of the module's body
+    let (module, transpiled) = with_source_beside(
+        "shapes",
+        "\
+class Circle:
+    class Edge:
+        pass
+
+type Round = Circle | Circle.Edge
+",
+        "\
+from shapes import Round
+
+def test(x: object) -> bool:
+    return x is Round
+",
+        |db, env, model, suite| {
+            let config = by_transforms::Config {
+                lazy_imports: false,
+                ..by_transforms::Config::default()
+            };
+            (
+                crate::build_module(db, env, model, suite, "app", crate::Language::BasedPython),
+                by_transforms::transpile_typed(db, model.file(), &config, None),
+            )
+        },
+    );
+    let rendered = print_module(&module);
+    assert_eq!(rendered.matches("global shapes").count(), 2, "{rendered}");
+    assert_eq!(rendered.matches("isinstance").count(), 2, "{rendered}");
+    assert!(rendered.contains(".Edge"), "{rendered}");
+    assert!(!rendered.contains("import"), "{rendered}");
+
+    let [import] = module.twin_imports.as_slice() else {
+        panic!("the twin imports `shapes` alone: {:?}", module.twin_imports);
+    };
+    let transpiled = transpiled.expect("the module transpiles");
+    assert!(
+        transpiled.lines().any(|line| line == import.statement()),
+        "{transpiled}"
+    );
+}
+
+#[test]
+fn the_imports_a_twin_makes_stand_after_what_has_to_come_first() {
+    let module = |source: &str| {
+        let mut module = crate::ModuleIr::new("app");
+        module.twin_imports = vec![
+            by_ir::function::TwinImport {
+                module: "a.b".to_string(),
+                local: "a.b".to_string(),
+            },
+            by_ir::function::TwinImport {
+                module: "c".to_string(),
+                local: "c2".to_string(),
+            },
+        ];
+        crate::with_twin_imports(source, &module).into_owned()
+    };
+    let imports = "import a.b\nimport c as c2\n";
+    for (leading, body) in [
+        ("", "def f(): pass\n"),
+        ("# a comment\n", "x = 'one'\n"),
+        ("\u{feff}", "x = 1\n"),
+        ("'what it is'\n\n", "@d\nclass C: pass\n"),
+        (
+            "'what it is'\nfrom __future__ import annotations\n# a comment\n",
+            "import sys\n",
+        ),
+        // the transpiler's helpers stand after the whole line the docstring is on
+        ("'what it is'; x = [\n    1]; y = 1\r\n", "z = 1\n"),
+        ("'what it is'\n", "'not what it is'\n"),
+    ] {
+        assert_eq!(
+            module(&format!("{leading}{body}")),
+            format!("{leading}{imports}{body}"),
+        );
+    }
+}
+
+#[test]
+fn a_type_test_outside_a_compiled_frame_declines_nothing() {
+    // the module body runs a class-level comparison, whatever test it is
+    let reasons = declines(
+        "\
+def one() -> object:
+    return 1
+
+class Held:
+    plain = one() is list[int]
+
+    def at(self) -> int:
+        return 1
+",
+    );
+    assert!(reasons.is_empty(), "{reasons:?}");
+}
+
+/// each literal the language has, and the calls and positions that read one as a type
+const LITERALS: [&str; 12] = [
+    "'int'", "'a b'", "''", "b'x'", "None", "True", "...", "1", "-1", "1.5", "-1.5", "f'int'",
+];
+const READ_AS_A_TYPE: [&str; 17] = [
+    "NewType('N', {})",
+    "TypeAliasType('N', {})",
+    "TypeVar('T', bound={})",
+    "TypeVar('T', int, {})",
+    "TypeVar('T', default={})",
+    "TypeVarTuple('Ts', default={})",
+    "ParamSpec('P', default={})",
+    "ParamSpec('P', default=[int, {}])",
+    "NamedTuple('N', [('a', {}), ('b', int)])",
+    "TypedDict('D', {'a': {}})",
+    "cast({}, x)",
+    "assert_type(x, {})",
+    "list[{}]",
+    "dict[str, list[{}]]",
+    "Annotated[{}, 1]",
+    "Literal[{}]",
+    "Callable[[{}], {}]",
+];
+
+#[test]
+fn a_literal_read_as_a_type_is_lowered_or_declined() {
+    // every literal in every position that reads a type. which are lowered is for the
+    // differential tests to say; what is asked here is that lowering one ends
+    for language in [crate::Language::Python, crate::Language::BasedPython] {
+        for literal in LITERALS {
+            let mut source = String::from(
+                "\
+from typing import (
+    Annotated, Callable, Literal, NamedTuple, NewType, ParamSpec, TypeAlias, TypeAliasType,
+    TypedDict, TypeVar, TypeVarTuple, assert_type, cast,
+)
+
+",
+            );
+            let uses = READ_AS_A_TYPE
+                .iter()
+                .map(|form| format!("return {}", form.replace("{}", literal)))
+                .chain(std::iter::once(format!(
+                    "X: TypeAlias = {literal}\n        return X"
+                )));
+            for (index, body) in uses.enumerate() {
+                source.extend([
+                    format!("def f{index}(x: object) -> object:\n        {body}\n\n"),
+                    format!(
+                        "class C{index}:\n    def m(self, x: object) -> object:\n        {body}\n\n"
+                    ),
+                ]);
+            }
+            with_source_in(&source, language, |db, env, model, suite| {
+                let module = crate::build_module(db, env, model, suite, "app", language);
+                verify_module(&module).expect("the lowered IR verifies");
+                if language == crate::Language::Python {
+                    assert!(module.declined.is_empty(), "{:?}", module.declined);
+                }
+            });
+        }
+    }
 }

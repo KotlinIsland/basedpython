@@ -28,8 +28,14 @@
 use std::path::Path;
 use std::process::Command;
 
-use by_build::{Options, Toolchain, build_source};
+use by_build::{Options, Toolchain, build_lowered, build_source};
+use by_ir::ModuleName;
 use by_transforms::Config;
+use ruff_db::files::system_path_to_file;
+use ruff_db::parsed::parsed_module;
+use ruff_db::system::{DbWithWritableSystem, SystemPathBuf};
+use ty_project::{ProjectMetadata, TestDb};
+use ty_python_semantic::{Db as _, LoweringModel};
 
 mod common;
 
@@ -1718,6 +1724,128 @@ fn agree_built(
         );
     }
     Some(compiled_dir)
+}
+
+/// the two builds of a project of several `.by` modules, each module analysed and transpiled
+/// knowing the others
+struct AgreeingProject {
+    tag: String,
+    python: String,
+    compiled: Scratch,
+    interpreted: Scratch,
+}
+
+impl AgreeingProject {
+    /// build `modules`, each a name and its source, with exactly the definitions `left` names
+    /// left to the interpreted build. `None` where there is no toolchain to build with, or it is for a python older than
+    /// `type` statements
+    fn new(tag: &str, modules: &[(&str, &str)], left: &[&str]) -> Option<Self> {
+        let (python, toolchain) = environment()?;
+        if !supports(&toolchain, (3, 12)) {
+            return None;
+        }
+        let built = Self {
+            tag: tag.to_string(),
+            python,
+            compiled: Scratch::new(format!("by_diff_{tag}_c")),
+            interpreted: Scratch::new(format!("by_diff_{tag}_i")),
+        };
+        let options = Options {
+            recheck_licences: recheck_licences(),
+            ..Options::default()
+        };
+        let config = Config {
+            min_version: by_build::analysis_version(&options, Some(&toolchain)),
+            ..Config::default()
+        };
+        let database = || {
+            let mut db = TestDb::new(ProjectMetadata::new(
+                ruff_python_ast::name::Name::new_static(""),
+                SystemPathBuf::from("/"),
+            ));
+            db.init_program_with_python_version(config.min_version)
+                .expect("the program is set up");
+            for (name, source) in modules {
+                db.write_file(format!("/{name}.by"), source)
+                    .expect("the module is written");
+            }
+            db
+        };
+        let db = database();
+        let mut declined = Vec::new();
+        std::fs::create_dir_all(&*built.interpreted).expect("the directory is created");
+        for (name, source) in modules {
+            let file =
+                system_path_to_file(&db, format!("/{name}.by")).expect("the module is there");
+            let rebuild = || Some(Box::new(database()) as Box<dyn ty_python_semantic::Db>);
+            let transpiled = by_transforms::transpile_typed(&db, file, &config, Some(&rebuild))
+                .expect("the module transpiles");
+            std::fs::write(built.interpreted.join(format!("{name}.py")), transpiled)
+                .expect("the interpreted module is written");
+
+            let program_file = db.program_file(file);
+            let parsed = parsed_module(&db, program_file.python_file(&db)).load(&db);
+            let model = LoweringModel::new(&db, program_file);
+            let lowered = by_irbuild::build_module(
+                &db,
+                &model.program_environment(),
+                &model,
+                parsed.suite(),
+                ModuleName::new(*name),
+                options.lowering(),
+            );
+            match build_lowered(lowered, source, &toolchain, &built.compiled, &options) {
+                Ok(module) => declined.extend(
+                    module
+                        .declined
+                        .into_iter()
+                        .map(|definition| (definition.name, definition.reason)),
+                ),
+                Err(error) => {
+                    assert!(
+                        missing_toolchain(&error),
+                        "{tag}: `{name}` failed to build: {error:#}"
+                    );
+                    eprintln!("skipping {tag}: no working C toolchain ({error})");
+                    return None;
+                }
+            }
+        }
+        let names: Vec<&str> = declined.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names, left,
+            "{tag} left other definitions to the interpreted build than it expects: {declined:?}"
+        );
+        Some(built)
+    }
+
+    /// run `body` against both builds, and assert that they print the same and that it is
+    /// `expected`. `native` says whether the build it runs against is the compiled one, and
+    /// `tried(f, *args)` is what `f` answers or the error it raises
+    fn agree(&self, body: &str, expected: &str) {
+        let answer = |native: &str, dir: &Path| {
+            let body = format!(
+                "\
+import sys
+native = {native}
+def tried(f, *args):
+    try:
+        return f(*args)
+    except Exception as error:
+        return f'{{type(error).__name__}}: {{error}}'
+{body}"
+            );
+            run(&self.python, dir, &body)
+        };
+        let compiled = answer("True", &self.compiled);
+        let interpreted = answer("False", &self.interpreted);
+        let tag = &self.tag;
+        assert_eq!(
+            compiled, interpreted,
+            "{tag}: compiled printed\n{compiled}\ninterpreted printed\n{interpreted}\nof\n{body}"
+        );
+        assert_eq!(compiled, expected, "{tag}: of\n{body}");
+    }
 }
 
 /// the interpreted fallback is analysed at the version of the interpreter it is built for.
@@ -49838,5 +49966,1175 @@ class Plain:
              print([type(vars(c)['__class_getitem__']).__name__ for c in (m.Box, m.Second, m.Pack)])\n",
         ),
         "['classmethod_descriptor', 'classmethod_descriptor', 'classmethod_descriptor']"
+    );
+}
+
+#[test]
+fn a_subscript_of_a_generic_class_in_a_compiled_function_specializes_it() {
+    // the checker reads the slice of a specialization as type arguments, so the `int` in
+    // `Box[int]` has the type an `int` has. what python evaluates there is the class, and a
+    // name laid out by its checked type was unboxed as a number and refused:
+    // `TypeError: type soundness violation: expected int, got type`
+    let Some(compiled) = agree_leaving(
+        "specialize",
+        "\
+import collections
+import collections.abc
+import typing
+from collections import deque
+
+class Box[T]:
+    def __init__(self, x: T):
+        self.x = x
+
+class Pair[A, B]:
+    pass
+
+class Pack[*Ts]:
+    pass
+
+class Own[T]:
+    def __class_getitem__(cls, key) -> str:
+        return 'own ' + repr(key)
+
+class Meta(type):
+    def __getitem__(cls, key) -> str:
+        return 'meta ' + repr(key)
+
+class HasMeta[T](metaclass=Meta):
+    pass
+
+def bare() -> object:
+    return Box[int]
+
+def several() -> object:
+    return (Pair[int, str], Pack[int, str], Pack[()], Pack[int], Pack[*tuple[int, str]])
+
+def nested() -> object:
+    return Box[Box[dict[str, Box[list[int]]]]]
+
+def unions() -> object:
+    return (Box[int | None], Box[str | list[int]], Box[None])
+
+def own() -> object:
+    return (Own[int], Own[Box[int]], HasMeta[int])
+
+def builtins() -> object:
+    return (list[int], dict[str, int], set[int](), frozenset[str], type[int],
+            tuple[int, ...], tuple[int, str], tuple[()])
+
+def outside() -> object:
+    return (collections.deque[int]([1]), deque[str], collections.OrderedDict[str, int],
+            Box[collections.abc.Sized], Box[collections.OrderedDict[str, int]])
+
+def forms() -> object:
+    return (typing.Optional[int], typing.Union[int, str], typing.Callable[[int], str],
+            typing.Callable[..., str], typing.List[int], typing.Literal['a', 1, None, -1],
+            typing.Annotated[int, len('abc'), {'k': int}])
+
+def called() -> int:
+    return Box[int](1).x
+
+def stored() -> int:
+    let made = Box[int]
+    return made(3).x
+
+def passed() -> str:
+    return repr(Box[int]) + str(list[str])
+
+def instances() -> object:
+    return (isinstance(Box[int](1), Box), isinstance(list[int](), list))
+
+def default(x: object = Box[int], *, y: object = list[int]) -> object:
+    return (x, y)
+
+def lines() -> object:
+    return dict[
+        str,
+        Box[
+            int  # the number
+        ],
+    ]
+
+def closure() -> object:
+    let seen = Box
+    def inner() -> object:
+        return list[Box[int]]
+    let quick = lambda: dict[str, int]
+    return (inner(), quick(), seen[int])
+
+def generated() -> object:
+    def g():
+        yield Box[int]
+        yield list[str]
+    return (list(g()), [Box[int] for _ in range(2)], f'{Box[int]} {Box[str]=}')
+
+class Holder:
+    attr: object = Box[int]
+    def method(self) -> object:
+        return Box[int]
+    @classmethod
+    def made(cls) -> object:
+        return list[int]
+
+TOP = Box[int]
+def top() -> object:
+    return TOP
+",
+        &[
+            "m.bare()",
+            "m.several()",
+            "m.nested()",
+            "m.unions()",
+            "m.own()",
+            "m.builtins()",
+            "m.outside()",
+            "m.forms()",
+            "m.called()",
+            "m.stored()",
+            "m.passed()",
+            "m.instances()",
+            "m.default()",
+            "m.lines()",
+            "m.closure()",
+            "m.generated()",
+            "(m.Holder().method(), m.Holder.made(), m.Holder.attr)",
+            "m.top()",
+            "m.Box[int].__origin__ is m.Box and m.bare().__origin__ is m.Box",
+            "m.Box[int](1).__orig_class__",
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_specialize as m\n\
+             print(type(m.Box.__init__).__name__, type(m.Holder.method).__name__)\n",
+        ),
+        "wrapper_descriptor method_descriptor"
+    );
+}
+
+#[test]
+fn a_subscript_of_a_generic_class_in_compiled_python_specializes_it() {
+    // the same of an ordinary python module, whose source is what runs: a type written as a
+    // string stays one, and a legacy generic class is python's own
+    agree_built(
+        "specializepy",
+        "\
+import typing
+from typing import Annotated, Generic, Literal, Optional, ParamSpec, Protocol, TypeVar, Union
+
+T = TypeVar('T')
+U = TypeVar('U')
+P = ParamSpec('P')
+
+class Legacy(Generic[T]):
+    def __init__(self, x: T) -> None:
+        self.x = x
+
+class Two(Generic[T, U]):
+    pass
+
+class Spec(Generic[P]):
+    pass
+
+class Proto(Protocol[T]):
+    def f(self) -> T: ...
+
+def legacy() -> object:
+    return (Legacy[int], Two[int, str], Spec[[int, str]], Spec[...], Proto[int])
+
+def called() -> int:
+    return Legacy[int](1).x
+
+def quoted() -> object:
+    return (Legacy['Later'], list['Later'], typing.get_args(Legacy['Later']))
+
+def variables() -> object:
+    return (Legacy[T], Legacy[T][int], Two[T, list[U]][int, str])
+
+def chosen(kind: type) -> object:
+    return list[kind]
+
+def optional() -> object:
+    return (Optional[int], Union[int, str, None], Optional[list[int]], list[int] | None)
+
+def annotated() -> object:
+    return Annotated[Legacy[int], len('abc'), [int]]
+
+def literal() -> object:
+    return Literal['a', 1, None, -1, True]
+
+def refused() -> object:
+    try:
+        return isinstance(1, list[int])
+    except TypeError as error:
+        return str(error)
+
+def default(x: object = dict[str, int]) -> object:
+    return x
+
+async def coroutine() -> object:
+    return list[int]
+
+class Later:
+    pass
+",
+        &[
+            "m.legacy()",
+            "m.called()",
+            "m.quoted()",
+            "m.variables()",
+            "m.chosen(bytes)",
+            "m.optional()",
+            "m.annotated()",
+            "m.literal()",
+            "m.refused()",
+            "m.default()",
+            "__import__('asyncio').run(m.coroutine())",
+        ],
+        Left::Exactly(&["Legacy", "Two", "Spec", "Proto"]),
+        by_irbuild::Language::Python,
+        Config::default(),
+    );
+}
+
+#[test]
+fn a_typing_construct_in_a_compiled_function_is_handed_the_types_it_names() {
+    // the arguments a typing construct reads as types are the same: `cast(list[int], xs)`
+    // hands `cast` the alias, and `NewType('N', int)` the class
+    agree_python(
+        "typingconstructs",
+        "\
+import typing
+from typing import NamedTuple, NewType, TypeAlias, TypedDict, TypeVar, assert_type, cast
+
+def casts(x: object) -> object:
+    return (cast(int, x), cast('int', x), cast(list[int], x), cast(int | None, x),
+            typing.cast(typing.Callable[[int], str], x))
+
+def asserted() -> object:
+    return assert_type([1], list[int])
+
+def new_type() -> object:
+    made = NewType('made', int)
+    return (made(3), made.__supertype__)
+
+def type_var() -> object:
+    return repr(TypeVar('V', int, list[str]))
+
+def named() -> object:
+    made = NamedTuple('made', [('a', int), ('b', list[str])])
+    return made(1, ['b'])
+
+def typed() -> object:
+    made = TypedDict('made', {'a': int, 'b': list[str]})
+    return (made.__name__, sorted(made.__required_keys__))
+
+def alias() -> object:
+    Local: TypeAlias = dict[str, int]
+    Plain: TypeAlias = int
+    return (Local, Plain)
+",
+        &[
+            "m.casts(3)",
+            "m.asserted()",
+            "m.new_type()",
+            "m.type_var()",
+            "m.named()",
+            "m.typed()",
+            "m.alias()",
+        ],
+    );
+}
+
+#[test]
+fn a_type_argument_the_transpiler_rewrites_is_left_to_python() {
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 12))) {
+        return;
+    }
+    // what runs for a `.by` type argument is the python the transpiler writes, and one it
+    // writes as other than the source's own text is not the text's value: `Box[1]` is
+    // `Box[Literal[1]]`
+    agree_leaving(
+        "rewritten",
+        "\
+class Box[T]:
+    pass
+
+class Pair[A, B]:
+    pass
+
+class Reified[T]:
+    def who(self) -> str:
+        return repr(T)
+
+def plain() -> object:
+    return Box[list[int]]
+
+def literal() -> object:
+    return Box[1]
+
+def tupled() -> object:
+    return Box[(int, str)]
+
+def optional() -> object:
+    return Box[int?]
+
+def arrow() -> object:
+    return Box[(int) -> str]
+
+def later() -> object:
+    return Box[Later]
+
+def keyword() -> object:
+    return Pair[B=int, A=str]
+
+def refuses() -> object:
+    return map[int]
+
+def floats() -> object:
+    return list[float]
+
+def debugged() -> str:
+    return f'{Box[(int, str)]=}'
+
+def reified() -> str:
+    return Reified[int]().who() + Reified[list[int]]().who()
+
+def broken() -> object:
+    return dict[
+        str,
+        (int, str),
+    ]
+
+class Later:
+    pass
+",
+        &[
+            "m.plain()",
+            "m.literal()",
+            "m.tupled()",
+            "m.optional()",
+            "m.arrow()",
+            "m.later()",
+            "m.keyword()",
+            "m.refuses()",
+            "m.floats()",
+            "m.debugged()",
+            "m.reified()",
+            "m.broken()",
+        ],
+        &[
+            "Reified", "literal", "tupled", "optional", "arrow", "keyword", "refuses", "floats",
+            "debugged", "reified", "broken",
+        ],
+    );
+}
+
+#[test]
+fn a_specialized_function_is_the_function_where_it_keeps_no_type_arguments() {
+    agree(
+        "specializefn",
+        "\
+def first[T](xs: list[T]) -> T:
+    return xs[0]
+
+class Finder:
+    def find[T](self, xs: list[T]) -> T:
+        return xs[-1]
+
+def called() -> int:
+    return first[int]([1, 2])
+
+def held() -> str:
+    let taken = first[str]
+    return taken(['a', 'b'])
+
+def method() -> int:
+    return Finder().find[int]([1, 2])
+",
+        &["m.called()", "m.held()", "m.method()"],
+    );
+}
+
+#[test]
+fn a_type_test_in_a_compiled_function_is_the_test_python_makes() {
+    // `x is T` asks whether `x` has the type `T`, which is `isinstance` for a class, an identity
+    // for `None` or an enum member, the class and the value for a literal, and any of them for a
+    // union. any other test is left to python
+    let compiled = agree_leaving(
+        "typetests",
+        "\
+import enum
+
+class Box[T]:
+    def __init__(self, x: T):
+        self.x = x
+
+class Sub(Box):
+    pass
+
+class Color(enum.Enum):
+    RED = 1
+    GREEN = 2
+
+def names(x: object) -> list[str]:
+    let out: list[str] = []
+    if x is int:
+        out.append('int')
+    if x is Box:
+        out.append('Box')
+    if x is not str:
+        out.append('not str')
+    if x is None:
+        out.append('None')
+    if x is not None and x is enum.Enum:
+        out.append('enum')
+    return out
+
+def red(c: Color) -> bool:
+    return c is Color.RED
+
+def answered(x: object) -> tuple[bool, bool]:
+    return (x is bool, x is not bool)
+
+def settled(x: int, log: list[str]) -> tuple[bool, bool, bool]:
+    def told() -> int:
+        log.append('asked')
+        return 1
+    if x is not None:
+        log.append('there')
+    return (x is int, x is str, told() is not None)
+
+def identical(x: object, y: object) -> bool:
+    return x === y
+
+def either(x: object) -> tuple[bool, bool, bool]:
+    return (x is int | str, x is Box | None, x is not (int | 'a' | True))
+
+def literals(x: object) -> list[object]:
+    return [x is True, x is False, x is 1, x is -1, x is 'a', x is b'a', x is not True, x is not 'a']
+
+def narrowed(x: object) -> object:
+    if x is 'a':
+        return x.upper()
+    if x is 1 or x is 2:
+        return x + 1
+    while x is True:
+        return [y for y in (x, 1, True) if y is True]
+    return None
+
+def unboxed(x: int, y: bool, z: str) -> tuple[bool, bool, bool]:
+    return (x is 1, y is True, z is 'a')
+
+class Flag:
+    var on: object
+
+    def __init__(self, on: object):
+        self.on = on
+
+    def told(self) -> int:
+        if self.on is True:
+            return 1
+        return 2 if self.on is not 'off' else 3
+
+def callable_test(x: object) -> bool:
+    return x is type[Box]
+
+def ints(x: object) -> bool:
+    return x is list[int]
+",
+        &[
+            "[m.names(x) for x in (1, True, 'a', None, m.Box(1), m.Sub(1), m.Color.RED, int, m.Box)]",
+            "(m.red(m.Color.RED), m.red(m.Color.GREEN))",
+            "[m.answered(x) for x in (1, True, bool)]",
+            "(lambda log: (m.settled(1, log), log))([])",
+            "(m.identical(m.Box, m.Box), m.identical(m.Box(1), m.Box))",
+            "[m.either(x) for x in (1, 'a', None, True, m.Box(1), 'b', False)]",
+            "[m.literals(x) for x in (True, False, 1, -1, 1.0, 'a', b'a', None, (lambda c: c('a'))(type('S', (str,), {})), (lambda c: c(1))(type('I', (int,), {})), (lambda c: c())(type('E', (), {'__eq__': lambda self, other: True})))]",
+            "[m.narrowed(x) for x in ('a', 1, 2, True, None, 'b')]",
+            "[m.unboxed(*x) for x in ((1, True, 'a'), (2, False, 'b'))]",
+            "m.unboxed(True, True, 'a')",
+            "[m.Flag(x).told() for x in (True, 1, 'off', 'on')]",
+            "[m.callable_test(x) for x in (m.Box, m.Sub, int, 1)]",
+            "[m.ints(x) for x in ([1], 1)]",
+        ],
+        &["ints"],
+    );
+    let (Some(compiled), Some((python, _))) = (compiled, environment()) else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_typetests as m\nprint(type(m.Flag.told).__name__)\n",
+        ),
+        "method_descriptor"
+    );
+}
+
+#[test]
+fn a_type_test_of_an_alias_is_the_test_of_what_it_names() {
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 12))) {
+        return;
+    }
+    agree(
+        "typetestalias",
+        "\
+class Box:
+    pass
+
+class Sub(Box):
+    pass
+
+type Boxed = Box
+type Maybe = Box | None
+type One = 1
+type Word = 'a' | 'b'
+Implicit = Box
+
+def aliased(x: object) -> list[bool]:
+    return [x is Boxed, x is Maybe, x is One, x is Word, x is Implicit, x is not Word]
+
+class Held:
+    var kind: object
+
+    def __init__(self, kind: object):
+        self.kind = kind
+
+    def told(self) -> str:
+        return 'box' if self.kind is Boxed else 'other'
+",
+        &[
+            "[m.aliased(x) for x in (1, True, None, m.Box(), m.Sub(), m.Box, 'a', 'c')]",
+            "[m.Held(x).told() for x in (m.Box(), m.Sub(), m.Box, None)]",
+        ],
+    );
+}
+
+const IMPORTED_SHAPES: &str = "\
+import held
+
+class Circle:
+    class Edge:
+        pass
+
+class Square:
+    pass
+
+type Round = Circle | Circle.Edge
+type One = Square
+type Held = held.Thing
+type Word = 'a' | 'b'
+type Any = Round | One | Held | Word | None
+";
+
+const IMPORTED_HELD: &str = "\
+class Thing:
+    pass
+";
+
+const IMPORTED_TESTS: &str = "\
+from shapes import Round, One, Held, Word, Any as Anything
+
+def round(x: object) -> bool:
+    return x is Round
+
+def one(x: object) -> bool:
+    return x is One
+
+def held_(x: object) -> bool:
+    return x is not Held
+
+def word(x: object) -> bool:
+    return x is Word
+
+def anything(x: object) -> bool:
+    return x is Anything
+
+def narrowed(x: object) -> str:
+    if x is One:
+        return 'one'
+    elif x is Round | 1:
+        return 'round'
+    return 'none'
+
+def nested(xs: list[object]) -> list[bool]:
+    f = lambda y: y is Round
+    return [f(x) or x is Held for x in xs]
+
+def shadowed(shapes: object, held: object) -> tuple[bool, bool]:
+    return (shapes is One, held is Held)
+
+class Told:
+    var kind: object
+
+    def __init__(self, kind: object):
+        self.kind = kind
+
+    def told(self) -> bool:
+        return self.kind is One
+";
+
+const ASKED: &str = "\
+import shapes, held, m
+assert m.__file__.endswith(('.so', '.pyd')) == native, m.__file__
+names = ('round', 'one', 'held_', 'word', 'anything', 'narrowed')
+answering = {type(vars(m)[name]).__name__ for name in names} | {type(m.Told.told).__name__}
+assert ('method_descriptor' in answering) == native, answering
+values = [shapes.Circle(), shapes.Circle.Edge(), shapes.Square(), held.Thing(), 'a', 1, None]
+def asked():
+    return [[int(tried(f, x) is True) if f is not m.narrowed else f(x) for x in values]
+            for f in (getattr(m, name) for name in names)]
+";
+
+const ANSWERED: &str = "\
+[[1, 1, 0, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0, 0], [1, 1, 1, 0, 1, 1, 1], [0, 0, 0, 0, 1, 0, 0], \
+[1, 1, 1, 1, 1, 0, 1], ['round', 'round', 'one', 'none', 'none', 'round', 'none']]";
+
+#[test]
+fn a_type_test_of_an_imported_alias_is_the_test_of_what_it_names() {
+    // what a test reads the class an imported alias names off is the module the class is in,
+    // which the module the test is in need not import. it is imported once, as the module the
+    // test is in is, and what happens to `sys.modules` from there on is nothing to the test
+    let Some(project) = AgreeingProject::new(
+        "typetestimported",
+        &[
+            ("held", IMPORTED_HELD),
+            ("shapes", IMPORTED_SHAPES),
+            ("m", IMPORTED_TESTS),
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        &format!(
+            "{ASKED}\
+print(asked())
+print(m.nested(values), m.shadowed(shapes.Square(), held.Thing()))
+print([m.Told(x).told() for x in values])
+"
+        ),
+        &format!(
+            "{ANSWERED}
+[True, True, False, True, False, False, False] (True, True)
+[False, False, True, False, False, False, False]"
+        ),
+    );
+    for replaced in [
+        "None",
+        "type(sys)('shapes')",
+        "type('S', (), {'Square': int, 'Circle': str})",
+    ] {
+        // once before the first test of any of them, and once after the first
+        for first in ["", "asked()\n"] {
+            project.agree(
+                &format!(
+                    "{ASKED}{first}\
+sys.modules['shapes'] = {replaced}
+sys.modules['held'] = {replaced}
+print(asked())
+del sys.modules['shapes'], sys.modules['held']
+print(asked())
+"
+                ),
+                &format!("{ANSWERED}\n{ANSWERED}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_type_test_of_an_imported_alias_reads_the_class_off_its_module_each_time() {
+    let Some(project) = AgreeingProject::new(
+        "typetestimportedread",
+        &[
+            ("held", IMPORTED_HELD),
+            ("shapes", IMPORTED_SHAPES),
+            ("m", IMPORTED_TESTS),
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        &format!(
+            "{ASKED}\
+asked()
+shapes.Square, was = int, shapes.Square
+print(m.one(1), m.one(was()), m.Told(1).told())
+del shapes.Square
+print(tried(m.one, 1), m.round(shapes.Circle()))
+shapes.Circle = held.Thing
+print(tried(m.round, 1), m.round(held.Thing()))
+shapes.One = shapes.Round = shapes.Held = None
+shapes.Square = held.Thing = str
+print(m.one('a'), m.held_('a'), m.held_(1))
+"
+        ),
+        "\
+True False True
+AttributeError: module 'shapes' has no attribute 'Square' True
+AttributeError: type object 'Thing' has no attribute 'Edge' True
+True False True",
+    );
+}
+
+#[test]
+fn a_type_test_of_an_alias_read_off_the_modules_own_import_reads_that_import() {
+    // a module that imports the one the class is in under its own name, and binds that name to
+    // nothing else, has the test read the name it binds itself
+    let Some(project) = AgreeingProject::new(
+        "typetestownimport",
+        &[
+            ("held", IMPORTED_HELD),
+            ("shapes", IMPORTED_SHAPES),
+            (
+                "m",
+                "\
+\"\"\"what it is\"\"\"
+from __future__ import annotations
+import shapes
+
+def one(x: object) -> bool:
+    return x is shapes.One
+
+def local(x: object) -> bool:
+    import shapes
+    return x is shapes.One
+
+def beside(x: object) -> bool:
+    return x is shapes.Held
+",
+            ),
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import shapes, held, m
+print(m.__doc__, [f(x) for f in (m.one, m.local, m.beside) for x in (shapes.Square(), held.Thing())])
+m.shapes = type('S', (), {'Square': int})
+print(m.one(1), m.local(1), m.local(shapes.Square()), m.beside(held.Thing()))
+del m.shapes
+print(tried(m.one, 1), m.local(shapes.Square()))
+sys.modules['shapes'] = type('S', (), {'Square': str})
+print(m.local('a'), m.local(shapes.Square()))
+",
+        "\
+what it is [True, False, True, False, False, True]
+True False True True
+NameError: name 'shapes' is not defined True
+True False",
+    );
+}
+
+#[test]
+fn a_type_test_of_an_imported_alias_in_a_module_the_transpiler_rewrites_first() {
+    // an `enum class` is rewritten before the types in the module are read, so the transpile the
+    // compiler asks reads this module on its own and has nothing to say of the alias
+    let Some(project) = AgreeingProject::new(
+        "typetestimportedenum",
+        &[
+            ("held", IMPORTED_HELD),
+            ("shapes", IMPORTED_SHAPES),
+            (
+                "m",
+                "\
+import shapes
+from shapes import One, Held
+
+enum class Colour:
+    case RED
+    case BLUE
+
+shapes2 = held2 = 1
+
+def one(x: object) -> tuple[bool, bool]:
+    return (x is One, x is shapes.Held)
+",
+            ),
+        ],
+        &["Colour"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import shapes, held, m
+print(m.one(shapes.Square()), m.one(held.Thing()), m.shapes2, m.held2)
+sys.modules['shapes'] = sys.modules['held'] = None
+print(m.one(shapes.Square()), m.one(held.Thing()))
+",
+        "\
+(True, False) (False, True) 1 1
+(True, False) (False, True)",
+    );
+}
+
+#[test]
+fn a_type_test_imports_the_module_its_class_is_in_when_python_does() {
+    // `held` is imported by nothing but the test, so it runs at the first one that reads it
+    let modules = [
+        (
+            "held",
+            "print('held runs')\n\nclass Thing:\n    pass\n\ntype Held = Thing\n",
+        ),
+        (
+            "m",
+            "\
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from held import Held
+
+print('m runs')
+
+def held(x: object) -> bool:
+    return x is Held
+
+def either(x: object) -> bool:
+    return x is 1 or x is Held
+",
+        ),
+    ];
+    let Some(project) = AgreeingProject::new("typetestlazy", &modules, &[]) else {
+        return;
+    };
+    project.agree(
+        "\
+import m
+print('imported', 'held' in sys.modules, m.either(1))
+print(m.either(2), m.held(2))
+import held
+print(m.held(held.Thing()), m.either(held.Thing()))
+",
+        "\
+m runs
+imported True True
+held runs
+False False
+True True",
+    );
+    // a module that is not there raises where it is first looked for, which is the import of
+    // the module the test is in
+    for build in [&project.compiled, &project.interpreted] {
+        for entry in std::fs::read_dir(build).expect("the build is there") {
+            let path = entry.expect("the build is read").path();
+            let name = path.file_name().and_then(|name| name.to_str());
+            if name.is_some_and(|name| name.starts_with("held.")) {
+                std::fs::remove_file(&path).expect("the module is removed");
+            }
+        }
+    }
+    project.agree(
+        "\
+print(tried(__import__, 'm'), 'm' in sys.modules, 'held' in sys.modules)
+",
+        "ModuleNotFoundError: No module named 'held' False False",
+    );
+}
+
+#[test]
+fn a_type_test_raises_what_importing_the_module_its_class_is_in_raises() {
+    let Some(project) = AgreeingProject::new(
+        "typetestfailing",
+        &[
+            (
+                "held",
+                "\
+import sys
+
+print('held runs', hasattr(sys, 'ready'))
+
+if not hasattr(sys, 'ready'):
+    raise RuntimeError('not yet')
+
+class Thing:
+    pass
+
+type Held = Thing
+",
+            ),
+            (
+                "m",
+                "\
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from held import Held
+
+def held(x: object) -> bool:
+    return x is Held
+",
+            ),
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import m
+print(tried(m.held, 1))
+print(tried(m.held, 1))
+sys.ready = True
+print(tried(m.held, 1))
+",
+        "\
+held runs False
+RuntimeError: not yet
+AttributeError: module 'held' has no attribute 'Thing'
+AttributeError: module 'held' has no attribute 'Thing'",
+    );
+}
+
+#[test]
+fn a_type_test_in_each_of_two_modules_that_import_each_other() {
+    let modules = [
+        (
+            "a",
+            "\
+import b
+
+class A:
+    pass
+
+type B_ = b.B
+
+def test(x: object) -> tuple[bool, bool]:
+    return (x is B_, x is b.A_)
+",
+        ),
+        (
+            "b",
+            "\
+import a
+
+class B:
+    pass
+
+type A_ = a.A
+
+def test(x: object) -> tuple[bool, bool]:
+    return (x is A_, x is a.B_)
+",
+        ),
+    ];
+    let Some(project) = AgreeingProject::new("typetestcycle", &modules, &[]) else {
+        return;
+    };
+    for imports in [
+        "import a, b",
+        "import b, a",
+        "import a; b = a.b",
+        "import b; a = b.a",
+    ] {
+        project.agree(
+            &format!(
+                "\
+{imports}
+print(a.test(b.B()), a.test(a.A()), b.test(a.A()), b.test(b.B()))
+sys.modules['a'] = sys.modules['b'] = None
+print(a.test(b.B()), a.test(a.A()), b.test(a.A()), b.test(b.B()))
+"
+            ),
+            "\
+(True, False) (False, True) (True, False) (False, True)
+(True, False) (False, True) (True, False) (False, True)",
+        );
+    }
+}
+
+#[test]
+fn a_type_test_the_checker_reports_as_erased_is_the_constant_python_makes_of_it() {
+    // nothing at runtime says what an alias of an enum member of another module names, which the
+    // checker reports, and the test is `False`
+    let Some(project) = AgreeingProject::new(
+        "typetesterased",
+        &[
+            (
+                "shapes",
+                "enum class Colour:\n    case RED\n    case BLUE\n\ntype Red = Colour.RED\n",
+            ),
+            (
+                "m",
+                "\
+from shapes import Red
+
+def red(x: object) -> tuple[bool, bool]:
+    return (x is Red, x is not Red)
+
+def told(log: list[int]) -> bool:
+    def value() -> object:
+        log.append(1)
+        return 1
+    return value() is Red
+",
+            ),
+        ],
+        &["Colour"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import shapes, m
+log = []
+print(m.red(shapes.Colour.RED), m.red(1), m.told(log), log)
+",
+        "(False, True) (False, True) False [1]",
+    );
+}
+
+#[test]
+fn a_literal_in_a_type_expression_is_the_value_python_makes_of_it() {
+    // a string, `None`, `...` or a number where a type is read evaluates to itself, whatever
+    // the checker takes it for, and so does an expression that is no type at all
+    agree_built(
+        "typeliterals",
+        "\
+import typing
+from typing import (
+    Annotated, Any, Callable, Generic, Literal, NamedTuple, NewType, Optional, TypeAlias,
+    TypedDict, TypeVar, Union, cast,
+)
+
+U = TypeVar('U')
+
+class Later:
+    def new_types(self, x: object) -> object:
+        return [getattr(t, '__supertype__') for t in (
+            NewType('A', 'int'), NewType('B', None), NewType('C', ...), NewType('D', 1),
+            NewType('E', -1), NewType('F', 1.5), NewType('G', b'x'), NewType('H', True),
+            NewType('I', f'in{\"t\"}'))]
+
+def type_vars() -> object:
+    return (getattr(TypeVar('A', bound='Later'), '__bound__'),
+            getattr(TypeVar('B', 'int', None), '__constraints__'),
+            getattr(TypeVar('C', bound=None), '__bound__'))
+
+def casts(x: Any) -> object:
+    return (cast('int', 1), cast(None, None), cast('list[int]', [1]), cast(-1, -1), cast(..., x))
+
+def named() -> object:
+    made = NamedTuple('made', [('a', 'int'), ('b', None), ('c', 'made')])
+    return (made(1, None, 2), list(made._fields))
+
+def typed() -> object:
+    return (sorted(TypedDict('made', {'a': None, 'b': 'int'}).__required_keys__))
+
+def subscripts() -> object:
+    return (list['Later'], list[None], dict['a', 1], tuple[int, ...], Literal[-1, 'a', None, True, b'x'],
+            Annotated['Later', 1.5, None], Callable[..., None], Callable[['Later'], 'int'],
+            Optional['Later'], Union[None, 'Later'], list[1.5], list[-1], list[True], list[...])
+
+def aliases() -> object:
+    a: TypeAlias = 'int'
+    b: TypeAlias = None
+    c: TypeAlias = 1
+    d: TypeAlias = ...
+    return (a, b, c, d)
+
+def refused() -> object:
+    try:
+        return Union[1.5, int]
+    except TypeError as error:
+        return str(error)
+
+def made_of(x: object) -> type:
+    return list if x else dict
+
+def no_types(x: Any) -> object:
+    return (cast(type(x), x), list[made_of(x)], dict[str, int if x else str], list[not x],
+            getattr(NewType('N', made_of(x)), '__supertype__'),
+            getattr(TypeVar('T', bound=made_of(x)), '__bound__'),
+            [Annotated[made_of(y), y] for y in (0, 1)])
+
+class Keyed(Generic[U]):
+    def __class_getitem__(cls, item: Any) -> Any:
+        return item
+
+def keyed(n: int, names: list[str]) -> object:
+    return (Keyed[n + 1], Keyed[1:n], Keyed[names[0]], Keyed[-n], Keyed[n, n * 2], Keyed[...])
+",
+        &[
+            "m.Later().new_types(1)",
+            "m.type_vars()",
+            "m.casts(None)",
+            "m.named()",
+            "m.typed()",
+            "m.subscripts()",
+            "m.aliases()",
+            "m.refused()",
+            "m.no_types(1)",
+            "m.no_types('')",
+            "m.keyed(3, ['a'])",
+        ],
+        Left::Exactly(&["Keyed"]),
+        by_irbuild::Language::Python,
+        Config::default(),
+    );
+}
+
+#[test]
+fn a_literal_the_transpiler_leaves_in_a_type_expression_is_lowered() {
+    // in a `.by` file `1` is `Literal[1]` and a string is `Literal['a']`, so the ones left as
+    // they are written are `None`, `...` and the arguments of `Literal`
+    agree_leaving(
+        "typeliteralsby",
+        "\
+from typing import Annotated, Any, Callable, Literal, NamedTuple, NewType, TypeAlias, TypedDict, cast
+
+class Box[T]:
+    def kept(self) -> object:
+        return (Box[None], Literal[-1, 'a', None, True, b'x'], tuple[int, ...], Callable[..., None])
+
+def casts(x: Any) -> object:
+    return cast(None, x)
+
+def alias() -> object:
+    X: TypeAlias = None
+    return X
+
+def made() -> object:
+    let named = NamedTuple('named', [('a', int), ('b', None)])
+    return named(1, None)
+
+def typed() -> object:
+    return sorted(TypedDict('typed', {'a': None, 'b': int}).__required_keys__)
+
+def annotated() -> object:
+    return Annotated[None, 'a', 1, -1.5]
+
+def one() -> object:
+    return Box[1]
+
+def word() -> object:
+    return getattr(NewType('N', 'a'), '__supertype__')
+",
+        &[
+            "m.Box().kept()",
+            "m.casts(None)",
+            "m.alias()",
+            "m.made()",
+            "m.typed()",
+            "m.annotated()",
+            "m.one()",
+            "m.word()",
+        ],
+        &["one", "word"],
     );
 }

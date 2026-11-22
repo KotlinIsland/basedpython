@@ -257,6 +257,43 @@ pub enum LicenceKind {
     MatchPosition { index: i64, count: i64 },
 }
 
+/// the class an [`Op::IsExactly`] asks about
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExactClass {
+    Int,
+    Str,
+    Bytes,
+}
+
+impl ExactClass {
+    /// the test python's own headers make of it
+    pub const fn c_check(self) -> &'static str {
+        match self {
+            Self::Int => "PyLong_CheckExact",
+            Self::Str => "PyUnicode_CheckExact",
+            Self::Bytes => "PyBytes_CheckExact",
+        }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Int => "int",
+            Self::Str => "str",
+            Self::Bytes => "bytes",
+        }
+    }
+
+    /// the class builtins holds under `name`
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "int" => Self::Int,
+            "str" => Self::Str,
+            "bytes" => Self::Bytes,
+            _ => return None,
+        })
+    }
+}
+
 /// which error class a [`Op::RaiseStandard`] raises
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StandardError {
@@ -696,6 +733,12 @@ pub enum Op {
     },
     /// whether `src` has the shape a mapping pattern matches
     IsMapping { dest: RegisterId, src: Value },
+    /// `type(src) is class`, for a class python builds itself
+    IsExactly {
+        dest: RegisterId,
+        src: Value,
+        class: ExactClass,
+    },
     /// whether `src` is laid out as `class` is, which a read at one of its offsets needs
     ///
     /// the type itself answers, never `__class__`: an object may claim a class it was not
@@ -1541,6 +1584,7 @@ impl Op {
             | Self::AsyncContext { .. }
             | Self::AsyncIter { .. }
             | Self::IsMapping { .. }
+            | Self::IsExactly { .. }
             | Self::IsSequence { .. }
             | Self::Contains { .. }
             | Self::Identity { .. }
@@ -1667,6 +1711,7 @@ impl Op {
             | Self::MatchKey { dest, .. }
             | Self::MatchRest { dest, .. }
             | Self::IsMapping { dest, .. }
+            | Self::IsExactly { dest, .. }
             | Self::HoldsLayout { dest, .. }
             | Self::MatchAttr { dest, .. }
             | Self::MethodStands { dest, .. }
@@ -1799,6 +1844,7 @@ impl Op {
             | Self::MatchKey { dest, .. }
             | Self::MatchRest { dest, .. }
             | Self::IsMapping { dest, .. }
+            | Self::IsExactly { dest, .. }
             | Self::HoldsLayout { dest, .. }
             | Self::MatchAttr { dest, .. }
             | Self::MethodStands { dest, .. }
@@ -1940,6 +1986,7 @@ impl Op {
             | Self::DictShadows { src, .. }
             | Self::IsMissing { src, .. }
             | Self::IsMapping { src, .. }
+            | Self::IsExactly { src, .. }
             | Self::HoldsLayout { src, .. }
             | Self::AsyncIter { src, .. }
             | Self::AsyncContext {
@@ -2190,6 +2237,7 @@ impl Op {
             | Self::DictShadows { src, .. }
             | Self::IsMissing { src, .. }
             | Self::IsMapping { src, .. }
+            | Self::IsExactly { src, .. }
             | Self::HoldsLayout { src, .. }
             | Self::AsyncIter { src, .. }
             | Self::AsyncContext {

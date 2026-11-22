@@ -886,6 +886,10 @@ impl Verifier<'_> {
                 self.expect(block, src, &RType::OBJECT, "a mapping-shape test");
                 self.expect_dest(block, *dest, &RType::BIT, "a mapping-shape test");
             }
+            Op::IsExactly { dest, src, .. } => {
+                self.expect(block, src, &RType::OBJECT, "an exact class test");
+                self.expect_dest(block, *dest, &RType::BIT, "an exact class test");
+            }
             Op::HoldsLayout { dest, src, .. } => {
                 self.expect(block, src, &RType::OBJECT, "a layout test");
                 self.expect_dest(block, *dest, &RType::BIT, "a layout test");
@@ -2837,6 +2841,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            twin_imports: Vec::new(),
             fallback_code: None,
             shims: None,
             verify_install: true,
@@ -2876,6 +2881,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            twin_imports: Vec::new(),
             fallback_code: None,
             shims: None,
             verify_install: true,
@@ -3175,6 +3181,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            twin_imports: Vec::new(),
             fallback_code: None,
             shims: None,
             verify_install: true,

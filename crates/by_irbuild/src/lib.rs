@@ -11,6 +11,7 @@
 pub mod annotations;
 mod closures;
 mod comprehension_scopes;
+mod evaluated_types;
 mod generators;
 pub mod mapper;
 mod module_private;
@@ -121,6 +122,7 @@ impl Language {
     }
 }
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -131,10 +133,11 @@ use by_ir::function::{
     KeywordValue, ModuleIr, ModuleName, SlotAlias, qualify,
 };
 use by_ir::ops::{
-    BinOp, BlockId, CmpOp, Concatenation, Conversion, LicenceKind, Mutation, Op, RegisterId,
-    SoundTarget, StandardError, Terminator, UnaryOp, Value,
+    BinOp, BlockId, CmpOp, Concatenation, Conversion, ExactClass, LicenceKind, Mutation, Op,
+    RegisterId, SoundTarget, StandardError, Terminator, UnaryOp, Value,
 };
 use by_ir::rtype::{Primitive, RType};
+use evaluated_types::{Arm, TestTarget, TypeTest};
 use mapper::{Decline, Layouts, Lowered, map_fixed_tuple, map_type, map_type_with};
 use ruff_python_ast::str::normalize_newlines;
 use ruff_python_ast::{
@@ -147,7 +150,9 @@ use ty_python_semantic::ProgramEnvironment;
 use ty_python_semantic::RuntimeSpelling;
 use ty_python_semantic::types::soundness::{CheckKind, CheckTarget};
 use ty_python_semantic::types::soundness_sites::SiteCheck;
-use ty_python_semantic::types::{KnownClass, SpecialFormType, Type, TypeDefinition, TypeQualifier};
+use ty_python_semantic::types::{
+    KnownClass, NameResolution, SpecialFormType, Type, TypeDefinition, TypeQualifier,
+};
 use ty_python_semantic::{HasType, LoweringModel, SemanticModel};
 
 /// lower every module-level function ty can represent natively
@@ -181,6 +186,13 @@ pub fn build_module(
     let private = module_private::ModulePrivate::of(
         model,
         source.as_str(),
+        model.program_file().python_version(db),
+    );
+    let types = evaluated_types::EvaluatedTypes::of(
+        model,
+        language,
+        source.as_str(),
+        suite,
         model.program_file().python_version(db),
     );
 
@@ -655,6 +667,7 @@ pub fn build_module(
         language,
         soundness: &soundness,
         private: &private,
+        types: &types,
         written: &written,
         recheck_licences,
         bind_functions_early,
@@ -865,6 +878,7 @@ pub fn build_module(
         &disturbed_definitions(suite),
         &carries_a_written_decorator,
     );
+    module.twin_imports = types.twin_imports();
     module
 }
 
@@ -1852,6 +1866,8 @@ fn lower_resume(
         language: unit.language,
         soundness: unit.soundness,
         private: unit.private,
+        types: unit.types,
+        type_arguments: HashSet::new(),
         recheck_licences: unit.recheck_licences,
         bind_functions_early: unit.bind_functions_early,
         environment,
@@ -4431,6 +4447,52 @@ pub fn with_bound_records(source: &str, module: &ModuleIr) -> Result<String, Str
         out.insert_str(start, "__build_class__(");
     }
     Ok(out)
+}
+
+/// the `.by` text of `module`, with the imports its twin makes for what compiled frames read
+///
+/// the interpreted build's transpile writes them ahead of the module's body, so they stand
+/// before every statement but the docstring and the `__future__` imports, which have to come
+/// first. the transpile that writes the twin makes of them what it makes of any import, so
+/// when each runs, and what an import error is raised from, is as it is there
+pub fn with_twin_imports<'s>(source: &'s str, module: &ModuleIr) -> Cow<'s, str> {
+    if module.twin_imports.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let parsed =
+        ruff_python_parser::parse_unchecked_source(source, Language::BasedPython.source_type());
+    let leading = parsed
+        .suite()
+        .iter()
+        .enumerate()
+        .take_while(|(index, statement)| match statement {
+            Stmt::Expr(node) => *index == 0 && node.value.is_string_literal_expr(),
+            Stmt::ImportFrom(node) => {
+                node.level == 0 && node.module.as_deref() == Some("__future__")
+            }
+            _ => false,
+        })
+        .count();
+    // the helpers those imports are lowered to stand after the line the docstring and the
+    // `__future__` imports end on, so the imports do too
+    let (leading, body) = parsed.suite().split_at(leading);
+    let mut before = leading.last().map(Ranged::end);
+    let begins_a_line = body.iter().find(|statement| {
+        let gap = before.map(|end| &source[TextRange::new(end, statement.start())]);
+        before = Some(statement.end());
+        gap.is_none_or(|gap| gap.contains(['\n', '\r']))
+    });
+    let Some(first) = begins_a_line else {
+        return Cow::Borrowed(source);
+    };
+    let at = first.start().to_usize();
+    let mut out = source[..at].to_string();
+    for import in &module.twin_imports {
+        out.push_str(&import.statement());
+        out.push('\n');
+    }
+    out.push_str(&source[at..]);
+    Cow::Owned(out)
 }
 
 /// the attributes each emitted class publishes as a `property`
@@ -8328,6 +8390,8 @@ fn lower_function_with_receiver(
         language: unit.language,
         soundness: unit.soundness,
         private: unit.private,
+        types: unit.types,
+        type_arguments: HashSet::new(),
         recheck_licences: unit.recheck_licences,
         bind_functions_early: unit.bind_functions_early,
         unwound: Vec::new(),
@@ -8521,6 +8585,8 @@ struct Unit<'a> {
     soundness: &'a by_transforms::SoundnessSites,
     /// the module's `private` symbols, and the name the module binds each under
     private: &'a module_private::ModulePrivate<'a>,
+    /// the module's type expressions, and what each is evaluated as
+    types: &'a evaluated_types::EvaluatedTypes<'a>,
     /// the names the module spells, and how each parameter list in it that repeats `_` is
     /// lowered, which is what every parameter is published under
     written: &'a by_transforms::WrittenNames<'a>,
@@ -10538,6 +10604,10 @@ struct Lowering<'a, 'db> {
     soundness: &'a by_transforms::SoundnessSites,
     /// the module's `private` symbols, and the name the module binds each under
     private: &'a module_private::ModulePrivate<'a>,
+    /// the module's type expressions, and what each is evaluated as
+    types: &'a evaluated_types::EvaluatedTypes<'a>,
+    /// the arguments the checker reads as type expressions, of the calls lowered so far
+    type_arguments: HashSet<TextRange>,
     /// whether each licensed direct call re-asks the lookup it skips — see
     /// [`LowerOptions::recheck_licences`]
     recheck_licences: bool,
@@ -11190,6 +11260,10 @@ impl Lowering<'_, '_> {
                 let Some(value) = &node.value else {
                     return Ok(());
                 };
+                // the value of `X: TypeAlias = T` is the type `X` names
+                if self.model.is_type_alias_annotation(&node.annotation) {
+                    self.type_arguments.insert(value.range());
+                }
                 let (value, ty) = self.expression(value)?;
                 self.assign_to(&node.target, value, &ty)
             }
@@ -16121,6 +16195,168 @@ impl Lowering<'_, '_> {
     }
 
     fn expression_here(&mut self, expr: &Expr) -> Lowered<(Value, RType)> {
+        if self.type_arguments.contains(&expr.range()) || self.types.is_type_form(expr) {
+            self.types.refuse_rewritten(expr)?;
+            let value = self.type_expression(expr)?;
+            return Ok((value, RType::OBJECT));
+        }
+        self.value_expression(expr)
+    }
+
+    /// a type expression the frame evaluates, as the object python makes of it
+    ///
+    /// the checker's type for each node in one is the type it denotes, so a lowering that asks
+    /// for a node's type is never reached from here — see [`evaluated_types`]
+    fn type_expression(&mut self, expr: &Expr) -> Lowered<Value> {
+        let enclosing = self.locate(expr.range());
+        let lowered = self.type_expression_here(expr);
+        self.builder.relocate(enclosing);
+        lowered
+    }
+
+    fn type_expression_here(&mut self, expr: &Expr) -> Lowered<Value> {
+        match expr {
+            Expr::Name(node) => {
+                // the parameter is bound by the scope the parameter list makes, which no
+                // compiled frame has
+                if self.model.name_resolution(node) == Some(NameResolution::TypeParameter) {
+                    return Err(Decline::new(format!(
+                        "`{}` is a type parameter, which a compiled frame has no binding for",
+                        node.id
+                    )));
+                }
+                let enclosing = self.unnarrowed.replace(expr.range());
+                let lowered = self.value_of_type_expression(expr);
+                self.unnarrowed = enclosing;
+                lowered
+            }
+            Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::EllipsisLiteral(_) => self.value_of_type_expression(expr),
+            // `Literal[-1]`
+            Expr::UnaryOp(node)
+                if node.op == AstUnaryOp::USub && node.operand.is_number_literal_expr() =>
+            {
+                self.value_of_type_expression(expr)
+            }
+            Expr::Attribute(node) => {
+                self.refuse_extension_member(node)?;
+                let receiver = self.type_expression(&node.value)?;
+                let dest = self.builder.temp(RType::OBJECT);
+                self.builder.push(Op::GetAttr {
+                    dest,
+                    receiver,
+                    name: self.attribute_name(&node.attr),
+                });
+                Ok(Value::Register(dest))
+            }
+            Expr::Subscript(node) => {
+                let container = self.type_expression(&node.value)?;
+                self.specialization(container, node)
+            }
+            Expr::BinOp(node) if node.op == Operator::BitOr => {
+                let lhs = self.type_expression(&node.left)?;
+                let rhs = self.type_expression(&node.right)?;
+                let dest = self.builder.temp(RType::OBJECT);
+                self.builder.push(Op::ObjectBinary {
+                    dest,
+                    op: BinOp::BitOr,
+                    lhs,
+                    rhs,
+                    mutation: Mutation::Fresh,
+                });
+                Ok(Value::Register(dest))
+            }
+            Expr::Tuple(node) => {
+                let (value, ty) =
+                    self.display_of(&node.elts, Display::Tuple, Self::type_expression)?;
+                Ok(self.widen_to_object(value, &ty))
+            }
+            Expr::List(node) => {
+                let (value, ty) =
+                    self.display_of(&node.elts, Display::List, Self::type_expression)?;
+                Ok(self.widen_to_object(value, &ty))
+            }
+            // no type expression in a python module, and so read by the checker as the value it is
+            Expr::Call(_)
+            | Expr::Lambda(_)
+            | Expr::If(_)
+            | Expr::BoolOp(_)
+            | Expr::Compare(_)
+            | Expr::FString(_)
+            | Expr::Dict(_)
+            | Expr::Set(_)
+            | Expr::ListComp(_)
+            | Expr::SetComp(_)
+            | Expr::DictComp(_)
+            | Expr::Generator(_)
+            | Expr::Named(_)
+            | Expr::Slice(_)
+                if self.language == Language::Python =>
+            {
+                self.value_of_type_expression(expr)
+            }
+            Expr::BinOp(node)
+                if self.language == Language::Python && node.op != Operator::BitAnd =>
+            {
+                self.value_of_type_expression(expr)
+            }
+            Expr::UnaryOp(ast::ExprUnaryOp {
+                op: AstUnaryOp::Not | AstUnaryOp::USub | AstUnaryOp::UAdd,
+                ..
+            }) if self.language == Language::Python => self.value_of_type_expression(expr),
+            other => Err(Decline::new(format!(
+                "`{}` in a type expression is not lowered yet",
+                expression_kind(other)
+            ))),
+        }
+    }
+
+    /// `expr`, a name or a literal written in a type expression, as the object it evaluates to
+    ///
+    /// the value lowering is reached past [`Self::expression`], which asks whether `expr` is a
+    /// type expression and would answer this one by coming back here
+    fn value_of_type_expression(&mut self, expr: &Expr) -> Lowered<Value> {
+        let (value, ty) = self.value_expression(expr)?;
+        Ok(self.widen_to_object(value, &ty))
+    }
+
+    /// `expr`, evaluated as a value, as an object
+    fn written_value(&mut self, expr: &Expr) -> Lowered<Value> {
+        let (value, ty) = self.expression(expr)?;
+        Ok(self.widen_to_object(value, &ty))
+    }
+
+    /// `container` subscripted by the type arguments `node` writes
+    fn specialization(&mut self, container: Value, node: &ast::ExprSubscript) -> Lowered<Value> {
+        let index = match node.slice.as_ref() {
+            // only the first argument of `Annotated` is a type, and the rest are whatever
+            // values the program annotates it with
+            Expr::Tuple(arguments)
+                if self.types.annotates(&node.value)
+                    && let [annotated, metadata @ ..] = arguments.elts.as_slice() =>
+            {
+                let mut items = vec![self.type_expression(annotated)?];
+                items.extend(self.boxed_elements(metadata)?);
+                let dest = self.builder.temp(Display::Tuple.rtype());
+                self.builder.push(Display::Tuple.build(dest, items));
+                Value::Register(dest)
+            }
+            arguments => self.type_expression(arguments)?,
+        };
+        let dest = self.builder.temp(RType::OBJECT);
+        self.builder.push(Op::GetItem {
+            dest,
+            container,
+            index,
+        });
+        Ok(Value::Register(dest))
+    }
+
+    fn value_expression(&mut self, expr: &Expr) -> Lowered<(Value, RType)> {
         match expr {
             Expr::NumberLiteral(node) => match &node.value {
                 ast::Number::Int(value) => {
@@ -16223,7 +16459,12 @@ impl Lowering<'_, '_> {
             Expr::UnaryOp(node) => self.unary(node),
             Expr::BinOp(node) => self.binary(node),
             Expr::Compare(node) => self.compare(node),
-            Expr::Call(node) => self.call(node),
+            Expr::Call(node) => {
+                let types = self.types.arguments(node);
+                self.type_arguments
+                    .extend(types.into_iter().map(Ranged::range));
+                self.call(node)
+            }
             Expr::BoolOp(node) => self.bool_op(node),
             Expr::Attribute(node) => self.attribute(node),
             Expr::List(node) => self.display(&node.elts, Display::List),
@@ -16243,6 +16484,15 @@ impl Lowering<'_, '_> {
             }
             Expr::Tuple(node) => self.display(&node.elts, Display::Tuple),
             Expr::Dict(node) => self.dict_display(&node.items),
+            // a function that keeps no type arguments is the same function specialized, and the
+            // transpiler writes it alone
+            Expr::Subscript(node) if self.types.erases(&node.value) => self.expression(&node.value),
+            Expr::Subscript(node) if self.types.specializes(&node.value) => {
+                self.types.refuse_rewritten(expr)?;
+                let container = self.written_value(&node.value)?;
+                let specialized = self.specialization(container, node)?;
+                Ok((specialized, RType::OBJECT))
+            }
             Expr::Subscript(node) => {
                 let (container, container_ty) = self.expression(&node.value)?;
                 // an unboxed array is indexed directly: no boxed index, no protocol,
@@ -16659,9 +16909,211 @@ impl Lowering<'_, '_> {
         let Some((left, op, right)) = node.as_single() else {
             return Err(Decline::new("a comparison with no operator"));
         };
+        if let Some(answer) = self.type_test(node)? {
+            return Ok((answer, RType::BIT));
+        }
         let left_value = self.expression(left)?;
         let right_value = self.expression(right)?;
         self.compare_value_of(*op, left_value, right_value, Some(left), Some(right))
+    }
+
+    /// `x is T`, where the language reads it as a type test — `None` where it is an ordinary
+    /// comparison
+    fn type_test(&mut self, node: &ast::ExprCompare) -> Lowered<Option<Value>> {
+        let Some(test) = self.types.type_test(node)? else {
+            return Ok(None);
+        };
+        let Some((left, op, right)) = node.as_single() else {
+            return Err(Decline::new("a chained type test is not lowered"));
+        };
+        let negated = matches!(op, AstCmpOp::IsNot);
+        // the python evaluates the value for its effects alone where the types settle the test
+        if !(matches!(test, TypeTest::Settled(_))
+            && (left.is_name_expr() || left.is_literal_expr()))
+        {
+            let value = self.written_value(left)?;
+            return self.tested(&test, &value, right, negated).map(Some);
+        }
+        self.tested(&test, &Value::None, right, negated).map(Some)
+    }
+
+    /// whether `value` passes `test`, whose target `right` writes
+    fn tested(
+        &mut self,
+        test: &TypeTest,
+        value: &Value,
+        right: &Expr,
+        negated: bool,
+    ) -> Lowered<Value> {
+        let held = match test {
+            TypeTest::Settled(holds) => {
+                return Ok(self.truthy(Value::Bool(*holds != negated), &RType::BOOL));
+            }
+            TypeTest::None => {
+                let none = self.widen_to_object(Value::None, &RType::NONE);
+                return Ok(self.identity(value.clone(), none, negated));
+            }
+            TypeTest::Bool(literal) => {
+                let literal = self.widen_to_object(Value::Bool(*literal), &RType::BOOL);
+                return Ok(self.identity(value.clone(), literal, negated));
+            }
+            TypeTest::Identity(target) => {
+                let target = self.test_target(target, right)?;
+                return Ok(self.identity(value.clone(), target, negated));
+            }
+            TypeTest::Instance(target) => {
+                let class = self.test_target(target, right)?;
+                let dest = self.builder.temp(RType::BIT);
+                self.builder.push(Op::IsInstance {
+                    dest,
+                    src: value.clone(),
+                    class,
+                });
+                dest
+            }
+            TypeTest::Equal(class, literal) => self.equals_one_of(value, *class, &[literal])?,
+            TypeTest::Any(arms) => {
+                let held = self.builder.temp(RType::BIT);
+                let join = self.builder.new_block();
+                self.builder.assign(held, Value::Bit(false));
+                for arm in Arm::gathered(arms) {
+                    let passed = match arm {
+                        Arm::Alone(test) => self.tested(test, value, right, false)?,
+                        Arm::Equal(class, literals) => {
+                            Value::Register(self.equals_one_of(value, class, &literals)?)
+                        }
+                    };
+                    self.builder.assign(held, passed);
+                    let next = self.builder.new_block();
+                    self.builder.terminate(Terminator::Branch {
+                        cond: Value::Register(held),
+                        then_block: join,
+                        else_block: next,
+                    });
+                    self.builder.switch_to(next);
+                }
+                self.builder.terminate(Terminator::Goto(join));
+                self.builder.switch_to(join);
+                held
+            }
+        };
+        if !negated {
+            return Ok(Value::Register(held));
+        }
+        let dest = self.builder.temp(RType::BIT);
+        self.builder.push(Op::Unary {
+            dest,
+            op: UnaryOp::Not,
+            operand: Value::Register(held),
+        });
+        Ok(Value::Register(dest))
+    }
+
+    /// the object a type test compares against, which is where the test reads it
+    fn test_target(&mut self, target: &TestTarget, right: &Expr) -> Lowered<Value> {
+        let path = match target {
+            TestTarget::Written => return self.type_expression(right),
+            TestTarget::Named(path) => path,
+        };
+        let Some((root, attributes)) = path.split_first() else {
+            return Err(Decline::new("a type test names what it tests against"));
+        };
+        // the test reads the name as python reads it where the test stands
+        let mut named = match self.place(root) {
+            Some(Place::Global { .. }) | None => {
+                let dest = self.builder.temp(RType::OBJECT);
+                self.builder.push(Op::LoadGlobal {
+                    dest,
+                    name: self.private.bound_as(root).to_string(),
+                });
+                Value::Register(dest)
+            }
+            Some(place) => {
+                let (value, ty) = self.read_place(&place)?;
+                self.widen_to_object(value, &ty)
+            }
+        };
+        for attribute in attributes {
+            let dest = self.builder.temp(RType::OBJECT);
+            self.builder.push(Op::GetAttr {
+                dest,
+                receiver: named,
+                name: attribute.clone(),
+            });
+            named = Value::Register(dest);
+        }
+        Ok(named)
+    }
+
+    /// `type(value) is class`, and `value` equals one of `literals`
+    fn equals_one_of(
+        &mut self,
+        value: &Value,
+        class: ExactClass,
+        literals: &[&Expr],
+    ) -> Lowered<RegisterId> {
+        let held = self.builder.temp(RType::BIT);
+        let compared = self.builder.new_block();
+        let join = self.builder.new_block();
+        self.builder.push(Op::IsExactly {
+            dest: held,
+            src: value.clone(),
+            class,
+        });
+        self.builder.terminate(Terminator::Branch {
+            cond: Value::Register(held),
+            then_block: compared,
+            else_block: join,
+        });
+        self.builder.switch_to(compared);
+        for (at, literal) in literals.iter().enumerate() {
+            let (literal, ty) = match literal {
+                Expr::StringLiteral(node) => {
+                    (Value::Str(node.value.to_str().to_string()), RType::STR)
+                }
+                Expr::BytesLiteral(node) => {
+                    (Value::Bytes(node.value.bytes().collect()), RType::OBJECT)
+                }
+                number => {
+                    let number = literal_int(number)
+                        .ok_or_else(|| Decline::new("an integer literal is too large to inline"))?;
+                    (Value::Int(number), RType::INT)
+                }
+            };
+            let rhs = self.widen_to_object(literal, &ty);
+            let equal = self.builder.temp(RType::BIT);
+            self.builder.push(Op::ObjectCompare {
+                dest: equal,
+                op: CmpOp::Eq,
+                lhs: value.clone(),
+                rhs,
+            });
+            self.builder.assign(held, Value::Register(equal));
+            if at + 1 < literals.len() {
+                let next = self.builder.new_block();
+                self.builder.terminate(Terminator::Branch {
+                    cond: Value::Register(held),
+                    then_block: join,
+                    else_block: next,
+                });
+                self.builder.switch_to(next);
+            }
+        }
+        self.builder.terminate(Terminator::Goto(join));
+        self.builder.switch_to(join);
+        Ok(held)
+    }
+
+    /// whether two objects are the one object
+    fn identity(&mut self, lhs: Value, rhs: Value, negated: bool) -> Value {
+        let dest = self.builder.temp(RType::BIT);
+        self.builder.push(Op::Identity {
+            dest,
+            lhs,
+            rhs,
+            negated,
+        });
+        Value::Register(dest)
     }
 
     /// a condition: the truth of a value, which for a comparison is asked of the
@@ -16672,6 +17124,9 @@ impl Lowering<'_, '_> {
                 return self.chained_condition(node);
             }
             if let Some((left, op, right)) = node.as_single() {
+                if let Some(answer) = self.type_test(node)? {
+                    return Ok(answer);
+                }
                 let left_value = self.expression(left)?;
                 let right_value = self.expression(right)?;
                 return self.emit_compare_of(*op, left_value, right_value, Some(left), Some(right));
@@ -16775,14 +17230,7 @@ impl Lowering<'_, '_> {
             let negated = matches!(op, AstCmpOp::IsNot);
             let lhs = self.widen_to_object(lhs, &lhs_ty);
             let rhs = self.widen_to_object(rhs, &rhs_ty);
-            let dest = self.builder.temp(RType::BIT);
-            self.builder.push(Op::Identity {
-                dest,
-                lhs,
-                rhs,
-                negated,
-            });
-            return Ok(Value::Register(dest));
+            return Ok(self.identity(lhs, rhs, negated));
         }
         // the class's own comparison, where the pair licenses reaching it directly. a
         // body answering anything but a `bool` is left to the protocol: the value this
@@ -18077,8 +18525,21 @@ impl Lowering<'_, '_> {
     /// each star *extends* it — which is the method the container already has, so
     /// nothing here needs an op of its own
     fn display(&mut self, elements: &[Expr], kind: Display) -> Lowered<(Value, RType)> {
+        self.display_of(elements, kind, Self::written_value)
+    }
+
+    /// [`Self::display`], with each element lowered by `element`
+    fn display_of(
+        &mut self,
+        elements: &[Expr],
+        kind: Display,
+        element: fn(&mut Self, &Expr) -> Lowered<Value>,
+    ) -> Lowered<(Value, RType)> {
         if !elements.iter().any(Expr::is_starred_expr) {
-            let items = self.boxed_elements(elements)?;
+            let items = elements
+                .iter()
+                .map(|expr| element(self, expr))
+                .collect::<Lowered<Vec<Value>>>()?;
             let dest = self.builder.temp(kind.rtype());
             self.builder.push(kind.build(dest, items));
             return Ok((Value::Register(dest), kind.rtype()));
@@ -18093,13 +18554,12 @@ impl Lowering<'_, '_> {
         let accumulator = self.builder.temp(building.rtype());
         let mut run: Vec<&Expr> = Vec::new();
         let mut started = false;
-        for element in elements {
-            match element {
+        for written in elements {
+            match written {
                 Expr::Starred(starred) => {
-                    self.flush_run(accumulator, &run, building, &mut started)?;
+                    self.flush_run(accumulator, &run, building, &mut started, element)?;
                     run.clear();
-                    let (value, ty) = self.expression(&starred.value)?;
-                    let source = self.widen_to_object(value, &ty);
+                    let source = element(self, &starred.value)?;
                     if started {
                         self.extend(accumulator, source, building);
                     } else {
@@ -18113,7 +18573,7 @@ impl Lowering<'_, '_> {
                 other => run.push(other),
             }
         }
-        self.flush_run(accumulator, &run, building, &mut started)?;
+        self.flush_run(accumulator, &run, building, &mut started, element)?;
 
         if matches!(kind, Display::Tuple) {
             let dest = self.builder.temp(RType::OBJECT);
@@ -18133,14 +18593,12 @@ impl Lowering<'_, '_> {
         run: &[&Expr],
         kind: Display,
         started: &mut bool,
+        element: fn(&mut Self, &Expr) -> Lowered<Value>,
     ) -> Lowered<()> {
         if !*started {
             let items = run
                 .iter()
-                .map(|element| {
-                    let (value, ty) = self.expression(element)?;
-                    Ok(self.widen_to_object(value, &ty))
-                })
+                .map(|written| element(self, written))
                 .collect::<Lowered<Vec<Value>>>()?;
             self.builder.push(kind.build(accumulator, items));
             *started = true;
@@ -18151,10 +18609,7 @@ impl Lowering<'_, '_> {
         }
         let items = run
             .iter()
-            .map(|element| {
-                let (value, ty) = self.expression(element)?;
-                Ok(self.widen_to_object(value, &ty))
-            })
+            .map(|written| element(self, written))
             .collect::<Lowered<Vec<Value>>>()?;
         let piece = self.builder.temp(kind.rtype());
         self.builder.push(kind.build(piece, items));
@@ -18530,6 +18985,7 @@ impl Lowering<'_, '_> {
 
     /// `a < b < c` — each operand evaluated once, and short-circuiting
     fn chained_condition(&mut self, node: &ast::ExprCompare) -> Lowered<Value> {
+        self.types.type_test(node)?;
         let result = self.builder.temp(RType::BIT);
         let join = self.builder.new_block();
 
@@ -18559,6 +19015,7 @@ impl Lowering<'_, '_> {
     /// `a < b < c` as a value: `a < b and b < c`, with `b` evaluated once — so the answer
     /// is the first link's answer that is false, or the last link's
     fn chained_compare(&mut self, node: &ast::ExprCompare) -> Lowered<(Value, RType)> {
+        self.types.type_test(node)?;
         let result_ty = self.representation_of(&Expr::Compare(node.clone()))?;
         let result = self.builder.temp(result_ty.clone());
         let join = self.builder.new_block();
@@ -19931,10 +20388,10 @@ enum Comprehension<'a> {
 /// would buy nothing
 /// an integer written as a literal, negative ones included
 ///
-/// `None` for anything computed, too large to inline, or not an integer. two
-/// lowerings turn on one: a `range` step, which settles the comparison direction
-/// at compile time, and a `stacklevel`, which settles whether a warning's context
-/// is this frame's or a caller's
+/// `None` for anything computed, too large to inline, or not an integer. a `range` step
+/// turns on one, which settles the comparison direction at compile time, as do a
+/// `stacklevel`, which settles whether a warning's context is this frame's or a caller's,
+/// and a type test of a literal
 fn literal_int(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::NumberLiteral(literal) => match &literal.value {

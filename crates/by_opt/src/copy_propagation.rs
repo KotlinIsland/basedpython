@@ -268,6 +268,7 @@ fn retarget(op: &mut Op, new_dest: RegisterId) {
         | Op::MatchKey { dest, .. }
         | Op::MatchRest { dest, .. }
         | Op::IsMapping { dest, .. }
+        | Op::IsExactly { dest, .. }
         | Op::HoldsLayout { dest, .. }
         | Op::AsyncIter { dest, .. }
         | Op::AsyncContext { dest, .. }
@@ -400,6 +401,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            twin_imports: Vec::new(),
             fallback_code: None,
             shims: None,
             verify_install: true,

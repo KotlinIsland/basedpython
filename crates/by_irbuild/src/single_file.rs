@@ -45,6 +45,25 @@ pub(crate) fn with_source_in<T>(
     with_source_at(source, language, PythonVersion::latest_ty(), f)
 }
 
+/// as [`with_source`], with a module named `beside` that is `other` for it to import
+#[cfg(test)]
+pub(crate) fn with_source_beside<T>(
+    beside: &str,
+    other: &str,
+    source: &str,
+    f: impl FnOnce(
+        &dyn ty_python_semantic::Db,
+        &ProgramEnvironment<'_>,
+        &LoweringModel<'_>,
+        &[Stmt],
+    ) -> T,
+) -> T {
+    let (mut db, file) = make_db(source, Language::BasedPython, PythonVersion::latest_ty());
+    db.write_file(format!("/{beside}.by"), other)
+        .expect("write failed");
+    with_file(&db, file, f)
+}
+
 /// as [`with_source_in`], with the module analysed at `python_version`
 fn with_source_at<T>(
     source: &str,
@@ -58,11 +77,24 @@ fn with_source_at<T>(
     ) -> T,
 ) -> T {
     let (db, file) = make_db(source, language, python_version);
-    let program_file = ty_python_semantic::Db::program_file(&db, file);
-    let parsed = ruff_db::parsed::parsed_module(&db, program_file.python_file(&db)).load(&db);
-    let model = LoweringModel::new(&db, program_file);
+    with_file(&db, file, f)
+}
+
+fn with_file<T>(
+    db: &TestDb,
+    file: File,
+    f: impl FnOnce(
+        &dyn ty_python_semantic::Db,
+        &ProgramEnvironment<'_>,
+        &LoweringModel<'_>,
+        &[Stmt],
+    ) -> T,
+) -> T {
+    let program_file = ty_python_semantic::Db::program_file(db, file);
+    let parsed = ruff_db::parsed::parsed_module(db, program_file.python_file(db)).load(db);
+    let model = LoweringModel::new(db, program_file);
     let env = ProgramEnvironment::from_file(program_file);
-    f(&db, &env, &model, parsed.suite())
+    f(db, &env, &model, parsed.suite())
 }
 
 fn make_db(source: &str, language: Language, python_version: PythonVersion) -> (TestDb, File) {

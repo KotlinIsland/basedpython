@@ -263,8 +263,8 @@ fn op_can_fail(module: &ModuleIr, function: &by_ir::function::Function, op: &Op)
         Op::Identity { .. } | Op::IsSequence { .. } => false,
         // a lookup reaches `__getitem__`, and the rest-dict allocates
         Op::MatchKey { .. } | Op::MatchRest { .. } => true,
-        // a type flag, read straight off the type
-        Op::IsMapping { .. } => false,
+        // a type flag, read straight off the type, and the type itself
+        Op::IsMapping { .. } | Op::IsExactly { .. } => false,
         // a walk up the type's bases, which asks the object nothing
         Op::HoldsLayout { .. } => false,
         // an object with no `__aiter__` is a `TypeError`, and the call may raise
@@ -359,6 +359,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            twin_imports: Vec::new(),
             fallback_code: None,
             shims: None,
             verify_install: true,
