@@ -567,13 +567,13 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
             module.imported().describe(name),
         )
     };
-    let waived = Waived::of(db, root, false);
+    let reported = Reported::of(db, false);
     // a program started from the project root, as a module or as a script there
     let from_root = |started| PythonSearch::Mirror {
         head: Some(root),
         started,
     };
-    if let Some(module) = waived.first(&started_either_way(|started| {
+    if let Some(module) = reported.first_provided(&started_either_way(|started| {
         shadowed_modules(db, environment, Some(root), from_root(started), &tree)
     })) {
         return Err(refuse(module, None));
@@ -600,7 +600,7 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
         .flat_map(|file| imported_names(db, environment, *file))
         .map(|(name, _)| name)
         .collect();
-    if let Some(module) = waived.first(&started_either_way(|started| {
+    if let Some(module) = reported.first_imported(&started_either_way(|started| {
         shadowed_imports(
             db,
             environment,
@@ -639,7 +639,7 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
             head: Some(head),
             started: Started::Script,
         };
-        if let Some(module) = waived.first(&shadowed_imports(
+        if let Some(module) = reported.first_imported(&shadowed_imports(
             db,
             environment,
             Some(root),
@@ -715,9 +715,9 @@ fn unshippable_module_of(
     tree: &WheelTree<'_>,
 ) -> anyhow::Result<()> {
     let environment = db.project().program(db).resolver_environment(db);
-    let waived = Waived::of(db, root, true);
+    let reported = Reported::of(db, true);
     let shadowed = shadowed_modules(db, environment, Some(root), tree.search(), tree);
-    let mut found = waived.first(&shadowed);
+    let mut found = reported.first_provided(&shadowed);
     let imports;
     if found.is_none() {
         // each name the modules the wheel ships import
@@ -730,7 +730,7 @@ fn unshippable_module_of(
             .map(|(name, _)| name)
             .collect();
         imports = shadowed_imports(db, environment, Some(root), tree.search(), tree, imported);
-        found = waived.first(&imports);
+        found = reported.first_imported(&imports);
     }
     let Some(module) = found else {
         return Ok(());
@@ -745,34 +745,56 @@ fn unshippable_module_of(
     )
 }
 
-/// the names `by check` reports of the project `db` holds rooted at `root`, as
-/// `unshippable-first-party-module` where `wheel` and as `shadowed-first-party-module` otherwise,
-/// each report of which a suppression comment suppresses: the checker's verdict leaves such a name
-/// to the author, and the build refuses only what the checker reports
-struct Waived(BTreeSet<ModuleName>);
+/// what `by check` reports of the project `db` holds, as `unshippable-first-party-module` where
+/// `wheel` and as `shadowed-first-party-module` otherwise: each name it reports, with whether a
+/// suppression comment suppresses every report of it
+///
+/// the build refuses only what the checker reports, and the checker's verdict leaves a name each
+/// report of which is suppressed to the author
+struct Reported {
+    names: BTreeMap<ModuleName, bool>,
+    /// whether the checker asks the question at all: it asks what a wheel of the project installs
+    /// only where the project names the backend that packages it
+    asks: bool,
+}
 
-impl Waived {
-    fn of(db: &ProjectDatabase, root: &SystemPath, wheel: bool) -> Self {
+impl Reported {
+    fn of(db: &ProjectDatabase, wheel: bool) -> Self {
         let program = db.project().program(db);
-        // each name reported, with whether every report of it so far is suppressed
-        let mut reported: BTreeMap<ModuleName, bool> = BTreeMap::new();
-        for (_, file) in project_sources(db, &["by", "py"], root.as_std_path(), None) {
+        let mut names: BTreeMap<ModuleName, bool> = BTreeMap::new();
+        for file in &db.project().files(db) {
             let file = program.program_file(db, file);
             for (name, suppressed) in suppressed_reports(db, file, wheel) {
-                *reported.entry(name).or_insert(true) &= suppressed;
+                *names.entry(name).or_insert(true) &= suppressed;
             }
         }
-        Self(
-            reported
-                .into_iter()
-                .filter_map(|(name, suppressed)| suppressed.then_some(name))
-                .collect(),
-        )
+        Self {
+            names,
+            asks: !wheel || ty_python_core::Db::packaged_as_wheel(db),
+        }
     }
 
-    /// the first of `found` the checker does not leave to the author
-    fn first<'a>(&self, found: &'a [ShadowedModule]) -> Option<&'a ShadowedModule> {
-        found.iter().find(|module| !self.0.contains(module.name()))
+    /// the first of `provided`, names the project provides whether or not the program imports
+    /// them, that the checker reports
+    ///
+    /// one it has nowhere to report, as where every file either module is made of is one it does
+    /// not check, is one of a module that is no part of the project, such as a package an ignore
+    /// file hides, or of one the program does not import: one it imports is found at the import
+    fn first_provided<'a>(&self, provided: &'a [ShadowedModule]) -> Option<&'a ShadowedModule> {
+        if !self.asks {
+            return self.first_imported(provided);
+        }
+        provided
+            .iter()
+            .find(|module| self.names.get(module.name()) == Some(&false))
+    }
+
+    /// the first of `imported`, names the program imports, that the checker does not leave to the
+    /// author
+    fn first_imported<'a>(&self, imported: &'a [ShadowedModule]) -> Option<&'a ShadowedModule> {
+        imported
+            .iter()
+            .find(|module| self.names.get(module.name()) != Some(&true))
     }
 }
 

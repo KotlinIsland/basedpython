@@ -15764,6 +15764,126 @@ fn check_reads_the_python_beside_a_source_an_ignore_file_hides() {
     assert!(checked.status.success(), "{checked:?}");
 }
 
+/// `by build` and `by run` refuse a name the project provides exactly where `by check` reports it:
+/// nothing of a package an ignore file hides, whatever the build carries over beside it, nor of a
+/// module of an extra search path outside the project, is reported anywhere where the program
+/// imports none of it, and an import of either is reported and refused
+#[test]
+fn check_and_the_build_agree_on_a_module_no_file_of_the_project_is() {
+    let layouts: [(&str, &str, ProjectFiles<'_>, &str); 6] = [
+        (
+            "a hidden package beside data",
+            "",
+            &[
+                (".ignore", "gen/\n"),
+                ("src/gen/__init__.by", "G: int = 1\n"),
+                ("src/gen/data.json", "{}\n"),
+            ],
+            "gen",
+        ),
+        (
+            "a hidden package",
+            "",
+            &[
+                (".ignore", "gen/\n"),
+                ("src/gen/__init__.by", "G: int = 1\n"),
+            ],
+            "gen",
+        ),
+        (
+            "a hidden package beside hidden python",
+            "",
+            &[
+                (".ignore", "gen/\n"),
+                ("src/gen/__init__.by", "G: int = 1\n"),
+                ("src/gen/plain.py", "P = 1\n"),
+            ],
+            "gen",
+        ),
+        (
+            "a directory of nothing but a hidden module",
+            "",
+            &[
+                (".ignore", "mod.by\n"),
+                ("src/gen/mod.by", "G: int = 1\n"),
+                ("src/gen/data.json", "{}\n"),
+            ],
+            "gen.mod",
+        ),
+        (
+            "an ignore file of the package's own",
+            "",
+            &[
+                ("src/gen/.ignore", "*\n"),
+                ("src/gen/__init__.by", "G: int = 1\n"),
+                ("src/gen/mod.by", "G: int = 1\n"),
+            ],
+            "gen.mod",
+        ),
+        (
+            "an extra search path outside the project",
+            "[tool.ty.environment]\nextra-paths = [\"../extra\"]\n",
+            &[("../extra/gen.py", "G = 1\n")],
+            "gen",
+        ),
+    ];
+    for (index, (name, configuration, files, module)) in layouts.into_iter().enumerate() {
+        let scratch = Scratch::new(format_args!("by_cli_check_and_build_agree_{index}"));
+        let project = scratch.join("project");
+        write_project(&project, files);
+        let pyproject = format!("{PACKAGED}{configuration}");
+        write_project(
+            &project,
+            &[("pyproject.toml", &pyproject), ("src/app/__init__.by", "")],
+        );
+        for (program, accepted) in [
+            ("print(\"ran\")\n".to_owned(), true),
+            (format!("import {module}\n\nprint({module})\n"), false),
+        ] {
+            write_project(&project, &[("src/app/main.by", &program)]);
+            let by = |args: &[&str]| {
+                by_command()
+                    .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+                    .args(args)
+                    .current_dir(&project)
+                    .output()
+                    .expect("failed to spawn by")
+            };
+            let checked = by(&["check"]);
+            assert_eq!(
+                checked.status.success(),
+                accepted,
+                "{name}: check of {program}{checked:?}"
+            );
+            let wheel = scratch.join("wheel");
+            for args in [
+                &["build"][..],
+                &[
+                    "build",
+                    "--layout",
+                    "wheel",
+                    "--out",
+                    wheel.to_str().unwrap(),
+                ],
+            ] {
+                let built = by(args);
+                assert_eq!(
+                    built.status.success(),
+                    accepted,
+                    "{name}: {args:?} of {program}{built:?}"
+                );
+            }
+            let ran = by(&["run", "app.main"]);
+            assert_eq!(
+                String::from_utf8_lossy(&ran.stdout),
+                if accepted { "ran\n" } else { "" },
+                "{name}: run of {program}{ran:?}"
+            );
+            assert_eq!(ran.status.success(), accepted, "{name}: {ran:?}");
+        }
+    }
+}
+
 /// a wheel ships what its project declares of the root that declares it: a directory of a declared
 /// namespace package's name in another root, a packaging root or the project root, is shipped on
 /// its own account or not at all, by a wheel and an editable install alike, and an import of a
