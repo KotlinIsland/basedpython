@@ -45,6 +45,14 @@ $ by run nothere
 ImportError: No module named 'nothere'
 ```
 
+a run of tests finds the `.by` test modules of the project as it finds the `.py` ones, by
+the names it goes by for those: `by run pytest`, `by run unittest discover`, and
+`by run manage.py test`, whatever it is given. unittest's own discovery is what finds
+them, so a runner of the project's that calls it, as one that extends django's does,
+finds them too, and one that looks through the directories itself finds the `.py` ones
+alone. a module the build leaves out is found by neither, as it is no module of the
+program
+
 a path to a `.by` or `.py` file of the project, relative to where `by run` is
 run, runs that file as `python path/to/file.py` runs one: as `__main__`, in no
 package, with its own directory at the head of `sys.path`.

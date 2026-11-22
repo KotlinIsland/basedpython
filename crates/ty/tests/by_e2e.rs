@@ -7741,6 +7741,193 @@ fn run_django_tests_reports_a_runner_that_runs_pytest() {
     );
 }
 
+/// `manage.py test` finds the `.by` test modules of a program run in place where it finds a `.py`'s,
+/// by the same names: with no label, an app's, a package's or a directory's, `--pattern`, in
+/// parallel, and by a runner of the project's own. what the reporter says there is to run is what
+/// ran
+#[test]
+fn run_django_tests_discovers_basedpython_test_modules() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = django_test_project(dir.path()) else {
+        return;
+    };
+    let test = "from django.test import SimpleTestCase\n\n\nclass T(SimpleTestCase):\n    def test_a(self) -> None:\n        self.assertEqual(1, 1)\n";
+    for (path, text) in [
+        ("polls/tests/test_greet.by", test),
+        ("polls/tests/test_views.py", test),
+        ("polls/tests/check_greet.by", test),
+        ("shop/__init__.by", ""),
+        ("shop/tests.by", test),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let polls = &["polls.tests.test_greet.T", "polls.tests.test_views.T"][..];
+    let all = &[polls[0], polls[1], "shop.tests.T"][..];
+    for (args, expected) in [
+        (&[][..], all),
+        (&["polls"], polls),
+        (&["polls.tests"], polls),
+        (&["polls/tests"], polls),
+        (&["shop"], &all[2..]),
+        (&["--parallel", "2"], all),
+        (&["--testrunner", "site_runner.OwnRunner"], all),
+        (&["--pattern", "check_*.py"], &["polls.tests.check_greet.T"]),
+    ] {
+        let mut arguments = vec!["-v", "2"];
+        arguments.extend(args);
+        let output = run_django_tests(dir.path(), cache.path(), &python, "teamcity", &arguments);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stdout}{stderr}");
+        // `test_a (polls.tests.test_greet.T) ... ok`, with the test's name again from python 3.11 on
+        let mut ran: Vec<&str> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("test_a (")?.split(')').next())
+            .map(|qualified| qualified.trim_end_matches(".test_a"))
+            .collect();
+        ran.sort_unstable();
+        assert_eq!(ran, expected, "{args:?}: {stdout}{stderr}");
+        assert!(
+            args.contains(&"--testrunner")
+                || stdout.contains(&format!("##teamcity[testCount count='{}']\n", ran.len())),
+            "{args:?}: {stdout}"
+        );
+    }
+}
+
+/// `unittest` discovers the `.by` test modules of a program run in place, in a package with an
+/// `__init__.by` and in a directory the checker reads as a package without an initializer, as it
+/// does in a python the program starts, and one added since the program started. the built program
+/// discovers the same
+#[test]
+fn run_in_place_unittest_discovers_basedpython_test_modules() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let test = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_a(self) -> None:\n        self.assertEqual(1, 1)\n";
+    for (path, text) in [
+        ("test_top.by", test),
+        ("test_py.py", test),
+        ("helper.by", ""),
+        ("pkg/__init__.by", ""),
+        ("pkg/test_in_package.by", test),
+        ("pkg/_not_a_test.by", test),
+        ("loose/test_in_directory.by", test),
+        (
+            "child.by",
+            "import subprocess\nimport sys\n\nsubprocess.run([sys.executable, \"-m\", \"unittest\", \"discover\", \"-v\"])\n",
+        ),
+        (
+            "adds.by",
+            "import unittest\nfrom pathlib import Path\n\nPath(\"pkg/test_added.by\").write_text(Path(\"test_top.by\").read_text())\nunittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover(\".\"))\n",
+        ),
+        (
+            "breaks.by",
+            "import unittest\nfrom pathlib import Path\n\nPath(\"pkg/test_broken.by\").write_text(\"def (\")\nfound = unittest.defaultTestLoader.discover(\".\")\nPath(\"pkg/test_broken.by\").unlink()\nprint(\"test_broken\" in str(found))\n",
+        ),
+        ("pkg/test_left_out.py", test),
+        ("pkg/test_left_out_too.by", test),
+        ("left_out/__init__.py", ""),
+        ("left_out/test_left_out.py", test),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let executable = Command::new(&python)
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("python runs");
+    let executable = String::from_utf8_lossy(&executable.stdout);
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        format!(
+            "[tool.basedpython.environment]\npackage-roots = [\".\"]\npython = {:?}\n\n[tool.basedpython.src]\nexclude = [\"pkg/test_left_out*\", \"left_out\"]\n",
+            executable.trim()
+        ),
+    )
+    .unwrap();
+    let found = |output: &std::process::Output| {
+        let mut found: Vec<String> = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter_map(|line| {
+                let qualified = line.strip_prefix("test_a (")?.split(')').next()?;
+                Some(qualified.trim_end_matches(".test_a").to_owned())
+            })
+            .collect();
+        found.sort_unstable();
+        (found, String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    let run = |args: &[&str]| {
+        let mut arguments = vec!["--python", &python];
+        arguments.extend(args);
+        found(&run_in_place(dir.path(), cache.path(), &arguments))
+    };
+    let all = [
+        "loose.test_in_directory.T",
+        "pkg.test_in_package.T",
+        "test_py.T",
+        "test_top.T",
+    ];
+    for args in [
+        &["unittest", "-v"][..],
+        &["unittest", "discover", "-v"],
+        &["child"],
+    ] {
+        let (found, stderr) = run(args);
+        assert_eq!(found, all, "{args:?}: {stderr}");
+    }
+    let (found_in_package, stderr) = run(&["unittest", "discover", "-v", "-s", "pkg", "-t", "."]);
+    assert_eq!(found_in_package, all[1..2], "{stderr}");
+    // a file the build writes, by its path
+    let (found_by_path, stderr) = run(&["unittest", "-v", "pkg/test_in_package.py"]);
+    assert_eq!(found_by_path, all[1..2], "{stderr}");
+    // a path is no module's name
+    let (found_by_name, stderr) = run(&["unittest", "-v", "pkg/test_in_package"]);
+    assert!(
+        found_by_name.is_empty() && stderr.contains("No module named 'pkg/test_in_package'"),
+        "{stderr}"
+    );
+    // a module that does not parse is found, and fails, though it was added since the run started
+    let broken = run_in_place(dir.path(), cache.path(), &["--python", &python, "breaks"]);
+    assert_eq!(
+        String::from_utf8_lossy(&broken.stdout).trim(),
+        "True",
+        "{}",
+        String::from_utf8_lossy(&broken.stderr)
+    );
+
+    let built = by_command()
+        .args(["build", "--out", "built"])
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (found_built, stderr) = found(
+        &Command::new(&python)
+            .args(["_by_launch.py", "-m", "unittest", "discover", "-v"])
+            .current_dir(dir.path().join("built"))
+            .output()
+            .expect("failed to spawn the built program"),
+    );
+    assert_eq!(found_built, all, "{stderr}");
+    fs::remove_dir_all(dir.path().join("built")).unwrap();
+
+    let (found, stderr) = run(&["adds"]);
+    assert_eq!(
+        found,
+        [all[0], "pkg.test_added.T", all[1], all[2], all[3]],
+        "{stderr}"
+    );
+}
+
 /// `--coverage` reports each `.by` module at its lines, the project's `.py` where it is, a `.by`
 /// module under `source` that never ran as not run, and nothing of by's own, the run cache
 /// included

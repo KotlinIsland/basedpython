@@ -685,6 +685,40 @@ how pytest-xdist's workers get it. `--coverage` measures the program with the ru
 `_start_coverage` and `_write_coverage`, and the report drops what ran out of the
 project's part of the run cache
 
+### unittest's discovery
+
+unittest's loader, which `manage.py test` and `unittest discover` find tests with, never
+asks python's import system what modules there are. it lists a directory, takes each file
+named `*.py` that matches its pattern, and goes into a directory that has an
+`__init__.py`, then imports what it found by name. the imports find a `.by` wherever they
+are made, and the listing never names one. it has no hook to answer it through, as
+pytest has `pytest_collect_file` for each file of a directory, and a path hook has
+nothing to answer either, since none of it is an import
+
+so what it reads of the project is answered as it is in a build. once the program has
+imported `unittest.loader`, `_ByFinder` hands it to `_tell_discovery`, which puts
+`_AS_BUILT` in place of the module's `os`: `listdir` names each `.by` module of the
+program as its `.py`, `isfile` knows that `.py`, and the `__init__.py` of a package that
+has an `__init__.by` or that the checker reads as one without an initializer, and
+`abspath` answers the `.py` for a module's `__file__`. what the build leaves out is not
+there: a module or a package the project excludes, which no import of the program finds.
+everything else is `os`'s. whether a file is a module is what an import of it goes by, the
+run's record of what the build lays out and leaves out, and for one added since the run
+started, `by`'s answer. the pattern, the names, and what a package's `load_tests` is
+handed are then unittest's own, and a test is found in place exactly where it is in the
+built program
+
+it is the loader rather than django's runner that is told, since every runner that uses
+unittest's discovery calls it: a project's own `TEST_RUNNER`, `--testrunner`, `unittest`'s
+command line, and each python the program starts. a runner that lists directories itself
+is told nothing. the workers of a `--parallel` run discover nothing and import what they
+are handed. two more modules are told the same for the files they read themselves:
+`unittest.main`, which is given a file by its path, and `django.test.runner`, which looks
+for the directory above the packages a path on its command line is in
+
+the view is an object of its own rather than `os`, so code that reaches for
+`unittest.loader.os` finds one that is no module, and replaces a name of the view's alone
+
 ### django's test runner
 
 nothing of by's is in a run of `manage.py test` unless `BY_TEST_REPORTER` is set. then,

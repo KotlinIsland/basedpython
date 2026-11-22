@@ -6,7 +6,7 @@
 //! The one rearrangement is the module roots: a src-layout project's `src/pkg/a.by`
 //! is the module `pkg.a`, so it lands at `pkg/a.py`, not `src/pkg/a.py`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -875,7 +875,9 @@ pub fn lay_out_modules(
             })
         })
         .collect();
+    let left_out = left_out(&directories, &laid_out);
     Ok(InPlaceLayout {
+        left_out,
         runtime_packages: runtime
             .files()
             .filter_map(|file| Some(root.join(file.parent()?)))
@@ -890,6 +892,39 @@ pub fn lay_out_modules(
         extra,
         roots: module_roots,
     })
+}
+
+/// what the project directories `directories`, which the build lays out, hold that `laid_out`, the
+/// files it lays out with where, has nothing of: see [`InPlaceLayout::left_out`]
+fn left_out(directories: &BTreeSet<PathBuf>, laid_out: &[(PathBuf, PathBuf)]) -> BTreeSet<PathBuf> {
+    let is_module = |path: &Path| {
+        path.extension()
+            .is_some_and(|extension| extension == "py" || extension == "by")
+    };
+    // a directory that cannot be read holds nothing that can be found in it
+    let entries = |directory: &Path| {
+        fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+    };
+    let sources: HashSet<&Path> = laid_out
+        .iter()
+        .map(|(_, source)| source.as_path())
+        .collect();
+    directories
+        .iter()
+        .flat_map(|directory| entries(directory))
+        .filter_map(|entry| {
+            let path = entry.path();
+            let is_left_out = if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                !directories.contains(&path) && entries(&path).any(|held| is_module(&held.path()))
+            } else {
+                is_module(&path) && !sources.contains(path.as_path())
+            };
+            is_left_out.then_some(path)
+        })
+        .collect()
 }
 
 /// refuse what a build of the project rooted at `root`, with the module roots `roots`, laid out as
@@ -951,6 +986,9 @@ pub struct InPlaceLayout {
     /// to: a file of a laid out directory that is none of these, one the build leaves out, is no
     /// module of the program run in place
     pub modules: BTreeSet<PathBuf>,
+    /// what each of those directories holds that the build leaves out, of what a search of the
+    /// files would take for python's: each file named as a module, and each directory holding one
+    pub left_out: BTreeSet<PathBuf>,
     /// the names python finds at the top: the modules of the head and the search path, a project
     /// module named as one of the standard library's among them, which nothing of by's imports
     /// before the program does

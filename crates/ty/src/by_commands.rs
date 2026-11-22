@@ -450,6 +450,7 @@ pub(crate) fn stage_in_place(
             packages: &packages,
             directories: &in_place.directories,
             modules: &in_place.modules,
+            left_out: &in_place.left_out,
             top_level: &in_place.top_level,
             runtime_packages: &in_place.runtime_packages,
             extra: &in_place.extra,
@@ -5051,6 +5052,9 @@ struct RunProject<'a> {
     /// the project files the build lays out as modules, see
     /// [`by_stage::staging::InPlaceLayout::modules`]
     modules: &'a BTreeSet<PathBuf>,
+    /// what the directories the build lays out hold that it leaves out, see
+    /// [`by_stage::staging::InPlaceLayout::left_out`]
+    left_out: &'a BTreeSet<PathBuf>,
     /// the names python finds at the top, see [`by_stage::staging::InPlaceLayout::top_level`]
     top_level: &'a BTreeSet<String>,
     /// the project directories a build writes its copy of the runtime in, see
@@ -5102,6 +5106,7 @@ fn project_module(root: &Path, project: &RunProject<'_>) -> anyhow::Result<Strin
          PACKAGES = {}\n\
          DIRECTORIES = {}\n\
          MODULES = {}\n\
+         LEFT_OUT = {}\n\
          TOP_LEVEL = {}\n\
          RUNTIME_PACKAGES = {}\n\
          EXTRA_PATHS = {}\n\
@@ -5113,6 +5118,7 @@ fn project_module(root: &Path, project: &RunProject<'_>) -> anyhow::Result<Strin
         paths(&mut project.packages.iter())?,
         paths(&mut project.directories.iter())?,
         paths(&mut project.modules.iter())?,
+        paths(&mut project.left_out.iter())?,
         serde_json::to_string(&project.top_level)?,
         paths(&mut project.runtime_packages.iter())?,
         paths(&mut project.extra.iter())?,
@@ -5768,8 +5774,8 @@ _SHA256 = _sha256_maker()
 
 
 from _by_project import (
-    BUILD_MANIFEST, BY, DIRECTORIES, EXTENSIONS, EXTRA_PATHS, MODULES, PACKAGES, ROOT, ROOTS,
-    RUNTIME_PACKAGES, TOP_LEVEL,
+    BUILD_MANIFEST, BY, DIRECTORIES, EXTENSIONS, EXTRA_PATHS, LEFT_OUT, MODULES, PACKAGES, ROOT,
+    ROOTS, RUNTIME_PACKAGES, TOP_LEVEL,
 )
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
@@ -5869,6 +5875,9 @@ _LAID_OUT = set(map(os.path.realpath, DIRECTORIES))
 # these is one the build leaves out, which the program cannot import, but for a file added since
 # the run started, which `by` answers the build would lay out
 _MODULES = set(map(_by_key, MODULES))
+# what each of those directories holds that the build leaves out: the files named as modules, and the
+# directories that hold one
+_LEFT_OUT = set(map(_by_key, LEFT_OUT))
 # the project directories a build writes its copy of the runtime in, whose `_by_runtime` the
 # program run in place imports as the one beside the runner
 _RUNTIME_PACKAGES = frozenset(map(os.path.realpath, RUNTIME_PACKAGES))
@@ -6679,9 +6688,10 @@ class _no_warnings:
 
 
 class _ByFinder:
-    """Finds by's own modules and distributions wherever `sys.path` points, has `pkgutil` list the
-    `.by` modules of a directory once the program imports it, and has django's `test` command
-    report the tests it runs once the program imports that, when `BY_TEST_REPORTER` asks for it."""
+    """Finds by's own modules and distributions wherever `sys.path` points, and tells a module of
+    another's, once the program has imported it, what it cannot know: `pkgutil` and test discovery
+    the `.by` modules of a directory (see `_AS_BUILT`), and django's `test` command to report the
+    tests it runs, when `BY_TEST_REPORTER` asks for it."""
 
     def find_spec(self, fullname, path=None, target=None):
         own = _OWN_MODULES.get(fullname)
@@ -6689,6 +6699,8 @@ class _ByFinder:
             return _bootstrap_external.spec_from_file_location(fullname, own)
         if fullname == "pkgutil" and path is None:
             return self._telling(_tell_pkgutil, fullname, path, target)
+        if fullname in _DISCOVERIES:
+            return self._telling(_tell_discovery, fullname, path, target)
         if fullname == _DJANGO_TEST_COMMAND and os.environ.get("BY_TEST_REPORTER"):
             return self._telling(_tell_django, fullname, path, target)
         return None
@@ -6762,6 +6774,135 @@ def _tell_pkgutil(module):
     if register is not None:
         register(_ByDirectoryFinder, _iter_by_directory_modules)
         register(_ByProjectFinder, _iter_project_modules)
+
+
+# the modules that look for test modules in the directories of a project: unittest's loader, whose
+# discovery django's runner, and any other runner, calls, its command line, which is given a file by
+# its path, and the runner of django's, which looks for the directory the packages holding the tests
+# are in
+_DISCOVERIES = frozenset(("unittest.loader", "unittest.main", "django.test.runner"))
+
+
+def _tell_discovery(module):
+    if module.__dict__.get("os") is os:
+        module.os = _AS_BUILT
+
+
+def _is_module_file(by_path):
+    # whether `by_path` is a `.by` the program imports a module from: one of the map, or one added
+    # since the run started, which `by` is asked about as an import of it asks
+    if not os.path.isfile(by_path) or _by_key(by_path) in _LEFT_OUT:
+        return False
+    if is_by_module(by_path) or _unparsed(by_path):
+        return True
+    directory = _real_directory(os.path.dirname(os.path.abspath(by_path)))
+    # one `by` finds does not parse is a module python finds and cannot import
+    return _laid_out_directory(directory) and (_added(by_path) or _unparsed(by_path))
+
+
+def _is_left_out(path):
+    # whether the project file or directory at `path` is one the build leaves out, whose modules the
+    # program does not import
+    key = _by_key(os.path.abspath(path))
+    if key in _LEFT_OUT:
+        return True
+    directory, name = os.path.split(key)
+    # a module made since the run started, which an import of it asks `by` about
+    return (
+        name.endswith(".py")
+        and directory in _LAID_OUT
+        and key not in _MODULES
+        and os.path.isfile(key)
+        and not _laid_out(key)
+    )
+
+
+def _is_below_left_out(path):
+    # whether `path`, or a directory above it, is left out
+    path = os.path.abspath(path)
+    while True:
+        if _is_left_out(path):
+            return True
+        above = os.path.dirname(path)
+        if above == path:
+            return False
+        path = above
+
+
+class _PathAsBuilt:
+    """`os.path`, where a build writes what it answers about a `.by` module, and leaves out what it
+    does: see `_OsAsBuilt`."""
+
+    def __getattr__(self, name):
+        return getattr(os.path, name)
+
+    def isfile(self, path):
+        if not isinstance(path, (str, os.PathLike)):
+            return os.path.isfile(path)
+        path = os.fspath(path)
+        if not isinstance(path, str) or not path.endswith(".py"):
+            return os.path.isfile(path)
+        if _is_below_left_out(os.path.dirname(path) or os.curdir):
+            return False
+        if os.path.isfile(path):
+            return not _is_left_out(path)
+        if _is_module_file(path[: -len(".py")] + ".by"):
+            return True
+        # the empty initializer of a directory the checker reads as a package without one
+        directory, name = os.path.split(os.path.abspath(path))
+        return name == "__init__.py" and (
+            is_package_in_place(directory) or _added_package(_real_directory(directory))
+        )
+
+    def isdir(self, path):
+        return os.path.isdir(path) and not (
+            isinstance(path, str) and _is_below_left_out(path)
+        )
+
+    def exists(self, path):
+        if isinstance(path, str) and path.endswith(".py"):
+            return self.isfile(path) or os.path.isdir(path)
+        return os.path.exists(path) and not (
+            isinstance(path, str) and os.path.isdir(path) and _is_below_left_out(path)
+        )
+
+    def abspath(self, path):
+        path = os.path.abspath(path)
+        if isinstance(path, str) and path.endswith(".by") and _is_module_file(path):
+            return path[: -len(".by")] + ".py"
+        return path
+
+
+class _OsAsBuilt:
+    """`os`, as code that looks for python modules by their files reads it in a program run in place.
+
+    Such code never asks python's import system what modules there are. It lists a directory, goes
+    by the suffix of each file, and takes a directory with an `__init__.py` for a package, none of
+    which a `.by` is or a directory without an initializer has, and all of which a file of the
+    project the build leaves out can be. So what it reads is answered as it is in a build: each `.by`
+    module is its `.py`, a package has its initializer, and what is left out is not there. What it
+    finds it imports by name, which finds the `.by`."""
+
+    path = _PathAsBuilt()
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def listdir(self, path="."):
+        names = os.listdir(path)
+        if isinstance(path, os.PathLike):
+            path = os.fspath(path)
+        if not isinstance(path, str):
+            return names
+        return [
+            name[: -len(".by")] + ".py"
+            if name.endswith(".by") and _is_module_file(os.path.join(path, name))
+            else name
+            for name in names
+        ]
+
+
+_AS_BUILT = _OsAsBuilt()
 
 
 # the module of the command `manage.py test` is
@@ -7061,6 +7202,10 @@ class _ByDirectoryFinder(_bootstrap_external.FileFinder):
         # python's own answer first, which also reads the directory's entries afresh when it has
         # changed: what is in it is then known without looking again
         spec = super().find_spec(fullname, target)
+        # python looks a name up among the names the directory holds, none of which has a separator
+        # in it: a path is no module's name
+        if os.sep in tail or (os.altsep is not None and os.altsep in tail):
+            return spec
         listed = self._path_cache
         # the map keeps it with its directory's links resolved, and `by` is asked about it as found
         found = os.path.join(real_package_dir, "__init__.by")
@@ -7335,6 +7480,9 @@ def _install_finders():
     # later as it is (see `_ByFinder`)
     if "pkgutil" in sys.modules:
         _tell_pkgutil(sys.modules["pkgutil"])
+    for name in _DISCOVERIES:
+        if name in sys.modules:
+            _tell_discovery(sys.modules[name])
 
 
 def _install_in_place(head):
