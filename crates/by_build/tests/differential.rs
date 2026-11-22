@@ -51380,6 +51380,151 @@ Green ab 1.0 frozenset
     }
 }
 
+/// a project whose `lib` holds what `m` uses, where what the transpiler writes for a frame of
+/// `m` is other than the source's text
+const REWRITTEN_FROM: &str = "\
+class Kelvin:
+    init(let degrees: float)
+
+    @classmethod
+    def __from__(cls, value: int) -> Self:
+        return cls(float(value))
+
+class Box[T]:
+    def __init__(self, x: T):
+        self.x = x
+
+class Held[out T]:
+    def __init__(self, x: T):
+        self._x = x
+
+class Base:
+    protected def prot(self) -> int:
+        return 11
+
+class Cell:
+    def __getitem__(self, k: int, *, flag: bool = False) -> object:
+        return (k, flag)
+
+def kind[T](x: T) -> object:
+    return T
+
+def boxes_int(x: object) -> bool:
+    return x is Box[int]
+
+def holds_object(x: object) -> bool:
+    return x is Held[object]
+";
+
+const REWRITTEN: &str = "\
+def solved() -> object:
+    return Box(1)
+
+def keyword_solved() -> object:
+    return Box(x='a')
+
+def unpacked_solved() -> object:
+    return Box(*[1])
+
+def solved_call() -> object:
+    return kind(2)
+
+def in_a_comprehension() -> list[object]:
+    return [Box(i) for i in [1]]
+
+def in_a_lambda() -> object:
+    f = lambda: Box('a')
+    return f()
+
+def yielded():
+    yield Box(1.0)
+
+def subscripted(c: Cell) -> object:
+    return c[1, flag=True]
+
+def received(fn: int.(str) -> str) -> str:
+    n = 2
+    return n.fn('x')
+
+class Derived(Base):
+    def protected_read(self) -> int:
+        return self.prot()
+
+class Store[K, V]:
+    def get(self, key: K) -> V:
+        raise NotImplementedError
+
+class Names(Store):
+    override def get(self, key: int) -> str:
+        return ''
+
+data class Warm:
+    k: Kelvin = 3
+
+class Plain:
+    k: Kelvin = 3
+
+    def kept(self) -> float:
+        return self.k.degrees
+
+class Above:
+    def f(self, x: int) -> int:
+        return x
+
+class Below(Above):
+    override def f(self, x: int) -> int:
+        return super.f(x) + 10
+";
+
+#[test]
+fn what_the_transpiler_rewrites_is_not_compiled_as_it_is_written() {
+    let importing = format!(
+        "\
+from lib import Base, Box, Cell, Kelvin, kind
+
+{REWRITTEN}"
+    );
+    let Some(project) = AgreeingProject::new(
+        "rewritten",
+        &[("lib", REWRITTEN_FROM), ("m", &importing)],
+        &[
+            "Kelvin",
+            "Base",
+            "kind",
+            "boxes_int",
+            "holds_object",
+            "subscripted",
+            "received",
+            "Derived",
+            "Names",
+            "Warm",
+            "Plain",
+            "Store",
+        ],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import lib, m
+asked = [m.solved, m.keyword_solved, m.unpacked_solved, m.in_a_lambda]
+print([f().__orig_class__ for f in asked], m.solved_call())
+print(m.in_a_comprehension()[0].__orig_class__, next(m.yielded()).__orig_class__)
+print(lib.boxes_int(m.solved()), lib.boxes_int(m.keyword_solved()))
+print(m.subscripted(lib.Cell()), m.received(lambda n, s: s * n))
+print(m.Derived().protected_read(), m.Below().f(1), m.Warm().k.degrees, m.Plain().kept())
+print(m.Names.__orig_bases__, m.Names().get(1) == '')
+",
+        "\
+[lib.Box[int], lib.Box[str], lib.Box[int], lib.Box[str]] typing.Literal[2]
+lib.Box[int] lib.Box[float]
+True False
+(1, True) xx
+11 11 3.0 3.0
+(m.Store[ForwardRef('int'), ForwardRef('str')],) True",
+    );
+}
+
 #[test]
 fn a_compiled_class_is_told_what_its_type_parameters_vary_by() {
     let Some(project) = AgreeingProject::new(

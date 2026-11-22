@@ -15,6 +15,7 @@ mod evaluated_types;
 mod generators;
 pub mod mapper;
 mod module_private;
+mod rewrites;
 pub mod shims;
 pub mod single_file;
 mod surface;
@@ -132,6 +133,7 @@ use by_ir::ops::{
 use by_ir::rtype::{Primitive, RType};
 use evaluated_types::{Arm, TestTarget, TypeTest};
 use mapper::{Decline, Layouts, Lowered, map_fixed_tuple, map_type, map_type_with};
+use rewrites::Rewrites;
 use ruff_python_ast::str::normalize_newlines;
 use ruff_python_ast::{
     self as ast, CmpOp as AstCmpOp, Expr, ExprContext, Operator, Stmt, UnaryOp as AstUnaryOp,
@@ -207,6 +209,25 @@ pub fn build_module<'a>(
         target,
         twin.as_ref(),
     );
+    let rewrites = match (language, &twin) {
+        (Language::Python, _) => Rewrites::default(),
+        (Language::BasedPython, None) => {
+            Rewrites::refusing_all(suite, "the module has no python to run for it")
+        }
+        (Language::BasedPython, Some(twin)) => Rewrites::of(
+            rewrites::Questions {
+                db,
+                model,
+                source: source.as_str(),
+                written,
+                soundness: &soundness,
+                private: &private,
+                types: &types,
+            },
+            suite,
+            twin,
+        ),
+    };
 
     // a call is only lowered natively when the callee is a module-level function
     // in this same unit, so the set has to be known before any body is lowered
@@ -680,6 +701,7 @@ pub fn build_module<'a>(
         soundness: &soundness,
         private: &private,
         types: &types,
+        rewrites: &rewrites,
         unique_loop_bindings,
         written: &written,
         recheck_licences,
@@ -715,7 +737,9 @@ pub fn build_module<'a>(
         if !signatures.contains_key(&generators::direct_name(&function.name)) {
             continue;
         }
-        if let Ok(edition) = lower_direct_edition(unit, function)
+        if let Ok(edition) = rewrites
+            .allow(function.range)
+            .and_then(|()| lower_direct_edition(unit, function))
             .and_then(|mut edition| verify_one(&bases, &private, &mut edition).map(|()| edition))
         {
             directs.insert(function.name.to_string());
@@ -732,6 +756,7 @@ pub fn build_module<'a>(
     for stmt in suite {
         if let Stmt::ClassDef(class) = stmt {
             match lower_class(unit, class)
+                .and_then(|lowered| rewrites.allow(class.range).map(|()| lowered))
                 .and_then(|lowered| verified_class(&bases, &private, lowered))
             {
                 Ok((lowered, environments)) => {
@@ -756,6 +781,7 @@ pub fn build_module<'a>(
                 .extend(promoted_places(db, env, model, function, &layouts));
             match defined_once(suite, function)
                 .and_then(|()| lower_function(unit, function))
+                .and_then(|lowered| rewrites.allow(function.range).map(|()| lowered))
                 .and_then(|lowered| verified(&bases, &private, lowered))
             {
                 Ok((lowered, environments)) => {
@@ -1486,6 +1512,9 @@ fn lower_generator(
     };
     let nested =
         closures::nested_functions(&function.body, &bound, &never_written, &per_iteration)?;
+    if unit.unique_loop_bindings {
+        unit.rewrites.same_bindings(&nested, &per_iteration)?;
+    }
     for entry in &nested {
         // a loop binding is frozen per closure, which takes an environment allocated at
         // each one — and the state object is allocated once
@@ -1880,6 +1909,7 @@ fn lower_resume(
         soundness: unit.soundness,
         private: unit.private,
         types: unit.types,
+        rewrites: unit.rewrites,
         type_arguments: HashSet::new(),
         recheck_licences: unit.recheck_licences,
         bind_functions_early: unit.bind_functions_early,
@@ -7945,6 +7975,9 @@ fn lower_function_with_receiver(
     };
     let nested =
         closures::nested_functions(&function.body, &bound, &never_written, &per_iteration)?;
+    if unit.unique_loop_bindings {
+        unit.rewrites.same_bindings(&nested, &per_iteration)?;
+    }
     // a *captured* name has no register here, so its representation comes from the
     // layout of the environment this frame reads it out of
     let outer_layout = receiver
@@ -8384,6 +8417,7 @@ fn lower_function_with_receiver(
         soundness: unit.soundness,
         private: unit.private,
         types: unit.types,
+        rewrites: unit.rewrites,
         type_arguments: HashSet::new(),
         recheck_licences: unit.recheck_licences,
         bind_functions_early: unit.bind_functions_early,
@@ -8579,6 +8613,8 @@ struct Unit<'a> {
     private: &'a module_private::ModulePrivate<'a>,
     /// the module's type expressions, and what each is evaluated as
     types: &'a evaluated_types::EvaluatedTypes<'a>,
+    /// what the python written for each definition says of lowering it
+    rewrites: &'a Rewrites,
     /// whether each iteration of a loop gets its own binding
     ///
     /// python shares one binding across a whole loop, so a closure made inside it sees the last
@@ -10603,6 +10639,8 @@ struct Lowering<'a, 'db> {
     private: &'a module_private::ModulePrivate<'a>,
     /// the module's type expressions, and what each is evaluated as
     types: &'a evaluated_types::EvaluatedTypes<'a>,
+    /// what the python written for each definition says of lowering it
+    rewrites: &'a Rewrites,
     /// the arguments the checker reads as type expressions, of the calls lowered so far
     type_arguments: HashSet<TextRange>,
     /// whether each licensed direct call re-asks the lookup it skips — see
@@ -15958,8 +15996,15 @@ impl Lowering<'_, '_> {
         let lowered = self.expression_here(expr).and_then(|(value, ty)| {
             // the interpreted build checks this value where it is produced, before
             // anything evaluated after it runs
-            if let Some(plan) = sites.value(expr) {
+            let noted = self.rewrites.values();
+            if let Some(plan) = sites.value(expr)
+                && !noted.leaves_out(expr.range())
+            {
                 self.make_sound_check(&value, &ty, plan)?;
+            }
+            if let Some(classes) = noted.made_at(expr.range()) {
+                let target = self.solved_classes(classes)?;
+                self.check_sound(&value, &ty, target);
             }
             Ok((value, ty))
         });
@@ -16147,11 +16192,28 @@ impl Lowering<'_, '_> {
     /// is handed them before the first element is drawn. `None` where no check is made,
     /// or where `narrowed`, what each element goes on to be narrowed to, proves it
     fn element_check(&mut self, iterable: &Expr, narrowed: &RType) -> Lowered<Option<SoundTarget>> {
-        let sites = self.soundness;
-        let Some(plan) = sites.elements(iterable) else {
-            return Ok(None);
-        };
-        self.sound_target(narrowed, plan)
+        let noted = self.rewrites.elements();
+        if let Some(classes) = noted.made_at(iterable.range()) {
+            return self.solved_classes(classes).map(Some);
+        }
+        match self.soundness.elements(iterable) {
+            Some(plan) if !noted.leaves_out(iterable.range()) => self.sound_target(narrowed, plan),
+            _ => Ok(None),
+        }
+    }
+
+    /// the classes the python checks a value against, as a soundness check reads them
+    fn solved_classes(&mut self, classes: &Expr) -> Lowered<SoundTarget> {
+        Ok(match classes {
+            Expr::Tuple(node) => SoundTarget::AnyOf(
+                node.elts
+                    .iter()
+                    .map(|class| self.solved_classes(class))
+                    .collect::<Lowered<_>>()?,
+            ),
+            none if rewrites::is_none_type(none) => SoundTarget::NoneType,
+            class => SoundTarget::Class(self.solved_type(class)?),
+        })
     }
 
     /// what an element drawn as an object is narrowed to on its way to `target`: a
@@ -16420,6 +16482,14 @@ impl Lowering<'_, '_> {
             }
             Expr::BytesLiteral(node) => {
                 Ok((Value::Bytes(node.value.bytes().collect()), RType::OBJECT))
+            }
+            // the keyword is the builtin, and a module that binds the name is written another call
+            Expr::Name(node)
+                if self.rewrites.is_super(node.range)
+                    && !self.native_callees.contains("super")
+                    && !self.binds("super") =>
+            {
+                self.zero_argument_super()
             }
             Expr::Name(node) => {
                 let name = node.id.as_str();
@@ -17825,6 +17895,132 @@ impl Lowering<'_, '_> {
             kwargs,
         });
         self.narrow_call_result(dest, &Expr::Call(node.clone()))
+    }
+
+    /// a call of what `node` calls, subscripted by the type arguments the checker solved
+    fn specialized_call(
+        &mut self,
+        node: &ast::ExprCall,
+        arguments: &Expr,
+    ) -> Lowered<(Value, RType)> {
+        let container = self.callable(&node.func)?;
+        let index = self.solved_type(arguments)?;
+        let callee = self.builder.temp(RType::OBJECT);
+        self.builder.push(Op::GetItem {
+            dest: callee,
+            container,
+            index,
+        });
+        let callee = Value::Register(callee);
+        let dest = self.builder.temp(RType::OBJECT);
+        if node.arguments.keywords.is_empty()
+            && !node.arguments.args.iter().any(Expr::is_starred_expr)
+        {
+            let args = node
+                .arguments
+                .args
+                .iter()
+                .map(|argument| self.written_value(argument))
+                .collect::<Lowered<_>>()?;
+            self.builder.push(Op::CallValue { dest, callee, args });
+        } else {
+            let (args, args_ty) = self.display(&node.arguments.args, Display::Tuple)?;
+            let args = self.widen_to_object(args, &args_ty);
+            let kwargs = self.keyword_dict(&node.arguments.keywords, &callee)?;
+            self.builder.push(Op::CallUnpacked {
+                dest,
+                callee,
+                args,
+                kwargs,
+            });
+        }
+        self.narrow_call_result(dest, &Expr::Call(node.clone()))
+    }
+
+    /// `expr`, a type expression of the python rather than of the source, as the object it
+    /// evaluates to. the checker has no type for any node in it
+    fn solved_type(&mut self, expr: &Expr) -> Lowered<Value> {
+        let dest = match expr {
+            Expr::Name(node) => {
+                let name = node.id.to_string();
+                if !matches!(self.place(&name), Some(Place::Global { .. }) | None) {
+                    return Err(Decline::new(format!(
+                        "`{name}`, a type argument the checker solved, is bound by the frame"
+                    )));
+                }
+                let dest = self.builder.temp(RType::OBJECT);
+                self.builder.push(Op::LoadGlobal { dest, name });
+                dest
+            }
+            Expr::Attribute(node) => {
+                let receiver = self.solved_type(&node.value)?;
+                let dest = self.builder.temp(RType::OBJECT);
+                self.builder.push(Op::GetAttr {
+                    dest,
+                    receiver,
+                    name: node.attr.to_string(),
+                });
+                dest
+            }
+            Expr::Subscript(node) => {
+                let container = self.solved_type(&node.value)?;
+                let index = self.solved_type(&node.slice)?;
+                let dest = self.builder.temp(RType::OBJECT);
+                self.builder.push(Op::GetItem {
+                    dest,
+                    container,
+                    index,
+                });
+                dest
+            }
+            Expr::Tuple(node) => {
+                let items = node
+                    .elts
+                    .iter()
+                    .map(|element| self.solved_type(element))
+                    .collect::<Lowered<_>>()?;
+                let dest = self.builder.temp(Display::Tuple.rtype());
+                self.builder.push(Display::Tuple.build(dest, items));
+                dest
+            }
+            Expr::BinOp(node) if node.op == Operator::BitOr => {
+                let lhs = self.solved_type(&node.left)?;
+                let rhs = self.solved_type(&node.right)?;
+                let dest = self.builder.temp(RType::OBJECT);
+                self.builder.push(Op::ObjectBinary {
+                    dest,
+                    op: BinOp::BitOr,
+                    lhs,
+                    rhs,
+                    mutation: Mutation::Fresh,
+                });
+                dest
+            }
+            // a helper that makes the type argument
+            Expr::Call(node) if node.arguments.keywords.is_empty() => {
+                let callee = self.solved_type(&node.func)?;
+                let args = node
+                    .arguments
+                    .args
+                    .iter()
+                    .map(|argument| self.solved_type(argument))
+                    .collect::<Lowered<_>>()?;
+                let dest = self.builder.temp(RType::OBJECT);
+                self.builder.push(Op::CallValue { dest, callee, args });
+                dest
+            }
+            literal if literal.is_literal_expr() => {
+                let (value, ty) = self.value_expression(literal)?;
+                return Ok(self.widen_to_object(value, &ty));
+            }
+            other => {
+                return Err(Decline::new(format!(
+                    "`{}` in a type argument the checker solved is not lowered",
+                    expression_kind(other)
+                )));
+            }
+        };
+        Ok(Value::Register(dest))
     }
 
     /// the callable a call names, as a value
@@ -19485,6 +19681,9 @@ impl Lowering<'_, '_> {
             && !self.binds("super")
         {
             return self.zero_argument_super();
+        }
+        if let Some(arguments) = self.rewrites.specialized(node.func.range()) {
+            return self.specialized_call(node, arguments);
         }
         // the builtins that answer about the *calling* frame, asked ahead of every
         // path below so that `exec(*argv)` reaches it too — see [`Self::frame_reading`]

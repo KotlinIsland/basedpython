@@ -299,6 +299,12 @@ M0, M1 and M2 are done. what exists:
     class that writes one is declined, and one a base brings leaves the class to its interpreted
     definition at import
 
+- **solved specializations** — a constructor or a reified function the transpiler writes with
+    the type arguments the checker solved, `A(1)` as `A[int](1)`, is called through that
+    specialization, with each type argument evaluated from the python of the twin. it is the call
+    the interpreted build makes, so the instance carries the `__orig_class__` a type test reads,
+    and an emitted class is constructed through it at the speed python makes one
+
 - **variance** — what a class's type parameters vary by is told to a table every module of the
     process asks, by a decorator the transpiler writes above the class. module init tells it the
     same of the emitted type

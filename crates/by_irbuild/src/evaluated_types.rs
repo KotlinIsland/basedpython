@@ -344,7 +344,7 @@ fn parsed(spelling: &RuntimeSpelling) -> Option<Expr> {
 }
 
 /// the name `expr` reads and the attributes it reads off that, where that is all it does
-fn dotted(expr: &Expr) -> Option<Vec<String>> {
+pub(crate) fn dotted(expr: &Expr) -> Option<Vec<String>> {
     match expr {
         Expr::Name(name) => Some(vec![name.id.to_string()]),
         Expr::Attribute(attribute) => {

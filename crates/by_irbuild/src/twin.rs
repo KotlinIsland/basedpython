@@ -122,6 +122,16 @@ impl Twin {
             .as_ref()
     }
 
+    /// `python`, as though it were what a module is written as
+    #[cfg(test)]
+    pub(crate) fn holding(python: &str) -> Self {
+        Self {
+            python: python.to_owned(),
+            origins: None,
+            parsed: OnceCell::new(),
+        }
+    }
+
     /// the python of the module `model` reads, whose statements are `suite`, transpiled for
     /// `target` as `config` says
     pub(crate) fn of(

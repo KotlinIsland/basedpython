@@ -275,7 +275,8 @@ impl ExactClass {
         }
     }
 
-    pub(crate) const fn name(self) -> &'static str {
+    /// the name builtins holds the class under
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Int => "int",
             Self::Str => "str",

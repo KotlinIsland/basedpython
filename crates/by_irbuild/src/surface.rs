@@ -30,19 +30,14 @@
 //! of the surface syntax to misread. a type expression the frame does evaluate is decided where
 //! it is lowered, by [`crate::evaluated_types`]
 
-use ruff_python_ast::visitor::{
-    Visitor, walk_expr, walk_parameter, walk_pattern, walk_stmt, walk_with_item,
-};
-use ruff_python_ast::{
-    self as ast, Expr, Parameter, Pattern, PySourceType, Stmt, TypeParam, WithItem,
-};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_parameter, walk_stmt, walk_with_item};
+use ruff_python_ast::{self as ast, Expr, Parameter, PySourceType, Stmt, TypeParam, WithItem};
 use ruff_python_stdlib::builtins::is_python_builtin;
 use ruff_python_stdlib::identifiers::is_identifier;
+use ty_python_semantic::SemanticModel;
 use ty_python_semantic::reified::{reified_class_reads, reified_type_param_names};
-use ty_python_semantic::types::context_params::implicit_context_arguments;
 use ty_python_semantic::types::ide_support::repeated_underscore_read_of;
 use ty_python_semantic::types::repeated_underscore::RepeatedUnderscoreRead;
-use ty_python_semantic::{HasType, SemanticModel};
 
 use crate::mapper::{Decline, Lowered};
 use crate::module_private::ModulePrivate;
@@ -79,116 +74,9 @@ pub(crate) fn gate_function(
     if let Some(refused) = module_private_reference(model, private, function, decorated_at_init) {
         return Err(Decline::new(refused));
     }
-    if source_type.is_basedpython()
-        && let Some(refused) = read_by_type(model, function)
-    {
-        return Err(Decline::new(refused));
-    }
     let mut scanner = Scanner { found: None };
     scanner.walk_function(function);
     scanner.into_result()
-}
-
-/// why `function` is not what its syntax alone says, where what the checker resolved something in
-/// it to is what the interpreted build writes there: a name read as the enum member an expected
-/// type gives it, a value converted to the type it is accepted as, an argument filled from the
-/// `context` around the call, an attribute answered by the conformance of the value it is read
-/// off, an operator an `extension` supplies
-///
-/// each is the question the transpiler asks before it writes one, so a frame that is asked all of
-/// them and has none reads its names, calls and attributes as python does
-fn read_by_type(model: &SemanticModel<'_>, function: &ast::StmtFunctionDef) -> Option<String> {
-    struct Reads<'m, 'db> {
-        model: &'m SemanticModel<'db>,
-        found: Option<String>,
-    }
-    impl Reads<'_, '_> {
-        fn refuse(&mut self, reason: impl Into<String>) {
-            if self.found.is_none() {
-                self.found = Some(reason.into());
-            }
-        }
-
-        fn call(&mut self, call: &ast::ExprCall) {
-            if !self.model.call_conversions(call).is_empty() {
-                self.refuse("an argument is converted to the type it is accepted as");
-            }
-            if let Some(callee) = call.func.inferred_type(self.model)
-                && !implicit_context_arguments(
-                    self.model.db(),
-                    &self.model.program_environment(),
-                    self.model.file(),
-                    callee,
-                    call,
-                )
-                .is_empty()
-            {
-                self.refuse("an argument is filled from the `context` around the call");
-            }
-        }
-    }
-    impl<'a> Visitor<'a> for Reads<'_, '_> {
-        fn visit_annotation(&mut self, _expr: &'a Expr) {}
-
-        fn visit_stmt(&mut self, stmt: &'a Stmt) {
-            if self.found.is_some() {
-                return;
-            }
-            if !self.model.statement_conversions(stmt).is_empty() {
-                self.refuse("a value is converted to the type it is accepted as");
-            }
-            walk_stmt(self, stmt);
-        }
-
-        fn visit_expr(&mut self, expr: &'a Expr) {
-            if self.found.is_some() {
-                return;
-            }
-            match expr {
-                Expr::Name(name) if name.ctx.is_load() => {
-                    if let Some(qualifier) = self.model.context_sensitive_qualifier(name) {
-                        self.refuse(format!(
-                            "`{0}` is read as `{qualifier}.{0}` by the type expected of it",
-                            name.id
-                        ));
-                    }
-                }
-                Expr::Attribute(attribute) => {
-                    if self.model.witness_dispatch(attribute).is_some() {
-                        self.refuse(format!(
-                            "`{}` is answered by the conformance of what it is read off",
-                            attribute.attr
-                        ));
-                    }
-                }
-                Expr::Call(call) => self.call(call),
-                _ => {}
-            }
-            if self.model.extension_operator_info(expr).is_some() {
-                self.refuse("an operator is supplied by an `extension`");
-            }
-            walk_expr(self, expr);
-        }
-
-        fn visit_pattern(&mut self, pattern: &'a Pattern) {
-            if let Pattern::MatchAs(ast::PatternMatchAs {
-                pattern: None,
-                name: Some(name),
-                ..
-            }) = pattern
-                && let Some(qualifier) = self.model.case_name_qualifier(name)
-            {
-                self.refuse(format!(
-                    "`case {name}` matches `{qualifier}.{name}` by the type of the subject"
-                ));
-            }
-            walk_pattern(self, pattern);
-        }
-    }
-    let mut reads = Reads { model, found: None };
-    reads.visit_parameters(&function.parameters);
-    reads.visit_body(&function.body);
-    reads.found
 }
 
 /// why `function` cannot reach one of the module's `private` symbols by the name the module

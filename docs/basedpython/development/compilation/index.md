@@ -126,6 +126,17 @@ where every basedpython-only marker is decided: a form the lowering understands
 is named and allowed, and every other one declines, which puts the function back
 on the twin the transpiler *did* lower
 
+a marker is only half of it. what the transpiler writes for a frame is decided by
+the types in it as well as by its syntax — `A(1)` of a generic class is written
+`A[int](1)`, a value is converted to the type it is accepted as, an attribute is
+renamed by who may read it — and none of that leaves a mark on the ast. so
+`by_irbuild::rewrites` reads every definition beside its definition in the twin,
+one syntax tree against the other, and a definition is lowered only where each
+difference between them is one a lowering here makes: the test an `x is T` is
+written as, the soundness check on a value, the per-call evaluation of a default.
+every other difference declines, whichever pass wrote it, so a rewrite the
+transpiler gains is refused until a lowering makes what it writes
+
 ## goals
 
 - **speed**, in that order of priority: hot numeric and string code first,

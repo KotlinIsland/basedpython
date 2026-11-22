@@ -45,6 +45,11 @@ use crate::mapper::{Decline, Lowered};
 /// the marker every spelling this gives out contains, and no source name can
 const MARKER: char = '$';
 
+/// the name the source writes for what is spelled `name`
+pub(crate) fn written(name: &str) -> &str {
+    name.split_once(MARKER).map_or(name, |(written, _)| written)
+}
+
 /// `function`, with each comprehension variable spelled apart from every other name
 pub(crate) fn scoped(function: &ast::StmtFunctionDef) -> Lowered<ast::StmtFunctionDef> {
     let mut function = function.clone();
