@@ -1565,6 +1565,55 @@ mod.Made.__init_subclass__.__qualname__
 # python: 'Made.__init_subclass__'; compiled: '__init_subclass__'
 ```
 
+### an interpreted subclass that names a class beside a compiled generic one
+
+python has `Generic` among the bases of a class that declares type parameters, and a compiled
+one has not. it publishes a `__class_getitem__` and an `__init_subclass__` in place of
+`Generic`'s, and each works out from the bases of the class python derived where `Generic`
+would have stood among them. two things are out of its reach. a class named ahead of it that
+has `Generic` for a base is found, with `Generic` behind it, before anything named between the
+two:
+
+```python
+class Failed[T](Exception):
+    pass
+
+
+# from another module
+class Mix:
+    def __class_getitem__(cls, item):
+        return "mix"
+
+
+class Interpreted[T]:
+    pass
+
+
+class Own(Interpreted, Mix, mod.Failed):
+    pass
+
+
+Own[int]  # python: 'mix'; compiled: TypeError
+```
+
+and an `__init_subclass__` that python finds between the last compiled generic class and
+`Generic` may go on to `Generic`'s or not, which is known only as it runs. the class it is
+handed is given no type parameters of its own, and answers with its base's:
+
+```python
+# from another module
+class Hooked:
+    def __init_subclass__(cls):
+        super().__init_subclass__()
+
+
+class Own(mod.Failed, Hooked, Exception):
+    pass
+
+
+Own.__parameters__  # python: (); compiled: (T,)
+```
+
 ### a value nothing verified, with its soundness check turned off
 
 the interpreted build checks a value whose type nothing verified where it meets a

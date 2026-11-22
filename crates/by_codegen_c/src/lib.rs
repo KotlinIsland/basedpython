@@ -1071,6 +1071,30 @@ fn publishes_init_subclass(module: &ModuleIr, class: &ClassIr) -> bool {
     init_subclass_allocator(module, class).is_some()
 }
 
+/// whether an `__init_subclass__` this class publishes gives an interpreted subclass its type
+/// parameters, as `Generic`'s does — see `By_WriteTypeParameters`
+///
+/// one the class wrote does not: python hands a subclass to it in place of `Generic`'s, and it
+/// goes on to the one a base of ours publishes where it goes on to `Generic`'s
+fn hands_on_type_parameters(module: &ModuleIr, class: &ClassIr) -> bool {
+    extends_with_type_parameters(module, class) && !defines_init_subclass(class)
+}
+
+/// whether python can derive a class from one whose python definition `Generic` is a base of
+fn extends_with_type_parameters(module: &ModuleIr, class: &ClassIr) -> bool {
+    class.mutable && carries_type_parameters(module, class)
+}
+
+/// whether a class publishes an `__init_subclass__` in place of `Generic`'s and for nothing
+/// else. one it publishes for another reason does this too, and a class of ours that extends
+/// one publishing it reaches that one through the mro
+fn publishes_generic_hook(module: &ModuleIr, class: &ClassIr) -> bool {
+    hands_on_type_parameters(module, class)
+        && !publishes_init_subclass(module, class)
+        && !in_module_base(module, class)
+            .is_some_and(|base| extends_with_type_parameters(module, base))
+}
+
 /// the class whose allocator the `__init_subclass__` [`publishes_init_subclass`] describes
 /// hands on
 ///
@@ -1096,31 +1120,53 @@ fn written_init_subclass(class: &ClassIr) -> Option<&Function> {
         .find(|method| method.name == "__init_subclass__")
 }
 
-/// the `__init_subclass__` [`publishes_init_subclass`] describes, and its method definition
+/// whether the class body wrote an `__init_subclass__`, as a method or by assigning one
+fn defines_init_subclass(class: &ClassIr) -> bool {
+    written_init_subclass(class).is_some()
+        || class
+            .constants
+            .iter()
+            .any(|name| name == "__init_subclass__")
+}
+
+/// the `__init_subclass__` [`publishes_init_subclass`] or [`publishes_generic_hook`] describes,
+/// and its method definition
 ///
 /// where the class wrote one, it is the written body that runs once the allocator is handed
 /// on, rather than the next `__init_subclass__` up the chain
 fn emit_init_subclass(module: &ModuleIr, class: &ClassIr) -> String {
     let type_name = class.type_name(module.name.dotted());
-    let Some(owner) = init_subclass_allocator(module, class) else {
-        return String::new();
+    // a class that recycles its instances defines its allocator further on
+    let (declared, owner, alloc) = match init_subclass_allocator(module, class) {
+        Some(owner) => {
+            let owner = owner.type_name(module.name.dotted());
+            (
+                format!(
+                    "static PyObject *{owner}_alloc(PyTypeObject *by_type, Py_ssize_t by_items);\n"
+                ),
+                owner.clone(),
+                format!("{owner}_alloc"),
+            )
+        }
+        None => (String::new(), type_name.clone(), "NULL".to_string()),
     };
-    let owner_name = owner.type_name(module.name.dotted());
     let body = match written_init_subclass(class) {
         Some(written) => format!(
-            "By_InitSubclassThen({type_name}_OBJ, {owner_name}_OBJ, {owner_name}_alloc, {}, args, nargs, kwnames)",
+            "    return By_InitSubclassThen({type_name}_OBJ, {owner}_OBJ, {alloc}, {}, args, nargs, kwnames);\n",
             written.wrapper_symbol(module.name.dotted())
         ),
+        None if hands_on_type_parameters(module, class) => format!(
+            "    return By_GenericInitSubclass({owner}_OBJ, {alloc}, args, nargs, kwnames);\n"
+        ),
         None => {
-            format!("By_InitSubclass({owner_name}_OBJ, {owner_name}_alloc, args, nargs, kwnames)")
+            format!("    return By_InitSubclass({owner}_OBJ, {alloc}, args, nargs, kwnames);\n")
         }
     };
-    // a class that recycles its instances defines its allocator further on
     format!(
-        "static PyObject *{owner_name}_alloc(PyTypeObject *by_type, Py_ssize_t by_items);\n\
+        "{declared}\
          static PyObject *{type_name}_init_subclass(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {{\n\
          \x20   (void)self;\n\
-         \x20   return {body};\n}}\n\n\
+         {body}}}\n\n\
          static PyMethodDef {type_name}_init_subclass_def =\n\
          \x20   {{\"__init_subclass__\", (PyCFunction)(void(*)(void)){type_name}_init_subclass, METH_FASTCALL | METH_KEYWORDS, NULL}};\n\n"
     )
@@ -1409,7 +1455,7 @@ fn emit_class_type(module: &ModuleIr, class: &ClassIr) -> String {
 
     let keeps_a_dict = instance_dict(module, class);
     out.push_str(&emit_absent_values(module, class));
-    if publishes_init_subclass(module, class) {
+    if publishes_init_subclass(module, class) || publishes_generic_hook(module, class) {
         out.push_str(&emit_init_subclass(module, class));
     }
     if frees_its_instances(module, class) {
@@ -1942,8 +1988,9 @@ fn defines_class_getitem(class: &ClassIr) -> bool {
             .any(|name| name == "__class_getitem__")
 }
 
-/// whether a class's construction has to ask at import that its `__class_getitem__` is
-/// `Generic`'s before the entry [`publishes_class_getitem`] writes may stand in for it
+/// whether a class's construction has to ask at import that its `__class_getitem__` and its
+/// `__init_subclass__` are `Generic`'s before the entries [`publishes_class_getitem`] and
+/// [`publishes_generic_hook`] write may stand in for them
 ///
 /// only the classes its bases bring can be found ahead of `Generic`'s, and a class with
 /// no bases brings none
@@ -1963,7 +2010,7 @@ fn carries_type_parameters(module: &ModuleIr, class: &ClassIr) -> bool {
         let Some(candidate) = current else {
             return false;
         };
-        if publishes_class_getitem(module, candidate) {
+        if candidate.generic {
             return true;
         }
         current = in_module_base(module, candidate);
@@ -1982,7 +2029,7 @@ fn emit_class_getitem(module: &ModuleIr, class: &ClassIr, type_name: &str) -> St
     }
     format!(
         "static PyObject *{type_name}_class_getitem(PyObject *cls, PyObject *item) {{\n\
-         \x20   return By_GenericClassGetitem(cls, item);\n}}\n"
+         \x20   return By_GenericClassGetitem({type_name}_OBJ, cls, item);\n}}\n"
     )
 }
 
@@ -12367,7 +12414,7 @@ fn emit_module_init(module: &ModuleIr) -> String {
             // a refusal here is a NULL with nothing raised, as each construction's own is
             let construction = if builds_on_a_generic_entry(module, class) {
                 format!(
-                    "(By_ClassGetitemIsGeneric(dict, {}) > 0 ? {construction} : (PyErr_Clear(), (PyObject *)NULL))",
+                    "(By_GenericAnswersFor(dict, {}) > 0 ? {construction} : (PyErr_Clear(), (PyObject *)NULL))",
                     c_string(&class.name)
                 )
             } else {
@@ -12867,7 +12914,12 @@ fn emit_module_init(module: &ModuleIr) -> String {
         if publishes_init_subclass(module, class) {
             let _ = writeln!(
                 installed,
-                "    if (By_PublishInitSubclass({type_name}_OBJ, &{type_name}_init_subclass_def) < 0) return -1;"
+                "    if ({}({type_name}_OBJ, &{type_name}_init_subclass_def) < 0) return -1;",
+                if written_init_subclass(class).is_some() {
+                    "By_PublishWrittenInitSubclass"
+                } else {
+                    "By_PublishInitSubclass"
+                }
             );
         }
         if publishes_new(class).is_some() {
@@ -12909,6 +12961,12 @@ fn emit_module_init(module: &ModuleIr) -> String {
                 let _ = writeln!(
                     installed,
                     "    if (By_CarryTypeParameters(by_twin[{slot}], {type_name}_OBJ) < 0) return -1;"
+                );
+            }
+            if publishes_generic_hook(module, class) {
+                let _ = writeln!(
+                    installed,
+                    "    if (By_PublishGenericHook(by_twin[{slot}], {type_name}_OBJ, &{type_name}_init_subclass_def) < 0) return -1;"
                 );
             }
         }

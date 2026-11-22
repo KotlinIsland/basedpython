@@ -4817,25 +4817,76 @@ static inline PyObject *By_MethodDescriptor(PyTypeObject *owner, PyMethodDef *de
     return PyDescr_NewMethod(owner, def);
 }
 
-/* whether a class made on `bases` is handed to an `__init_subclass__` other than `object`'s,
- * or -1 with an exception set
+/* what `type`'s own dict holds under `name`, borrowed, or NULL with nothing raised */
+static PyObject *By_OwnEntry(PyTypeObject *type, const char *name) {
+    PyObject *entry;
+#if PY_VERSION_HEX >= 0x030C0000
+    /* from 3.12 a builtin type keeps its dict outside the type */
+    PyObject *dict = PyType_GetDict(type);
+    entry = dict == NULL ? NULL : PyDict_GetItemString(dict, name);
+    Py_XDECREF(dict);
+#else
+    entry = type->tp_dict == NULL ? NULL : PyDict_GetItemString(type->tp_dict, name);
+#endif
+    if (entry == NULL) PyErr_Clear();
+    return entry;
+}
+
+/* `typing.Generic`, borrowed, or NULL with an exception set */
+static PyObject *By_Generic(void) {
+    static PyObject *generic = NULL;
+    if (generic == NULL) {
+        PyObject *typing = PyImport_ImportModule("typing");
+        if (typing == NULL) return NULL;
+        generic = PyObject_GetAttrString(typing, "Generic");
+        Py_DECREF(typing);
+    }
+    return generic;
+}
+
+/* the class whose `__init_subclass__` the one an emitted class publishes stands in for,
+ * borrowed, where `hook`, an entry of a type's dict, is one — see [`By_PublishInitSubclass`] and
+ * [`By_PublishGenericHook`] — or NULL where it is one somebody wrote
+ *
+ * what says so is what the function is bound to */
+static PyObject *By_HookStandsInFor(PyObject *hook) {
+    PyObject *function, *bound;
+    if (Py_TYPE(hook) != &PyClassMethod_Type) return NULL;
+    function = PyObject_GetAttrString(hook, "__func__");
+    if (function == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    bound = PyCFunction_Check(function) ? PyCFunction_GET_SELF(function) : NULL;
+    Py_DECREF(function);
+    return bound != NULL && PyType_Check(bound) ? bound : NULL;
+}
+
+/* whether a class made on `bases` is handed to an `__init_subclass__` of somebody's, or -1
+ * with an exception set
  *
  * `type.__new__` hands every class it makes to the first `__init_subclass__` up the new
  * class's mro, and that mro is made of the bases' own. so a hook is found exactly where one
- * of the bases finds one that is not `object`'s, whichever class wrote it */
+ * of the bases finds one that is not `object`'s, whichever class wrote it. one an emitted
+ * generic class publishes in place of `Generic`'s goes on up the mro and writes what module
+ * init writes again, so it is passed over for the one above it */
 static inline int By_HandedToInitSubclass(PyObject *bases) {
-    static PyObject *hook_name = NULL;
-    PyObject *object_hook;
-    Py_ssize_t at;
-    if (hook_name == NULL) {
-        hook_name = PyUnicode_InternFromString("__init_subclass__");
-        if (hook_name == NULL) return -1;
-    }
-    object_hook = _PyType_Lookup(&PyBaseObject_Type, hook_name);
+    Py_ssize_t at, above;
     for (at = 0; at < PyTuple_GET_SIZE(bases); at++) {
         PyObject *base = PyTuple_GET_ITEM(bases, at);
-        if (PyType_Check(base) && _PyType_Lookup((PyTypeObject *)base, hook_name) != object_hook) {
-            return 1;
+        PyObject *mro = PyType_Check(base) ? ((PyTypeObject *)base)->tp_mro : NULL;
+        for (above = 0; mro != NULL && above < PyTuple_GET_SIZE(mro); above++) {
+            PyTypeObject *owner = (PyTypeObject *)PyTuple_GET_ITEM(mro, above);
+            PyObject *hook =
+                owner == &PyBaseObject_Type ? NULL : By_OwnEntry(owner, "__init_subclass__");
+            PyObject *stands;
+            if (hook == NULL) continue;
+            /* `typing` is asked for only where the hook may be in place of `Generic`'s, so a
+             * module nothing generic is in does not import it */
+            stands = By_HookStandsInFor(hook);
+            if (stands == NULL || stands == (PyObject *)&PyBaseObject_Type) return 1;
+            if (By_Generic() == NULL) return -1;
+            if (stands != By_Generic()) return 1;
         }
     }
     return 0;
@@ -5018,60 +5069,244 @@ static inline PyObject *By_BuildClass(PyObject *module_dict, const char *name,
 }
 
 /* whether the class the module body made under `name` answers a subscript through
- * `Generic`'s `__class_getitem__`, or -1 with an exception set
+ * `Generic`'s `__class_getitem__`, and hands a class derived from it to `Generic`'s
+ * `__init_subclass__`, or -1 with an exception set
  *
  * that definition is python's own answer: its bases are the module body's, `Generic`
  * among them, and its mro is the one a `class` statement works out. a class any base
- * brings ahead of `Generic` that holds a `__class_getitem__` of its own is found first,
- * and the entry an emitted generic class publishes in `Generic`'s place would stand over
- * it. something other than a class under the name answers nothing here either */
-static inline int By_ClassGetitemIsGeneric(PyObject *module_dict, const char *name) {
-    static PyObject *key = NULL;
-    PyObject *typing, *generic, *twin;
-    int answer;
-    if (key == NULL) {
-        key = PyUnicode_InternFromString("__class_getitem__");
-        if (key == NULL) return -1;
-    }
-    twin = PyDict_GetItemString(module_dict, name);
+ * brings ahead of `Generic` that holds either of its own is found first, and the entries an
+ * emitted generic class publishes in `Generic`'s place would stand over it. a hook an emitted
+ * class publishes in place of `object`'s is none of python's. something other than a class
+ * under the name answers nothing here either */
+static inline int By_GenericAnswersFor(PyObject *module_dict, const char *name) {
+    PyObject *twin = PyDict_GetItemString(module_dict, name);
+    PyObject *generic, *mro;
+    Py_ssize_t at;
     if (twin == NULL || !PyType_Check(twin)) return 0;
-    typing = PyImport_ImportModule("typing");
-    if (typing == NULL) return -1;
-    generic = PyObject_GetAttrString(typing, "Generic");
-    Py_DECREF(typing);
+    generic = By_Generic();
     if (generic == NULL) return -1;
-    answer = PyType_Check(generic)
-             && _PyType_Lookup((PyTypeObject *)twin, key)
-                    == _PyType_Lookup((PyTypeObject *)generic, key);
-    Py_DECREF(generic);
-    return answer;
+    mro = ((PyTypeObject *)twin)->tp_mro;
+    for (at = 0; mro != NULL && at < PyTuple_GET_SIZE(mro); at++) {
+        PyTypeObject *holder = (PyTypeObject *)PyTuple_GET_ITEM(mro, at);
+        PyObject *hook;
+        if ((PyObject *)holder == generic) return 1;
+        if (By_OwnEntry(holder, "__class_getitem__") != NULL) return 0;
+        hook = By_OwnEntry(holder, "__init_subclass__");
+        if (hook != NULL && By_HookStandsInFor(hook) != (PyObject *)&PyBaseObject_Type) return 0;
+    }
+    return 0;
+}
+
+/* whether `type` is an emitted class python has `Generic` as a base of, where the emitted one
+ * does not: one that publishes a `__class_getitem__` in place of `Generic`'s, or that hands on
+ * its `__init_subclass__`
+ *
+ * a class `Generic` gave its type parameters is one it is a base of, and an emitted one has
+ * them without */
+static int By_IsEmittedGeneric(PyTypeObject *type, PyObject *generic) {
+    PyObject *entry, *hook;
+    if (PyType_IsSubtype(type, (PyTypeObject *)generic)
+        || By_OwnEntry(type, "__parameters__") == NULL) {
+        return 0;
+    }
+    entry = By_OwnEntry(type, "__class_getitem__");
+    if (entry != NULL && Py_TYPE(entry) == &PyClassMethodDescr_Type) return 1;
+    hook = By_OwnEntry(type, "__init_subclass__");
+    return hook != NULL && By_HookStandsInFor(hook) == generic;
+}
+
+/* the mro python works out for `cls`, whose emitted generic classes it has as a subclass of
+ * `Generic`: a new list, or NULL with an exception set
+ *
+ * the emitted ones are made without it, so `cls`'s own mro says nothing of where it stands
+ * among the classes a `class` statement names beside them. a set of bases python would have
+ * refused is answered with the mro `cls` has */
+static PyObject *By_PythonMro(PyTypeObject *cls, PyObject *generic) {
+    PyObject *mro = cls->tp_mro;
+    PyObject *bases, *orders, *out;
+    Py_ssize_t at, other, within;
+    int emitted = 0;
+    if (mro == NULL || cls->tp_bases == NULL) return PyList_New(0);
+    for (at = 0; at < PyTuple_GET_SIZE(mro) && !emitted; at++) {
+        emitted = By_IsEmittedGeneric((PyTypeObject *)PyTuple_GET_ITEM(mro, at), generic);
+    }
+    if (!emitted) return PySequence_List(mro);
+    bases = PySequence_List(cls->tp_bases);
+    if (bases == NULL) return NULL;
+    /* `class C[T](...)` names it after every base it was written with, and in place of the
+     * `object` a class written with none has */
+    if (By_IsEmittedGeneric(cls, generic)
+        && ((PyTuple_GET_ITEM(cls->tp_bases, 0) == (PyObject *)&PyBaseObject_Type
+             && PyList_SetSlice(bases, 0, 1, NULL) < 0)
+            || PyList_Append(bases, generic) < 0)) {
+        Py_DECREF(bases);
+        return NULL;
+    }
+    out = PyList_New(0);
+    orders = PyList_New(0);
+    if (out == NULL || orders == NULL || PyList_Append(out, (PyObject *)cls) < 0) goto failed;
+    for (at = 0; at < PyList_GET_SIZE(bases); at++) {
+        PyObject *order = By_PythonMro((PyTypeObject *)PyList_GET_ITEM(bases, at), generic);
+        int appended = order == NULL ? -1 : PyList_Append(orders, order);
+        Py_XDECREF(order);
+        if (appended < 0) goto failed;
+    }
+    if (PyList_Append(orders, bases) < 0) goto failed;
+    for (;;) {
+        PyObject *next = NULL;
+        int left = 0;
+        for (at = 0; at < PyList_GET_SIZE(orders) && next == NULL; at++) {
+            PyObject *order = PyList_GET_ITEM(orders, at);
+            if (PyList_GET_SIZE(order) == 0) continue;
+            left = 1;
+            next = PyList_GET_ITEM(order, 0);
+            for (other = 0; other < PyList_GET_SIZE(orders) && next != NULL; other++) {
+                PyObject *ahead = PyList_GET_ITEM(orders, other);
+                for (within = 1; within < PyList_GET_SIZE(ahead); within++) {
+                    if (PyList_GET_ITEM(ahead, within) == next) {
+                        next = NULL;
+                        break;
+                    }
+                }
+            }
+        }
+        if (next == NULL) {
+            if (left) {
+                Py_DECREF(out);
+                out = PySequence_List(mro);
+            }
+            break;
+        }
+        if (PyList_Append(out, next) < 0) goto failed;
+        for (at = 0; at < PyList_GET_SIZE(orders); at++) {
+            PyObject *order = PyList_GET_ITEM(orders, at);
+            if (PyList_GET_SIZE(order) > 0 && PyList_GET_ITEM(order, 0) == next
+                && PyList_SetSlice(order, 0, 1, NULL) < 0) {
+                goto failed;
+            }
+        }
+    }
+    Py_DECREF(orders);
+    Py_DECREF(bases);
+    return out;
+failed:
+    Py_XDECREF(out);
+    Py_XDECREF(orders);
+    Py_DECREF(bases);
+    return NULL;
+}
+
+/* whether a class past `owner` in `cls`'s mro holds an entry called `name`, leaving those of
+ * `object` and `Generic` aside and those of emitted generic classes where `ours` is 0. only
+ * then does it matter where python has `Generic` */
+static int By_HoldsPastOwner(PyObject *owner, PyTypeObject *cls, const char *name,
+                             PyObject *generic, int ours) {
+    PyObject *mro = cls->tp_mro;
+    Py_ssize_t at;
+    int past = 0;
+    for (at = 0; mro != NULL && at < PyTuple_GET_SIZE(mro); at++) {
+        PyTypeObject *holder = (PyTypeObject *)PyTuple_GET_ITEM(mro, at);
+        if (past && holder != &PyBaseObject_Type && (PyObject *)holder != generic
+            && By_OwnEntry(holder, name) != NULL
+            && (ours || !By_IsEmittedGeneric(holder, generic))) {
+            return 1;
+        }
+        past |= (PyObject *)holder == owner;
+    }
+    return 0;
+}
+
+/* the `__class_getitem__` python finds for `cls` past `owner`, an emitted generic class whose
+ * own entry was the one found, where a class brings one that python's mro puts ahead of
+ * `Generic`'s: a new reference in `*found`, and NULL where `Generic`'s is the one
+ *
+ * an emitted generic class holds its entry itself, ahead of every class named after it, where
+ * python reaches `Generic` only past the ones that come before it. what stands ahead of
+ * `owner` has already been asked, and may be what asked this */
+static int By_EntryAheadOfGeneric(PyObject *owner, PyTypeObject *cls, PyObject *generic,
+                                  PyObject **found) {
+    PyObject *mro;
+    Py_ssize_t at;
+    int past = 0;
+    *found = NULL;
+    if ((PyObject *)cls == owner
+        || !By_HoldsPastOwner(owner, cls, "__class_getitem__", generic, 0)) {
+        return 0;
+    }
+    mro = By_PythonMro(cls, generic);
+    if (mro == NULL) return -1;
+    for (at = 0; at < PyList_GET_SIZE(mro) && *found == NULL; at++) {
+        PyTypeObject *holder = (PyTypeObject *)PyList_GET_ITEM(mro, at);
+        if ((PyObject *)holder == generic) break;
+        if (past && !By_IsEmittedGeneric(holder, generic)) {
+            *found = Py_XNewRef(By_OwnEntry(holder, "__class_getitem__"));
+        }
+        past |= (PyObject *)holder == owner;
+    }
+    Py_DECREF(mro);
+    return 0;
+}
+
+/* whether python goes on from `owner`, an emitted generic class handed `cls` as it is made, to
+ * `Generic`'s `__init_subclass__`, or -1 with an exception set
+ *
+ * a hook somebody wrote that stands between them may not go on, and so may one past another
+ * emitted generic class, which is handed `cls` where the hooks ahead of it did go on */
+static int By_GenericHookIsNext(PyObject *owner, PyTypeObject *cls, PyObject *generic) {
+    PyObject *mro;
+    Py_ssize_t at;
+    int past = 0, next = 1;
+    if (!By_HoldsPastOwner(owner, cls, "__init_subclass__", generic, 1)) return 1;
+    mro = By_PythonMro(cls, generic);
+    if (mro == NULL) return -1;
+    for (at = 0; at < PyList_GET_SIZE(mro) && next; at++) {
+        PyTypeObject *holder = (PyTypeObject *)PyList_GET_ITEM(mro, at);
+        if ((PyObject *)holder == generic) break;
+        if (past && holder != &PyBaseObject_Type) {
+            PyObject *hook = By_OwnEntry(holder, "__init_subclass__");
+            next = !By_IsEmittedGeneric(holder, generic)
+                   && (hook == NULL
+                       || By_HookStandsInFor(hook) == (PyObject *)&PyBaseObject_Type);
+        }
+        past |= (PyObject *)holder == owner;
+    }
+    Py_DECREF(mro);
+    return next;
 }
 
 /* `cls[item]` for a generic class, as `Generic`'s `__class_getitem__` answers it
  *
- * what it answers is worked out from `cls.__parameters__` alone, which
- * [`By_CarryTypeParameters`] gives an emitted class, so it is called with the class itself:
- * from 3.12 the method is one written in C that refuses a class `Generic` is not a base of,
- * and what it calls is the function below */
-static inline PyObject *By_GenericClassGetitem(PyObject *cls, PyObject *item) {
+ * what it answers is worked out from `cls.__parameters__` alone, which an emitted class is
+ * given by [`By_CarryTypeParameters`] and a class python derives from one by
+ * [`By_WriteTypeParameters`], so it is called with the class itself: from 3.12 the method is
+ * one written in C that refuses a class `Generic` is not a base of, and what it calls is the
+ * function below */
+static inline PyObject *By_GenericClassGetitem(PyObject *owner, PyObject *cls, PyObject *item) {
     static PyObject *subscript = NULL;
+    PyObject *generic = By_Generic();
+    PyObject *ahead;
+    if (generic == NULL) return NULL;
+    if (By_EntryAheadOfGeneric(owner, (PyTypeObject *)cls, generic, &ahead) < 0) return NULL;
+    if (ahead != NULL) {
+        descrgetfunc bind = Py_TYPE(ahead)->tp_descr_get;
+        PyObject *bound = bind == NULL ? By_NewRef(ahead) : bind(ahead, NULL, cls);
+        PyObject *answer = bound == NULL ? NULL : PyObject_CallOneArg(bound, item);
+        Py_XDECREF(bound);
+        Py_DECREF(ahead);
+        return answer;
+    }
     if (subscript == NULL) {
+#if PY_VERSION_HEX >= 0x030C0000
         PyObject *typing = PyImport_ImportModule("typing");
         if (typing == NULL) return NULL;
-#if PY_VERSION_HEX >= 0x030C0000
         subscript = PyObject_GetAttrString(typing, "_generic_class_getitem");
-#else
-        {
-            PyObject *generic = PyObject_GetAttrString(typing, "Generic");
-            PyObject *bound = generic == NULL
-                                  ? NULL
-                                  : PyObject_GetAttrString(generic, "__class_getitem__");
-            if (bound != NULL) subscript = PyObject_GetAttrString(bound, "__func__");
-            Py_XDECREF(bound);
-            Py_XDECREF(generic);
-        }
-#endif
         Py_DECREF(typing);
+#else
+        PyObject *bound = PyObject_GetAttrString(generic, "__class_getitem__");
+        if (bound == NULL) return NULL;
+        subscript = PyObject_GetAttrString(bound, "__func__");
+        Py_DECREF(bound);
+#endif
         if (subscript == NULL) return NULL;
     }
     return PyObject_CallFunctionObjArgs(subscript, cls, item, NULL);
@@ -5096,15 +5331,127 @@ static inline int By_CarryTypeParameters(PyObject *twin, PyObject *type) {
     return 0;
 }
 
-/* [`By_BuildClass`] for a generic class that publishes a `__class_getitem__` in place of
- * `Generic`'s, which hands back the interpreted definition where a base brings one that
- * python finds first */
+/* refuse a class naming `Generic` ahead of an emitted generic class, or of one derived from
+ * one, as python refuses it: by making a class of bases that stand to each other as the ones it
+ * was written with do
+ *
+ * answers -1 with the refusal set */
+static int By_RefuseGenericFirst(PyObject *cls, PyObject *generic) {
+    PyObject *bases = ((PyTypeObject *)cls)->tp_bases;
+    PyObject *stood = PyTuple_New(PyTuple_GET_SIZE(bases));
+    PyObject *made;
+    Py_ssize_t at, above;
+    if (stood == NULL) return -1;
+    for (at = 0; at < PyTuple_GET_SIZE(bases); at++) {
+        PyTypeObject *base = (PyTypeObject *)PyTuple_GET_ITEM(bases, at);
+        PyObject *mro = base->tp_mro, *name, *told;
+        int brings = PyType_IsSubtype(base, (PyTypeObject *)generic);
+        if ((PyObject *)base == generic) {
+            PyTuple_SET_ITEM(stood, at, Py_NewRef(generic));
+            continue;
+        }
+        for (above = 0; mro != NULL && above < PyTuple_GET_SIZE(mro) && !brings; above++) {
+            brings = By_IsEmittedGeneric((PyTypeObject *)PyTuple_GET_ITEM(mro, above), generic);
+        }
+        name = PyObject_GetAttrString((PyObject *)base, "__name__");
+        told = name == NULL ? NULL
+                            : PyObject_CallFunction((PyObject *)&PyType_Type, "O(O){s()}", name,
+                                                    brings ? generic
+                                                           : (PyObject *)&PyBaseObject_Type,
+                                                    "__orig_bases__");
+        Py_XDECREF(name);
+        if (told == NULL) {
+            Py_DECREF(stood);
+            return -1;
+        }
+        PyTuple_SET_ITEM(stood, at, told);
+    }
+    made = PyObject_CallFunction((PyObject *)&PyType_Type, "sO{}", ((PyTypeObject *)cls)->tp_name,
+                                 stood);
+    Py_DECREF(stood);
+    if (made != NULL) {
+        Py_DECREF(made);
+        PyErr_Format(PyExc_TypeError, "%R names Generic ahead of a generic class", cls);
+    }
+    return -1;
+}
+
+/* whether `cls` was written with `Generic` ahead of `owner`, an emitted generic class, or of one
+ * derived from it, or -1 with an exception set
+ *
+ * a base written with type arguments is an alias, and a `Generic` written ahead of one is not
+ * a base of the class. nor was one written that `typing` put among the bases for an alias */
+static int By_NamesGenericFirst(PyObject *cls, PyObject *owner, PyObject *generic) {
+    PyObject *written = By_OwnEntry((PyTypeObject *)cls, "__orig_bases__");
+    PyObject *bases = ((PyTypeObject *)cls)->tp_bases;
+    Py_ssize_t at;
+    int named = 0;
+    if (written == NULL || !PyTuple_Check(written) || bases == NULL) return 0;
+    for (at = 0; at < PyTuple_GET_SIZE(bases) && !named; at++) {
+        named = PyTuple_GET_ITEM(bases, at) == generic;
+    }
+    if (!named) return 0;
+    named = 0;
+    for (at = 0; at < PyTuple_GET_SIZE(written); at++) {
+        PyObject *base = PyTuple_GET_ITEM(written, at);
+        if (PyType_Check(base)) {
+            if (named && PyType_IsSubtype((PyTypeObject *)base, (PyTypeObject *)owner)) return 1;
+        } else {
+            PyObject *origin = PyObject_GetAttrString(base, "__origin__");
+            if (origin == NULL) {
+                if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return -1;
+                PyErr_Clear();
+            }
+            named |= origin == generic;
+            Py_XDECREF(origin);
+        }
+    }
+    return 0;
+}
+
+/* the type parameters of a class python derives from `owner`, an emitted generic class, as
+ * `Generic.__init_subclass__` writes them as the class is made
+ *
+ * a class `Generic` is a base of has been handed that hook itself. any other is told by a
+ * class that has `Generic` for its one base and was written with the same bases, so what they
+ * add up to, and what is refused in them, is `typing`'s own answer. it is written as that hook
+ * writes it, through the class's metaclass, and only where python gets as far as that hook */
+static int By_WriteTypeParameters(PyObject *owner, PyObject *cls) {
+    PyObject *generic, *written, *parameters;
+    int failed, next;
+    if (cls == owner || ((PyTypeObject *)cls)->tp_dict == NULL) return 0;
+    generic = By_Generic();
+    if (generic == NULL) return -1;
+    if (PyType_IsSubtype((PyTypeObject *)cls, (PyTypeObject *)generic)) return 0;
+    next = By_GenericHookIsNext(owner, (PyTypeObject *)cls, generic);
+    if (next <= 0) return next;
+    written = By_OwnEntry((PyTypeObject *)cls, "__orig_bases__");
+    if (written == NULL) {
+        parameters = PyTuple_New(0);
+    } else {
+        PyObject *module = By_OwnEntry((PyTypeObject *)cls, "__module__");
+        PyObject *told = PyObject_CallFunction(
+            (PyObject *)&PyType_Type, "s(O){sOsO}", ((PyTypeObject *)cls)->tp_name, generic,
+            "__module__", module == NULL ? Py_None : module, "__orig_bases__", written);
+        if (told == NULL) return -1;
+        parameters = PyObject_GetAttrString(told, "__parameters__");
+        Py_DECREF(told);
+    }
+    if (parameters == NULL) return -1;
+    failed = PyObject_SetAttrString(cls, "__parameters__", parameters);
+    Py_DECREF(parameters);
+    return failed;
+}
+
+/* [`By_BuildClass`] for a generic class that publishes a `__class_getitem__` and an
+ * `__init_subclass__` in place of `Generic`'s, which hands back the interpreted definition
+ * where a base brings one of its own that python finds first */
 static inline PyObject *By_BuildGenericClass(PyObject *module_dict, const char *name,
                                              PyObject *bases, PyObject *kwds,
                                              PyMethodDef *methods, PyType_Spec *spec,
                                              int through_metaclass,
                                              const By_ClassConstants *constants) {
-    int generic = By_ClassGetitemIsGeneric(module_dict, name);
+    int generic = By_GenericAnswersFor(module_dict, name);
     if (generic <= 0) {
         Py_XDECREF(bases);
         return generic < 0 ? NULL : By_LookupGlobalString(module_dict, name);
@@ -11108,10 +11455,11 @@ static PyObject *By_ObjectNew(PyObject *owner, allocfunc alloc, PyObject *const 
  * its own and chains up with `super()` still reaches this.
  *
  * it is wrapped as the `classmethod` a class statement makes of an `__init_subclass__`, and
- * fills no slot, so nothing else about the type changes by its being there */
-static inline int By_PublishInitSubclass(PyObject *type, PyMethodDef *def) {
+ * fills no slot, so nothing else about the type changes by its being there. the class whose
+ * own it stands in for is what the function is bound to — see [`By_HookStandsInFor`] */
+static int By_PublishInitSubclassOf(PyObject *type, PyMethodDef *def, PyObject *stands_in_for) {
     PyTypeObject *owner = (PyTypeObject *)type;
-    PyObject *function = By_NativeEntryFunction(def);
+    PyObject *function = By_NativeEntryFunctionOf(def, stands_in_for);
     if (function == NULL) return -1;
     PyObject *published = PyClassMethod_New(function);
     Py_DECREF(function);
@@ -11122,9 +11470,32 @@ static inline int By_PublishInitSubclass(PyObject *type, PyMethodDef *def) {
     return stored;
 }
 
-/* the body of a published `__init_subclass__`: hand `cls` the allocator, then go on up the
- * chain exactly as a written one calling `super().__init_subclass__(...)` would, with every
- * argument it was given — so a keyword no class takes is refused in python's own words */
+/* [`By_PublishInitSubclassOf`] for a class that wrote none */
+static inline int By_PublishInitSubclass(PyObject *type, PyMethodDef *def) {
+    return By_PublishInitSubclassOf(type, def, (PyObject *)&PyBaseObject_Type);
+}
+
+/* [`By_PublishInitSubclassOf`] for a class that wrote one, which stands in for none */
+static inline int By_PublishWrittenInitSubclass(PyObject *type, PyMethodDef *def) {
+    return By_PublishInitSubclassOf(type, def, NULL);
+}
+
+/* publish the `__init_subclass__` an emitted generic class has in place of `Generic`'s, which
+ * gives each class python derives from it its type parameters — see
+ * [`By_WriteTypeParameters`]
+ *
+ * nothing is published on a class left to its interpreted definition */
+static inline int By_PublishGenericHook(PyObject *twin, PyObject *type, PyMethodDef *def) {
+    PyObject *generic;
+    if (twin == type || !PyType_Check(type)) return 0;
+    generic = By_Generic();
+    return generic == NULL ? -1 : By_PublishInitSubclassOf(type, def, generic);
+}
+
+/* the body of a published `__init_subclass__`: hand `cls` the allocator, where there is one
+ * to hand on, then go on up the chain exactly as a written one calling
+ * `super().__init_subclass__(...)` would, with every argument it was given — so a keyword no
+ * class takes is refused in python's own words */
 static PyObject *By_InitSubclass(PyObject *owner, allocfunc alloc, PyObject *const *args,
                                  Py_ssize_t nargsf, PyObject *kwnames) {
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
@@ -11138,7 +11509,7 @@ static PyObject *By_InitSubclass(PyObject *owner, allocfunc alloc, PyObject *con
         return NULL;
     }
     cls = args[0];
-    By_AdoptAllocator((PyTypeObject *)cls, owner, alloc);
+    if (alloc != NULL) By_AdoptAllocator((PyTypeObject *)cls, owner, alloc);
     above = PyObject_CallFunctionObjArgs((PyObject *)&PySuper_Type, owner, cls, NULL);
     if (above == NULL) return NULL;
     next = PyObject_GetAttrString(above, "__init_subclass__");
@@ -11146,6 +11517,26 @@ static PyObject *By_InitSubclass(PyObject *owner, allocfunc alloc, PyObject *con
     if (next == NULL) return NULL;
     result = PyObject_Vectorcall(next, args + 1, nargs - 1, kwnames);
     Py_DECREF(next);
+    return result;
+}
+
+/* [`By_InitSubclass`] for a generic class, which gives `cls` its type parameters once the hooks
+ * above have run, as `Generic`'s does
+ *
+ * an emitted class has no `Generic` among its bases, so nothing in python's own linearisation
+ * puts one before it: a class naming `Generic` first is refused here, ahead of any hook */
+static PyObject *By_GenericInitSubclass(PyObject *owner, allocfunc alloc, PyObject *const *args,
+                                        Py_ssize_t nargsf, PyObject *kwnames) {
+    PyObject *generic = By_Generic();
+    PyObject *cls, *result;
+    if (generic == NULL) return NULL;
+    cls = PyVectorcall_NARGS(nargsf) > 0 && PyType_Check(args[0]) ? args[0] : NULL;
+    if (cls != NULL && PyType_IsSubtype((PyTypeObject *)cls, (PyTypeObject *)generic)) {
+        int first = By_NamesGenericFirst(cls, owner, generic);
+        if (first < 0 || (first && By_RefuseGenericFirst(cls, generic) < 0)) return NULL;
+    }
+    result = By_InitSubclass(owner, alloc, args, nargsf, kwnames);
+    if (result != NULL && By_WriteTypeParameters(owner, cls) < 0) Py_CLEAR(result);
     return result;
 }
 

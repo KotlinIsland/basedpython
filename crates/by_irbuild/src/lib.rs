@@ -6315,6 +6315,7 @@ fn class_fields(
     };
     metaclass_carries_the_body(db, model, class, base.as_ref(), layouts)?;
     runs_no_written_init_subclass(suite, class, base.as_ref(), layouts)?;
+    leaves_subclasses_to_generic(class)?;
     finalizer_reaches_a_dealloc_of_ours(class, base.as_ref())?;
     let mut fields =
         presence_where_a_finalizer_reads(db, env, model, suite, layouts, class, fields);
@@ -6556,6 +6557,31 @@ fn metaclass_carries_the_body(
     {
         return Err(Decline::new(
             "a property on a class built through its metaclass is not lowered yet",
+        ));
+    }
+    Ok(())
+}
+
+/// whether a generic class leaves the classes python derives from it to `Generic`'s
+/// `__init_subclass__`
+///
+/// that hook gives such a class its type parameters, and an emitted class, which `Generic` is
+/// no base of, publishes one in its place. one the class wrote is handed the class instead,
+/// and whether it goes on to `Generic`'s is known only as it runs:
+///
+/// ```python
+/// class Registered[T]:
+///     def __init_subclass__(cls) -> None:
+///         REGISTRY.append(cls)
+///
+/// class Own(Registered): ...
+///
+/// Own[int]  # `Registered`'s type parameter, which nothing gave `Own` its own in place of
+/// ```
+fn leaves_subclasses_to_generic(class: &ast::StmtClassDef) -> Lowered<()> {
+    if class.type_params.is_some() && class_body_binds(&class.body, "__init_subclass__") {
+        return Err(Decline::new(
+            "`__init_subclass__` of a generic class stands ahead of `Generic`'s, which is what gives a class derived from it its type parameters",
         ));
     }
     Ok(())

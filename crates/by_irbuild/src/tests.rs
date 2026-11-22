@@ -6302,6 +6302,30 @@ fn a_decorator_over_a_method_python_makes_a_class_method_keeps_the_decline() {
 }
 
 #[test]
+fn a_generic_class_that_writes_an_init_subclass_declines() {
+    for hook in [
+        "def __init_subclass__(cls) -> None:\n        return None",
+        "@classmethod\n    def __init_subclass__(cls) -> None:\n        return None",
+        "__init_subclass__ = None",
+    ] {
+        let reasons = declines(&format!("class Box[T]:\n    {hook}\n"));
+        assert!(
+            reasons
+                .iter()
+                .any(|(name, reason)| name == "Box"
+                    && reason.contains("stands ahead of `Generic`'s")),
+            "{hook}: {reasons:?}"
+        );
+    }
+    // a class that declares no type parameters has no `Generic` of its own to go on to, and the
+    // one it derives from is reached as python reaches `Generic`'s
+    let reasons = declines(
+        "class Box[T]:\n    def get(self) -> int:\n        return 1\n\n\nclass Child(Box):\n    def __init_subclass__(cls) -> None:\n        return None\n",
+    );
+    assert!(reasons.is_empty(), "{reasons:?}");
+}
+
+#[test]
 fn a_class_only_its_metaclass_builds_declines_under_a_written_init_subclass() {
     // the module body already handed the class it made to the hook, and calling the
     // metaclass at init makes a second class and runs the hook again. the hook is found

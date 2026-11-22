@@ -294,7 +294,10 @@ M0, M1 and M2 are done. what exists:
     python finds ahead of `Generic`'s keeps it: one a base of ours wrote is inherited, and
     anywhere else the class is left to its interpreted definition at import. an emitted class
     has no `Generic` among its bases, so it publishes the `__init_subclass__` that gives a class
-    python derives from it the type parameters its bases spell
+    python derives from it the type parameters its bases spell. whether an `__init_subclass__`
+    that python finds ahead of `Generic`'s goes on to it is known only as it runs, so a generic
+    class that writes one is declined, and one a base brings leaves the class to its interpreted
+    definition at import
 
 - **type expressions** — the ones a frame evaluates: the type arguments of `Box[int](1)`
     and those a typing construct is handed, `cast(list[int], xs)`. the checker's type for

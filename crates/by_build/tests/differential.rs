@@ -955,6 +955,75 @@ def _outcome(fn, *args):
     except BaseException as e:
         return e
 
+# what a class statement makes of `bases`, evaluated where `m`'s names and `typing` are
+def _class_of(m, body):
+    import typing
+    names = {**vars(typing), 'typing': typing, **vars(m), '__name__': 'made'}
+    exec(body, names)
+    return names['Own']
+
+def _parameters(own):
+    return (own.__parameters__, '__parameters__' in vars(own),
+            str(_outcome(lambda: own[int])), str(_outcome(lambda: own[int, str])))
+
+def _made(m, bases):
+    try:
+        own = _class_of(m, f'class Own({bases}): pass')
+    except TypeError as error:
+        return (type(error).__name__, str(error))
+    return ('made', *_parameters(own))
+
+# what python makes of a class of `bases`, some of them python classes with a hook of their own,
+# what it answers, and what the hooks saw
+def _beside(m, bases):
+    import typing
+    seen = []
+    class Get:
+        def __class_getitem__(cls, item):
+            return ('get', cls.__name__, str(item))
+    class GetOn:
+        def __class_getitem__(cls, item):
+            return ('on', super().__class_getitem__(item))
+    class GetOn2:
+        def __class_getitem__(cls, item):
+            return ('on2', super().__class_getitem__(item))
+    class Stop:
+        def __init_subclass__(cls, **kw):
+            seen.append(('stop', cls.__name__, str(getattr(cls, '__parameters__', 'none'))))
+    class On:
+        def __init_subclass__(cls, **kw):
+            super().__init_subclass__(**kw)
+            seen.append(('on', cls.__name__, str(getattr(cls, '__parameters__', 'none'))))
+    class Python(typing.Generic[m.V]):
+        def __class_getitem__(cls, item):
+            return ('python', super().__class_getitem__(item))
+    class Told(type):
+        def __setattr__(cls, name, value):
+            seen.append((name, str(value)))
+            super().__setattr__(name, value)
+    class Refuses(type):
+        def __setattr__(cls, name, value):
+            raise ValueError(name)
+    names = {**vars(typing), 'typing': typing, **vars(m), '__name__': 'made', **locals()}
+    try:
+        exec(f'class Own({bases}): pass', names)
+    except (TypeError, ValueError) as error:
+        return (type(error).__name__, str(error), seen)
+    own = names['Own']
+    return (*_parameters(own), [c.__name__ for c in own.__mro__ if c is not typing.Generic], seen)
+
+# the type parameters of a class several python ones away from a compiled one
+def _parameter_chain(m):
+    return [_parameters(_class_of(m, body)) for body in (
+        'class A(Err[W]): pass\\nclass B(A[W]): pass\\nclass Own(B[V]): pass',
+        'class A(Err[W]): pass\\nclass Own(A): pass',
+        'class A(Err[W]): pass\\nclass Own(A[int]): pass',
+        'class A(Err[W]): pass\\nclass Own(A[V], Generic[V]): pass',
+        'class A(Err[W]): pass\\nclass B(Err[V]): pass\\nclass Own(A[W], B[V]): pass',
+        'class A(Err[W]):\\n def __init_subclass__(cls): pass\\nclass Own(A[V]): pass',
+        'class A: pass\\nclass B(Err[W]): pass\\nclass Own(A, B[V]): pass',
+    )]
+
 # a subclass of `base` whose `name` rebinds `len` in `module` to answer `n`, then answers
 # as `answer` would
 def _sub(module, base, name, n, answer):
@@ -1507,6 +1576,23 @@ fn agree_python(tag: &str, source: &str, calls: &[&str]) {
 /// as [`agree_python`], handing back the directory the compiled leg was built into
 fn agree_python_built(tag: &str, source: &str, calls: &[&str]) -> Option<Scratch> {
     agree_in(tag, source, calls, false, by_irbuild::Language::Python)
+}
+
+/// as [`agree_leaving`], of a python module
+fn agree_python_built_leaving(
+    tag: &str,
+    source: &str,
+    calls: &[&str],
+    left: &[&str],
+) -> Option<Scratch> {
+    agree_built(
+        tag,
+        source,
+        calls,
+        Left::Exactly(left),
+        by_irbuild::Language::Python,
+        Config::default(),
+    )
 }
 
 /// as [`agree_python`], but the source is expected to contain declined functions
@@ -49893,14 +49979,13 @@ class Small(Box):
 
 #[test]
 fn a_compiled_generic_class_answers_a_subscript_as_generic_does() {
-    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 13))) {
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 12))) {
         return;
     }
-    // what `Box[...]` answers is worked out from the class's type parameters: a default is
-    // filled in, a pack takes what is left, a parameter specification takes a list, `None` is
-    // its type and a string a forward reference, too many are refused, and an alias over a
-    // type variable takes the argument later. an alias made by the class's own hand knew
-    // none of it
+    // what `Box[...]` answers is worked out from the class's type parameters: a pack takes what
+    // is left, a parameter specification takes a list, `None` is its type and a string a forward
+    // reference, too many are refused, and an alias over a type variable takes the argument
+    // later. an alias made by the class's own hand knew none of it
     let Some(compiled) = agree_python_built(
         "genericalias",
         "\
@@ -49912,10 +49997,6 @@ V = TypeVar('V')
 class Box[T]:
     def __init__(self, x: T) -> None:
         self.x = x
-
-
-class Second[A, B = str]:
-    pass
 
 
 class Pack[A, *Ts]:
@@ -49940,7 +50021,6 @@ class Plain:
 ",
         &[
             "[(a, type(a).__name__, a.__args__) for a in (m.Box[int], m.Box[None], m.Box['Later'])]",
-            "(m.Second[int], m.Second[int, bytes])",
             "(m.Pack[int], m.Pack[int, str, bytes], m.Pack[int, *tuple[str, ...]])",
             "(m.Spec[int, str], m.Spec[[int, str]], m.Spec[...])",
             "[str(_capture(lambda: c[int, str])) for c in (m.Box, m.Child, m.Plain)]",
@@ -49963,9 +50043,279 @@ class Plain:
             &python,
             &compiled,
             "import by_diff_genericalias as m\n\
-             print([type(vars(c)['__class_getitem__']).__name__ for c in (m.Box, m.Second, m.Pack)])\n",
+             print([type(vars(c)['__class_getitem__']).__name__ for c in (m.Box, m.Pack, m.Deeper)])\n",
         ),
         "['classmethod_descriptor', 'classmethod_descriptor', 'classmethod_descriptor']"
+    );
+}
+
+#[test]
+fn a_compiled_generic_class_fills_in_a_default_type_argument() {
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 13))) {
+        return;
+    }
+    agree_python(
+        "genericdefault",
+        "\
+class Second[A, B = str]:
+    pass
+
+
+class Given[A, *Ts = *tuple[int, str]]:
+    pass
+",
+        &["(m.Second[int], m.Second[int, bytes], m.Given[int], m.Given[int, bytes])"],
+    );
+}
+
+#[test]
+fn a_class_python_derives_from_a_compiled_generic_one_has_the_parameters_its_bases_spell() {
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 12))) {
+        return;
+    }
+    // `Generic` works a class's parameters out of the bases it was written with as the class is
+    // made, and refuses what they do not add up to. a compiled class has no `Generic` among its
+    // bases, so what it publishes in place of that hook does it
+    let Some(compiled) = agree_python_built(
+        "genericsubclass",
+        "\
+import typing
+from typing import Generic, TypeVar
+
+V = TypeVar('V')
+W = TypeVar('W')
+
+
+class Err[T](Exception):
+    pass
+
+
+class Two[A, B](Err):
+    pass
+
+
+class Field[T](Exception):
+    def __init__(self, x: int) -> None:
+        self.x = x
+        if x:
+            self.y = 2
+
+    def get(self) -> int:
+        return self.x
+
+
+class OwnGet[T](Exception):
+    def __class_getitem__(cls, item: object) -> object:
+        return ('own', cls.__name__, item)
+",
+        &[
+            "[_made(m, b)[1:] for b in ('Err[W]', 'Err', 'Err[int]', 'Err[list[W]]', 'Err[typing.Union[V, W]]')]",
+            "[_made(m, b)[1:] for b in ('Two[W, V]', 'Two[W, int]', 'Two[W, W]', 'Two[int, str]')]",
+            "[_made(m, b)[1:] for b in ('Err[W], Generic[W]', 'Err[W], Generic[V, W]', 'Generic[W], Err[W]')]",
+            "[_made(m, b) for b in ('Err[W], Generic[V]', 'Generic[V], Err[W]', 'Generic[W], Err', 'Err, Generic')]",
+            "[_made(m, b)[1:] for b in ('Field[W]', 'Field', 'OwnGet[W]', 'OwnGet')]",
+            "[_made(m, b)[1:] for b in ('Err[W], list', 'Err[W], typing.Iterable[V]')]",
+            "_made(m, 'Err[W], tag=3')",
+            "_parameter_chain(m)",
+            "(lambda t: [t.new_class('Own', (b,)).__parameters__ for b in (m.Err, m.Err[m.W], m.Err[int])])(__import__('types'))",
+            "(m.OwnGet[int], m.OwnGet.__parameters__, m.Field.__parameters__)",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_genericsubclass as m\n\
+             print(type(m.Field.get).__name__, type(m.Err.__init_subclass__.__self__).__name__)\n",
+        ),
+        "method_descriptor type"
+    );
+}
+
+#[test]
+fn what_a_class_derived_from_a_compiled_generic_one_is_handed_to_is_found_where_python_finds_it() {
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 12))) {
+        return;
+    }
+    // python has `Generic` after every class that brings it, and a compiled class brings it
+    // without having it among its bases. so a class named between two compiled ones is ahead of
+    // `Generic`, and one named after the last of them may not be
+    let Some(compiled) = agree_python_built(
+        "genericbeside",
+        "\
+from typing import Generic, TypeVar
+
+V = TypeVar('V')
+W = TypeVar('W')
+
+
+class One[T](Exception):
+    pass
+
+
+class Two[T](Exception):
+    pass
+
+
+class Bare[T]:
+    pass
+
+
+class Field[T]:
+    def __init__(self, x: int) -> None:
+        self.x = x
+        if x:
+            self.y = 2
+
+
+class UnderBare(Bare):
+    pass
+
+
+class UnderField(Field):
+    pass
+
+
+class Plain:
+    def __init__(self, x: int) -> None:
+        self.x = x
+        if x:
+            self.y = 2
+
+
+class Middle(Plain):
+    def at(self) -> int:
+        return 1
+
+
+class Over[T](Middle):
+    def over(self) -> int:
+        return 1
+",
+        &[
+            "_beside(m, 'One[V], Get, Two[V]')",
+            "_beside(m, 'One[V], Get, Two[V], Generic[V]')",
+            "_beside(m, 'One[V], Get')",
+            "_beside(m, 'Get, One[V]')",
+            "_beside(m, 'One[V], Get, Exception')",
+            "_beside(m, 'One[V], GetOn, Two[V]')",
+            "_beside(m, 'One[V], GetOn, Two[V], Generic[V]')",
+            "_beside(m, 'One[V], GetOn, GetOn2, Two[V], Generic[V]')",
+            "_beside(m, 'One[V], Python[V], Two[V]')",
+            "_beside(m, 'Field[V], Get')",
+            "_beside(m, 'Field[V], Stop')",
+            "_beside(m, 'Bare[V], Get')",
+            "_beside(m, 'One[V], Two[W], Get')",
+            "_beside(m, 'One[V], Stop, Two[V]')",
+            "_beside(m, 'One[V], On, Two[V]')",
+            "_beside(m, 'One[V], Stop, Two[V], Generic[V]')",
+            "_beside(m, 'Bare[V], Stop')",
+            "_beside(m, 'One[V], On, Two[V], Stop, Exception')",
+            "_beside(m, 'Stop, One[V], On, Two[V]')",
+            "_beside(m, 'On, Field[V]')",
+            "_beside(m, 'Stop, Field[V]')",
+            "_beside(m, 'Over[V]')",
+            "_beside(m, 'Over[V], On')",
+            "_beside(m, 'One[V], Two[V], metaclass=Told')",
+            "_beside(m, 'Field[V], metaclass=Told')",
+            "_beside(m, 'One[V], metaclass=Refuses')",
+            "_beside(m, 'typing.Iterable[V], Bare')",
+            "_beside(m, 'typing.Iterable[V], Bare[V]')",
+            "_beside(m, 'typing.Iterable[V], Generic[V], Bare')",
+            "_beside(m, 'Bare, typing.Iterable[V]')",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_genericbeside as m\n\
+             print([type(vars(c)[n]).__name__ for c, n in ((m.One, '__class_getitem__'), (m.Over, 'over'))])\n",
+        ),
+        "['classmethod_descriptor', 'method_descriptor']"
+    );
+}
+
+#[test]
+fn a_generic_class_whose_init_subclass_stands_ahead_of_generics_is_left_to_python() {
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 12))) {
+        return;
+    }
+    // whether a hook goes on to `Generic`'s, which gives a class its type parameters, is known
+    // only as it runs. so a class that wrote one is left to its interpreted definition, and one
+    // whose base brings one is as the module is imported
+    let Some(compiled) = agree_python_built_leaving(
+        "generichook",
+        "\
+import string
+from typing import TypeVar
+
+V = TypeVar('V')
+SEEN: list[object] = []
+
+
+class Stops[T](Exception):
+    def __init_subclass__(cls) -> None:
+        SEEN.append(cls.__name__)
+
+
+class GoesOn[T](Exception):
+    def __init_subclass__(cls) -> None:
+        super(GoesOn, cls).__init_subclass__()
+        SEEN.append(cls.__parameters__)
+
+
+class Assigned[T](Exception):
+    __init_subclass__ = classmethod(lambda cls: None)
+
+
+class Text[T](string.Template):
+    def length(self) -> int:
+        return 3
+
+
+class Root[T](Exception):
+    def at(self) -> int:
+        return 1
+
+
+class Leaf(Root):
+    def __init_subclass__(cls) -> None:
+        SEEN.append(cls.__name__)
+",
+        &[
+            "[_made(m, b) for b in ('Stops', 'Stops[V]', 'Stops[int]')]",
+            "[_made(m, b) for b in ('GoesOn', 'GoesOn[V]', 'GoesOn[int]')]",
+            "[_made(m, b) for b in ('Assigned', 'Assigned[V]')]",
+            "[_made(m, b) for b in ('Text', 'Text[V]')]",
+            "[_made(m, b) for b in ('Root', 'Root[V]', 'Leaf')]",
+            "m.SEEN",
+        ],
+        &["Stops", "GoesOn", "Assigned"],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_generichook as m\n\
+             print(type(m.Text.length).__name__, type(m.Root.at).__name__)\n",
+        ),
+        "function method_descriptor"
     );
 }
 
