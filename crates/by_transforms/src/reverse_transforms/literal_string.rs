@@ -52,7 +52,7 @@ impl<'src> LiteralStringReverse<'src> {
     }
 
     fn rewrite_annotation(&mut self, annotation: &Expr) {
-        walk_one_type_expr(annotation, self);
+        walk_one_type_expr(annotation, Some(self.types), self);
     }
 }
 

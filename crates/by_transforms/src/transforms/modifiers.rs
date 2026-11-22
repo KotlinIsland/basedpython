@@ -57,6 +57,47 @@ fn visibility_of(modifier: &str) -> MemberVisibility {
     }
 }
 
+/// where a class is declared, which decides what a visibility keyword makes of its name
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassPlace {
+    Module,
+    ClassBody,
+    /// a function's body, where a visibility keyword renames nothing
+    Function,
+}
+
+/// the name the visibility keyword written on `class` gives it, declared at `place`. `None`
+/// when no keyword renames it
+pub(crate) fn renamed_class(
+    source: &str,
+    written: WrittenNames,
+    class: &StmtClassDef,
+    place: ClassPlace,
+) -> Option<String> {
+    let keyword =
+        class
+            .decorator_list
+            .iter()
+            .find_map(|decorator| match &decorator.expression {
+                Expr::Name(name)
+                    if matches!(name.id.as_str(), "private" | "protected")
+                        && super::source_util::is_synthetic_decorator(source, decorator) =>
+                {
+                    Some(name.id.as_str())
+                }
+                _ => None,
+            })?;
+    match place {
+        ClassPlace::Module => Some(written.module_private(class.name.as_str())),
+        // a nested class is a member like any other: its visibility is spelled in its name,
+        // which for `private` is the `__name` python name-mangles out of subclass scope
+        ClassPlace::ClassBody => {
+            visibility_rename(class.name.as_str(), visibility_of(keyword).name_prefix())
+        }
+        ClassPlace::Function => None,
+    }
+}
+
 /// whether a dataclass field's default is already a field specifier —
 /// `field(...)` / `dataclasses.field(...)` — which carries its own factory
 fn is_field_specifier(default: &Expr) -> bool {
@@ -373,17 +414,16 @@ impl<'src> Modifiers<'src> {
                         .push(Fix::safe_edit(Edit::range_deletion(dec.range())));
                     if self.at_module_level() {
                         self.private_renames.push(class.name.as_str().to_owned());
-                        emitted = self.written.module_private(class.name.as_str());
+                        if let Some(renamed) =
+                            renamed_class(self.source, self.written, class, ClassPlace::Module)
+                        {
+                            emitted = renamed;
+                        }
                         self.rename_with_underscore(class.name.range());
                     } else if self.class_body {
-                        // a nested class is a member like any other: its
-                        // visibility is spelled in its name, which for `private`
-                        // is the `__name` python name-mangles out of subclass
-                        // scope
-                        if let Some(renamed) = visibility_rename(
-                            class.name.as_str(),
-                            visibility_of(name).name_prefix(),
-                        ) {
+                        if let Some(renamed) =
+                            renamed_class(self.source, self.written, class, ClassPlace::ClassBody)
+                        {
                             emitted = renamed;
                         }
                         self.rename_with_visibility(&class.name, visibility_of(name));

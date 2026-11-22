@@ -39,10 +39,10 @@ impl<'src> FloatConst<'src> {
     }
 
     /// Run the erasure over a single type expression (used by the composed
-    /// `rewrite_type_expr_with_imports` in `just_float`, where a polyfill
+    /// `leaf_rewrites` in `just_float`, where a polyfill
     /// replaces the whole range and would otherwise subsume our in-place edits)
     pub(crate) fn emit_in_type_expr(&mut self, expr: &Expr) {
-        walk_one_type_expr(expr, self);
+        walk_one_type_expr(expr, Some(self.types), self);
     }
 
     /// is `expr` `float.inf` / `float.nan` on the unshadowed builtin `float`?

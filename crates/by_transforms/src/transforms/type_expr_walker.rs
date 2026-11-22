@@ -29,8 +29,10 @@
 //! 7. value-position type applications (`list[T]`, `dict[K, V]`, `f[T]` outside an
 //!    annotation — gated on ty's `is_known_type_subscript`)
 //! 8. `cast(T, _)` first arg
-//! 9. `Annotated[T, meta…]` only the first arg
+//! 9. `Annotated[T, meta…]` only the first arg, whose metadata is a value the walk goes
+//!    through as any other
 //! 10. `Callable[[P1, P2], R]` parameter list elements + return type
+//! 11. a callable type `(int) -> str` or an inline protocol written as a value
 //! 12. class base list
 //! 13. the type-expression arguments of a typing construct that spells a type through a
 //!     call — `NewType("D", int)`, `TypeVar("T", bound=int)`, the functional
@@ -169,13 +171,9 @@ pub(crate) fn walk_type_positions_skipping(
 
 /// drive a [`TypeExprVisitor`] over a single root type expression. used by
 /// callers that already know the expression is in a type position (e.g.
-/// `generics.rs` re-rewriting the body of a polyfilled type alias)
-pub(crate) fn walk_one_type_expr(expr: &Expr, visitor: &mut dyn TypeExprVisitor) {
-    walk_one_type_expr_with(expr, None, visitor);
-}
-
-/// [`walk_one_type_expr`], with `types` to tell which value is `Callable`
-pub(crate) fn walk_one_type_expr_with(
+/// `generics.rs` re-rewriting the body of a polyfilled type alias). `types` tells which value is
+/// `Callable`, `Annotated` or `Literal`, which text no checker read is asked by name
+pub(crate) fn walk_one_type_expr(
     expr: &Expr,
     types: Option<&dyn TypeInfo>,
     visitor: &mut dyn TypeExprVisitor,
@@ -221,7 +219,7 @@ pub(crate) fn predicate_types_in(expr: &Expr, types: &dyn TypeInfo) -> Vec<TextR
         types,
         ranges: Vec::new(),
     };
-    walk_one_type_expr_with(expr, Some(types), &mut predicates);
+    walk_one_type_expr(expr, Some(types), &mut predicates);
     predicates.ranges
 }
 
@@ -375,19 +373,30 @@ impl TypePosWalker<'_> {
                     self.visit_expr(&s.slice);
                     return;
                 }
-                if name_matches(&s.value, "Literal") {
+                // a decorated type `@meta T`, whose decorator is a value
+                if s.is_type_decoration {
+                    self.visit_type_expr(&s.slice, TypePos::Nested);
+                    self.visit_expr(&s.value);
+                    return;
+                }
+                if self.is_literal(&s.value) {
                     // `Literal[1, "a"]` arguments are value tokens, not
                     // type expressions — don't descend
                     return;
                 }
-                if name_matches(&s.value, "Annotated") {
-                    // first slice element is a type position; rest is metadata
-                    if let Expr::Tuple(t) = s.slice.as_ref() {
-                        if let Some(first) = t.elts.first() {
-                            self.visit_type_expr(first, TypePos::AnnotatedFirst);
+                if self.is_annotated(&s.value) {
+                    // first slice element is a type position; the rest is metadata, values
+                    // which may hold types as any value may
+                    match s.slice.as_ref() {
+                        Expr::Tuple(t) if !t.parenthesized => {
+                            if let Some((first, metadata)) = t.elts.split_first() {
+                                self.visit_type_expr(first, TypePos::AnnotatedFirst);
+                                for value in metadata {
+                                    self.visit_expr(value);
+                                }
+                            }
                         }
-                    } else {
-                        self.visit_type_expr(&s.slice, TypePos::AnnotatedFirst);
+                        slice => self.visit_type_expr(slice, TypePos::AnnotatedFirst),
                     }
                     return;
                 }
@@ -440,6 +449,22 @@ impl TypePosWalker<'_> {
         match self.types {
             Some(types) => types.is_callable_form(value),
             None => name_matches(value, "Callable"),
+        }
+    }
+
+    /// whether `value` is `Annotated`, as [`Self::is_callable`] answers
+    fn is_annotated(&self, value: &Expr) -> bool {
+        match self.types {
+            Some(types) => types.is_annotated_form(value),
+            None => name_matches(value, "Annotated"),
+        }
+    }
+
+    /// whether `value` is `Literal`, as [`Self::is_callable`] answers
+    fn is_literal(&self, value: &Expr) -> bool {
+        match self.types {
+            Some(types) => types.is_literal_form(value),
+            None => name_matches(value, "Literal"),
         }
     }
 
@@ -547,6 +572,7 @@ impl<'ast> Visitor<'ast> for TypePosWalker<'_> {
                 // name being declared (`var a: str?` → `var [str | None]`)
                 let annotation =
                     declaration_annotation_type(&a.annotation).unwrap_or(&a.annotation);
+                self.visit_expr(&a.target);
                 self.visit_root(annotation, RootKind::Annotation);
                 if let Some(v) = &a.value {
                     // the value of `X: TypeAlias = …` is a type expression of its own
@@ -569,6 +595,9 @@ impl<'ast> Visitor<'ast> for TypePosWalker<'_> {
                 }
             }
             Stmt::FunctionDef(f) => {
+                for decorator in &f.decorator_list {
+                    self.visit_expr(&decorator.expression);
+                }
                 self.visit_parameters(&f.parameters);
                 // a guard `TypeIs` cannot spell is replaced whole by what the function
                 // returns, so nothing of it is a type
@@ -587,6 +616,9 @@ impl<'ast> Visitor<'ast> for TypePosWalker<'_> {
                 }
             }
             Stmt::ClassDef(c) => {
+                for decorator in &c.decorator_list {
+                    self.visit_expr(&decorator.expression);
+                }
                 if let Some(arguments) = &c.arguments {
                     for base in &arguments.args {
                         self.visit_root(base, RootKind::Evaluated);
@@ -617,6 +649,11 @@ impl<'ast> Visitor<'ast> for TypePosWalker<'_> {
                 self.visit_root(expr, RootKind::Application);
                 return;
             }
+        }
+        // a callable type and an inline protocol are types wherever they stand
+        if matches!(expr, Expr::CallableType(_) | Expr::ProtocolType(_)) {
+            self.visit_root(expr, RootKind::Application);
+            return;
         }
         // `cast(T, x)` — first argument is a type position
         if let Expr::Call(c) = expr {

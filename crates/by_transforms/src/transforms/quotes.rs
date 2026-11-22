@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use ruff_text_size::TextRange;
 
 use super::ast_driver::Fragment;
-use super::source_util::python_string_literal;
+use super::source_util::{expression_text_on_one_line, python_string_literal};
 
 /// every forward reference the module's lowerings write as a string, by the type expression
 /// inside the quotes
@@ -22,10 +22,13 @@ pub(crate) struct WrittenQuotes {
 }
 
 impl WrittenQuotes {
-    /// `ty`, a lowered type expression, written as the forward reference python reads lazily
+    /// `ty`, a lowered type expression, written as the forward reference python reads lazily. it
+    /// is written on one line: python compiles the string by itself, outside whatever brackets
+    /// let the source break it
     pub(crate) fn quote(&self, ty: &str) -> String {
-        self.record(ty);
-        python_string_literal(ty)
+        let ty = expression_text_on_one_line(ty);
+        self.record(&ty);
+        python_string_literal(&ty)
     }
 
     /// `range` written as a string, with whatever lowers inside it lowered too. the driver

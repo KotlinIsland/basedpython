@@ -1,16 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::PROTOCOL_CLASS_MARKER;
 use ruff_python_ast::visitor::{Visitor, walk_body, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, Stmt, StmtClassDef, StmtFunctionDef, StmtTypeAlias, TypeParam};
+use ruff_python_ast::{
+    Expr, ExprName, Stmt, StmtClassDef, StmtFunctionDef, StmtTypeAlias, TypeParam,
+};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use ty_python_semantic::types::NameResolution;
 
 use crate::config::Config;
 use crate::transforms::ast_driver::Fragment;
 use crate::transforms::callable::{TYPE_EXPRESSION, lower_type_expr_full, sweep_substitutions};
+use crate::transforms::modifiers::{ClassPlace, renamed_class};
 use crate::transforms::quotes::WrittenQuotes;
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::type_expr_walker::RootKind;
@@ -41,7 +45,7 @@ pub(crate) struct GenericPolyfill<'src> {
     emitted_typevar_defs: std::collections::HashSet<String>,
     /// how each type-parameter list in the module is lowered, and the name each polyfilled
     /// parameter is declared under
-    decided: PolyfilledTypeParams,
+    decided: Rc<PolyfilledTypeParams>,
     /// names of classes/functions whose first type parameter has a top-parameters
     /// bound (i.e. `class A[P: (*: *, **: *)]`). subscript sites for these
     /// targets get tuple slices rewritten to list form so paramspec
@@ -49,45 +53,19 @@ pub(crate) struct GenericPolyfill<'src> {
     parameters_targets: HashSet<String>,
     /// set when a Parameters spec lowering used `Any` for a named-only field
     needed_imports_any: bool,
-    /// generic class name → its `T`→`_T` rename map. based-enum variants lower
-    /// to module-level subclasses of the enum (`class _Tree_Node(Tree)`) that
-    /// reference the enum's type params in their field annotations; those refs
-    /// sit outside the enum body, so they are renamed here using the enum's map
-    generic_class_renames: HashMap<String, HashMap<String, String>>,
-    /// `private type X = …` aliases in the module, as `X` → `_X`. `modifiers`
-    /// renames these globally, but a reference sitting inside a polyfilled
-    /// alias value is subsumed by this pass's whole-statement replacement, so
-    /// the rename has to be reapplied there
-    private_aliases: HashMap<String, String>,
-    /// the `T`→`_T` maps of the type-parameter lists this pass is currently inside,
-    /// outermost first. a bound or default may name a parameter of an enclosing list
-    /// (`class Owner[T]: def narrow[U: T]`), and that name is mangled by the enclosing
-    /// list, not by the one being processed
-    enclosing_renames: Vec<HashMap<String, String>>,
+    /// how many classes and functions stand around the statement being visited
+    depth: usize,
     /// `(range, rendered)` for every type expression already lowered to a fixed spelling: a
     /// symbolic fold, a synthesized type's class. One inside a statement this pass replaces
     /// wholesale is dropped unless spliced in here
     type_substitutions: Vec<(TextRange, String)>,
-    /// the span of every type that lowers to a synthesized class, whose body reads each type
-    /// parameter by the name this pass declares it under already — see
-    /// [`Namer::read_type_parameters`](super::synthesized_types::Namer::read_type_parameters) —
-    /// and of every alias this pass replaces, whose value it writes under the names of the
-    /// generics around it too
-    written_whole: Vec<TextRange>,
-    /// text edits earlier passes already emitted. one of these covering a type
-    /// expression hides the source bytes our typevar rename would have patched
-    /// — the arrow lowering's `(T) -> R` → `Callable[[T], R]` is the common case
-    /// — so the covered expression is re-rendered through the rename instead,
-    /// and the pending edit is superseded
+    /// text edits earlier passes already emitted, which a replacement of ours covering one writes
+    /// out itself — see [`Self::subsume_within`]
     pending_edits: Vec<(TextRange, String)>,
     /// the lowering each of `pending_edits` makes
     pending_lowerings: Vec<Option<super::ast_driver::Lowering>>,
-    /// ranges of `pending_edits` this pass re-rendered; the driver drops them so
-    /// the stale un-renamed text cannot win the overlap race
+    /// ranges of `pending_edits` this pass wrote out; the driver leaves them out of the output
     superseded: Vec<TextRange>,
-    /// the pending edits written again with the type parameters renamed, see
-    /// [`Self::reconcile_pending`]
-    reconciled: Vec<Reconciled>,
     /// template edits earlier passes already emitted, which a replacement of ours covering
     /// one writes out itself — see [`Self::carry_templates`]
     pending_templates: Vec<(TextRange, Vec<Fragment>)>,
@@ -105,16 +83,6 @@ pub(crate) struct GenericPolyfill<'src> {
     /// writes there — the `raises` runtime guard on a top-level `def` — below
     /// them. a statement between a decorator and its `def` is not python at all
     statement_prefixes: Vec<(TextSize, String)>,
-}
-
-/// a pending edit written again with the type parameters it names renamed
-struct Reconciled {
-    range: TextRange,
-    /// the text as the earlier pass wrote it
-    text: String,
-    /// the renames of every construct around the edit that renames a name in it, an inner one's
-    /// over an outer one's
-    renames: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -239,8 +207,6 @@ struct ProcessedTypeParams {
     param_names: Vec<String>,
     /// the `_T = TypeVar("_T")` definition lines to emit above the statement
     defs: Vec<String>,
-    /// `source_name → mangled_name`
-    renames: HashMap<String, String>,
 }
 
 impl<'src> GenericPolyfill<'src> {
@@ -252,7 +218,7 @@ impl<'src> GenericPolyfill<'src> {
         types: &'src dyn TypeInfo,
         config: Config,
         ctx: &super::ast_driver::PassContext,
-        decided: PolyfilledTypeParams,
+        decided: Rc<PolyfilledTypeParams>,
     ) -> Self {
         let constructors = Constructors::new(written, &config, &decided);
         Self {
@@ -268,19 +234,11 @@ impl<'src> GenericPolyfill<'src> {
             decided,
             parameters_targets: HashSet::new(),
             needed_imports_any: false,
-            generic_class_renames: HashMap::new(),
-            enclosing_renames: Vec::new(),
-            private_aliases: HashMap::new(),
+            depth: 0,
             type_substitutions: ctx.type_substitutions.clone(),
-            written_whole: ctx
-                .synthesized
-                .substitutions()
-                .map(|(range, _)| range)
-                .collect(),
             pending_edits: ctx.text_edits.clone(),
             pending_lowerings: ctx.text_lowerings.clone(),
             superseded: Vec::new(),
-            reconciled: Vec::new(),
             pending_templates: ctx.template_edits.clone(),
             pending_template_lowerings: ctx.template_lowerings.clone(),
             carried_templates: Vec::new(),
@@ -422,142 +380,11 @@ impl<'src> GenericPolyfill<'src> {
             .collect()
     }
 
-    /// reconcile this pass's typevar renames with the edits earlier passes
-    /// already queued.
-    ///
-    /// a rename is a narrow edit on a `Name` node, so it is lost whenever an
-    /// earlier pass replaced the whole type expression around it — the arrow
-    /// lowering's `(T) -> R` → `Callable[[T], R]` is the common case, and the
-    /// emitted module then raises `NameError` because the polyfill bound `_T`.
-    /// the fix is to apply the rename to that pass's *replacement text* and drop
-    /// the now-redundant narrow edit.
-    ///
-    /// a type inside two generics may name the parameters of both
-    /// (`class C[Z]: def m[X](self): v: (X) -> Z`), and each is a construct with
-    /// renames of its own, visited outermost first. the replacement text is
-    /// written once, under the renames of all of them
-    ///
-    /// `from` is the index this construct's renames start at
-    fn reconcile_pending(&mut self, renames: &HashMap<String, String>, from: usize) {
-        if renames.is_empty() || from >= self.edits.len() {
-            return;
-        }
-        let mut covered: Vec<TextRange> = Vec::new();
-        for fix in self.edits.split_off(from) {
-            let mut uncovered = true;
-            for edit in fix.edits() {
-                // the *widest* covering edit is the one that wins the overlap
-                // race, so it is the one that has to carry the rename —
-                // patching a narrower edit nested inside it is dropped in turn
-                let Some((range, text)) = self
-                    .pending_edits
-                    .iter()
-                    .filter(|(pending, _)| {
-                        pending.contains_range(edit.range())
-                            && (!self.superseded.contains(pending)
-                                || self.reconciled.iter().any(|seen| seen.range == *pending))
-                    })
-                    .max_by_key(|(pending, _)| pending.len())
-                else {
-                    continue;
-                };
-                uncovered = false;
-                if !covered.contains(range) {
-                    covered.push(*range);
-                    if let Some(seen) = self.reconciled.iter_mut().find(|seen| seen.range == *range)
-                    {
-                        seen.renames.extend(renames.clone());
-                    } else {
-                        self.superseded.push(*range);
-                        self.reconciled.push(Reconciled {
-                            range: *range,
-                            text: text.clone(),
-                            renames: renames.clone(),
-                        });
-                    }
-                }
-            }
-            if uncovered {
-                self.edits.push(fix);
-            }
-        }
-    }
-
-    /// rename the type parameters `renames` maps wherever `expr` reads them, as edits
-    fn rename_expr(&mut self, expr: &Expr, renames: &HashMap<String, String>) {
-        rename_in_expr(
-            expr,
-            renames,
-            Some(self.types),
-            &self.written_whole,
-            &mut self.edits,
-        );
-    }
-
-    /// [`Self::rename_expr`] over every expression of `stmt`, at any depth
-    fn rename_stmt(&mut self, stmt: &Stmt, renames: &HashMap<String, String>) {
-        Rename {
-            renames,
-            types: Some(self.types),
-            written_whole: &self.written_whole,
-            edits: &mut self.edits,
-        }
-        .visit_stmt(stmt);
-    }
-
-    /// the alias statements this pass replaces, see [`Self::replaces_alias`]
-    fn collect_replaced_aliases(&mut self, stmts: &[Stmt]) {
-        struct Collect<'a, 'b, 'src>(&'a GenericPolyfill<'src>, &'b mut Vec<TextRange>);
-        impl<'ast> Visitor<'ast> for Collect<'_, '_, '_> {
-            fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-                if let Stmt::TypeAlias(alias) = stmt
-                    && self.0.replaces_alias(alias)
-                {
-                    self.1.push(alias.range());
-                }
-                walk_stmt(self, stmt);
-            }
-        }
-        let mut replaced = Vec::new();
-        let mut collect = Collect(self, &mut replaced);
-        for stmt in stmts {
-            collect.visit_stmt(stmt);
-        }
-        self.written_whole.extend(replaced);
-    }
-
     /// whether `alias` is written as a `TypeAliasType`, rather than kept as a `type` statement
     fn replaces_alias(&self, alias: &StmtTypeAlias) -> bool {
         match &alias.type_params {
             Some(tp) => self.decided.declared(tp).is_some(),
             None => !is_native(&self.config, &[]),
-        }
-    }
-
-    /// pre-scan for the module's `private type` aliases so a reference inside a
-    /// later alias's value can be renamed as the value is re-rendered. like the
-    /// module's other private symbols, they are the ones declared outside any class
-    /// or function body
-    fn collect_private_aliases(&mut self, stmts: &[Stmt]) {
-        struct Collect<'a, 'src>(&'a mut HashMap<String, String>, WrittenNames<'src>);
-        impl<'ast> Visitor<'ast> for Collect<'_, '_> {
-            fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-                match stmt {
-                    Stmt::TypeAlias(alias)
-                        if alias.is_private
-                            && let Expr::Name(name) = alias.name.as_ref() =>
-                    {
-                        self.0
-                            .insert(name.id.to_string(), self.1.module_private(&name.id));
-                    }
-                    Stmt::ClassDef(_) | Stmt::FunctionDef(_) => {}
-                    _ => ruff_python_ast::visitor::walk_stmt(self, stmt),
-                }
-            }
-        }
-        let mut collect = Collect(&mut self.private_aliases, self.written);
-        for stmt in stmts {
-            collect.visit_stmt(stmt);
         }
     }
 
@@ -596,20 +423,29 @@ impl<'src> GenericPolyfill<'src> {
         (start, indent)
     }
 
-    /// `expr`, a type written as an argument of a type parameter's declaration — its default,
-    /// one of its constraints — as python spells it. `visible` renames the type parameters in
-    /// scope
-    fn type_argument(&mut self, expr: &Expr, visible: &HashMap<String, String>) -> String {
-        apply_renames_to_rendered(&self.lowered_type(expr), visible)
-    }
-
     /// `expr`, a type this pass writes in place of its source, as python spells it, carrying
     /// whatever the lowerings inside it wrote
     ///
     /// this commits as [`Self::subsume_within`] does: the caller writes the result over the
     /// span of `expr`
     fn lowered_type(&mut self, expr: &Expr) -> String {
-        let substitutions = self.subsume_within(expr.range());
+        self.lowered_type_reading(expr, &[])
+    }
+
+    /// [`Self::lowered_type`], with each name of `reads` written in place of its source
+    fn lowered_type_reading(&mut self, expr: &Expr, reads: &[(TextRange, String)]) -> String {
+        let mut substitutions = self.subsume_within(expr.range());
+        // what another lowering wrote of a type around a name read here is written by the
+        // lowerer instead, with the name read as it is here, wherever the lowerer writes that
+        // type itself: not a class of its own, hoisted with its names in strings, nor a type
+        // only the checker's answer spells
+        substitutions.retain(|(range, _)| {
+            !reads
+                .iter()
+                .any(|(read, _)| range.contains_range(*read) && range != read)
+                || self.written_only_as_substituted(expr, *range)
+        });
+        substitutions.extend(reads.iter().cloned());
         lower_type_expr_full(
             self.source,
             self.written,
@@ -624,22 +460,36 @@ impl<'src> GenericPolyfill<'src> {
         .unwrap_or_else(|| self.src(expr.range()).to_owned())
     }
 
+    /// whether the type at `range` in `expr` is written only as what another lowering wrote of
+    /// it: a class of its own, which a typed dict literal, an anonymous named tuple type, an
+    /// inline protocol and a callable type `Callable` cannot spell are hoisted to, or a type
+    /// only the checker's answer spells, a `type def` applied or an attribute type
+    fn written_only_as_substituted(&self, expr: &Expr, range: TextRange) -> bool {
+        let Some(node) = expression_at(expr, range) else {
+            return true;
+        };
+        match node {
+            Expr::Dict(_) | Expr::ProtocolType(_) => true,
+            Expr::Tuple(tuple) => tuple.is_anon_named_tuple,
+            Expr::CallableType(callable) => super::callable::is_hoisted(callable, Some(self.types)),
+            _ => self.types.is_type_fn_application(node) || self.types.is_attribute_type(node),
+        }
+    }
+
     /// the `default=` argument of a `ParamSpec`: a list of types, `...`, or another parameter
     /// specification
-    fn param_spec_default(&mut self, default: &Expr, visible: &HashMap<String, String>) -> String {
+    fn param_spec_default(&mut self, default: &Expr) -> String {
         match default {
-            Expr::Tuple(tuple) if tuple.parenthesized => {
-                self.parameter_shape_list(tuple, Some(visible))
-            }
+            Expr::Tuple(tuple) if tuple.parenthesized => self.parameter_shape_list(tuple, true),
             Expr::List(list) => {
                 let elements: Vec<String> = list
                     .elts
                     .iter()
-                    .map(|element| self.type_argument(element, visible))
+                    .map(|element| self.lowered_type(element))
                     .collect();
                 format!("[{}]", elements.join(", "))
             }
-            other => self.type_argument(other, visible),
+            other => self.lowered_type(other),
         }
     }
 
@@ -661,45 +511,22 @@ impl<'src> GenericPolyfill<'src> {
         self.needed_imports.paramspec = true;
     }
 
-    /// lower `params`, each declared under the name at the same position in `names`
+    /// lower `params`, each declared under the name at the same position in `names`. `qualified`
+    /// is what each class-level name their bounds and defaults read is written as
     fn process_type_params(
         &mut self,
         params: &[TypeParam],
         names: &[String],
-        qualified: &HashMap<String, String>,
+        qualified: &[(TextRange, String)],
     ) -> ProcessedTypeParams {
-        // a bound that reads a class's name through the class is written ahead of the class,
-        // so it is a string, which `TypeVar` keeps as a forward reference
-        let quotes = self.quotes;
-        let through_classes = |text: String| {
-            let read_through = apply_renames_to_rendered(&text, qualified);
-            if read_through == text {
-                text
-            } else {
-                quotes.quote(&read_through)
-            }
-        };
         let mut generic_args: Vec<String> = Vec::new();
         let mut param_names: Vec<String> = Vec::new();
         let mut defs: Vec<String> = Vec::new();
-        let mut renames: HashMap<String, String> = HashMap::new();
-        // a bound or default may name a type parameter that is already in scope — an earlier
-        // entry in this list, or one of an enclosing list. those names are mangled, so the text
-        // spliced into `bound=` / `default=` has to be mangled with them or the emitted module
-        // raises `NameError` on import. an inner list shadows an outer one, and this list's own
-        // entries are added as they are processed, so a bound only ever sees names declared
-        // before it
-        let mut visible: HashMap<String, String> = HashMap::new();
-        for enclosing in &self.enclosing_renames {
-            visible.extend(enclosing.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
 
         for (param, mangled) in params.iter().zip(names) {
             let mangled = mangled.clone();
             match param {
                 TypeParam::TypeVar(tv) => {
-                    let name = tv.name.id.as_str();
-
                     // top-parameters bound → emit a ParamSpec rather than a TypeVar
                     // so the polyfilled output behaves like `**T` at runtime
                     if let Some(bound) = &tv.bound
@@ -708,10 +535,8 @@ impl<'src> GenericPolyfill<'src> {
                         let default = tv
                             .default
                             .as_deref()
-                            .map(|default| self.param_spec_default(default, &visible));
+                            .map(|default| self.param_spec_default(default));
                         self.declare_param_spec(&mangled, default, &mut defs);
-                        renames.insert(name.to_owned(), mangled.clone());
-                        visible.insert(name.to_owned(), mangled.clone());
                         param_names.push(mangled.clone());
                         generic_args.push(mangled);
                         continue;
@@ -729,28 +554,23 @@ impl<'src> GenericPolyfill<'src> {
                                 Expr::Tuple(t) if t.parenthesized => t
                                     .elts
                                     .iter()
-                                    .map(|member| self.type_argument(member, &visible))
+                                    .map(|member| self.lowered_type(member))
                                     .collect(),
-                                other => vec![self.type_argument(other, &visible)],
+                                other => vec![self.lowered_type(other)],
                             };
                             let inner = members.join(", ");
                             if !inner.is_empty() {
                                 extra_args.push(inner);
                             }
                         } else {
-                            let bound_src = self.lowered_type(bound);
-                            extra_args.push(format!(
-                                "bound={}",
-                                through_classes(apply_renames_to_rendered(&bound_src, &visible))
-                            ));
+                            let bound = self.through_classes(bound, qualified);
+                            extra_args.push(format!("bound={bound}"));
                         }
                     }
 
                     if let Some(default) = &tv.default {
-                        extra_args.push(format!(
-                            "default={}",
-                            through_classes(self.type_argument(default, &visible))
-                        ));
+                        let default = self.through_classes(default, qualified);
+                        extra_args.push(format!("default={default}"));
                     }
 
                     // basedpython variance keywords: forward `out`/`in`/`in out`
@@ -771,8 +591,6 @@ impl<'src> GenericPolyfill<'src> {
                         None => {}
                     }
 
-                    renames.insert(name.to_owned(), mangled.clone());
-                    visible.insert(name.to_owned(), mangled.clone());
                     let mut args: Vec<String> = vec![format!("\"{mangled}\"")];
                     args.extend(extra_args);
                     let def = format!(
@@ -788,7 +606,6 @@ impl<'src> GenericPolyfill<'src> {
                 }
 
                 TypeParam::TypeVarTuple(tvt) => {
-                    let name = tvt.name.id.as_str();
                     // a keyword argument cannot be starred, so the default `*tuple[int, str]`
                     // is passed as `Unpack[tuple[int, str]]`, the spelling the call accepts
                     let default = tvt.default.as_deref().map(|default| {
@@ -796,7 +613,7 @@ impl<'src> GenericPolyfill<'src> {
                             Expr::Starred(starred) => starred.value.as_ref(),
                             other => other,
                         };
-                        let rendered = self.type_argument(unpacked, &visible);
+                        let rendered = self.lowered_type(unpacked);
                         if matches!(default, Expr::Starred(_)) {
                             self.needed_imports.unpack = true;
                             format!("{}[{rendered}]", self.constructors.unpack)
@@ -804,8 +621,6 @@ impl<'src> GenericPolyfill<'src> {
                             rendered
                         }
                     });
-                    renames.insert(name.to_owned(), mangled.clone());
-                    visible.insert(name.to_owned(), mangled.clone());
                     let arguments = default
                         .map(|default| format!(", default={default}"))
                         .unwrap_or_default();
@@ -828,14 +643,11 @@ impl<'src> GenericPolyfill<'src> {
                 }
 
                 TypeParam::ParamSpec(ps) => {
-                    let name = ps.name.id.as_str();
                     let default = ps
                         .default
                         .as_deref()
-                        .map(|default| self.param_spec_default(default, &visible));
+                        .map(|default| self.param_spec_default(default));
                     self.declare_param_spec(&mangled, default, &mut defs);
-                    renames.insert(name.to_owned(), mangled.clone());
-                    visible.insert(name.to_owned(), mangled.clone());
                     param_names.push(mangled.clone());
                     generic_args.push(mangled);
                 }
@@ -846,7 +658,23 @@ impl<'src> GenericPolyfill<'src> {
             generic_args,
             param_names,
             defs,
-            renames,
+        }
+    }
+
+    /// `expr`, a bound or default written ahead of the classes it stands in, reading each class's
+    /// name of `qualified` through the class. the class does not exist yet there, so what reads
+    /// one is a string, which `TypeVar` keeps as a forward reference
+    fn through_classes(&mut self, expr: &Expr, qualified: &[(TextRange, String)]) -> String {
+        let reads: Vec<(TextRange, String)> = qualified
+            .iter()
+            .filter(|(range, _)| expr.range().contains_range(*range))
+            .cloned()
+            .collect();
+        let lowered = self.lowered_type_reading(expr, &reads);
+        if reads.is_empty() {
+            lowered
+        } else {
+            self.quotes.quote(&lowered)
         }
     }
 
@@ -866,9 +694,7 @@ impl<'src> GenericPolyfill<'src> {
                         let default = tv
                             .default
                             .as_deref()
-                            .map(|default| {
-                                format!(" = {}", self.param_spec_default(default, &HashMap::new()))
-                            })
+                            .map(|default| format!(" = {}", self.param_spec_default(default)))
                             .unwrap_or_default();
                         self.edits.push(Fix::safe_edit(Edit::range_replacement(
                             format!("**{name}{default}"),
@@ -902,13 +728,9 @@ impl<'src> GenericPolyfill<'src> {
         }
     }
 
-    fn process_class(&mut self, class: &StmtClassDef) -> HashMap<String, String> {
+    fn process_class(&mut self, class: &StmtClassDef) {
         let Some(tp) = &class.type_params else {
-            // a based-enum variant lowers to a module-level subclass of the enum
-            // with no type params of its own; rename the enum's params in its
-            // field annotations using the enum's recorded map
-            self.rename_variant_of_generic_enum(class);
-            return HashMap::new();
+            return;
         };
         if has_parameters_bound(&tp.type_params) {
             self.parameters_targets
@@ -930,31 +752,18 @@ impl<'src> GenericPolyfill<'src> {
                     tp.range().end(),
                 )));
             }
-            return HashMap::new();
+            return;
         };
 
+        let decided = Rc::clone(&self.decided);
         let ProcessedTypeParams {
-            generic_args,
-            defs,
-            renames: rename_map,
-            ..
-        } = self.process_type_params(&tp.type_params, &names, &self.decided.qualified(tp));
-        // record for module-level variant subclasses that reference these params
-        self.generic_class_renames
-            .insert(class.name.id.as_str().to_owned(), rename_map.clone());
+            generic_args, defs, ..
+        } = self.process_type_params(&tp.type_params, &names, decided.qualified(tp));
         let generic_str = format!("{}[{}]", self.constructors.generic, generic_args.join(", "));
         self.needed_imports.generic = true;
 
         // Modify or add base classes.
         if let Some(args) = &class.arguments {
-            // Emit rename edits for type params within base class expressions
-            // as individual edits — this lets literal_types and auto_quote also
-            // emit their own non-overlapping edits on the same expressions.
-            let mark = self.edits.len();
-            for base_expr in &args.args {
-                self.rename_expr(base_expr, &rename_map);
-            }
-            self.reconcile_pending(&rename_map, mark);
             if args.args.is_empty() && args.keywords.is_empty() {
                 // empty `()` → replace with `(Generic[_T])`; 2-char range, safe
                 self.edits.push(Fix::safe_edit(Edit::range_replacement(
@@ -1004,44 +813,16 @@ impl<'src> GenericPolyfill<'src> {
         if !prefix.is_empty() {
             self.statement_prefixes.push((line_start, prefix));
         }
-
-        // Rename type param references in class body.
-        let mark = self.edits.len();
-        for stmt in &class.body {
-            self.rename_stmt(stmt, &rename_map);
-        }
-        self.reconcile_pending(&rename_map, mark);
-        rename_map
     }
 
-    /// Rename a generic enum's type params in a module-level variant subclass.
-    /// A variant lowers to `class _Enum_Variant(Enum): field: T`; its `T` refs
-    /// live outside the (already-processed) enum body, so they are renamed using
-    /// the enum's recorded `T`→`_T` map.
-    fn rename_variant_of_generic_enum(&mut self, class: &StmtClassDef) {
-        let Some(args) = &class.arguments else {
-            return;
-        };
-        let Some(Expr::Name(base)) = args.args.first() else {
-            return;
-        };
-        if let Some(rename_map) = self.generic_class_renames.get(base.id.as_str()).cloned() {
-            let mark = self.edits.len();
-            for stmt in &class.body {
-                self.rename_stmt(stmt, &rename_map);
-            }
-            self.reconcile_pending(&rename_map, mark);
-        }
-    }
-
-    fn process_function(&mut self, func: &StmtFunctionDef) -> HashMap<String, String> {
+    fn process_function(&mut self, func: &StmtFunctionDef) {
         let Some(tp) = &func.type_params else {
-            return HashMap::new();
+            return;
         };
         // basedpython: a `type def` is erased by its own pass, so polyfilling its
         // type parameters would leave an orphan `TypeVar` behind
         if ruff_python_ast::helpers::is_type_def(func) {
-            return HashMap::new();
+            return;
         }
         if has_parameters_bound(&tp.type_params) {
             self.parameters_targets
@@ -1049,14 +830,20 @@ impl<'src> GenericPolyfill<'src> {
         }
         let Some((names, anchor)) = self.decided.declared(tp) else {
             self.lower_type_param_bounds(&tp.type_params);
-            return HashMap::new();
+            return;
         };
 
-        let ProcessedTypeParams {
-            defs,
-            renames: rename_map,
-            ..
-        } = self.process_type_params(&tp.type_params, &names, &self.decided.qualified(tp));
+        let decided = Rc::clone(&self.decided);
+        let ProcessedTypeParams { defs, .. } =
+            self.process_type_params(&tp.type_params, &names, decided.qualified(tp));
+
+        // the annotation of a `some T` parameter is a read of the type parameter it declares
+        for (param, name) in tp.type_params.iter().zip(&names) {
+            if let Some(hole) = some_hole(param) {
+                self.edits
+                    .push(Fix::safe_edit(Edit::range_replacement(name.clone(), hole)));
+            }
+        }
 
         // Remove `[T, ...]` from the function signature. a list of holes alone is the
         // parser's, and there are no brackets in the source to remove: its range is the
@@ -1073,48 +860,6 @@ impl<'src> GenericPolyfill<'src> {
         if !prefix.is_empty() {
             self.statement_prefixes.push((line_start, prefix));
         }
-
-        // Rename type param references in parameter annotations, return type, and body.
-        let mark = self.edits.len();
-        let all_params = func
-            .parameters
-            .posonlyargs
-            .iter()
-            .chain(func.parameters.args.iter())
-            .chain(func.parameters.kwonlyargs.iter());
-        for param in all_params {
-            if let Some(ann) = &param.parameter.annotation {
-                self.rename_expr(ann, &rename_map);
-            }
-        }
-        if let Some(vararg) = &func.parameters.vararg
-            && let Some(ann) = &vararg.annotation
-        {
-            self.rename_expr(ann, &rename_map);
-        }
-        if let Some(kwarg) = &func.parameters.kwarg
-            && let Some(ann) = &kwarg.annotation
-        {
-            self.rename_expr(ann, &rename_map);
-        }
-        if let Some(ret) = &func.returns {
-            self.rename_expr(ret, &rename_map);
-        }
-        // the body reads a parameter under its own name, which a type parameter of that name
-        // does not reach: the parameter is bound in the body's scope, the type parameter in
-        // the one around it. a `some` hole always has its parameter's name
-        let mut body_renames = rename_map.clone();
-        for parameter in &func.parameters {
-            body_renames.remove(parameter.name().as_str());
-        }
-        self.reconcile_pending(&rename_map, mark);
-        let mark = self.edits.len();
-        for stmt in &func.body {
-            self.rename_stmt(stmt, &body_renames);
-        }
-        self.reconcile_pending(&body_renames, mark);
-        // what the rest of the body sees, a nested definition among it
-        body_renames
     }
 
     fn process_type_alias(&mut self, alias: &StmtTypeAlias) {
@@ -1143,29 +888,22 @@ impl<'src> GenericPolyfill<'src> {
         };
         let name_src = if let Some(renamed) = class_member_name {
             renamed
-        } else if alias.is_private && self.enclosing_renames.is_empty() {
+        } else if alias.is_private && self.depth == 0 {
             self.written.module_private(self.src(alias.name.range()))
         } else {
             self.src(alias.name.range()).to_owned()
         };
         let raw_value_src = self.src(alias.value.range()).to_owned();
 
-        // references to a `private type` alias declared elsewhere in the module
-        // also sit inside the subsumed value, so they are renamed here too, and so
-        // is a reference to a restricted member of the class the alias is in
-        let mut rename_map = self.private_aliases.clone();
-        rename_map.extend(class_member_references(&alias.value, self.types));
-
         let (type_params_arg, defs) = if let Some(tp) = &alias.type_params
             && let Some(names) = names
         {
+            let decided = Rc::clone(&self.decided);
             let ProcessedTypeParams {
                 param_names,
                 defs: type_defs,
-                renames: tp_renames,
                 ..
-            } = self.process_type_params(&tp.type_params, &names, &self.decided.qualified(tp));
-            rename_map.extend(tp_renames);
+            } = self.process_type_params(&tp.type_params, &names, decided.qualified(tp));
 
             // `type_params=` wants each parameter object itself, so a variadic
             // goes in bare — neither the `*_Ts` nor the `Unpack[_Ts]` spelling
@@ -1200,53 +938,11 @@ impl<'src> GenericPolyfill<'src> {
             return;
         }
 
-        // the value reads the parameters of the generics around the alias too, where a name is
-        // one of theirs rather than one bound nearer it
-        let mut enclosing: HashMap<String, String> = HashMap::new();
-        for renames in &self.enclosing_renames {
-            enclosing.extend(renames.clone());
-        }
-        enclosing.retain(|name, _| !rename_map.contains_key(name));
-        let mut read: Vec<Fix> = Vec::new();
-        rename_in_expr(&alias.value, &enclosing, Some(self.types), &[], &mut read);
-        enclosing.retain(|name, _| {
-            read.iter()
-                .flat_map(Fix::edits)
-                .any(|edit| self.src(edit.range()) == name)
-        });
-        rename_map.extend(enclosing);
-
-        // Everything that rewrites part of the value has to be spliced here: our
+        // everything that rewrites part of the value has to be spliced here: our
         // `alias.range()` edit subsumes the value, so an edit another pass emitted
-        // on it alone is dropped. Symbolic folds (`T.a` → `int`, `Dim + 1` → `int`)
-        // and typevar / private-alias renames are collected into one substitution
-        // set so the lowering below honours both, rather than picking one and
-        // silently losing the other.
-        // what another pass wrote of the value reads each name as the source does
-        let folded: Vec<(TextRange, String)> = self
-            .subsume_within(alias.value.range())
-            .into_iter()
-            .map(|(range, text)| (range, apply_renames_to_rendered(&text, &rename_map)))
-            .collect();
-        let mut value_renames: Vec<Fix> = Vec::new();
-        // a rename inside a folded operation went with the operand it renamed —
-        // `type X[T: A] = T.a` folds to `int`, which mentions no `T` to rename
-        let folded_ranges: Vec<TextRange> = folded.iter().map(|(range, _)| *range).collect();
-        rename_in_expr(
-            &alias.value,
-            &rename_map,
-            None,
-            &folded_ranges,
-            &mut value_renames,
-        );
-        let renames = value_renames
-            .iter()
-            .flat_map(ruff_diagnostics::Fix::edits)
-            .map(|edit| (edit.range(), edit.content().unwrap_or_default().to_owned()));
-        let substitutions = self.carry_templates(
-            alias.value.range(),
-            folded.iter().cloned().chain(renames).collect(),
-        );
+        // on it alone is dropped
+        let folded = self.subsume_within(alias.value.range());
+        let substitutions = self.carry_templates(alias.value.range(), folded);
 
         let value_src = lower_type_expr_full(
             self.source,
@@ -1294,13 +990,9 @@ impl GenericPolyfill<'_> {
     /// drops the `/` and `*` markers and replaces named-only fields with
     /// `Any` since runtime `ParamSpec` only carries positional types
     /// a parameter-shape tuple (`(int, name: str)`) as the list a `ParamSpec` is specialized by
-    /// or defaults to at runtime. each element is written as the source spells it, or, given
-    /// the type parameters `visible` in scope, lowered as a default is
-    fn parameter_shape_list(
-        &mut self,
-        t: &ruff_python_ast::ExprTuple,
-        visible: Option<&HashMap<String, String>>,
-    ) -> String {
+    /// or defaults to at runtime. each element is written as the source spells it, or, where
+    /// `lowered`, as a default is
+    fn parameter_shape_list(&mut self, t: &ruff_python_ast::ExprTuple, lowered: bool) -> String {
         // the inner structure (markers, named, variadic, kwargs) doesn't map
         // 1:1 to runtime ParamSpec list elements, so we lower each
         // element to a positional Python type. mapping:
@@ -1338,9 +1030,10 @@ impl GenericPolyfill<'_> {
                     self.needed_imports_any = true;
                 }
                 _ => {
-                    parts.push(match visible {
-                        Some(visible) => self.type_argument(elt, visible),
-                        None => self.src(elt.range()).to_owned(),
+                    parts.push(if lowered {
+                        self.lowered_type(elt)
+                    } else {
+                        self.src(elt.range()).to_owned()
                     });
                 }
             }
@@ -1363,7 +1056,7 @@ impl GenericPolyfill<'_> {
         }
 
         if t.has_parameter_shape() {
-            let list = self.parameter_shape_list(t, None);
+            let list = self.parameter_shape_list(t, false);
             self.edits
                 .push(Fix::safe_edit(Edit::range_replacement(list, t.range())));
             return;
@@ -1386,25 +1079,19 @@ impl GenericPolyfill<'_> {
 
 impl<'ast> Visitor<'ast> for GenericPolyfill<'_> {
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-        // a nested type-parameter list can name a parameter of an enclosing one in its bounds
-        // and defaults, and that name carries the enclosing list's mangling, so the maps stay
-        // on a stack for the length of the walk through the body that declared them
-        let scoped_renames = match stmt {
-            Stmt::ClassDef(class) => Some(self.process_class(class)),
-            Stmt::FunctionDef(func) => Some(self.process_function(func)),
+        match stmt {
+            Stmt::ClassDef(class) => self.process_class(class),
+            Stmt::FunctionDef(func) => self.process_function(func),
             Stmt::TypeAlias(alias) => {
                 self.process_type_alias(alias);
                 return; // don't recurse into the alias value
             }
-            _ => None,
-        };
-        if let Some(renames) = scoped_renames {
-            self.enclosing_renames.push(renames);
-            walk_stmt(self, stmt);
-            self.enclosing_renames.pop();
-        } else {
-            walk_stmt(self, stmt);
+            _ => {}
         }
+        let opens_scope = matches!(stmt, Stmt::ClassDef(_) | Stmt::FunctionDef(_));
+        self.depth += usize::from(opens_scope);
+        walk_stmt(self, stmt);
+        self.depth -= usize::from(opens_scope);
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
@@ -1432,141 +1119,6 @@ fn is_parameters_bound(bound: &Expr) -> bool {
     ruff_python_ast::helpers::is_top_parameters_form(bound)
 }
 
-/// apply a type-parameter rename to text an earlier pass already rendered.
-///
-/// the input is always a type expression another pass built from the very
-/// source expression being renamed (`(T) -> R` → `Callable[[T], R]`), so a bare
-/// identifier in it is a type name. two things are not:
-///
-/// - an attribute (`x.T`), which names a member of the preceding expression
-/// - anything inside a string. in basedpython a quoted annotation is a string
-///   *literal type*, not a forward reference, so `Literal["T"]` means the text
-///   `T` — rewriting it to `Literal["_T"]` would change which value the type
-///   admits, and only on the polyfilled target
-fn apply_renames_to_rendered(rendered: &str, renames: &HashMap<String, String>) -> String {
-    if renames.is_empty() {
-        return rendered.to_owned();
-    }
-    let mut out = String::with_capacity(rendered.len());
-    let mut chars = rendered.char_indices().peekable();
-    let mut quote: Option<char> = None;
-    while let Some((offset, ch)) = chars.next() {
-        if let Some(open) = quote {
-            out.push(ch);
-            if ch == '\\' {
-                // an escape consumes the next char, so a `\"` cannot close
-                if let Some((_, escaped)) = chars.next() {
-                    out.push(escaped);
-                }
-            } else if ch == open {
-                quote = None;
-            }
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            out.push(ch);
-            continue;
-        }
-        if !(ch.is_alphabetic() || ch == '_') {
-            out.push(ch);
-            continue;
-        }
-        let end = rendered[offset..]
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .map_or(rendered.len(), |len| offset + len);
-        let ident = &rendered[offset..end];
-        while chars.peek().is_some_and(|(next, _)| *next < end) {
-            chars.next();
-        }
-        // `x.T` names a member of `x`, not the type parameter `T`
-        let is_attribute = out.trim_end_matches(char::is_whitespace).ends_with('.');
-        match renames.get(ident) {
-            Some(new) if !is_attribute => out.push_str(new),
-            _ => out.push_str(ident),
-        }
-    }
-    out
-}
-
-/// rename every name in `expr` that `renames` maps, as an edit
-///
-/// with `types`, the renames are a generic's type parameters, and a name ty finds bound
-/// elsewhere — declared `global`, or bound by a scope of its own — keeps the author's spelling.
-/// without, every spelling `renames` maps is renamed
-///
-/// nothing inside a span of `written_whole` is renamed: what is written there in its place
-/// reads the names the polyfill declares already, or none at all
-fn rename_in_expr(
-    expr: &Expr,
-    renames: &HashMap<String, String>,
-    types: Option<&dyn TypeInfo>,
-    written_whole: &[TextRange],
-    edits: &mut Vec<Fix>,
-) {
-    Rename {
-        renames,
-        types,
-        written_whole,
-        edits,
-    }
-    .visit_expr(expr);
-}
-
-struct Rename<'a> {
-    renames: &'a HashMap<String, String>,
-    types: Option<&'a dyn TypeInfo>,
-    written_whole: &'a [TextRange],
-    edits: &'a mut Vec<Fix>,
-}
-
-impl<'ast> Visitor<'ast> for Rename<'_> {
-    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-        // a nested class that introduces its *own* type params is polyfilled independently
-        // and may shadow the name, so it is left to that. one without, an enum's variant
-        // class say, reads the enclosing class's parameters in its bases and field
-        // annotations, and after the polyfill those resolve to the mangled `TypeVar` bound
-        // at module scope
-        if let Stmt::ClassDef(class) = stmt
-            && class.type_params.is_some()
-        {
-            return;
-        }
-        walk_stmt(self, stmt);
-    }
-
-    /// a nested function's own type-parameter list is written by its own polyfill, which
-    /// reads the parameters of the lists around it under their mangled names already
-    fn visit_type_params(&mut self, _type_params: &'ast ruff_python_ast::TypeParams) {}
-
-    fn visit_expr(&mut self, expr: &'ast Expr) {
-        if self
-            .written_whole
-            .iter()
-            .any(|range| range.contains_range(expr.range()))
-        {
-            return;
-        }
-        let Expr::Name(name) = expr else {
-            walk_expr(self, expr);
-            return;
-        };
-        if let Some(new) = self.renames.get(name.id.as_str())
-            && !self.types.is_some_and(|types| {
-                matches!(
-                    types.name_resolution(name),
-                    Some(NameResolution::DeclaredGlobal | NameResolution::Local)
-                )
-            })
-        {
-            self.edits.push(Fix::safe_edit(Edit::range_replacement(
-                new.clone(),
-                name.range(),
-            )));
-        }
-    }
-}
-
 /// the name the polyfill first tries for the `TypeVar` a type parameter named `name` is
 /// declared as: `_T` for `T`, spelled so that the module spells it nowhere. the definition is
 /// written into the scope the generic stands in, where a name the module binds would be
@@ -1591,8 +1143,18 @@ fn is_native(config: &Config, params: &[TypeParam]) -> bool {
     config.min_version >= required
 }
 
-/// basedpython: `some T` declares a type parameter the source writes nowhere in the list, so
-/// native syntax has no place for it, and it is always declared as a `TypeVar`
+/// basedpython: the span of the `T` of the `some T` that declares `param`, which the parameter's
+/// annotation, a read of `param`, has too
+///
+/// the source writes such a type parameter nowhere in the list, so native syntax has no place
+/// for it, and it is always declared as a `TypeVar`
+pub(crate) fn some_hole(param: &TypeParam) -> Option<TextRange> {
+    match param {
+        TypeParam::TypeVar(tv) if tv.is_some_hole => tv.bound.as_deref().map(Ranged::range),
+        _ => None,
+    }
+}
+
 fn is_some_hole(param: &TypeParam) -> bool {
     matches!(param, TypeParam::TypeVar(tv) if tv.is_some_hole)
 }
@@ -1604,6 +1166,7 @@ fn is_some_hole(param: &TypeParam) -> bool {
 /// a lowering that moves a type out of its generic — an inline protocol or an anonymous named
 /// tuple hoisted to module scope — has to name the variable the polyfill declared, so it reads
 /// this rather than working the name out again
+#[derive(Default)]
 pub(crate) struct PolyfilledTypeParams {
     /// how each lowered list is declared, keyed on the list's range
     lists: HashMap<TextRange, Declared>,
@@ -1611,14 +1174,21 @@ pub(crate) struct PolyfilledTypeParams {
     /// names, the expression that reaches each parameter from module scope:
     /// `B.__type_params__[0]` for the `T` of `class B[T]`
     native: HashMap<TextRange, HashMap<String, String>>,
+    /// every name a parameter of one of these lists is written with
+    source_names: HashSet<String>,
     /// which kinds of declaration a lowered list gives a default
     defaults: Defaults,
 }
+
+/// each read of a class-level name, with the path that reaches it from module scope
+type QualifiedReads = Vec<(TextRange, String)>;
 
 /// how the polyfill declares one type-parameter list
 struct Declared {
     /// the name each parameter is declared under, in order
     names: Vec<String>,
+    /// the name each parameter is written with, with the name it is declared under
+    written: HashMap<String, String>,
     /// the statement the declarations are written ahead of, in its suite: the outermost `class`
     /// or `def` around the generic that stands at module scope, or the generic itself when
     /// something it declares reads a name only a scope inside that statement binds
@@ -1631,11 +1201,11 @@ struct Declared {
     /// a bound that reads a name of the class around the generic moves out with it, and
     /// reads the name through the class
     anchor: TextSize,
-    /// each class-level name a bound, constraint or default reads, by the path that reaches
-    /// it from where the declarations are written: `Inner` in `class C` is `C.Inner`. the
-    /// class does not exist yet where they are written, so what reads one of these is written
-    /// as a string, which `TypeVar` keeps as a forward reference
-    qualified: HashMap<String, String>,
+    /// each read of a class-level name in a bound, constraint or default, with the path that
+    /// reaches it from where the declarations are written: `Inner` in `class C` is `C.Inner`.
+    /// the class does not exist yet where they are written, so what reads one of these is
+    /// written as a string, which `TypeVar` keeps as a forward reference
+    qualified: QualifiedReads,
 }
 
 /// which kinds of type parameter the polyfill declares with a default somewhere in a module
@@ -1647,48 +1217,87 @@ struct Defaults {
 }
 
 impl PolyfilledTypeParams {
-    /// decide every list in `stmts`, the module `source` parses to
+    /// decide every list in `stmts`, the module `source` parses to, where `visibility` are the
+    /// renames a visibility keyword asks for
     pub(crate) fn decide(
         source: &str,
         written: WrittenNames,
+        types: &dyn TypeInfo,
         stmts: &[Stmt],
         config: &Config,
+        visibility: &[(TextRange, String)],
     ) -> Self {
         let mut decider = Decider {
             source,
+            visibility,
             written,
+            types,
             config,
             lists: HashMap::new(),
             native: HashMap::new(),
             defaults: Defaults::default(),
             signatures: HashMap::new(),
             suite: Suite::Module,
-            enclosing: Vec::new(),
             scopes: Vec::new(),
-            local_type_params: Vec::new(),
+            local_lists: Vec::new(),
             module_statement: None,
         };
         for stmt in stmts {
             decider.visit_stmt(stmt);
         }
+        let source_names = decider
+            .lists
+            .values()
+            .flat_map(|declared| declared.written.keys())
+            .chain(decider.native.values().flat_map(HashMap::keys))
+            .cloned()
+            .collect();
         Self {
             lists: decider.lists,
             native: decider.native,
+            source_names,
             defaults: decider.defaults,
         }
     }
 
-    /// what each parameter of `type_params` is written as in a type hoisted to module scope
-    /// out of its generic — an inline protocol, an anonymous named tuple: the polyfill's name
-    /// for it, or for a list kept as native syntax, the parameter read off its generic.
-    /// `None` when the generic is not reached from module scope by a path of names — one
-    /// local to a function, or renamed or replaced by a decorator
-    pub(crate) fn hoisted_renames(
+    /// whether a parameter of any of these lists is written `name`
+    pub(crate) fn declares(&self, name: &str) -> bool {
+        self.source_names.contains(name)
+    }
+
+    /// what each parameter of each lowered list is declared as, by the list's range
+    pub(crate) fn lists(&self) -> impl Iterator<Item = (TextRange, HashMap<String, String>)> + '_ {
+        self.lists
+            .iter()
+            .map(|(list, declared)| (*list, declared.written.clone()))
+    }
+
+    /// what each parameter of each list that module scope reaches is read as from there, by the
+    /// list's range
+    pub(crate) fn hoisted_lists(
         &self,
-        type_params: &ruff_python_ast::TypeParams,
-    ) -> Option<HashMap<String, String>> {
-        self.renames(type_params)
-            .or_else(|| self.native.get(&type_params.range()).cloned())
+    ) -> impl Iterator<Item = (TextRange, HashMap<String, String>)> + '_ {
+        self.lists().chain(
+            self.native
+                .iter()
+                .map(|(list, reads)| (*list, reads.clone())),
+        )
+    }
+
+    /// the name the parameter written `name` of the list at `list` is declared under, or `None`
+    /// when the list is kept as native syntax
+    pub(crate) fn name_in(&self, list: TextRange, name: &str) -> Option<&str> {
+        self.lists.get(&list)?.written.get(name).map(String::as_str)
+    }
+
+    /// what the parameter written `name` of the list at `list` is written as in a type hoisted to
+    /// module scope out of its generic — an inline protocol, an anonymous named tuple: the
+    /// polyfill's name for it, or for a list kept as native syntax, the parameter read off its
+    /// generic. `None` when the generic is not reached from module scope by a path of names — one
+    /// local to a function, or renamed or replaced by a decorator
+    pub(crate) fn hoisted_name_in(&self, list: TextRange, name: &str) -> Option<&str> {
+        self.name_in(list, name)
+            .or_else(|| self.native.get(&list)?.get(name).map(String::as_str))
     }
 
     /// the name each of `type_params` is declared under, in order, and the start of the
@@ -1703,28 +1312,11 @@ impl PolyfilledTypeParams {
             .map(|declared| (declared.names.clone(), declared.anchor))
     }
 
-    /// the class-level names the declarations of `type_params` read through their class
-    fn qualified(&self, type_params: &ruff_python_ast::TypeParams) -> HashMap<String, String> {
+    /// each read of a class-level name the declarations of `type_params` make through its class
+    fn qualified(&self, type_params: &ruff_python_ast::TypeParams) -> &[(TextRange, String)] {
         self.lists
             .get(&type_params.range())
-            .map(|declared| declared.qualified.clone())
-            .unwrap_or_default()
-    }
-
-    /// what each parameter of `type_params` is renamed to, or `None` when the list is kept as
-    /// native syntax
-    pub(crate) fn renames(
-        &self,
-        type_params: &ruff_python_ast::TypeParams,
-    ) -> Option<HashMap<String, String>> {
-        let declared = self.lists.get(&type_params.range())?;
-        Some(
-            type_params
-                .iter()
-                .zip(&declared.names)
-                .map(|(param, name)| (param.name().id.to_string(), name.clone()))
-                .collect(),
-        )
+            .map_or(&[], |declared| declared.qualified.as_slice())
     }
 }
 
@@ -1739,7 +1331,10 @@ enum Suite {
 /// walks a module in the order the polyfill writes its definitions, naming each parameter
 struct Decider<'a> {
     source: &'a str,
+    /// see [`PolyfilledTypeParams::decide`]
+    visibility: &'a [(TextRange, String)],
     written: WrittenNames<'a>,
+    types: &'a dyn TypeInfo,
     config: &'a Config,
     lists: HashMap<TextRange, Declared>,
     /// see [`PolyfilledTypeParams::native`]
@@ -1752,36 +1347,70 @@ struct Decider<'a> {
     signatures: HashMap<String, (String, Suite)>,
     /// the suite the statement being visited stands in
     suite: Suite,
-    /// the renames of the lists enclosing the statement being visited, outermost first
-    enclosing: Vec<HashMap<String, String>>,
     /// each scope around the statement being visited, outermost first: a class body, or a
     /// function's parameters and body. the module is none of them
     scopes: Vec<Scope>,
-    /// the type parameters in scope declared inside one of `scopes` rather than at module
-    /// scope, by the names they are written with
-    local_type_params: Vec<String>,
+    /// the type-parameter lists in scope declared inside one of `scopes` rather than at module
+    /// scope
+    local_lists: Vec<TextRange>,
     /// the start of the outermost statement around the one being visited that stands at
     /// module scope, and the suite it stands in
     module_statement: Option<(TextSize, Suite)>,
 }
 
 impl Decider<'_> {
-    fn src(&self, expr: &Expr) -> &str {
-        &self.source[expr.range()]
+    /// what `class`, declared in the scope being visited, is read as
+    fn class_written_as(&self, class: &StmtClassDef) -> String {
+        let place = match self.scopes.last() {
+            None => ClassPlace::Module,
+            Some(scope) if scope.class.is_some() => ClassPlace::ClassBody,
+            Some(_) => ClassPlace::Function,
+        };
+        renamed_class(self.source, self.written, class, place)
+            .unwrap_or_else(|| self.written_as(&class.name.id, class.name.range()))
     }
 
-    /// `expr` with the type parameters `visible` in scope renamed, which is what tells apart
-    /// two bounds that name different variables with the same spelling
-    fn spelled(&self, expr: &Expr, visible: &HashMap<String, String>) -> String {
-        apply_renames_to_rendered(self.src(expr), visible)
+    /// what the name written `name` at `range` is written as, where a visibility keyword renames
+    /// it
+    fn written_as(&self, name: &str, range: TextRange) -> String {
+        self.visibility
+            .iter()
+            .find(|(renamed, _)| *renamed == range)
+            .map_or(name, |(_, written)| written.as_str())
+            .to_owned()
+    }
+
+    /// `expr` with the type parameters it reads written as they are declared, which is what tells
+    /// apart two bounds that name different variables with the same spelling
+    fn spelled(&self, expr: &Expr, reads: &DeclaredReads) -> String {
+        let edits: Vec<(TextRange, String)> = names_read(expr)
+            .into_iter()
+            .filter_map(|name| {
+                if let Some((_, path)) = reads
+                    .qualified
+                    .iter()
+                    .find(|(range, _)| *range == name.range)
+                {
+                    return Some((name.range, path.clone()));
+                }
+                let list = self.types.type_parameter_list(name)?;
+                let declared = if list == reads.list {
+                    &reads.written
+                } else {
+                    &self.lists.get(&list)?.written
+                };
+                Some((name.range, declared.get(name.id.as_str())?.clone()))
+            })
+            .collect();
+        sweep_substitutions(self.source, expr.range(), &edits)
     }
 
     /// what `param` declares: its kind, bound or constraints, default and variance. two
     /// parameters that declare the same thing in the same suite share one variable
-    fn signature(&self, param: &TypeParam, visible: &HashMap<String, String>) -> String {
+    fn signature(&self, param: &TypeParam, reads: &DeclaredReads) -> String {
         let default = param
             .default()
-            .map(|default| format!(", default={}", self.spelled(default, visible)))
+            .map(|default| format!(", default={}", self.spelled(default, reads)))
             .unwrap_or_default();
         match param {
             TypeParam::TypeVar(tv) => {
@@ -1790,9 +1419,9 @@ impl Decider<'_> {
                 }
                 let bound = match tv.bound.as_deref() {
                     Some(constraints) if tv.is_type_mapping => {
-                        format!(", constraints={}", self.spelled(constraints, visible))
+                        format!(", constraints={}", self.spelled(constraints, reads))
                     }
-                    Some(bound) => format!(", bound={}", self.spelled(bound, visible)),
+                    Some(bound) => format!(", bound={}", self.spelled(bound, reads)),
                     None => String::new(),
                 };
                 let variance = match tv.variance {
@@ -1850,8 +1479,14 @@ impl Decider<'_> {
                 param.default(),
             ];
             read.into_iter().flatten().flat_map(names_read).any(|name| {
-                self.local_type_params.iter().any(|local| *local == name)
-                    || self.scopes.iter().any(|scope| scope.names.contains(name))
+                match self.types.type_parameter_list(name) {
+                    // a parameter kept as native syntax is in scope inside its generic alone
+                    Some(list) => {
+                        self.local_lists.contains(&list)
+                            || list != type_params.range() && !self.lists.contains_key(&list)
+                    }
+                    None => self.types.name_resolution(name) == Some(NameResolution::Local),
+                }
             })
         });
         if reads_a_local {
@@ -1874,7 +1509,7 @@ impl Decider<'_> {
     fn through_classes(
         &self,
         type_params: &ruff_python_ast::TypeParams,
-    ) -> Option<(TextSize, Suite, HashMap<String, String>)> {
+    ) -> Option<(TextSize, Suite, QualifiedReads)> {
         // the classes the generic stands in, the innermost last, with no function between
         let first_class = self
             .scopes
@@ -1887,7 +1522,7 @@ impl Decider<'_> {
             .iter()
             .filter_map(|scope| scope.class.as_deref())
             .collect();
-        let mut qualified = HashMap::new();
+        let mut qualified = Vec::new();
         for param in type_params {
             let read = match param {
                 TypeParam::TypeVar(tv) if !tv.bound.as_deref().is_some_and(is_parameters_bound) => {
@@ -1900,17 +1535,23 @@ impl Decider<'_> {
             let cannot_qualify = !matches!(param, TypeParam::TypeVar(tv)
                 if !tv.bound.as_deref().is_some_and(is_parameters_bound));
             for name in read.into_iter().flatten().flat_map(names_read) {
-                if self.local_type_params.iter().any(|local| *local == name) {
-                    return None;
-                }
-                if innermost.names.contains(name) {
-                    if cannot_qualify {
+                if let Some(list) = self.types.type_parameter_list(name) {
+                    if self.local_lists.contains(&list)
+                        || list != type_params.range() && !self.lists.contains_key(&list)
+                    {
                         return None;
                     }
-                    qualified.insert(name.to_owned(), format!("{}.{name}", path.join(".")));
-                } else if self.scopes.iter().any(|scope| scope.names.contains(name)) {
+                    continue;
+                }
+                if self.types.name_resolution(name) != Some(NameResolution::Local) {
+                    continue;
+                }
+                // the list reads the names of the class it stands in, and no other class's
+                if cannot_qualify || !innermost.names.contains(name.id.as_str()) {
                     return None;
                 }
+                let member = self.written_as(&name.id, name.range);
+                qualified.push((name.range, format!("{}.{member}", path.join("."))));
             }
         }
         let outermost = classes.first()?;
@@ -1954,36 +1595,32 @@ impl Decider<'_> {
         self.native.insert(type_params.range(), reads);
     }
 
-    /// decide `type_params`, the list of the statement starting at `start`, answering what each
-    /// parameter is renamed to
+    /// decide `type_params`, the list of the statement starting at `start`
     fn decide(
         &mut self,
         type_params: &ruff_python_ast::TypeParams,
         start: TextSize,
         kept_native: bool,
-    ) -> HashMap<String, String> {
+    ) {
         if kept_native {
-            return HashMap::new();
+            return;
         }
         let (anchor, suite, qualified) = match self.through_classes(type_params) {
             Some((anchor, suite, qualified)) => (anchor, suite, qualified),
             None => {
                 let (anchor, suite) = self.anchor(type_params, start);
-                (anchor, suite, HashMap::new())
+                (anchor, suite, Vec::new())
             }
         };
         // declared inside a scope the module statement opens, where only that scope reads it
         let local = self
             .module_statement
             .is_some_and(|(module_statement, _)| module_statement != anchor);
-        let mut visible: HashMap<String, String> = self
-            .enclosing
-            .iter()
-            .flatten()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .chain(qualified.iter().map(|(k, v)| (k.clone(), v.clone())))
-            .collect();
-        let mut renames = HashMap::new();
+        let mut reads = DeclaredReads {
+            list: type_params.range(),
+            written: HashMap::new(),
+            qualified,
+        };
         let mut names = Vec::new();
         for param in type_params {
             if param.default().is_some() {
@@ -1999,27 +1636,35 @@ impl Decider<'_> {
                 };
                 *kind = true;
             }
-            let signature = self.signature(param, &visible);
+            let signature = self.signature(param, &reads);
             let source_name = param.name().id.as_str();
             let name = self.name(source_name, signature, suite);
-            visible.insert(source_name.to_owned(), name.clone());
-            renames.insert(source_name.to_owned(), name.clone());
+            reads.written.insert(source_name.to_owned(), name.clone());
             names.push(name);
         }
         if local {
-            self.local_type_params
-                .extend(type_params.iter().map(|param| param.name().id.to_string()));
+            self.local_lists.push(type_params.range());
         }
         self.lists.insert(
             type_params.range(),
             Declared {
                 names,
+                written: reads.written,
                 anchor,
-                qualified,
+                qualified: reads.qualified,
             },
         );
-        renames
     }
+}
+
+/// what the bounds and defaults of the type-parameter list being decided read
+struct DeclaredReads {
+    /// the list
+    list: TextRange,
+    /// its parameters named so far, by the name each is written with
+    written: HashMap<String, String>,
+    /// see [`Declared::qualified`]
+    qualified: QualifiedReads,
 }
 
 impl<'ast> Visitor<'ast> for Decider<'_> {
@@ -2029,32 +1674,29 @@ impl<'ast> Visitor<'ast> for Decider<'_> {
         if entered {
             self.module_statement = Some((stmt.start(), self.suite));
         }
-        let local_type_params = self.local_type_params.len();
-        let renames = match stmt {
-            Stmt::ClassDef(class) => class.type_params.as_deref().map(|tp| {
-                let native = is_native(self.config, &tp.type_params);
-                if native {
-                    self.record_native(tp, &class.name, &class.decorator_list);
+        let local_lists = self.local_lists.len();
+        match stmt {
+            Stmt::ClassDef(class) => {
+                if let Some(tp) = class.type_params.as_deref() {
+                    let native = is_native(self.config, &tp.type_params);
+                    if native {
+                        self.record_native(tp, &class.name, &class.decorator_list);
+                    }
+                    self.decide(tp, class.start(), native);
                 }
-                self.decide(tp, class.start(), native)
-            }),
+            }
             // a `type def` is erased by its own pass, so none of its parameters is declared
-            Stmt::FunctionDef(func) if ruff_python_ast::helpers::is_type_def(func) => None,
-            Stmt::FunctionDef(func) => func.type_params.as_deref().map(|tp| {
-                let native = !tp.type_params.iter().any(is_some_hole)
-                    && is_native(self.config, &tp.type_params);
-                if native {
-                    self.record_native(tp, &func.name, &func.decorator_list);
+            Stmt::FunctionDef(func) if ruff_python_ast::helpers::is_type_def(func) => {}
+            Stmt::FunctionDef(func) => {
+                if let Some(tp) = func.type_params.as_deref() {
+                    let native = !tp.type_params.iter().any(is_some_hole)
+                        && is_native(self.config, &tp.type_params);
+                    if native {
+                        self.record_native(tp, &func.name, &func.decorator_list);
+                    }
+                    self.decide(tp, func.start(), native);
                 }
-                let mut renames = self.decide(tp, func.start(), native);
-                // the body reads a parameter under its own name, which a type parameter of
-                // that name does not reach: the parameter is bound in the body's scope, the
-                // type parameter in the one around it
-                for parameter in &func.parameters {
-                    renames.remove(parameter.name().as_str());
-                }
-                renames
-            }),
+            }
             // an alias writes its declarations into its own replacement
             Stmt::TypeAlias(alias) => {
                 if let Some(tp) = alias.type_params.as_deref() {
@@ -2062,18 +1704,18 @@ impl<'ast> Visitor<'ast> for Decider<'_> {
                     let module_statement = self.module_statement.take();
                     self.decide(tp, alias.start(), native);
                     self.module_statement = module_statement;
-                    self.local_type_params.truncate(local_type_params);
+                    self.local_lists.truncate(local_lists);
                 }
                 return;
             }
-            _ => None,
-        };
+            _ => {}
+        }
         // the scope the statement opens, which its body's declarations cannot be read in from
         // module scope
         let scope = match stmt {
             Stmt::ClassDef(class) => Some(Scope {
                 names: class.body.iter().flat_map(bound_names).collect(),
-                class: Some(class.name.id.to_string()),
+                class: Some(self.class_written_as(class)),
                 keeps_its_name: keeps_its_name(self.source, &class.decorator_list),
                 start: class.start(),
                 suite: self.suite,
@@ -2094,13 +1736,11 @@ impl<'ast> Visitor<'ast> for Decider<'_> {
         };
         let opens_scope = scope.is_some();
         self.scopes.extend(scope);
-        self.enclosing.push(renames.unwrap_or_default());
         walk_stmt(self, stmt);
-        self.enclosing.pop();
         if opens_scope {
             self.scopes.pop();
         }
-        self.local_type_params.truncate(local_type_params);
+        self.local_lists.truncate(local_lists);
         if entered {
             self.module_statement = None;
         }
@@ -2119,7 +1759,7 @@ impl<'ast> Visitor<'ast> for Decider<'_> {
 /// whether a definition with `decorators` is bound under the name it is written with, and to
 /// the definition itself: no decorator of the author's, which may return anything, and no
 /// visibility keyword, which renames it
-fn keeps_its_name(source: &str, decorators: &[ruff_python_ast::Decorator]) -> bool {
+pub(crate) fn keeps_its_name(source: &str, decorators: &[ruff_python_ast::Decorator]) -> bool {
     decorators.iter().all(|decorator| {
         super::source_util::is_synthetic_decorator(source, decorator)
             && !matches!(
@@ -2149,12 +1789,12 @@ fn bound_names(stmt: &Stmt) -> impl Iterator<Item = String> {
 }
 
 /// the names `expr` reads
-fn names_read(expr: &Expr) -> Vec<&str> {
-    struct Reads<'a>(Vec<&'a str>);
+fn names_read(expr: &Expr) -> Vec<&ExprName> {
+    struct Reads<'a>(Vec<&'a ExprName>);
     impl<'a> Visitor<'a> for Reads<'a> {
         fn visit_expr(&mut self, expr: &'a Expr) {
             if let Expr::Name(name) = expr {
-                self.0.push(name.id.as_str());
+                self.0.push(name);
             }
             walk_expr(self, expr);
         }
@@ -2169,6 +1809,7 @@ pub(crate) struct GenericPolyfillPass<'src> {
     written: WrittenNames<'src>,
     quotes: &'src WrittenQuotes,
     config: Config,
+    decided: Rc<PolyfilledTypeParams>,
 }
 
 impl<'src> GenericPolyfillPass<'src> {
@@ -2177,12 +1818,14 @@ impl<'src> GenericPolyfillPass<'src> {
         written: WrittenNames<'src>,
         quotes: &'src WrittenQuotes,
         config: Config,
+        decided: Rc<PolyfilledTypeParams>,
     ) -> Self {
         Self {
             source,
             written,
             quotes,
             config,
+            decided,
         }
     }
 }
@@ -2204,6 +1847,7 @@ const SUBSUMED: &[super::ast_driver::Lowering] = &[
     super::ast_driver::Lowering::KwSubscript,
     super::ast_driver::Lowering::TypeIs,
     super::ast_driver::Lowering::Typeof,
+    super::ast_driver::Lowering::TypeParameterName,
 ];
 
 impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
@@ -2233,10 +1877,8 @@ impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
             types,
             self.config.clone(),
             ctx,
-            PolyfilledTypeParams::decide(self.source, self.written, stmts, &self.config),
+            Rc::clone(&self.decided),
         );
-        inner.collect_private_aliases(stmts);
-        inner.collect_replaced_aliases(stmts);
         for stmt in stmts {
             inner.visit_stmt(stmt);
         }
@@ -2267,12 +1909,6 @@ impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
             ctx.statement_inserts
                 .push((at, vec![super::ast_driver::Fragment::Lit(prefix)]));
         }
-        for reconciled in std::mem::take(&mut inner.reconciled) {
-            ctx.text_edits.push((
-                reconciled.range,
-                apply_renames_to_rendered(&reconciled.text, &reconciled.renames),
-            ));
-        }
         for fix in inner.edits {
             for edit in fix.edits() {
                 let range = edit.range();
@@ -2283,29 +1919,27 @@ impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
     }
 }
 
-/// each name `value`, the value of a type alias, reads that is a restricted member of the
-/// class the alias is declared in, with the spelling a read of it takes
-fn class_member_references(value: &Expr, types: &dyn TypeInfo) -> HashMap<String, String> {
-    struct Collect<'a> {
-        types: &'a dyn TypeInfo,
-        found: HashMap<String, String>,
+/// the expression of `root` at `range`
+fn expression_at(root: &Expr, range: TextRange) -> Option<&Expr> {
+    struct Finder<'a> {
+        range: TextRange,
+        found: Option<&'a Expr>,
     }
-    impl<'ast> Visitor<'ast> for Collect<'_> {
-        fn visit_expr(&mut self, expr: &'ast Expr) {
-            if let Expr::Name(name) = expr
-                && let Some(renamed) = self.types.class_body_member_name(name)
-            {
-                self.found.insert(name.id.to_string(), renamed);
+    impl<'a> Visitor<'a> for Finder<'a> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found.is_some() || !expr.range().contains_range(self.range) {
+                return;
+            }
+            if expr.range() == self.range {
+                self.found = Some(expr);
+                return;
             }
             walk_expr(self, expr);
         }
     }
-    let mut collect = Collect {
-        types,
-        found: HashMap::new(),
-    };
-    collect.visit_expr(value);
-    collect.found
+    let mut finder = Finder { range, found: None };
+    finder.visit_expr(root);
+    finder.found
 }
 
 #[cfg(test)]
@@ -2773,29 +2407,27 @@ mod tests {
     }
 
     #[test]
-    fn rendered_rename_skips_string_and_attribute() {
-        let mut renames = std::collections::HashMap::new();
-        renames.insert("T".to_owned(), "_T".to_owned());
-        // a quoted annotation is a string *literal type* in basedpython, not a
-        // forward reference, so its contents are data and must not be renamed
-        assert_eq!(
-            super::apply_renames_to_rendered("Callable[[T], Literal[\"T\", 'T']]", &renames),
-            "Callable[[_T], Literal[\"T\", 'T']]"
-        );
-        assert_eq!(
-            super::apply_renames_to_rendered("Callable[[T], x.T]", &renames),
-            "Callable[[_T], x.T]"
-        );
-        // an escaped quote does not close the string
-        assert_eq!(
-            super::apply_renames_to_rendered("Literal[\"a\\\"T\"] | T", &renames),
-            "Literal[\"a\\\"T\"] | _T"
-        );
-        // a name that merely contains a parameter's name is untouched
-        assert_eq!(
-            super::apply_renames_to_rendered("List[TT] | T", &renames),
-            "List[TT] | _T"
-        );
+    fn a_rename_is_of_a_read_alone() {
+        let out = transpile(
+            indoc! {"
+                class TT: ...
+                class Outer:
+                    class T: ...
+                class C[T]:
+                    def m(self, a: (T) -> \"T\", b: (T, Outer.T), c: (TT) -> T, d: (T: int) -> T): ...
+            "},
+            &Config::test_default(),
+        )
+        .unwrap();
+        for expected in [
+            // a quoted type is a string *literal type*, whose contents are data
+            "a: Callable[[_T], Literal[\"T\"]]",
+            "b: tuple[_T, Outer.T]",
+            "c: Callable[[TT], _T]",
+            "def __call__(self, T: \"int\") -> \"_T\": ...",
+        ] {
+            assert!(out.contains(expected), "{expected}:\n{out}");
+        }
     }
 
     #[test]
@@ -3231,6 +2863,50 @@ mod tests {
             "},
             PythonVersion::PY311,
         );
+    }
+
+    /// a class-level name a visibility keyword renames is read through the class under the name
+    /// it is written as, and so is a class it renames
+    #[test]
+    fn a_renamed_class_level_name_in_a_bound_is_read_as_it_is_written() {
+        let out = transpile(
+            indoc! {"
+                class C:
+                    protected class Pr: ...
+                    def m[T: Pr](self, x: T) -> T: ...
+                    def n[U: list[Pr]](self, x: U) -> U: ...
+            "},
+            &Config {
+                min_version: PythonVersion::PY311,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(out.contains("bound=\"C._Pr\""), "{out}");
+        assert!(out.contains("bound=\"list[C._Pr]\""), "{out}");
+    }
+
+    /// a class a visibility keyword renames is on the path of a class-level read as it is
+    /// written
+    #[test]
+    fn a_renamed_class_is_read_through_as_it_is_written() {
+        let out = transpile(
+            indoc! {"
+                private class C:
+                    class In: ...
+                    def m[T: In](self, x: T) -> T: ...
+                    def n[U: (In, 1)](self, x: U) -> U: ...
+                    class D[V = In]: ...
+            "},
+            &Config {
+                min_version: PythonVersion::PY311,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(out.contains("bound=\"_C.In\""), "{out}");
+        assert!(out.contains("bound=\"tuple[_C.In, Literal[1]]\""), "{out}");
+        assert!(out.contains("default=\"_C.In\""), "{out}");
     }
 
     /// a class inside a function has its declarations written ahead of it in the function,
@@ -3988,6 +3664,68 @@ mod tests {
         assert!(
             output.contains("TypeVar(\"_T\", bound=Optional[int | None])"),
             "unexpected output:\n{output}"
+        );
+    }
+
+    /// a generic class nested in another reads the outer one's parameters, its own list or not
+    #[test]
+    fn a_nested_generic_class_reads_the_outer_parameters() {
+        let out = transpile(
+            "class C[X]:\n    class D[Y]:\n        a: (X) -> Y\n        def m(self, x: X? = None, y: list[X] | None = None) -> Y: ...\n",
+            &crate::Config::test_default(),
+        )
+        .unwrap();
+        for written in [
+            "a: Callable[[_X], _Y]",
+            "x: Optional[_X | None] = None, y: list[_X] | None = None) -> _Y",
+        ] {
+            assert!(out.contains(written), "`{written}` is missing from:\n{out}");
+        }
+    }
+
+    /// a name is the type parameter only where it reads it: a parameter, a lambda's parameter and
+    /// a class spelled like it are bindings of their own
+    #[test]
+    fn a_shadowing_binding_keeps_its_name() {
+        let out = transpile(
+            indoc! {"
+                from typing import Annotated
+                class C[X, Y]:
+                    def m[Z](self, z: Z):
+                        class X: ...
+                        def f(v: (X, Y) -> Z, w: X): ...
+                        def g(Y: int, u: (Y) -> X): ...
+                        type A[Q] = list[Annotated[Q, (lambda Q: Q + 1)(3)]]
+            "},
+            &crate::Config::test_default(),
+        )
+        .unwrap();
+        for written in [
+            "def f(v: Callable[[X, _Y], _Z], w: X): ...",
+            "def g(Y: int, u: Callable[[_Y], X]): ...",
+            "list[Annotated[_Q, (lambda Q: Q + 1)(3)]]",
+        ] {
+            assert!(out.contains(written), "`{written}` is missing from:\n{out}");
+        }
+    }
+
+    /// a `some T` is always declared as a `TypeVar`, which is declared where a `T` kept as native
+    /// syntax is in scope
+    #[test]
+    fn a_some_parameter_bounded_by_a_native_parameter_is_declared_beside_it() {
+        let out = transpile(
+            "class C[T]:\n    def f(self, s: some (T, 1)): ...\n",
+            &crate::Config {
+                min_version: PythonVersion::PY313,
+                ..crate::Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains(
+                "    _s = TypeVar(\"_s\", bound=tuple[T, Literal[1]])\n    def f(self, s: _s)"
+            ),
+            "{out}"
         );
     }
 }

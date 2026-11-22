@@ -41,7 +41,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, Lowering, PassContext, TypeAwarePass};
 use super::repeated_underscore::WrittenNames;
-use crate::type_info::{TypeInfo, trailing_name};
+use crate::type_info::TypeInfo;
 
 pub(crate) struct ClassSubscriptPass<'src> {
     pub(crate) written: WrittenNames<'src>,
@@ -134,17 +134,18 @@ impl ClassSubscripts<'_> {
             ));
         }
         self.visit_reading(&subscript.value, false);
-        match trailing_name(&subscript.value) {
-            Some("Literal") => {}
-            Some("Annotated") => match subscript.slice.as_ref() {
-                Expr::Tuple(tuple) if !tuple.parenthesized => {
-                    for (index, element) in tuple.elts.iter().enumerate() {
-                        self.visit_reading(element, specializes && index == 0);
-                    }
+        if self.types.is_literal_form(&subscript.value) {
+            return;
+        }
+        match subscript.slice.as_ref() {
+            Expr::Tuple(tuple)
+                if !tuple.parenthesized && self.types.is_annotated_form(&subscript.value) =>
+            {
+                for (index, element) in tuple.elts.iter().enumerate() {
+                    self.visit_reading(element, specializes && index == 0);
                 }
-                slice => self.visit_reading(slice, specializes),
-            },
-            _ => self.visit_reading(&subscript.slice, specializes),
+            }
+            slice => self.visit_reading(slice, specializes),
         }
     }
 }

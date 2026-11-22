@@ -43,8 +43,9 @@ use crate::place::{
     ConsideredDefinitions, DefinedPlace, Definedness, LookupError, Place, PlaceAndQualifiers,
     RequiresExplicitReExport, TypeOrigin, declared_type_at_load, loop_header_reachability,
     loop_header_reachability_in, module_type_implicit_global_declaration,
-    module_type_implicit_global_symbol, place_by_id, place_from_bindings_with_reachability_cache,
-    place_from_declarations_with_reachability_cache, typing_extensions_symbol,
+    module_type_implicit_global_symbol, place_by_id, place_from_bindings,
+    place_from_bindings_with_reachability_cache, place_from_declarations_with_reachability_cache,
+    typing_extensions_symbol,
 };
 use crate::place_load::{
     ImplicitPlaceLoad, PlaceExprPrefixLoad, PlaceExprPrefixLoads, PlaceLoadFailure, PlaceLoadMode,
@@ -14968,44 +14969,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         source: PlaceLoadSource<'db>,
         narrowing_constraints: &[(FileScopeId, ConstraintKey)],
     ) -> PlaceAndQualifiers<'db> {
-        let db = self.db();
-        let env = self.program_environment();
-        let is_class_body_global_fallback = source.is_class_body_global_fallback();
-
         self.record_whole_scope_read(&source.kind);
 
-        let place = match source.kind {
-            PlaceLoadSourceKind::Bindings(bindings) => {
-                let mut place = place_from_bindings_with_reachability_cache(
-                    db,
-                    env,
-                    bindings,
-                    self.reachability_cache(),
-                )
-                .place;
-
-                // Compatibility policy: ty historically treats a possibly-bound module snapshot
-                // reached through a class-body global fallback as definitely bound. At runtime,
-                // an unbound snapshot would continue to builtins or produce a name error.
-                if is_class_body_global_fallback && let Place::Defined(defined) = place {
-                    place = Place::Defined(defined.with_definedness(Definedness::AlwaysDefined));
-                }
-
-                place.into()
-            }
-            // definitely bound: the debugger read a value out of the frame, so there is no
-            // question of the name being unbound at this point. `DefinedPlace::new` is already
-            // `AlwaysDefined`
-            PlaceLoadSourceKind::Observed(ty) => Place::Defined(DefinedPlace::new(ty)).into(),
-            PlaceLoadSourceKind::DefinitionsFromOwningScope { scope, id } => place_by_id(
-                db,
-                scope,
-                id,
-                RequiresExplicitReExport::No,
-                ConsideredDefinitions::AllReachable,
-            ),
-            PlaceLoadSourceKind::Implicit(implicit) => implicit.place(db, env, self.scope()),
-        };
+        let place = Self::place_load_source_place(
+            self.db(),
+            self.program_environment(),
+            self.scope(),
+            source,
+            Some(self.reachability_cache()),
+        );
 
         if narrowing_constraints.is_empty() {
             place
@@ -15031,6 +15003,51 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 };
                 self.narrow_place_with_applicable_constraints(place_expr, ty, narrowing_constraints)
             })
+        }
+    }
+
+    /// the place `source`, one source of a load made in `scope`, supplies before any narrowing:
+    /// the typing [`Self::infer_place_load_source`] gives each source, which
+    /// `reachability_cache` only memoizes. basedpython: extracted so that
+    /// `SemanticModel::type_of_name_load` types a name the checker did not infer the same way
+    pub(crate) fn place_load_source_place(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        scope: ScopeId<'db>,
+        source: PlaceLoadSource<'db>,
+        reachability_cache: Option<&ReachabilityEvaluationCache<'db>>,
+    ) -> PlaceAndQualifiers<'db> {
+        let is_class_body_global_fallback = source.is_class_body_global_fallback();
+        match source.kind {
+            PlaceLoadSourceKind::Bindings(bindings) => {
+                let mut place = match reachability_cache {
+                    Some(cache) => {
+                        place_from_bindings_with_reachability_cache(db, env, bindings, cache).place
+                    }
+                    None => place_from_bindings(db, env, bindings).place,
+                };
+
+                // Compatibility policy: ty historically treats a possibly-bound module snapshot
+                // reached through a class-body global fallback as definitely bound. At runtime,
+                // an unbound snapshot would continue to builtins or produce a name error.
+                if is_class_body_global_fallback && let Place::Defined(defined) = place {
+                    place = Place::Defined(defined.with_definedness(Definedness::AlwaysDefined));
+                }
+
+                place.into()
+            }
+            // definitely bound: the debugger read a value out of the frame, so there is no
+            // question of the name being unbound at this point. `DefinedPlace::new` is already
+            // `AlwaysDefined`
+            PlaceLoadSourceKind::Observed(ty) => Place::Defined(DefinedPlace::new(ty)).into(),
+            PlaceLoadSourceKind::DefinitionsFromOwningScope { scope, id } => place_by_id(
+                db,
+                scope,
+                id,
+                RequiresExplicitReExport::No,
+                ConsideredDefinitions::AllReachable,
+            ),
+            PlaceLoadSourceKind::Implicit(implicit) => implicit.place(db, env, scope),
         }
     }
 

@@ -817,6 +817,19 @@ fn typed_dict_subscript<'db>(
 }
 
 impl<'db> Type<'db> {
+    /// basedpython: whether a subscript of a value of this type cannot succeed whatever it is
+    /// subscripted with: the checker's own "not subscriptable" answer
+    pub(crate) fn is_never_subscriptable(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> bool {
+        matches!(
+            self.subscript(db, env, Type::unknown(), ast::ExprContext::Load, TypeContext::default()),
+            Err(error) if !error.any_method_available()
+        )
+    }
+
     pub(super) fn subscript(
         self,
         db: &'db dyn Db,

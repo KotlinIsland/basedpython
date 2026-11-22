@@ -41,13 +41,16 @@ use ruff_python_ast::Expr;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_text_size::Ranged;
 use ty_python_semantic::AnonNamedTupleId;
+use ty_python_semantic::types::NameResolution;
 
 use crate::transforms::ast_driver::Fragment;
 use crate::transforms::class_subscript::holds_doubted_subscript;
 use crate::transforms::quotes::WrittenQuotes;
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::synthesized_types::{Namer, SynthesizedKind, SynthesizedTypes};
-use crate::type_info::{AnonNamedTupleConstruction, AnonNamedTupleField, TypeInfo};
+use crate::type_info::{
+    AnonNamedTupleConstruction, AnonNamedTupleField, SynthesizedType, TypeInfo,
+};
 
 /// Synthetic field name for the i-th positional element of a mixed
 /// anonymous named tuple. `NamedTuple` disallows leading-underscore field
@@ -147,35 +150,34 @@ pub(crate) fn type_shape(
 /// A field's type as python source.
 ///
 /// The class body is hoisted to module scope, ahead of everything the module binds, the generics
-/// polyfill's declarations among them, so a field naming one of those — a type parameter read
-/// by the name the polyfill declares it under, a class defined further down — is a forward
+/// polyfill's declarations among them, so a field naming one of those — a type parameter, read by
+/// the name module scope has for it, a class defined further down or in a function — is a forward
 /// reference there, and the annotation is written as a string. so is one holding a subscript
 /// that raises where it is evaluated, as it is in any other class body.
 fn field_type(namer: &mut Namer, expr: &Expr) -> String {
     let lowered = namer.lower(expr);
-    let renamed = namer.read_type_parameters(expr.range(), &lowered);
-    let quoted = renamed != lowered
-        || reads_a_module_binding(namer.types(), expr)
+    let quoted = reads_a_binding(namer.types(), expr)
         || holds_doubted_subscript(namer.types(), expr, namer.min_version());
     if quoted && !lowered.is_empty() {
-        namer.quotes.quote(&renamed)
+        namer.quotes.quote(&lowered)
     } else {
-        renamed
+        lowered
     }
 }
 
-/// whether `expr` reads a name the module binds
-fn reads_a_module_binding(types: &dyn TypeInfo, expr: &Expr) -> bool {
+/// whether `expr` reads a name any scope of the module binds
+fn reads_a_binding(types: &dyn TypeInfo, expr: &Expr) -> bool {
     struct Finder<'a> {
         types: &'a dyn TypeInfo,
         found: bool,
     }
     impl<'ast> Visitor<'ast> for Finder<'_> {
         fn visit_expr(&mut self, expr: &'ast Expr) {
-            if let Expr::Name(name) = expr
-                && self.types.is_bound_globally(&name.id)
-            {
-                self.found = true;
+            if let Expr::Name(name) = expr {
+                self.found |= self
+                    .types
+                    .name_resolution(name)
+                    .is_some_and(|resolution| resolution != NameResolution::Unbound);
             }
             walk_expr(self, expr);
         }
@@ -295,14 +297,19 @@ impl<'src> AnonNamedTuple<'src> {
         out
     }
 
-    /// `annotation`, a field's type as the class declares it, written as a string where it reads
-    /// a name the module binds: the class is declared ahead of everything the module binds, so
-    /// such a name is not bound yet where the class's field annotations are read, as it is made
-    fn declared_field(&self, annotation: String) -> String {
-        let reads_a_module_binding = crate::type_info::names_read(&annotation)
-            .is_some_and(|names| names.iter().any(|name| self.types.is_bound_globally(name)));
-        if reads_a_module_binding {
-            self.quotes.quote(&annotation)
+    /// `spelled`, a field's type, as the class declares it, written as a string where it reads a
+    /// type parameter or a name the module binds: the class is declared ahead of everything the
+    /// module binds, so such a name is not bound yet where the class's field annotations are
+    /// read, as it is made
+    fn declared_field(&self, spelled: &SynthesizedType) -> String {
+        let annotation = spelled.annotation_in(self.written, self.annotations_evaluated);
+        let text = spelled.text_in(self.written);
+        let reads_a_binding = !spelled.type_parameters.is_empty()
+            || crate::type_info::names_read(&spelled.text)
+                .is_some_and(|names| names.iter().any(|name| self.types.is_bound_globally(name)));
+        // an annotation written as a string already reads nothing as the class is made
+        if reads_a_binding && annotation == text {
+            self.quotes.quote(&spelled.hoisted_text_in(self.written))
         } else {
             annotation
         }
@@ -422,7 +429,7 @@ impl<'src> AnonNamedTuple<'src> {
                 self.typing_imports
                     .borrow_mut()
                     .extend(d.typing_imports_in(self.written));
-                self.declared_field(d.annotation_in(self.written, self.annotations_evaluated))
+                self.declared_field(&d)
             };
             fields.push((name, type_display));
         }
@@ -579,9 +586,7 @@ impl<'src> AnonNamedTuple<'src> {
                     self.typing_imports
                         .borrow_mut()
                         .extend(spelled.typing_imports_in(self.written));
-                    self.declared_field(
-                        spelled.annotation_in(self.written, self.annotations_evaluated),
-                    )
+                    self.declared_field(spelled)
                 }
                 AnonNamedTupleField::NamedTuple(nested) => self.construction_class(nested)?,
                 AnonNamedTupleField::Unspellable => return Err(name.clone()),
@@ -1789,5 +1794,49 @@ mod tests {
                     y: int
             "},
         );
+    }
+
+    /// the class is declared ahead of everything the module binds, so a field reading a private
+    /// class or a type parameter is a forward reference, in the value form and the type form
+    #[test]
+    fn a_field_reading_what_is_bound_later_is_a_string() {
+        let out = transpile(
+            indoc! {"
+                private class Hidden: ...
+                def f[T](t: T, h: Hidden):
+                    def g[U](u: U, n: (p: U, q: T, r: Hidden, s: int)? = None): ...
+                    return (b=h, c=1)
+            "},
+            &Config::test_default(),
+        )
+        .unwrap();
+        for field in [
+            "    p: \"_U\"\n",
+            "    q: \"_T\"\n",
+            "    r: \"_Hidden\"\n",
+            "    s: int\n",
+            "    b: \"_Hidden\"\n",
+            "    c: int\n",
+        ] {
+            assert!(out.contains(field), "`{field}` is missing from:\n{out}");
+        }
+    }
+
+    /// a name the module binds is not the builtin it is spelled like, so a field whose type the
+    /// checker spells with the builtin is not written with the module's name
+    #[test]
+    fn a_field_of_a_builtin_the_module_shadows_names_the_builtin() {
+        let out = transpile(
+            indoc! {"
+                class dict: ...
+                def mk() -> {\"k\": int}: ...
+                def f():
+                    return (a=mk(), b=1)
+            "},
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(!out.contains("a: \"dict["), "{out}");
+        assert!(out.contains("builtins.dict[str, object]"), "{out}");
     }
 }

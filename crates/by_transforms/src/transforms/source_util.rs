@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Display;
 use std::fmt::Write as _;
 
@@ -5,6 +6,7 @@ use super::ast_driver::Fragment;
 use super::repeated_underscore::WrittenNames;
 
 use ruff_python_ast::helpers::consumed_keywords;
+use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{Visitor, walk_stmt};
 use ruff_python_ast::{
     Decorator, Expr, Parameters, Stmt, StmtFunctionDef, StmtImportFrom, TypeParam, TypeParams,
@@ -140,6 +142,110 @@ pub(crate) fn string_repr(value: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// the parts of `range`, an expression in `source`, written on one line: the spans of it kept, in
+/// order, and whether a space goes ahead of each
+///
+/// a line break is layout wherever python lets an expression hold one, inside brackets or after a
+/// backslash, and a comment says nothing to it. a string keeps every character of its own, the
+/// line breaks in it among them
+fn one_line_parts(tokens: &Tokens, source: &str, range: TextRange) -> Vec<(bool, TextRange)> {
+    let mut parts: Vec<(bool, TextRange)> = Vec::new();
+    let mut previous: Option<(TokenKind, TextSize)> = None;
+    let mut broken = false;
+    // how many interpolated strings the token is inside
+    let mut interpolated = 0usize;
+    for token in tokens.in_range(range) {
+        let kind = token.kind();
+        let inside = interpolated > 0;
+        match kind {
+            TokenKind::FStringStart | TokenKind::TStringStart => interpolated += 1,
+            TokenKind::FStringEnd | TokenKind::TStringEnd => {
+                interpolated = interpolated.saturating_sub(1);
+            }
+            TokenKind::Comment if !inside => continue,
+            TokenKind::NonLogicalNewline | TokenKind::Newline if !inside => {
+                broken = true;
+                continue;
+            }
+            _ => {}
+        }
+        let mut start = token.start();
+        let mut spaced = false;
+        if let Some((before, end)) = previous {
+            let gap = &source[TextRange::new(end, token.start())];
+            if inside {
+                start = end;
+            } else if broken || gap.contains(['\n', '\r']) {
+                let opens = matches!(
+                    before,
+                    TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace
+                );
+                let closes = matches!(kind, TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace);
+                spaced = !opens && !closes;
+            } else {
+                start = end;
+            }
+        }
+        match parts.last_mut() {
+            Some((_, last)) if last.end() == start => *last = last.cover(token.range()),
+            _ => parts.push((spaced, TextRange::new(start, token.end()))),
+        }
+        previous = Some((kind, token.end()));
+        broken = false;
+    }
+    parts
+}
+
+/// the text of `range`, an expression in `source`, on one line and without its comments
+pub(crate) fn one_line(tokens: &Tokens, source: &str, range: TextRange) -> String {
+    let mut text = String::new();
+    for (spaced, part) in one_line_parts(tokens, source, range) {
+        if spaced {
+            text.push(' ');
+        }
+        text.push_str(&source[part]);
+    }
+    text
+}
+
+/// `text`, a python expression written over several lines, on one, as the spans of it kept and
+/// whether a space goes ahead of each. `None` where it is on one already
+pub(crate) fn expression_on_one_line(text: &str) -> Option<Vec<(bool, TextRange)>> {
+    if !text.contains(['\n', '\r']) {
+        return None;
+    }
+    // read inside parentheses, where a line break ends nothing. the last one is on a line of its
+    // own, clear of a comment
+    let bracketed = format!("({text}\n)");
+    let parsed = ruff_python_parser::parse_unchecked_source(
+        &bracketed,
+        ruff_python_ast::PySourceType::Python,
+    );
+    let opening = TextSize::of('(');
+    let range = TextRange::at(opening, TextSize::of(text));
+    Some(
+        one_line_parts(parsed.tokens(), &bracketed, range)
+            .into_iter()
+            .map(|(spaced, part)| (spaced, part - opening))
+            .collect(),
+    )
+}
+
+/// [`expression_on_one_line`] as text
+pub(crate) fn expression_text_on_one_line(text: &str) -> Cow<'_, str> {
+    let Some(parts) = expression_on_one_line(text) else {
+        return Cow::Borrowed(text);
+    };
+    let mut written = String::with_capacity(text.len());
+    for (spaced, part) in parts {
+        if spaced {
+            written.push(' ');
+        }
+        written.push_str(&text[part]);
+    }
+    Cow::Owned(written)
 }
 
 /// `value` as a string literal node, for a lowering that writes into the syntax
@@ -527,39 +633,6 @@ impl<'ast, F: FnMut(&Expr)> Visitor<'ast> for AnnotationWalker<'_, F> {
             _ => walk_stmt(self, stmt),
         }
     }
-}
-
-/// Substitute every whole-word occurrence of a key in `renames` with its value.
-///
-/// Operates on rendered text rather than the AST because the callers re-emit a
-/// type expression into synthesized output — a hoisted class body — where the
-/// PEP 695 polyfill's mangled typevar names are what resolve.
-pub(crate) fn rename_identifiers(
-    text: &str,
-    renames: &std::collections::HashMap<&str, &str>,
-) -> String {
-    if renames.is_empty() {
-        return text.to_owned();
-    }
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c.is_ascii_alphabetic() || c == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let ident = &text[start..i];
-            out.push_str(renames.get(ident).copied().unwrap_or(ident));
-        } else {
-            out.push(c as char);
-            i += 1;
-        }
-    }
-    out
 }
 
 /// One statement a [`body_prologue`] insertion writes at the top of a function

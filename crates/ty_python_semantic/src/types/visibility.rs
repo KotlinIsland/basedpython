@@ -30,14 +30,14 @@ use ruff_db::source::source_text;
 use ruff_python_ast::helpers::MemberVisibility;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast, Stmt};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ty_python_core::ast_ids::HasScopedUseId;
 use ty_python_core::definition::DefinitionState;
 use ty_python_core::place::{PlaceExpr, PlaceExprRef};
-use ty_python_core::scope::{ScopeId, ScopeKind};
+use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind};
 use ty_python_core::{EnclosingSnapshotResult, ProgramFile};
 
 use crate::Db;
@@ -387,12 +387,76 @@ pub(crate) fn name_resolution<'db>(
     file: ProgramFile<'db>,
     reference: &ast::ExprName,
 ) -> Option<NameResolution> {
+    resolved_in(db, file, reference).map(|(resolution, _)| resolution)
+}
+
+/// basedpython: the pep 695 type-parameter list that binds the name `reference` reads, by its
+/// range. `None` when anything else binds it, or ty did not index the reference
+pub(crate) fn type_parameter_list<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    reference: &ast::ExprName,
+) -> Option<TextRange> {
+    let (NameResolution::TypeParameter, Some(scope)) = resolved_in(db, file, reference)? else {
+        return None;
+    };
+    type_parameter_list_of(db, scope.to_scope_id(db, file))
+}
+
+/// basedpython: the class whose body binds the name `reference` reads, by the range of the class's
+/// name. `None` when anything else binds it, or ty did not index the reference
+pub(crate) fn binding_class<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    reference: &ast::ExprName,
+) -> Option<TextRange> {
+    let (NameResolution::Local, Some(scope)) = resolved_in(db, file, reference)? else {
+        return None;
+    };
+    let NodeWithScopeKind::Class(class) = scope.to_scope_id(db, file).node(db) else {
+        return None;
+    };
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    Some(class.node(&module).name.range())
+}
+
+/// basedpython: the range of the pep 695 type-parameter list `scope` is the scope of
+pub(crate) fn type_parameter_list_of<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+) -> Option<TextRange> {
+    let module = parsed_module(db, scope.python_file(db)).load(db);
+    let type_params = match scope.node(db) {
+        NodeWithScopeKind::ClassTypeParameters(class) => class.node(&module).type_params.as_deref(),
+        NodeWithScopeKind::FunctionTypeParameters(function) => {
+            function.node(&module).type_params.as_deref()
+        }
+        NodeWithScopeKind::TypeAliasTypeParameters(alias) => {
+            alias.node(&module).type_params.as_deref()
+        }
+        _ => None,
+    };
+    type_params.map(Ranged::range)
+}
+
+/// where python finds the binding of the name `reference`, and the scope that binds it
+fn resolved_in<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    reference: &ast::ExprName,
+) -> Option<(NameResolution, Option<FileScopeId>)> {
     let index = crate::semantic_index(db, file);
     let reference_scope = index.try_expression_scope_id(&ast::ExprRef::from(reference))?;
+    // whether every scope from the reference's to the one before this is an annotation scope: a
+    // type-parameter list, or a type alias's value
+    let mut through_annotations = true;
     for (ancestor_id, scope) in index.ancestor_scopes(reference_scope) {
         let is_own_scope = ancestor_id == reference_scope;
-        // a class body is skipped by name resolution from a scope nested in it
-        if scope.kind() == ScopeKind::Class && !is_own_scope {
+        let sees_class = is_own_scope || through_annotations;
+        through_annotations &= scope.kind().is_annotation();
+        // a class body is skipped by name resolution from a scope nested in it, unless that is
+        // an annotation scope standing directly in the body
+        if scope.kind() == ScopeKind::Class && !sees_class {
             continue;
         }
         let scope_id = ancestor_id.to_scope_id(db, file);
@@ -402,19 +466,20 @@ pub(crate) fn name_resolution<'db>(
         };
         // `global count` hands the name to the module, whatever this scope does
         if symbol.is_global() {
-            return Some(NameResolution::DeclaredGlobal);
+            return Some((NameResolution::DeclaredGlobal, None));
         }
         // a binding, or a bare annotation, makes the name local to its scope
         if !(symbol.is_bound() || symbol.is_declared()) {
             continue;
         }
         if scope.kind() == ScopeKind::Class
+            && is_own_scope
             && reference.ctx.is_load()
             && class_scope_binding(db, scope_id, reference) == ClassBinding::Unbound
         {
             continue;
         }
-        return Some(match scope.kind() {
+        let resolution = match scope.kind() {
             ScopeKind::Module => NameResolution::Module,
             ScopeKind::TypeParams => NameResolution::TypeParameter,
             ScopeKind::Class
@@ -422,9 +487,10 @@ pub(crate) fn name_resolution<'db>(
             | ScopeKind::Lambda
             | ScopeKind::Comprehension
             | ScopeKind::TypeAlias => NameResolution::Local,
-        });
+        };
+        return Some((resolution, Some(ancestor_id)));
     }
-    Some(NameResolution::Unbound)
+    Some((NameResolution::Unbound, None))
 }
 
 /// basedpython: whether the name `reference` reads is read in a class body's own

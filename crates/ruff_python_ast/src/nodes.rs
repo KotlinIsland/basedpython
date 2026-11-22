@@ -3564,6 +3564,42 @@ macro_rules! callable_shape_accessors {
 callable_shape_accessors!(crate::ExprCallableType);
 callable_shape_accessors!(crate::ExprTuple);
 
+impl crate::ExprCallableType {
+    /// basedpython: whether `typing.Callable` cannot spell this signature, which is then written
+    /// as a protocol of its own: a parameter written with a label, a variadic one, or a `/` or
+    /// `*` marker. a [`Self::parameter_pack_tail`] that names a parameter pack is spelled by
+    /// `Callable` all the same, which only the pack's type tells
+    pub fn needs_a_protocol(&self) -> bool {
+        self.parameter_slash().is_some()
+            || self.parameter_star().is_some()
+            || self
+                .args
+                .iter()
+                .any(|arg| matches!(arg, crate::Expr::Named(_) | crate::Expr::Starred(_)))
+    }
+
+    /// basedpython: the types written ahead of a trailing bare `**P`, and the name `P`, where
+    /// nothing else would need [`Self::needs_a_protocol`]: `Callable[P, R]`, or
+    /// `Callable[Concatenate[T1, …, P], R]`, when `P` names a parameter pack
+    pub fn parameter_pack_tail(&self) -> Option<(&[crate::Expr], &crate::Expr)> {
+        if self.parameter_slash().is_some() || self.parameter_star().is_some() {
+            return None;
+        }
+        let (last, prefix) = self.args.split_last()?;
+        let crate::Expr::Starred(outer) = last else {
+            return None;
+        };
+        let crate::Expr::Starred(inner) = outer.value.as_ref() else {
+            return None;
+        };
+        let pack = inner.value.as_ref();
+        let plain = !prefix
+            .iter()
+            .any(|arg| matches!(arg, crate::Expr::Named(_) | crate::Expr::Starred(_)));
+        (pack.is_name_expr() && plain).then_some((prefix, pack))
+    }
+}
+
 /// basedpython: the `local` / `once` modifier a *callable type*'s parameter was
 /// written with — the `local` of `(local int) -> None`.
 ///

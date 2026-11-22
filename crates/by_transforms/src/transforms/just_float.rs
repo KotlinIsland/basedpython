@@ -22,7 +22,7 @@
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprName, Stmt};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::config::FloatLiteralLowering;
 use crate::transforms::ast_driver::{PassContext, TypeAwarePass};
@@ -68,10 +68,10 @@ impl<'src> JustFloat<'src> {
         }
     }
 
-    /// public so [`rewrite_type_expr_with_imports`] can drive a one-off
+    /// public so [`leaf_rewrites`] can drive a one-off
     /// lowering over a single expression without spinning up a pass
     fn emit_in_type_expr(&mut self, expr: &Expr) {
-        walk_one_type_expr(expr, self);
+        walk_one_type_expr(expr, Some(self.types), self);
     }
 }
 
@@ -130,29 +130,21 @@ impl TypeAwarePass for JustFloatPass<'_> {
     }
 }
 
-/// Rewrite a type expression by composing the `literal_types` and
-/// `just_float` lowerings into one. Returns `Some(text)` if either rewrite
-/// fired, else `None` (caller should use the original source slice).
+/// the per-leaf lowerings of a type expression — `float` → `JustFloat`, a literal → `Literal[…]`,
+/// `dynamic` → `Any`, `float.inf` → `float` — as the edits they make of its source, and the import
+/// lines what they write reads (`from ty_extensions import JustFloat`, `from typing import
+/// Literal`, …)
 ///
-/// Used by `generics.rs` when the `type X = …` polyfill replaces the whole
-/// alias range — its outer edit would otherwise subsume our minimal in-place
-/// edits, so we have to splice the rewrite into the synthesized
-/// `TypeAliasType("X", …)` payload directly.
-/// Composes the per-leaf type rewrites (`float` → `JustFloat`, a literal →
-/// `Literal[…]`, `dynamic` → `Any`, `float.inf` → `float`) over a single type
-/// expression and returns the lowered text plus the import lines the composed
-/// leaf rewrites require (`from ty_extensions import JustFloat`, `from typing
-/// import Literal`, …). A caller that re-emits a lowered type expression into
-/// synthesized text — e.g. `callable`'s wide replacement, where the per-leaf
-/// passes' own edits are dropped by first-wins overlap and their imports would
-/// otherwise be the only trace left — needs these so the lowered names resolve.
-pub(crate) fn rewrite_type_expr_with_imports(
+/// a lowering that re-emits a type expression into text it writes itself — `callable`'s wide
+/// replacement, where the per-leaf passes' own edits are dropped by first-wins overlap — makes
+/// these in it, and needs the imports for the lowered names to resolve
+pub(crate) fn leaf_rewrites(
     source: &str,
     written: WrittenNames,
     types: &dyn TypeInfo,
     expr: &Expr,
     float_literals: FloatLiteralLowering,
-) -> Option<(String, Vec<String>)> {
+) -> (Vec<(TextRange, String)>, Vec<String>) {
     let mut all_edits: Vec<Edit> = Vec::new();
     let mut imports: Vec<String> = Vec::new();
 
@@ -206,31 +198,11 @@ pub(crate) fn rewrite_type_expr_with_imports(
         imports.push(crate::transforms::character_type::CHARACTER_IMPORT.to_owned());
     }
 
-    if all_edits.is_empty() {
-        if imports.is_empty() {
-            return None;
-        }
-        // imports-only contribution: the caller re-emits the original text but
-        // must still record the imports
-        return Some((source[expr.range()].to_owned(), imports));
-    }
-    all_edits.sort_by_key(Edit::start);
-
-    let range = expr.range();
-    let mut result = String::new();
-    let mut pos = range.start();
-    for edit in &all_edits {
-        if edit.start() < pos {
-            // overlap (shouldn't happen — literal_types and just_float touch
-            // disjoint AST positions) — skip the conflicting edit
-            continue;
-        }
-        result.push_str(&source[usize::from(pos)..usize::from(edit.start())]);
-        result.push_str(edit.content().unwrap_or_default());
-        pos = edit.end();
-    }
-    result.push_str(&source[usize::from(pos)..usize::from(range.end())]);
-    Some((result, imports))
+    let edits = all_edits
+        .into_iter()
+        .map(|edit| (edit.range(), edit.content().unwrap_or_default().to_owned()))
+        .collect();
+    (edits, imports)
 }
 
 #[cfg(test)]

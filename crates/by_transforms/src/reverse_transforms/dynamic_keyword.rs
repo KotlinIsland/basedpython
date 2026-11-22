@@ -48,7 +48,7 @@ impl<'src> DynamicKeywordReverse<'src> {
     }
 
     fn rewrite_annotation(&mut self, ann: &Expr) {
-        walk_one_type_expr(ann, self);
+        walk_one_type_expr(ann, Some(self.types), self);
     }
 }
 

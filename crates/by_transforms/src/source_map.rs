@@ -121,6 +121,27 @@ impl Replacement {
         }
     }
 
+    /// append the part of `other` at `range` of its text, run by run, so each keeps where it came
+    /// from
+    pub(crate) fn append_part(&mut self, other: &Replacement, range: std::ops::Range<usize>) {
+        let mut at = 0;
+        for (text, origin) in other.runs() {
+            let run = at..at + text.len();
+            at = run.end;
+            let start = run.start.max(range.start);
+            let end = run.end.min(range.end);
+            if start >= end {
+                continue;
+            }
+            let part = &text[start - run.start..end - run.start];
+            match origin {
+                Origin::Generated(anchor) => self.push_generated(part, anchor),
+                Origin::Qualifier(anchor) => self.push_qualifier(part, anchor),
+                Origin::Copied(from) => self.push_copied(part, from + (start - run.start)),
+            }
+        }
+    }
+
     /// The replacement text.
     pub(crate) fn text(&self) -> &str {
         &self.text

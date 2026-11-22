@@ -15,20 +15,19 @@
 //! so a synthesized type inside a callable arrow, a tuple type or an `__init__` annotation is
 //! written as its class wherever it stands.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use indexmap::IndexMap;
-use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{Expr, PythonVersion, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::AnonNamedTupleId;
 
 use super::annotation::callable_tuple_parameters;
 use super::anon_named_tuple;
-use super::ast_driver::Lowering;
+use super::ast_driver::{Lowering, render_expr};
 use super::callable::CallableSyntax;
-use super::generics::PolyfilledTypeParams;
 use super::protocol_type;
 use super::quotes::WrittenQuotes;
 use super::repeated_underscore::WrittenNames;
@@ -61,6 +60,9 @@ pub(crate) const CLASS_BODY: &[Lowering] = &[
     Lowering::TypedDictLiteral,
     Lowering::KwSubscript,
     Lowering::ClassSubscript,
+    Lowering::TypeParameterName,
+    Lowering::VisibilityRename,
+    Lowering::Unpack,
 ];
 
 /// which kind of class a synthesized type lowers to
@@ -100,8 +102,9 @@ pub(crate) struct SynthesizedTypes {
 }
 
 impl SynthesizedTypes {
-    /// name every synthesized type in `stmts`, where `folds` are the operations `symbolic_type_op`
-    /// folded, written in a class body as the type they fold to, and `claimed` their ranges
+    /// name every synthesized type in `stmts`, where `folds` are the types another lowering wrote
+    /// already, each as it is written in a class body, and `claimed` the ranges of the operations
+    /// `symbolic_type_op` folded
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn name_all(
         source: &str,
@@ -116,14 +119,6 @@ impl SynthesizedTypes {
         let mut namer = Namer::new(source, written, quotes, types, claimed, config);
         for (range, rendered) in folds {
             namer.callable.add_substitution(*range, rendered.clone());
-        }
-        let polyfilled = PolyfilledTypeParams::decide(source, written, stmts, config);
-        let mut scopes = TypeParameterScopes {
-            polyfilled: &polyfilled,
-            scopes: &mut namer.type_parameter_scopes,
-        };
-        for stmt in stmts {
-            scopes.visit_stmt(stmt);
         }
         walk_type_positions_skipping(stmts, Some(types), claimed, &mut namer);
         // `protocol(...)` and `(name: T)` are no python wherever they appear, so the ones in a
@@ -189,10 +184,6 @@ pub(crate) struct Namer<'src> {
     /// the one lowerer every class body is printed through, holding a substitution for each type
     /// named so far and for each fold
     pub(crate) callable: CallableSyntax<'src>,
-    /// the names each type parameter of a generic is read by from module scope, where a class
-    /// lands, keyed by the range of the statement declaring the generic: the polyfill's `_T`, or
-    /// `A.__type_params__[0]` for a list kept native
-    type_parameter_scopes: Vec<(TextRange, HashMap<String, String>)>,
     classes: IndexMap<ClassShape, String>,
     nodes: Vec<(TextRange, SynthesizedKind, String)>,
     named_tuple_ids: Vec<(AnonNamedTupleId, String)>,
@@ -224,8 +215,8 @@ impl<'src> Namer<'src> {
             quotes,
             callable: CallableSyntax::new(source, written, quotes, config)
                 .with_types(types)
-                .with_claimed_ranges(claimed),
-            type_parameter_scopes: Vec::new(),
+                .with_claimed_ranges(claimed)
+                .hoisting(),
             classes: IndexMap::new(),
             nodes: Vec::new(),
             named_tuple_ids: Vec::new(),
@@ -252,24 +243,17 @@ impl<'src> Namer<'src> {
         &self.source[usize::from(range.start())..usize::from(range.end())]
     }
 
-    /// `expr` printed as python, every type inside it named so far written as its class
+    /// `expr` printed as python, every type inside it named so far written as its class, and each
+    /// type parameter it reads by the name it has at module scope, where the class is declared
+    ///
+    /// two spellings of one type that differ only in their layout or in parentheses,
+    /// `(int | str) | None` and `int | str | None`, are one shape, so the text is printed from
+    /// the expression python reads in it rather than as it was laid out
     pub(crate) fn lower(&mut self, expr: &Expr) -> String {
-        self.callable.lower_type_expr(expr)
-    }
-
-    /// `rendered`, the text of a type written at `range`, reading each type parameter of the
-    /// generics around it by the name it has at module scope, where the class is declared
-    pub(crate) fn read_type_parameters(&self, range: TextRange, rendered: &str) -> String {
-        let mut renames: HashMap<&str, &str> = HashMap::new();
-        for (scope, frame) in &self.type_parameter_scopes {
-            if scope.contains_range(range) {
-                renames.extend(frame.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-            }
-        }
-        if renames.is_empty() {
-            return rendered.to_owned();
-        }
-        super::source_util::rename_identifiers(rendered, &renames)
+        let lowered = self.callable.lower_type_expr(expr);
+        // a type that could not be written as python is refused where it stands
+        ruff_python_parser::parse_expression(&lowered)
+            .map_or(lowered, |parsed| render_expr(parsed.expr()))
     }
 
     fn is_named(&self, range: TextRange) -> bool {
@@ -492,7 +476,8 @@ impl<'ast> Visitor<'ast> for ValuePositions<'_, '_> {
             _ => false,
         };
         if is_type {
-            walk_one_type_expr(expr, self.namer);
+            let types = self.namer.types;
+            walk_one_type_expr(expr, Some(types), self.namer);
             return;
         }
         // the parameters of `Callable[(int, name: str), R]` are a list, whatever they are labelled
@@ -511,36 +496,5 @@ impl<'ast> Visitor<'ast> for ValuePositions<'_, '_> {
             return;
         }
         walk_expr(self, expr);
-    }
-}
-
-/// Collects the names each generic's type parameters are read by from module scope, keyed by the
-/// range of the statement declaring the generic.
-struct TypeParameterScopes<'a> {
-    polyfilled: &'a PolyfilledTypeParams,
-    scopes: &'a mut Vec<(TextRange, HashMap<String, String>)>,
-}
-
-impl TypeParameterScopes<'_> {
-    fn record(&mut self, range: TextRange, type_params: Option<&ruff_python_ast::TypeParams>) {
-        if let Some(frame) = type_params.and_then(|tp| self.polyfilled.hoisted_renames(tp))
-            && !frame.is_empty()
-        {
-            self.scopes.push((range, frame));
-        }
-    }
-}
-
-impl<'ast> Visitor<'ast> for TypeParameterScopes<'_> {
-    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-        match stmt {
-            Stmt::ClassDef(class) => self.record(class.range(), class.type_params.as_deref()),
-            Stmt::FunctionDef(function) => {
-                self.record(function.range(), function.type_params.as_deref());
-            }
-            Stmt::TypeAlias(alias) => self.record(alias.range(), alias.type_params.as_deref()),
-            _ => {}
-        }
-        walk_stmt(self, stmt);
     }
 }

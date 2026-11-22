@@ -56,6 +56,7 @@ pub(crate) mod match_type;
 pub(crate) mod modifiers;
 pub(crate) mod module_api;
 pub(crate) mod mutable_defaults;
+pub(crate) mod name_rewrites;
 pub(crate) mod none_chain;
 pub(crate) mod not_type;
 pub(crate) mod operand_guard;

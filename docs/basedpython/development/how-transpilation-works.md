@@ -245,9 +245,27 @@ symbolic folds and the template literal types, as `type_substitutions`
 a type that is printed whole, inside an arrow, a tuple type or a synthesized class, is
 printed through that one lowerer (`callable.rs`), whatever pass prints it. it has an
 arm for every form that holds a type, so the types inside are lowered however deep
-they are, and only what holds none is copied from the source. the tests in
+they are, and only what holds none is copied from the source. a value inside a type,
+the operand of a `typeof`, the metadata of an `Annotated` or of a decorated type, is
+copied with the types written in it lowered, as they are in any other value. the tests in
 `ast_driver.rs` put each lowering's type in each of those forms in each pass that
-declares it writes it
+declares it writes it, broken over lines and beside another, and put it in each part of a
+construct that a declaring pass copies
+
+a name that is written as another — a type parameter the generics polyfill declares, a
+symbol a visibility keyword renames — is decided by the binding the checker finds for that
+one read of it, ahead of every pass (`transforms/name_rewrites.rs`). each is an edit of the
+name alone, the lowerer writes the same names in what it prints, and nothing renames a name
+it finds in text: a local class, a lambda's parameter or a nested generic's own type
+parameter that is spelled like an outer type parameter is another binding. a type that moves
+to module scope, into a class or a string declared there, reads a type parameter by the name
+module scope has for it, the polyfill's or `C.__type_params__[0]`
+
+a type written into a string is written on one line and without its comments, since python
+compiles the string by itself, outside whatever brackets let the source break it. a class a
+synthesized type is named as holds each type as it is printed from the expression python
+reads in it, so two spellings of one type that differ in their layout, their parentheses or
+the grouping of a union are one class
 
 order matters: passes that target the same offset rely on a fixed sequence
 (e.g. `type_is` before `identity_swap`, `coalesce` before `none_chain`). the

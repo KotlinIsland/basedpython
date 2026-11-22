@@ -49,7 +49,7 @@ pub(crate) use self::infer::{
     TypeExpressionFlags, infer_complete_scope_types, infer_deferred_types, infer_definition_types,
     infer_expression_type, infer_expression_types, infer_expression_types_in,
     infer_same_file_expression_type_in, infer_scope_types, is_discarded_dict_key_assignment,
-    original_class_type,
+    original_class_type, place_load_source_place,
 };
 use self::infer::{
     implicit_alias_parameters, infer_function_default_types, infer_implicit_alias_type,

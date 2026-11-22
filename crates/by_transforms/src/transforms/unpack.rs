@@ -9,9 +9,8 @@
 //!
 //! `d[*a]`                          → `d[(*a,)]`
 //!
-//! From 3.11 python unpacks a type with the star itself, by iterating it — which the
-//! `typing_extensions.TypeAliasType` a `type` alias is polyfilled as below 3.12 cannot do. a
-//! starred type alias keeps the `Unpack[...]` spelling until 3.12:
+//! From 3.11 python unpacks a type with the star itself, by iterating it — which a `type` alias
+//! cannot be until 3.14. a starred type alias keeps the `Unpack[...]` spelling until then:
 //!
 //! `tuple[int, *Pair]`              → `tuple[int, Unpack[Pair]]`
 //!
@@ -22,6 +21,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use ruff_python_ast::PythonVersion;
 use ruff_python_ast::helpers::top_star_slice_elements;
@@ -35,17 +35,20 @@ use super::type_expr_walker::{Recurse, TypeExprVisitor, TypePos, walk_type_posit
 use crate::config::Config;
 use crate::type_info::TypeInfo;
 
+/// the first python whose `type` aliases can be iterated, as a star does to what it unpacks
+pub(super) const ITERABLE_TYPE_ALIASES: PythonVersion = PythonVersion::PY314;
+
 pub(crate) struct UnpackSyntax<'src> {
     written: WrittenNames<'src>,
     config: Config,
-    type_subscripts: TypeSubscripts,
+    type_subscripts: Rc<TypeSubscripts>,
 }
 
 impl<'src> UnpackSyntax<'src> {
     pub(crate) fn new(
         written: WrittenNames<'src>,
         config: Config,
-        type_subscripts: TypeSubscripts,
+        type_subscripts: Rc<TypeSubscripts>,
     ) -> Self {
         Self {
             written,
@@ -94,11 +97,77 @@ pub(crate) fn collect_type_subscripts(stmts: &[Stmt], types: &dyn TypeInfo) -> T
 }
 
 impl TypeExprVisitor for TypeSubscripts {
+    /// a type one lowering writes whole holds its subscripts too
+    fn descends_into_wholly_lowered(&self) -> bool {
+        true
+    }
+
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
         if let Expr::Subscript(subscript) = expr {
             self.types.insert(subscript.range());
         }
         Recurse::Descend
+    }
+}
+
+/// lowers the stars of a module's subscripts that are no type to the tuple python 3.11 reads
+pub(crate) struct StarredIndex {
+    pub(crate) min_version: PythonVersion,
+    pub(crate) type_subscripts: Rc<TypeSubscripts>,
+}
+
+impl AstPass for StarredIndex {
+    fn lowering(&self) -> Option<super::ast_driver::Lowering> {
+        Some(super::ast_driver::Lowering::StarredIndex)
+    }
+
+    fn run(&self, module: &mut ModModule, ctx: &mut PassContext) {
+        if self.min_version >= PythonVersion::PY311 {
+            return;
+        }
+        let mut state = StarredIndexes {
+            edits: Vec::new(),
+            type_subscripts: &self.type_subscripts,
+        };
+        for stmt in &module.body {
+            state.visit_stmt(stmt);
+        }
+        ctx.text_edits.extend(state.edits);
+    }
+}
+
+struct StarredIndexes<'a> {
+    edits: Vec<(TextRange, String)>,
+    type_subscripts: &'a TypeSubscripts,
+}
+
+impl StarredIndexes<'_> {
+    /// `d[*a]` → `d[(*a,)]` and `d[*a, b]` → `d[(*a, b)]`: the tuple python 3.11 builds
+    /// for a starred subscript, which earlier versions only accept parenthesized
+    fn parenthesize_value_slice(&mut self, slice: &ruff_python_ast::ExprTuple) {
+        self.edits
+            .push((TextRange::empty(slice.start()), "(".to_owned()));
+        // a tuple of one element needs a comma, which its range takes in when written
+        let needs_comma = matches!(&*slice.elts, [only] if only.end() == slice.end());
+        let closing = if needs_comma { ",)" } else { ")" };
+        self.edits
+            .push((TextRange::empty(slice.end()), closing.to_owned()));
+    }
+}
+
+impl<'ast> Visitor<'ast> for StarredIndexes<'_> {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if let Expr::Subscript(subscript) = expr
+            && top_star_slice_elements(&subscript.slice).is_none()
+            && !self.type_subscripts.types.contains(&subscript.range())
+            && let Expr::Tuple(slice) = subscript.slice.as_ref()
+            && !slice.parenthesized
+            && !slice.has_parameter_shape()
+            && slice.elts.iter().any(Expr::is_starred_expr)
+        {
+            self.parenthesize_value_slice(slice);
+        }
+        walk_expr(self, expr);
     }
 }
 
@@ -120,7 +189,7 @@ impl AstPass for UnpackSyntax<'_> {
         }
         ctx.text_edits.extend(pack.edits.into_inner());
 
-        if self.config.min_version >= PythonVersion::PY312 {
+        if self.config.min_version >= ITERABLE_TYPE_ALIASES {
             return;
         }
         let mut state = State {
@@ -240,17 +309,6 @@ impl State<'_> {
                 .contains(&starred.range())
     }
 
-    /// `d[*a]` → `d[(*a,)]` and `d[*a, b]` → `d[(*a, b)]`: the tuple python 3.11 builds
-    /// for a starred subscript, which earlier versions only accept parenthesized
-    fn parenthesize_value_slice(&self, slice: &ruff_python_ast::ExprTuple) {
-        let mut edits = self.edits.borrow_mut();
-        edits.push((TextRange::empty(slice.start()), "(".to_owned()));
-        // a tuple of one element needs a comma, which its range takes in when written
-        let needs_comma = matches!(&*slice.elts, [only] if only.end() == slice.end());
-        let closing = if needs_comma { ",)" } else { ")" };
-        edits.push((TextRange::empty(slice.end()), closing.to_owned()));
-    }
-
     fn rewrite_subscript_starred(&mut self, starred: &ruff_python_ast::ExprStarred) {
         if !self.lowers(starred) {
             return;
@@ -303,17 +361,11 @@ impl<'ast> Visitor<'ast> for State<'_> {
                 walk_expr(self, expr);
                 return;
             }
-            let is_type = self.type_subscripts.types.contains(&s.range());
             match s.slice.as_ref() {
+                // the tuple a value is subscripted with is [`StarredIndex`]'s
                 Expr::Tuple(t)
-                    if !is_type
-                        && !self.star_syntax
-                        && !t.parenthesized
-                        && !t.has_parameter_shape()
-                        && t.elts.iter().any(Expr::is_starred_expr) =>
-                {
-                    self.parenthesize_value_slice(t);
-                }
+                    if !self.type_subscripts.types.contains(&s.range())
+                        && !t.has_parameter_shape() => {}
                 Expr::Starred(st) => self.rewrite_subscript_starred(st),
                 Expr::Tuple(t) if !t.has_parameter_shape() => {
                     for elt in &t.elts {
@@ -420,9 +472,9 @@ mod tests {
         );
     }
 
-    /// a star is carried out by iterating what it unpacks, which the
-    /// `typing_extensions.TypeAliasType` a type alias is below 3.12 cannot do, so a starred
-    /// alias keeps the `Unpack[...]` spelling on 3.11, in a subscript and on `*args` alike
+    /// a star is carried out by iterating what it unpacks, which a type alias cannot be until
+    /// 3.14, so a starred alias keeps the `Unpack[...]` spelling, in a subscript and on `*args`
+    /// alike
     #[test]
     fn a_starred_type_alias_is_spelled_unpack_on_311() {
         check_py311(
@@ -441,6 +493,33 @@ mod tests {
                 def g(*args: *tuple[int, ...]): ...
             "},
         );
+    }
+
+    #[test]
+    fn a_starred_type_alias_is_spelled_unpack_below_314() {
+        let source = indoc! {"
+            type Pair = (int, str)
+            x: tuple[int, *Pair] = (1, 2, \"a\")
+            y: (int, *Pair) = (1, 2, \"a\")
+            def f(*args: *Pair): ...
+        "};
+        for (min_version, star) in [
+            (PythonVersion::PY312, "Unpack[Pair]"),
+            (PythonVersion::PY313, "Unpack[Pair]"),
+            (PythonVersion::PY314, "*Pair"),
+        ] {
+            let config = Config {
+                min_version,
+                ..Config::test_default()
+            };
+            let out = transpile(source, &config).unwrap();
+            assert!(
+                out.contains(&format!("x: tuple[int, {star}]"))
+                    && out.contains(&format!("y: tuple[int, {star}]"))
+                    && out.contains(&format!("*args: {star})")),
+                "{min_version}:\n{out}"
+            );
+        }
     }
 
     #[test]
@@ -577,5 +656,31 @@ mod tests {
             output.contains("*args: _P.args, **kwargs: _P.kwargs"),
             "unexpected output:\n{output}"
         );
+    }
+
+    /// a subscript inside a type one lowering writes whole is a type's, whose star is the
+    /// `Unpack[...]` the lowering writes, and one of a value is the tuple python 3.11 reads
+    #[test]
+    fn a_star_in_a_type_written_whole_is_no_index() {
+        let config = Config {
+            min_version: PythonVersion::PY310,
+            ..Config::test_default()
+        };
+        let out = transpile(
+            indoc! {"
+                class Pack[*Ts]: ...
+                def f(d: dict[object, int], a: list[int], x: (Pack[int, *(int, str)], {\"k\": Pack[*(int, str)]})):
+                    return d[*a], d[(*a, 1)]
+            "},
+            &config,
+        )
+        .unwrap();
+        for written in [
+            "x: tuple[Pack[int, Unpack[tuple[int, str]]], ",
+            "k: \"Pack[Unpack[tuple[int, str]]]\"",
+            "d[(*a,)], d[(*a, 1)]",
+        ] {
+            assert!(out.contains(written), "`{written}` is missing from:\n{out}");
+        }
     }
 }

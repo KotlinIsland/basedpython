@@ -80,7 +80,7 @@ pub(crate) fn shape(namer: &mut Namer, protocol: &ExprProtocolType) -> Shape {
                 let Some(name) = named.target.as_name_expr() else {
                     continue;
                 };
-                let ty = render_type(namer, &named.value);
+                let ty = namer.lower(&named.value);
                 let ty = namer.quotes.quote(&ty);
                 // a member that only has to be readable is a getter-only property,
                 // which is how a protocol class body says read-only
@@ -116,12 +116,6 @@ pub(crate) fn shape(namer: &mut Namer, protocol: &ExprProtocolType) -> Shape {
     Shape { members }
 }
 
-/// Lower a member's type expression to Python source.
-fn render_type(namer: &mut Namer, expr: &Expr) -> String {
-    let rendered = namer.lower(expr);
-    namer.read_type_parameters(expr.range(), &rendered)
-}
-
 /// Render a method member as a `def` line, splitting off the receiver —
 /// which is a parameter name rather than a type, and which the parser
 /// marked as a label to keep it out of name resolution.
@@ -141,12 +135,11 @@ fn render_method(
         None,
     );
     let returns = namer.callable.render_return(signature);
-    let line = format!(
+    Some(format!(
         "def {name}({params}) -> {returns}: ...",
         name = method.name.id,
         returns = namer.quotes.quote(&returns),
-    );
-    Some(namer.read_type_parameters(method.range(), &line))
+    ))
 }
 
 /// replaces each inline protocol with the `Protocol` class it names, wherever it stands

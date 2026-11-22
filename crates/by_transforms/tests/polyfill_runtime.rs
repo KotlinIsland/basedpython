@@ -106,6 +106,137 @@ assert hints["k"] == typing.Callable[[hints["a"]], hints["return"]], "each by it
 print("ok")
 "#;
 
+/// a name spelled like a type parameter that another scope binds nearer it, and a parameter of a
+/// generic class read in a generic class nested in it
+const SHADOWED_NAMES: &str = r#"
+import typing
+from typing import Annotated
+
+class Outer[X, Y]:
+    class Inner[W]:
+        def m(self, x: X? = None, w: W? = None) -> str:
+            return "inner"
+
+        def n[Z](self, z: Z, x: ((X, Z) -> W)? = None) -> Z:
+            return z
+
+    def local[Z](self, z: Z) -> object:
+        class X: ...
+        def f(v: (X, Y) -> Z, w: X, u: (X, Y), t: {"k": (X, Z)}): ...
+        hints: dynamic = f.__annotations__
+        assert typing.get_args(hints["v"])[0][0] == X, hints
+        assert typing.get_args(hints["u"])[0] == X, hints
+        type Pair = (X, Z)
+        assert typing.get_args(Pair.__value__)[0] == X, Pair.__value__
+        return hints["w"] == X
+
+    def argument[Z](self, z: Z) -> Z:
+        def g(X: int, f: (Y) -> Z) -> int:
+            h: dict[str, (Y) -> Z] = {}
+            return X + len(h)
+        assert g(1, lambda y: z) == 1
+        return z
+
+    def values[Z](self, z: Z) -> Z:
+        def f(v: (Annotated[Z, (lambda X: X + 1)(3), [X for X in (1, 2)]], Y)): ...
+        hints: dynamic = f.__annotations__["v"]
+        assert typing.get_args(hints)[0].__metadata__ == (4, [1, 2]), hints
+        return z
+
+    def generic[X: int](self, x: X, f: ((X) -> X)? = None) -> X:
+        return x if f is None else f(x)
+
+assert Outer.Inner().m() == "inner"
+assert Outer.Inner().n(1) == 1
+assert Outer().local(1)
+assert Outer().argument("a") == "a"
+assert Outer().values("a") == "a"
+assert Outer().generic(2, lambda x: x) == 2
+
+print("ok")
+"#;
+
+/// a type broken over lines where it is written into a string or a class, two spellings of one
+/// type, the metadata of an `Annotated` and of a decorated type, a fold beside another type, a
+/// body of an extension's accessor, and an unpacked type alias
+const WRITTEN_ELSEWHERE: &str = r#"
+import typing
+from typing import Annotated, Annotated as Renamed
+
+type Event = {
+    "id": str
+        | int,  # why
+    "of": (list[int]
+        | None)
+}
+type Spelled = {"a": (int | str) | None}
+type SpelledAgain = {"a": int | str
+    | None}
+
+def event(e: Event, n: (a: int
+    | str, b: Later
+    | None), p: protocol(real: int
+    | bool)) -> None: ...
+
+class Later: ...
+
+class Declared:
+    init(let a: int
+        | str, let b: (int, Later
+        | None))
+
+e: Event = {"id": 1, "of": None}
+assert e == {"id": 1, "of": None}
+assert Declared(1, (1, None)).a == 1
+spelled: dynamic = Spelled
+assert spelled.__value__ == SpelledAgain.__value__, "one type is one class"
+hints: dynamic = typing.get_type_hints(event)
+assert typing.get_type_hints(hints["n"])["b"] == typing.Union[Later, None]
+o: object = 1
+assert (o cast! (int
+    | str)) == 1
+
+pair: dynamic = tuple[int, typing.Literal[1]]
+
+def marked(x: object): return x
+
+def meta(
+    a: (Annotated[int, list[(int, 1)], "a", (1, 2)], str),
+    b: Renamed[int, list[(int, 1)], "a", (1, 2)],
+    c: @marked(list[(int, 1)]) int,
+    d: (dict[1 + 1, dynamic]) -> dict[1 + 1, "q"],
+): ...
+
+hints = meta.__annotations__
+for annotated in [typing.get_args(hints["a"])[0], hints["b"]]:
+    assert annotated.__metadata__ == (list[pair], "a", (1, 2)), annotated
+assert hints["c"].__metadata__ == (list[pair],), hints["c"]
+assert typing.get_args(hints["d"])[1] == dict[typing.Literal[2], typing.Literal["q"]], hints["d"]
+
+class Box[T]:
+    def __init__(self) -> None: ...
+
+extension int:
+    let made: object
+        get():
+            def check(x: object) -> (x is int):
+                return isinstance(x, int)
+            return (list[(int, 1)], check(1), Box[(int, 1)]() is None)
+    let short: object
+        get() = [list[(int, 1)], list[int?]]
+
+assert (3).made == (list[pair], True, False), (3).made
+assert (3).short == [list[pair], list[int | None]], (3).short
+
+type Alias = (int, 1)
+
+def unpacked(x: (int, *Alias), y: tuple[int, *Alias]): ...
+
+assert len(unpacked.__annotations__) == 2
+
+print("ok")
+"#;
+
 /// the alias / bound positions, where the polyfill re-renders a whole statement
 /// and has to splice in what the other passes rewrote inside it
 const ALIASES: &str = r#"
@@ -599,6 +730,34 @@ fn run_polyfilled_with_extensions(program: &str) {
     }
 }
 
+/// run `program` on every interpreter found that has what its output imports, as it is transpiled
+/// for that interpreter and for 3.10
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_at_every_version(program: &str) {
+    let found = interpreters::interpreters();
+    let able: Vec<&Interpreter> = found
+        .iter()
+        .filter(|interpreter| {
+            interpreter.version >= PythonVersion::PY310
+                && (interpreter.typing_extensions || interpreter.version >= PythonVersion::PY313)
+        })
+        .collect();
+    if able.is_empty() {
+        eprintln!(
+            "skipping: no interpreter of python 3.10 or later with `typing_extensions` found"
+        );
+    }
+    for interpreter in able {
+        run_at(interpreter, program, interpreter.version);
+        if interpreter.typing_extensions {
+            run_at(interpreter, program, PythonVersion::PY310);
+        }
+    }
+}
+
 fn run_at(interpreter: &Interpreter, program: &str, min_version: PythonVersion) {
     let config = Config {
         min_version,
@@ -629,6 +788,16 @@ fn polyfilled_type_parameters_rename_everywhere() {
 #[test]
 fn polyfilled_type_parameters_of_nested_generics_rename_together() {
     run_polyfilled_with_extensions(NESTED_RENAMES);
+}
+
+#[test]
+fn a_name_is_renamed_only_where_it_reads_the_type_parameter() {
+    run_at_every_version(SHADOWED_NAMES);
+}
+
+#[test]
+fn a_type_is_lowered_wherever_it_is_written() {
+    run_at_every_version(WRITTEN_ELSEWHERE);
 }
 
 #[test]

@@ -38,12 +38,12 @@ impl<'src> CharacterType<'src> {
         }
     }
 
-    /// public so [`rewrite_type_expr_with_imports`] can drive a one-off
+    /// public so [`leaf_rewrites`] can drive a one-off
     /// check over a single expression without spinning up a pass
     ///
-    /// [`rewrite_type_expr_with_imports`]: crate::transforms::just_float::rewrite_type_expr_with_imports
+    /// [`leaf_rewrites`]: crate::transforms::just_float::leaf_rewrites
     pub(crate) fn emit_in_type_expr(&mut self, expr: &Expr) {
-        walk_one_type_expr(expr, self);
+        walk_one_type_expr(expr, Some(self.types), self);
     }
 }
 

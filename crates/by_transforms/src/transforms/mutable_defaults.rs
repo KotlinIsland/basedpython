@@ -60,7 +60,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use ruff_python_ast::helpers::is_immutable_scalar_default;
-use ruff_python_ast::token::{TokenKind, Tokens};
+use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ParameterWithDefault, Stmt, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -68,7 +68,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::repeated_underscore::{WrittenNames, rebound_underscore};
 use super::source_util::{
-    PrologueStatement, body_prologue, first_body_statement, python_string_literal,
+    PrologueStatement, body_prologue, first_body_statement, one_line, python_string_literal,
     standalone_expression,
 };
 use crate::type_info::TypeInfo;
@@ -277,42 +277,6 @@ impl DefaultMarkers {
         );
         (name, definition)
     }
-}
-
-/// the text of `range`, an expression in `source`, on one line and without its comments
-fn one_line(tokens: &Tokens, source: &str, range: TextRange) -> String {
-    let mut text = String::new();
-    let mut previous: Option<(TokenKind, TextSize)> = None;
-    let mut broken = false;
-    for token in tokens.in_range(range) {
-        match token.kind() {
-            TokenKind::Comment => {}
-            TokenKind::NonLogicalNewline | TokenKind::Newline => broken = true,
-            kind => {
-                if let Some((before, end)) = previous {
-                    let gap = &source[TextRange::new(end, token.start())];
-                    // a backslash continuation is a line break too
-                    if broken || gap.contains(['\n', '\r']) {
-                        let opens = matches!(
-                            before,
-                            TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace
-                        );
-                        let closes =
-                            matches!(kind, TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace);
-                        if !opens && !closes {
-                            text.push(' ');
-                        }
-                    } else {
-                        text.push_str(gap);
-                    }
-                }
-                text.push_str(&source[token.range()]);
-                previous = Some((kind, token.end()));
-                broken = false;
-            }
-        }
-    }
-    text
 }
 
 /// A default written into the signature at the end of the parameter it belongs to.

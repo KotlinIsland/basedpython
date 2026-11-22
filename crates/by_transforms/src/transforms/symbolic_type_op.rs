@@ -44,6 +44,8 @@ use crate::type_info::TypeInfo;
 struct Fold {
     node: Expr,
     rendered: String,
+    /// the type as it is written in a class hoisted to module scope
+    hoisted: String,
 }
 
 /// The replacements computed for one module, keyed by each operation's original
@@ -74,6 +76,14 @@ impl SymbolicFolds {
         self.folds
             .iter()
             .map(|(range, fold)| (*range, fold.rendered.clone()))
+            .collect()
+    }
+
+    /// [`Self::substitutions`], as each is written in a class hoisted to module scope
+    pub(crate) fn hoisted_substitutions(&self) -> Vec<(TextRange, String)> {
+        self.folds
+            .iter()
+            .map(|(range, fold)| (*range, fold.hoisted.clone()))
             .collect()
     }
 }
@@ -161,7 +171,7 @@ impl TypeExprVisitor for FoldCollector<'_> {
             // `float.inf` etc. produce these, so this never shadows a real arithmetic
             // fold)
             .filter(|spelled| !matches!(spelled.text.as_str(), "inf" | "-inf" | "nan" | "Unknown"));
-        let rendered = match spelled {
+        let (rendered, hoisted) = match spelled {
             Some(mut spelled) => {
                 // ty spells a float or complex literal type as the bare number, which
                 // python reads as no type at all. it is written the way the same literal
@@ -178,9 +188,12 @@ impl TypeExprVisitor for FoldCollector<'_> {
                     spelled.text = floats;
                 }
                 self.imports.extend(spelled.imports_in(self.written));
-                spelled.text_in(self.written)
+                (
+                    spelled.text_in(self.written),
+                    spelled.hoisted_text_in(self.written),
+                )
             }
-            None if must_replace => self.any.clone(),
+            None if must_replace => (self.any.clone(), self.any.clone()),
             None => return Recurse::Descend,
         };
         // inside an f-string the python keeps, the type is written into a replacement field
@@ -213,7 +226,14 @@ impl TypeExprVisitor for FoldCollector<'_> {
         }
         let mut node = *parsed.into_syntax().body;
         super::rerender::forget_expr_ranges(&mut node);
-        self.folds.insert(expr.range(), Fold { node, rendered });
+        self.folds.insert(
+            expr.range(),
+            Fold {
+                node,
+                rendered,
+                hoisted,
+            },
+        );
         // the whole operation is replaced; its operands are gone from the output
         Recurse::Stop
     }
@@ -360,7 +380,8 @@ impl AstPass for SymbolicTypeOp {
     }
 
     /// a fold replaces the operation with the type ty computed for it, which no longer
-    /// holds any of the operands' own spelling
+    /// holds any of the operands' own spelling, a type parameter or a private class the type
+    /// is made of written under the name it is emitted as
     fn subsumes(&self) -> &'static [super::ast_driver::Lowering] {
         &[
             super::ast_driver::Lowering::Callable,
@@ -375,6 +396,8 @@ impl AstPass for SymbolicTypeOp {
             super::ast_driver::Lowering::TupleLiteralType,
             super::ast_driver::Lowering::TypedDictLiteral,
             super::ast_driver::Lowering::Typeof,
+            super::ast_driver::Lowering::TypeParameterName,
+            super::ast_driver::Lowering::VisibilityRename,
         ]
     }
 
@@ -420,8 +443,6 @@ mod tests {
         }
     }
 
-    /// before 3.12 a replacement field can't hold its f-string's own quote, so the strings of
-    /// a fold written into one take the other quote
     /// a fold is written as the type it is, whatever its operands are written as
     #[test]
     fn a_fold_writes_none_of_its_operands() {
@@ -433,10 +454,11 @@ mod tests {
             ("(int, \"a\")", "tuple[int, Literal[\"a\"]]"),
             ("{\"k\": int}", "dict[str, object]"),
             ("1.5", "float"),
+            ("Hidden", "_Hidden"),
         ] {
             let out = transpile(
                 &format!(
-                    "class KW[T = int, R = str]: ...\na: ({operand},) * 2\nb: list[(str, {operand}) * 2]\n"
+                    "private class Hidden: ...\nclass KW[T = int, R = str]: ...\na: ({operand},) * 2\nb: list[(str, {operand}) * 2]\n"
                 ),
                 &Config {
                     min_version: PythonVersion::PY313,
@@ -453,6 +475,8 @@ mod tests {
         }
     }
 
+    /// before 3.12 a replacement field can't hold its f-string's own quote, so the strings of
+    /// a fold written into one take the other quote
     #[test]
     fn a_fold_in_an_f_string_value_takes_the_other_quote() {
         assert_eq!(

@@ -382,6 +382,8 @@ impl TypeAwarePass for ExtensionBlockPass<'_> {
             super::ast_driver::Lowering::Modifiers,
             super::ast_driver::Lowering::ContextParams,
             super::ast_driver::Lowering::GenericPolyfill,
+            super::ast_driver::Lowering::TypeParameterName,
+            super::ast_driver::Lowering::VisibilityRename,
             super::ast_driver::Lowering::RepeatedUnderscore,
         ]
     }

@@ -25,8 +25,8 @@ use ty_python_semantic::types::{
     UnpackedKwargs, character,
 };
 use ty_python_semantic::{
-    AnonNamedTupleClass, AnonNamedTupleId, Db, HasType, ImplicitReceiverReference, LoweringModel,
-    ProgramEnvironment, SemanticModel,
+    AnonNamedTupleClass, AnonNamedTupleId, Db, FormReading, HasType, ImplicitReceiverReference,
+    LoweringModel, ProgramEnvironment, SemanticModel,
 };
 
 /// How the postfix `^` / `!` operators test the "absent" arm of an operand's
@@ -113,16 +113,38 @@ pub(crate) struct SynthesizedType {
     /// the module-level `private` classes the text names, each written bare and read
     /// nowhere in the text but as that class
     pub(crate) module_private: Vec<String>,
+    /// the module's own type parameters the text names, each by its name there and the range of
+    /// the list declaring it
+    pub(crate) type_parameters: Vec<(String, TextRange)>,
 }
 
 impl SynthesizedType {
     /// the type as the module `written` is of writes it, each of [`Self::typing_names`] under
-    /// the name the lowering imports it by, and each of [`Self::module_private`] under the
-    /// name it is emitted as
+    /// the name the lowering imports it by, and each of [`Self::module_private`] and
+    /// [`Self::type_parameters`] under the name it is emitted as
     pub(crate) fn text_in(&self, written: WrittenNames) -> String {
+        self.text_naming(written, |list, name| written.type_parameter(list, name))
+    }
+
+    /// [`Self::text_in`], in a class hoisted to module scope, which reads a type parameter by a
+    /// name of its own
+    pub(crate) fn hoisted_text_in(&self, written: WrittenNames) -> String {
+        self.text_naming(written, |list, name| {
+            written.hoisted_type_parameter(list, name)
+        })
+    }
+
+    /// [`Self::text_in`], with `type_parameter` saying what each type parameter is written as
+    fn text_naming<'src>(
+        &self,
+        written: WrittenNames<'src>,
+        type_parameter: impl Fn(TextRange, &str) -> Option<&'src str>,
+    ) -> String {
         struct Roots<'a> {
             typing_names: &'a [&'static str],
             module_private: &'a [String],
+            /// each type parameter the text names that is written under another name, with it
+            type_parameters: Vec<(&'a str, &'a str)>,
             written: WrittenNames<'a>,
             edits: Vec<(TextRange, String)>,
         }
@@ -136,7 +158,11 @@ impl SynthesizedType {
                     _ if self.module_private.iter().any(|class| class == name) => {
                         Some(self.written.module_private(name))
                     }
-                    _ => None,
+                    _ => self
+                        .type_parameters
+                        .iter()
+                        .find(|(parameter, _)| *parameter == name)
+                        .map(|(_, written)| (*written).to_owned()),
                 }
             }
         }
@@ -157,6 +183,11 @@ impl SynthesizedType {
         let mut roots = Roots {
             typing_names: &self.typing_names,
             module_private: &self.module_private,
+            type_parameters: self
+                .type_parameters
+                .iter()
+                .filter_map(|(name, list)| Some((name.as_str(), type_parameter(*list, name)?)))
+                .collect(),
             written,
             edits: Vec::new(),
         };
@@ -350,6 +381,23 @@ pub(crate) trait TypeInfo {
     /// whether `expr` is `typing.Callable` or `collections.abc.Callable`, however it is spelled
     /// — see [`SemanticModel::is_callable_form`]
     fn is_callable_form(&self, expr: &Expr) -> bool;
+
+    /// whether `expr` is `typing.Annotated`, however it is spelled — see
+    /// [`SemanticModel::is_annotated_form`]
+    fn is_annotated_form(&self, expr: &Expr) -> bool;
+
+    /// whether `expr` is `typing.Literal`, however it is spelled — see
+    /// [`SemanticModel::is_literal_form`]
+    fn is_literal_form(&self, expr: &Expr) -> bool;
+
+    /// why a subscript of `expr` has no spelling right on every path that reaches it: the paths
+    /// disagree on whether it is `typing.Annotated`, `typing.Literal` or neither. `None` when
+    /// they agree — see [`SemanticModel::typing_form_reading`]
+    fn subscript_reading_conflict(&self, expr: &Expr) -> Option<String>;
+
+    /// why a `**` unpacking of `expr` in a callable type has no spelling right on every path that
+    /// reaches it: the paths disagree on what it unpacks. `None` when they agree
+    fn unpacking_reading_conflict(&self, expr: &Expr) -> Option<String>;
 
     /// the arguments of `call` that are type expressions, because the call is one of the
     /// typing constructs that spells a type through a call — `NewType("D", int)`,
@@ -592,6 +640,14 @@ pub(crate) trait TypeInfo {
     /// list, a `global` declaration, the module, a scope of its own, or nowhere. `None` when ty
     /// did not index the reference
     fn name_resolution(&self, reference: &ExprName) -> Option<NameResolution>;
+
+    /// the class whose body binds the name `reference` reads, by the range of the class's name, or
+    /// `None` when anything else binds it
+    fn binding_class(&self, reference: &ExprName) -> Option<TextRange>;
+
+    /// the type-parameter list that binds the name `reference` reads, by its range, or `None`
+    /// when anything else binds it
+    fn type_parameter_list(&self, reference: &ExprName) -> Option<TextRange>;
 
     /// whether `name`, read in an annotation, is a forward reference: a name the
     /// program binds, but not by the point python evaluates the annotation where
@@ -1133,6 +1189,43 @@ impl TypeInfo for LoweringModel<'_> {
         SemanticModel::is_callable_form(self, expr)
     }
 
+    fn is_annotated_form(&self, expr: &Expr) -> bool {
+        SemanticModel::is_annotated_form(self, expr)
+    }
+
+    fn is_literal_form(&self, expr: &Expr) -> bool {
+        SemanticModel::is_literal_form(self, expr)
+    }
+
+    fn subscript_reading_conflict(&self, expr: &Expr) -> Option<String> {
+        match self.typing_form_reading(expr) {
+            FormReading::Conflict(message) => Some(message),
+            FormReading::Form(_) | FormReading::NotForm => None,
+        }
+    }
+
+    fn unpacking_reading_conflict(&self, expr: &Expr) -> Option<String> {
+        let Expr::Name(name) = expr else {
+            return None;
+        };
+        let readings = unpacked_kwargs_readings(self, expr)?;
+        let (first, first_reading) = readings.first()?;
+        let (other, other_reading) = readings
+            .iter()
+            .find(|(_, reading)| reading != first_reading)?;
+        let db = self.db();
+        let env = self.program_environment();
+        Some(format!(
+            "the paths that reach `**{}` disagree on what it unpacks: it is `{}`, {}, on one path \
+             and `{}`, {}, on another, and no one spelling of the callable type is right on both",
+            name.id,
+            first.display(db, &env),
+            describe_unpacked_kwargs(first_reading.as_ref()),
+            other.display(db, &env),
+            describe_unpacked_kwargs(other_reading.as_ref()),
+        ))
+    }
+
     fn call_type_expression_arguments<'ast>(&self, call: &'ast ExprCall) -> Vec<&'ast Expr> {
         call.func
             .inferred_type(self)
@@ -1515,6 +1608,14 @@ impl TypeInfo for LoweringModel<'_> {
         SemanticModel::name_resolution(self, reference)
     }
 
+    fn binding_class(&self, reference: &ExprName) -> Option<TextRange> {
+        SemanticModel::binding_class(self, reference)
+    }
+
+    fn type_parameter_list(&self, reference: &ExprName) -> Option<TextRange> {
+        SemanticModel::type_parameter_list(self, reference)
+    }
+
     fn is_forward_reference(&self, name: &ExprName) -> Option<bool> {
         SemanticModel::is_forward_reference(self, name)
     }
@@ -1662,29 +1763,14 @@ impl TypeInfo for LoweringModel<'_> {
     }
 
     fn unpacked_kwargs(&self, expr: &Expr) -> Option<UnpackedKwargsLowering> {
-        let db = self.db();
-        let env = &self.program_environment();
-        let ty = expr.inferred_type(self)?;
-        // an unresolved name (but not an explicit `Any`) tells us nothing, so keep the
-        // `ParamSpec` reading rather than committing to a shape from a type we don't have
-        if ty.is_dynamic() && !matches!(ty, Type::Dynamic(DynamicType::Any)) {
-            return Some(UnpackedKwargsLowering::ParameterPack);
-        }
-        Some(match ty.unpacked_kwargs(db, env)? {
-            UnpackedKwargs::ParameterPack => UnpackedKwargsLowering::ParameterPack,
-            UnpackedKwargs::TypedDict => UnpackedKwargsLowering::TypedDict,
-            UnpackedKwargs::Protocol(members) => UnpackedKwargsLowering::Protocol(
-                members
-                    .into_iter()
-                    .map(|(name, ty)| {
-                        (
-                            name.to_string(),
-                            strip_binding_context_suffix(&display_for_python(db, env, ty)),
-                        )
-                    })
-                    .collect(),
-            ),
-        })
+        // the reading of every path that reaches it, when they agree. where they do not, the
+        // transpile is refused (see `unpacking_reading_conflict`)
+        let readings = unpacked_kwargs_readings(self, expr)?;
+        let (_, first) = readings.first()?.clone();
+        readings
+            .iter()
+            .all(|(_, reading)| *reading == first)
+            .then_some(first)?
     }
 
     fn subscript_is_getitem_call(&self, expr: &Expr) -> bool {
@@ -2176,6 +2262,7 @@ fn spell_for_python<'db>(
         forward,
         refuses_subscript: spelling.refuses_subscript,
         module_private: spelling.module_private_classes,
+        type_parameters: spelling.type_parameters,
     };
     resolvable_in_output(
         model,
@@ -2298,4 +2385,68 @@ fn strip_binding_context_suffix(s: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// how `**expr` unpacks on each path that reaches it, what the name holds where it is read, whether
+/// or not the checker inferred it there: it does not infer the types of a callable type written as
+/// a value. each path comes with what it binds, and `None` for one that unpacks nothing the
+/// lowering can name. a dynamic path constrains nothing, unless every path is one. `None` when the
+/// name holds nothing
+fn unpacked_kwargs_readings<'db>(
+    model: &LoweringModel<'db>,
+    expr: &Expr,
+) -> Option<Vec<(Type<'db>, Option<UnpackedKwargsLowering>)>> {
+    let db = model.db();
+    let env = &model.program_environment();
+    let ty = model.type_of_reference(expr)?;
+    let members = match ty {
+        Type::Union(union) => union.elements(db).to_vec(),
+        ty => vec![ty],
+    };
+    let (dynamic, members): (Vec<_>, Vec<_>) = members.into_iter().partition(Type::is_dynamic);
+    let members = if members.is_empty() { dynamic } else { members };
+    let readings = members
+        .into_iter()
+        .map(|ty| {
+            // an unresolved name (but not an explicit `Any`) tells us nothing, so keep the
+            // `ParamSpec` reading rather than committing to a shape from a type we don't have
+            if ty.is_dynamic() && !matches!(ty, Type::Dynamic(DynamicType::Any)) {
+                return (ty, Some(UnpackedKwargsLowering::ParameterPack));
+            }
+            let reading = ty.unpacked_kwargs(db, env).map(|unpacked| match unpacked {
+                UnpackedKwargs::ParameterPack => UnpackedKwargsLowering::ParameterPack,
+                UnpackedKwargs::TypedDict => UnpackedKwargsLowering::TypedDict,
+                UnpackedKwargs::Protocol(members) => UnpackedKwargsLowering::Protocol(
+                    members
+                        .into_iter()
+                        .map(|(name, ty)| {
+                            (
+                                name.to_string(),
+                                strip_binding_context_suffix(&display_for_python(db, env, ty)),
+                            )
+                        })
+                        .collect(),
+                ),
+            });
+            (ty, reading)
+        })
+        .collect();
+    Some(readings)
+}
+
+/// what a path unpacks, in words, which two paths a refusal names may display alike
+fn describe_unpacked_kwargs(reading: Option<&UnpackedKwargsLowering>) -> String {
+    match reading {
+        Some(UnpackedKwargsLowering::ParameterPack) => "a `ParamSpec`".to_owned(),
+        Some(UnpackedKwargsLowering::TypedDict) => "a `TypedDict`".to_owned(),
+        Some(UnpackedKwargsLowering::Protocol(members)) => format!(
+            "a protocol of the keyword parameters `{}`",
+            members
+                .iter()
+                .map(|(name, ty)| format!("{name}: {ty}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => "which is nothing a callable type can unpack".to_owned(),
+    }
 }

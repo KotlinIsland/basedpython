@@ -104,6 +104,7 @@ impl TypeAwarePass for TemplateTypePass<'_> {
             super::ast_driver::Lowering::KwSubscript,
             super::ast_driver::Lowering::OptionalType,
             super::ast_driver::Lowering::ProtocolType,
+            super::ast_driver::Lowering::TypeParameterName,
             super::ast_driver::Lowering::Typeof,
             super::ast_driver::Lowering::VisibilityRename,
         ]
@@ -249,6 +250,16 @@ mod tests {
                 );
             }
         }
+        // a type parameter the polyfill renames
+        let out = transpile(
+            "class Generic[X]:\n    y: f\"a{X}\"\n    z: (f\"a{X}\") -> str\n",
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("y: str\n") && out.contains("z: Callable[[str], str]\n"),
+            "{out}"
+        );
     }
 
     /// before 3.12 a replacement field can't hold its f-string's own quote, so the strings

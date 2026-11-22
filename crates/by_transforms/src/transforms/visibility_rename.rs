@@ -45,11 +45,37 @@ use super::repeated_underscore::WrittenNames;
 use super::source_util::header_end;
 use crate::type_info::TypeInfo;
 
-pub(crate) struct VisibilityRenamePass<'src> {
-    pub(crate) written: WrittenNames<'src>,
+pub(crate) struct VisibilityRenamePass {
+    /// the rewrite of each name a visibility keyword renames, [`collect`]ed ahead of every pass
+    pub(crate) rewrites: Vec<(TextRange, String)>,
 }
 
-impl TypeAwarePass for VisibilityRenamePass<'_> {
+/// what each name a visibility keyword renames is written as, where it stands
+pub(crate) fn collect(
+    stmts: &[Stmt],
+    types: &dyn TypeInfo,
+    written: WrittenNames,
+) -> Vec<(TextRange, String)> {
+    let module_private: HashSet<String> = types.private_module_symbols().into_iter().collect();
+    let mut declarations = RenamedDeclarations::default();
+    declarations.visit_body(stmts);
+    let mut renamer = Renamer {
+        types,
+        written,
+        edits: Vec::new(),
+        header_end: TextSize::new(0),
+        module_private,
+        declarations: declarations.targets,
+        scope: LexicalScope::Module,
+        globals: HashSet::new(),
+    };
+    for stmt in stmts {
+        renamer.visit_stmt(stmt);
+    }
+    renamer.edits
+}
+
+impl TypeAwarePass for VisibilityRenamePass {
     fn lowering(&self) -> Option<super::ast_driver::Lowering> {
         Some(super::ast_driver::Lowering::VisibilityRename)
     }
@@ -60,24 +86,8 @@ impl TypeAwarePass for VisibilityRenamePass<'_> {
         &[super::ast_driver::Lowering::Modifiers]
     }
 
-    fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
-        let module_private: HashSet<String> = types.private_module_symbols().into_iter().collect();
-        let mut declarations = RenamedDeclarations::default();
-        declarations.visit_body(stmts);
-        let mut renamer = Renamer {
-            types,
-            written: self.written,
-            edits: Vec::new(),
-            header_end: TextSize::new(0),
-            module_private,
-            declarations: declarations.targets,
-            scope: LexicalScope::Module,
-            globals: HashSet::new(),
-        };
-        for stmt in stmts {
-            renamer.visit_stmt(stmt);
-        }
-        ctx.text_edits.extend(renamer.edits);
+    fn run(&self, _stmts: &[Stmt], _types: &dyn TypeInfo, ctx: &mut PassContext) {
+        ctx.text_edits.extend(self.rewrites.iter().cloned());
     }
 }
 
@@ -111,7 +121,7 @@ impl<'a> StatementVisitor<'a> for RenamedDeclarations {
 /// a reference is renamed only when it reads the renamed binding — a parameter, a local or a
 /// class attribute that shares the name is a different binding, and renaming it would split
 /// it from its uses — so ty is asked where each resolves
-pub(crate) fn renamed_reference(
+fn renamed_reference(
     types: &dyn TypeInfo,
     written: WrittenNames,
     module_private: &HashSet<String>,

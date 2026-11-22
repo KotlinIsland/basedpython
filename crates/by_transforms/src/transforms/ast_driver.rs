@@ -36,7 +36,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use ty_python_semantic::fstring_fields::{FStringFields, LiteralValue};
 
 use super::quotes::WrittenQuotes;
-use super::source_util::preamble_offset;
+use super::source_util::{expression_on_one_line, preamble_offset};
 use super::{
     annotation, anon_named_tuple, auto_quote, build_stamps, callable, character_type, checked_cast,
     class_pattern_star, class_subscript, coalesce, compat, conformance, context_params, conversion,
@@ -46,14 +46,14 @@ use super::{
     grapheme_string, identity_swap, if_let, implicit_receiver, implicit_typing,
     inferred_annotation, inferred_base_arguments, init_method, just_float, kw_subscript,
     literal_string, literal_types, local_once, main_function, match_type, modifiers, module_api,
-    mutable_defaults, none_chain, operand_guard, optional_type, overload, parametric_is,
-    postfix_await, propagate, properties, protocol_type, raises_clause, reified_class,
-    reified_generic, repeated_underscore, return_value_use, runtime_union, runtime_variance,
-    sentinel, some_ctor, soundness, statement_expression, static_resource, string_tag,
-    super_keyword, symbolic_type_op, synthesized_types, template_expression, template_type,
-    top_star, trailing_lambda, tuple_index, type_fn, type_is, type_reification, typed_dict_literal,
-    typed_lambda, typeof_keyword, unique_loop_bindings, unpack, use_site_variance,
-    visibility_rename,
+    mutable_defaults, name_rewrites, none_chain, operand_guard, optional_type, overload,
+    parametric_is, postfix_await, propagate, properties, protocol_type, raises_clause,
+    reified_class, reified_generic, repeated_underscore, return_value_use, runtime_union,
+    runtime_variance, sentinel, some_ctor, soundness, statement_expression, static_resource,
+    string_tag, super_keyword, symbolic_type_op, synthesized_types, template_expression,
+    template_type, top_star, trailing_lambda, tuple_index, type_fn, type_is, type_reification,
+    typed_dict_literal, typed_lambda, typeof_keyword, unique_loop_bindings, unpack,
+    use_site_variance, visibility_rename,
 };
 use crate::Config;
 use crate::columns::Columns;
@@ -433,12 +433,17 @@ pub(crate) enum Lowering {
     ProtocolType,
     RepeatedUnderscore,
     RuntimeUnion,
+    /// the tuple a starred subscript of a value reads, below 3.11
+    StarredIndex,
     StatementExpression,
     SymbolicTypeOp,
     TemplateType,
     TupleLiteralType,
     /// a narrowing predicate written as a type, written `TypeIs[T]`
     TypeIs,
+    /// a read of a type parameter the generics polyfill declares, written as the name it is
+    /// declared under
+    TypeParameterName,
     TypedDictLiteral,
     Typeof,
     Unpack,
@@ -745,6 +750,18 @@ fn materialize_fragments(
                     emitted,
                     env,
                 );
+                // python compiles the string by itself, outside whatever brackets let the source
+                // break the type over lines
+                if let Some(parts) = expression_on_one_line(quoted.text()) {
+                    let mut one_line = Replacement::default();
+                    for (spaced, part) in parts {
+                        if spaced {
+                            one_line.push_generated(" ", anchor);
+                        }
+                        one_line.append_part(&quoted, part.to_std_range());
+                    }
+                    quoted = one_line;
+                }
                 (env.record_quote)(quoted.text());
                 // in an f-string's replacement field, before python 3.12, the string takes the
                 // quote the f-strings around it leave and holds neither quote nor backslash.
@@ -1102,7 +1119,11 @@ fn lost_edits(
         let mut around: Vec<usize> = (0..sub_edits.len())
             .filter(|&other| {
                 let (other_start, other_end) = (sub_edits[other].0, sub_edits[other].1);
+                // text inserted where an edit starts or ends stands beside it. one written out
+                // may have taken it in, but one that is lost too is nothing around it
+                let beside = start == end && (start == other_start || start == other_end);
                 other != index
+                    && (emitted[other] || !beside)
                     && if (other_start, other_end) == (start, end) {
                         other < index
                     } else {
@@ -1599,7 +1620,32 @@ pub(crate) fn run_against_source<'a>(
         config.min_version >= ruff_python_ast::PythonVersion::PY38,
     );
     let written = written.with_lowerings(&underscore_lowerings);
+    // how each type-parameter list is declared, and what each name that a lowering of names
+    // renames is written as, which every lowering printing a type whole asks
+    let visibility_rewrites =
+        visibility_rename::collect(parsed_handle.suite(), &semantic_model, written);
+    let polyfilled = std::rc::Rc::new(generics::PolyfilledTypeParams::decide(
+        source_ref,
+        written,
+        &semantic_model,
+        parsed_handle.suite(),
+        config,
+        &visibility_rewrites,
+    ));
+    let name_rewrites = name_rewrites::NameRewrites::collect(
+        parsed_handle.suite(),
+        &semantic_model,
+        source_ref,
+        &polyfilled,
+        &visibility_rewrites,
+        written,
+    );
+    let written = written.with_rewrites(&name_rewrites);
     ctx.errors.extend(repeated_underscore::refused_reads(
+        parsed_handle.suite(),
+        &semantic_model,
+    ));
+    ctx.errors.extend(literal_types::reading_conflicts(
         parsed_handle.suite(),
         &semantic_model,
     ));
@@ -1635,8 +1681,10 @@ pub(crate) fn run_against_source<'a>(
     ctx.errors.append(&mut symbolic_folds.errors);
     ctx.claimed_type_op_ranges = symbolic_folds.claimed_ranges();
     ctx.type_substitutions = symbolic_folds.substitutions();
+    let mut hoisted_substitutions = symbolic_folds.hoisted_substitutions();
     ctx.type_substitutions
         .extend(literal_string_rewrites.substitutions());
+    hoisted_substitutions.extend(literal_string_rewrites.substitutions());
     // an f-string in a type position is written as the python spelling of the type ty resolved
     // it to, wherever it stands, a type some lowering writes whole included
     let template_types = template_type::collect(
@@ -1649,6 +1697,7 @@ pub(crate) fn run_against_source<'a>(
     );
     ctx.type_substitutions
         .extend(template_types.substitutions());
+    hoisted_substitutions.extend(template_types.substitutions());
     let symbolic_pass = symbolic_type_op::SymbolicTypeOp::new(symbolic_folds);
 
     // every class a type expression lowers to — a typed dict literal, an anonymous named tuple,
@@ -1662,7 +1711,7 @@ pub(crate) fn run_against_source<'a>(
         &semantic_model,
         config,
         parsed_handle.suite(),
-        &ctx.type_substitutions,
+        &hoisted_substitutions,
         &ctx.claimed_type_op_ranges,
     );
     ctx.type_substitutions.extend(synthesized.substitutions());
@@ -1800,11 +1849,15 @@ pub(crate) fn run_against_source<'a>(
             config.min_version,
         ),
     );
-    let unpack_pass = unpack::UnpackSyntax::new(
-        written,
-        config.clone(),
-        unpack::collect_type_subscripts(parsed_handle.suite(), &semantic_model),
-    );
+    let type_subscripts = std::rc::Rc::new(unpack::collect_type_subscripts(
+        parsed_handle.suite(),
+        &semantic_model,
+    ));
+    let starred_index_pass = unpack::StarredIndex {
+        min_version: config.min_version,
+        type_subscripts: std::rc::Rc::clone(&type_subscripts),
+    };
+    let unpack_pass = unpack::UnpackSyntax::new(written, config.clone(), type_subscripts);
     let typed_dict_literal_pass = typed_dict_literal::TypedDictLiteralPass;
     let just_float_pass = just_float::JustFloatPass::new(written);
     let float_const_pass = float_const::FloatConstPass::new();
@@ -1815,7 +1868,12 @@ pub(crate) fn run_against_source<'a>(
     let reified_class_pass = reified_class::ReifiedClassPass::new(source_ref, config.min_version);
     let type_reification_pass =
         type_reification::TypeReificationPass::new(written, config.min_version);
-    let visibility_rename_pass = visibility_rename::VisibilityRenamePass { written };
+    let visibility_rename_pass = visibility_rename::VisibilityRenamePass {
+        rewrites: visibility_rewrites,
+    };
+    let type_parameter_name_pass = name_rewrites::TypeParameterNamePass {
+        names: &name_rewrites,
+    };
     let parametric_is_pass = parametric_is::ParametricIsPass::new(source_ref, written);
     let class_subscript_pass = class_subscript::ClassSubscriptPass {
         written,
@@ -1856,7 +1914,7 @@ pub(crate) fn run_against_source<'a>(
     let runtime_union_pass =
         runtime_union::RuntimeUnionPass::new(written, config.min_version, config.float_literals);
     let generics_pass =
-        generics::GenericPolyfillPass::new(source_ref, written, quotes, config.clone());
+        generics::GenericPolyfillPass::new(source_ref, written, quotes, config.clone(), polyfilled);
     let soundness_pass = soundness::SoundnessPass::new(source_ref, written, config);
     let operand_guard_pass =
         operand_guard::OperandGuardPass::new(source_ref, written, &default_markers);
@@ -1948,6 +2006,7 @@ pub(crate) fn run_against_source<'a>(
         &overload_pass,
         &decorator_keyword_pass,
         &unpack_pass,
+        &starred_index_pass,
         &typed_dict_literal_pass,
         // AST-mutation passes second (may zero node ranges).
         // symbolic_type_op replaces whole operation nodes (consuming any
@@ -2023,6 +2082,10 @@ pub(crate) fn run_against_source<'a>(
         // the attribute identifier alone, so it composes with any rewrite of the
         // receiver it is read from
         &visibility_rename_pass,
+        // a type parameter the generics polyfill declares is read by the name it is declared
+        // under; the edit replaces the name alone, and a lowering printing a type whole writes
+        // it itself
+        &type_parameter_name_pass,
         // checked cast wraps `<value> cast? <type>` in `_checked_cast(...)`; its
         // template passes value + type through as `Src`, so lowerings inside
         // them (a `??` value, a `T?` type) still compose
@@ -3250,12 +3313,12 @@ mod driver_tests {
 /// `every_declared_lowering_is_shown_written`
 #[cfg(test)]
 mod subsumed_lowerings {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
     use std::fmt::Write as _;
 
     use ruff_python_ast::comparable::ComparableExpr;
-    use ruff_python_ast::visitor::{Visitor, walk_expr};
-    use ruff_python_ast::{Expr, PythonVersion};
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    use ruff_python_ast::{Expr, Parameter, PythonVersion, Stmt, TypeParam};
     use ruff_python_parser::{parse_expression, parse_module};
 
     use super::{DECLARED_SUBSUMPTIONS, Lowering};
@@ -3325,6 +3388,21 @@ mod subsumed_lowerings {
             "private_match_type_takes_the_underscore_name",
         ),
         (
+            "GenericPolyfillPass",
+            Lowering::TypeParameterName,
+            "every_type_in_a_polyfilled_generic_is_written_lowered_at_any_depth",
+        ),
+        (
+            "MatchTypePass",
+            Lowering::TypeParameterName,
+            "polyfilled_match_type_lowers_to_object",
+        ),
+        (
+            "MatchTypePass",
+            Lowering::VisibilityRename,
+            "a_match_type_writes_none_of_its_cases",
+        ),
+        (
             "ModifiersPass",
             Lowering::StatementExpression,
             "a_declaration_takes_a_suite_bearing_value",
@@ -3358,6 +3436,11 @@ mod subsumed_lowerings {
             "DecoratorKeyword",
             Lowering::ContextParams,
             "a_parameter_modifier_leaves_the_overloads_as_they_were",
+        ),
+        (
+            "MatchTypePass",
+            Lowering::StarredIndex,
+            "polyfilled_match_type_lowers_to_object",
         ),
         (
             "MatchTypePass",
@@ -3427,6 +3510,16 @@ mod subsumed_lowerings {
             "a_fold_writes_none_of_its_operands",
         ),
         (
+            "SymbolicTypeOp",
+            Lowering::TypeParameterName,
+            "a_type_parameter_is_renamed_inside_a_fold",
+        ),
+        (
+            "SymbolicTypeOp",
+            Lowering::VisibilityRename,
+            "a_fold_writes_none_of_its_operands",
+        ),
+        (
             "ParametricIsPass",
             Lowering::TypeIs,
             "a_predicate_tested_against_is_no_test",
@@ -3464,6 +3557,11 @@ mod subsumed_lowerings {
         (
             "TemplateTypePass",
             Lowering::VisibilityRename,
+            "a_hole_is_written_as_no_type",
+        ),
+        (
+            "TemplateTypePass",
+            Lowering::TypeParameterName,
             "a_hole_is_written_as_no_type",
         ),
         (
@@ -3573,6 +3671,15 @@ mod subsumed_lowerings {
             "tuple[int, Literal[\"a\"]]",
             Some("(int, \"a\")"),
         ),
+        (
+            Lowering::Unpack,
+            "Pack[*(int, A)]",
+            "Pack[Unpack[tuple[int, A]]]",
+            Some("[*"),
+        ),
+        (Lowering::VisibilityRename, "Hidden", "_Hidden", None),
+        // a parameter of the generic class the type stands in, as it is written below 3.12
+        (Lowering::TypeParameterName, "X", "_X", None),
     ];
 
     /// a type expression of each of `lowerings`, as `wrap` puts it inside a construct of
@@ -3590,11 +3697,37 @@ mod subsumed_lowerings {
             .map(|(lowering, leaf, lowered, unwritten)| Case {
                 pass,
                 lowerings: vec![lowering],
-                source: format!("y = 1\nclass Keyworded[T]: ...\n{}\n", wrap(leaf)),
+                source: format!(
+                    "y = 1\nclass A: ...\nprivate class Hidden: ...\nclass Keyworded[T]: ...\nclass Pack[*Ts]: ...\n{}\n",
+                    if lowering == Lowering::TypeParameterName {
+                        in_generic_class("Generic", &wrap(leaf))
+                    } else {
+                        wrap(leaf)
+                    }
+                ),
                 written: vec![show(lowered)],
                 unwritten: unwritten.map(str::to_owned).into_iter().collect(),
             })
             .collect()
+    }
+
+    /// `statement` in the body of a generic class `name`, whose type parameters are `X` and `Y`
+    fn in_generic_class(name: &str, statement: &str) -> String {
+        format!("class {name}[X, Y]:\n{}", indented(statement))
+    }
+
+    /// each line of `statement` one level deeper
+    fn indented(statement: &str) -> String {
+        indented_by("    ", statement)
+    }
+
+    /// each line of `statement` after `indent`
+    fn indented_by(indent: &str, statement: &str) -> String {
+        let mut indented = String::new();
+        for line in statement.lines() {
+            let _ = writeln!(indented, "{indent}{line}");
+        }
+        indented
     }
 
     fn check(cases: &[Case], version: PythonVersion) {
@@ -3664,6 +3797,9 @@ mod subsumed_lowerings {
             Lowering::TemplateType,
             Lowering::KwSubscript,
             Lowering::TypeIs,
+            Lowering::VisibilityRename,
+            Lowering::TypeParameterName,
+            Lowering::Unpack,
         ];
         // the class is hoisted ahead of the module's own bindings, so a field reading one —
         // the `y` a `typeof` names — is written as a forward reference
@@ -3671,7 +3807,12 @@ mod subsumed_lowerings {
             fields.iter().partition(|lowering| {
                 matches!(
                     lowering,
-                    Lowering::Typeof | Lowering::KwSubscript | Lowering::TypeIs
+                    Lowering::Typeof
+                        | Lowering::KwSubscript
+                        | Lowering::TypeIs
+                        | Lowering::VisibilityRename
+                        | Lowering::TypeParameterName
+                        | Lowering::Unpack
                 )
             });
         cases.extend(leaves(
@@ -3703,7 +3844,12 @@ mod subsumed_lowerings {
         let cast: Vec<Lowering> = super::super::callable::TYPE_EXPRESSION
             .iter()
             .copied()
-            .filter(|lowering| *lowering != Lowering::TypeIs)
+            .filter(|lowering| {
+                !matches!(
+                    lowering,
+                    Lowering::TypeIs | Lowering::TypeParameterName | Lowering::Unpack
+                )
+            })
             .collect();
         cases.extend(leaves(
             "CheckedCastPass",
@@ -3901,6 +4047,14 @@ mod subsumed_lowerings {
                  p: protocol(a: int), f: 1 + 1, t: f\"a{int}\", u: (int, \"a\")?, d: {\"k\": int}, \
                  i: list[(y is int)]) -> int:\n        return 1\n",
                 &["(self, n, k, s, p, f, t, u, d, i):"],
+                &[],
+            ),
+            case(
+                "ExtensionBlockPass",
+                &[Lowering::TypeParameterName, Lowering::VisibilityRename],
+                "private class Hidden: ...\nextension list[X]:\n    \
+                 def held(self, x: X, y: Hidden) -> int:\n        return 1\n",
+                &["(self, x, y):"],
                 &[],
             ),
             case(
@@ -4161,119 +4315,257 @@ mod subsumed_lowerings {
         assert_eq!(passes, tested);
     }
 
-    /// what may hold a type, as basedpython and as python write it around the `HERE` it holds
-    const CONTAINERS: &[(&str, &str)] = &[
-        ("HERE", "HERE"),
-        ("(HERE, A)", "tuple[HERE, A]"),
-        ("(A, (A, HERE))", "tuple[A, tuple[A, HERE]]"),
-        ("(HERE,)", "tuple[HERE]"),
-        ("(*: HERE)", "tuple[HERE, ...]"),
-        ("(A, *: HERE)", "tuple[A, *tuple[HERE, ...]]"),
-        ("(A, *(HERE, A))", "tuple[A, *tuple[HERE, A]]"),
-        ("list[HERE]", "list[HERE]"),
-        ("dict[str, (A, HERE)]", "dict[str, tuple[A, HERE]]"),
-        ("Pack[A, *(HERE, A)]", "Pack[A, *tuple[HERE, A]]"),
-        ("Keyed[R=HERE]", "Keyed[int, HERE]"),
-        ("Keyed[R=(A, HERE)]", "Keyed[int, tuple[A, HERE]]"),
-        ("(list[HERE])?", "list[HERE] | None"),
-        ("(A, (A, HERE)?)", "tuple[A, tuple[A, HERE] | None]"),
-        ("Callable[(A, HERE), A]?", "Callable[[A, HERE], A] | None"),
-        ("(HERE | A)", "HERE | A"),
-        ("(HERE or A)", "HERE | A"),
-        ("((A, HERE) | A)", "tuple[A, HERE] | A"),
-        ("(HERE & A)", "Intersection[HERE, A]"),
-        ("(not HERE)", "Not[HERE]"),
-        ("((HERE) -> A)", "Callable[[HERE], A]"),
-        ("(((A, HERE)) -> A)", "Callable[[tuple[A, HERE]], A]"),
-        ("((A) -> list[HERE])", "Callable[[A], list[HERE]]"),
-        ("((k: (A, HERE)) -> A)", "tuple[A, HERE]"),
-        ("Callable[[HERE], A]", "Callable[[HERE], A]"),
-        ("Callable[(A, HERE), A]", "Callable[[A, HERE], A]"),
-        ("Annotated[(A, HERE), y]", "Annotated[tuple[A, HERE], y]"),
-        ("(@meta (A, HERE))", "Annotated[tuple[A, HERE], meta]"),
-        ("(n: (A, HERE), m: A)", "tuple[A, HERE]"),
-        ("protocol(n: (A, HERE))", "tuple[A, HERE]"),
-        ("{\"k\": (A, HERE)}", "tuple[A, HERE]"),
-        ("((y is (A, HERE)) | A)", "TypeIs[tuple[A, HERE]] | A"),
-        ("list[(y is list[HERE])]", "list[TypeIs[list[HERE]]]"),
+    /// what may hold a type, as basedpython and as python write it around the `HERE` it holds,
+    /// and as a python whose subscripts take no star does, where that differs. a container that
+    /// is a class of its own holds the type as what it declares `INNER` as
+    const CONTAINERS: &[(&str, &str, Option<&str>)] = &[
+        ("HERE", "HERE", None),
+        ("(HERE, A)", "tuple[HERE, A]", None),
+        ("(A, (A, HERE))", "tuple[A, tuple[A, HERE]]", None),
+        ("(HERE,)", "tuple[HERE]", None),
+        ("(*: HERE)", "tuple[HERE, ...]", None),
+        (
+            "(A, *: HERE)",
+            "tuple[A, *tuple[HERE, ...]]",
+            Some("tuple[A, Unpack[tuple[HERE, ...]]]"),
+        ),
+        (
+            "(A, *(HERE, A))",
+            "tuple[A, *tuple[HERE, A]]",
+            Some("tuple[A, Unpack[tuple[HERE, A]]]"),
+        ),
+        ("list[HERE]", "list[HERE]", None),
+        ("dict[str, (A, HERE)]", "dict[str, tuple[A, HERE]]", None),
+        (
+            "Pack[A, *(HERE, A)]",
+            "Pack[A, *tuple[HERE, A]]",
+            Some("Pack[A, Unpack[tuple[HERE, A]]]"),
+        ),
+        ("Keyed[R=HERE]", "Keyed[int, HERE]", None),
+        ("Keyed[R=(A, HERE)]", "Keyed[int, tuple[A, HERE]]", None),
+        ("(list[HERE])?", "list[HERE] | None", None),
+        ("(A, (A, HERE)?)", "tuple[A, tuple[A, HERE] | None]", None),
+        (
+            "Callable[(A, HERE), A]?",
+            "Callable[[A, HERE], A] | None",
+            None,
+        ),
+        ("(HERE | A)", "HERE | A", None),
+        ("(HERE or A)", "HERE | A", None),
+        ("((A, HERE) | A)", "tuple[A, HERE] | A", None),
+        ("(HERE & A)", "Intersection[HERE, A]", None),
+        ("(not HERE)", "Not[HERE]", None),
+        ("((HERE) -> A)", "Callable[[HERE], A]", None),
+        ("(((A, HERE)) -> A)", "Callable[[tuple[A, HERE]], A]", None),
+        ("((A) -> list[HERE])", "Callable[[A], list[HERE]]", None),
+        ("((INNER: (A, HERE)) -> A)", "tuple[A, HERE]", None),
+        ("Callable[[HERE], A]", "Callable[[HERE], A]", None),
+        ("Callable[(A, HERE), A]", "Callable[[A, HERE], A]", None),
+        (
+            "Annotated[(A, HERE), y]",
+            "Annotated[tuple[A, HERE], y]",
+            None,
+        ),
+        ("(@meta (A, HERE))", "Annotated[tuple[A, HERE], meta]", None),
+        ("(INNER: (A, HERE), m: A)", "tuple[A, HERE]", None),
+        ("protocol(INNER: (A, HERE))", "tuple[A, HERE]", None),
+        ("{\"INNER\": (A, HERE)}", "tuple[A, HERE]", None),
+        ("((y is (A, HERE)) | A)", "TypeIs[tuple[A, HERE]] | A", None),
+        ("list[(y is list[HERE])]", "list[TypeIs[list[HERE]]]", None),
+        // a value inside a type, holding a type
+        (
+            "Annotated[A, list[(A, HERE)]]",
+            "Annotated[A, list[tuple[A, HERE]]]",
+            None,
+        ),
+        (
+            "(A, Renamed[A, [list[(A, HERE)], (1, \"a\")]])",
+            "tuple[A, Renamed[A, [list[tuple[A, HERE]], (1, \"a\")]]]",
+            None,
+        ),
+        (
+            "(@meta(list[(A, HERE)]) A)",
+            "Annotated[A, meta(list[tuple[A, HERE]])]",
+            None,
+        ),
+        (
+            "Renamed[A, (HERE) -> A]",
+            "Renamed[A, Callable[[HERE], A]]",
+            None,
+        ),
+        (
+            "(typeof list[(A, HERE)], A)",
+            "tuple[TypeOf[list[tuple[A, HERE]]], A]",
+            None,
+        ),
     ];
 
     /// what writes a type whole, by the pass that does, as basedpython and as python write it
-    /// around the `HERE` it writes
+    /// around the `HERE` it writes, in what it declares `OUTER` as. one that is a class of its
+    /// own, declared at module scope, reads a type parameter from there
     const WRITERS: &[(&str, &str, &str)] = &[
         (
             "TupleLiteralTypePass",
-            "def f(x: (HERE, A)): ...",
+            "def f(OUTER: (HERE, A)): ...",
             "tuple[HERE, A]",
         ),
         (
             "CallableSyntaxPass",
-            "def f(x: (HERE) -> A): ...",
+            "def f(OUTER: (HERE) -> A): ...",
             "Callable[[HERE], A]",
         ),
         (
             "CallableSyntaxPass",
-            "def f(x: list[HERE] & A): ...",
+            "def f(OUTER: list[HERE] & A): ...",
             "Intersection[list[HERE], A]",
         ),
         (
             "KwSubscriptPass",
-            "def f(x: Keyed[R=HERE]): ...",
+            "def f(OUTER: Keyed[R=HERE]): ...",
             "Keyed[int, HERE]",
         ),
         (
             "AnonNamedTuplePass",
-            "def f(x: (n: HERE, m: A)): ...",
+            "def f(x: (OUTER: HERE, m: A)): ...",
             "HERE",
         ),
         (
             "ProtocolTypePass",
-            "def f(x: protocol(n: HERE)): ...",
+            "def f(x: protocol(OUTER: HERE)): ...",
             "HERE",
         ),
         (
             "ProtocolTypePass",
-            "def f(x: protocol(def n(self, a: HERE) -> A)): ...",
+            "def f(x: protocol(def n(self, OUTER: HERE) -> A)): ...",
             "HERE",
         ),
         (
             "TypedDictLiteralPass",
-            "def f(x: {\"k\": HERE}): ...",
+            "def f(x: {\"OUTER\": HERE}): ...",
             "HERE",
         ),
         (
             "CheckedCastPass",
-            "def f(x: object):\n    z = x cast list[HERE]",
+            "def f(x: object):\n    OUTER = x cast list[HERE]",
             "list[HERE]",
         ),
         (
             "GenericPolyfillPass",
-            "type D[Q] = list[HERE]",
+            "type OUTER[Q] = list[HERE]",
             "list[HERE]",
         ),
         (
             "GenericPolyfillPass",
-            "def f[Q: list[HERE]](q: Q): ...",
+            "def f[OUTER: list[HERE]](q: OUTER): ...",
             "list[HERE]",
         ),
         (
             "GenericPolyfillPass",
-            "class D[Q = list[HERE]]: ...",
+            "def f[OUTER in (list[HERE], A)](q: OUTER): ...",
+            "list[HERE]",
+        ),
+        (
+            "GenericPolyfillPass",
+            "class D[OUTER = list[HERE]]: ...",
             "list[HERE]",
         ),
     ];
 
-    /// the passes that declare a lowering [`TYPES`] has a type of and write no type around it,
-    /// with what they write
-    const NO_WRITERS: &[(&str, &str)] = &[
-        ("ParametricIsPass", "a test of what the target means"),
+    /// the parts of a construct that a pass declaring a lowering copies rather than writes, by
+    /// the pass, each holding the value `COPIED`
+    const COPIERS: &[(&str, &str)] = &[
+        (
+            "ExtensionBlockPass",
+            "extension int:\n    let OUTER: object\n        get():\n            return COPIED",
+        ),
+        (
+            "ExtensionBlockPass",
+            "extension int:\n    let OUTER: object\n        get() = COPIED",
+        ),
+        (
+            "ExtensionBlockPass",
+            "extension int:\n    let OUTER: object\n        get(): return COPIED",
+        ),
+        (
+            "ExtensionBlockPass",
+            "extension int:\n    let OUTER: object\n        get():\n            if y:\n                return 1\n            return COPIED",
+        ),
+        (
+            "ExtensionBlockPass",
+            "extension int:\n    def OUTER(self):\n        return COPIED",
+        ),
+        (
+            "ExtensionBlockPass",
+            "extension int:\n    def OUTER(self): return COPIED",
+        ),
+        (
+            "ExtensionBlockPass",
+            "extension int:\n    @meta(COPIED)\n    def OUTER(self): ...",
+        ),
+        (
+            "PropertiesPass",
+            "class D:\n    let OUTER: object\n        get():\n            return COPIED",
+        ),
+        (
+            "PropertiesPass",
+            "class D:\n    let OUTER: object\n        get() = COPIED",
+        ),
+        (
+            "PropertiesPass",
+            "class D:\n    var OUTER: object = COPIED\n        get() = field\n        set(v):\n            field = v",
+        ),
+        (
+            "PropertiesPass",
+            "class D:\n    var OUTER: object = 1\n        get() = field\n        set(v):\n            field = COPIED",
+        ),
+        ("ModifiersPass", "private let OUTER: object = COPIED"),
+        (
+            "ModifiersPass",
+            "class D:\n    class let OUTER: object = COPIED",
+        ),
+        (
+            "DecoratorKeyword",
+            "decorator def OUTER(fn: object, a: object = meta(COPIED)):\n    return fn",
+        ),
+        (
+            "DecoratorKeyword",
+            "decorator def OUTER(fn: object, a: object = 1):\n    print(COPIED)\n    return fn",
+        ),
+        ("CheckedCastPass", "OUTER = meta(COPIED) cast! int"),
+        ("ParametricIsPass", "OUTER = meta(COPIED) is list[int]"),
+        ("StatementExpressionPass", "OUTER = if y: COPIED\nelse: 1"),
+        (
+            "StatementExpressionPass",
+            "def OUTER():\n    z = meta(COPIED) ?? return 1",
+        ),
+        (
+            "VisibilityRenamePass",
+            "private def OUTER(a: object = meta(COPIED)): ...",
+        ),
+        (
+            "TypeIs",
+            "def OUTER(a: object, b: object = meta(COPIED)) -> a is list[int]: ...",
+        ),
+        (
+            "GenericPolyfillPass",
+            "class OUTER[Q](Based[Q], keyword=COPIED): ...",
+        ),
+        (
+            "GenericPolyfillPass",
+            "def OUTER[Q](q: Q, a: object = meta(COPIED)): ...",
+        ),
+    ];
+
+    /// the passes that declare a lowering and neither write a type nor copy any part of what they
+    /// replace, with what they write
+    const NEITHER: &[(&str, &str)] = &[
         ("SymbolicTypeOp", "the type the operation folds to"),
         ("TemplateTypePass", "the `str` the template stands for"),
-        ("ExtensionBlockPass", "a member without its annotations"),
+        ("MatchTypePass", "the `object` a match type is at runtime"),
     ];
 
-    /// every expression `python` holds, and every one a string in it holds
-    fn expressions(python: &str) -> Vec<Expr> {
+    /// `expr` and every expression inside it, and inside every string in it
+    fn expressions(expr: &Expr) -> Vec<Expr> {
         struct Collect(Vec<Expr>);
         impl<'ast> Visitor<'ast> for Collect {
             fn visit_expr(&mut self, expr: &'ast Expr) {
@@ -4287,11 +4579,177 @@ mod subsumed_lowerings {
             }
         }
         let mut collect = Collect(Vec::new());
+        collect.visit_expr(expr);
+        collect.0
+    }
+
+    /// what each name `python` declares is declared as: the annotation of a variable or
+    /// parameter, the value of a variable or alias, the bound and default of a type parameter
+    fn declarations(python: &str) -> HashMap<String, Vec<Expr>> {
+        #[derive(Default)]
+        struct Declarations(HashMap<String, Vec<Expr>>);
+        impl Declarations {
+            fn declare(&mut self, name: &str, what: Option<&Expr>) {
+                if let Some(what) = what {
+                    self.0
+                        .entry(name.trim_start_matches('_').to_owned())
+                        .or_default()
+                        .extend(expressions(what));
+                }
+            }
+        }
+        impl<'ast> Visitor<'ast> for Declarations {
+            fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+                match stmt {
+                    Stmt::AnnAssign(assign) => {
+                        if let Expr::Name(name) = assign.target.as_ref() {
+                            self.declare(&name.id, Some(&assign.annotation));
+                            self.declare(&name.id, assign.value.as_deref());
+                        }
+                    }
+                    Stmt::Assign(assign) => {
+                        if let [Expr::Name(name)] = assign.targets.as_slice() {
+                            self.declare(&name.id, Some(&assign.value));
+                        }
+                    }
+                    Stmt::TypeAlias(alias) => {
+                        if let Expr::Name(name) = alias.name.as_ref() {
+                            self.declare(&name.id, Some(&alias.value));
+                        }
+                    }
+                    _ => {}
+                }
+                walk_stmt(self, stmt);
+            }
+
+            fn visit_parameter(&mut self, parameter: &'ast Parameter) {
+                self.declare(&parameter.name, parameter.annotation.as_deref());
+            }
+
+            fn visit_type_param(&mut self, param: &'ast TypeParam) {
+                if let TypeParam::TypeVar(variable) = param {
+                    self.declare(&variable.name, variable.bound.as_deref());
+                }
+                self.declare(&param.name().id, param.default());
+            }
+        }
+        let mut declarations = Declarations::default();
         let module = parse_module(python).expect("the python does not parse");
         for stmt in module.suite() {
-            collect.visit_stmt(stmt);
+            declarations.visit_stmt(stmt);
         }
-        collect.0
+        declarations.0
+    }
+
+    /// a type as basedpython and as python write it, and in a class hoisted to module scope
+    #[derive(Clone)]
+    #[expect(clippy::struct_excessive_bools)]
+    struct Leaf {
+        ty: String,
+        lowered: String,
+        hoisted: String,
+        /// whether a `literal` modifier is written in it
+        modified: bool,
+        /// whether it reads the type parameter `X` of a generic class around it
+        generic: bool,
+        /// whether a `typeof` is in it
+        typeof_: bool,
+        /// whether a fold is in it
+        fold: bool,
+        /// whether a type only the checker's answer spells is in it: a fold, a template literal
+        /// type, a `literal str`
+        spelled_by_the_checker: bool,
+    }
+
+    /// what a type parameter of the generic class `GENERIC` is written as where it stands, and
+    /// where it is read from module scope
+    fn type_parameter(name: &str, version: PythonVersion) -> (String, String) {
+        if version < PythonVersion::PY312 {
+            (format!("_{name}"), format!("_{name}"))
+        } else {
+            let index = usize::from(name == "Y");
+            (name.to_owned(), format!("GENERIC.__type_params__[{index}]"))
+        }
+    }
+
+    /// each type of [`TYPES`]
+    fn one_type(version: PythonVersion) -> Vec<Leaf> {
+        TYPES
+            .iter()
+            .map(|&(lowering, ty, lowered, _)| {
+                let generic = lowering == Lowering::TypeParameterName;
+                let (lowered, hoisted) = if generic {
+                    type_parameter(ty, version)
+                } else if lowering == Lowering::Unpack && version >= PythonVersion::PY311 {
+                    let starred = "Pack[*tuple[int, A]]";
+                    (starred.to_owned(), starred.to_owned())
+                } else {
+                    (lowered.to_owned(), lowered.to_owned())
+                };
+                Leaf {
+                    ty: format!("({ty})"),
+                    lowered,
+                    hoisted,
+                    modified: lowering == Lowering::LiteralString,
+                    generic,
+                    typeof_: lowering == Lowering::Typeof,
+                    fold: lowering == Lowering::SymbolicTypeOp,
+                    spelled_by_the_checker: matches!(
+                        lowering,
+                        Lowering::SymbolicTypeOp | Lowering::TemplateType | Lowering::LiteralString
+                    ),
+                }
+            })
+            .collect()
+    }
+
+    /// each type of [`TYPES`], broken over lines, with a comment in it
+    fn broken_over_lines(version: PythonVersion) -> Vec<Leaf> {
+        one_type(version)
+            .into_iter()
+            .map(|leaf| Leaf {
+                ty: format!(
+                    "(\n        {}  # why, \"and ) how\n        | A \\\n        | A2)",
+                    leaf.ty
+                ),
+                lowered: format!("{} | A | A2", leaf.lowered),
+                hoisted: format!("{} | A | A2", leaf.hoisted),
+                ..leaf
+            })
+            .collect()
+    }
+
+    /// two types beside each other: each type of [`TYPES`] after the one before it, and beside a
+    /// fold and a type parameter, which other passes write where they stand
+    fn side_by_side(version: PythonVersion) -> Vec<Leaf> {
+        let leaves = one_type(version);
+        let of = |wanted: Lowering| {
+            TYPES
+                .iter()
+                .position(|(lowering, ..)| *lowering == wanted)
+                .map(|index| leaves[index].clone())
+                .expect("a type of every lowering")
+        };
+        let beside = |first: &Leaf, second: &Leaf| Leaf {
+            ty: format!("dict[{}, {}]", first.ty, second.ty),
+            lowered: format!("dict[{}, {}]", first.lowered, second.lowered),
+            hoisted: format!("dict[{}, {}]", first.hoisted, second.hoisted),
+            modified: first.modified || second.modified,
+            generic: first.generic || second.generic,
+            typeof_: first.typeof_ || second.typeof_,
+            fold: first.fold || second.fold,
+            spelled_by_the_checker: first.spelled_by_the_checker || second.spelled_by_the_checker,
+        };
+        let fold = of(Lowering::SymbolicTypeOp);
+        let parameter = of(Lowering::TypeParameterName);
+        let mut pairs = Vec::new();
+        for (index, leaf) in leaves.iter().enumerate() {
+            let before = &leaves[(index + leaves.len() - 1) % leaves.len()];
+            pairs.push(beside(leaf, before));
+            pairs.push(beside(&fold, leaf));
+            pairs.push(beside(leaf, &parameter));
+        }
+        pairs
     }
 
     /// a type inside a container inside a construct that writes it whole
@@ -4300,47 +4758,81 @@ mod subsumed_lowerings {
         container: &'static str,
         /// the statement that writes it
         source: String,
-        /// the python it holds, or the part of it standing in a class of its own
+        /// the name it is declared as the type of, or as part of it
+        name: String,
+        /// the python it is
         written: String,
     }
 
-    fn every_nesting(pass: &'static str) -> Vec<Nested> {
+    fn every_nesting(pass: &'static str, version: PythonVersion, leaves: &[Leaf]) -> Vec<Nested> {
         let mut nested = Vec::new();
         for &(writer_pass, writer, wrapped) in WRITERS {
             if writer_pass != pass {
                 continue;
             }
-            for &(container, held) in CONTAINERS {
-                for &(lowering, ty, lowered, _) in TYPES {
+            for &(container, held, without_star) in CONTAINERS {
+                let held = match without_star {
+                    Some(without_star) if version < PythonVersion::PY311 => without_star,
+                    _ => held,
+                };
+                for leaf in leaves {
                     // a dict literal type's values, what a star unpacks and the parameters of a
                     // protocol's method are not read as type expressions, so no modifier and no
                     // decorated type is parsed in one
-                    let read_as_value = ["{\"k\"", "*(", "protocol(def"];
-                    let modified = lowering == Lowering::LiteralString;
+                    let read_as_value = ["{\"", "*(", "protocol(def"];
                     if read_as_value.iter().any(|held| {
-                        (modified || container.contains('@')) && writer.contains(held)
-                            || modified && container.contains(held)
+                        (leaf.modified || container.contains('@')) && writer.contains(held)
+                            || leaf.modified && container.contains(held)
                     }) {
                         continue;
                     }
-                    let held = held.replace("HERE", lowered);
-                    // a container that is a class of its own is named where it stands
-                    let hoisted = ["(n:", "protocol(", "{\"k\"", "((k:"]
-                        .iter()
-                        .any(|class| container.starts_with(class));
+                    // the `typeof` fold re-emits a statement it changes, where a fold beside it is
+                    // refused. the passes that write a `typeof` themselves leave it nothing to
+                    // change
+                    let typeof_ = leaf.typeof_ || container.contains("typeof");
+                    if typeof_
+                        && leaf.fold
+                        && !matches!(pass, "TupleLiteralTypePass" | "CallableSyntaxPass")
+                    {
+                        continue;
+                    }
+                    // the checker does not read the types of a callable type written as a value,
+                    // so a type only its answer spells is not known inside one
+                    if leaf.spelled_by_the_checker && container == "Renamed[A, (HERE) -> A]" {
+                        continue;
+                    }
+                    let number = nested.len();
+                    let inner = container.contains("INNER");
+                    // a class the container is, or the writer around it
+                    let hoisted = inner || wrapped == "HERE";
+                    let held = held.replace(
+                        "HERE",
+                        if hoisted {
+                            &leaf.hoisted
+                        } else {
+                            &leaf.lowered
+                        },
+                    );
+                    let generic = format!("Generic{number}");
+                    let statement = writer
+                        .replace("HERE", &container.replace("HERE", &leaf.ty))
+                        .replace("OUTER", &format!("o{number}"))
+                        .replace("INNER", &format!("i{number}"));
                     nested.push(Nested {
                         pass,
                         container,
-                        // two named tuples of one type are one class, so each has a field of
-                        // its own
-                        source: writer
-                            .replace("HERE", &container.replace("HERE", &format!("({ty})")))
-                            .replace("m: A", &format!("m{}: A", nested.len())),
-                        written: if hoisted {
+                        source: if leaf.generic {
+                            in_generic_class(&generic, &statement)
+                        } else {
+                            statement
+                        },
+                        name: format!("{}{number}", if inner { "i" } else { "o" }),
+                        written: if inner {
                             held
                         } else {
                             wrapped.replace("HERE", &held)
-                        },
+                        }
+                        .replace("GENERIC", &generic),
                     });
                 }
             }
@@ -4348,16 +4840,25 @@ mod subsumed_lowerings {
         nested
     }
 
+    const PRELUDE: &str = "from typing import Annotated, Annotated as Renamed, Callable\n\
+        y = 1\n\
+        X: type = int\n\
+        def meta(x: object): return x\n\
+        class A: ...\n\
+        class A2: ...\n\
+        private class Hidden: ...\n\
+        class Based[T]: ...\n\
+        class Keyworded[T]: ...\n\
+        class Keyed[T = int, R = str]: ...\n\
+        class Pack[*Ts]: ...\n";
+
     /// what is wrong with how each of `nested` is written at `version`
     fn written_wrong(nested: &[Nested], version: PythonVersion) -> Vec<String> {
         let config = Config {
             min_version: version,
             ..Config::test_default()
         };
-        let mut source = "from typing import Annotated, Callable\ny = 1\nmeta = 1\n\
-             class A: ...\nclass Keyworded[T]: ...\nclass Keyed[T = int, R = str]: ...\n\
-             class Pack[*Ts]: ...\n"
-            .to_owned();
+        let mut source = PRELUDE.to_owned();
         for Nested { source: stmt, .. } in nested {
             let _ = writeln!(source, "{stmt}");
         }
@@ -4377,15 +4878,20 @@ mod subsumed_lowerings {
                 return failures;
             }
         };
-        let found = expressions(&output);
-        let found: HashSet<ComparableExpr> = found.iter().map(ComparableExpr::from).collect();
+        let declared = declarations(&output);
         nested
             .iter()
             .filter_map(|nested| {
                 let written = parse_expression(&nested.written)
                     .expect("no python type")
                     .into_expr();
-                (!found.contains(&ComparableExpr::from(&written))).then(|| {
+                let written = ComparableExpr::from(&written);
+                let found = declared.get(&nested.name).is_some_and(|declared| {
+                    declared
+                        .iter()
+                        .any(|expr| ComparableExpr::from(expr) == written)
+                });
+                (!found).then(|| {
                     format!(
                         "`{}` at {version}: `{}` is missing for `{}`",
                         nested.pass, nested.written, nested.source
@@ -4396,17 +4902,265 @@ mod subsumed_lowerings {
     }
 
     fn check_every_nesting(pass: &'static str) {
-        let nested = every_nesting(pass);
-        assert!(!nested.is_empty(), "no writer is of `{pass}`");
+        type Leaves = fn(PythonVersion) -> Vec<Leaf>;
+        let everywhere = [
+            PythonVersion::PY310,
+            PythonVersion::PY311,
+            PythonVersion::PY312,
+            PythonVersion::PY313,
+            PythonVersion::PY314,
+        ];
+        let either_side = [PythonVersion::PY310, PythonVersion::PY313];
+        let kinds: [(Leaves, &[PythonVersion]); 3] = [
+            (one_type, &everywhere),
+            (broken_over_lines, &either_side),
+            (side_by_side, &either_side),
+        ];
         let mut failures = Vec::new();
-        for version in [PythonVersion::PY311, PythonVersion::PY313] {
-            // one container's at a time, as what stands for a type in one may be written whole
-            // inside what stands for it in another
-            for nested in nested.chunk_by(|a, b| a.container == b.container) {
-                failures.extend(written_wrong(nested, version));
+        for (leaves, versions) in kinds {
+            for &version in versions {
+                let nested = every_nesting(pass, version, &leaves(version));
+                assert!(!nested.is_empty(), "no writer is of `{pass}`");
+                // one container's at a time, as what stands for a type in one may be written whole
+                // inside what stands for it in another
+                for nested in nested.chunk_by(|a, b| a.container == b.container) {
+                    failures.extend(written_wrong(nested, version));
+                }
             }
         }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "{} wrong\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// what binds a name `X` or `Y` nearer a type than the generic class whose type parameters
+    /// they are, around the `HERE` that reads them, and what `X` is written as there
+    const SHADOWS: &[(&str, &str)] = &[
+        ("class X: ...\nHERE", "X"),
+        ("X = int\nHERE", "X"),
+        ("X: type = int\nHERE", "X"),
+        ("import typing as X\nHERE", "X"),
+        ("from typing import Any as X\nHERE", "X"),
+        ("def X(): ...\nHERE", "X"),
+        ("for X in (int,): ...\nHERE", "X"),
+        ("with z as X: ...\nHERE", "X"),
+        ("try: ...\nexcept Exception as X: ...\nHERE", "X"),
+        ("match z:\n    case X: ...\nHERE", "X"),
+        ("print(X := int)\nHERE", "X"),
+        ("X = int\ndel X\nHERE", "X"),
+        ("global X\nHERE", "X"),
+        (
+            "X = int\ndef g():\n    nonlocal X\n    X = str\n    HERE",
+            "X",
+        ),
+        ("def g(X: object):\n    HERE", "X"),
+        ("def g[X: int](x: X):\n    HERE", "_X_1"),
+        (
+            "class K:\n    X = int\n    def g(self):\n        HERE",
+            "_X",
+        ),
+    ];
+
+    /// below 3.12 a name is written as the type parameter it reads, whatever else is spelled
+    /// like it
+    fn check_every_shadow(pass: &'static str) {
+        let version = PythonVersion::PY311;
+        let mut nested = Vec::new();
+        for &(writer_pass, writer, wrapped) in WRITERS {
+            if writer_pass != pass {
+                continue;
+            }
+            let values = "Annotated[Y, (lambda X: X)(3), [X for X in (1,)], {X: 1 for X in (1,)}]";
+            let cases = SHADOWS
+                .iter()
+                .map(|&(shadow, x)| (shadow, "(X, Y)", format!("tuple[{x}, _Y]")))
+                .chain([
+                    ("HERE", values, values.replacen("[Y,", "[_Y,", 1)),
+                    // a class's own names are read in its body, and in nothing nested in it. a
+                    // bound or a default is declared ahead of the class, and reads them through it
+                    (
+                        "class K:\n    X = int\n    HERE",
+                        "(X, Y)",
+                        if writer.contains("\n    OUTER") {
+                            "tuple[_X, _Y]".to_owned()
+                        } else if writer.contains("[OUTER: ") || writer.contains("[OUTER = ") {
+                            "tuple[K.X, _Y]".to_owned()
+                        } else {
+                            "tuple[X, _Y]".to_owned()
+                        },
+                    ),
+                ]);
+            for (shadow, ty, lowered) in cases {
+                let number = nested.len();
+                let statement = writer
+                    .replace("HERE", ty)
+                    .replace("OUTER", &format!("o{number}"));
+                let body: Vec<String> = shadow
+                    .lines()
+                    .map(|line| match line.strip_suffix("HERE") {
+                        Some(indent) => indented_by(indent, &statement),
+                        None => format!("{line}\n"),
+                    })
+                    .collect();
+                let method = format!("def m[Z](self, z: Z):\n{}", indented(&body.concat()));
+                nested.push(Nested {
+                    pass,
+                    container: "",
+                    source: in_generic_class(&format!("Generic{number}"), &method),
+                    name: format!("o{number}"),
+                    written: wrapped.replace("HERE", &lowered),
+                });
+            }
+        }
+        let failures: Vec<String> = nested
+            .iter()
+            .flat_map(|nested| written_wrong(std::slice::from_ref(nested), version))
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {} wrong\n{}",
+            failures.len(),
+            nested.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// a polyfilled bound or default of a generic in a class body is declared ahead of the class,
+    /// and reads a name of the class through it, in whatever holds it
+    #[test]
+    fn a_class_level_name_in_a_polyfilled_bound_is_read_through_its_class() {
+        let pass = "GenericPolyfillPass";
+        let mut failures = Vec::new();
+        for version in [
+            PythonVersion::PY310,
+            PythonVersion::PY311,
+            PythonVersion::PY312,
+        ] {
+            let mut nested = Vec::new();
+            for &(writer_pass, writer, wrapped) in WRITERS {
+                // a generic's own list, which a default makes the polyfill write at 3.12 too
+                if writer_pass != pass || writer.starts_with("type ") {
+                    continue;
+                }
+                if version == PythonVersion::PY312 && !writer.contains(" = ") {
+                    continue;
+                }
+                for &(container, held, without_star) in CONTAINERS {
+                    // a class of its own holds its names in strings python never reads
+                    if container.contains("INNER") {
+                        continue;
+                    }
+                    let held = match without_star {
+                        Some(without_star) if version < PythonVersion::PY311 => without_star,
+                        _ => held,
+                    };
+                    let number = nested.len();
+                    // constraints are declared in the class body, which reads its names itself
+                    let read = if writer.contains(" in (") {
+                        "In".to_owned()
+                    } else {
+                        format!("K{number}.In")
+                    };
+                    let statement = writer
+                        .replace("HERE", &container.replace("HERE", "In"))
+                        .replace("OUTER", &format!("o{number}"));
+                    nested.push(Nested {
+                        pass,
+                        container,
+                        source: format!(
+                            "class K{number}:\n    class In: ...\n{}",
+                            indented(&statement)
+                        ),
+                        name: format!("o{number}"),
+                        written: wrapped.replace("HERE", &held.replace("HERE", &read)),
+                    });
+                }
+            }
+            assert!(!nested.is_empty(), "no writer is of `{pass}`");
+            failures.extend(written_wrong(&nested, version));
+        }
+        assert!(
+            failures.is_empty(),
+            "{} wrong\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// a pass that copies a part of a construct it replaces leaves what lowers inside that part
+    /// to be applied there, whatever it declares of the rest
+    fn check_every_copied_part(pass: &'static str) {
+        let mut failures = Vec::new();
+        for version in [PythonVersion::PY310, PythonVersion::PY313] {
+            let config = Config {
+                min_version: version,
+                ..Config::test_default()
+            };
+            for &(copier, construct) in COPIERS {
+                if copier != pass {
+                    continue;
+                }
+                for leaf in one_type(version) {
+                    if leaf.generic {
+                        continue;
+                    }
+                    let source = format!(
+                        "{PRELUDE}{}\n",
+                        construct
+                            .replace("COPIED", &format!("[list[(A, {})], \"copied\"]", leaf.ty))
+                            .replace("OUTER", "outer")
+                    );
+                    let expected = format!("[list[tuple[A, {}]], \"copied\"]", leaf.lowered);
+                    let expected = parse_expression(&expected).expect("no python").into_expr();
+                    let expected = ComparableExpr::from(&expected);
+                    let output = match transpile(&source, &config) {
+                        Ok(output) => output,
+                        Err(error) => {
+                            failures.push(format!(
+                                "`{pass}` at {version}: `{}` in `{construct}` is refused: {error}",
+                                leaf.ty
+                            ));
+                            continue;
+                        }
+                    };
+                    if !all_expressions(&output)
+                        .iter()
+                        .any(|expr| ComparableExpr::from(expr) == expected)
+                    {
+                        failures.push(format!(
+                            "`{pass}` at {version}: `{}` in `{construct}` is written wrong",
+                            leaf.ty
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} wrong\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// every expression of `python`
+    fn all_expressions(python: &str) -> Vec<Expr> {
+        struct Collect(Vec<Expr>);
+        impl<'ast> Visitor<'ast> for Collect {
+            fn visit_expr(&mut self, expr: &'ast Expr) {
+                self.0.push(expr.clone());
+                walk_expr(self, expr);
+            }
+        }
+        let mut collect = Collect(Vec::new());
+        let module = parse_module(python).expect("the python does not parse");
+        for stmt in module.suite() {
+            collect.visit_stmt(stmt);
+        }
+        collect.0
     }
 
     // a pass that writes a type whole writes every type inside it, whatever holds it there: the
@@ -4453,24 +5207,88 @@ mod subsumed_lowerings {
         check_every_nesting("GenericPolyfillPass");
     }
 
-    /// every pass that declares it writes a type is in [`WRITERS`], or is known to write none
     #[test]
-    fn every_pass_declaring_a_type_is_a_writer_or_writes_none() {
+    fn a_shadowed_name_in_a_tuple_literal_type_is_left() {
+        check_every_shadow("TupleLiteralTypePass");
+    }
+
+    #[test]
+    fn a_shadowed_name_in_a_callable_is_left() {
+        check_every_shadow("CallableSyntaxPass");
+    }
+
+    #[test]
+    fn a_shadowed_name_in_a_keyword_subscript_is_left() {
+        check_every_shadow("KwSubscriptPass");
+    }
+
+    #[test]
+    fn a_shadowed_name_in_an_anonymous_named_tuple_is_left() {
+        check_every_shadow("AnonNamedTuplePass");
+    }
+
+    #[test]
+    fn a_shadowed_name_in_a_protocol_is_left() {
+        check_every_shadow("ProtocolTypePass");
+    }
+
+    #[test]
+    fn a_shadowed_name_in_a_typed_dict_literal_is_left() {
+        check_every_shadow("TypedDictLiteralPass");
+    }
+
+    #[test]
+    fn a_shadowed_name_in_a_cast_is_left() {
+        check_every_shadow("CheckedCastPass");
+    }
+
+    #[test]
+    fn a_shadowed_name_in_a_polyfilled_generic_is_left() {
+        check_every_shadow("GenericPolyfillPass");
+    }
+
+    #[test]
+    fn a_copied_part_of_an_extension_is_lowered() {
+        check_every_copied_part("ExtensionBlockPass");
+    }
+
+    #[test]
+    fn a_copied_part_of_a_property_is_lowered() {
+        check_every_copied_part("PropertiesPass");
+    }
+
+    #[test]
+    fn a_copied_part_of_every_other_construct_is_lowered() {
+        for pass in [
+            "ModifiersPass",
+            "DecoratorKeyword",
+            "CheckedCastPass",
+            "ParametricIsPass",
+            "StatementExpressionPass",
+            "VisibilityRenamePass",
+            "TypeIs",
+            "GenericPolyfillPass",
+        ] {
+            check_every_copied_part(pass);
+        }
+    }
+
+    /// every pass that declares a lowering writes the types it declares it writes, which
+    /// [`WRITERS`] has, and copies parts of the construct it replaces, which [`COPIERS`] has, or
+    /// does neither
+    #[test]
+    fn every_pass_declaring_a_lowering_is_audited() {
         DECLARED_SUBSUMPTIONS.with(|declared| declared.borrow_mut().clear());
         transpile("x = 1\n", &Config::test_default()).expect("transpile failed");
         let declared = DECLARED_SUBSUMPTIONS.with(std::cell::RefCell::take);
         for (pass, lowerings) in declared {
-            let declares_a_type = TYPES
-                .iter()
-                .any(|(lowering, ..)| lowerings.contains(lowering));
-            let writes = WRITERS.iter().any(|(writer, ..)| *writer == pass);
-            let writes_none = NO_WRITERS.iter().any(|(none, _)| *none == pass);
-            assert_eq!(
-                declares_a_type,
-                writes || writes_none,
-                "`{pass}`, which declares {lowerings:?}"
+            let audited = WRITERS.iter().any(|(writer, ..)| *writer == pass)
+                || COPIERS.iter().any(|(copier, _)| *copier == pass);
+            let neither = NEITHER.iter().any(|(neither, _)| *neither == pass);
+            assert!(
+                lowerings.is_empty() || audited != neither,
+                "`{pass}` declares {lowerings:?}"
             );
-            assert!(!(writes && writes_none), "`{pass}` is in both lists");
         }
     }
 

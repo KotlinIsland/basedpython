@@ -18,14 +18,12 @@
 //! module binds further down — is written as a string, which a generic class's subscript accepts
 //! as a forward reference
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use ruff_python_ast::visitor::{Visitor, walk_stmt};
 use ruff_python_ast::{Stmt, StmtClassDef};
 use ruff_text_size::TextRange;
 
-use super::generics::PolyfilledTypeParams;
-use super::source_util::rename_identifiers;
 use crate::Config;
 use crate::transforms::ast_driver::{PassContext, TypeAwarePass};
 use crate::transforms::repeated_underscore::WrittenNames;
@@ -54,12 +52,6 @@ impl TypeAwarePass for InferredBaseArgumentsPass<'_> {
             source: self.source,
             written: self.written,
             min_version: self.config.min_version,
-            polyfilled: PolyfilledTypeParams::decide(
-                self.source,
-                self.written,
-                stmts,
-                &self.config,
-            ),
             edits: Vec::new(),
             errors: Vec::new(),
             modules: BTreeSet::new(),
@@ -80,9 +72,6 @@ struct State<'a> {
     source: &'a str,
     written: WrittenNames<'a>,
     min_version: ruff_python_ast::PythonVersion,
-    /// the type parameters the generics polyfill moves to module-level `TypeVar`s, under names
-    /// of its own
-    polyfilled: PolyfilledTypeParams,
     edits: Vec<(TextRange, String)>,
     errors: Vec<String>,
     /// the modules an argument qualifies a class with that the source never imported under their
@@ -94,18 +83,6 @@ struct State<'a> {
 
 impl State<'_> {
     fn process_class(&mut self, class: &StmtClassDef) {
-        // a class's own type parameters, which an argument may name, are renamed by the
-        // polyfill when it moves them to the module
-        let renames: HashMap<String, String> = class
-            .type_params
-            .as_deref()
-            .and_then(|type_params| self.polyfilled.renames(type_params))
-            .unwrap_or_default();
-        let renames: HashMap<&str, &str> = renames
-            .iter()
-            .map(|(from, to)| (from.as_str(), to.as_str()))
-            .collect();
-
         for (base, arguments) in self
             .types
             .inferred_base_type_arguments(class, self.min_version)
@@ -133,7 +110,6 @@ impl State<'_> {
                         )
                     }
                 })
-                .map(|text| rename_identifiers(&text, &renames))
                 .collect();
             self.edits.push((
                 TextRange::empty(base.end()),

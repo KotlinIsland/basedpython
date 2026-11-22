@@ -3141,3 +3141,15 @@ impl InferenceFlags {
         }
     }
 }
+
+/// basedpython: see `TypeInferenceBuilder::place_load_source_place`, for
+/// `SemanticModel::type_of_name_load`
+pub(crate) fn place_load_source_place<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    scope: ScopeId<'db>,
+    source: crate::place_load::PlaceLoadSource<'db>,
+    reachability_cache: Option<&crate::reachability::ReachabilityEvaluationCache<'db>>,
+) -> crate::place::PlaceAndQualifiers<'db> {
+    TypeInferenceBuilder::place_load_source_place(db, env, scope, source, reachability_cache)
+}

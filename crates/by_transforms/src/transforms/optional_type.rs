@@ -29,6 +29,7 @@ use std::collections::HashSet;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, PythonVersion, Stmt, UnaryOp};
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{PassContext, TypeAwarePass};
@@ -55,15 +56,20 @@ struct OptionalLower<'src> {
     /// without `|` spells as a tuple of classes, see [`super::runtime_union`]
     classinfo: HashSet<TextRange>,
     source: &'src str,
-    /// stack of in-scope PEP 695 type-parameter names. `?` over a bare type
+    /// says which names are type parameters. `?` over a bare type
     /// variable lowers to the *wrapped* form (`Optional[T | None]`) — a plain
     /// union would flatten when `T` binds to an optional (mirrors ty's typing
     /// of a generic `T?`)
-    typevar_scopes: Vec<Vec<String>>,
+    types: &'src dyn TypeInfo,
 }
 
 impl<'src> OptionalLower<'src> {
-    fn new(source: &'src str, written: WrittenNames, min_version: PythonVersion) -> Self {
+    fn new(
+        source: &'src str,
+        written: WrittenNames,
+        types: &'src dyn TypeInfo,
+        min_version: PythonVersion,
+    ) -> Self {
         Self {
             edits: Vec::new(),
             needs_runtime: false,
@@ -73,14 +79,8 @@ impl<'src> OptionalLower<'src> {
             type_: written.builtin("type"),
             classinfo: HashSet::new(),
             source,
-            typevar_scopes: Vec::new(),
+            types,
         }
-    }
-
-    fn in_scope_typevar(&self, name: &str) -> bool {
-        self.typevar_scopes
-            .iter()
-            .any(|scope| scope.iter().any(|n| n == name))
     }
 }
 
@@ -89,26 +89,7 @@ impl<'ast> Visitor<'ast> for OptionalLower<'_> {
         if crate::transforms::source_util::is_synthesized_init_declaration(stmt) {
             return;
         }
-        let type_params = match stmt {
-            Stmt::FunctionDef(f) => f.type_params.as_deref(),
-            Stmt::ClassDef(c) => c.type_params.as_deref(),
-            _ => None,
-        };
-        let pushed = if let Some(tp) = type_params {
-            self.typevar_scopes.push(
-                tp.type_params
-                    .iter()
-                    .map(|p| p.name().id.as_str().to_owned())
-                    .collect(),
-            );
-            true
-        } else {
-            false
-        };
         walk_stmt(self, stmt);
-        if pushed {
-            self.typevar_scopes.pop();
-        }
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
@@ -138,12 +119,16 @@ impl<'ast> Visitor<'ast> for OptionalLower<'_> {
         // to it. close parens are preserved; whitespace around the `?`s is
         // dropped. `X?` → `X | None`; `X??` → `Optional[X | None]`; etc.
         let node = unary.range;
-        let tail = &self.source[usize::from(inner.range().end())..usize::from(node.end())];
-        let close_parens: String = tail.chars().filter(|c| *c == ')').collect();
-        // a bare in-scope type variable gets one extra wrapper layer: `T?` is
+        let close_parens = ")".repeat(
+            SimpleTokenizer::new(self.source, TextRange::new(inner.range().end(), node.end()))
+                .skip_trivia()
+                .take_while(|token| token.kind() == SimpleTokenKind::RParen)
+                .count(),
+        );
+        // a bare type variable gets one extra wrapper layer: `T?` is
         // `Optional[T | None]`, matching ty's wrapped typing of a generic `?`
         let generic_operand =
-            matches!(inner, Expr::Name(n) if self.in_scope_typevar(n.id.as_str()));
+            matches!(inner, Expr::Name(n) if self.types.type_parameter_list(n).is_some());
         let wrap_layers = (depth - 1) as usize + usize::from(generic_operand);
         if wrap_layers >= 1 {
             self.needs_runtime = true;
@@ -208,7 +193,7 @@ impl TypeAwarePass for OptionalTypePass<'_> {
     }
 
     fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
-        let mut lower = OptionalLower::new(self.source, self.written, self.min_version);
+        let mut lower = OptionalLower::new(self.source, self.written, types, self.min_version);
         if !lower.native_union {
             lower.classinfo = super::runtime_union::classinfo_optionals(stmts, types);
         }
@@ -481,5 +466,30 @@ class Optional:
     #[test]
     fn plain_union_passthrough_in_python() {
         unchanged("x: int | None\n");
+    }
+
+    /// a parenthesis in a comment closes nothing, whichever line ending ends the comment
+    #[test]
+    fn a_comment_inside_the_operand_s_parentheses() {
+        for newline in ["\n", "\r\n", "\r"] {
+            let out = transpile(
+                &format!("x: (int  # :){newline})?{newline}"),
+                &Config::test_default(),
+            );
+            let out = out.unwrap_or_else(|error| panic!("{newline:?}: {error}"));
+            assert!(out.contains("x: (int) | None"), "{newline:?}: {out}");
+        }
+    }
+
+    /// a class bound nearer than a type parameter spelled like it is no type parameter
+    #[test]
+    fn a_class_shadowing_a_type_parameter_is_not_wrapped() {
+        let out = transpile(
+            "class A[T]:\n    def f(self, a: T?):\n        class T: ...\n        b: T? = None\n",
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(out.contains("a: Optional[_T | None]"), "{out}");
+        assert!(out.contains("b: T | None = None"), "{out}");
     }
 }

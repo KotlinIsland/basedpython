@@ -55,7 +55,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::quotes::WrittenQuotes;
-use super::type_expr_walker::{Recurse, TypeExprVisitor, TypePos, walk_one_type_expr_with};
+use super::type_expr_walker::{Recurse, TypeExprVisitor, TypePos, walk_one_type_expr};
 use crate::type_info::TypeInfo;
 
 pub(crate) struct AutoQuote<'src> {
@@ -265,7 +265,7 @@ impl DeferredReads<'_> {
             edits: &mut self.edits,
             skip_root,
         };
-        walk_one_type_expr_with(expr, Some(self.types), &mut quoter);
+        walk_one_type_expr(expr, Some(self.types), &mut quoter);
     }
 }
 
@@ -1219,5 +1219,28 @@ mod tests {
             ..Config::test_default()
         };
         assert_eq!(transpile(source, &config).unwrap(), source);
+    }
+
+    /// python compiles the string by itself, outside whatever brackets let the source break it
+    #[test]
+    fn a_forward_reference_broken_over_lines_is_written_on_one() {
+        let out = transpile(
+            indoc! {"
+                def f(a: list[Later  # why
+                    ]
+                    | None, b: (Later
+                    | int)): ...
+                class Later: ...
+            "},
+            &Config {
+                min_version: PythonVersion::PY313,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains("a: \"list[Later] | None\"") && out.contains("\"Later | int\""),
+            "{out}"
+        );
     }
 }

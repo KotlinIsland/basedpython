@@ -49,9 +49,15 @@ impl AstPass for MatchTypePass<'_> {
     }
 
     /// a match type polyfilled as a `TypeAliasType` names its type parameters as the
-    /// parameter objects themselves, a pack's without the `*` or `Unpack` around it
+    /// parameter objects themselves, a pack's without the `*` or `Unpack` around it, and
+    /// writes neither its subject nor its cases
     fn subsumes(&self) -> &'static [super::ast_driver::Lowering] {
-        &[super::ast_driver::Lowering::Unpack]
+        &[
+            super::ast_driver::Lowering::Unpack,
+            super::ast_driver::Lowering::StarredIndex,
+            super::ast_driver::Lowering::TypeParameterName,
+            super::ast_driver::Lowering::VisibilityRename,
+        ]
     }
 
     fn run(&self, module: &mut ModModule, ctx: &mut PassContext) {
@@ -317,6 +323,23 @@ mod tests {
         "});
         assert!(
             output.contains("_Shape = TypeAliasType(\"_Shape\", object"),
+            "{output}"
+        );
+    }
+
+    /// a match type is the `object` python has of it, whatever its subject and cases name
+    #[test]
+    fn a_match_type_writes_none_of_its_cases() {
+        let output = lower_polyfilled(indoc! {"
+            private class Hidden: ...
+            type Shape[T] = match T:
+                case Hidden:
+                    Hidden
+                case int:
+                    T
+        "});
+        assert!(
+            output.contains("Shape = TypeAliasType(\"Shape\", object"),
             "{output}"
         );
     }

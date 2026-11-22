@@ -353,11 +353,10 @@ mod tests {
         );
     }
 
-    /// python carries out a star by iterating what it unpacks, and the
-    /// `typing_extensions.TypeAliasType` a type alias is below 3.12 cannot be
-    /// iterated, so a starred alias is spelled `Unpack[...]` on 3.11
+    /// python carries out a star by iterating what it unpacks, and a type alias cannot be
+    /// iterated until 3.14, so a starred alias is spelled `Unpack[...]` until then
     #[test]
-    fn unpacked_type_alias_before_312() {
+    fn unpacked_type_alias_before_314() {
         check_at(
             PythonVersion::PY311,
             indoc! {"
@@ -372,7 +371,19 @@ mod tests {
             "},
         );
         check_at(
-            PythonVersion::PY312,
+            PythonVersion::PY313,
+            indoc! {"
+                type Pair = (int, str)
+                a: (bool, *Pair)
+            "},
+            indoc! {"
+                from typing import Unpack
+                type Pair = tuple[int, str]
+                a: tuple[bool, Unpack[Pair]]
+            "},
+        );
+        check_at(
+            PythonVersion::PY314,
             indoc! {"
                 type Pair = (int, str)
                 a: (bool, *Pair)

@@ -148,7 +148,7 @@ pub(crate) fn shape(namer: &mut Namer, dict: &ruff_python_ast::ExprDict) -> Opti
             if extra_items.is_some() {
                 return None;
             }
-            extra_items = Some(field_type(namer, &inner.value));
+            extra_items = Some(namer.lower(&inner.value));
             continue;
         };
         let Expr::StringLiteral(s) = key_expr else {
@@ -171,7 +171,7 @@ pub(crate) fn shape(namer: &mut Namer, dict: &ruff_python_ast::ExprDict) -> Opti
                 .push(format!("duplicate typed-dict literal field `{name}`"));
             return None;
         }
-        let type_source = field_type(namer, &item.value);
+        let type_source = namer.lower(&item.value);
         fields.push((name, type_source));
     }
     fields.sort_by(|a, b| a.0.cmp(&b.0));
@@ -179,13 +179,6 @@ pub(crate) fn shape(namer: &mut Namer, dict: &ruff_python_ast::ExprDict) -> Opti
         fields,
         extra_items,
     })
-}
-
-/// A field's type as python source, reading the type parameters of the generics around it by
-/// the names they have where the class is declared.
-fn field_type(namer: &mut Namer, expr: &Expr) -> String {
-    let rendered = namer.lower(expr);
-    namer.read_type_parameters(expr.range(), &rendered)
 }
 
 impl AstPass for TypedDictLiteralPass {
@@ -213,6 +206,8 @@ pub(crate) struct TypedDictLiteralPass;
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use crate::python_passthrough::unchanged;
     use crate::{Config, transpile};
     use indoc::indoc;
@@ -730,6 +725,88 @@ mod tests {
             "c: \"float\"",
             "k: \"Callable[[int], str]\"",
             "t: \"TypeOf[y]\"",
+        ] {
+            assert!(out.contains(field), "`{field}` is missing from:\n{out}");
+        }
+    }
+
+    /// a field's type is written into a string, which python compiles by itself, outside whatever
+    /// brackets let the source break it over lines
+    #[test]
+    fn a_field_broken_over_lines_is_written_on_one() {
+        let out = transpile(
+            indoc! {"
+                type A = {
+                    \"id\": str
+                        | int,  # why
+                    \"of\": (list[
+                        int,  # how
+                    ]
+                    | None)?,
+                    \"text\": \"a\\
+                b\"
+                        | int,
+                }
+            "},
+            &Config::test_default(),
+        )
+        .unwrap();
+        for field in [
+            "    id: \"str | int\"\n",
+            "    of: \"list[int,] | None | None\"\n",
+            "    text: \"Literal[\\\"ab\\\"] | int\"\n",
+        ] {
+            assert!(out.contains(field), "`{field}` is missing from:\n{out}");
+        }
+    }
+
+    /// two spellings of one type are one shape, which one class declares
+    #[test]
+    fn two_spellings_of_one_type_are_one_class() {
+        let spellings = [
+            "(int | str) | None",
+            "int | str | None",
+            "int | (str | None)",
+            "int\n    | str\n    | None",
+            "((int) | (str | (None)))",
+            "int or str or None",
+        ];
+        let mut source = String::new();
+        for (index, ty) in spellings.iter().enumerate() {
+            let _ = writeln!(
+                source,
+                "type A{index} = {{\"a\": {ty}, \"b\": dict[str, {ty}]}}"
+            );
+        }
+        let out = transpile(&source, &Config::test_default()).unwrap();
+        assert_eq!(out.matches("(_TypedDict, closed=True)").count(), 1, "{out}");
+    }
+
+    /// the class is declared at module scope, so a field naming what a class body binds reads it
+    /// through the class
+    #[test]
+    fn a_class_level_name_is_read_through_its_class() {
+        let out = transpile(
+            indoc! {"
+                class A:
+                    class B:
+                        class C: ...
+                        def f(self, x: {\"c\": C}, y: (c: C, d: int), z: (c: C) -> int): ...
+                    private class D: ...
+                    def f(self, x: {\"b\": (B, D)}): ...
+                def f():
+                    class A: ...
+                    def g(x: {\"a\": A}): ...
+            "},
+            &Config::test_default(),
+        )
+        .unwrap();
+        for field in [
+            "    c: \"A.B.C\"\n",
+            "    c: \"A.B.C\"\n    d: int\n",
+            "def __call__(self, c: \"A.B.C\") -> ",
+            "    b: \"tuple[A.B, A._A__D]\"\n",
+            "    a: \"A\"\n",
         ] {
             assert!(out.contains(field), "`{field}` is missing from:\n{out}");
         }

@@ -25,8 +25,8 @@ use std::hash::Hash;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{
     ReturnGuardForm, UseSiteVariance, any_over_expr, callable_parameter_label,
-    is_classvar_marker_id, is_final_marker_id, is_let_marker_id, predicate_guard,
-    type_modifier_marker, use_site_variance_marker,
+    is_classvar_marker_id, is_final_marker_id, is_let_marker_id, is_top_star_marker,
+    predicate_guard, type_modifier_marker, use_site_variance_marker,
 };
 use ruff_python_ast::{
     Expr, ExprCallableType, ExprSubscript, ExprTuple, Operator, PythonVersion, Stmt, UnaryOp,
@@ -37,7 +37,7 @@ use ty_python_semantic::RuntimeSpelling;
 use super::annotation::{callable_tuple_parameters, is_tuple_type, is_unpacked_variadic};
 use super::ast_driver::{Lowering, PassContext, TypeAwarePass};
 use super::intersection::{collect_intersect, collect_union, is_intersection_node};
-use super::just_float::rewrite_type_expr_with_imports;
+use super::just_float::leaf_rewrites;
 use super::kw_subscript;
 use super::quotes::WrittenQuotes;
 use super::repeated_underscore::{WrittenNames, lowered_callable_parameters};
@@ -45,6 +45,7 @@ use super::type_expr_walker::{
     Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type, narrowing_predicate,
     walk_value,
 };
+use super::unpack::ITERABLE_TYPE_ALIASES;
 use crate::config::{Config, FloatLiteralLowering};
 use crate::type_info::{TypeInfo, UnpackedKwargsLowering};
 
@@ -68,6 +69,9 @@ pub(crate) const TYPE_EXPRESSION: &[Lowering] = &[
     Lowering::KwSubscript,
     Lowering::TypeIs,
     Lowering::TupleLiteralType,
+    Lowering::TypeParameterName,
+    Lowering::VisibilityRename,
+    Lowering::Unpack,
 ];
 
 #[expect(
@@ -98,6 +102,13 @@ pub(crate) struct CallableSyntax<'src> {
     /// spelling matters, annotations are always deferred, so a union the author
     /// wrote with the operator can stay as written there
     evaluated: bool,
+    /// whether every union is written as one flat run of arms, whatever the source groups, as
+    /// they are in the body of a class the type's shape names, so two spellings of one union
+    /// name one class
+    flat_unions: bool,
+    /// whether what is written moves to module scope, which reads a type parameter by a name of
+    /// its own
+    hoists: bool,
     edits: Vec<Fix>,
     needs_import: bool,
     needs_union_import: bool,
@@ -174,6 +185,8 @@ impl<'src> CallableSyntax<'src> {
             float_literals: config.float_literals,
             union_operator_runs: config.is_stub || config.min_version >= PythonVersion::PY310,
             evaluated: false,
+            flat_unions: false,
+            hoists: false,
             edits: Vec::new(),
             needs_import: false,
             needs_union_import: false,
@@ -249,6 +262,13 @@ impl<'src> CallableSyntax<'src> {
 
     pub(crate) fn with_claimed_ranges(mut self, claimed: &'src [TextRange]) -> Self {
         self.claimed_ranges = claimed;
+        self
+    }
+
+    /// write types as the body of a class hoisted to module scope holds them
+    pub(crate) fn hoisting(mut self) -> Self {
+        self.flat_unions = true;
+        self.hoists = true;
         self
     }
 
@@ -342,6 +362,20 @@ impl<'src> CallableSyntax<'src> {
         &self.source[usize::from(range.start())..usize::from(range.end())]
     }
 
+    /// what each name inside `range` that a lowering of the name renames is written as here
+    fn renamed_within(&self, range: TextRange) -> &'src [(TextRange, String)] {
+        if self.hoists {
+            self.written.hoisted_within(range)
+        } else {
+            self.written.renamed_within(range)
+        }
+    }
+
+    /// the source of `range`, with every name a lowering of the name renames written so
+    fn renamed_source(&self, range: TextRange) -> String {
+        sweep_substitutions(self.source, range, self.renamed_within(range))
+    }
+
     /// Lower a type-expression leaf that `rewrite` itself does not transform
     /// (a bare `float` / `complex`, a literal, `dynamic`, `float.inf`) through
     /// the shared per-leaf composer, recording any import it needs. Our wide
@@ -370,36 +404,44 @@ impl<'src> CallableSyntax<'src> {
                 return written;
             }
         }
-        // a leaf that *contains* an already-lowered subtree is rendered by
-        // sweeping the substitutions over its source instead: the per-leaf
-        // composers below would re-render the subtree from source and leak the
-        // surface syntax the other transform owns. this catches any container
-        // `rewrite` does not descend into
-        let holds = |edits: &[(TextRange, String)]| {
-            edits
-                .iter()
-                .any(|(range, _)| expr.range().contains_range(*range) && *range != expr.range())
-        };
-        if holds(&self.substitutions) || is_value(expr) && holds(&self.copied) {
-            return self.sweep_substitutions(expr.range());
-        }
-        if let Some(types) = self.types
-            && let Some((text, imports)) = rewrite_type_expr_with_imports(
-                self.source,
-                self.written,
-                types,
-                expr,
-                self.float_literals,
-            )
-        {
+        // what stands in the leaf's place — a fold, a class a synthesized type is named as — is
+        // written beside the per-leaf lowerings of the rest of it
+        let mut lowered = Vec::new();
+        if let Some(types) = self.types {
+            let (edits, imports) =
+                leaf_rewrites(self.source, self.written, types, expr, self.float_literals);
             self.extra_imports.extend(imports);
-            return text;
+            lowered.extend(edits.into_iter().filter(|(edit, _)| {
+                !self
+                    .substitutions
+                    .iter()
+                    .any(|(range, _)| range.contains_range(*edit))
+            }));
         }
-        self.src(expr.range()).to_owned()
+        let holds_substitution = self
+            .substitutions
+            .iter()
+            .any(|(range, _)| expr.range().contains_range(*range) && *range != expr.range());
+        if holds_substitution || is_value(expr) {
+            return self.sweep(expr.range(), &lowered);
+        }
+        self.add_renames(expr.range(), &mut lowered);
+        sweep_substitutions(self.source, expr.range(), &lowered)
     }
 
-    /// Render `range`'s source with every substitution inside it applied, and the edits of other
-    /// passes to what it copies.
+    /// add to `edits` the renames of the names inside `range` that none of them replaces
+    fn add_renames(&self, range: TextRange, edits: &mut Vec<(TextRange, String)>) {
+        let renames: Vec<(TextRange, String)> = self
+            .renamed_within(range)
+            .iter()
+            .filter(|(name, _)| !edits.iter().any(|(edit, _)| edit.contains_range(*name)))
+            .cloned()
+            .collect();
+        edits.extend(renames);
+    }
+
+    /// `range`'s source with every substitution inside it applied, and the edits of other passes
+    /// to what it copies
     fn sweep_substitutions(&self, range: TextRange) -> String {
         self.sweep(range, &[])
     }
@@ -408,6 +450,7 @@ impl<'src> CallableSyntax<'src> {
     fn sweep(&self, range: TextRange, lowered: &[(TextRange, String)]) -> String {
         let mut edits: Vec<(TextRange, String)> =
             lowered.iter().chain(&self.substitutions).cloned().collect();
+        self.add_renames(range, &mut edits);
         for (copied, text) in &self.copied {
             // an insertion ahead of a substitution is made beside it
             let replaced = lowered
@@ -512,48 +555,11 @@ impl<'src> CallableSyntax<'src> {
     }
 
     /// `(prefix, paramspec_name)` if the last arrow parameter is a bare `**P` naming an
-    /// actual parameter pack, and the prefix is plain positional types with no `/` / `*`
-    /// markers — the `ParamSpec` (empty prefix) or `Concatenate` form. A `**X` naming
-    /// anything else unpacks into an explicit parameter list instead, so it is left to the
-    /// `Protocol.__call__` synthesis
+    /// actual parameter pack — the `ParamSpec` (empty prefix) or `Concatenate` form. A `**X`
+    /// naming anything else unpacks into an explicit parameter list instead, so it is left to
+    /// the `Protocol.__call__` synthesis
     fn paramspec_tail<'ct>(&self, ct: &'ct ExprCallableType) -> Option<(&'ct [Expr], &'ct Expr)> {
-        if ct.parameter_slash().is_some() || ct.parameter_star().is_some() {
-            return None;
-        }
-        let (last, prefix) = ct.args.split_last()?;
-        let Expr::Starred(outer) = last else {
-            return None;
-        };
-        let Expr::Starred(inner) = outer.value.as_ref() else {
-            return None;
-        };
-        if !matches!(inner.value.as_ref(), Expr::Name(_)) {
-            return None;
-        }
-        if self.unpacked_kwargs(&inner.value) != Some(UnpackedKwargsLowering::ParameterPack) {
-            return None;
-        }
-        // a `Concatenate` prefix is plain positional types (no named/variadic params)
-        if prefix
-            .iter()
-            .any(|a| matches!(a, Expr::Named(_) | Expr::Starred(_)))
-        {
-            return None;
-        }
-        Some((prefix, inner.value.as_ref()))
-    }
-
-    /// True iff the callable signature can't be expressed by `Callable[[T,
-    /// ...], R]` and needs a `Protocol.__call__` synthesis: any named
-    /// parameter, marker, variadic, or kwargs catch-all
-    #[expect(clippy::unused_self, reason = "kept as method for grouping")]
-    fn is_non_denotable(&self, ct: &ExprCallableType) -> bool {
-        if ct.parameter_slash().is_some() || ct.parameter_star().is_some() {
-            return true;
-        }
-        ct.args
-            .iter()
-            .any(|a| matches!(a, Expr::Named(_) | Expr::Starred(_)))
+        paramspec_tail(ct, self.types)
     }
 
     /// Render a callable's parameter list as a `def` parameter string, after a
@@ -714,21 +720,25 @@ impl<'src> CallableSyntax<'src> {
         parts.join(", ")
     }
 
-    /// How an unpacked element of a tuple type is spelled for the target. The
+    /// whether the star unpacking `operand` is written as a star, see [`Self::unpack`]
+    fn keeps_star(&self, operand: Option<&Expr>) -> bool {
+        self.min_version >= PythonVersion::PY311
+            && (self.min_version >= ITERABLE_TYPE_ALIASES
+                || !operand.is_some_and(|operand| {
+                    self.types.is_some_and(|types| types.is_type_alias(operand))
+                }))
+    }
+
+    /// how an unpacked element of a tuple type is spelled for the target. the
     /// star form is PEP 646, python 3.11; below that it is a *syntax* error
     /// rather than something the `__future__` import could defer, so a tuple
-    /// type has to say `Unpack[...]` instead.
+    /// type has to say `Unpack[...]` instead
     ///
     /// `operand` is the type the element unpacks, where the source names one.
-    /// python carries out a star by iterating its operand, which the
-    /// `typing_extensions.TypeAliasType` a type alias is below 3.12 cannot do,
-    /// so a starred alias says `Unpack[...]` until 3.12.
+    /// python carries out a star by iterating its operand, which a type alias
+    /// cannot be until 3.14, so a starred alias says `Unpack[...]` until then
     fn unpack(&mut self, inner: &str, operand: Option<&Expr>) -> String {
-        let iterable = self.min_version >= PythonVersion::PY312
-            || !operand.is_some_and(|operand| {
-                self.types.is_some_and(|types| types.is_type_alias(operand))
-            });
-        if self.min_version >= PythonVersion::PY311 && iterable {
+        if self.keeps_star(operand) {
             format!("*{inner}")
         } else {
             self.needs_unpack_import = true;
@@ -736,8 +746,8 @@ impl<'src> CallableSyntax<'src> {
         }
     }
 
-    /// The type a tuple type (`(int, str)`) is: `tuple[int, str]`, and
-    /// `tuple[()]`, the only python form for the empty tuple type, for `()`.
+    /// the type a tuple type (`(int, str)`) is: `tuple[int, str]`, and
+    /// `tuple[()]`, the only python form for the empty tuple type, for `()`
     ///
     /// an element may also be written as a parameter is. `*: T` and a bare
     /// unpack `*A` share one AST shape, so which one a `Starred` element is
@@ -797,8 +807,8 @@ impl<'src> CallableSyntax<'src> {
         }
     }
 
-    /// The arguments of a subscript as written, each lowered where it needs to be, or `None`
-    /// where none does.
+    /// the arguments of a subscript as written, each lowered where it needs to be, or `None`
+    /// where none does
     fn type_arguments(&mut self, subscript: &ExprSubscript) -> Option<String> {
         let arguments = match subscript.slice.as_ref() {
             Expr::Tuple(arguments) if !arguments.parenthesized => arguments.elts.as_slice(),
@@ -827,11 +837,20 @@ impl<'src> CallableSyntax<'src> {
             .enumerate()
             .map(|(index, (lowered, argument))| match lowered {
                 Some(text) => text,
-                None if is_metadata(subscript, index) => self.src(argument.range()).to_owned(),
+                None if self.is_metadata(subscript, index) => self.renamed_source(argument.range()),
                 None => self.lower_leaf(argument),
             })
             .collect();
         Some(written.join(", "))
+    }
+
+    /// whether the argument at `index` of `subscript` is metadata of an `Annotated`, which is a
+    /// value
+    fn is_metadata(&self, subscript: &ExprSubscript, index: usize) -> bool {
+        index > 0
+            && self
+                .types
+                .is_some_and(|types| types.is_annotated_form(&subscript.value))
     }
 
     /// the argument at `index` of `subscript`, where it needs to be lowered
@@ -842,11 +861,10 @@ impl<'src> CallableSyntax<'src> {
         argument: &Expr,
     ) -> Option<String> {
         // `Annotated[T, meta…]` — only the first argument is a type. the rest is arbitrary
-        // metadata and stays as it is (lowering a string there would wrap it in `Literal[…]`),
-        // apart from what the value lowerings handed in as substitutions wrote
-        if is_metadata(subscript, index) {
-            let metadata = self.sweep_substitutions(argument.range());
-            return (metadata != self.src(argument.range())).then_some(metadata);
+        // metadata, and only the types written in it are lowered
+        if self.is_metadata(subscript, index) {
+            let metadata = self.value(argument);
+            return (metadata != self.renamed_source(argument.range())).then_some(metadata);
         }
         // `A[(int, str)]` where `class A[P: Parameters]` is given the parameter list
         // `[int, str]`, rather than a tuple type
@@ -936,8 +954,11 @@ impl<'src> CallableSyntax<'src> {
                     ))
                 }
             }
-            Expr::CallableType(ct) if self.is_non_denotable(ct) => {
+            Expr::CallableType(ct) if is_hoisted(ct, self.types) => {
                 self.needs_protocol_import = true;
+                // the class lands at module scope
+                let (flat_unions, hoists) = (self.flat_unions, self.hoists);
+                (self.flat_unions, self.hoists) = (true, true);
                 let implicit_receiver = ct.receiver.as_ref().map(|receiver| {
                     let rendered = self.rewrite_or_leaf(receiver);
                     format!(
@@ -948,6 +969,7 @@ impl<'src> CallableSyntax<'src> {
                 });
                 let params = self.render_protocol_params(ct, false, "self", implicit_receiver);
                 let returns = self.quotes.quote(&self.render_return(ct));
+                (self.flat_unions, self.hoists) = (flat_unions, hoists);
                 let shape = ProtocolShape { params, returns };
                 Some(self.class_name_for(shape))
             }
@@ -1006,11 +1028,10 @@ impl<'src> CallableSyntax<'src> {
             }
 
             // a union written with the operator is kept as written, unless the runtime
-            // evaluates it on a target without the operator
+            // evaluates it on a target without the operator, or its arms are to be written flat
             Expr::BinOp(b)
                 if b.op == Operator::BitOr
-                    && self.evaluated
-                    && !self.union_operator_runs
+                    && (self.flat_unions || self.evaluated && !self.union_operator_runs)
                     && !super::literal_types::is_one_literal_type(expr, self.float_literals) =>
             {
                 let mut parts: Vec<Expr> = Vec::new();
@@ -1084,16 +1105,15 @@ impl<'src> CallableSyntax<'src> {
             // collapses into one `Annotated`, whose metadata reads in the order
             // the decorators apply — bottom-up, as on a decorated `def`, so
             // `@a @b int` is `Annotated[int, b, a]`. Each decorator is a value
-            // expression and is copied from the source rather than lowered as a
-            // type
+            // expression, and only the types written in it are lowered
             Expr::Subscript(s) if s.is_type_decoration => {
                 self.needs_annotated_import = true;
-                let mut metadata = vec![self.sweep_substitutions(s.value.range())];
+                let mut metadata = vec![self.value(&s.value)];
                 let mut inner: &Expr = s.slice.as_ref();
                 while let Expr::Subscript(nested) = inner
                     && nested.is_type_decoration
                 {
-                    metadata.push(self.sweep_substitutions(nested.value.range()));
+                    metadata.push(self.value(&nested.value));
                     inner = nested.slice.as_ref();
                 }
                 metadata.reverse();
@@ -1240,11 +1260,18 @@ impl<'src> CallableSyntax<'src> {
             // substitution
             Expr::Tuple(t) if is_tuple_type(t) => Some(self.tuple_type(t)),
 
-            // an unpacked argument of a generic, `Pack[int, *(str, bool)]`
-            Expr::Starred(starred) => {
-                let inner = self.rewrite(&starred.value)?;
+            // an unpacked argument of a generic, `Pack[int, *(str, bool)]`. the `*` of `list[*]`
+            // unpacks nothing
+            Expr::Starred(starred) if !is_top_star_marker(expr) => {
+                let inner = self.rewrite(&starred.value);
+                if inner.is_none() && self.keeps_star(Some(&starred.value)) {
+                    return None;
+                }
+                let inner = inner.unwrap_or_else(|| self.lower_leaf(&starred.value));
                 Some(self.unpack(&inner, Some(&starred.value)))
             }
+
+            Expr::Starred(_) => None,
 
             // a type that holds no other: a name, a literal, or a template, a named tuple, an
             // inline protocol or a dict literal type, which a substitution stands for. what else
@@ -1321,20 +1348,6 @@ fn is_doubly_starred(target: &Expr) -> bool {
     matches!(target, Expr::Starred(starred) if starred.value.is_starred_expr())
 }
 
-/// whether the argument at `index` of `subscript` is metadata of an `Annotated`, which is a value
-fn is_metadata(subscript: &ExprSubscript, index: usize) -> bool {
-    index > 0 && is_named(&subscript.value, "Annotated")
-}
-
-/// whether `expr` is a `Name` / `Attribute` referring to the given identifier
-fn is_named(expr: &Expr, ident: &str) -> bool {
-    match expr {
-        Expr::Name(n) => n.id.as_str() == ident,
-        Expr::Attribute(a) => a.attr.id.as_str() == ident,
-        _ => false,
-    }
-}
-
 /// Fully lower a single type expression to text — the complete lowering
 /// (`&` / `and` / `or` / `not`, callable arrows, typeof, subscripts, and the
 /// per-leaf rewrites). For a caller that re-emits a lowered type into
@@ -1377,6 +1390,26 @@ pub(crate) fn lower_type_expr_full(
     }
     let lowered = inner.lower_type_expr(expr);
     (lowered != inner.src(expr.range())).then_some(lowered)
+}
+
+/// `(prefix, paramspec_name)` if the last arrow parameter of `ct` is a bare `**P` naming an
+/// actual parameter pack — the `ParamSpec` (empty prefix) or `Concatenate` form. A `**X` naming
+/// anything else unpacks into an explicit parameter list instead, so it is left to the
+/// `Protocol.__call__` synthesis
+fn paramspec_tail<'ct>(
+    ct: &'ct ExprCallableType,
+    types: Option<&dyn TypeInfo>,
+) -> Option<(&'ct [Expr], &'ct Expr)> {
+    ct.parameter_pack_tail().filter(|(_, pack)| {
+        types.and_then(|types| types.unpacked_kwargs(pack))
+            == Some(UnpackedKwargsLowering::ParameterPack)
+    })
+}
+
+/// whether `ct` is written as a protocol class of its own, which is hoisted to module scope with
+/// its annotations written as strings
+pub(crate) fn is_hoisted(ct: &ExprCallableType, types: Option<&dyn TypeInfo>) -> bool {
+    ct.needs_a_protocol() && paramspec_tail(ct, types).is_none()
 }
 
 /// `range`'s source with every one of `substitutions` inside it applied
@@ -1582,45 +1615,6 @@ impl<'src> CallableSyntaxPass<'src> {
     }
 }
 
-/// Walks value positions and lowers any `(...) -> ...` callable type found
-/// there (e.g. `print(() -> int)`). The type-position walker only visits
-/// annotation contexts; a `CallableType` node is always invalid python wherever
-/// it appears, so it must be lowered everywhere. Fires *only* on `CallableType`
-/// — never on value-position `&` or tuples, which have real runtime meaning.
-struct ValueCallableWalker<'a, 'src> {
-    inner: &'a mut CallableSyntax<'src>,
-}
-
-impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for ValueCallableWalker<'_, '_> {
-    /// every annotation is a type position the type-position walk has lowered, as
-    /// the annotation it is. lowered again here as a value, a union in it would be
-    /// spelled for a runtime that never evaluates it
-    fn visit_annotation(&mut self, _expr: &'ast Expr) {}
-
-    fn visit_expr(&mut self, expr: &'ast Expr) {
-        // an inline protocol is lowered whole by `protocol_type`, which renders
-        // its members through its own lowerer — rewriting a method member's
-        // arrow here would only leave an orphan `Callable` import and class
-        if matches!(expr, Expr::ProtocolType(_)) {
-            return;
-        }
-        // a template literal type is written as none of the types in its holes
-        if expr.is_f_string_expr() && self.inner.substitution_for(expr.range()).is_some() {
-            return;
-        }
-        if matches!(expr, Expr::CallableType(_)) {
-            if let Some(repl) = self.inner.rewrite(expr) {
-                self.inner
-                    .edits
-                    .push(Fix::safe_edit(Edit::range_replacement(repl, expr.range())));
-            }
-            // `rewrite` already lowered any nested callables/types; don't recurse
-            return;
-        }
-        ruff_python_ast::visitor::walk_expr(self, expr);
-    }
-}
-
 impl TypeAwarePass for CallableSyntaxPass<'_> {
     fn lowering(&self) -> Option<Lowering> {
         Some(Lowering::Callable)
@@ -1647,6 +1641,9 @@ impl TypeAwarePass for CallableSyntaxPass<'_> {
             Lowering::TemplateType,
             Lowering::ClassSubscript,
             Lowering::RuntimeVariance,
+            Lowering::Unpack,
+            Lowering::TypeParameterName,
+            Lowering::VisibilityRename,
             Lowering::KwSubscript,
             Lowering::TypeIs,
             Lowering::TupleLiteralType,
@@ -1673,16 +1670,6 @@ impl TypeAwarePass for CallableSyntaxPass<'_> {
             &ctx.claimed_type_op_ranges,
             &mut inner,
         );
-        // also lower callable types appearing in value positions; duplicate
-        // edits over type-position callables dedup in the splice
-        {
-            // a callable type standing as a value is evaluated there
-            inner.set_root(RootKind::Application);
-            let mut walker = ValueCallableWalker { inner: &mut inner };
-            for stmt in stmts {
-                ruff_python_ast::visitor::Visitor::visit_stmt(&mut walker, stmt);
-            }
-        }
         // includes the imports for per-leaf rewrites folded into our wide
         // replacements (e.g. a `float` arm lowered to `JustFloat` inside a
         // callable type) — the dedicated leaf passes' own import requests are
@@ -2115,7 +2102,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.contains("def __call__(self, *args: \"*Args\") -> \"object\": ..."),
+            out.contains("def __call__(self, *args: \"*_Args\") -> \"object\": ..."),
             "got: {out}"
         );
     }
@@ -2128,7 +2115,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.contains("def __call__(self, _0: \"int\", *args: \"*Args\") -> \"object\": ..."),
+            out.contains("def __call__(self, _0: \"int\", *args: \"*_Args\") -> \"object\": ..."),
             "got: {out}"
         );
     }
@@ -2329,5 +2316,254 @@ mod tests {
             out.contains("from ty_extensions import JustFloat"),
             "JustFloat import must be present, got: {out}"
         );
+    }
+
+    /// the metadata of an `Annotated`, whatever it is reached as, and of a decorated type is
+    /// values, whose types alone are lowered
+    #[test]
+    fn metadata_is_lowered_as_a_value() {
+        let out = check_str(indoc! {"
+            from typing import Annotated, Annotated as Renamed
+            def meta(x: object): ...
+            class Own[A, B, C]: ...
+            def f(
+                a: Annotated[int, list[(int, 1)], \"a\", (1, 2)],
+                b: (Renamed[int, list[(int, 1)], \"a\", (1, 2)], str),
+                c: (@meta(list[(int, 1)]) int, str),
+                d: Own[int, (int, 1), \"a\"],
+                e: Renamed[int, (int) -> 1],
+            ): ...
+        "});
+        let metadata = "list[tuple[int, Literal[1]]], \"a\", (1, 2)]";
+        for written in [
+            format!("a: Annotated[int, {metadata}"),
+            format!("b: tuple[Renamed[int, {metadata}, str]"),
+            "c: tuple[Annotated[int, meta(list[tuple[int, Literal[1]]])], str]".to_owned(),
+            "d: Own[int, tuple[int, Literal[1]], Literal[\"a\"]]".to_owned(),
+            "e: Renamed[int, Callable[[int], Literal[1]]]".to_owned(),
+        ] {
+            assert!(
+                out.contains(&written),
+                "`{written}` is missing from:\n{out}"
+            );
+        }
+    }
+
+    /// a fold beside another lowered type, in a type printed whole
+    #[test]
+    fn a_fold_is_written_beside_what_the_other_leaves_lower_to() {
+        let out = check_str(
+            "class KW[T = int, R = str]: ...\n\
+             def f(a: (dict[1 + 1, dynamic]) -> dict[1 + 1, \"q\"], b: (dict[1 + 1, 1.5], KW[R=dict[\"a\", 1 + 1]])): ...\n",
+        );
+        for written in [
+            "a: Callable[[dict[Literal[2], Any]], dict[Literal[2], Literal[\"q\"]]]",
+            "b: tuple[dict[Literal[2], float], KW[int, dict[Literal[\"a\"], Literal[2]]]]",
+        ] {
+            assert!(out.contains(written), "`{written}` is missing from:\n{out}");
+        }
+    }
+
+    /// a type written in a value is lowered wherever the value stands, a decorator's among them
+    #[test]
+    fn a_type_in_a_decorator_or_a_callable_value_is_lowered() {
+        let out = check_str(indoc! {"
+            def deco(x: object): ...
+            @deco(list[(int, 1)])
+            def f(): ...
+            @deco((int, list[(int, 1)]) -> int)
+            class A: ...
+        "});
+        for written in [
+            "@deco(list[tuple[int, Literal[1]]])",
+            "@deco(Callable[[int, list[tuple[int, Literal[1]]]], int])",
+        ] {
+            assert!(out.contains(written), "`{written}` is missing from:\n{out}");
+        }
+    }
+
+    /// in a callable type written as a value, where the checker infers nothing, `Annotated`,
+    /// `Literal` and a parameter pack are told by what their names hold where they are read
+    #[test]
+    fn a_callable_value_reads_its_typing_names_by_their_bindings() {
+        let out = check_str(indoc! {"
+            from typing import Annotated, Annotated as A, Literal, ParamSpec
+            P = ParamSpec(\"P\")
+            x = (Annotated[int, (1, 2)], A[int, 3]) -> Literal[1]
+            y = (**P) -> int
+        "});
+        for written in [
+            "x = Callable[[Annotated[int, (1, 2)], A[int, 3]], Literal[1]]",
+            "y = Callable[P, int]",
+        ] {
+            assert!(out.contains(written), "`{written}` is missing from:\n{out}");
+        }
+    }
+
+    /// a name bound to the form on one path is the form, where the checker says no subscript of
+    /// what the other paths bind can succeed, and refused where another path binds a class whose
+    /// subscript is written otherwise
+    #[test]
+    fn a_typing_form_on_one_path_is_read_on_every_path() {
+        let out = check_str(indoc! {"
+            try:
+                from typing import Annotated
+            except ImportError:
+                Annotated = None
+            x = (Annotated[int, (1, 2)]) -> int
+        "});
+        assert!(
+            out.contains("x = Callable[[Annotated[int, (1, 2)]], int]"),
+            "{out}"
+        );
+        let refused = transpile(
+            indoc! {"
+                import typing
+                class Other:
+                    def __class_getitem__(cls, item): return item
+                def pick() -> bool: ...
+                A = typing.Annotated if pick() else Other
+                x = (A[int, (1, 2)]) -> int
+            "},
+            &Config::test_default(),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains(
+                "the paths that reach `A` disagree on whether it is a typing form: it is \
+                 `<special-form 'typing.Annotated'>` on one path and `<class 'Other'>`, which is \
+                 not a typing form, on another"
+            ),
+            "{refused}"
+        );
+    }
+
+    /// a dynamic path constrains nothing, so the name reads as the form the other paths bind
+    #[test]
+    fn a_dynamic_path_leaves_the_name_the_form() {
+        let out = check_str(indoc! {"
+            import typing
+            from typing import Any
+            def get() -> Any: ...
+            def pick() -> bool: ...
+            A = typing.Annotated if pick() else get()
+            x = (A[int, (1, 2)]) -> int
+        "});
+        assert!(out.contains("x = Callable[[A[int, (1, 2)]], int]"), "{out}");
+    }
+
+    /// an unannotated parameter holds a type variable bound by its default, and reads as the bound
+    #[test]
+    fn an_unannotated_parameter_reads_as_its_default() {
+        let out = check_str(indoc! {"
+            import typing
+            def f(A=typing.Annotated): return (A[int, (1, 2)]) -> int
+        "});
+        assert!(
+            out.contains("return Callable[[A[int, (1, 2)]], int]"),
+            "{out}"
+        );
+    }
+
+    /// a read inside another subscript is refused as any read is, whatever the subscript
+    /// around it reads as
+    #[test]
+    fn a_read_inside_a_subscript_is_refused() {
+        for read in [
+            "A[int, A[int, (1, 2)]]",
+            "typing.Annotated[int, A[int, (1, 2)]]",
+        ] {
+            let refused = transpile(
+                &format!(
+                    "import typing\n\
+                     class C:\n    def __getitem__(self, k: object) -> object: ...\n\
+                     def pick() -> bool: ...\n\
+                     A = typing.Annotated if pick() else C()\n\
+                     x = ({read}) -> int\n"
+                ),
+                &Config::test_default(),
+            )
+            .unwrap_err();
+            assert!(
+                refused
+                    .contains("the paths that reach `A` disagree on whether it is a typing form"),
+                "{read}: {refused}"
+            );
+        }
+    }
+
+    /// paths that bind `typing.Annotated` and `typing.Literal` disagree on which form the name is
+    #[test]
+    fn paths_that_bind_two_forms_are_refused() {
+        let refused = transpile(
+            indoc! {"
+                import typing
+                def pick() -> bool: ...
+                A = typing.Annotated if pick() else typing.Literal
+                x = (A[int, 1]) -> int
+            "},
+            &Config::test_default(),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains(
+                "the paths that reach `A` disagree on which typing form it is: it is \
+                 `<special-form 'typing.Annotated'>` on one path and \
+                 `<special-form 'typing.Literal'>` on another"
+            ),
+            "{refused}"
+        );
+    }
+
+    /// paths that unpack a name differently are refused, saying what each unpacks where the two
+    /// display alike
+    #[test]
+    fn paths_that_unpack_a_name_differently_are_refused() {
+        let refused = transpile(
+            indoc! {"
+                from typing import TypedDict, Protocol
+                def pick() -> bool: ...
+                if pick():
+                    class K(TypedDict):
+                        a: int
+                else:
+                    class K(Protocol):
+                        b: str
+                def f(c: (**K) -> int): ...
+            "},
+            &Config::test_default(),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains(
+                "the paths that reach `**K` disagree on what it unpacks: it is `K`, a `TypedDict`, \
+                 on one path and `K`, a protocol of the keyword parameters `b: str`, on another"
+            ),
+            "{refused}"
+        );
+    }
+
+    /// the class a callable type python has no spelling for is hoisted to reads a type parameter
+    /// kept as native syntax from module scope
+    #[test]
+    fn a_hoisted_callable_reads_a_native_type_parameter_off_its_generic() {
+        let out = transpile(
+            "class A[T]:\n    def f(self, g: (x: T) -> T): ...\n",
+            &Config {
+                min_version: crate::PythonVersion::PY313,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains(
+                "def __call__(self, x: \"A.__type_params__[0]\") -> \"A.__type_params__[0]\": ..."
+            ),
+            "{out}"
+        );
+    }
+
+    fn check_str(source: &str) -> String {
+        transpile(source, &Config::test_default()).unwrap()
     }
 }

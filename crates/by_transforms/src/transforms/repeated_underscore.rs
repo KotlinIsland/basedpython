@@ -37,6 +37,7 @@ pub(crate) use ty_python_semantic::types::repeated_underscore::{
 };
 
 use super::ast_driver::{AstPass, PassContext};
+use super::name_rewrites::NameRewrites;
 use crate::type_info::TypeInfo;
 
 type Decision = Result<UnderscoreLowering, UnderscoreRefusal>;
@@ -204,6 +205,8 @@ pub struct WrittenNames<'src> {
     /// a `str` or `bytes` value of a literal type is written without quotes, for a target
     /// whose f-strings can't hold them
     values_without_quotes: bool,
+    /// what each name a lowering renames is written as
+    rewrites: Option<&'src NameRewrites>,
 }
 
 /// the name of each class a lowering synthesizes for a shape — an anonymous named tuple, a
@@ -565,6 +568,7 @@ impl<'src> WrittenNames<'src> {
             spelling_told: None,
             spelling_modules: None,
             values_without_quotes: false,
+            rewrites: None,
         }
     }
 
@@ -583,6 +587,43 @@ impl<'src> WrittenNames<'src> {
         }
     }
 
+    /// these names, with `rewrites` what each name a lowering renames is written as
+    pub(crate) fn with_rewrites<'a>(self, rewrites: &'a NameRewrites) -> WrittenNames<'a>
+    where
+        'src: 'a,
+    {
+        WrittenNames {
+            rewrites: Some(rewrites),
+            ..self
+        }
+    }
+
+    /// what each name inside `range` that a lowering renames is written as, where it stands
+    pub(crate) fn renamed_within(self, range: TextRange) -> &'src [(TextRange, String)] {
+        self.rewrites.map_or(&[], |rewrites| rewrites.within(range))
+    }
+
+    /// what each name inside `range` that a lowering renames is written as in a type that moves
+    /// to module scope
+    pub(crate) fn hoisted_within(self, range: TextRange) -> &'src [(TextRange, String)] {
+        self.rewrites
+            .map_or(&[], |rewrites| rewrites.hoisted_within(range))
+    }
+
+    /// what the parameter `name` of the type-parameter list at `list` is written as, where the
+    /// polyfill declares it
+    pub(crate) fn type_parameter(self, list: TextRange, name: &str) -> Option<&'src str> {
+        self.rewrites
+            .and_then(|rewrites| rewrites.type_parameter(list, name))
+    }
+
+    /// what the parameter `name` of the type-parameter list at `list` is written as in a type
+    /// that moves to module scope
+    pub(crate) fn hoisted_type_parameter(self, list: TextRange, name: &str) -> Option<&'src str> {
+        self.rewrites
+            .and_then(|rewrites| rewrites.hoisted_type_parameter(list, name))
+    }
+
     /// these names, with `code` the names the module's code binds or reads
     pub(crate) fn with_code<'a>(self, code: &'a CodeNames) -> WrittenNames<'a>
     where
@@ -598,6 +639,7 @@ impl<'src> WrittenNames<'src> {
             spelling_told: self.spelling_told,
             spelling_modules: self.spelling_modules,
             values_without_quotes: self.values_without_quotes,
+            rewrites: self.rewrites,
         }
     }
 
@@ -637,6 +679,7 @@ impl<'src> WrittenNames<'src> {
             spelling_told: self.spelling_told,
             spelling_modules: self.spelling_modules,
             values_without_quotes: self.values_without_quotes,
+            rewrites: self.rewrites,
         }
     }
 
@@ -656,6 +699,7 @@ impl<'src> WrittenNames<'src> {
             spelling_told: self.spelling_told,
             spelling_modules: self.spelling_modules,
             values_without_quotes: self.values_without_quotes,
+            rewrites: self.rewrites,
         }
     }
 

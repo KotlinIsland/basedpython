@@ -22,6 +22,7 @@ use crate::RuntimeSpelling;
 use crate::place::definitions::DefinitionResolution;
 use crate::place::implicit_globals::all_implicit_module_globals;
 use crate::place::{ModuleGlobals, imported_symbol};
+use crate::place::{Place, PlaceAndQualifiers};
 use crate::place::{
     builtins_module_scope, class_body_implicit_symbol, implicit_builtins_symbol_scope,
     loop_header_reachability, place_from_bindings,
@@ -39,6 +40,7 @@ use crate::types::ide_support::{
 };
 use crate::types::implicit_names::implicit_name;
 use crate::types::list_members::{all_members, all_reachable_members};
+use crate::types::place_load_source_place;
 use crate::types::reified_infer::{
     ArgVariance, BareGenericCall, CallSpecialization, ForwardedTypeParams, WrittenTarget,
 };
@@ -92,6 +94,19 @@ pub enum MethodReceiver {
     Instance,
     /// the class it is called through, as a `classmethod` and `__new__` are given it
     Class,
+}
+
+/// basedpython: how a subscript of a name reads on every path that reaches it, as
+/// `typing.Annotated` or `typing.Literal`, whose subscripts are written apart from any other's, or
+/// as neither — see [`SemanticModel::typing_form_reading`]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormReading {
+    /// the form on every path that can subscript it
+    Form(SpecialFormType),
+    /// neither form on any path
+    NotForm,
+    /// one reading on one path and another on another, said so
+    Conflict(String),
 }
 
 /// The primary interface the LSP should use for querying semantic information about a [`File`].
@@ -391,6 +406,16 @@ impl<'db> SemanticModel<'db> {
         reference: &ast::ExprName,
     ) -> Option<crate::types::visibility::NameResolution> {
         crate::types::visibility::name_resolution(self.db, self.file, reference)
+    }
+
+    /// basedpython: see `crate::types::visibility::type_parameter_list`
+    pub fn type_parameter_list(&self, reference: &ast::ExprName) -> Option<TextRange> {
+        crate::types::visibility::type_parameter_list(self.db, self.file, reference)
+    }
+
+    /// basedpython: see `crate::types::visibility::binding_class`
+    pub fn binding_class(&self, reference: &ast::ExprName) -> Option<TextRange> {
+        crate::types::visibility::binding_class(self.db, self.file, reference)
     }
 
     /// basedpython: the module-level names this file declares `private` — the
@@ -1225,6 +1250,151 @@ impl<'db> SemanticModel<'db> {
                 SpecialFormType::TypingCallable | SpecialFormType::CollectionsAbcCallable
             ))
         )
+    }
+
+    /// basedpython: whether `expr` is `typing.Annotated`, whatever name it is reached by, whose
+    /// arguments after the first are values — see [`Self::typing_form_reading`]
+    pub fn is_annotated_form(&self, expr: &Expr) -> bool {
+        self.typing_form_reading(expr) == FormReading::Form(SpecialFormType::Annotated)
+    }
+
+    /// basedpython: whether `expr` is `typing.Literal`, whatever name it is reached by, whose
+    /// arguments are values — see [`Self::typing_form_reading`]
+    pub fn is_literal_form(&self, expr: &Expr) -> bool {
+        self.typing_form_reading(expr) == FormReading::Form(SpecialFormType::Literal)
+    }
+
+    /// basedpython: how a subscript of `expr` reads on every path that reaches it: as
+    /// `typing.Annotated` or `typing.Literal`, whose subscripts are written apart from any
+    /// other's, or as neither. a type variable with a bound reads as the bound (an unannotated
+    /// parameter holds one, bound by its default). a dynamic path constrains nothing, as gradual
+    /// typing reads it, and nor does one the checker says no subscript can succeed on. where two
+    /// paths read it differently no one spelling of the subscript is right on both, and the
+    /// reading is a conflict
+    pub fn typing_form_reading(&self, expr: &Expr) -> FormReading {
+        let env = self.program_environment();
+        let form_of = |member: Type<'db>| match member {
+            Type::SpecialForm(form @ (SpecialFormType::Annotated | SpecialFormType::Literal)) => {
+                Some(form)
+            }
+            _ => None,
+        };
+        let paths: Vec<(Type<'db>, Option<SpecialFormType>)> = self
+            .type_of_reference(expr)
+            .map(|ty| self.paths_of(ty))
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|path| match path {
+                Type::TypeVar(typevar) => typevar
+                    .typevar(self.db)
+                    .upper_bound(self.db, &env)
+                    .map_or_else(|| vec![path], |bound| self.paths_of(bound)),
+                path => vec![path],
+            })
+            .filter(|path| !path.is_never_subscriptable(self.db, &env))
+            .map(|path| (path, form_of(path)))
+            .collect();
+        let Some(&(first, first_form)) = paths.first() else {
+            return FormReading::NotForm;
+        };
+        let Some(&(other, other_form)) = paths.iter().find(|(_, form)| *form != first_form) else {
+            return first_form.map_or(FormReading::NotForm, FormReading::Form);
+        };
+        let name = self.source_text_of(expr);
+        let first = first.display(self.db, &env);
+        let other = other.display(self.db, &env);
+        let whether = |form, not_form| {
+            format!(
+                "the paths that reach `{name}` disagree on whether it is a typing form: it is \
+                 `{form}` on one path and `{not_form}`, which is not a typing form, on another, \
+                 and no one spelling of its subscript is right on both"
+            )
+        };
+        // the two readings differ, so where the first is neither form the other is one
+        FormReading::Conflict(match (first_form, other_form) {
+            (Some(_), Some(_)) => format!(
+                "the paths that reach `{name}` disagree on which typing form it is: it is \
+                 `{first}` on one path and `{other}` on another, and no one spelling of its \
+                 subscript is right on both"
+            ),
+            (Some(_), None) => whether(first, other),
+            (None, _) => whether(other, first),
+        })
+    }
+
+    /// the members of `ty`, leaving out a dynamic one, which constrains nothing
+    fn paths_of(&self, ty: Type<'db>) -> Vec<Type<'db>> {
+        let members = match ty {
+            Type::Union(union) => union.elements(self.db).to_vec(),
+            ty => vec![ty],
+        };
+        members
+            .into_iter()
+            .filter(|member| !member.is_dynamic())
+            .collect()
+    }
+
+    /// the source `expr` is written as
+    fn source_text_of(&self, expr: &Expr) -> String {
+        source_text(self.db, self.file())[expr.range()].to_owned()
+    }
+
+    /// basedpython: the type of `expr`, a name, or an attribute whose base is one: the one the
+    /// checker inferred, or, where it inferred none (inside a callable type written as a value),
+    /// what the name holds where it is read and the attribute of that
+    pub fn type_of_reference(&self, expr: &Expr) -> Option<Type<'db>> {
+        if let Some(ty) = expr.inferred_type(self) {
+            return Some(ty);
+        }
+        match expr {
+            Expr::Name(name) => self.type_of_name_load(name),
+            Expr::Attribute(attribute) => {
+                let value = self.type_of_reference(&attribute.value)?;
+                value
+                    .member(self.db, &self.program_environment(), &attribute.attr.id)
+                    .place
+                    .ignore_possibly_undefined()
+            }
+            _ => None,
+        }
+    }
+
+    /// basedpython: what the name `name` holds where it is read, by the semantic index's record
+    /// of the read rather than by inferring it: the place the checker would load there, before
+    /// any narrowing. it stores no type and reports nothing, so it answers for a name the checker
+    /// does not infer. `None` when the read is not indexed or the name is unbound there
+    fn type_of_name_load(&self, name: &ast::ExprName) -> Option<Type<'db>> {
+        let db = self.db;
+        let file = self.program_file();
+        let index = semantic_index(db, file);
+        let expr = ast::ExprRef::from(name);
+        index.try_expression_use_id(expr)?;
+        let scope = index.try_expression_scope_id(&expr)?.to_scope_id(db, file);
+        let env = self.program_environment();
+        let resolution = resolve_place_load(
+            db,
+            index,
+            scope,
+            PlaceExpr::from_expr_name(name),
+            PlaceLoadMode::AtExpression(expr),
+        );
+        let mut place = PlaceAndQualifiers::from(Place::Undefined);
+        for step in resolution {
+            match step {
+                PlaceLoadResolutionStep::Source(source) => {
+                    place = place.or_fall_back_to(db, &env, || {
+                        place_load_source_place(db, &env, scope, source, None)
+                    });
+                    if place.place.is_definitely_bound() {
+                        break;
+                    }
+                }
+                // a name has no prefix to condition its resolution on
+                PlaceLoadResolutionStep::MemberResolutionCondition(_)
+                | PlaceLoadResolutionStep::Exhausted(_) => break,
+            }
+        }
+        place.place.ignore_possibly_undefined()
     }
 
     /// basedpython: whether inference reads the type expression `expr` as deferred, as it
@@ -3238,6 +3408,142 @@ mod tests {
 
         assert!(ty.is_class_literal());
 
+        Ok(())
+    }
+
+    /// basedpython: what `type_of_name_load` answers for a name is what the checker infers for it,
+    /// wherever the checker does infer it and nothing narrows it
+    #[test]
+    fn a_name_load_is_typed_as_the_checker_infers_it() -> anyhow::Result<()> {
+        use ruff_python_ast::visitor::{Visitor, walk_expr};
+
+        #[derive(Default)]
+        struct Loads<'a>(Vec<&'a ruff_python_ast::ExprName>);
+
+        impl<'a> Visitor<'a> for Loads<'a> {
+            fn visit_expr(&mut self, expr: &'a ruff_python_ast::Expr) {
+                if let ruff_python_ast::Expr::Name(name) = expr
+                    && name.ctx.is_load()
+                {
+                    self.0.push(name);
+                }
+                walk_expr(self, expr);
+            }
+        }
+
+        let source = "\
+import typing
+from typing import Annotated as Renamed
+x = 1
+print(x)
+x = \"s\"
+print(x, Renamed, typing.Literal)
+
+def outer():
+    y = 1
+    def inner():
+        return y, x, len
+    y = 2.0
+    return inner
+
+class C:
+    z = 1
+    print(z, x)
+    def m(self):
+        return x
+
+def g():
+    global x
+    x = 3
+    return x
+
+def h():
+    w = 1
+    def k():
+        nonlocal w
+        w = 2
+        return w
+    return k, w
+
+v = [x for _ in range(1)]
+";
+        let db = TestDbBuilder::new()
+            .with_file("/src/foo.py", source)
+            .build()?;
+        let foo = system_path_to_file(&db, "/src/foo.py").unwrap();
+        let foo = ProgramFile::new(&db, foo, db.program_environment().program(&db));
+        let ast = parsed_module(&db, foo.python_file(&db)).load(&db);
+        let model = SemanticModel::new(&db, foo);
+        let mut loads = Loads::default();
+        loads.visit_body(ast.suite());
+        assert!(loads.0.len() > 15, "{}", loads.0.len());
+        let mut typed = 0;
+        for name in loads.0 {
+            let inferred = name.inferred_type(&model);
+            typed += usize::from(inferred.is_some());
+            assert_eq!(
+                model.type_of_name_load(name),
+                inferred,
+                "`{}` at {:?}",
+                name.id,
+                name.range
+            );
+        }
+        assert!(typed > 15, "{typed}");
+        Ok(())
+    }
+
+    /// basedpython: in a callable type written as a value, which the checker does not infer, a
+    /// name bound on two paths holds what the checker infers for it read just before
+    #[test]
+    fn a_conditionally_bound_name_in_a_callable_value_holds_every_path() -> anyhow::Result<()> {
+        use ruff_python_ast::visitor::{Visitor, walk_expr};
+
+        #[derive(Default)]
+        struct Named<'a>(Vec<&'a ruff_python_ast::ExprName>);
+
+        impl<'a> Visitor<'a> for Named<'a> {
+            fn visit_expr(&mut self, expr: &'a ruff_python_ast::Expr) {
+                if let ruff_python_ast::Expr::Name(name) = expr
+                    && name.id == "Annotated"
+                    && name.ctx.is_load()
+                {
+                    self.0.push(name);
+                }
+                walk_expr(self, expr);
+            }
+        }
+
+        let source = "\
+try:
+    from typing import Annotated
+except ImportError:
+    Annotated = None
+print(Annotated)
+x = (Annotated[int, (1, 2)]) -> int
+";
+        let db = TestDbBuilder::new()
+            .with_file("/src/foo.by", source)
+            .build()?;
+        let foo = system_path_to_file(&db, "/src/foo.by").unwrap();
+        let foo = ProgramFile::new(&db, foo, db.program_environment().program(&db));
+        let ast = parsed_module(&db, foo.python_file(&db)).load(&db);
+        let model = SemanticModel::new(&db, foo);
+        let mut named = Named::default();
+        named.visit_body(ast.suite());
+        let [printed, in_arrow] = named.0[..] else {
+            panic!("two reads of `Annotated`, found {}", named.0.len());
+        };
+        let inferred = printed
+            .inferred_type(&model)
+            .expect("the checker infers a call argument");
+        assert!(
+            matches!(inferred, crate::types::Type::Union(_)),
+            "{}",
+            inferred.display(&db, &model.program_environment())
+        );
+        assert_eq!(in_arrow.inferred_type(&model), None);
+        assert_eq!(model.type_of_name_load(in_arrow), Some(inferred));
         Ok(())
     }
 }

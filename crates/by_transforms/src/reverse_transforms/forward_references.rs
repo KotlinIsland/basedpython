@@ -98,7 +98,7 @@ fn spelled_expression(text: &str) -> Option<String> {
         return None;
     }
     let mut collector = Collector { edits: Vec::new() };
-    walk_one_type_expr(expression, &mut collector);
+    walk_one_type_expr(expression, None, &mut collector);
     let unquoted = splice(text, collector.edits);
     // the string stood as one operand wherever it was written. a name, a
     // generic, an attribute or a union keeps that shape without help; anything

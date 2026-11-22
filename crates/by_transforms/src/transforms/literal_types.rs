@@ -16,6 +16,7 @@
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{Expr, Operator, PythonVersion, Stmt, UnaryOp};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -27,7 +28,7 @@ use crate::transforms::ast_driver::{PassContext, TypeAwarePass};
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::type_expr_walker::{
     Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type, keyword_field_value,
-    narrowing_predicate, walk_type_positions_skipping,
+    narrowing_predicate, walk_type_positions_skipping, walk_value,
 };
 use crate::type_info::{TypeInfo, trailing_name};
 
@@ -107,17 +108,11 @@ impl<'src> LiteralType<'src> {
             || self.types.subscript_specializes_reified_function(value)
     }
 
-    /// Is `value` a reference to the named typing special form?
-    fn is_typing_name(&self, value: &Expr, name: &str) -> bool {
-        trailing_name(value) == Some(name) && self.types.subscript_is_type_context(value)
-    }
-
-    fn is_annotated_name(&self, value: &Expr) -> bool {
-        self.is_typing_name(value, "Annotated")
-    }
-
-    fn is_literal_name(&self, value: &Expr) -> bool {
-        self.is_typing_name(value, "Literal")
+    /// the literal types of the types written in `value`, which is no type itself
+    fn emit_value_edits(&mut self, value: &Expr) {
+        let in_application = self.in_application;
+        walk_value(value, Some(self.types), self);
+        self.in_application = in_application;
     }
 
     pub(crate) fn emit_type_edits(&mut self, expr: &Expr, _at_root: bool) {
@@ -202,13 +197,23 @@ impl<'src> LiteralType<'src> {
             return;
         }
         if let Expr::Subscript(s) = expr {
-            if self.is_literal_name(&s.value) {
+            // a decorated type `@meta T`, whose decorator is a value
+            if s.is_type_decoration {
+                self.emit_type_edits(&s.slice, false);
+                self.emit_value_edits(&s.value);
                 return;
             }
-            if self.is_annotated_name(&s.value) {
-                if let Expr::Tuple(t) = s.slice.as_ref() {
-                    if !t.parenthesized && !t.elts.is_empty() {
-                        self.emit_type_edits(&t.elts[0], false);
+            if self.types.is_literal_form(&s.value) {
+                return;
+            }
+            if self.types.is_annotated_form(&s.value) {
+                if let Expr::Tuple(t) = s.slice.as_ref()
+                    && !t.parenthesized
+                    && let Some((first, metadata)) = t.elts.split_first()
+                {
+                    self.emit_type_edits(first, false);
+                    for value in metadata {
+                        self.emit_value_edits(value);
                     }
                 }
                 return;
@@ -553,6 +558,40 @@ fn flatten_into<'a>(expr: &'a Expr, source: Option<&str>, out: &mut Vec<&'a Expr
             flatten_into(&union.right, None, out);
         }
     }
+}
+
+/// why the subscripts and `**` unpackings of `stmts` have no spelling right on every path that
+/// reaches them, one message each — see [`TypeInfo::subscript_reading_conflict`] and
+/// [`TypeInfo::unpacking_reading_conflict`]
+pub(crate) fn reading_conflicts(stmts: &[Stmt], types: &dyn TypeInfo) -> Vec<String> {
+    struct Conflicts<'a> {
+        types: &'a dyn TypeInfo,
+        found: Vec<String>,
+    }
+
+    impl<'ast> Visitor<'ast> for Conflicts<'_> {
+        fn visit_expr(&mut self, expr: &'ast Expr) {
+            let conflict = match expr {
+                Expr::Subscript(subscript) => {
+                    self.types.subscript_reading_conflict(&subscript.value)
+                }
+                Expr::Starred(outer) => match &*outer.value {
+                    Expr::Starred(inner) => self.types.unpacking_reading_conflict(&inner.value),
+                    _ => None,
+                },
+                _ => None,
+            };
+            self.found.extend(conflict);
+            walk_expr(self, expr);
+        }
+    }
+
+    let mut conflicts = Conflicts {
+        types,
+        found: Vec::new(),
+    };
+    conflicts.visit_body(stmts);
+    conflicts.found
 }
 
 #[cfg(test)]

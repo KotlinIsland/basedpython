@@ -35,8 +35,8 @@ use crate::types::signatures::{
 };
 use crate::types::tuple::{RepeatedUnit, TupleSpec, VariableLengthTuple, VariableSegment};
 use crate::types::type_alias::QualifiedTypeAliasName;
-use crate::types::typevar::{BoundTypeVarIdentity, BoundTypeVarInstance};
-use crate::types::visibility::private_symbols;
+use crate::types::typevar::{BoundTypeVarIdentity, BoundTypeVarInstance, TypeVarInstance};
+use crate::types::visibility::{private_symbols, type_parameter_list_of};
 use crate::types::visitor::TypeVisitor;
 use crate::types::{
     CallableType, DeferredOperation, DeferredType, DynamicType, IntersectionType,
@@ -1156,6 +1156,9 @@ pub struct SourceSpelling {
     /// whether [`Self::text`] subscripts a class that the runtime refuses to subscript, as
     /// `map[str]` does, so it raises where it is evaluated
     pub refuses_subscript: bool,
+    /// each type parameter of the file's own that [`Self::text`] names, by its name there and the
+    /// range of the list declaring it. no two share a name
+    pub type_parameters: Vec<(String, TextRange)>,
 }
 
 /// Collects every class a type names, so each can be spelled for a particular file.
@@ -1169,6 +1172,7 @@ struct ClassCollector<'a, 'db> {
     nominal_values: Option<NominalValues>,
     visited_types: RefCell<FxHashSet<Type<'db>>>,
     classes: RefCell<Vec<ClassLiteral<'db>>>,
+    type_variables: RefCell<Vec<TypeVarInstance<'db>>>,
 }
 
 impl<'db> ClassCollector<'_, 'db> {
@@ -1203,7 +1207,10 @@ impl<'db> TypeVisitor<'db> for ClassCollector<'_, 'db> {
             Type::ProtocolInstance(protocol) if let Some(class) = protocol.class_origin(db) => {
                 return self.visit_type(db, Type::from(class));
             }
-            Type::TypeVar(_) => return,
+            Type::TypeVar(variable) => {
+                self.type_variables.borrow_mut().push(variable.typevar(db));
+                return;
+            }
             Type::Deferred(deferred)
                 if self.reduce_symbolic_operations || !deferred.is_checked(db) =>
             {
@@ -1276,8 +1283,27 @@ impl<'db> Type<'db> {
             nominal_values: settings.nominal_values,
             visited_types: RefCell::default(),
             classes: RefCell::default(),
+            type_variables: RefCell::default(),
         };
         collector.visit_type(db, self);
+
+        let mut type_parameters: Vec<(String, TextRange)> = Vec::new();
+        for variable in collector.type_variables.borrow().iter() {
+            let Some(list) = variable
+                .definition(db)
+                .filter(|definition| definition.file(db) == file.file(db))
+                .and_then(|definition| type_parameter_list_of(db, definition.scope(db)))
+            else {
+                continue;
+            };
+            let name = variable.name(db).to_string();
+            match type_parameters.iter().find(|(seen, _)| *seen == name) {
+                // the text would name two type parameters alike
+                Some((_, seen)) if *seen != list => return None,
+                Some(_) => {}
+                None => type_parameters.push((name, list)),
+            }
+        }
 
         let classes = collector.classes.borrow();
         let mut qualified = FxHashMap::default();
@@ -1396,6 +1422,7 @@ impl<'db> Type<'db> {
             reads_nested_class,
             module_private_classes,
             refuses_subscript,
+            type_parameters,
         })
     }
 }
