@@ -29,7 +29,10 @@ use by_stage::emit::{
     CheckGate, Emit, Emitted, Transpiled, is_unusable_source, transpile_failure_diagnostic,
 };
 use by_stage::interpreter::{Interpreter, discover_interpreter};
-use by_stage::packages::{directory_packages, stage_package_initializers, staged_packages};
+use by_stage::packages::{
+    PackageKind, directory_packages, marked_directories, stage_package_initializers,
+    staged_packages,
+};
 use by_stage::project::{
     BY_SOURCES, COMPILABLE_SOURCES, DiscoveredProject, FrozenProjectDatabase, Rebuilder,
     build_project_db, build_project_db_for, build_run_project_db, may_contain_sources,
@@ -1014,12 +1017,9 @@ fn stage_by_typed_markers(
     // know
     let marker = ty_module_resolver::Marker::render(&exported, analysis.compatibility);
 
-    for package in staged_packages(db, staging, roots, root) {
-        staging.write(
-            &package.directory.join(ty_module_resolver::BY_TYPED),
-            None,
-            &marker,
-        )?;
+    let packages = staged_packages(db, staging, roots, root);
+    for directory in marked_directories(staging, &packages) {
+        staging.write(&directory.join(ty_module_resolver::BY_TYPED), None, &marker)?;
     }
 
     if !exported.is_empty() {
@@ -1385,7 +1385,7 @@ pub(crate) fn cmd_build(
         build_project_db(&project.discovered, BY_SOURCES, Some(&out))?;
     let file_count = handles.len();
     let roots = module_roots(&db, &root);
-    let mut staging = Staging::laid_out_as(&out, layout_of_tree);
+    let mut staging = Staging::laid_out_as(&out, layout_of_tree, &db, &root);
     // `build/` outlives the build that wrote it — it is what a test runner, a
     // debugger or an editor plugin sees — so the sourcemap goes with it. this is
     // the directory where a `.by` really can be saved after the transpile, which
@@ -1409,12 +1409,14 @@ pub(crate) fn cmd_build(
         |emitted| {
             let relative = laid_out_transpile(layout_of_tree, &roots, &root, emitted.by_path);
             let entry = stage_module(&mut staging, &relative, emitted)?;
-            eprintln!(
-                "{} -> {}",
-                emitted.by_path.display(),
-                entry.py_path.display()
-            );
-            entries.push(entry);
+            if staging.holds(&relative) {
+                eprintln!(
+                    "{} -> {}",
+                    emitted.by_path.display(),
+                    entry.py_path.display()
+                );
+                entries.push(entry);
+            }
             Ok(())
         },
     );
@@ -1508,7 +1510,10 @@ fn print_build_manifest(
         writeln!(stdout, "input {}", relative.display())?;
     }
     for package in staged_packages(db, staging, roots, root) {
-        writeln!(stdout, "package {}", package.name)?;
+        match package.kind {
+            PackageKind::Regular => writeln!(stdout, "package {}", package.name)?,
+            PackageKind::Namespace => writeln!(stdout, "namespace-package {}", package.name)?,
+        }
     }
     // lowering for an older python can put a name in the output that only
     // `typing_extensions` has there. nothing in the source says so, so nothing
@@ -1646,16 +1651,16 @@ pub(crate) fn cmd_compile(
     let out_dir = output_dir(&cwd, output, &project);
     let mut compiled = 0usize;
     let mut declined_total = 0usize;
-    // the output tree. `by_build` lays the artefacts out itself, so they are
-    // recorded rather than written through this — but they belong in the same
-    // manifest as everything else, or nothing ever takes a stale one back
-    let layout_of_tree = TreeLayout::default();
-    let mut staging = Staging::laid_out_as(&out_dir, layout_of_tree);
-
     // one database for the whole project, which is what the output tree is written from: every
     // module of it reaches the tree, as `by build` would write it
     let (db, claimed, rebuilder, root) =
         build_project_db(&project.discovered, COMPILABLE_SOURCES, Some(&out_dir))?;
+
+    // the output tree. `by_build` lays the artefacts out itself, so they are
+    // recorded rather than written through this — but they belong in the same
+    // manifest as everything else, or nothing ever takes a stale one back
+    let layout_of_tree = TreeLayout::default();
+    let mut staging = Staging::laid_out_as(&out_dir, layout_of_tree, &db, &root);
 
     // only the files that were *asked for* are checked and emitted. compiling the
     // project regardless of the arguments is not a harmless superset: it costs every

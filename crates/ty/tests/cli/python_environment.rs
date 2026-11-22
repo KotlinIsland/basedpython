@@ -2392,8 +2392,8 @@ home = ./
     Ok(())
 }
 
-/// a package root that is no module root, and a namespace package that is no directory below a
-/// package root, each say nothing, so each is reported
+/// a package root that is no module root, a namespace package that is no directory below a package
+/// root, and one that is a package whatever is declared of it, each say nothing, so each is reported
 #[test]
 fn package_roots_and_namespace_packages_that_do_nothing_are_reported() -> anyhow::Result<()> {
     let case = CliTest::with_files([
@@ -2406,9 +2406,10 @@ fn package_roots_and_namespace_packages_that_do_nothing_are_reported() -> anyhow
 
             [tool.basedpython.environment]
             package-roots = ["src", "lib"]
-            namespace-packages = ["src/Plugins", "src/my-plugins", "tools"]
+            namespace-packages = ["src/Plugins", "src/my-plugins", "tools", "src/regular"]
             "#,
         ),
+        ("src/regular/__init__.by", ""),
         ("src/plugins/a.by", ""),
         ("src/my-plugins/b.by", ""),
         ("lib/c.by", ""),
@@ -2423,7 +2424,8 @@ fn package_roots_and_namespace_packages_that_do_nothing_are_reported() -> anyhow
     pyproject.toml:8:23: warning[invalid-namespace-package] `src/Plugins` is not a directory below a package root
     pyproject.toml:8:38: warning[invalid-namespace-package] `src/my-plugins` is not a directory below a package root
     pyproject.toml:8:56: warning[invalid-namespace-package] `tools` is not a directory below a package root
-    Found 4 diagnostics
+    pyproject.toml:8:65: warning[invalid-namespace-package] `src/regular` holds an `__init__.by`
+    Found 5 diagnostics
 
     ----- stderr -----
     ");

@@ -165,9 +165,10 @@ them imports is imported in its place
 ## a name a wheel installs differently
 
 a wheel installs the packages of the project's packaging roots — the module roots
-it declares, or the project root where it declares none — into one directory among
-the installed packages, which python searches after `PYTHONPATH` and the standard
-library, and ships no module outside a package. for a project whose
+it declares, or the project root where it declares none — and the
+[namespace packages](#namespace-packages) it declares there into one directory
+among the installed packages, which python searches after `PYTHONPATH` and the
+standard library, and ships no module outside a package. for a project whose
 `pyproject.toml` names `basedpython.build` as its build backend, the checker
 reports, as `unshippable-first-party-module`:
 
@@ -214,7 +215,18 @@ namespace-packages = ["src/acme/plugins"]
 the build writes no initializer for it. only the directory named is declared: a
 directory below it holding a module is a package of its own, as each
 distribution's part of a namespace package usually is. an entry that is not a
-directory below a package root is reported as `invalid-namespace-package`
+directory below a package root is reported as `invalid-namespace-package`, and so
+is one that holds an initializer, which is a regular package whatever is declared
+
+a wheel ships a namespace package declared at the top of a packaging root as a
+directory without an initializer, the portion of it the distribution installs. a
+directory of its name in another root is shipped where it is declared too. one
+declared nowhere is not shipped, though python reads a directory holding only
+python as a namespace package too, as it does a directory of tests or scripts: an
+import of one from a module the wheel ships is reported as
+`unshippable-first-party-module`. a namespace package holds no `by.typed` marker
+of its own, which every distribution installing a portion of it would install:
+the packages inside it hold theirs
 
 ## how it differs from python
 

@@ -105,8 +105,9 @@ app/by.typed
 ```
 
 the wheel holds the packages of the packaging roots alone, the module roots the
-project declares, or the project root where it declares none: a module outside a
-package is not shipped, and an import of one from a module the wheel ships, or a
+project declares, or the project root where it declares none, and the
+[namespace packages](features/packages.md#namespace-packages) the project declares
+there: a module outside a package is not shipped, and an import of one from a module the wheel ships, or a
 package two roots provide, is reported by `by check` and refused by `uv build`
 (see [a name a wheel installs differently](features/packages.md#a-name-a-wheel-installs-differently))
 

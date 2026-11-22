@@ -266,16 +266,20 @@ def _target_version(config_settings: Mapping[str, Any] | None) -> str | None:
 class Staged:
     """What a build read, what it produced, and what the result needs to run."""
 
-    __slots__ = ("packages", "requires", "sources")
+    __slots__ = ("namespace_packages", "packages", "requires", "sources")
 
     def __init__(
         self,
         sources: list[str],
         packages: list[str],
         requires: list[str] | None = None,
+        namespace_packages: list[str] | None = None,
     ) -> None:
         self.sources = sources
+        # the regular packages at the top of the tree, and the namespace packages the project
+        # declares there, which python assembles from every directory of their name
         self.packages = packages
+        self.namespace_packages = namespace_packages or []
         self.requires = requires or []
 
 
@@ -303,6 +307,7 @@ def _stage(staging: Path, python_version: str | None = None) -> Staged:
 
     sources: list[str] = []
     packages: list[str] = []
+    namespace_packages: list[str] = []
     requires: list[str] = []
     for line in _run_by(*arguments).splitlines():
         kind, _, value = line.strip().partition(" ")
@@ -310,9 +315,16 @@ def _stage(staging: Path, python_version: str | None = None) -> Staged:
             sources.append(value)
         elif kind == "package":
             packages.append(value)
+        elif kind == "namespace-package":
+            namespace_packages.append(value)
         elif kind == "requires":
             requires.append(value)
-    return Staged(sorted(set(sources)), sorted(set(packages)), sorted(set(requires)))
+    return Staged(
+        sorted(set(sources)),
+        sorted(set(packages)),
+        sorted(set(requires)),
+        sorted(set(namespace_packages)),
+    )
 
 
 def _write_staged_pyproject(staging: Path, built: Staged) -> None:
@@ -326,7 +338,7 @@ def _write_staged_pyproject(staging: Path, built: Staged) -> None:
     """
     project_root = Path.cwd()
     metadata = _read_project_metadata(project_root)
-    if not built.packages:
+    if not built.packages and not built.namespace_packages:
         raise BuildError(
             "this project has no package to build a wheel from — a wheel needs at "
             "least one importable package, so a top-level module like `app.by` has "
@@ -335,22 +347,25 @@ def _write_staged_pyproject(staging: Path, built: Staged) -> None:
 
     metadata["dependencies"] = _merged_dependencies(metadata, built.requires)
 
+    backend: dict[str, Any] = {
+        # the staged tree *is* the module root: `by build` already
+        # resolved the project's layout, so `src/pkg` arrives as `pkg`
+        "module-root": "",
+        "module-name": sorted([*built.packages, *built.namespace_packages]),
+    }
+    if built.namespace_packages:
+        # `uv_build` refuses a module without an `__init__.py` unless told the
+        # project ships namespace packages, and then ships each named directory
+        # whole, initializer or not
+        backend["namespace"] = True
+
     document = {
         "build-system": {
             "requires": [UV_BUILD_REQUIREMENT],
             "build-backend": "uv_build",
         },
         "project": metadata,
-        "tool": {
-            "uv": {
-                "build-backend": {
-                    # the staged tree *is* the module root: `by build` already
-                    # resolved the project's layout, so `src/pkg` arrives as `pkg`
-                    "module-root": "",
-                    "module-name": built.packages,
-                }
-            }
-        },
+        "tool": {"uv": {"build-backend": backend}},
     }
     (staging / "pyproject.toml").write_text(_toml(document), encoding="utf-8")
 

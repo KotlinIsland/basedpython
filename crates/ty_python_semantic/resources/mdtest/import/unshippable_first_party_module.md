@@ -1,11 +1,12 @@
 # Modules a wheel installs differently
 
 A project packaged with `basedpython.build` is installed from a wheel, which holds the packages of
-its packaging roots in one directory among the installed packages: the module roots it declares, or
-the project root where it declares none. Python searches that directory after `PYTHONPATH` and the
-standard library, and finds no module the wheel does not ship. Where python, importing the installed
-wheel, takes a name for another module than `by check` resolves it to, or finds nothing of a module
-a shipped module imports, the name is reported.
+its packaging roots (the module roots it declares, or the project root where it declares none), and
+the namespace packages it declares there, in one directory among the installed packages. Python
+searches that directory after `PYTHONPATH` and the standard library, and finds no module the wheel
+does not ship. Where python, importing the installed wheel, takes a name for another module than
+`by check` resolves it to, or finds nothing of a module a shipped module imports, the name is
+reported.
 
 ## A module a shipped package imports from outside a package
 
@@ -187,7 +188,7 @@ error[unshippable-first-party-module]: Module `tomllib` resolves to another modu
   | ^
 info: `by check` resolves `tomllib` to `/src/src/tomllib/__init__.py`
 info: once a wheel of the project is installed, python imports the standard library's module `tomllib`, which python 3.11 and later have, ahead of the installed packages
-info: a wheel installs the packages of the project's packaging roots into one directory among the installed packages, which python searches after `PYTHONPATH` and the standard library, and ships no module outside a package, and in each directory python imports a package before a module of one name and a module before a namespace package, and never reads a stub
+info: a wheel installs the packages of the project's packaging roots, and the namespace packages it declares there, into one directory among the installed packages, which python searches after `PYTHONPATH` and the standard library, and ships no module outside a package, and in each directory python imports a package before a module of one name and a module before a namespace package, and never reads a stub
 ```
 
 ## Modules the wheel ships
@@ -224,6 +225,104 @@ def shout(s: str) -> str:
 
 ```by
 from app import shout  # no diagnostic
+```
+
+## A namespace package the project declares
+
+The wheel ships a namespace package the project declares at the top of a packaging root as a
+directory without an initializer, which python imports as one.
+
+```toml
+[environment]
+root = ["src"]
+namespace-packages = ["src/acme"]
+```
+
+`pyproject.toml`:
+
+```text
+[build-system]
+build-backend = "basedpython.build"
+```
+
+`src/acme/thing.by`:
+
+```by
+T: int = 1
+```
+
+`src/app/__init__.by`:
+
+```by
+import acme.thing  # no diagnostic
+```
+
+## A namespace package the project does not declare
+
+A directory holding only python is a namespace package to python, as a directory of tests or scripts
+is, and the wheel ships it only where the project declares it.
+
+```toml
+[environment]
+root = ["src"]
+```
+
+`pyproject.toml`:
+
+```text
+[build-system]
+build-backend = "basedpython.build"
+```
+
+`src/tools/run.py`:
+
+```py
+R = 1
+```
+
+`src/app/__init__.by`:
+
+```by
+import tools.run  # error: [unshippable-first-party-module]
+```
+
+## A namespace package another root has a directory of
+
+The wheel ships a namespace package from the root whose directory is declared. A directory of its
+name in another root is shipped where it is declared too, and a module in one that is not is none of
+the wheel's, though it is a module of the namespace package to the project.
+
+```toml
+[environment]
+root = ["src", "lib"]
+package-roots = ["src", "lib"]
+namespace-packages = ["src/acme"]
+```
+
+`pyproject.toml`:
+
+```text
+[build-system]
+build-backend = "basedpython.build"
+```
+
+`src/acme/one.by`:
+
+```by
+ONE: int = 1
+```
+
+`lib/acme/two.py`:
+
+```py
+TWO = 2
+```
+
+`src/app/__init__.by`:
+
+```by
+import acme.one  # no diagnostic
+import acme.two  # error: [unshippable-first-party-module]
 ```
 
 ## A project basedpython does not package

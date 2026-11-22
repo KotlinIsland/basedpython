@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ruff_db::Db as _;
-use ruff_db::system::{SystemPath, SystemPathBuf};
+use ruff_db::system::SystemPath;
 use ty_module_resolver::PACKAGE_INITIALIZERS;
 use ty_project::{Db as _, ProjectDatabase};
 
-use crate::staging::{Staging, module_relative_path};
+use crate::staging::{Staging, laid_out_destination, shipped_directories};
 
 /// whether the project directory `directory` is a package once built: it has an initializer of
 /// its own, or it is a directory package the build writes one for
@@ -122,24 +122,14 @@ pub fn directory_packages<'a>(
     packages
 }
 
-/// The source roots a distribution's packages come from, of the project `db` holds rooted at
-/// `root`, as [`ty_module_resolver::packaging_roots`] says, which the wheel rule of `by check` asks
-/// of too.
-fn packaging_roots(db: &ProjectDatabase, root: &Path) -> Vec<PathBuf> {
-    let Some(system_root) = SystemPath::from_std_path(root) else {
-        return vec![root.to_path_buf()];
-    };
-    let environment = db.project().program(db).resolver_environment(db);
-    ty_module_resolver::packaging_roots(
-        environment
-            .search_paths(db)
-            .first_party_roots()
-            .map(SystemPath::to_path_buf),
-        system_root,
-    )
-    .into_iter()
-    .map(SystemPathBuf::into_std_path_buf)
-    .collect()
+/// what a top-level package the build produced is to python
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PackageKind {
+    /// a regular package, with an initializer
+    Regular,
+    /// a namespace package the project declares at the top of a packaging root, which python
+    /// assembles from every directory of its name on the path
+    Namespace,
 }
 
 /// a top-level package the build produced
@@ -149,52 +139,83 @@ pub struct StagedPackage {
     pub name: String,
     /// its directory, relative to the top of the tree
     pub directory: PathBuf,
+    /// what it is to python
+    pub kind: PackageKind,
 }
 
-/// The top-level packages the build produced, as a distribution would ship them.
+/// the top-level packages the build produced, as a distribution would ship them: the directories a
+/// wheel ships (`shipped_directories`), where the tree laid something of one out
 pub fn staged_packages(
     db: &ProjectDatabase,
     staging: &Staging,
     roots: &[PathBuf],
     root: &Path,
 ) -> Vec<StagedPackage> {
-    let packaging = packaging_roots(db, root);
-    // what each path was produced from, which says the root it came out of and the module it is:
-    // the file it was written from, or for a directory package's initializer, which is produced
-    // from no file, the initializer of the directory it initializes
-    let origins = staging
-        .entries()
-        .filter_map(|(destination, source)| Some((destination, source?.to_path_buf())))
-        .chain(
-            staging
-                .initializers()
-                .map(|(destination, directory)| (destination, directory.join("__init__.py"))),
-        );
-    let mut packages: Vec<StagedPackage> = origins
-        .filter(|(_, origin)| {
-            packaging
-                .iter()
-                .any(|candidate| origin.starts_with(candidate))
+    let mut packages: Vec<StagedPackage> = shipped_directories(db, root)
+        .into_iter()
+        .flat_map(|(name, directories)| {
+            directories
+                .into_iter()
+                .map(move |shipped| (name.clone(), shipped))
         })
-        .filter_map(|(destination, origin)| {
-            let module = module_relative_path(roots, root, &origin);
-            let mut components = module.components();
-            let package = components.next()?;
-            let rest: PathBuf = components.collect();
-            matches!(
-                rest.to_str(),
-                Some("__init__.py" | "__init__.pyi" | "__init__.by" | "__init__.byi")
-            )
-            .then(|| {
-                Some(StagedPackage {
-                    name: package.as_os_str().to_str()?.to_owned(),
-                    directory: destination.parent()?.to_path_buf(),
+        .filter_map(|(name, shipped)| {
+            let project = shipped.path.as_std_path();
+            let directory = laid_out_destination(staging.layout(), roots, root, project);
+            staging
+                .laid_out()
+                .chain(staging.initializers())
+                .any(|(destination, source)| {
+                    destination.starts_with(&directory) && source.starts_with(project)
                 })
-            })
-            .flatten()
+                .then_some(StagedPackage {
+                    name,
+                    directory,
+                    kind: if shipped.package {
+                        PackageKind::Regular
+                    } else {
+                        PackageKind::Namespace
+                    },
+                })
         })
         .collect();
     packages.sort();
     packages.dedup();
     packages
+}
+
+/// the directories of the tree `staging` lays out a `by.typed` marker goes in, of the packages
+/// `packages` the build produced: each regular one, and the outermost regular packages inside each
+/// namespace one, as a marker counts only inside a package, and one in a namespace package's own
+/// directory would be every distribution's that installs a portion of it
+pub fn marked_directories(staging: &Staging, packages: &[StagedPackage]) -> BTreeSet<PathBuf> {
+    let initialized: BTreeSet<&Path> = staging
+        .entries()
+        .filter_map(|(destination, _)| {
+            (destination.file_name()? == "__init__.py").then_some(destination.parent()?)
+        })
+        .collect();
+    let mut marked = BTreeSet::new();
+    for package in packages {
+        match package.kind {
+            PackageKind::Regular => {
+                marked.insert(package.directory.clone());
+            }
+            PackageKind::Namespace => {
+                marked.extend(
+                    initialized
+                        .iter()
+                        .filter(|directory| {
+                            directory.starts_with(&package.directory)
+                                && directory
+                                    .ancestors()
+                                    .skip(1)
+                                    .take_while(|above| *above != package.directory)
+                                    .all(|above| !initialized.contains(above))
+                        })
+                        .map(|directory| directory.to_path_buf()),
+                );
+            }
+        }
+    }
+    marked
 }

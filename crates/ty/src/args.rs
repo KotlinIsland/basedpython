@@ -279,8 +279,10 @@ pub(crate) enum Command {
         /// Report what the build read and produced, as `<kind> <value>` lines.
         ///
         /// `input <path>` for every file the project is made of — what a source
-        /// distribution has to carry to rebuild into the same thing — and
-        /// `package <name>` for every top-level package that came out.
+        /// distribution has to carry to rebuild into the same thing —
+        /// `package <name>` for every top-level package that came out, and
+        /// `namespace-package <name>` for every namespace package the project
+        /// declares at the top of a packaging root that came out.
         #[arg(long)]
         print_manifest: bool,
         /// How the tree lays the project out: `wheel` lays every module root out in one

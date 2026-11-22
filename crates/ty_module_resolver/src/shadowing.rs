@@ -35,7 +35,7 @@
 //! inside a directory the build leaves out by such a rule, where python finds nothing, nothing is
 //! asked about. a directory that is itself a search path provides no name to the one holding it
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -54,7 +54,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::distributions::{DistributionName, distribution_index};
 use crate::module::{Module, ModuleKind};
-use crate::resolve::{BUILD_MANIFEST, UNBUILT_DIRECTORIES, resolve_module_after_first_party};
+use crate::resolve::{
+    BUILD_MANIFEST, PACKAGE_INITIALIZERS, UNBUILT_DIRECTORIES, resolve_module_after_first_party,
+};
 use crate::{
     Db, ImportingFile, ModuleName, ModuleResolveMode, ResolverEnvironment, is_directory_package_at,
     resolve_module_confident, resolve_real_module_confident, search_paths,
@@ -413,15 +415,26 @@ pub fn packaging_roots(
     }
 }
 
+/// a project directory a wheel ships as a directory at the top of the directory it installs into
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShippedDirectory {
+    pub path: SystemPathBuf,
+    /// whether it is a package, rather than a portion of a namespace package the project declares
+    pub package: bool,
+}
+
 /// the tree a wheel of the project installs, worked out from the project's files as
-/// [`PredictedTree`] works out the build's: the packages of the packaging roots laid out in one
-/// directory, a package of two roots one package, and nothing at the top of it but packages, as a
-/// wheel ships no module outside a package
+/// [`PredictedTree`] works out the build's: the directories it ships of the packaging roots laid
+/// out in one directory, a package of two roots one package, and nothing else, as a wheel ships no
+/// module outside a package. a root's directory is shipped where it is a package of that root, or
+/// the project declares it a namespace package: a directory of the name in another root is shipped
+/// on its own account
 pub struct WheelTree<'a> {
     inner: PredictedTree<'a>,
     roots: &'a [SystemPathBuf],
     /// the project's own distribution, whose files of an earlier install the wheel replaces
     distribution: Option<&'a DistributionName>,
+    shipped: OnceCell<BTreeMap<String, Vec<ShippedDirectory>>>,
 }
 
 impl<'a> WheelTree<'a> {
@@ -446,6 +459,7 @@ impl<'a> WheelTree<'a> {
             ),
             roots,
             distribution,
+            shipped: OnceCell::new(),
         }
     }
 
@@ -457,59 +471,99 @@ impl<'a> WheelTree<'a> {
         }
     }
 
-    /// whether the wheel ships the project file `path`: one below a package at the top of a
-    /// packaging root
-    pub fn ships(&self, db: &dyn Db, path: &SystemPath) -> bool {
-        let top = self.listing(db, &[]);
-        self.roots.iter().any(|root| {
-            let Ok(below) = path.strip_prefix(root) else {
-                return false;
-            };
-            let mut names = below.components();
-            matches!(
-                (names.next(), names.next()),
-                (Some(package), Some(_)) if top.contains_key(package.as_str())
-            ) && !self.inner.leaves_out(db, path, BuildInput::File)
+    /// the project directories the wheel ships, by the name each is installed as
+    pub fn shipped(&self, db: &dyn Db) -> &BTreeMap<String, Vec<ShippedDirectory>> {
+        self.shipped.get_or_init(|| {
+            self.inner
+                .listing(db, &[])
+                .into_iter()
+                .filter_map(|(name, entry)| {
+                    let TreeEntry::Directory(directories) = entry else {
+                        return None;
+                    };
+                    let shipped: Vec<_> = directories
+                        .into_iter()
+                        .filter_map(|path| self.ships_directory(db, path))
+                        .collect();
+                    (!shipped.is_empty()).then_some((name, shipped))
+                })
+                .collect()
         })
     }
 
-    /// whether the directory of the tree `name`, at its top, is a package
-    fn is_package(&self, db: &dyn Db, name: &str) -> bool {
-        self.inner
-            .listing(db, &[name.to_owned()])
-            .contains_key("__init__.py")
+    /// `path`, a directory directly in a packaging root, as the wheel ships it, where it does
+    fn ships_directory(&self, db: &dyn Db, path: SystemPathBuf) -> Option<ShippedDirectory> {
+        let environment = self.inner.resolver_environment;
+        let package = PACKAGE_INITIALIZERS.iter().any(|initializer| {
+            directory_listing(db, &path)
+                .is_ok_and(|entries| entries.file_type(initializer) == Some(FileType::File))
+                && self.inner.laid_out_file(&path, initializer).is_some()
+        }) || is_directory_package_at(db, environment, &path);
+        (package
+            || environment
+                .search_paths(db)
+                .namespace_packages()
+                .contains(&path))
+        .then_some(ShippedDirectory { path, package })
+    }
+
+    /// the directory directly in a packaging root, the deepest holding `path`, that `path` is or is
+    /// below, `None` for a root itself and for a path below none
+    fn top(&self, path: &SystemPath) -> Option<SystemPathBuf> {
+        let root = self
+            .roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())?;
+        let first = path.strip_prefix(root).ok()?.components().next()?;
+        Some(root.join(first.as_str()))
+    }
+
+    /// whether the wheel ships the project file `path`: one below a directory it ships
+    pub fn ships(&self, db: &dyn Db, path: &SystemPath) -> bool {
+        self.top(path).is_some_and(|top| {
+            *top != *path
+                && self
+                    .shipped(db)
+                    .values()
+                    .flatten()
+                    .any(|shipped| shipped.path == top)
+        }) && !self.inner.leaves_out(db, path, BuildInput::of_file(path))
     }
 }
 
 impl Tree for WheelTree<'_> {
     fn listing(&self, db: &dyn Db, directory: &[String]) -> BTreeMap<String, TreeEntry> {
-        let listing = self.inner.listing(db, directory);
-        if !directory.is_empty() {
-            return listing;
-        }
-        listing
-            .into_iter()
-            .filter(|(name, entry)| {
-                matches!(entry, TreeEntry::Directory(_)) && self.is_package(db, name)
-            })
-            .collect()
+        let Some((name, _)) = directory.split_first() else {
+            return self
+                .shipped(db)
+                .iter()
+                .map(|(name, shipped)| {
+                    let directories = shipped.iter().map(|shipped| shipped.path.clone()).collect();
+                    (name.clone(), TreeEntry::Directory(directories))
+                })
+                .collect();
+        };
+        let Some(shipped) = self.shipped(db).get(name) else {
+            return BTreeMap::new();
+        };
+        self.inner.listing_of(db, directory, &|base| {
+            let top = base.join(name);
+            shipped.iter().any(|shipped| shipped.path == top)
+        })
     }
 
     fn leaves_out(&self, db: &dyn Db, path: &SystemPath, input: BuildInput) -> bool {
-        if self.inner.leaves_out(db, path, input) {
-            return true;
-        }
-        // what is at the top of a packaging root and no package is no part of the wheel
-        let at_top = path
-            .parent()
-            .is_some_and(|parent| self.roots.iter().any(|root| root.as_path() == parent));
-        at_top
-            && match input {
-                BuildInput::Directory => path
-                    .file_name()
-                    .is_none_or(|name| !self.is_package(db, name)),
-                _ => true,
-            }
+        // what is below a packaging root and in no directory of it the wheel ships is no part of it
+        self.inner.leaves_out(db, path, input)
+            || self.top(path).is_some_and(|top| {
+                *top == *path && input != BuildInput::Directory
+                    || !self
+                        .shipped(db)
+                        .values()
+                        .flatten()
+                        .any(|shipped| shipped.path == top)
+            })
     }
 
     fn canonical(&self, db: &dyn Db, path: &SystemPath) -> SystemPathBuf {
@@ -631,33 +685,19 @@ impl<'a> PredictedTree<'a> {
             .insert(directory.to_path_buf(), holds);
         holds
     }
-}
 
-/// whether a directory or file between `project_root` and `path`, `path` included, is a symlink,
-/// which the build never follows
-fn crosses_symlink(db: &dyn Db, project_root: &SystemPath, path: &SystemPath) -> bool {
-    let Ok(below) = path.strip_prefix(project_root) else {
-        return false;
-    };
-    let mut directory = project_root.to_path_buf();
-    for component in below.components() {
-        let name = component.as_str();
-        if directory_listing(db, &directory)
-            .is_ok_and(|entries| entries.file_type(name) == Some(FileType::Symlink))
-        {
-            return true;
-        }
-        directory.push(name);
-    }
-    false
-}
-
-impl Tree for PredictedTree<'_> {
-    fn listing(&self, db: &dyn Db, directory: &[String]) -> BTreeMap<String, TreeEntry> {
+    /// the entries directly in the directory of the tree `directory` ([`Tree::listing`]) that the
+    /// files below the bases `of` takes are laid out as
+    fn listing_of(
+        &self,
+        db: &dyn Db,
+        directory: &[String],
+        of: &dyn Fn(&SystemPath) -> bool,
+    ) -> BTreeMap<String, TreeEntry> {
         let mut files: BTreeMap<String, Vec<SystemPathBuf>> = BTreeMap::new();
         let mut directories: BTreeMap<String, Vec<SystemPathBuf>> = BTreeMap::new();
         let mut projects = Vec::new();
-        for base in &self.bases {
+        for base in self.bases.iter().filter(|base| of(base)) {
             let Some(path) = self.laid_out_directory(db, base, directory) else {
                 continue;
             };
@@ -708,6 +748,31 @@ impl Tree for PredictedTree<'_> {
             );
         }
         listing
+    }
+}
+
+/// whether a directory or file between `project_root` and `path`, `path` included, is a symlink,
+/// which the build never follows
+fn crosses_symlink(db: &dyn Db, project_root: &SystemPath, path: &SystemPath) -> bool {
+    let Ok(below) = path.strip_prefix(project_root) else {
+        return false;
+    };
+    let mut directory = project_root.to_path_buf();
+    for component in below.components() {
+        let name = component.as_str();
+        if directory_listing(db, &directory)
+            .is_ok_and(|entries| entries.file_type(name) == Some(FileType::Symlink))
+        {
+            return true;
+        }
+        directory.push(name);
+    }
+    false
+}
+
+impl Tree for PredictedTree<'_> {
+    fn listing(&self, db: &dyn Db, directory: &[String]) -> BTreeMap<String, TreeEntry> {
+        self.listing_of(db, directory, &|_| true)
     }
 
     fn leaves_out(&self, _db: &dyn Db, path: &SystemPath, input: BuildInput) -> bool {
@@ -2055,8 +2120,8 @@ pub const MIRROR_IMPORT_RULE: &str = mirror_import_rule!("the project root for a
 pub const SCRIPT_IMPORT_RULE: &str = mirror_import_rule!("the script's own directory");
 
 /// how python searches an installed wheel of the project, as a clause
-pub const WHEEL_IMPORT_RULE: &str = "a wheel installs the packages of the project's packaging roots \
-    into one directory among the installed packages, which python searches after `PYTHONPATH` and \
+pub const WHEEL_IMPORT_RULE: &str = "a wheel installs the packages of the project's packaging roots, \
+    and the namespace packages it declares there, into one directory among the installed packages, which python searches after `PYTHONPATH` and \
     the standard library, and ships no module outside a package, and in each directory python \
     imports a package before a module of one name and a module before a namespace package, and \
     never reads a stub";

@@ -44,7 +44,8 @@ use strum::IntoEnumIterator;
 use thiserror::Error;
 use ty_combine::Combine;
 use ty_module_resolver::{
-    ModuleGlobSet, ModuleGlobSetBuilder, SearchPathSettings, SearchPathSettingsError, SearchPaths,
+    ModuleGlobSet, ModuleGlobSetBuilder, PACKAGE_INITIALIZERS, SearchPathSettings,
+    SearchPathSettingsError, SearchPaths,
 };
 use ty_python_core::platform::PythonPlatform;
 use ty_python_core::program::{MisconfigurationStrategy, ProgramSettings, PythonEnvironmentError};
@@ -451,6 +452,14 @@ impl Options {
             {
                 diagnostics.push(ProgramSettingsDiagnostic::InvalidNamespacePackage(
                     (*configured).clone(),
+                ));
+            } else if let Some(initializer) = PACKAGE_INITIALIZERS
+                .iter()
+                .find(|initializer| system.is_file(&package.join(initializer)))
+            {
+                diagnostics.push(ProgramSettingsDiagnostic::InitializedNamespacePackage(
+                    (*configured).clone(),
+                    initializer,
                 ));
             }
         }
@@ -877,6 +886,9 @@ pub enum ProgramSettingsDiagnostic {
     InvalidPackageRoot(RelativePathBuf),
     /// An `environment.namespace-packages` entry that is not a directory below a package root.
     InvalidNamespacePackage(RelativePathBuf),
+    /// An `environment.namespace-packages` entry that holds an initializer, which makes it a
+    /// regular package.
+    InitializedNamespacePackage(RelativePathBuf, &'static str),
 }
 
 impl ProgramSettingsDiagnostic {
@@ -914,6 +926,19 @@ impl ProgramSettingsDiagnostic {
                 "environment.namespace-packages",
                 "Expected a directory below one of `environment.package-roots`: anywhere else, a \
                  directory without an initializer is a namespace package already",
+            ),
+            Self::InitializedNamespacePackage(package, initializer) => OptionDiagnostic::new(
+                DiagnosticId::InvalidNamespacePackage,
+                format!("`{}` holds an `{initializer}`", package.path()),
+                Severity::Warning,
+            )
+            .with_source_sub(
+                db,
+                package.ranged(),
+                "namespace package",
+                "environment.namespace-packages",
+                "A directory holding an initializer is a regular package, declared or not: remove \
+                 the one or the other",
             ),
         }
     }

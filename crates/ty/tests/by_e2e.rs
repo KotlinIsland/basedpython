@@ -14247,6 +14247,112 @@ fn check_and_the_wheel_build_refuse_an_import_the_wheel_does_not_ship() {
     );
 }
 
+/// a wheel ships a namespace package the project declares at the top of a packaging root as python
+/// imports one, a directory without an initializer, which the build names to the backend apart
+/// from its packages. its `by.typed` markers go in the outermost packages inside it, as a marker
+/// counts only inside a package and one in the namespace package's own directory would be every
+/// distribution's that installs a portion of it. a namespace package the project does not declare
+/// is no part of the wheel, so an import of one from a shipped module is reported and refused
+#[test]
+fn check_and_the_wheel_build_ship_a_declared_namespace_package() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = tempfile::tempdir().expect("tempdir");
+    let configuration = |namespace: &str| {
+        format!(
+            "[build-system]\nrequires = [\"basedpython\"]\nbuild-backend = \"basedpython.build\"\n\n\
+             [project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+             [tool.ty.environment]\nnamespace-packages = [{namespace}]\n"
+        )
+    };
+    write_project(
+        dir.path(),
+        &[
+            ("src/acme/thing.by", "T: int = 1\n"),
+            ("src/acme/plugin/__init__.by", "P: int = 2\n"),
+            ("src/tools/run.py", "R = 3\n"),
+            (
+                "src/app/__init__.by",
+                "import acme.thing\nimport acme.plugin\n\nX = acme.thing.T + acme.plugin.P\n",
+            ),
+        ],
+    );
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        configuration("\"src/acme\""),
+    )
+    .unwrap();
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to spawn by")
+    };
+    let wheel_build = || {
+        by(&[
+            "build",
+            "--layout",
+            "wheel",
+            "--print-manifest",
+            "--out",
+            out.path().to_str().unwrap(),
+        ])
+    };
+    let checked = by(&["check"]);
+    assert!(checked.status.success(), "{checked:?}");
+    let built = wheel_build();
+    assert!(built.status.success(), "{built:?}");
+    let manifest = String::from_utf8_lossy(&built.stdout);
+    let shipped: Vec<&str> = manifest
+        .lines()
+        .filter(|line| line.starts_with("package ") || line.starts_with("namespace-package "))
+        .collect();
+    assert_eq!(
+        shipped,
+        ["namespace-package acme", "package app"],
+        "{built:?}"
+    );
+    let laid_out = files_below(out.path());
+    for (path, present) in [
+        ("acme/thing.py", true),
+        ("acme/__init__.py", false),
+        ("acme/by.typed", false),
+        ("acme/plugin/__init__.py", true),
+        ("acme/plugin/by.typed", true),
+        ("app/by.typed", true),
+    ] {
+        assert_eq!(
+            laid_out.contains(Path::new(path)),
+            present,
+            "{path}: {laid_out:?}"
+        );
+    }
+
+    // declared nowhere, `tools` is a namespace package to python, but not one the wheel ships
+    fs::write(
+        dir.path().join("src/app/__init__.by"),
+        "import tools.run\n\nX = tools.run.R\n",
+    )
+    .unwrap();
+    let checked = by(&["check", "--output-format", "concise"]);
+    assert!(
+        !checked.status.success()
+            && String::from_utf8_lossy(&checked.stdout).contains(
+                "error[unshippable-first-party-module] Module `tools.run` resolves to another \
+                 module once the project is installed from its wheel"
+            ),
+        "{checked:?}"
+    );
+    let built = wheel_build();
+    assert!(
+        !built.status.success()
+            && String::from_utf8_lossy(&built.stderr)
+                .contains("python finds no `tools.run` to import"),
+        "{built:?}"
+    );
+}
+
 /// a wheel installs its packages into the directory every other distribution of the environment
 /// installed into: a package the project ships that another distribution installed too is
 /// reported by `by check` and refused by the build the backend packages from, as installing the
