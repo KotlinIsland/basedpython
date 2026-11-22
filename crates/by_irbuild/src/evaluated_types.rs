@@ -382,9 +382,11 @@ struct LeftAsWritten {
 
 impl LeftAsWritten {
     fn of(source: &str, twin: &Twin) -> Option<Self> {
-        let Twin { python, origins } = twin;
+        let Twin {
+            python, origins, ..
+        } = twin;
         let (lines, columns) = origins.as_ref()?;
-        let parsed = ruff_python_parser::parse_module(python).ok()?;
+        let parsed = twin.parsed()?;
         // a line of the python that comes of none of the source's, numbered by `\n` alone
         let written_by_the_transpile = |statement: &Stmt| {
             let above = &python[..statement.start().to_usize()];

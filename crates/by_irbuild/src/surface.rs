@@ -230,9 +230,9 @@ fn module_private_reference(
                     "`{symbol}` names a module-level `private` symbol where ty does not say which \
                      binding it reads"
                 )),
-                Some(true) if !self.private.decided() => Some(format!(
-                    "`{symbol}` is a module-level `private` symbol, and the module could not be \
-                     transpiled to say what name it binds it under"
+                Some(true) if !self.private.decided(symbol) => Some(format!(
+                    "`{symbol}` is a module-level `private` symbol, and the python the module \
+                     runs does not say what name it binds it under"
                 )),
                 Some(true) if is_python_builtin(symbol, self.minor, false) => Some(format!(
                     "`{symbol}` is a module-level `private` symbol shadowing the builtin, which \

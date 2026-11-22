@@ -115,6 +115,7 @@ impl Language {
     }
 }
 
+use std::cell::Cell;
 use std::fmt::Write;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -198,7 +199,7 @@ pub fn build_module<'a>(
     let underscores = by_transforms::repeated_underscore_lowerings(model, suite);
     let written = by_transforms::WrittenNames::new(source.as_str()).with_lowerings(&underscores);
     let soundness = by_transforms::soundness_sites(model, written, suite, soundness);
-    let private = module_private::ModulePrivate::of(model, source.as_str(), target);
+    let private = module_private::ModulePrivate::of(model, source.as_str(), suite, twin.as_ref());
     let types = evaluated_types::EvaluatedTypes::of(
         model,
         language,
@@ -16116,17 +16117,22 @@ impl Lowering<'_, '_> {
         if !spelling.reads_module_private() {
             return Ok(spelling.source());
         }
-        if !self.private.decided() {
-            return Err(Decline::new(
-                "a soundness check on a `private` class, where the module could not be \
-                 transpiled to say what name it binds the class under, is not lowered",
-            ));
-        }
-        Ok(spelling.spelled(
-            |symbol| self.private.bound_as(symbol).to_owned(),
+        let unsaid = Cell::new(false);
+        let name = spelling.spelled(
+            |symbol| {
+                unsaid.set(unsaid.get() || !self.private.decided(symbol));
+                self.private.bound_as(symbol).to_owned()
+            },
             |_| String::new(),
             ToOwned::to_owned,
-        ))
+        );
+        if unsaid.get() {
+            return Err(Decline::new(
+                "a soundness check on a `private` class, where the python the module runs does \
+                 not say what name it binds the class under, is not lowered",
+            ));
+        }
+        Ok(name)
     }
 
     /// make a resolved soundness check on `value`, held as `ty`, handing nothing on:

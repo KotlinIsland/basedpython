@@ -9,7 +9,7 @@ pub(crate) mod type_info;
 
 pub use config::{Config, FloatLiteralLowering, PythonVersion, SoundnessPositions};
 pub use transforms::repeated_underscore::{
-    PrivateNames, UnderscoreLowerings, WrittenNames, positional_only_count, python_parameter_name,
+    UnderscoreLowerings, WrittenNames, positional_only_count, python_parameter_name,
     repeated_underscore_lowerings,
 };
 pub use transforms::soundness::{SoundnessSites, soundness_sites};
@@ -26,7 +26,7 @@ pub mod entry_point {
 use columns::Columns;
 use source_map::Replacement;
 use transforms::quotes::WrittenQuotes;
-use transforms::repeated_underscore::{CodeNames, SynthesizedClasses};
+use transforms::repeated_underscore::{CodeNames, PrivateNames, SynthesizedClasses};
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -187,34 +187,18 @@ pub fn transpile_analysed_at(
     config: &Config,
     python_version: PythonVersion,
 ) -> Result<String, String> {
-    transpile_with_report(source, config, python_version).map(|(output, _, _)| output)
-}
-
-/// the name each module-level `private` symbol of `source` is bound under in the module
-/// [`transpile_analysed_at`] writes for it, which is the transpile's own decision: a symbol
-/// takes another name where the module already has the one it would take
-/// ([`PrivateNames`])
-pub fn private_names_analysed_at(
-    source: &str,
-    config: &Config,
-    python_version: PythonVersion,
-) -> Result<PrivateNames, String> {
-    transpile_with_report(source, config, python_version).map(|(_, _, private)| private)
+    transpile_with_report(source, config, python_version).map(|(output, _)| output)
 }
 
 /// Like [`transpile_analysed_at`], and also reports what the emitted python
-/// needs installed to run, and the name it binds each `private` symbol under.
+/// needs installed to run.
 fn transpile_with_report(
     source: &str,
     config: &Config,
     python_version: PythonVersion,
-) -> Result<(String, RuntimeRequirements, PrivateNames), String> {
+) -> Result<(String, RuntimeRequirements), String> {
     if config.is_python {
-        return Ok((
-            source.to_owned(),
-            RuntimeRequirements::default(),
-            PrivateNames::default(),
-        ));
+        return Ok((source.to_owned(), RuntimeRequirements::default()));
     }
     verify_destructuring_target(source, config).map_err(|e| e.message)?;
 
@@ -342,7 +326,7 @@ fn transpile_with_report(
     verify_syntax(&final_output, &author).map_err(|e| e.message)?;
     verify_target_syntax(&final_output, config).map_err(|e| e.message)?;
 
-    Ok((final_output, requirements, private_names))
+    Ok((final_output, requirements))
 }
 
 /// Transpile using ty's full type inference. `db` and `file` must already

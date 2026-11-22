@@ -562,6 +562,41 @@ def deletes() -> None:
 }
 
 #[test]
+fn a_private_symbol_the_python_says_nothing_of_leaves_the_others_read() {
+    // the python an `enum class` is written as has no line of the source's, so it says
+    // nothing of the name the class is bound under. a frame reading it declines, and one
+    // reading another `private` symbol reads the name the module binds that one under
+    let source = "\
+private LIMIT: int = 5
+
+private enum class Mode:
+    case Fast
+    case Slow
+
+def scale(x: int) -> int:
+    return x * LIMIT
+
+def mode() -> object:
+    return Mode.Fast
+";
+    let reasons = declines(source);
+    assert!(
+        !reasons.iter().any(|(declined, _)| declined == "scale"),
+        "{reasons:?}"
+    );
+    let mode = reasons
+        .iter()
+        .find(|(declined, _)| declined == "mode")
+        .map(|(_, reason)| reason.as_str())
+        .unwrap_or_default();
+    assert!(
+        mode.contains("the python the module runs does not say what name it binds it under"),
+        "{reasons:?}"
+    );
+    assert!(ir(source).contains("= global _LIMIT\n"));
+}
+
+#[test]
 fn a_private_symbol_the_module_has_a_name_for_reads_the_next_name() {
     // `_LIMIT` is the module's own, so the transpile binds `private LIMIT` as `_LIMIT2`
     let ir = ir("\
@@ -674,11 +709,15 @@ class Derived(Base):
     with_source(source, |db, env, model, suite| {
         let module =
             crate::build_module(db, env, model, suite, "app", crate::Language::BasedPython);
-        let private = crate::module_private::ModulePrivate::of(
+        let twin = crate::twin::Twin::of(
+            db.into(),
             model,
-            source,
-            model.program_file().python_version(model.db()),
-        );
+            suite,
+            &by_transforms::Config::default(),
+            model.program_file().python_version(db),
+        )
+        .expect("the module transpiles");
+        let private = crate::module_private::ModulePrivate::of(model, source, suite, Some(&twin));
         let mut derived = module
             .classes
             .iter()
@@ -728,12 +767,16 @@ fn a_namespace_read_by_the_declared_name_of_a_private_symbol_declines() {
     // one that reaches the namespace by the name the source declares finds nothing there, so
     // it declines rather than reading whatever the name holds instead
     let source = "private LIMIT: int = 3\n";
-    with_source(source, |_, _, model, _| {
-        let private = crate::module_private::ModulePrivate::of(
+    with_source(source, |db, _, model, suite| {
+        let twin = crate::twin::Twin::of(
+            db.into(),
             model,
-            source,
-            model.program_file().python_version(model.db()),
-        );
+            suite,
+            &by_transforms::Config::default(),
+            model.program_file().python_version(db),
+        )
+        .expect("the module transpiles");
+        let private = crate::module_private::ModulePrivate::of(model, source, suite, Some(&twin));
         let reading = |name: &str| {
             let mut builder = FunctionBuilder::new("reads", RType::OBJECT);
             let dest = builder.temp(RType::OBJECT);

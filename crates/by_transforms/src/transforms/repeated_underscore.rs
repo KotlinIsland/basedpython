@@ -288,12 +288,8 @@ impl SynthesizedClasses {
 /// ```
 ///
 /// a name the author already wrote with a leading underscore is emitted as written
-///
-/// the native compiler reads a `private` symbol from the module the transpiler emits, so it
-/// asks this for the name rather than deciding one of its own
-/// ([`crate::private_names_analysed_at`])
 #[derive(Debug, Default)]
-pub struct PrivateNames {
+pub(crate) struct PrivateNames {
     emitted: HashMap<String, String>,
     /// the names in `emitted` a symbol's own spelling does not account for, which every
     /// name a lowering takes afterwards has to stay clear of
@@ -336,12 +332,6 @@ impl PrivateNames {
             private.emitted.insert(symbol.to_owned(), emitted);
         }
         private
-    }
-
-    /// the name the module-level `private` symbol `symbol` is emitted under, or `None` when
-    /// the module declares no `private` symbol of that name
-    pub fn emitted(&self, symbol: &str) -> Option<&str> {
-        self.emitted.get(symbol).map(String::as_str)
     }
 }
 

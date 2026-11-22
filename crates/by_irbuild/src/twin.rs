@@ -7,7 +7,7 @@
 //! declared. so it is transpiled out of the database the module is lowered from, and the same
 //! transpile answers what the lowering asks of the interpreted build
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::panic::AssertUnwindSafe;
 
 use by_ir::function::Untranspiled;
@@ -16,7 +16,8 @@ use by_transforms::columns::Columns;
 use ruff_db::files::{File, system_path_to_file};
 use ruff_db::panic::PanicActivity;
 use ruff_python_ast::visitor::{Visitor, walk_stmt};
-use ruff_python_ast::{PythonVersion, Stmt};
+use ruff_python_ast::{ModModule, PythonVersion, Stmt};
+use ruff_python_parser::Parsed;
 use ty_project::{Db as _, ProjectDatabase, TestDb, catch_panic};
 use ty_python_semantic::SemanticModel;
 
@@ -110,9 +111,17 @@ pub(crate) struct Twin {
     pub(crate) python: String,
     /// where each line and column of it comes from, unless the module is a stub
     pub(crate) origins: Option<(Vec<Option<u32>>, Columns)>,
+    parsed: OnceCell<Option<Parsed<ModModule>>>,
 }
 
 impl Twin {
+    /// the syntax tree of the python, where it parses
+    pub(crate) fn parsed(&self) -> Option<&Parsed<ModModule>> {
+        self.parsed
+            .get_or_init(|| ruff_python_parser::parse_module(&self.python).ok())
+            .as_ref()
+    }
+
     /// the python of the module `model` reads, whose statements are `suite`, transpiled for
     /// `target` as `config` says
     pub(crate) fn of(
@@ -143,6 +152,7 @@ impl Twin {
                 Ok(python) => Ok(Self {
                     python,
                     origins: None,
+                    parsed: OnceCell::new(),
                 }),
                 Err(message) => Err(Untranspiled {
                     message,
@@ -192,6 +202,7 @@ impl Twin {
         Ok(Self {
             python,
             origins: Some((lines, columns)),
+            parsed: OnceCell::new(),
         })
     }
 }
