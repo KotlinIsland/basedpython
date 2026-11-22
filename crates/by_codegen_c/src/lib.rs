@@ -2860,10 +2860,14 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
         // `METH_STATIC` and `METH_CLASS` are masked off before the calling convention
         // is read, so either combines with the fastcall the wrapper is written for.
         // what they change is the descriptor the type publishes — a `staticmethod` or a
-        // `classmethod_descriptor` rather than a plain `method_descriptor`
+        // `classmethod_descriptor` rather than a plain `method_descriptor`.
+        // `METH_COEXIST` keeps the method where `PyType_Ready` would leave the wrapper of the
+        // type slot, which takes no keywords: `c[1, flag=True]` in basedpython, and
+        // `c.__getitem__(1, flag=True)` in either language, call the method by its name
+        let coexists = method.name == "__getitem__";
         let _ = writeln!(
             out,
-            "    {{\"{}\", (PyCFunction)(void(*)(void)){}, METH_FASTCALL | METH_KEYWORDS{}, {}}},",
+            "    {{\"{}\", (PyCFunction)(void(*)(void)){}, METH_FASTCALL | METH_KEYWORDS{}{}, {}}},",
             method.name,
             method.wrapper_symbol(module.name.dotted()),
             method
@@ -2871,6 +2875,7 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
                 .method_flag()
                 .map(|flag| format!(" | {flag}"))
                 .unwrap_or_default(),
+            if coexists { " | METH_COEXIST" } else { "" },
             method_doc(method)
         );
     }
@@ -13545,6 +13550,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            basedpython: false,
             untranspiled: None,
             fallback_code: None,
             shims: None,
@@ -14970,6 +14976,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            basedpython: false,
             untranspiled: None,
             fallback_code: None,
             shims: None,
@@ -15460,6 +15467,7 @@ mod tests {
             }],
             lines: None,
             fallback_source: None,
+            basedpython: false,
             untranspiled: None,
             fallback_code: None,
             shims: None,

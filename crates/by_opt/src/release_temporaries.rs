@@ -452,6 +452,7 @@ mod tests {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            basedpython: false,
             untranspiled: None,
             fallback_code: None,
             shims: None,

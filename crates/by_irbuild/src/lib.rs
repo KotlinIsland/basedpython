@@ -175,6 +175,7 @@ pub fn build_module<'a>(
     let target = database.target_version(model);
     let unique_loop_bindings = language == Language::BasedPython && fallback.unique_loop_bindings;
     let mut module = ModuleIr::new(module_name);
+    module.basedpython = language == Language::BasedPython;
     let twin = match language {
         Language::BasedPython => match Twin::of(database, model, suite, &fallback, target) {
             Ok(twin) => Some(twin),

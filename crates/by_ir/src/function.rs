@@ -1304,6 +1304,9 @@ pub struct ModuleIr {
     /// declined functions exist, and the natively compiled functions are then
     /// installed over the top of their interpreted definitions
     pub fallback_source: Option<String>,
+    /// whether the module is written in basedpython, whose subscripts pass keywords:
+    /// `c[k, flag=True]` is a call of `c.__getitem__`
+    pub basedpython: bool,
     /// why a `.by` module has no [`Self::fallback_source`], where its transpile failed. such a
     /// module is not built
     pub untranspiled: Option<Untranspiled>,
@@ -1831,6 +1834,7 @@ impl ModuleIr {
             promoted: Vec::new(),
             lines: None,
             fallback_source: None,
+            basedpython: false,
             untranspiled: None,
             fallback_code: None,
             shims: None,

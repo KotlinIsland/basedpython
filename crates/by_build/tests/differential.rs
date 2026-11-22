@@ -51381,6 +51381,68 @@ Green ab 1.0 frozenset
 }
 
 #[test]
+fn a_subscript_passes_keywords_to_a_compiled_class() {
+    let Some(project) = AgreeingProject::new(
+        "kwsubscript",
+        &[(
+            "m",
+            "\
+class Cell:
+    def __getitem__(self, k: int, *, flag: bool = False) -> object:
+        return (k, flag)
+
+class Plain:
+    def __getitem__(self, k: int) -> int:
+        return k
+
+class Wider(Plain):
+    override def __getitem__(self, k: int) -> int:
+        return k + 1
+",
+        )],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import m
+print(m.Cell()[1], m.Cell().__getitem__(1, flag=True), m.Plain()[2], m.Plain().__getitem__(k=3))
+print(m.Wider()[4], m.Wider().__getitem__(k=5), [m.Plain.__getitem__(p, 6) for p in [m.Wider()]])
+print(tried(m.Plain().__getitem__))
+",
+        "\
+(1, False) (1, True) 2 3
+5 6 [6]
+TypeError: Plain.__getitem__() missing 1 required positional argument: 'k'",
+    );
+}
+
+#[test]
+fn a_python_class_takes_keywords_its_subscript_method_is_called_with() {
+    // the method is called by its name, so it is the one the type publishes under it
+    // rather than the wrapper of the slot it fills
+    agree_python(
+        "kwsubscriptpy",
+        "\
+class Cell:
+    def __getitem__(self, k, *, flag=False):
+        return (k, flag)
+
+class Sub(Cell):
+    pass
+",
+        &[
+            "m.Cell()[1]",
+            "m.Cell().__getitem__(2, flag=True)",
+            "m.Cell().__getitem__(k=3)",
+            "m.Sub().__getitem__(4, flag=True)",
+            "m.Cell.__getitem__(m.Sub(), 5, flag=True)",
+        ],
+    );
+}
+
+#[test]
 fn a_loop_shares_its_bindings_where_the_project_asks_for_pythons() {
     let source = "\
 def functions() -> list[int]:
