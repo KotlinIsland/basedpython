@@ -59,6 +59,43 @@ struct ClassSubscripts<'a> {
     in_type: bool,
 }
 
+/// whether `expr` holds a subscript this would write as a call of its helper, were `expr` read
+/// as a type that is evaluated
+pub(crate) fn holds_doubted_subscript(
+    types: &dyn TypeInfo,
+    expr: &Expr,
+    min_version: PythonVersion,
+) -> bool {
+    struct Finder<'a> {
+        types: &'a dyn TypeInfo,
+        min_version: PythonVersion,
+        found: bool,
+    }
+    impl<'ast> Visitor<'ast> for Finder<'_> {
+        fn visit_expr(&mut self, expr: &'ast Expr) {
+            self.found |= matches!(
+                expr,
+                Expr::Subscript(subscript)
+                    if self
+                        .types
+                        .class_subscript_is_unattested(&subscript.value, self.min_version)
+                        || (self.types.subscript_specializes(&subscript.value)
+                            && self.types.subscript_calls_the_class(&subscript.value))
+            );
+            if !self.found {
+                walk_expr(self, expr);
+            }
+        }
+    }
+    let mut finder = Finder {
+        types,
+        min_version,
+        found: false,
+    };
+    finder.visit_expr(expr);
+    finder.found
+}
+
 impl ClassSubscripts<'_> {
     fn visit_reading(&mut self, expr: &Expr, in_type: bool) {
         let previous = std::mem::replace(&mut self.in_type, in_type);
@@ -291,6 +328,43 @@ mod tests {
     fn a_class_subscript_inside_an_annotation_is_quoted_with_it() {
         let out = out("def f(x: () -> map[int]) -> None: ...\n");
         assert!(!out.contains("_by_subscript"), "{out}");
+    }
+
+    /// a type that lowers to a class is declared ahead of the module, and its class holds the
+    /// types written in it as annotations, which are quoted as any other class's are
+    #[test]
+    fn a_class_subscript_in_a_type_declared_as_a_class_is_quoted() {
+        for (source, member) in [
+            ("type D = (n: map[int], m: int)\n", "    n: \"map[int]\"\n"),
+            (
+                "type D = ((n: dict[str, map[int]], m: int)) -> str\n",
+                "    n: \"dict[str, map[int]]\"\n",
+            ),
+            (
+                "x: ((n: map[int], m: int)) -> str\n",
+                "    n: \"map[int]\"\n",
+            ),
+            ("type D = {\"k\": map[int]}\n", "    k: \"map[int]\"\n"),
+            (
+                "type D = ({\"k\": map[int]}) -> str\n",
+                "    k: \"map[int]\"\n",
+            ),
+            ("type D = protocol(a: map[int])\n", "    a: \"map[int]\"\n"),
+            (
+                "def f[T: (protocol(def m(self) -> map[int])) -> int](x: T): ...\n",
+                "    def m(self) -> \"map[int]\": ...\n",
+            ),
+        ] {
+            let out = out(source);
+            assert!(out.contains(member), "{source}{out}");
+        }
+        // from 3.14 the runtime subscripts it
+        let memoryview = "type D = (n: memoryview[int], m: int)\n";
+        assert!(
+            out(memoryview).contains("    n: \"memoryview[int]\"\n"),
+            "{}",
+            out(memoryview)
+        );
     }
 
     #[test]

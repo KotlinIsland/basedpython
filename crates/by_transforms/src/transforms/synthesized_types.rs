@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 
 use indexmap::IndexMap;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, Stmt};
+use ruff_python_ast::{Expr, PythonVersion, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::AnonNamedTupleId;
 
@@ -39,8 +39,9 @@ use crate::config::Config;
 use crate::type_info::TypeInfo;
 
 /// the lowerings a pass writes itself when it replaces a type with a class whose body the namer
-/// printed: every lowering the shared type-expression lowerer writes, a `typeof` among them, and
-/// each synthesized type nested inside, which is written as its class
+/// printed: every lowering the shared type-expression lowerer writes, a `typeof` among them,
+/// each synthesized type nested inside, which is written as its class, and a subscript the
+/// runtime refuses, which the class's annotation is quoted for
 pub(crate) const CLASS_BODY: &[Lowering] = &[
     Lowering::Callable,
     Lowering::OptionalType,
@@ -57,6 +58,7 @@ pub(crate) const CLASS_BODY: &[Lowering] = &[
     Lowering::ProtocolType,
     Lowering::TypedDictLiteral,
     Lowering::KwSubscript,
+    Lowering::ClassSubscript,
 ];
 
 /// which kind of class a synthesized type lowers to
@@ -201,6 +203,7 @@ pub(crate) struct Namer<'src> {
     typed_dict_base: typed_dict_literal::TypedDictBase,
     /// what an inline `protocol(...)` lowers onto
     protocol_base: super::protocol_base::ProtocolBase,
+    min_version: PythonVersion,
 }
 
 impl<'src> Namer<'src> {
@@ -229,7 +232,13 @@ impl<'src> Namer<'src> {
             needs_optional_runtime: false,
             typed_dict_base: typed_dict_literal::TypedDictBase::of(config),
             protocol_base: super::protocol_base::ProtocolBase::of(config),
+            min_version: config.min_version,
         }
+    }
+
+    /// the oldest python the module is written for
+    pub(crate) fn min_version(&self) -> PythonVersion {
+        self.min_version
     }
 
     /// what the checker knows of the module

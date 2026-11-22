@@ -29,6 +29,7 @@ use crate::types::function::{FunctionType, OverloadLiteral};
 use crate::types::generics::{GenericContext, Specialization, walk_specialization_types};
 use crate::types::protocol_class::{InlineProtocolMemberForm, ProtocolInterface};
 use crate::types::recursive::RecursiveType;
+use crate::types::reified_infer::class_subscript_is_refused;
 use crate::types::signatures::{
     NarrowingGuard, NarrowingGuardKind, Parameter, Parameters, ParametersKind, Signature,
 };
@@ -136,6 +137,14 @@ enum NumericTowerDisplay {
     Expanded,
 }
 
+/// basedpython: which types a display writes as the class of their values
+#[derive(Debug, Clone, Copy)]
+struct NominalValues {
+    /// whether a float and a complex literal are among them, beside the templates and the dict
+    /// literal types that always are
+    numbers: bool,
+}
+
 /// Settings for displaying types and signatures
 #[derive(Debug, Clone, Default)]
 #[expect(
@@ -190,6 +199,10 @@ pub struct DisplaySettings<'db> {
     /// it, but emitting one as python would evaluate `_I + 1` on a `TypeVar` object at
     /// import time.
     reduce_symbolic_operations: bool,
+    /// basedpython: whether a type whose basedpython spelling python reads as a value — a
+    /// template, `f"a{int}"`, a float, `1.5`, a dict literal type, `{"a": int}` — is shown as the
+    /// class of its values. only ever set by the transpiler, which may spell a float itself
+    nominal_values: Option<NominalValues>,
     /// Type parameters that the place a type is written declares, or is inside the scope of, each
     /// with the name it is written by there, which an annotation there can hold. Any other type
     /// variable is shown with the scope that binds it, which no annotation can.
@@ -233,6 +246,17 @@ impl<'db> DisplaySettings<'db> {
     pub fn with_reduced_symbolic_operations(&self) -> Self {
         Self {
             reduce_symbolic_operations: true,
+            ..self.clone()
+        }
+    }
+
+    /// basedpython: show a type whose basedpython spelling python reads as a value as the class of
+    /// its values, a float and a complex too where `numbers`. only the transpiler's synthesized
+    /// annotations use this
+    #[must_use]
+    pub fn with_nominal_values(&self, numbers: bool) -> Self {
+        Self {
+            nominal_values: Some(NominalValues { numbers }),
             ..self.clone()
         }
     }
@@ -1129,6 +1153,9 @@ pub struct SourceSpelling {
     /// those of [`Self::bare_classes`] that are module-level `private` symbols of the file,
     /// which the transpiler emits under a name of its own
     pub module_private_classes: Vec<String>,
+    /// whether [`Self::text`] subscripts a class that the runtime refuses to subscript, as
+    /// `map[str]` does, so it raises where it is evaluated
+    pub refuses_subscript: bool,
 }
 
 /// Collects every class a type names, so each can be spelled for a particular file.
@@ -1137,6 +1164,9 @@ struct ClassCollector<'a, 'db> {
     /// whether the display writes a symbolic operation as the type it reduces to, whose
     /// classes are then the ones written
     reduce_symbolic_operations: bool,
+    /// whether the display writes a type python reads as a value as the class of its values, which
+    /// is then the one written
+    nominal_values: Option<NominalValues>,
     visited_types: RefCell<FxHashSet<Type<'db>>>,
     classes: RefCell<Vec<ClassLiteral<'db>>>,
 }
@@ -1157,6 +1187,11 @@ impl<'db> TypeVisitor<'db> for ClassCollector<'_, 'db> {
     }
 
     fn visit_type(&self, db: &'db dyn Db, ty: Type<'db>) {
+        if let Some(nominal) = self.nominal_values
+            && let Some(class) = ty.class_of_spelled_value(db, self.env, nominal)
+        {
+            return self.visit_type(db, class);
+        }
         match ty {
             Type::ClassLiteral(class) => self.record(class),
             Type::LiteralValue(literal) => {
@@ -1187,6 +1222,37 @@ impl<'db> TypeVisitor<'db> for ClassCollector<'_, 'db> {
 }
 
 impl<'db> Type<'db> {
+    /// basedpython: the class of this type's values, where python reads what basedpython spells the
+    /// type as as a value: a template, a float or a dict literal type
+    fn class_of_spelled_value(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        nominal: NominalValues,
+    ) -> Option<Type<'db>> {
+        match self {
+            Type::LiteralValue(literal) => match literal.kind() {
+                LiteralValueTypeKind::Template(_) => Some(literal.fallback_instance(db, env)),
+                LiteralValueTypeKind::Float(_) | LiteralValueTypeKind::Complex(_)
+                    if nominal.numbers =>
+                {
+                    Some(literal.fallback_instance(db, env))
+                }
+                _ => None,
+            },
+            Type::TypedDict(TypedDictType::Class(ClassType::NonGeneric(
+                ClassLiteral::DynamicTypedDict(literal),
+            ))) if literal.synthesized_shape(db).is_some() => {
+                Some(KnownClass::Dict.to_specialized_instance(
+                    db,
+                    env,
+                    &[KnownClass::Str.to_instance(db, env), Type::object()],
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// basedpython: spell this type as a python type expression that resolves inside `file`,
     /// along with the modules that spelling needs imported.
     ///
@@ -1207,6 +1273,7 @@ impl<'db> Type<'db> {
         let collector = ClassCollector {
             env,
             reduce_symbolic_operations: settings.reduce_symbolic_operations,
+            nominal_values: settings.nominal_values,
             visited_types: RefCell::default(),
             classes: RefCell::default(),
         };
@@ -1314,6 +1381,9 @@ impl<'db> Type<'db> {
             .map(|name| (*name).to_owned())
             .collect();
         let bare_classes = bare.into_iter().map(str::to_owned).collect();
+        let refuses_subscript = classes
+            .iter()
+            .any(|class| class_subscript_is_refused(db, env, Type::ClassLiteral(*class)));
 
         let settings = DisplaySettings {
             qualified: Rc::new(qualified),
@@ -1325,6 +1395,7 @@ impl<'db> Type<'db> {
             bare_classes,
             reads_nested_class,
             module_private_classes,
+            refuses_subscript,
         })
     }
 }
@@ -1358,7 +1429,11 @@ fn file_binds_class<'db>(
     class: ClassLiteral<'db>,
 ) -> bool {
     let binds = |place: Place<'db>| matches!(place, Place::Defined(defined) if defined.ty == Type::ClassLiteral(class));
-    binds(global_symbol(db, file, name).place) || binds(builtins_symbol(db, env, name).place)
+    // a name the file binds is no builtin's there
+    match global_symbol(db, file, name).place {
+        Place::Undefined => binds(builtins_symbol(db, env, name).place),
+        global @ Place::Defined(_) => binds(global),
+    }
 }
 
 /// What a file's module scope already binds the leading name of a qualified spelling to.
@@ -1902,6 +1977,13 @@ impl<'db> FmtDetailed<'db> for DisplayRepresentation<'_, 'db> {
     fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         let env = self.env;
         let db = self.db;
+        if let Some(nominal) = self.settings.nominal_values
+            && let Some(class) = self.ty.class_of_spelled_value(db, env, nominal)
+        {
+            return class
+                .display_with(db, env, self.settings.clone())
+                .fmt_detailed(f);
+        }
         match self.ty {
             Type::Dynamic(dynamic) => {
                 if dynamic.is_todo() {

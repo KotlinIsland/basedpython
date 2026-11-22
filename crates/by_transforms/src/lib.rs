@@ -940,7 +940,8 @@ fn run_cleanup_round(
         return Err(err.clone());
     }
 
-    if anon.edits.is_empty() && !anon.needs_import && synthesized.is_empty() {
+    let mut edits = anon.take_text_edits();
+    if edits.is_empty() && !anon.needs_import && synthesized.is_empty() {
         return Ok(CleanupRound::Unchanged);
     }
     // an earlier run over the pre-splice source already emitted a class (and its
@@ -980,7 +981,6 @@ fn run_cleanup_round(
             push_missing(&mut preamble, class_def.trim_end_matches('\n'));
         }
     }
-    let mut edits = anon.edits;
     for kind in [
         transforms::synthesized_types::SynthesizedKind::TypedDict,
         transforms::synthesized_types::SynthesizedKind::Protocol,

@@ -60,6 +60,69 @@ reveal_type(a.name)  # revealed: "asdf"
 reveal_type(a.age)  # revealed: 20
 ```
 
+### A value of any expression
+
+```by
+class Box:
+    size: int = 3
+
+box: Box? = Box()
+count: int? = None
+point = (x=box?.size, y=count ?? 2, z=(1, "a").1, w=(v=list[int?](), u=1), text="""
+    a
+      b
+    """)
+reveal_type(point.x)  # revealed: int
+reveal_type(point.y)  # revealed: 2
+reveal_type(point.z)  # revealed: "a"
+assert point.x == 3
+assert point.y == 2
+assert point.z == "a"
+assert point.w.v == []
+assert point.text == "a\n  b"
+```
+
+### A field of a class python refuses to subscript
+
+```by
+type Shape = (n: map[int], m: int)
+type Read = ((n: dict[str, zip[int]], m: int)) -> str
+
+def total(shape: (n: map[int], m: int)) -> int:
+    return sum(shape.n) + shape.m
+
+assert total((map(int, ["1", "2"]), 3)) == 6
+
+value = (n=map(int, ["1"]), m=list[map[int]]())
+assert list(value.n) == [1]
+```
+
+### A field of a type python has no expression for
+
+```by
+def name() -> f"a{int}"?:
+    return "a1"
+
+def ratio(r: 1.0?):
+    return (r=r, rs=[r], y=1)
+
+value = (x=name(), xs=[name()], y=1)
+assert value.x == "a1"
+assert value.xs == ["a1"]
+assert ratio(1.0).r == 1.0
+
+def keyed(k: {"a": int}?):
+    return (k=k, ks=[k], y=1)
+
+assert keyed({"a": 1}).k == {"a": 1}
+
+def checked(v: object):
+    return (x=v cast? f"a{int}", y=1)
+
+assert checked("a1").x == "a1"
+assert checked("b").x is None
+```
+
 ### Mixed positional and named value fields
 
 ```by

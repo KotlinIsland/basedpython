@@ -3270,6 +3270,21 @@ mod subsumed_lowerings {
             "a_class_subscript_inside_a_type_the_callable_lowering_writes_goes_through_the_helper",
         ),
         (
+            "AnonNamedTuplePass",
+            Lowering::ClassSubscript,
+            "a_class_subscript_in_a_type_declared_as_a_class_is_quoted",
+        ),
+        (
+            "TypedDictLiteralPass",
+            Lowering::ClassSubscript,
+            "a_class_subscript_in_a_type_declared_as_a_class_is_quoted",
+        ),
+        (
+            "ProtocolTypePass",
+            Lowering::ClassSubscript,
+            "a_class_subscript_in_a_type_declared_as_a_class_is_quoted",
+        ),
+        (
             "CallableSyntaxPass",
             Lowering::RuntimeVariance,
             "a_type_written_in_a_callable_keeps_what_it_tells",

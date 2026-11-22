@@ -42,6 +42,8 @@ use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_text_size::Ranged;
 use ty_python_semantic::AnonNamedTupleId;
 
+use crate::transforms::ast_driver::Fragment;
+use crate::transforms::class_subscript::holds_doubted_subscript;
 use crate::transforms::quotes::WrittenQuotes;
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::synthesized_types::{Namer, SynthesizedKind, SynthesizedTypes};
@@ -147,12 +149,15 @@ pub(crate) fn type_shape(
 /// The class body is hoisted to module scope, ahead of everything the module binds, the generics
 /// polyfill's declarations among them, so a field naming one of those — a type parameter read
 /// by the name the polyfill declares it under, a class defined further down — is a forward
-/// reference there, and the annotation is written as a string.
+/// reference there, and the annotation is written as a string. so is one holding a subscript
+/// that raises where it is evaluated, as it is in any other class body.
 fn field_type(namer: &mut Namer, expr: &Expr) -> String {
     let lowered = namer.lower(expr);
     let renamed = namer.read_type_parameters(expr.range(), &lowered);
-    let forward = renamed != lowered || reads_a_module_binding(namer.types(), expr);
-    if forward && !lowered.is_empty() {
+    let quoted = renamed != lowered
+        || reads_a_module_binding(namer.types(), expr)
+        || holds_doubted_subscript(namer.types(), expr, namer.min_version());
+    if quoted && !lowered.is_empty() {
         namer.quotes.quote(&renamed)
     } else {
         renamed
@@ -193,7 +198,9 @@ pub(crate) struct AnonNamedTuple<'src> {
     /// every type form's class, named together with the other kinds of synthesized type, whose
     /// shapes a value form or a coerced tuple of the same shape reuses
     synthesized: std::rc::Rc<SynthesizedTypes>,
-    pub(crate) edits: Vec<Fix>,
+    edits: Vec<Fix>,
+    /// each value form, with the call that constructs it written around its values
+    value_forms: Vec<(ruff_text_size::TextRange, Vec<Fragment>)>,
     /// Insertion-ordered map of shape → synthesized class name. Visitor
     /// processes nested anonymous-named-tuple expressions before their
     /// containing expression (post-order), so a class is defined before
@@ -256,6 +263,7 @@ impl<'src> AnonNamedTuple<'src> {
             types,
             config,
             edits: Vec::new(),
+            value_forms: Vec::new(),
             shapes: synthesized.named_tuples().clone(),
             // every synthesized type, of whichever kind, is written as its class wherever source
             // text this copies into the output holds one
@@ -468,24 +476,41 @@ impl<'src> AnonNamedTuple<'src> {
         // Render constructor call: `ClassName(v1, v2, ...)` using positional
         // args sourced from each field's value expression. We `render_subbed_value`
         // so a nested anon-NT inside any value gets substituted with its own
-        // class-constructor call rather than emitted verbatim.
+        // class-constructor call rather than emitted verbatim. Where the driver splices the
+        // call the values are passed through, for whatever lowers inside them.
+        let class_name = self.class_name_for(shape, tuple.range());
         let mut value_args: Vec<String> = Vec::with_capacity(tuple.elts.len());
-        for elt in &tuple.elts {
+        let mut fragments = vec![Fragment::Lit(format!("{class_name}("))];
+        for (index, elt) in tuple.elts.iter().enumerate() {
             let value_expr = match elt {
                 Expr::Named(named) => named.value.as_ref(),
                 other => other,
             };
             value_args.push(self.render_subbed_value(value_expr.range()));
+            if index > 0 {
+                fragments.push(Fragment::Lit(", ".to_owned()));
+            }
+            fragments.push(Fragment::Src(value_expr.range()));
         }
-        let class_name = self.class_name_for(shape, tuple.range());
+        fragments.push(Fragment::Lit(")".to_owned()));
         self.needs_import = true;
-        let constructor_call = format!("{class_name}({})", value_args.join(", "));
-        self.range_to_value_render
-            .push((tuple.range(), constructor_call.clone()));
-        self.edits.push(Fix::safe_edit(Edit::range_replacement(
-            constructor_call,
+        self.range_to_value_render.push((
             tuple.range(),
-        )));
+            format!("{class_name}({})", value_args.join(", ")),
+        ));
+        self.value_forms.push((tuple.range(), fragments));
+    }
+
+    /// take every edit as text, a value form's values among them as the source has them apart
+    /// from the named tuples and synthesized types in them
+    pub(crate) fn take_text_edits(&mut self) -> Vec<Fix> {
+        let mut edits = std::mem::take(&mut self.edits);
+        edits.extend(
+            self.range_to_value_render
+                .iter()
+                .map(|(range, call)| Fix::safe_edit(Edit::range_replacement(call.clone(), *range))),
+        );
+        edits
     }
 
     /// the name of the class declaring `shape`, one class per shape
@@ -685,6 +710,7 @@ impl super::ast_driver::TypeAwarePass for AnonNamedTuplePass<'_> {
         }
         ctx.type_only_imports.extend(inner.type_only_imports.take());
         ctx.required_imports.extend(inner.typing_imports.take());
+        ctx.template_edits.append(&mut inner.value_forms);
         for fix in std::mem::take(&mut inner.edits) {
             for edit in fix.edits() {
                 let range = edit.range();
@@ -715,6 +741,42 @@ mod tests {
             }
         }
         unreachable!("the hashes of four billion shapes cannot all differ")
+    }
+
+    /// a value form passes its values through, for whatever lowers in them
+    #[test]
+    fn a_value_form_keeps_what_lowers_in_its_values() {
+        let out = transpile(
+            indoc! {"
+                class B:
+                    c: int = 1
+
+                b: B? = B()
+                a = (x=b?.c, y=(z=list[int?](), w=b ?? B()))
+            "},
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("(None if b is None else b.c), _AnonNamedTuple_"),
+            "{out}"
+        );
+        assert!(
+            out.contains("(list[int | None](), b if b is not None else B()))\n"),
+            "{out}"
+        );
+    }
+
+    /// a field whose value is of a type python refuses to spell is declared by a string
+    #[test]
+    fn a_field_of_a_class_python_refuses_to_subscript_is_quoted() {
+        for source in [
+            "a = (x=map(str, [1]), y=1)\n",
+            "def f(a: (x: map[str], y: int)): ...\nf((map(str, [1]), 1))\n",
+        ] {
+            let out = transpile(source, &Config::test_default()).unwrap();
+            assert!(out.contains("    x: \"map[str]\"\n"), "{out}");
+        }
     }
 
     /// a class is named after 32 bits of its shape's hash, which two shapes can share. the

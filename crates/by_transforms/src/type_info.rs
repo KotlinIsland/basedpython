@@ -107,6 +107,9 @@ pub(crate) struct SynthesizedType {
     /// binds further down, or the class being defined, or one nested in it. evaluated there it
     /// raises, so it is written as a string
     pub(crate) forward: bool,
+    /// whether the text subscripts a class that the runtime refuses to subscript. evaluated it
+    /// raises, so it is written as a string
+    pub(crate) refuses_subscript: bool,
     /// the module-level `private` classes the text names, each written bare and read
     /// nowhere in the text but as that class
     pub(crate) module_private: Vec<String>,
@@ -180,7 +183,7 @@ impl SynthesizedType {
     /// [`PassContext::annotations_evaluated`]: crate::transforms::ast_driver::PassContext::annotations_evaluated
     pub(crate) fn annotation_in(&self, written: WrittenNames, evaluated: bool) -> String {
         let text = self.text_in(written);
-        if evaluated && (!self.modules.is_empty() || self.forward) {
+        if evaluated && (!self.modules.is_empty() || self.forward || self.refuses_subscript) {
             crate::transforms::source_util::string_repr(&text)
         } else {
             text
@@ -1179,7 +1182,15 @@ impl TypeInfo for LoweringModel<'_> {
         // `final A`, which has no python spelling at all, and the annotation a reader
         // would write for it is `A`
         let promoted = ty.promote(db, &env).promote_class_literals(db, &env);
-        spell_for_python(db, &env, self, promoted, min_version, false, None)
+        spell_for_python(
+            db,
+            &env,
+            self,
+            promoted,
+            min_version,
+            LiteralSpelling::None,
+            None,
+        )
     }
 
     fn is_return_value_marker(&self, name: &ExprName) -> bool {
@@ -1581,7 +1592,15 @@ impl TypeInfo for LoweringModel<'_> {
         let env = self.program_environment();
         let ty = expr.inferred_type(self)?;
         let promoted = ty.promote(db, &env).promote_class_literals(db, &env);
-        spell_for_python(db, &env, self, promoted, min_version, false, None)
+        spell_for_python(
+            db,
+            &env,
+            self,
+            promoted,
+            min_version,
+            LiteralSpelling::None,
+            None,
+        )
     }
 
     fn template_literal_strings(&self, expr: &Expr) -> Option<Vec<String>> {
@@ -1610,7 +1629,7 @@ impl TypeInfo for LoweringModel<'_> {
             self,
             ty,
             min_version,
-            true,
+            LiteralSpelling::Source,
             Some(expr),
         )
     }
@@ -1908,7 +1927,15 @@ impl TypeInfo for LoweringModel<'_> {
         // `<class 'int'>`); `type[int]` is its promoted form, and the type ty
         // itself reads back off the undeclared attribute through an instance
         let promoted = ty.promote(db, &env).promote_class_literals(db, &env);
-        spell_for_python(db, &env, self, promoted, min_version, false, Some(expr))
+        spell_for_python(
+            db,
+            &env,
+            self,
+            promoted,
+            min_version,
+            LiteralSpelling::None,
+            Some(expr),
+        )
     }
 
     fn class_body_annotation_is_semantic(&self, class_def: &StmtClassDef) -> bool {
@@ -1940,8 +1967,15 @@ impl TypeInfo for LoweringModel<'_> {
                             BaseTypeArgument::Type(ty) => (ty, false),
                             BaseTypeArgument::Unpacked(ty) => (ty, true),
                         };
-                        let spelled =
-                            spell_for_python(db, &env, self, ty, min_version, false, base)?;
+                        let spelled = spell_for_python(
+                            db,
+                            &env,
+                            self,
+                            ty,
+                            min_version,
+                            LiteralSpelling::None,
+                            base,
+                        )?;
                         Some(if unpacked {
                             SpelledBaseArgument::Unpacked(spelled)
                         } else {
@@ -2039,7 +2073,16 @@ fn anon_named_tuple_construction<'db>(
                     min_version,
                 ))
             } else {
-                spell_for_python(db, &env, model, ty, min_version, true, None).map_or(
+                spell_for_python(
+                    db,
+                    &env,
+                    model,
+                    ty,
+                    min_version,
+                    LiteralSpelling::Python,
+                    None,
+                )
+                .map_or(
                     AnonNamedTupleField::Unspellable,
                     AnonNamedTupleField::Spelled,
                 )
@@ -2051,6 +2094,18 @@ fn anon_named_tuple_construction<'db>(
         id: class.id,
         fields,
     }
+}
+
+/// how [`spell_for_python`] spells a literal type
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiteralSpelling {
+    /// as `Literal` — which is not among the names basedpython imports for a synthesized
+    /// annotation, so a type holding one has no spelling
+    None,
+    /// as `Literal[1]`, whose import is asked for
+    Python,
+    /// as `Literal[1]`, with a float as basedpython writes it, for a caller that lowers that itself
+    Source,
 }
 
 /// Spell `ty` as a type expression the *emitted* file can resolve, or `None` when it has
@@ -2082,14 +2137,15 @@ fn spell_for_python<'db>(
     model: &LoweringModel<'db>,
     ty: Type<'db>,
     min_version: ruff_python_ast::PythonVersion,
-    literal: bool,
+    literals: LiteralSpelling,
     written_at: Option<&Expr>,
 ) -> Option<SynthesizedType> {
+    let settings = DisplaySettings::default().with_reduced_symbolic_operations();
     let spelling = ty.source_spelling_in(
         db,
         env,
         model.program_file(),
-        DisplaySettings::default().with_reduced_symbolic_operations(),
+        settings.with_nominal_values(literals != LiteralSpelling::Source),
     )?;
     let text = strip_binding_context_suffix(&spelling.text);
     let read = names_read(&text)?;
@@ -2102,7 +2158,7 @@ fn spell_for_python<'db>(
     let typing_names: Vec<&'static str> = read
         .iter()
         .filter(|name| !spelling.bare_classes.contains(name) && !modules.contains(name))
-        .filter_map(|name| typing_name(name, literal))
+        .filter_map(|name| typing_name(name, literals != LiteralSpelling::None))
         .collect();
 
     let forward = spelling.reads_nested_class
@@ -2118,6 +2174,7 @@ fn spell_for_python<'db>(
         modules,
         typing_names,
         forward,
+        refuses_subscript: spelling.refuses_subscript,
         module_private: spelling.module_private_classes,
     };
     resolvable_in_output(
