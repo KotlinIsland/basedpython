@@ -2227,7 +2227,8 @@ pub fn reverse_transpile(source: &str, config: &Config) -> Result<String, String
         reverse_transforms::empty_declarations::EmptyDeclarations::new(config.is_stub);
     let mut literal_types = reverse_transforms::literal_types::LiteralReverse::new(src, &model);
     let mut subscript = reverse_transforms::subscript::SubscriptReverse::new(src, &model);
-    let mut indent_string = reverse_transforms::dedent_string::IndentString::new(src);
+    let mut indent_string =
+        reverse_transforms::dedent_string::IndentString::new(src, module.suite());
     let mut type_mapping = reverse_transforms::type_mapping::TypeMappingReverse::new();
     let mut callable = {
         let c = reverse_transforms::callable::CallableReverse::new(src, &model);
@@ -2335,7 +2336,7 @@ pub fn reverse_transpile(source: &str, config: &Config) -> Result<String, String
     fixes.extend(empty_decls.edits);
     fixes.extend(literal_types.edits);
     fixes.extend(subscript.edits);
-    fixes.extend(indent_string.edits);
+    fixes.append(&mut indent_string.edits);
     fixes.extend(type_mapping.edits);
     fixes.extend(callable.edits);
     fixes.extend(intersection.edits);
@@ -2374,7 +2375,7 @@ pub fn reverse_transpile(source: &str, config: &Config) -> Result<String, String
     // an f-string `=` field prints the source text between its braces, so a rewrite of the
     // expression there would change what the program prints rather than only how it is
     // written. the `.by` written here has to print what this python printed, so those
-    // spans are left exactly as they are
+    // spans are left exactly as they are, but for a string that would hold other text
     //
     // a t-string reports every one of its fields that way, not only a `=` one, so all of
     // them are left alone for the same reason
@@ -2391,6 +2392,8 @@ pub fn reverse_transpile(source: &str, config: &Config) -> Result<String, String
             })
         });
     }
+
+    fixes.extend(indent_string.undedented(module.suite())?);
 
     let body = apply_transforms_once(src, fixes).0;
     // most reverse transforms swap an import-backed feature (`@dataclass`,

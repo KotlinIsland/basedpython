@@ -67,12 +67,7 @@ pub fn dedent_triple_quoted_body<'a>(
         return TripleQuotedDedent::Unchanged;
     }
 
-    let starts_text = |line: &BodyLine| {
-        let start = line.text.start();
-        !fields
-            .iter()
-            .any(|field| field.start() < start && start < field.end())
-    };
+    let starts_text = |line: &BodyLine| line.starts_text(fields);
     let is_blank = |line: &BodyLine| body[line.text].trim().is_empty();
     let text_lines = || {
         content
@@ -126,17 +121,28 @@ pub fn dedent_triple_quoted_body<'a>(
     TripleQuotedDedent::Dedents { indent, runs }
 }
 
-/// a line of a body
-struct BodyLine {
+/// a line of the body of a triple-quoted string
+pub struct BodyLine {
     /// the line, without the line ending after it
-    text: TextRange,
+    pub text: TextRange,
     /// where the line ending after it ends, which is the end of the body for the last line
     full_end: TextSize,
 }
 
-/// the lines of `body`, the last one being whatever follows its last line ending, even
-/// when that is nothing
-fn body_lines(body: &str) -> Vec<BodyLine> {
+impl BodyLine {
+    /// whether the line starts a line of the string's text, rather than continuing the code of
+    /// one of its replacement fields, whose ranges of the body, braces included, are `fields`
+    pub fn starts_text(&self, fields: &[TextRange]) -> bool {
+        let start = self.text.start();
+        !fields
+            .iter()
+            .any(|field| field.start() < start && start < field.end())
+    }
+}
+
+/// the lines of `body`, the text between the quotes of a triple-quoted string, the last one
+/// being whatever follows its last line ending, even when that is nothing
+pub fn body_lines(body: &str) -> Vec<BodyLine> {
     let mut lines = Vec::new();
     let mut start = TextSize::default();
     while let Some((index, ending)) = find_newline(&body[start.to_usize()..]) {

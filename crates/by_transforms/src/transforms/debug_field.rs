@@ -42,6 +42,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::str::normalize_newlines;
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor};
@@ -54,6 +55,7 @@ use ruff_python_ast::{
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::Fragment;
+use super::source_util::string_repr;
 
 /// the conversion python applies to a `=` field once the field is taken apart
 ///
@@ -177,7 +179,7 @@ fn fields(suite: &[Stmt]) -> Vec<(&InterpolatedElement, AnyStringFlags)> {
 /// an edit that covers the whole field, on the other hand, is a rewrite *of* the field —
 /// an f-string in a type position replaced by the type it names, say — and leaves nothing
 /// of the author's text to print
-pub(super) fn rewrites_expression(
+pub(crate) fn rewrites_expression(
     edit: TextRange,
     expression: TextRange,
     field: TextRange,
@@ -204,6 +206,85 @@ pub(crate) fn printed_expressions(suite: &[Stmt]) -> Vec<TextRange> {
         .into_iter()
         .filter_map(|(part, _)| part.debug_text.as_ref().map(|_| part.expression.range()))
         .collect()
+}
+
+/// what a `=` field taken apart is written as after its expression: up to its format spec, where
+/// it has one, and to its end otherwise. the expression is parenthesised so that whatever it
+/// lowered to still reads as the whole value of the field it moved into, ahead of the conversion
+fn after_expression(part: &InterpolatedElement) -> String {
+    let mut closing = String::from(")");
+    if let Some(conversion) = conversion_of(part).to_char() {
+        closing.push('!');
+        closing.push(conversion);
+    }
+    closing.push(if part.format_spec.is_some() { ':' } else { '}' });
+    closing
+}
+
+/// every way to write the prefix of a raw f-string
+const RAW_PREFIXES: &[&str] = &["rf", "rF", "Rf", "RF", "fr", "fR", "Fr", "FR"];
+
+/// the edits that take apart every `=` field of `suite` whose expression is `rewritten`, around
+/// that expression
+///
+/// a raw f-string that cannot hold the text the field prints is written as two, with that text
+/// in a string between them
+pub(crate) fn take_apart(
+    source: &str,
+    suite: &[Stmt],
+    rewritten: impl Fn(TextRange) -> bool,
+) -> Result<Vec<Fix>, String> {
+    let fields = fields(suite);
+    let mut edits = Vec::new();
+    for (part, flags) in &fields {
+        let expression = part.expression.range();
+        let Some(debug) = &part.debug_text else {
+            continue;
+        };
+        if !rewritten(expression) {
+            continue;
+        }
+        let text = normalize_newlines(debug.as_str());
+        let written = if let Some(literal) = as_literal_text(&text, *flags, Braces::Double) {
+            literal
+        } else {
+            let quotes = flags.quote_str();
+            let before = &source[..part.start().to_usize()];
+            let in_a_format_spec = fields.iter().any(|(other, _)| {
+                other
+                    .format_spec
+                    .as_ref()
+                    .is_some_and(|spec| spec.range().contains_range(part.range()))
+            });
+            let opens = before
+                .strip_suffix(quotes)
+                .is_some_and(|prefix| RAW_PREFIXES.iter().any(|raw| prefix.ends_with(raw)));
+            // a raw string that is not empty ends in neither a backslash nor its own quote
+            let unclosable = !opens && before.ends_with(['\\', flags.quote_style().as_char()]);
+            if in_a_format_spec || unclosable {
+                return Err(cannot_spell(debug.as_str()));
+            }
+            format!(
+                "{quotes} {} {}{quotes}",
+                string_repr(&text),
+                flags.prefix().as_str()
+            )
+        };
+        edits.push(Fix::safe_edit(Edit::range_replacement(
+            format!("{written}{{("),
+            TextRange::new(part.start(), expression.start()),
+        )));
+        edits.push(Fix::safe_edit(Edit::range_replacement(
+            after_expression(part),
+            TextRange::new(
+                expression.end(),
+                part.format_spec
+                    .as_ref()
+                    .map_or(part.end(), |spec| spec.start()),
+            ),
+        )));
+    }
+    Ok(edits)
 }
 
 /// take apart every `=` field an edit rewrites the expression of
@@ -238,28 +319,14 @@ pub(crate) fn claim_lowered(
             errors.push(cannot_spell(debug.as_str()));
             continue;
         };
-        // the expression is parenthesised so that whatever it lowered to still reads as
-        // the whole value of the field it moved into, ahead of the conversion
         let mut fragments = vec![
             Fragment::Lit(format!("{text}{{(")),
             Fragment::Src(expression),
+            Fragment::Lit(after_expression(part)),
         ];
-        let mut tail = String::from(")");
-        if let Some(conversion) = conversion_of(part).to_char() {
-            tail.push('!');
-            tail.push(conversion);
-        }
-        match &part.format_spec {
-            Some(spec) => {
-                tail.push(':');
-                fragments.push(Fragment::Lit(tail));
-                fragments.push(Fragment::Src(spec.range()));
-                fragments.push(Fragment::Lit("}".to_owned()));
-            }
-            None => {
-                tail.push('}');
-                fragments.push(Fragment::Lit(tail));
-            }
+        if let Some(spec) = &part.format_spec {
+            fragments.push(Fragment::Src(spec.range()));
+            fragments.push(Fragment::Lit("}".to_owned()));
         }
         edits.push((part.range(), fragments));
     }
