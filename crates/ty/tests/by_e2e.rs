@@ -28,6 +28,29 @@ fn test_cache_home() -> PathBuf {
     Path::new(env!("CARGO_TARGET_TMPDIR")).join("by_e2e-cache")
 }
 
+/// the system temp directory with its links resolved, where every test's directories are made
+///
+/// `by` reports a path of a project in canonical form, as it reads the project, so a test
+/// comparing its own path with one `by` or python reports has to have made it there: on macOS the
+/// temp directory `/var/folders/…` is `/private/var/folders/…` once resolved. it is also handed to
+/// `tempfile`, so a [`tempdir`] is made below it
+fn temp_root() -> &'static Path {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root =
+            dunce::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        // another root already handed over is one this process resolved the same way
+        let _ = tempfile::env::override_temp_dir(&root);
+        root
+    })
+}
+
+/// a temporary directory below [`temp_root`], which goes when it is dropped
+fn tempdir() -> std::io::Result<tempfile::TempDir> {
+    temp_root();
+    tempfile::tempdir()
+}
+
 /// a directory a test builds a project in, which goes when the test passes
 ///
 /// a failing test keeps it, so the project and whatever the command wrote into it can
@@ -41,7 +64,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     /// an empty place for `name` under the system temp directory
     fn new(name: impl std::fmt::Display) -> Self {
-        let path = std::env::temp_dir().join(format!("{name}_p{}", std::process::id()));
+        let path = temp_root().join(format!("{name}_p{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         Self(path)
     }
@@ -1589,7 +1612,7 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
 #[test]
 fn an_ignore_file_hides_only_a_basedpython_source_in_a_git_repository() {
     let scratch = Scratch::new("by_cli_ignore_file_hides_only_sources");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     for (name, git) in [("repository", true), ("plain", false)] {
         let dir = scratch.join(name);
         write_project(
@@ -2720,7 +2743,7 @@ fn compile_reads_whether_to_bind_functions_early_from_the_project() {
 
 #[test]
 fn run_executes_module() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print('hello from by run')\n").unwrap();
 
     let output = by_command()
@@ -2746,7 +2769,7 @@ fn run_executes_module() {
 /// `ModuleNotFoundError` wherever that was not installed, which `by run` has no way to install
 #[test]
 fn run_needs_no_typing_extensions_for_a_typed_dict_literal() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "x: {\"p\": int}\ndef main():\n    print(\"ok\")\n",
@@ -2754,7 +2777,7 @@ fn run_needs_no_typing_extensions_for_a_typed_dict_literal() {
     .unwrap();
     // a module of that name ahead of every installed package, which fails to import as an
     // uninstalled one does, whatever the interpreter has installed
-    let missing = tempfile::tempdir().expect("tempdir");
+    let missing = tempdir().expect("tempdir");
     fs::write(
         missing.path().join("typing_extensions.py"),
         "raise ModuleNotFoundError(\"No module named 'typing_extensions'\", name=__name__)\n",
@@ -2786,7 +2809,7 @@ fn run_needs_no_typing_extensions_for_a_typed_dict_literal() {
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
 fn run_checks_against_the_python_it_runs_on() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let environment = dir.path().join("env");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let made = Command::new(&python)
@@ -2866,7 +2889,7 @@ fn run_checks_against_the_python_it_runs_on() {
 fn run_checks_against_the_environment_a_launcher_runs_in() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let environment = dir.path().join("env");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let made = Command::new(&python)
@@ -2950,7 +2973,7 @@ fn run_checks_against_the_environment_a_launcher_runs_in() {
 #[cfg(unix)]
 #[test]
 fn run_exits_with_the_signal_that_ended_the_program() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "import os\nimport signal\n\nos.kill(os.getpid(), signal.SIGKILL)\n",
@@ -3045,7 +3068,7 @@ fn run_and_signal(dir: &Path, signal: &str, command: &mut Command) -> (Option<i3
 #[cfg(unix)]
 #[test]
 fn run_passes_a_sigterm_on_to_the_program() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), ENDS_WHEN_ASKED).unwrap();
     let (code, printed) = run_and_signal(dir.path(), "TERM", &mut by_command());
     assert_eq!(code, Some(7), "{printed}");
@@ -3059,7 +3082,7 @@ fn run_passes_a_sigterm_on_to_the_program() {
 fn run_passes_a_sigint_on_to_the_program_outside_a_terminal() {
     use std::os::unix::process::CommandExt as _;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), ENDS_WHEN_ASKED).unwrap();
     let mut by = by_command();
     // a process group of its own is the foreground of no terminal, whatever runs the tests
@@ -3074,7 +3097,7 @@ fn run_passes_a_sigint_on_to_the_program_outside_a_terminal() {
 #[cfg(unix)]
 #[test]
 fn run_leaves_a_signal_it_was_started_ignoring_ignored() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "import signal\nprint(signal.getsignal(signal.SIGHUP) == signal.SIG_IGN)\n",
@@ -3104,7 +3127,7 @@ fn run_leaves_a_signal_it_was_started_ignoring_ignored() {
 /// shell ends at the hangup, before the program has written it
 #[cfg(unix)]
 fn sighups_after_a_hangup(command: &[&str]) -> String {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -3198,7 +3221,7 @@ fn run_passes_on_no_second_sighup_when_its_terminals_shell_hangs_up() {
 /// nothing but the cwd to walk up from
 #[test]
 fn run_names_the_by_source_for_file_and_argv() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("helper.by"),
         "def where() -> str:\n    return __file__\n",
@@ -3266,7 +3289,7 @@ fn project_reporting_where_it_runs(dir: &Path) {
 /// meant when they were written
 #[test]
 fn run_runs_in_the_directory_it_was_started_in() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_reporting_where_it_runs(dir.path());
     let elsewhere = dir.path().join("tools");
 
@@ -3376,7 +3399,7 @@ fn run_replaces_the_notes_an_earlier_run_left() {
 /// never reached
 #[test]
 fn run_refuses_a_path_naming_no_file_before_checking() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "count: int = 'one'\n").unwrap();
     let cwd = dunce::canonicalize(dir.path()).unwrap();
 
@@ -3409,7 +3432,7 @@ fn run_refuses_a_path_naming_no_file_before_checking() {
 #[test]
 fn run_refuses_a_script_it_cannot_read_as_python_does() {
     use std::os::unix::fs::PermissionsExt as _;
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cwd = dunce::canonicalize(dir.path()).unwrap();
     fs::write(cwd.join("main.by"), "count: int = 'one'\n").unwrap();
     fs::create_dir_all(cwd.join("tools")).unwrap();
@@ -3446,7 +3469,7 @@ fn run_refuses_a_script_it_cannot_read_as_python_does() {
 #[test]
 fn run_refuses_a_script_named_without_a_separator_it_cannot_read_as_python_does() {
     use std::os::unix::fs::PermissionsExt as _;
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cwd = dunce::canonicalize(dir.path()).unwrap();
     fs::write(cwd.join("main.by"), "count: int = 'one'\n").unwrap();
     let script = cwd.join("locked.py");
@@ -3495,7 +3518,7 @@ fn ran(command: &mut Command, dir: &Path) -> (Option<i32>, String, String) {
 #[test]
 fn run_reports_a_scripts_uncaught_exception_as_python_does() {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let dir = dunce::canonicalize(dir.path()).unwrap();
     fs::write(dir.join("main.by"), "x = 1\n").unwrap();
     fs::create_dir_all(dir.join("tools")).unwrap();
@@ -3534,7 +3557,7 @@ fn run_reports_a_scripts_uncaught_exception_as_python_does() {
 #[test]
 fn run_gives_a_script_what_python_gives_one() {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let dir = dunce::canonicalize(dir.path()).unwrap();
     fs::write(dir.join("main.by"), "x = 1\n").unwrap();
     fs::create_dir_all(dir.join("tools")).unwrap();
@@ -3632,8 +3655,8 @@ fn project_writing_a_migration(dir: &Path) {
 /// names, and nothing is carried back afterwards
 #[test]
 fn run_in_place_writes_into_the_project_through_a_package() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     project_writing_a_migration(dir.path());
 
     let output = run_in_place(dir.path(), cache.path(), &["manage.py"]);
@@ -3661,8 +3684,8 @@ fn run_in_place_writes_into_the_project_through_a_package() {
 /// the project directory it was started in
 #[test]
 fn run_in_place_makes_new_files_where_it_runs() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"site\"\nversion = \"0\"\n",
@@ -3706,8 +3729,8 @@ fn run_in_place_makes_new_files_where_it_runs() {
 /// directory, which django reads both of
 #[test]
 fn run_in_place_imports_a_directory_package_as_a_regular_package() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"site\"\nversion = \"0\"\n",
@@ -3744,8 +3767,8 @@ fn run_in_place_imports_a_directory_package_as_a_regular_package() {
 /// under the part of the line that failed
 #[test]
 fn run_in_place_traceback_names_by_lines() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("helper.by"),
         "def fail(x: int | None) -> int:\n    raise ValueError(f\"failed {x ?? 0}\")\n",
@@ -3796,8 +3819,8 @@ fn run_in_place_traceback_names_by_lines() {
 /// run in place too, a traceback through a hand-written `.py` keeps that file's frames
 #[test]
 fn run_in_place_traceback_keeps_the_frames_of_a_py_entry() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     project_with_a_py_entry_into_a_failing_by(dir.path());
 
     let output = run_in_place(dir.path(), cache.path(), &["main.py"]);
@@ -3844,7 +3867,7 @@ fn assert_frames_of_a_py_entry(dir: &Path, stderr: &str) {
 /// as python prints them
 #[test]
 fn run_traceback_keeps_the_frames_of_a_py_entry() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_a_py_entry_into_a_failing_by(dir.path());
 
     let output = by_command()
@@ -3864,8 +3887,8 @@ fn run_traceback_keeps_the_frames_of_a_py_entry() {
 /// every path is the project's
 #[test]
 fn run_in_place_runs_a_src_layout_project_from_its_directories() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"srcprobe\"\nversion = \"0\"\n",
@@ -3923,8 +3946,8 @@ fn run_in_place_runs_a_src_layout_project_from_its_directories() {
 /// a module reads beside its `__file__`, and the other way about: one directory, the project's
 #[test]
 fn run_in_place_finds_the_same_files_beside_file_and_through_the_package() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::create_dir_all(dir.path().join("app")).unwrap();
     fs::write(dir.path().join("app/__init__.py"), "").unwrap();
     fs::write(
@@ -3960,8 +3983,8 @@ fn run_in_place_finds_the_same_files_beside_file_and_through_the_package() {
 /// does, rather than importing one and having checked the other
 #[test]
 fn run_in_place_refuses_a_by_and_a_py_of_one_module() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::create_dir_all(dir.path().join("app")).unwrap();
     fs::write(dir.path().join("app/__init__.py"), "").unwrap();
     fs::write(dir.path().join("app/dup.by"), "X = 1\n").unwrap();
@@ -4034,9 +4057,9 @@ fn run_and_build_refuse_an_import_of_a_module_the_build_does_not_lay_out() {
         ),
     ];
     for (module, configuration, files) in layouts {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cache = tempfile::tempdir().expect("tempdir");
-        let out = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
+        let cache = tempdir().expect("tempdir");
+        let out = tempdir().expect("tempdir");
         write_project(dir.path(), files);
         fs::write(
             dir.path().join("pyproject.toml"),
@@ -4084,8 +4107,8 @@ fn run_and_build_refuse_an_import_of_a_module_the_build_does_not_lay_out() {
 /// modules of the first alone, and a module of the other is none of the program's
 #[test]
 fn run_in_place_takes_a_package_from_the_first_module_root_holding_it() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -4122,8 +4145,8 @@ fn run_in_place_takes_a_package_from_the_first_module_root_holding_it() {
 /// program
 #[test]
 fn run_in_place_imports_a_module_of_a_root_below_another_by_both_names() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -4159,8 +4182,8 @@ fn run_in_place_imports_a_module_of_a_root_below_another_by_both_names() {
 /// as one the built program starts with it does, and as plain python given that `PYTHONPATH` does
 #[test]
 fn run_in_place_a_child_started_with_safe_path_finds_the_module_roots() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -4190,8 +4213,8 @@ fn run_in_place_a_child_started_with_safe_path_finds_the_module_roots() {
 /// the directory of the other is none
 #[test]
 fn run_in_place_imports_a_module_added_to_the_package_python_takes() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -4234,9 +4257,9 @@ fn run_in_place_imports_a_module_added_to_the_package_python_takes() {
 /// `by run` and `by build` alike
 #[test]
 fn run_in_place_imports_no_directory_the_build_leaves_out() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
-    let out = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let out = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -4289,8 +4312,8 @@ fn run_in_place_imports_no_directory_the_build_leaves_out() {
 /// is deleted is a namespace package, as the built program would have them built again
 #[test]
 fn run_in_place_imports_no_module_of_a_by_deleted_since_it_started() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -4325,8 +4348,8 @@ fn run_in_place_imports_no_module_of_a_by_deleted_since_it_started() {
 /// place too: the one beside the runner, imported under the package's name and listed with it
 #[test]
 fn run_in_place_imports_and_lists_a_package_s_copy_of_the_runtime() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -4354,8 +4377,8 @@ fn run_in_place_imports_and_lists_a_package_s_copy_of_the_runtime() {
 /// it out, and none where the build leaves it out
 #[test]
 fn run_in_place_imports_a_py_added_since_it_started_where_the_build_lays_it_out() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -4418,9 +4441,9 @@ fn run_and_build_refuse_a_module_where_by_has_its_own() {
         ),
     ];
     for (module, files, said) in layouts {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cache = tempfile::tempdir().expect("tempdir");
-        let out = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
+        let cache = tempdir().expect("tempdir");
+        let out = tempdir().expect("tempdir");
         write_project(dir.path(), files);
         fs::write(dir.path().join("pyproject.toml"), project).unwrap();
         for output in [
@@ -4452,8 +4475,8 @@ fn run_in_place_imports_a_project_module_named_as_one_by_s_machinery_uses() {
         "warnings",
         "weakref",
     ] {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cache = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
+        let cache = tempdir().expect("tempdir");
         write_project(
             dir.path(),
             &[
@@ -4484,8 +4507,8 @@ fn run_in_place_imports_a_project_module_named_as_one_by_s_machinery_uses() {
 /// of the name from while `by check` checks the module of the root it searches first
 #[test]
 fn run_in_place_refuses_a_module_two_module_roots_provide_as_the_build_does() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     for (path, source) in [
         (
             "pyproject.toml",
@@ -4528,8 +4551,8 @@ fn run_in_place_refuses_a_module_two_module_roots_provide_as_the_build_does() {
 /// a program that does not check does not run, in place as staged
 #[test]
 fn run_in_place_does_not_run_a_program_that_does_not_check() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x: int = 'no'\nprint('ran')\n").unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
@@ -4567,8 +4590,8 @@ fn project_with_no_basedpython_source(dir: &Path) {
 /// the checker reports nothing of it that `by run` would refuse
 #[test]
 fn run_in_place_runs_a_project_with_no_basedpython_source() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     project_with_no_basedpython_source(dir.path());
 
     for target in ["main", "main.py"] {
@@ -4589,8 +4612,8 @@ fn run_in_place_runs_a_project_with_no_basedpython_source() {
 /// for it and for the program alike
 #[test]
 fn run_in_place_serves_the_children_of_a_project_with_no_basedpython_source() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     project_with_no_basedpython_source(dir.path());
     fs::write(
         dir.path().join("main.py"),
@@ -4621,8 +4644,8 @@ fn run_in_place_serves_the_children_of_a_project_with_no_basedpython_source() {
 /// as it is in any other project, once the program runs
 #[test]
 fn run_in_place_refuses_a_module_a_project_with_no_basedpython_source_does_not_hold() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     project_with_no_basedpython_source(dir.path());
 
     let output = run_in_place(dir.path(), cache.path(), &["nothere"]);
@@ -4642,8 +4665,8 @@ fn run_in_place_refuses_a_module_a_project_with_no_basedpython_source_does_not_h
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
 fn run_in_place_pytest_runs_the_tests_of_a_project_with_no_basedpython_source() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     if !imports(&python, "pytest") {
         eprintln!("skipping: {python} cannot import pytest");
@@ -4675,8 +4698,8 @@ fn run_in_place_pytest_runs_the_tests_of_a_project_with_no_basedpython_source() 
 #[cfg(unix)]
 #[test]
 fn run_in_place_writes_nothing_into_the_project_but_what_the_program_writes() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::create_dir_all(dir.path().join("pkg")).unwrap();
     fs::write(dir.path().join("helper.by"), "NAME = 'helper'\n").unwrap();
     fs::write(dir.path().join("pkg/mod.by"), "NAME = 'mod'\n").unwrap();
@@ -4756,8 +4779,8 @@ fn cache_entries(cache: &Path) -> BTreeMap<PathBuf, std::time::SystemTime> {
 #[cfg(unix)]
 #[test]
 fn run_in_place_reuses_what_an_earlier_run_cached() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(dir.path().join("helper.by"), "NAME = 'one'\n").unwrap();
     fs::write(dir.path().join("other.by"), "OTHER = 'other'\n").unwrap();
     fs::write(
@@ -4829,8 +4852,8 @@ fn run_in_place_reuses_what_an_earlier_run_cached() {
 /// and the module saved meanwhile as it was saved, which each has `by` transpile again
 #[test]
 fn run_in_place_two_runs_of_one_project_at_once() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     for index in 0..20 {
         fs::write(
             dir.path().join(format!("mod{index}.by")),
@@ -4973,8 +4996,8 @@ fn project_outliving_its_run(dir: &Path, name: &str) -> PathBuf {
 #[cfg(unix)]
 #[test]
 fn run_in_place_a_program_and_its_children_keep_their_run_directory() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     let outlived = project_outliving_its_run(dir.path(), "outlived");
     let output = run_in_place(&outlived, cache.path(), &["main"]);
     assert!(
@@ -5078,7 +5101,7 @@ fn run_anew(project: &Path, cache: &Path, times: u32) {
 #[cfg(unix)]
 #[test]
 fn run_in_place_a_child_keeps_its_run_directory_through_the_project_s_own_collection() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     let held =
         project_with_a_detached_child(dir.path(), "held", "import wait; wait.then_import('child')");
@@ -5112,7 +5135,7 @@ fn run_in_place_a_child_keeps_its_run_directory_through_the_project_s_own_collec
 #[cfg(unix)]
 #[test]
 fn run_in_place_a_child_that_closed_its_hold_is_told_its_run_directory_was_collected() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     let project = project_with_a_detached_child(
         dir.path(),
@@ -5170,7 +5193,7 @@ fn run_in_place_a_program_holds_its_run_directory_across_exec() {
             false,
         ),
     ] {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
         fs::write(
             dir.path().join("main.by"),
@@ -5234,7 +5257,7 @@ fn run_in_place_hands_nothing_to_an_exec_given_an_environment_or_another_program
         "os.execve(sys.executable, [sys.executable, 'count.py', lock], {'ONLY': '1'})",
         "os.execv('/bin/sh', ['sh', '-c', f'exec {sys.executable} -I count.py {lock}'])",
     ] {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         fs::write(dir.path().join("count.py"), count).unwrap();
         fs::write(
             dir.path().join("main.by"),
@@ -5266,7 +5289,7 @@ fn run_in_place_hands_nothing_to_an_exec_given_an_environment_or_another_program
 #[cfg(unix)]
 #[test]
 fn run_in_place_leaves_os_exec_the_interpreter_s_own() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
@@ -5336,7 +5359,7 @@ fn run_in_place_leaves_os_exec_the_interpreter_s_own() {
 #[cfg(unix)]
 #[test]
 fn run_in_place_takes_the_lock_back_from_an_exec_that_fails() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
@@ -5391,7 +5414,7 @@ fn run_in_place_hands_nothing_to_this_python_kept_from_its_boot() {
         "os.execv(sys.executable, [sys.executable, '-W', 'error', '-S', 'count.py', lock])",
         "os.environ.pop('PYTHONPATH')\nos.execv(sys.executable, [sys.executable, 'count.py', lock])",
     ] {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         fs::write(dir.path().join("count.py"), count).unwrap();
         fs::write(
             dir.path().join("main.by"),
@@ -5421,7 +5444,7 @@ fn run_in_place_hands_nothing_to_this_python_kept_from_its_boot() {
 /// on, as python's does, and none before
 #[test]
 fn run_in_place_reports_an_uncaught_exception_as_python_does() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(
         dir.path().join("traceback.by"),
@@ -5474,7 +5497,7 @@ fn run_in_place_reports_an_uncaught_exception_as_python_does() {
 #[cfg(unix)]
 #[test]
 fn run_in_place_starts_by_when_a_descriptor_closes_as_it_starts() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(dir.path().join("mod.by"), "V: int = 1\n").unwrap();
     fs::write(
@@ -5513,7 +5536,7 @@ fn run_in_place_starts_by_when_a_descriptor_closes_as_it_starts() {
 #[cfg(unix)]
 #[test]
 fn run_in_place_transpiles_again_in_a_program_that_replaces_os_calls() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(dir.path().join("mod.by"), "V: int = 1\n").unwrap();
     fs::write(
@@ -5555,7 +5578,7 @@ fn run_in_place_transpiles_again_in_a_program_that_replaces_os_calls() {
 #[cfg(unix)]
 #[test]
 fn run_in_place_starts_by_with_its_standard_descriptors_alone() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
@@ -5599,7 +5622,7 @@ fn run_in_place_starts_by_with_its_standard_descriptors_alone() {
 #[cfg(unix)]
 #[test]
 fn run_in_place_takes_the_lock_again_without_changing_sys_path() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(dir.path().join("late.by"), "V: int = 1\n").unwrap();
     fs::write(
@@ -5647,7 +5670,7 @@ fn run_in_place_takes_the_lock_again_without_changing_sys_path() {
 #[cfg(unix)]
 #[test]
 fn run_in_place_hands_the_run_directory_s_lock_only_across_exec() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     // how many descriptors of the process that runs it are open on the lock file at `argv[1]`
     let count = "import os, sys\n\
@@ -5701,8 +5724,8 @@ fn run_in_place_hands_the_run_directory_s_lock_only_across_exec() {
 /// anything runs, naming what a test runner given the project's files does instead
 #[test]
 fn run_refuses_in_build_naming_what_replaces_it() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print('ran')\n").unwrap();
     let output = in_place(dir.path(), cache.path())
         .args(["--in-build", "main"])
@@ -5723,8 +5746,8 @@ fn run_refuses_in_build_naming_what_replaces_it() {
 /// the clients that pass it
 #[test]
 fn run_and_repl_take_in_place_as_what_they_always_do() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print(__file__)\n").unwrap();
     let main = canonical(&dir.path().join("main.by"));
     for flags in [&[][..], &["--in-place"][..]] {
@@ -5799,8 +5822,8 @@ fn run_in_place_compiled_imports_a_module_from_its_extension() {
         eprintln!("skipping: no interpreter new enough for a native build");
         return;
     };
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::create_dir_all(dir.path().join("app")).unwrap();
     fs::write(dir.path().join("app/__init__.py"), "").unwrap();
     fs::write(
@@ -5867,8 +5890,8 @@ fn run_in_place_compiled_builds_a_module_as_the_name_it_is_imported_under() {
         eprintln!("skipping: no interpreter new enough for a native build");
         return;
     };
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"site\"\nversion = \"0\"\n",
@@ -5925,8 +5948,8 @@ fn run_in_place_compiled_runs_a_module_saved_since_from_its_transpile() {
         eprintln!("skipping: no interpreter new enough for a native build");
         return;
     };
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("calc.by"),
         "class Box:\n    def side(self) -> int:\n        return 1\n\n\ndef square(x: int) -> int:\n    return x * x\n",
@@ -5981,8 +6004,8 @@ fn in_place_pytest_project(dir: &Path) -> Option<String> {
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
 fn run_in_place_pytest_collects_doctests_and_runs_a_package_s_setup() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     if !imports(&python, "pytest") {
         eprintln!("skipping: {python} cannot import pytest");
@@ -6034,8 +6057,8 @@ fn run_in_place_pytest_collects_doctests_and_runs_a_package_s_setup() {
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
 fn run_in_place_pytest_imports_the_packages_holding_a_test_module_in_each_import_mode() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     if !imports(&python, "pytest") {
         eprintln!("skipping: {python} cannot import pytest");
@@ -6083,7 +6106,7 @@ fn run_in_place_pytest_imports_the_packages_holding_a_test_module_in_each_import
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
 fn run_in_place_pytest_runs_without_its_doctest_plugin() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     if !imports(&python, "pytest") {
@@ -6122,7 +6145,7 @@ fn run_in_place_pytest_runs_without_its_doctest_plugin() {
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
 fn run_in_place_pytest_reports_a_failing_doctest_at_the_line_of_its_example() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     if !imports(&python, "pytest") {
@@ -6172,7 +6195,7 @@ fn run_in_place_pytest_reports_a_failing_doctest_at_the_line_of_its_example() {
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
 fn run_in_place_pytest_refuses_a_pytest_older_than_it_runs() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     if !imports(&python, "pytest") {
@@ -6242,8 +6265,8 @@ fn in_place_pytest(
 /// the project's, so a second run with `--lf` runs only what failed in the first
 #[test]
 fn run_in_place_pytest_reruns_the_last_failure_by_its_by_node_id() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     let Some(python) = in_place_pytest_project(dir.path()) else {
         return;
     };
@@ -6283,8 +6306,8 @@ fn run_in_place_pytest_reruns_the_last_failure_by_its_by_node_id() {
 /// a test is named on pytest's command line by its node id, which is its `.by` path
 #[test]
 fn run_in_place_pytest_runs_a_test_named_by_its_by_path() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     let Some(python) = in_place_pytest_project(dir.path()) else {
         return;
     };
@@ -6309,8 +6332,8 @@ fn run_in_place_pytest_runs_a_test_named_by_its_by_path() {
 /// is loaded as a `conftest.py` is, and its fixtures are for the tests in its directory and below
 #[test]
 fn run_in_place_pytest_imports_a_test_module_by_its_name_in_the_program() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     let Some(python) = in_place_pytest_project(dir.path()) else {
         return;
     };
@@ -6366,8 +6389,8 @@ fn run_in_place_pytest_imports_a_test_module_by_its_name_in_the_program() {
 /// the line of the `.by` that failed, with none of what ran before it
 #[test]
 fn run_in_place_pytest_reports_an_error_importing_a_test_module_at_the_by_line() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     let Some(python) = in_place_pytest_project(dir.path()) else {
         return;
     };
@@ -6517,8 +6540,8 @@ fn message_of<'a>(messages: &'a [ServiceMessage], kind: &str, id: &str) -> &'a S
 /// carrying its node id, which is its `.by` path
 #[test]
 fn run_in_place_pytest_reports_teamcity_messages() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     let Some(python) = in_place_pytest_project(dir.path()) else {
         return;
     };
@@ -6931,9 +6954,9 @@ fn run_in_place_coverage_leaves_out_the_run_cache() {
         eprintln!("skipping: {python} cannot import coverage");
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
-    let reports = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let reports = tempdir().expect("tempdir");
     project_with_partly_covered_modules(dir.path());
     fs::write(
         dir.path().join("pkg/unused.by"),
@@ -6999,9 +7022,9 @@ fn run_in_place_coverage_of_a_pytest_run_reports_test_modules_at_their_by_lines(
         eprintln!("skipping: {python} cannot import coverage");
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
-    let reports = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let reports = tempdir().expect("tempdir");
     let Some(python) = in_place_pytest_project(dir.path()) else {
         return;
     };
@@ -7041,8 +7064,8 @@ fn run_in_place_coverage_of_a_pytest_run_reports_test_modules_at_their_by_lines(
 /// none of it, as python gives it nothing of the environment
 #[test]
 fn run_in_place_child_process_imports_a_by_module() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("helper.by"),
         "def name(prefix: str | None = None) -> str:\n    return (prefix ?? \"\") + \"helper\"\n",
@@ -7083,8 +7106,8 @@ fn run_in_place_child_process_imports_a_by_module() {
 /// program where python's `site` imports one, with the user's site directory enabled
 #[test]
 fn run_in_place_a_child_started_in_the_project_has_the_tree_ahead_of_the_standard_library() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(dir.path().join("helper.by"), "NAME: str = \"helper\"\n").unwrap();
     fs::write(dir.path().join("shlex.py"), "SHADOW = True\n").unwrap();
     fs::write(dir.path().join("colorsys.by"), "SHADOW: bool = True\n").unwrap();
@@ -7129,9 +7152,9 @@ fn run_in_place_a_child_started_in_the_project_has_the_tree_ahead_of_the_standar
 /// and its module roots
 #[test]
 fn run_in_place_reads_extra_paths_python_path_and_module_roots_ahead_of_the_standard_library() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
-    let python_path = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let python_path = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"ordered\"\nversion = \"0\"\n\n\
@@ -7183,9 +7206,9 @@ fn run_in_place_reads_extra_paths_python_path_and_module_roots_ahead_of_the_stan
 /// refuses it as the build does
 #[test]
 fn run_in_place_refuses_a_module_python_path_and_a_module_root_both_provide() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
-    let python_path = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let python_path = tempdir().expect("tempdir");
     fs::write(python_path.path().join("shared.py"), "WHO = 'pythonpath'\n").unwrap();
     fs::write(dir.path().join("shared.by"), "WHO: str = \"root\"\n").unwrap();
     fs::write(
@@ -7239,10 +7262,10 @@ fn run_in_place_refuses_a_module_python_path_and_a_module_root_both_provide() {
 #[cfg(unix)]
 #[test]
 fn run_in_place_gives_a_child_started_elsewhere_the_module_roots_ahead_of_the_installed_packages() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
-    let elsewhere = tempfile::tempdir().expect("tempdir");
-    let environment = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tempdir().expect("tempdir");
+    let environment = tempdir().expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let venv = environment.path().join("venv");
     let created = Command::new(&python)
@@ -7298,7 +7321,7 @@ fn run_in_place_gives_a_child_started_elsewhere_the_module_roots_ahead_of_the_in
 #[cfg(unix)]
 #[test]
 fn run_in_place_a_child_holds_its_run_directory_through_a_lock_file_it_can_only_read() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(dir.path().join("helper.by"), "NAME: str = \"helper\"\n").unwrap();
     fs::write(
@@ -7328,8 +7351,8 @@ fn run_in_place_a_child_holds_its_run_directory_through_a_lock_file_it_can_only_
 /// the same name is none of its directory's
 #[test]
 fn run_in_place_a_script_imports_from_its_own_directory_and_the_module_roots() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -7366,8 +7389,8 @@ fn run_in_place_a_script_imports_from_its_own_directory_and_the_module_roots() {
 /// finds it in
 #[test]
 fn run_in_place_a_module_s_spec_pickles_across_the_program_s_pythons() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(dir.path().join("helper.by"), "NAME: str = \"helper\"\n").unwrap();
     fs::write(
         dir.path().join("main.by"),
@@ -7395,8 +7418,8 @@ fn run_in_place_a_module_s_spec_pickles_across_the_program_s_pythons() {
 /// rather than taken for a `.by` saved since, and is an `ImportError`
 #[test]
 fn run_in_place_says_a_transpile_is_gone_rather_than_its_by_saved() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(dir.path().join("helper.by"), "NAME: str = \"helper\"\n").unwrap();
     fs::write(
         dir.path().join("main.py"),
@@ -7428,8 +7451,8 @@ fn run_in_place_says_a_transpile_is_gone_rather_than_its_by_saved() {
 /// worker imports the `.by` modules the work needs
 #[test]
 fn run_in_place_spawned_workers_import_the_program_again() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("helper.by"),
         "def square(x: int) -> int:\n    return x * x\n",
@@ -7469,8 +7492,8 @@ fn run_in_place_spawned_workers_import_the_program_again() {
 /// commands of an app this way, and imports one by its name
 #[test]
 fn run_in_place_pkgutil_lists_the_by_modules_of_a_directory() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"site\"\nversion = \"0\"\n",
@@ -7518,8 +7541,8 @@ fn run_in_place_pkgutil_lists_the_by_modules_of_a_directory() {
 /// again as it imports it
 #[test]
 fn run_in_place_a_restarted_child_serves_a_saved_edit() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("view.by"),
         "def response(suffix: str | None = None) -> str:\n    return \"first\" + (suffix ?? \"\")\n",
@@ -7564,8 +7587,8 @@ fn run_in_place_a_restarted_child_serves_a_saved_edit() {
 /// a package, as the checker reads it
 #[test]
 fn run_in_place_imports_a_module_added_while_it_runs() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"site\"\nversion = \"0\"\n",
@@ -7608,7 +7631,7 @@ fn run_in_place_imports_a_module_added_while_it_runs() {
 /// on `sys.path`, the standard library's here, is imported ahead of: `by` is not asked about it
 #[test]
 fn run_in_place_asks_nothing_of_a_directory_holding_no_basedpython_module() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     for data in ["email", "html", "logging"] {
         fs::create_dir(dir.path().join(data)).unwrap();
@@ -7648,7 +7671,7 @@ fn run_in_place_asks_nothing_of_a_directory_holding_no_basedpython_module() {
 /// the package the checker reads it as once it holds one
 #[test]
 fn run_in_place_asks_again_of_a_directory_a_module_was_added_to() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
@@ -7689,7 +7712,7 @@ fn run_in_place_asks_again_of_a_directory_a_module_was_added_to() {
 /// and so does the program
 #[test]
 fn run_in_place_imports_nothing_while_it_answers_an_import() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
@@ -7724,7 +7747,7 @@ fn run_in_place_imports_nothing_while_it_answers_an_import() {
 /// `.py` it imported before, saying why
 #[test]
 fn run_in_place_refuses_a_by_added_beside_a_py_of_one_module() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(dir.path().join("helper.py"), "NAME = 'py'\n").unwrap();
     fs::write(
@@ -7756,7 +7779,7 @@ fn run_in_place_refuses_a_by_added_beside_a_py_of_one_module() {
 /// is none of the built program
 #[test]
 fn run_in_place_raises_a_syntax_error_from_a_module_found_not_to_parse_while_it_runs() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
@@ -7804,7 +7827,7 @@ fn run_in_place_raises_a_syntax_error_from_a_module_found_not_to_parse_while_it_
 /// a null byte, which names no line
 #[test]
 fn run_in_place_raises_python_s_exception_for_a_module_added_that_python_could_not_compile() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
@@ -7855,8 +7878,8 @@ fn run_in_place_raises_python_s_exception_for_a_module_added_that_python_could_n
 #[cfg(unix)]
 #[test]
 fn run_in_place_leaves_a_virtual_environment_in_the_project_to_python() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let created = Command::new(&python)
         .args(["-m", "venv", "--without-pip"])
@@ -7905,9 +7928,9 @@ fn run_in_place_leaves_a_virtual_environment_in_the_project_to_python() {
 #[test]
 fn run_in_place_reads_the_installed_packages_of_a_virtual_environment_in_the_project_after_the_standard_library()
  {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
-    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tempdir().expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let created = Command::new(&python)
         .args(["-m", "venv", "--without-pip"])
@@ -7956,7 +7979,7 @@ fn run_in_place_reads_the_installed_packages_of_a_virtual_environment_in_the_pro
 #[cfg(unix)]
 #[test]
 fn run_in_place_imports_a_module_added_to_a_project_in_its_virtual_environment() {
-    let environment = tempfile::tempdir().expect("tempdir");
+    let environment = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let venv = environment.path().join("env");
@@ -8011,8 +8034,8 @@ fn reloaded_helper(value: u32, gap: usize) -> String {
 /// traceback through it names the line it is on now
 #[test]
 fn run_in_place_a_reload_after_an_edit_runs_the_edit() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(dir.path().join("helper.by"), reloaded_helper(1, 0)).unwrap();
     fs::write(
         dir.path().join("main.by"),
@@ -8054,8 +8077,8 @@ fn run_in_place_a_reload_after_an_edit_runs_the_edit() {
 /// before, and says why once, however often it is loaded
 #[test]
 fn run_in_place_a_reload_of_an_edit_that_does_not_check_runs_the_last_transpile() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(dir.path().join("helper.by"), reloaded_helper(1, 0)).unwrap();
     fs::write(
         dir.path().join("main.by"),
@@ -8089,8 +8112,8 @@ fn run_in_place_a_reload_of_an_edit_that_does_not_check_runs_the_last_transpile(
 /// runs what was transpiled before, and says which module it breaks
 #[test]
 fn run_in_place_a_reload_of_an_edit_that_breaks_an_importer_runs_the_last_transpile() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("helper.by"),
         "def value() -> int:\n    return 1\n",
@@ -8197,7 +8220,7 @@ fn retranspile(project: &Path, run: &Path, files: &[&str]) -> std::process::Outp
 /// run records, not with the one whatever asks has: asked with none, `extra` still resolves
 #[test]
 fn retranspile_checks_a_module_with_the_python_path_the_run_recorded() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (project, run) = run_in_place_with_python_path(dir.path());
     fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
 
@@ -8221,10 +8244,10 @@ fn retranspile_checks_a_module_with_the_python_path_the_run_recorded() {
 /// configuration value's `$EXTRA`, and the user's configuration directory
 #[test]
 fn run_in_place_checks_a_module_added_with_the_environment_the_run_started_with() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
-    let empty = tempfile::tempdir().expect("tempdir");
-    let strict = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let empty = tempdir().expect("tempdir");
+    let strict = tempdir().expect("tempdir");
     fs::create_dir_all(empty.path().join("ty")).unwrap();
     fs::write(empty.path().join("ty/ty.toml"), "").unwrap();
     fs::create_dir_all(strict.path().join("ty")).unwrap();
@@ -8271,9 +8294,9 @@ fn run_in_place_checks_a_module_added_with_the_environment_the_run_started_with(
 /// holds: a configuration made strict since has the module checked again, and refused
 #[test]
 fn run_in_place_checks_a_module_added_again_once_the_user_s_configuration_changes() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
-    let configuration = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let configuration = tempdir().expect("tempdir");
     fs::create_dir_all(configuration.path().join("ty")).unwrap();
     fs::write(configuration.path().join("ty/ty.toml"), "").unwrap();
     write_project(
@@ -8318,7 +8341,7 @@ fn run_in_place_checks_a_module_added_again_once_the_user_s_configuration_change
 /// runs in: a project's own `.config/ty/ty.toml` is no user configuration
 #[test]
 fn check_reads_no_user_configuration_from_the_project_under_an_empty_home() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -8348,12 +8371,9 @@ fn check_reads_no_user_configuration_from_the_project_under_an_empty_home() {
 /// directory the environment would find one in makes no difference to the run
 #[test]
 fn run_in_place_keeps_one_run_directory_whatever_home_is_without_a_user_configuration() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
-    let homes = [
-        tempfile::tempdir().expect("tempdir"),
-        tempfile::tempdir().expect("tempdir"),
-    ];
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let homes = [tempdir().expect("tempdir"), tempdir().expect("tempdir")];
     write_project(dir.path(), &[("main.by", "print(1)\n")]);
     for home in &homes {
         let output = in_place(dir.path(), cache.path())
@@ -8393,7 +8413,7 @@ fn retranspile_answers(output: &std::process::Output) -> Vec<serde_json::Value> 
 /// refuses every file
 #[test]
 fn retranspile_refuses_a_file_that_is_not_one_of_the_project_s_sources() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (project, run) = run_in_place_with_python_path(dir.path());
     fs::write(project.join("added.by"), "x: int = 1\n").unwrap();
     fs::create_dir_all(project.join(".hidden")).unwrap();
@@ -8436,7 +8456,7 @@ fn retranspile_refuses_a_file_that_is_not_one_of_the_project_s_sources() {
 /// names it
 #[test]
 fn retranspile_refuses_a_run_another_build_recorded() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (project, run) = run_in_place_with_python_path(dir.path());
     fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
     let record_path = run.join("_by_run.json");
@@ -8478,7 +8498,7 @@ fn retranspile_refuses_a_run_another_build_recorded() {
 /// transpile, byte for byte as it printed it, and nothing for a module it refused
 #[test]
 fn retranspile_records_its_answer_beside_the_transpile() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (project, run) = run_in_place_with_python_path(dir.path());
     fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
     fs::create_dir_all(project.join(".hidden")).unwrap();
@@ -8510,7 +8530,7 @@ fn retranspile_records_its_answer_beside_the_transpile() {
 /// since, though no module was saved, and a source added since, each make it check again
 #[test]
 fn retranspile_answers_from_an_earlier_check_while_nothing_it_read_has_changed() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (project, run) = run_in_place_with_python_path(dir.path());
     fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
     let check = run.join("_by_check.json");
@@ -8547,8 +8567,8 @@ fn retranspile_answers_from_an_earlier_check_while_nothing_it_read_has_changed()
 /// directory beside the transpile, for whatever reads the run directory to learn of it
 #[test]
 fn run_in_place_a_reload_after_an_edit_records_the_answer_in_the_run_directory() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(dir.path().join("helper.by"), reloaded_helper(1, 0)).unwrap();
     fs::write(
         dir.path().join("main.py"),
@@ -8669,7 +8689,7 @@ fn ask_by_server(dir: &Path, method: &str, params: &serde_json::Value) -> serde_
 /// sources refused
 #[test]
 fn the_server_retranspiles_a_module_of_a_program_run_in_place_as_by_retranspile_does() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (project, run) = run_in_place_with_python_path(dir.path());
     fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
     fs::create_dir_all(project.join(".hidden")).unwrap();
@@ -8720,7 +8740,7 @@ fn the_server_retranspiles_a_module_of_a_program_run_in_place_as_by_retranspile_
 /// the run's virtual environment holds still resolves
 #[test]
 fn retranspile_checks_a_module_against_the_environment_the_run_found() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let venv = dir.path().join("venv");
     let created = Command::new(&python)
@@ -8868,7 +8888,7 @@ fn lcov_lines<'a>(report: &'a str, file: &Path) -> Option<Vec<&'a str>> {
 )]
 fn run_coverage_reports_by_lines_and_project_files() {
     let (python, importable) = coverage_interpreter();
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_partly_covered_modules(dir.path());
     let project = dunce::canonicalize(dir.path()).unwrap();
 
@@ -8952,7 +8972,7 @@ fn run_coverage_does_not_count_a_synthesized_class_as_its_types_line() {
         eprintln!("skipping: {python} cannot import coverage");
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "def never():\n    print(\"never\")\n    y: {\"p\": int} = {\"p\": 1}\n    print(y)\n\n\
@@ -9008,7 +9028,7 @@ fn run_coverage_applies_the_configuration_to_project_files() {
         eprintln!("skipping: {python} cannot import coverage");
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_partly_covered_modules(dir.path());
     let project = dunce::canonicalize(dir.path()).unwrap();
 
@@ -9059,7 +9079,7 @@ fn run_coverage_reports_a_by_module_that_never_ran() {
         eprintln!("skipping: {python} cannot import coverage");
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_partly_covered_modules(dir.path());
     fs::write(
         dir.path().join("pkg/unused.by"),
@@ -9124,7 +9144,7 @@ fn run_coverage_reports_a_by_module_that_never_ran() {
 /// names that file rather than a copy in a directory gone once the run ends
 #[test]
 fn run_names_a_hand_written_module_s_project_file_in_a_traceback() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("helper.py"),
         "def fail() -> None:\n    raise ValueError(\"no\")\n\nwhere = __file__\n",
@@ -9177,7 +9197,7 @@ fn run_coverage_reports_lines_when_branches_are_measured() {
         eprintln!("skipping: {python} cannot import coverage");
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_partly_covered_modules(dir.path());
     fs::write(
         dir.path().join("pyproject.toml"),
@@ -9207,7 +9227,7 @@ fn run_coverage_measures_threads_and_exit_handlers() {
         eprintln!("skipping: {python} cannot import coverage");
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "import atexit\nimport threading\nimport time\n\ndef late():\n    time.sleep(0.2)\n    print(\"late\")\n\ndef bye():\n    print(\"bye\")\n\natexit.register(bye)\nthreading.Thread(target=late).start()\n",
@@ -9236,7 +9256,7 @@ fn run_coverage_maps_a_module_a_test_runner_compiled() {
         eprintln!("skipping: {python} cannot import both coverage and pytest");
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_partly_covered_modules(dir.path());
     fs::create_dir_all(dir.path().join("tests")).unwrap();
     fs::write(
@@ -9332,7 +9352,7 @@ fn profiled_functions(python: &str, snapshot: &Path) -> Vec<Profiled> {
 /// it, and a python it starts holds one copy of each module that keeps state of the process's
 #[test]
 fn run_in_place_leaves_the_standard_library_s_modules_to_the_program() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     for name in ["traceback", "pkgutil"] {
         fs::write(
@@ -9385,7 +9405,7 @@ fn run_in_place_leaves_the_standard_library_s_modules_to_the_program() {
 /// and a file run by its path imports nothing of its own directory, which is no module root
 #[test]
 fn run_in_place_runs_a_program_under_pythonsafepath() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     write_project(
         dir.path(),
@@ -9445,7 +9465,7 @@ fn run_in_place_runs_a_program_under_pythonsafepath() {
 )]
 fn run_measures_with_the_installation_s_modules_beside_project_modules_named_as_them() {
     let (python, importable) = coverage_interpreter();
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     for name in ["ast", "cProfile", "coverage", "pathlib"] {
         fs::write(dir.path().join(format!("{name}.py")), "NAME = 'project'\n").unwrap();
     }
@@ -9527,7 +9547,7 @@ fn run_measures_with_the_installation_s_modules_beside_project_modules_named_as_
 #[test]
 fn run_profile_names_functions_by_their_project_files() {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let package = dir.path().join("pkg");
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("__init__.py"), "").unwrap();
@@ -9625,7 +9645,7 @@ fn run_profile_names_functions_by_their_project_files() {
 #[test]
 fn run_profile_names_the_runtime_s_helpers_by_the_runtime() {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let package = dir.path().join("pkg");
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("__init__.by"), "").unwrap();
@@ -9744,7 +9764,7 @@ fn by_s_own(functions: &[Profiled]) -> Vec<&Profiled> {
 #[test]
 fn run_profile_leaves_out_by_s_own_machinery() {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let package = dir.path().join("pkg");
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("__init__.by"), "").unwrap();
@@ -9808,7 +9828,7 @@ fn run_profile_leaves_out_by_s_own_machinery() {
 /// still named by the `.by`
 #[test]
 fn run_profile_maps_a_module_a_test_runner_compiled() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let Some(python) = pytest_project(dir.path()) else {
         return;
     };
@@ -9909,7 +9929,7 @@ fn project_with_a_module(dir: &Path) {
 /// is defined, a `let` stays read-only, and an expression's value is printed
 #[test]
 fn repl_checks_each_input_as_the_session_s_continuation() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_a_module(dir.path());
     let (status, stdout, stderr) = repl_session(
         dir.path(),
@@ -9940,7 +9960,7 @@ fn repl_checks_each_input_as_the_session_s_continuation() {
 /// modules, at their own lines, and the session goes on
 #[test]
 fn repl_reports_an_exception_at_the_inputs_lines() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_a_module(dir.path());
     let (status, stdout, stderr) = repl_session(
         dir.path(),
@@ -9983,7 +10003,7 @@ fn repl_reports_an_exception_at_the_inputs_lines() {
 /// the session's exit status is what `sys.exit` was given
 #[test]
 fn repl_takes_a_framed_input_whole_and_hands_input_lines_to_the_program() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (status, stdout, stderr) = repl_session(
         dir.path(),
         "\x1b[200~def total() -> int:\n    first = 1\n\n    return first + 1\n\x1b[201~\n\
@@ -10004,7 +10024,7 @@ fn repl_takes_a_framed_input_whole_and_hands_input_lines_to_the_program() {
 /// last: those on one line, and those in a block, but not those in a function's body
 #[test]
 fn repl_prints_the_value_of_every_expression_statement() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (status, stdout, stderr) = repl_session(
         dir.path(),
         "1; 2\n\
@@ -10024,7 +10044,7 @@ fn repl_prints_the_value_of_every_expression_statement() {
 /// runs at the blank line after it, whatever statement opened it
 #[test]
 fn repl_waits_for_the_rest_of_every_kind_of_input() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (status, stdout, stderr) = repl_session(
         dir.path(),
         "try:\n    int(\"x\")\nexcept ValueError:\n    print(\"caught\")\n\n\
@@ -10059,7 +10079,7 @@ fn repl_waits_for_the_rest_of_every_kind_of_input() {
 /// subclassed in a later input, as in any module of the project
 #[test]
 fn repl_s_module_is_first_party() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_a_module(dir.path());
     let (status, stdout, stderr) = repl_session(
         dir.path(),
@@ -10076,7 +10096,7 @@ fn repl_s_module_is_first_party() {
 /// editor's console to complete against
 #[test]
 fn repl_session_file_holds_the_inputs_that_ran() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (status, _, stderr) = repl_session(
         dir.path(),
         "let rate = 0.2\nrate = 0.3\nx = rate * 2\n",
@@ -10112,7 +10132,7 @@ fn project_with_a_program(dir: &Path) {
 /// resolves, in the check and when the session runs
 #[test]
 fn repl_starts_in_a_module() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_a_program(dir.path());
     let (status, stdout, stderr) = repl_session(
         dir.path(),
@@ -10152,7 +10172,7 @@ fn repl_starts_in_a_module() {
 /// `sys.argv[0]` the path as it was typed and `__file__` that path made absolute
 #[test]
 fn repl_starts_in_a_file_given_by_its_path_as_a_script() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_a_program(dir.path());
     let scripts = dir.path().join("scripts");
     fs::create_dir_all(&scripts).unwrap();
@@ -10177,7 +10197,7 @@ fn repl_starts_in_a_file_given_by_its_path_as_a_script() {
 /// a module the project does not have is no session to start in
 #[test]
 fn repl_does_not_start_in_a_module_the_project_does_not_have() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_a_program(dir.path());
     let (status, stdout, stderr) = repl_session(dir.path(), "1\n", &["--module", "app.nowhere"]);
     assert_ne!(status, Some(0), "{stderr}");
@@ -10207,8 +10227,8 @@ fn repl_in_place_session(
 /// into the project, with nothing to carry back when it ends
 #[test]
 fn repl_in_place_imports_the_project_s_modules_where_they_are() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     project_with_a_module(dir.path());
     let before = sources_below(dir.path());
     let (status, stdout, stderr) = repl_in_place_session(
@@ -10235,8 +10255,8 @@ fn repl_in_place_imports_the_project_s_modules_where_they_are() {
 /// directory of it at the head of `sys.path`
 #[test]
 fn repl_in_place_starts_in_a_file_given_by_its_path_as_a_script() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     project_with_a_program(dir.path());
     let scripts = dir.path().join("scripts");
     fs::create_dir_all(&scripts).unwrap();
@@ -10269,7 +10289,7 @@ fn repl_in_place_starts_in_a_file_given_by_its_path_as_a_script() {
 #[cfg(unix)]
 #[test]
 fn repl_exits_with_the_signal_that_ended_its_interpreter() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (status, _, stderr) = repl_session(
         dir.path(),
         "import os\nimport signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
@@ -10283,7 +10303,7 @@ fn repl_exits_with_the_signal_that_ended_its_interpreter() {
 #[cfg(unix)]
 #[test]
 fn repl_passes_a_sigterm_on_to_its_interpreter() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let mut by = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
@@ -10466,7 +10486,7 @@ impl EditorSession {
 /// whether it ran
 #[test]
 fn repl_tells_an_editor_what_standard_input_is_read_for() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let mut session = EditorSession::start(dir.path(), &[]);
     session.expect(&serde_json::json!({ "reading": "input" }));
 
@@ -10523,7 +10543,7 @@ fn repl_tells_an_editor_what_standard_input_is_read_for() {
 #[cfg(unix)]
 #[test]
 fn repl_interrupts_a_read_of_the_program_s_at_the_program_s_line() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let mut session = EditorSession::start(dir.path(), &[]);
     session.expect(&serde_json::json!({ "reading": "input" }));
 
@@ -10613,7 +10633,7 @@ fn run_pytest(dir: &Path, python: &str, env: &[(&str, &str)]) -> String {
 /// `.by`
 #[test]
 fn run_pytest_reports_a_failure_at_the_by_line() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let Some(python) = pytest_project(dir.path()) else {
         return;
     };
@@ -10649,7 +10669,7 @@ fn run_pytest_reports_a_failure_at_the_by_line() {
 /// breakpoint
 #[test]
 fn run_pytest_runs_all_of_a_test_module_at_its_by_lines() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let Some(python) = pytest_project(dir.path()) else {
         return;
     };
@@ -10693,7 +10713,7 @@ fn run_pytest_runs_all_of_a_test_module_at_its_by_lines() {
 /// `.by`, which python cannot compile, so a missing spec broke every child
 #[test]
 fn run_leaves_a_spawned_child_able_to_start() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     // a basedpython-only construct, so a child that tried to compile the `.by`
     // as python would fail rather than accidentally succeed
     fs::write(
@@ -10733,7 +10753,7 @@ def main():
 /// never reaches the program
 #[test]
 fn run_enters_a_package_through_its_main_module() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::create_dir(dir.path().join("app")).unwrap();
     fs::write(dir.path().join("app/__init__.by"), "print('init ran')\n").unwrap();
     fs::write(
@@ -10778,7 +10798,7 @@ fn run_in(cwd: &Path, args: &[&str]) -> (bool, String, String) {
 /// and with the arguments after it. a relative import in it then fails, as it does in python
 #[test]
 fn run_runs_a_file_given_by_its_path_as_a_script() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_a_program(dir.path());
     fs::write(
         dir.path().join("pyproject.toml"),
@@ -10812,7 +10832,7 @@ fn run_runs_a_file_given_by_its_path_as_a_script() {
 /// the path as it was typed, as python has them
 #[test]
 fn run_puts_a_script_s_own_directory_at_the_head_of_sys_path() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
@@ -10844,7 +10864,7 @@ fn run_puts_a_script_s_own_directory_at_the_head_of_sys_path() {
 /// on `sys.path`, as for a module, or not, as for a script in a directory of its own
 #[test]
 fn run_finds_by_s_own_distribution_once_wherever_sys_path_points() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let count = "import importlib.metadata\n\n\
                  names = [d.metadata['Name'] for d in importlib.metadata.distributions()]\n\
                  print(names.count('by-pytest'))\n";
@@ -10864,7 +10884,7 @@ fn run_finds_by_s_own_distribution_once_wherever_sys_path_points() {
 /// not
 #[test]
 fn run_runs_a_script_whose_path_is_no_module_name() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
@@ -10889,7 +10909,7 @@ fn run_runs_a_script_whose_path_is_no_module_name() {
 /// it, rather than as the package
 #[test]
 fn run_runs_a_package_s_init_given_by_its_path_as_a_script() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     project_with_a_program(dir.path());
     fs::write(
         dir.path().join("app/__init__.by"),
@@ -10906,7 +10926,7 @@ fn run_runs_a_package_s_init_given_by_its_path_as_a_script() {
 /// refused before anything runs
 #[test]
 fn run_refuses_a_file_the_build_does_not_stage() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let project = dir.path().join("project");
     project_with_a_program(&project);
     fs::write(
@@ -10929,7 +10949,7 @@ fn run_refuses_a_file_the_build_does_not_stage() {
 /// leaves the name meaning the module
 #[test]
 fn run_reads_a_name_that_is_no_source_file_as_a_module() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print('main.by ran')\n").unwrap();
     fs::write(
         dir.path().join("main"),
@@ -10946,7 +10966,7 @@ fn run_reads_a_name_that_is_no_source_file_as_a_module() {
 /// moving `__file__` must not stop the sourcemap finding it
 #[test]
 fn run_still_rewrites_traceback_frames_to_by_lines() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("lib.by"),
         "def boom(items: list[int]) -> int:\n    return items[9]\n",
@@ -10985,7 +11005,7 @@ fn run_still_rewrites_traceback_frames_to_by_lines() {
 /// and a code object's file, which agrees with the module's `__file__`
 #[test]
 fn run_hands_a_program_its_own_by_locations() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -11057,7 +11077,7 @@ def main():
 /// handler named the widget call instead of the line that raised
 #[test]
 fn run_reports_a_handler_blocks_own_line_for_an_exception_raised_in_it() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -11119,7 +11139,7 @@ main()
 #[test]
 fn run_reports_the_call_of_main_at_the_line_main_is_defined_on() {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "let numbers: dict[str, int] = {}\n\n\ndef main():\n    print(numbers[\"missing\"])\n",
@@ -11156,7 +11176,7 @@ fn run_reports_the_call_of_main_at_the_line_main_is_defined_on() {
 /// overflowed before that thread was sized for the work
 #[test]
 fn run_checks_a_deeply_nested_expression() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let terms = vec!["1"; 2000].join(" + ");
     fs::write(dir.path().join("main.by"), format!("print({terms})\n")).unwrap();
 
@@ -11181,7 +11201,7 @@ fn run_checks_a_deeply_nested_expression() {
 /// `.by`, and a module nested this deep still runs on each of them
 #[test]
 fn run_compiles_a_deeply_nested_expression_on_each_interpreter() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let terms = vec!["1"; 2000].join(" + ");
     fs::write(dir.path().join("main.by"), format!("print({terms})\n")).unwrap();
 
@@ -11218,7 +11238,7 @@ fn run_compiles_a_deeply_nested_expression_on_each_interpreter() {
 /// from, like one the program raises as it runs
 #[test]
 fn run_names_the_by_line_of_a_compile_time_warning() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     // the force-unwrap writes a runtime helper above the print, so the generated
     // line is not the `.by` line
     fs::write(
@@ -11254,7 +11274,7 @@ fn run_names_the_by_line_of_a_compile_time_warning() {
 /// it cannot compile, with none of the runner's frames above it
 #[test]
 fn run_names_the_by_line_of_a_compile_time_warning_made_an_error() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     // the force-unwrap writes a runtime helper above the print, so the generated
     // line is not the `.by` line
     let program = "def f(a: int?) -> int:\n    return a!\n\nprint(\"\\d\", f(1))\n";
@@ -11301,7 +11321,7 @@ fn run_names_the_by_line_of_a_compile_time_warning_made_an_error() {
 fn run_force_unwrap_yields_inner_value() {
     // `Some(x)` lowers to the `Optional(x)` wrapper; force-unwrapping it must
     // yield the inner value, not the wrapper object
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = Some(5)\nprint(x! + 1)\n").unwrap();
 
     let output = by_command()
@@ -11323,7 +11343,7 @@ fn run_force_unwrap_yields_inner_value() {
 fn run_invokes_top_level_main() {
     // a top-level `def main` with no hand-written call still executes when the
     // module is run, via the synthesised `if __name__ == "__main__"` guard
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "def main():\n    print('ran main')\n",
@@ -11348,7 +11368,7 @@ fn run_invokes_top_level_main() {
 #[test]
 fn run_invokes_async_main_via_asyncio() {
     // an `async def main` entry point is driven through `asyncio.run`
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "async def main():\n    print('ran async main')\n",
@@ -11376,7 +11396,7 @@ fn run_invokes_async_main_via_asyncio() {
 #[test]
 fn run_uses_the_configured_entry_point() {
     // `run.main` names the module `by run` executes when none is given
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("ty.toml"), "[run]\nmain = \"app\"\n").unwrap();
     fs::write(dir.path().join("app.by"), "print('ran the entry point')\n").unwrap();
 
@@ -11400,7 +11420,7 @@ fn run_uses_the_configured_entry_point() {
 
 #[test]
 fn run_reads_the_entry_point_from_pyproject() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[tool.ty.run]\nmain = \"pkg.cli\"\n",
@@ -11430,7 +11450,7 @@ fn run_reads_the_entry_point_from_pyproject() {
 
 #[test]
 fn run_reads_the_entry_point_from_basedpython_toml() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("basedpython.toml"),
         "[run]\nmain = \"app\"\n",
@@ -11458,7 +11478,7 @@ fn run_reads_the_entry_point_from_basedpython_toml() {
 
 #[test]
 fn run_reads_the_entry_point_from_the_basedpython_section() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[tool.basedpython.run]\nmain = \"pkg.cli\"\n",
@@ -11488,7 +11508,7 @@ fn run_reads_the_entry_point_from_the_basedpython_section() {
 
 #[test]
 fn run_prefers_an_explicit_module_over_the_configured_entry_point() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("ty.toml"), "[run]\nmain = \"app\"\n").unwrap();
     fs::write(dir.path().join("app.by"), "print('configured')\n").unwrap();
     fs::write(dir.path().join("other.by"), "print('explicit')\n").unwrap();
@@ -11512,7 +11532,7 @@ fn run_prefers_an_explicit_module_over_the_configured_entry_point() {
 fn run_forwards_arguments_to_the_named_entry_point() {
     // arguments belong to the module, so reaching the configured entry point's
     // parameters means naming it: the first positional is always the module
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("ty.toml"), "[run]\nmain = \"app\"\n").unwrap();
     fs::write(
         dir.path().join("app.by"),
@@ -11537,7 +11557,7 @@ fn run_forwards_arguments_to_the_named_entry_point() {
 
 #[test]
 fn run_without_a_module_or_entry_point_reports_both_ways_out() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print('unreached')\n").unwrap();
 
     let output = by_command()
@@ -11559,7 +11579,7 @@ fn run_without_a_module_or_entry_point_reports_both_ways_out() {
 /// write `source` as `main.by`, run it with `args`, and return
 /// `(stdout, stderr, exit code)`
 fn run_main_with_args(source: &str, args: &[&str]) -> (String, String, i32) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), source).unwrap();
 
     let output = by_command()
@@ -11766,7 +11786,7 @@ const OPT_IN_TO_STAMPS: &str = "[experimental]\nbuild-stamps = true\n";
 /// `--stamp` comes before the module: everything after the module name is the
 /// program's own `sys.argv`
 fn run_main_stamped(source: &str, stamps: &[&str]) -> (String, String, i32) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), source).unwrap();
     fs::write(dir.path().join("basedpython.toml"), OPT_IN_TO_STAMPS).unwrap();
 
@@ -11908,7 +11928,7 @@ fn a_stamp_survives_native_compilation() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("stamps.by"),
         r#"
@@ -11978,7 +11998,7 @@ fn run_compiled_analyses_a_module_at_the_interpreter_s_version() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("limits.by"),
         "import sys
@@ -12046,7 +12066,7 @@ fn compile_analyses_a_module_at_the_interpreter_s_version() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"limits\"\nversion = \"0\"\n",
@@ -12231,7 +12251,7 @@ fn run_applies_transforms() {
     // Sanity check: tuple subscripts pass through unchanged after the
     // forward subscript-normalization transform was shelved. __getitem__
     // receives the tuple key directly, matching Python semantics.
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12262,7 +12282,7 @@ Grid()[(1, 2)]
 
 #[test]
 fn sealed_class_exposes_members_at_runtime() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12295,7 +12315,7 @@ print(A.__sealed_members__ == (B, C))
 /// added nothing
 #[test]
 fn sealed_class_lists_members_from_other_modules_at_runtime() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("shapes.by"),
         "\
@@ -12372,7 +12392,7 @@ print(names(shapes.Shape))
 /// the `match` a sealed hierarchy makes exhaustive produces its value at runtime
 #[test]
 fn sealed_class_match_expression_runs() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12411,7 +12431,7 @@ print(f(B()), f(C()))
 /// runtime too, assigned in the body that declares it
 #[test]
 fn nested_sealed_class_exposes_members_at_runtime() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12448,7 +12468,7 @@ print(sealed.__sealed_members__ == members, Outer.X.__sealed_members__ == (Outer
 
 #[test]
 fn context_parameters_pass_implicitly_at_runtime() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12487,7 +12507,7 @@ print(shout(\"moon\", greeting=\"good night\"))
 
 #[test]
 fn extension_methods_run_and_track_element_types() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12531,7 +12551,7 @@ print(\"quiet\".shouty)
 /// operator and the lowering emits the backing-function call it resolved to
 #[test]
 fn extension_operators_run() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12594,7 +12614,7 @@ fn static_property_reads_off_the_class_and_the_instance() {
     // a `static let` accessor block is a class-level computed property: in a plain
     // class it lowers to a descriptor, in an extension to a backing call taking the
     // class. both spellings have to answer on a class *and* an instance receiver
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12640,7 +12660,7 @@ print(Widget().kind)
 fn extension_member_called_before_its_block_runs() {
     // the backing function is hoisted above the call, so a member used before
     // the `extension` block's source position resolves at runtime
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12672,7 +12692,7 @@ extension str:
 fn extension_member_called_in_a_class_body_runs() {
     // python private-name-mangles any `__name` reference inside a class body,
     // so the backing function carries a single leading underscore
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12705,7 +12725,7 @@ print(Holder.value)
 
 #[test]
 fn imported_extension_runs_across_modules() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("ext.by"),
         "\
@@ -12798,7 +12818,7 @@ enum class Box[T in (int, str)]:
 fn enum_all_unit_runs_as_python_enum() {
     // an all-unit enum lowers to `enum.Enum` + `auto()`, which runs on any
     // supported Python (no match/union syntax involved)
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12830,7 +12850,7 @@ fn run_traceback_rewritten_to_by_source() {
     // a runtime error must surface a traceback in `.by` coordinates: the
     // original file path, the original line numbers, and the original surface
     // syntax (here the `int & str` intersection, not its transpiled form)
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12889,7 +12909,7 @@ main()
 /// not the one a `raise … from None` hid
 #[test]
 fn run_prints_the_exceptions_chained_to_an_uncaught_one() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -12966,7 +12986,7 @@ fn run_prints_an_uncaught_exception_group_as_python_does() {
     let Some(python) = python_at_least(11, "an exception group needs") else {
         return;
     };
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -13030,7 +13050,7 @@ except ExceptionGroup:
 /// as text, as its cause: printing the cause is the only way the error's origin is shown
 #[test]
 fn run_shows_the_traceback_of_a_failed_pool_worker() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -13088,7 +13108,7 @@ fn run_lets_an_exception_the_program_did_not_catch_leave_the_interpreter() {
         eprintln!("skipping: no python 3.12+ interpreter available");
         return;
     };
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     // what a debugger listens for: `PY_UNWIND`, in the frame nothing called
     fs::write(
         dir.path().join("watch.py"),
@@ -13160,7 +13180,7 @@ fn run_traceback_of_a_failed_import_shows_no_import_machinery() {
     // module is imported, so that what shows is the line that imported and the
     // line that failed. a module `by run` imports has to come out the same: the
     // traceback is formatted by `traceback.print_exc`, which no excepthook sees
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("broken.by"),
         "\
@@ -13222,8 +13242,8 @@ fn run_sourcemap_digests_match_the_files_they_describe() {
     // actually read and written — the debuggee recomputes both from disk here,
     // then edits its own source to prove the digest discriminates at all. it edits its
     // transpile too, so its run cache is one of its own
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -13277,7 +13297,7 @@ fn run_leaves_a_frame_generated_when_its_source_no_longer_matches() {
     // saved over, its line table describes the file that was replaced, so a
     // mapped frame would quote the *new* text at the *old* line numbers. it has
     // to refuse the mapping and say why, rather than answer confidently wrong
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -13333,7 +13353,7 @@ fn build_skips_a_source_it_cannot_read() {
     // a source ty cannot decode reads as an empty module, so emitting for it
     // would write an empty `.py` over the real one. it is reported and skipped
     // instead, and every other module still builds
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("good.by"), "x = 1\n").unwrap();
     // PEP 263: a declared latin-1 encoding, and a byte no utf-8 decoder accepts
     fs::write(
@@ -13446,7 +13466,7 @@ fn reverse_paren_tuple_in_type_subscript() {
 /// covers
 #[test]
 fn a_refused_transpile_is_not_reported_as_a_syntax_error() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let by_path = dir.path().join("clash.by");
     fs::write(
         &by_path,
@@ -13481,7 +13501,7 @@ fn a_refused_transpile_is_not_reported_as_a_syntax_error() {
 fn transpile_renders_parse_error_with_location() {
     // file-based transpile should surface ty-style diagnostics on invalid
     // input rather than the opaque "transpiled output has invalid syntax"
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let by_path = dir.path().join("broken.by");
     fs::write(&by_path, "a b\n").unwrap();
 
@@ -13592,7 +13612,7 @@ fn transpile_malformed_inputs_never_panic() {
 
 #[test]
 fn run_renders_parse_error_and_aborts() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "a b\n").unwrap();
 
     let output = by_command()
@@ -13620,7 +13640,7 @@ fn run_renders_parse_error_and_aborts() {
 
 #[test]
 fn build_renders_parse_error_and_aborts() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("bad.by"), "a b\n").unwrap();
 
     let output = by_command()
@@ -13706,7 +13726,7 @@ fn run_refuses_to_execute_on_check_errors() {
     // inferred from the `object`-typed argument, so the bare call is a check
     // error; it previously slipped through to a runtime TypeError from the
     // `generic` wrapper
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "def f[T](t: object):\n    print(T)\n\nf(1)\nf(\"\")\n",
@@ -13751,7 +13771,7 @@ fn run_min_version_newer_than_interpreter_errors() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
 
     let output = by_command()
@@ -13787,7 +13807,7 @@ fn run_honors_explicit_min_version() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print('versioned')\n").unwrap();
 
     let output = by_command()
@@ -13810,7 +13830,7 @@ fn run_honors_explicit_min_version() {
 fn build_skips_hidden_directories() {
     // files under hidden directories (`.claude`, `.git`, …) are not project
     // sources: they must be neither checked nor emitted
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
     let hidden = dir.path().join(".claude").join("worktrees").join("x");
     fs::create_dir_all(&hidden).unwrap();
@@ -13840,7 +13860,7 @@ fn build_skips_hidden_directories() {
 /// concerned — nothing installs one — so the build writes it into the package
 #[test]
 fn build_writes_what_the_project_exports_into_its_marker() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"my-lib\"\nversion = \"0.1.0\"\n\
@@ -13875,7 +13895,7 @@ fn build_writes_what_the_project_exports_into_its_marker() {
 /// that reads the sources has to be told, and the marker is what travels with them
 #[test]
 fn build_writes_its_lowering_into_its_marker() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"my-lib\"\nversion = \"0.1.0\"\n\
@@ -13909,7 +13929,7 @@ fn build_writes_its_lowering_into_its_marker() {
 /// exports nothing: the file's presence is what marks it
 #[test]
 fn build_writes_a_marker_for_a_project_that_exports_nothing() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let package = dir.path().join("my_lib");
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("__init__.by"), "").unwrap();
@@ -13934,7 +13954,7 @@ fn build_writes_a_marker_for_a_project_that_exports_nothing() {
 /// the checker reads it, so `run.main` names the module as an import does
 #[test]
 fn build_mirrors_the_project_and_starts_it_through_its_launcher() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"package-name\"\nversion = \"0.1.0\"\n\
@@ -13993,8 +14013,8 @@ fn build_mirrors_the_project_and_starts_it_through_its_launcher() {
 /// records, and its launcher, are the configuration's whatever `PYTHONPATH` the build ran with
 #[test]
 fn a_python_path_naming_a_module_root_is_that_root() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -14043,7 +14063,7 @@ fn a_python_path_naming_a_module_root_is_that_root() {
 /// mirror: nothing starts the program the build refused
 #[test]
 fn a_build_whose_check_fails_writes_no_launcher() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -14077,7 +14097,7 @@ fn a_build_whose_check_fails_writes_no_launcher() {
 /// a module it cannot find is python's own `No module named` and exit status
 #[test]
 fn the_launcher_starts_the_program_as_plain_python_with_the_search_paths_does() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     write_project(
         dir.path(),
         &[
@@ -14178,8 +14198,8 @@ fn the_launcher_starts_the_program_as_plain_python_with_the_search_paths_does() 
 /// not the rule is enabled, while the project without that import builds, naming its package
 #[test]
 fn check_and_the_wheel_build_refuse_an_import_the_wheel_does_not_ship() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let out = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let out = tempdir().expect("tempdir");
     let configuration = |rule: &str| {
         format!(
             "[build-system]\nrequires = [\"basedpython\"]\nbuild-backend = \"basedpython.build\"\n\n\
@@ -14255,8 +14275,8 @@ fn check_and_the_wheel_build_refuse_an_import_the_wheel_does_not_ship() {
 /// is no part of the wheel, so an import of one from a shipped module is reported and refused
 #[test]
 fn check_and_the_wheel_build_ship_a_declared_namespace_package() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let out = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let out = tempdir().expect("tempdir");
     let configuration = |namespace: &str| {
         format!(
             "[build-system]\nrequires = [\"basedpython\"]\nbuild-backend = \"basedpython.build\"\n\n\
@@ -14472,8 +14492,8 @@ zipfile.ZipFile(wheel).extractall(site)
 /// one overwrites the other's files, while one the project's own earlier install put there is not
 #[test]
 fn check_and_the_wheel_build_refuse_a_package_another_distribution_installs() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let out = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
+    let out = tempdir().expect("tempdir");
     let Some(site_packages) = environment_with_pth(&dir.path().join(".venv"), "") else {
         return;
     };
@@ -14558,7 +14578,7 @@ fn check_and_the_wheel_build_refuse_a_package_another_distribution_installs() {
 /// after the transpile, and the one that needs the digests to say so
 #[test]
 fn build_writes_a_sourcemap_beside_the_generated_python() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print(\"built\")\n").unwrap();
 
     let output = by_command()
@@ -14614,7 +14634,7 @@ fn build_writes_a_sourcemap_beside_the_generated_python() {
 /// Build `source` on its own and return its one `SOURCEMAP` line table, plus the
 /// generated python it describes.
 fn sourcemap_table_for(source: &str) -> (Vec<Option<u32>>, String) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), source).unwrap();
 
     let output = by_command()
@@ -14668,7 +14688,7 @@ fn an_empty_module_maps_to_a_table_of_no_lines_and_runs() {
     let (table, generated) = sourcemap_table_for("");
     assert_eq!(table.len(), generated.lines().count(), "{generated:?}");
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("empty.by"), "").unwrap();
     fs::write(
         dir.path().join("main.by"),
@@ -14750,7 +14770,7 @@ fn a_source_without_a_trailing_newline_still_maps_its_last_line() {
 /// tree `by run` executes has to be rooted the same way
 #[test]
 fn run_resolves_a_src_layout_entry_point() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"package-name\"\nversion = \"0.1.0\"\n\
@@ -14783,7 +14803,7 @@ fn run_resolves_a_src_layout_entry_point() {
 /// cannot import
 #[test]
 fn build_targets_the_configured_python_version() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.13\"\n",
@@ -14813,7 +14833,7 @@ fn build_targets_the_configured_python_version() {
 /// runner is reached for
 #[test]
 fn build_emits_every_file_it_can_past_a_broken_one() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("good.by"), "print(1)\n").unwrap();
     fs::write(dir.path().join("broken.by"), "x = (\n").unwrap();
 
@@ -14842,7 +14862,7 @@ fn build_emits_every_file_it_can_past_a_broken_one() {
 /// it is reported or run
 #[test]
 fn transpile_failures_are_reported_in_source_order() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     // each module takes over the name the runtime's `Some(...)` wrapper is
     // provided under, which the transpile refuses. `by check` has nothing to say
     // about it, so a run gets as far as transpiling
@@ -14896,7 +14916,7 @@ fn transpile_failures_are_reported_in_source_order() {
 /// exactly as it does to `by check`
 #[test]
 fn build_honours_src_exclude() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\
@@ -14929,7 +14949,7 @@ fn build_honours_src_exclude() {
 fn transpile_proceeds_past_non_syntax_errors() {
     // type errors are surfaced as diagnostics but don't block transpile —
     // many basedpython type forms look like type errors to ty
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let by_path = dir.path().join("typed.by");
     fs::write(&by_path, "x: int = \"string\"\n").unwrap();
 
@@ -14961,7 +14981,7 @@ fn transpile_proceeds_past_non_syntax_errors() {
 fn transpile_directory_reverses_in_place() {
     // `by transpile --reverse <dir>` converts every `.py` under the tree into a
     // `.by` in place, deleting the original; venv/cache dirs are skipped
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let root = dir.path();
     fs::create_dir_all(root.join("pkg")).unwrap();
     fs::write(
@@ -15001,7 +15021,7 @@ fn transpile_directory_reverses_in_place() {
 fn transpile_directory_round_trips_through_build() {
     // reverse a whole project, then `by build` it back: the forward pass uses
     // one shared project db, so the cross-module form round-trips
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let root = dir.path();
     fs::create_dir_all(root.join("pkg")).unwrap();
     fs::write(root.join("pkg/__init__.by"), "").unwrap();
@@ -15086,7 +15106,7 @@ fn stdin_is_analysed_at_the_version_it_is_transpiled_for() {
 /// checked at the project's 3.11 the transpile refused it
 #[test]
 fn a_project_is_checked_at_the_version_it_is_transpiled_for() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"p\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n",
@@ -15199,7 +15219,7 @@ fn reified_class_reads_its_type_argument_at_runtime() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -15242,7 +15262,7 @@ fn reified_function_binds_a_type_argument_given_by_name() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("helpers.by"),
         "\
@@ -15336,7 +15356,7 @@ fn reified_generic_below_312_is_refused_rather_than_run() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -15417,7 +15437,7 @@ fn declared_reified_generic_runs() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "def f[reified T]():\n    print(\"ok\")\n\nf[int]()\n",
@@ -15459,7 +15479,7 @@ fn reified_generic_infers_specialization_from_arguments() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "def f[T](t: T):\n    print(1 is T)\n\nf(1)\nf(\"\")\n",
@@ -15491,7 +15511,7 @@ fn bare_call_reads_the_module_binding_past_one_it_cannot_see() {
     let Some(python) = python_at_least_312() else {
         return;
     };
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -15536,7 +15556,7 @@ fn bare_call_tests_the_class_a_float_literal_is_written_as() {
     let Some(python) = python_at_least_312() else {
         return;
     };
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -15585,7 +15605,7 @@ fn new_type_default_runs_as_the_specialization_written_out() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -15667,7 +15687,7 @@ fn reified_generic_runs_value_position() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -15758,7 +15778,7 @@ fn type_reification_observable_at_runtime() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -15843,7 +15863,7 @@ fn parametric_is_builtin_target_probes_at_runtime() {
     // unwinds the value's mro. `A(True)` is not a `list`, so `is list[bool]`
     // is `False`; its `__orig_class__` makes `is A[bool]` `True`. no
     // erased-type-check error
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -15903,7 +15923,7 @@ fn parametric_is_observable_at_runtime() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -15971,7 +15991,7 @@ fn parametric_is_respects_variance_at_runtime() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -16087,7 +16107,7 @@ fn parametric_is_concrete_subclass_confirms_across_origins() {
     let Some(python) = python_running_override() else {
         return;
     };
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -16131,7 +16151,7 @@ print(object() is Sequence[int])
 fn raises_guard_rejects_an_undeclared_exception_at_runtime() {
     // the guard exists for what the checker cannot see: `boom` raises whatever
     // it is handed, so only the runtime knows the clause was broken
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -16188,7 +16208,7 @@ fn raises_guard_of_a_reified_generic_tests_the_type_argument() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "def boom(kind: dynamic):
@@ -16239,7 +16259,7 @@ fn raises_guard_of_a_reified_class_reads_the_receiver() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "def boom(kind: dynamic):
@@ -16296,7 +16316,7 @@ fn raises_guard_of_an_unreified_parameter_tests_its_ceiling() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "def boom(kind: dynamic):
@@ -16354,7 +16374,7 @@ fn raises_guard_of_a_reified_generic_method_reads_the_bound_instance() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -16408,7 +16428,7 @@ fn raises_guard_of_a_nested_function_tests_a_class_parameter_at_its_ceiling() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -16460,7 +16480,7 @@ fn raises_guard_of_a_nested_function_reads_an_enclosing_reified_argument() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -16512,7 +16532,7 @@ fn raises_guard_tests_a_subscripted_type_argument_by_its_origin() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -16566,7 +16586,7 @@ fn raises_guard_keeps_a_reified_generic_documented() {
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -16607,7 +16627,7 @@ fn raises_guard_covers_an_async_generator() {
     // an async generator answers `False` to both `iscoroutinefunction` and
     // `isgeneratorfunction`, so a wrapper that forgets it returns the generator
     // object without ever entering the body and catches nothing
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "\
@@ -16659,7 +16679,7 @@ def main():
 /// only be pinned from outside it.
 #[test]
 fn override_raise_follows_the_preset() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let source = "\
 def a() -> A:
     return B()
@@ -16735,7 +16755,7 @@ fn a_lazy_from_import_resolves_a_submodule_and_refuses_a_missing_name_as_python_
         return;
     };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
@@ -16812,7 +16832,7 @@ fn a_lazy_from_import_resolves_a_submodule_and_refuses_a_missing_name_as_python_
 /// fails, and there is nothing the author can do about it from the `.by` side
 #[test]
 fn build_carries_a_python_module_into_the_output() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "from helper import shout\n").unwrap();
     fs::write(
         dir.path().join("helper.py"),
@@ -16840,7 +16860,7 @@ fn build_carries_a_python_module_into_the_output() {
 /// not an exotic one
 #[test]
 fn build_carries_data_files_into_the_output() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let package = dir.path().join("app");
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("__init__.by"), "").unwrap();
@@ -16871,7 +16891,7 @@ fn build_carries_data_files_into_the_output() {
 /// module at runtime
 #[test]
 fn build_writes_a_stub_as_a_stub() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
     fs::write(dir.path().join("shapes.byi"), "def area() -> int: ...\n").unwrap();
 
@@ -16900,7 +16920,7 @@ fn build_writes_a_stub_as_a_stub() {
 /// config, so it is the file that says it is a stub
 #[test]
 fn build_writes_a_stub_as_declarations() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
     let stub =
         "import json\nfrom dataclasses import dataclass\n\ndef main(name: str) -> None: ...\n";
@@ -16926,7 +16946,7 @@ fn build_writes_a_stub_as_declarations() {
 /// is reported rather than resolved
 #[test]
 fn build_refuses_two_sources_that_are_one_module() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("thing.by"), "x = 1\n").unwrap();
     fs::write(dir.path().join("thing.py"), "x = 2\n").unwrap();
 
@@ -16953,7 +16973,7 @@ fn build_refuses_two_sources_that_are_one_module() {
 /// from the same tree, where somebody does
 #[test]
 fn build_deletes_output_the_project_no_longer_has() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("kept.by"), "x = 1\n").unwrap();
     fs::write(dir.path().join("removed.by"), "y = 2\n").unwrap();
 
@@ -16988,7 +17008,7 @@ fn build_deletes_output_the_project_no_longer_has() {
 /// output directory was put there by somebody
 #[test]
 fn build_leaves_output_it_never_wrote_alone() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
     fs::create_dir_all(dir.path().join("build")).unwrap();
     fs::write(dir.path().join("build/theirs.txt"), "hands off\n").unwrap();
@@ -17010,7 +17030,7 @@ fn build_leaves_output_it_never_wrote_alone() {
 
 #[test]
 fn build_writes_where_out_says() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
 
     let output = by_command()
@@ -17029,7 +17049,7 @@ fn build_writes_where_out_says() {
 /// the output directory is not an input to itself, wherever it is put
 #[test]
 fn build_does_not_read_its_own_output() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
 
     for _ in 0..2 {
@@ -17056,7 +17076,7 @@ fn build_does_not_read_its_own_output() {
 /// exactly the packages it produced. both are the build's answers
 #[test]
 fn build_reports_what_it_read_and_what_it_produced() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let package = dir.path().join("src").join("app");
     fs::create_dir_all(&package).unwrap();
     fs::write(dir.path().join("README.md"), "# app\n").unwrap();
@@ -17107,7 +17127,7 @@ fn build_reports_what_it_read_and_what_it_produced() {
 /// outside the package roots
 #[test]
 fn build_writes_the_initializer_of_a_package_without_one() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
@@ -17184,7 +17204,7 @@ fn build_writes_the_initializer_of_a_package_without_one() {
 /// reads
 #[test]
 fn build_lays_out_a_directory_package_apart_from_another_root_s_package_of_its_name() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
@@ -17227,7 +17247,7 @@ fn build_lays_out_a_directory_package_apart_from_another_root_s_package_of_its_n
 /// every environment the project is installed into
 #[test]
 fn build_does_not_ship_what_lives_outside_the_source_root() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"app\"\nversion = \"0.1.0\"\n",
@@ -17273,7 +17293,7 @@ fn build_does_not_ship_what_lives_outside_the_source_root() {
 /// beside a module rather than the python it was transpiled into
 #[test]
 fn build_marks_a_package_as_carrying_its_sources() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let package = dir.path().join("app");
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("__init__.by"), "").unwrap();
@@ -17302,7 +17322,7 @@ fn build_marks_a_package_as_carrying_its_sources() {
 
 #[test]
 fn build_ships_python_only_when_the_project_says_so() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\
@@ -17340,7 +17360,7 @@ fn build_ships_python_only_when_the_project_says_so() {
 
 #[test]
 fn build_honours_the_configured_exclusions() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\
@@ -17373,7 +17393,7 @@ fn build_honours_the_configured_exclusions() {
 /// project deliberately re-included
 #[test]
 fn build_carries_a_directory_a_negated_exclude_takes_back() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\
@@ -17410,7 +17430,7 @@ fn build_carries_a_directory_a_negated_exclude_takes_back() {
 /// nothing imports
 #[test]
 fn build_ships_a_source_directory_that_is_itself_a_package() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"mymod\"\nversion = \"0.1.0\"\n",
@@ -17447,7 +17467,7 @@ fn build_ships_a_source_directory_that_is_itself_a_package() {
 /// without it would install cleanly and fail on the first import
 #[test]
 fn build_reports_what_lowering_needs_at_run_time() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let package = dir.path().join("src").join("app");
     fs::create_dir_all(&package).unwrap();
     fs::write(
@@ -17498,7 +17518,7 @@ fn build_reports_what_lowering_needs_at_run_time() {
 /// command has to say that rather than fail somewhere further in
 #[test]
 fn building_wheels_without_a_frontend_says_what_is_missing() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\n",
@@ -17560,7 +17580,7 @@ for i in items:
 
 /// build `source` in a fresh project and return the emitted python
 fn build_emitting(source: &str, settled: Option<&str>) -> String {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), source).unwrap();
 
     let mut command = by_command();
@@ -17653,7 +17673,7 @@ fn a_build_ignores_settled_lowering_it_cannot_read() {
 /// silently re-lower a `by transpile` that was given options of its own
 #[test]
 fn only_a_build_takes_its_lowering_from_the_environment() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), LOWERED_THREE_WAYS).unwrap();
 
     let output = by_command()
@@ -17681,7 +17701,7 @@ fn only_a_build_takes_its_lowering_from_the_environment() {
 /// inside it, and not a release that got as far as driving the frontend
 #[test]
 fn building_wheels_refuses_a_soundness_spec_it_cannot_parse() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
 
     let output = by_command()
@@ -17715,7 +17735,7 @@ fn building_wheels_refuses_a_soundness_spec_it_cannot_parse() {
 fn a_release_hands_each_build_the_stamps_and_the_lowering() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.13\"\n",
@@ -17821,7 +17841,7 @@ fn a_release_builds_for_the_versions_the_user_configuration_asks_for() {
 /// one python. asking for both is asking for two different things at once
 #[test]
 fn building_wheels_refuses_a_single_target_version() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
 
     let output = by_command()
@@ -17846,7 +17866,7 @@ fn building_wheels_refuses_a_single_target_version() {
 /// cannot be imported at all
 #[test]
 fn run_imports_a_python_module_beside_the_transpiled_ones() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "from helper import shout\n\nprint(shout(\"mixed\"))\n",
@@ -17875,7 +17895,7 @@ fn run_imports_a_python_module_beside_the_transpiled_ones() {
 
 #[test]
 fn run_reads_a_data_file_beside_the_program() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         "from pathlib import Path\n\n\
@@ -17908,7 +17928,7 @@ fn run_reads_a_data_file_beside_the_program() {
 /// anything runs
 #[test]
 fn run_refuses_an_interpreter_older_than_the_project_targets() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     // the environment is named rather than discovered, so the version the project
     // is refused for is the version of the interpreter it would actually have run
     // on — probing whatever `python3` resolves to says nothing about the one
@@ -18046,7 +18066,7 @@ fn interpreter_version(python: &Path) -> (u8, u8) {
 /// python answers a question nobody asked
 #[test]
 fn run_uses_the_environment_the_project_configures() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let environment = python_environment(&dir.path().join("environments").join("current"));
     fs::write(
         dir.path().join("pyproject.toml"),
@@ -18081,7 +18101,7 @@ fn run_uses_the_environment_the_project_configures() {
 /// run from — and neither do the sources
 #[test]
 fn run_from_a_subdirectory_is_still_the_project() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let environment = python_environment(&dir.path().join(".venv"));
     fs::write(
         dir.path().join("pyproject.toml"),
@@ -18123,7 +18143,7 @@ fn run_from_a_subdirectory_is_still_the_project() {
 fn run_starts_the_program_through_a_launcher_with_the_interpreter_it_discovered() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let environment = python_environment(&dir.path().join(".venv"));
     fs::write(
         dir.path().join("pyproject.toml"),
@@ -18203,7 +18223,7 @@ fn run_starts_the_program_through_a_launcher_with_the_interpreter_it_discovered(
 
 #[test]
 fn build_from_a_subdirectory_builds_the_project() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
@@ -18245,7 +18265,7 @@ fn build_from_a_subdirectory_builds_the_project() {
 /// default belongs to the project
 #[test]
 fn an_explicit_output_directory_is_relative_to_where_the_build_runs() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
@@ -18279,7 +18299,7 @@ fn an_explicit_output_directory_is_relative_to_where_the_build_runs() {
 /// variable does: it used to be the only mechanism, and so beat everything
 #[test]
 fn run_prefers_the_project_environment_to_the_python_variable() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let project = python_environment(&dir.path().join(".venv"));
     // a second environment, so that what `$PYTHON` names is never what the
     // project would have chosen anyway — otherwise the two answers are the same
@@ -18317,7 +18337,7 @@ fn run_prefers_the_project_environment_to_the_python_variable() {
 /// always ends at *some* interpreter on `PATH`
 #[test]
 fn run_falls_back_to_the_python_variable() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     // outside the project, so that discovery does not find it and the only way
     // to reach it is the variable
     let elsewhere = python_environment(&dir.path().join("chosen"));
@@ -18354,7 +18374,7 @@ fn run_falls_back_to_the_python_variable() {
 /// was read as a path relative to the working directory and panicked there
 #[test]
 fn run_finds_a_bare_python_name_on_path() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
 
     let output = by_command()
@@ -18376,7 +18396,7 @@ fn run_finds_a_bare_python_name_on_path() {
 /// reported as an interpreter that cannot be run, not a panic
 #[test]
 fn run_reports_a_relative_python_that_is_not_one() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
     fs::create_dir(dir.path().join("empty")).unwrap();
 
@@ -18401,7 +18421,7 @@ fn run_reports_a_relative_python_that_is_not_one() {
 /// naming the wrong cause entirely
 #[test]
 fn run_refuses_a_configured_environment_that_is_not_one() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n\
@@ -18431,7 +18451,7 @@ fn run_refuses_a_configured_environment_that_is_not_one() {
 #[test]
 fn run_refuses_a_project_file_that_collides_with_its_shim() {
     for own in ["_by_runner", "_by_boot"] {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         fs::write(dir.path().join("main.by"), "print(1)\n").unwrap();
         fs::write(dir.path().join(format!("{own}.py")), "x = 1\n").unwrap();
 
@@ -18456,7 +18476,7 @@ fn run_refuses_a_project_file_that_collides_with_its_shim() {
 /// every run
 #[test]
 fn build_does_not_carry_a_compilers_output_directory() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("main.by"), "x = 1\n").unwrap();
     let artifacts = dir.path().join("target").join("debug");
     fs::create_dir_all(&artifacts).unwrap();
@@ -18494,7 +18514,7 @@ fn git_in(dir: &Path, args: &[&str]) -> std::process::Output {
 /// makes, and leaves the one `GIT_DIR` names as it was
 #[test]
 fn a_test_run_with_a_git_environment_leaves_its_repository_alone() {
-    let repository = tempfile::tempdir().expect("tempdir");
+    let repository = tempdir().expect("tempdir");
     git_in(repository.path(), &["init", "-q"]);
     let config = repository.path().join(".git").join("config");
     let before = fs::read_to_string(&config).unwrap();
@@ -18521,7 +18541,7 @@ fn a_test_run_with_a_git_environment_leaves_its_repository_alone() {
 #[test]
 #[ignore = "run by a_test_run_with_a_git_environment_leaves_its_repository_alone"]
 fn a_repository_a_test_sets_up_is_its_own() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     git_in(dir.path(), &["init", "-q", "-b", "main"]);
     git_in(dir.path(), &["config", "user.email", "test@example.com"]);
     fs::write(
@@ -18585,7 +18605,7 @@ fn repository_to_merge(
     config: &[(&str, &str)],
 ) -> tempfile::TempDir {
     let (base, ours, theirs) = (base.as_ref(), ours.as_ref(), theirs.as_ref());
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let git = |args: &[&str]| {
         let output = git_in(dir.path(), args);
         assert!(output.status.success(), "git {args:?}: {output:?}");
@@ -18653,7 +18673,7 @@ fn the_merge_driver_reads_the_user_configuration() {
         "without the configuration, the builtin is read"
     );
 
-    let config = tempfile::tempdir().expect("tempdir");
+    let config = tempdir().expect("tempdir");
     fs::create_dir_all(config.path().join("ty")).unwrap();
     fs::write(
         config.path().join("ty").join("ty.toml"),
@@ -18677,7 +18697,7 @@ fn the_merge_driver_reads_the_user_configuration() {
 /// project alone would have it
 #[test]
 fn the_merge_driver_merges_past_a_user_configuration_it_cannot_read() {
-    let config = tempfile::tempdir().expect("tempdir");
+    let config = tempdir().expect("tempdir");
     fs::create_dir_all(config.path().join("ty")).unwrap();
     fs::write(
         config.path().join("ty").join("ty.toml"),
@@ -18865,7 +18885,7 @@ fn the_merge_driver_leaves_an_api_lock_both_sides_changed_conflicted() {
 /// whichever `python3` comes first on `PATH` to decide either
 #[test]
 fn init_writes_a_project_that_builds_and_runs() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let (major, minor) = interpreter_version(Path::new(&python));
 
@@ -18917,7 +18937,7 @@ fn init_writes_a_project_that_builds_and_runs() {
 fn fake_uv(script: &str) -> (tempfile::TempDir, std::ffi::OsString) {
     use std::os::unix::fs::PermissionsExt;
 
-    let bin = tempfile::tempdir().expect("tempdir");
+    let bin = tempdir().expect("tempdir");
     let uv = bin.path().join("uv");
     fs::write(&uv, format!("#!/bin/sh\n{script}\n")).unwrap();
     fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
@@ -18949,7 +18969,7 @@ fn init_with_path(dir: &Path, path: &std::ffi::OsStr, args: &[&str]) -> std::pro
 #[cfg(unix)]
 #[test]
 fn init_creates_the_environment_with_uv_sync() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (_bin, path) = fake_uv("test -f pyproject.toml && printf '%s\\n' \"$*\" > ran-uv");
 
     let output = init_with_path(
@@ -18968,7 +18988,7 @@ fn init_creates_the_environment_with_uv_sync() {
 #[cfg(unix)]
 #[test]
 fn init_no_sync_leaves_uv_alone() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let (bin, path) = fake_uv("touch \"$(dirname \"$0\")/ran-uv\"; exit 1");
 
     let output = init_with_path(
@@ -18992,7 +19012,7 @@ fn init_no_sync_leaves_uv_alone() {
 #[cfg(unix)]
 #[test]
 fn init_leaves_an_existing_venv_alone() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::create_dir(dir.path().join(".venv")).unwrap();
     fs::write(dir.path().join(".venv/mine"), "").unwrap();
     let (bin, path) = fake_uv("touch \"$(dirname \"$0\")/ran-uv\"; exit 1");
@@ -19014,7 +19034,7 @@ fn init_leaves_an_existing_venv_alone() {
 #[cfg(unix)]
 #[test]
 fn init_reports_a_failing_sync_after_setting_up_git_merges() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let output = git_in(dir.path(), &["init", "-q", "-b", "main"]);
     assert!(output.status.success(), "{output:?}");
     let (_bin, path) = fake_uv("exit 1");
@@ -19041,9 +19061,9 @@ fn init_reports_a_failing_sync_after_setting_up_git_merges() {
 #[cfg(unix)]
 #[test]
 fn init_without_uv_writes_nothing() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     // a `PATH` with git, which `by init` asks about the repository, and nothing else
-    let bin = tempfile::tempdir().expect("tempdir");
+    let bin = tempdir().expect("tempdir");
     let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|directory| directory.join("git"))
         .find(|candidate| candidate.is_file())
@@ -19078,7 +19098,7 @@ fn init_without_uv_writes_nothing() {
 
 #[test]
 fn init_refuses_to_write_over_a_project() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"already-here\"\nversion = \"9.9.9\"\n",
@@ -19119,7 +19139,7 @@ fn init_git_merge(dir: &Path) -> std::process::Output {
 /// `.gitattributes` has are kept, and doing it again changes nothing
 #[test]
 fn init_sets_up_git_merges_of_a_project_already_there() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let git = |args: &[&str]| {
         let output = git_in(dir.path(), args);
         assert!(output.status.success(), "git {args:?}: {output:?}");
@@ -19205,7 +19225,7 @@ fn init_sets_up_git_merges_of_a_project_already_there() {
 /// the integration up again names a `by` that is there
 #[test]
 fn a_driver_whose_by_does_not_merge_falls_back_to_git_and_is_set_up_again() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let git = |args: &[&str]| {
         let output = git_in(dir.path(), args);
         String::from_utf8_lossy(&output.stdout).trim().to_string()
@@ -19264,7 +19284,7 @@ fn a_driver_whose_by_does_not_merge_falls_back_to_git_and_is_set_up_again() {
 
 #[test]
 fn init_refuses_to_set_up_git_merges_outside_a_repository() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let output = init_git_merge(dir.path());
     assert!(!output.status.success(), "{output:?}");
     assert!(
@@ -19279,7 +19299,7 @@ fn init_refuses_to_set_up_git_merges_outside_a_repository() {
 
 /// a git repository holding a project, for setting git's merges of it up
 fn repository_with_a_project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     for args in [
         ["init", "-q", "-b", "main"].as_slice(),
         &["config", "user.email", "test@example.com"],
@@ -19336,7 +19356,7 @@ fn init_refuses_to_set_up_git_merges_with_a_git_older_than_2_44() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = repository_with_a_project();
-    let bin = tempfile::tempdir().expect("tempdir");
+    let bin = tempdir().expect("tempdir");
     let git = bin.path().join("git");
     let real = String::from_utf8(
         Command::new("sh")
@@ -19382,7 +19402,7 @@ fn init_refuses_to_set_up_git_merges_with_a_git_older_than_2_44() {
 #[cfg(unix)]
 #[test]
 fn init_names_a_by_run_by_a_relative_path_absolutely() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let project = dir.path().join("proj");
     fs::create_dir(&project).unwrap();
     let output = git_in(&project, &["init", "-q", "-b", "main"]);
@@ -19730,7 +19750,7 @@ fn transpiling_a_directory_in_place_writes_no_runtime_file() {
 /// directory holding a basedpython module is given the `__init__.py` it has no `.by` for
 #[test]
 fn transpiling_a_directory_in_place_writes_the_initializer_of_a_package_without_one() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"app\"\nversion = \"0.1.0\"\n",
@@ -19902,7 +19922,7 @@ fn check_follows_the_build_to_another_directory_and_keeps_a_package_called_build
 fn run_through_a_launcher_reading_the_map(files: &[(&str, &str)]) -> (String, String, String) {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
@@ -20061,7 +20081,7 @@ fn receive_lsp(stdout: &mut BufReader<std::process::ChildStdout>) -> serde_json:
 /// the parser that parses it: a module where `by run` takes one, and the program's arguments after
 #[test]
 fn the_server_describes_by_s_own_command_line() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let mut child = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("server")
@@ -20346,7 +20366,7 @@ elif sys.argv[1:] == ['test', 'app']:
 /// no columns: what a debugger names a step-into target by, and tells the two apart by
 #[test]
 fn run_locates_a_call_at_the_author_s_columns() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n",
@@ -20441,7 +20461,7 @@ for position in sorted(calls(build.__code__), key=str):
 /// against the map
 #[test]
 fn run_reads_a_module_s_files_once_however_often_it_is_located() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n",
@@ -20513,7 +20533,7 @@ def locate():
 /// unpacking from none but the time it takes
 #[test]
 fn run_unpacks_only_the_line_tables_of_the_modules_it_locates() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"demo\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n",
@@ -20580,7 +20600,7 @@ fn a_forwarding_function_of_another_file_is_called_through_the_helper() {
     if python_at_least_312().is_none() {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     fs::write(
         dir.path().join("lib.by"),
         "class Box[T]:\n    init(var t: T)\n\ndef wrap[T](t: T) -> object:\n    return Box(t)\n",
@@ -20617,7 +20637,7 @@ fn a_forwarding_function_of_another_file_is_called_through_the_helper() {
 /// files a run is asked about doesn't change what it is
 #[test]
 fn a_sealed_class_closes_over_the_source_of_the_project() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir().unwrap();
     fs::write(
         dir.path().join("pyproject.toml"),
         "[project]\nname = \"pkg\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\n\
@@ -20678,7 +20698,7 @@ fn run_keeps_the_by_line_a_class_records_for_inspect() {
     if python_at_least(13, "a class that records its first line").is_none() {
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         concat!(
@@ -20733,7 +20753,7 @@ fn run_reads_a_subscript_of_another_module_as_what_it_is() {
     if python_at_least_312().is_none() {
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("dep.by"),
         concat!(
@@ -20792,7 +20812,7 @@ fn run_keeps_the_name_of_a_helper_the_program_binds_its_own() {
     if python_at_least_312().is_none() {
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
         concat!(
@@ -20828,7 +20848,7 @@ fn run_reads_a_type_argument_holding_a_class_of_another_module_for_what_its_defa
     if python_at_least_312().is_none() {
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("third.by"),
         concat!(
@@ -20916,7 +20936,7 @@ fn run_reads_a_class_of_another_module_past_the_names_this_one_binds() {
     if python_at_least_312().is_none() {
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("dep.by"),
         concat!(
@@ -20963,7 +20983,7 @@ fn run_tests_in_place_as_a_type_argument_tests_what_another_module_holds() {
     if python_at_least_312().is_none() {
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let class = |name: &str, indent: &str, modifier: &str| {
         format!(
             "{indent}{modifier}class {name}[T = int]:\n\
@@ -21054,7 +21074,7 @@ fn run_tests_in_place_as_a_type_argument_tests_what_another_module_holds() {
 /// spelled
 #[test]
 fn run_refuses_a_test_of_a_name_bound_only_for_a_checker() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(dir.path().join("dep.by"), "class O[T = int]: ...\nB = O\n").unwrap();
     fs::write(
         dir.path().join("main.by"),
@@ -21203,7 +21223,7 @@ fn a_module_a_stub_describes_can_not_upset_a_test() {
     if python_at_least_312().is_none() {
         return;
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("lazy_dep.pyi"),
         "calls: list[str]\nclass HiddenBase[T]: ...\nclass Weird(HiddenBase[int]): ...\n",
@@ -21261,7 +21281,7 @@ fn a_module_a_stub_describes_can_not_upset_a_test() {
 
 #[test]
 fn run_records_the_type_argument_of_a_class_a_stub_outside_the_standard_library_describes() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("third.pyi"),
         "class Rec[T](list[T]):\n    def __init__(self, x: T) -> None: ...\n",
