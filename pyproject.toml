@@ -103,6 +103,7 @@ ty-ecosystem = [
 test-python = [
     "coverage",
     "pytest",
+    "pytest-xdist",
 ]
 typeshed-docstrings = [
     "docstring-adder",

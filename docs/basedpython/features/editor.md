@@ -1782,6 +1782,26 @@ as the arguments ask for. what it writes:
     `expected failure:` and the reason, then `testFinished` with its `duration` in
     milliseconds
 
+`enteredTheMatrix` and `testCount` aside, each message has a `nodeId`, the id of the one
+suite or test it is about, and the message that starts a suite or a test has a
+`parentNodeId`, the id of the suite it is in, `0` at the top level. an id is the pytest
+node id, followed by `#2`, `#3` and so on when an earlier suite or test of the run had that
+id, as the second of two tests named alike has
+
+a test that a plugin runs again before pytest moves on to the next, as
+pytest-rerunfailures does, is reported once. a suite is finished once every test collected
+in it has run. when a test in it runs again after that, the suite is started again under a
+new id, and finished as the run ends. when a run is stopped, the test running then is not
+finished, unless it had already failed, and neither are the suites it is in
+
+under pytest-xdist several tests run at once, and the pytest that started the workers
+reports them all, so a message is about the test its `nodeId` names rather than the test
+started last. a test is started once its worker has set it up, and its result is written
+once the worker has set up another, or has ended. a test whose worker died has failed,
+unless a plugin reports the crash otherwise or has the test run again. a test whose worker
+died setting it up is still at its own line, but a class it is the first test of is at its
+file
+
 every `locationHint` is `file://` and the absolute path of the project file, with
 `:` and the 1-based line of the `def` or `class` for a test or a class. any other
 value of `BY_TEST_REPORTER` is refused as a usage error

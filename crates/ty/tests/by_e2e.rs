@@ -1,5 +1,5 @@
 use by_ir::mangle::mangle;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -6336,6 +6336,123 @@ fn run_in_place_pytest_reports_an_error_importing_a_test_module_at_the_by_line()
     );
 }
 
+/// a service message a run wrote: its kind, and its attributes, unescaped
+struct ServiceMessage {
+    kind: String,
+    attributes: BTreeMap<String, String>,
+}
+
+impl ServiceMessage {
+    fn get(&self, attribute: &str) -> Option<&str> {
+        self.attributes.get(attribute).map(String::as_str)
+    }
+}
+
+/// the messages a run wrote, having checked what an IDE builds a tree by: each message of a test or
+/// a suite has its name and id, each id is started once, in what is open, and what is finished was
+/// open with nothing open in it
+fn service_messages(stdout: &str) -> Vec<ServiceMessage> {
+    let messages: Vec<ServiceMessage> = stdout
+        .split("##teamcity[")
+        .skip(1)
+        .map(|message| {
+            let text = message.lines().next().unwrap_or_default();
+            let text = text.strip_suffix(']').unwrap_or(text);
+            let (kind, mut rest) = text.split_once(' ').unwrap_or((text, ""));
+            let mut attributes = BTreeMap::new();
+            while let Some((key, value)) = rest.split_once("='") {
+                let mut read = String::new();
+                let mut characters = value.char_indices();
+                let mut end = value.len();
+                while let Some((at, character)) = characters.next() {
+                    match character {
+                        '\'' => {
+                            end = at + 1;
+                            break;
+                        }
+                        '|' => match characters.next() {
+                            Some((_, 'n')) => read.push('\n'),
+                            Some((_, 'r')) => read.push('\r'),
+                            Some((_, '0')) => {
+                                let code: String = characters
+                                    .by_ref()
+                                    .take("x0000".len())
+                                    .skip("x".len())
+                                    .map(|(_, digit)| digit)
+                                    .collect();
+                                read.extend(
+                                    u32::from_str_radix(&code, 16).ok().and_then(char::from_u32),
+                                );
+                            }
+                            Some((_, escaped)) => read.push(escaped),
+                            None => {}
+                        },
+                        _ => read.push(character),
+                    }
+                }
+                attributes.insert(key.trim().to_owned(), read);
+                rest = &value[end..];
+            }
+            ServiceMessage {
+                kind: kind.to_owned(),
+                attributes,
+            }
+        })
+        .collect();
+
+    let mut seen = BTreeSet::from(["0"]);
+    // each suite and test that is open, by its id: what it is in, and whether it is a suite
+    let mut open: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+    for message in &messages {
+        if matches!(message.kind.as_str(), "enteredTheMatrix" | "testCount") {
+            continue;
+        }
+        let (Some(id), Some(_)) = (message.get("nodeId"), message.get("name")) else {
+            panic!("a {} of nothing:\n{stdout}", message.kind);
+        };
+        if message.kind.ends_with("Started") {
+            let parent = message.get("parentNodeId").unwrap_or_default();
+            assert!(seen.insert(id), "{id} started again:\n{stdout}");
+            assert!(
+                parent == "0" || open.get(parent).is_some_and(|(_, suite)| *suite),
+                "{id} started in {parent}, which is no open suite:\n{stdout}"
+            );
+            open.insert(id, (parent, message.kind == "testSuiteStarted"));
+        } else {
+            assert!(
+                open.contains_key(id),
+                "a {} of {id}, which is not open:\n{stdout}",
+                message.kind
+            );
+            if message.kind.ends_with("Finished") {
+                open.remove(id);
+                assert!(
+                    open.values().all(|(parent, _)| *parent != id),
+                    "{id} finished with something open in it:\n{stdout}"
+                );
+            }
+        }
+    }
+    messages
+}
+
+/// the ids the messages of `kind` are of, in the order they were written
+fn ids<'a>(messages: &'a [ServiceMessage], kind: &str) -> Vec<&'a str> {
+    messages
+        .iter()
+        .filter(|message| message.kind == kind)
+        .filter_map(|message| message.get("nodeId"))
+        .collect()
+}
+
+/// the message of `kind` of the test or suite `id`
+fn message_of<'a>(messages: &'a [ServiceMessage], kind: &str, id: &str) -> &'a ServiceMessage {
+    messages
+        .iter()
+        .find(|message| message.kind == kind && message.get("nodeId") == Some(id))
+        .unwrap_or_else(|| panic!("no {kind} of {id}, of {:?}", ids(messages, kind)))
+}
+
 /// with `BY_TEST_REPORTER=teamcity` a run in place is reported as a staged one is, each test
 /// carrying its node id, which is its `.by` path
 #[test]
@@ -6358,18 +6475,386 @@ fn run_in_place_pytest_reports_teamcity_messages() {
         &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
         &["-p", "no:cacheprovider"],
     );
+    let messages = service_messages(&stdout);
     for message in [
-        format!("##teamcity[testSuiteStarted name='tests/test_calc.by' locationHint='{url}']\n"),
         format!(
-            "##teamcity[testStarted name='test_add' locationHint='{url}:4' metainfo='tests/test_calc.by::test_add' captureStandardOutput='false']\n"
+            "##teamcity[testSuiteStarted name='tests/test_calc.by' nodeId='tests/test_calc.by' parentNodeId='0' locationHint='{url}']\n"
+        ),
+        format!(
+            "##teamcity[testStarted name='test_add' nodeId='tests/test_calc.by::test_add' parentNodeId='tests/test_calc.by' locationHint='{url}:4' metainfo='tests/test_calc.by::test_add' captureStandardOutput='false']\n"
         ),
     ] {
         assert!(stdout.contains(&message), "no `{message}`:\n{stdout}");
     }
-    assert!(
-        stdout.contains("##teamcity[testFailed name='test_sum' message='assert 3 == 4'"),
+    let failed = message_of(&messages, "testFailed", "tests/test_calc.by::test_sum");
+    assert_eq!(failed.get("message"), Some("assert 3 == 4"));
+    assert_eq!(
+        (failed.get("actual"), failed.get("expected")),
+        (Some("3"), Some("4"))
+    );
+}
+
+/// what plugins and tests do to a run is told of the tests it is done to: a file run in two goes is
+/// one suite, a test run again by a plugin is one test, one that patches what says where it is ends
+/// nothing, a report given another node id is of its test, and a side of an `==` that cannot be
+/// written is left to pytest's own report
+#[test]
+fn run_in_place_pytest_reports_teamcity_messages_of_a_run_plugins_change() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    // runs a test that failed again, saying it has started and finished each time, as
+    // pytest-rerunfailures does
+    fs::write(
+        dir.path().join("conftest.py"),
+        "import pytest\nfrom _pytest.runner import runtestprotocol\n\n\n\
+         def pytest_collection_modifyitems(items):\n    items.sort(key=lambda item: item.name)\n\n\n\
+         @pytest.hookimpl(wrapper=True)\n\
+         def pytest_runtest_makereport(item, call):\n    report = yield\n    report.nodeid = report.nodeid + '!'\n    return report\n\n\n\
+         def pytest_runtest_protocol(item, nextitem):\n    for attempt in range(2):\n        item.ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)\n        reports = runtestprotocol(item, nextitem=nextitem, log=False)\n        failed = any(report.failed for report in reports)\n        for report in reports:\n            if failed and attempt == 0 and report.failed:\n                report.outcome = 'rerun'\n            item.ihook.pytest_runtest_logreport(report=report)\n        item.ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)\n        if not failed:\n            break\n    return True\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_plugins.py"),
+        "import os\n\nattempts = []\n\n\n\
+         def test_again():\n    attempts.append(1)\n    assert len(attempts) == 2\n\n\n\
+         def test_patches(monkeypatch):\n    def refuse(path):\n        raise OSError\n    monkeypatch.setattr(os.path, \"abspath\", refuse)\n\n\n\
+         class Unwritable:\n    def __repr__(self):\n        raise ValueError\n\n\n\
+         def test_unwritable():\n    assert Unwritable() == 1\n\n\n\
+         def test_surrogate():\n    assert \"\\ud800\" == \"a\"\n\n\n\
+         def test_arrow():\n    assert \"\\u2192\" == \"a\"\n",
+    )
+    .unwrap();
+
+    // an output that has no character for what the tests compare
+    let (code, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[
+            (EnvVars::BY_TEST_REPORTER, "teamcity"),
+            ("PYTHONIOENCODING", "ascii"),
+        ],
+        &["-p", "no:cacheprovider"],
+    );
+    assert_eq!(code, Some(1), "{stdout}");
+    let messages = service_messages(&stdout);
+    // `test_sum`, of the first file, is run after tests of the second
+    let mut suites = ids(&messages, "testSuiteFinished");
+    suites.sort_unstable();
+    assert_eq!(
+        suites,
+        ["tests/test_calc.by", "tests/test_plugins.py"],
         "{stdout}"
     );
+    assert_eq!(
+        ids(&messages, "testFinished"),
+        [
+            "tests/test_calc.by::test_add",
+            "tests/test_plugins.py::test_again",
+            "tests/test_plugins.py::test_arrow",
+            "tests/test_plugins.py::test_patches",
+            "tests/test_calc.by::test_sum",
+            "tests/test_plugins.py::test_surrogate",
+            "tests/test_plugins.py::test_unwritable",
+        ],
+        "{stdout}"
+    );
+    assert_eq!(
+        ids(&messages, "testFailed"),
+        [
+            "tests/test_plugins.py::test_arrow",
+            "tests/test_calc.by::test_sum",
+            "tests/test_plugins.py::test_surrogate",
+            "tests/test_plugins.py::test_unwritable",
+        ],
+        "{stdout}"
+    );
+    let arrow = message_of(&messages, "testFailed", "tests/test_plugins.py::test_arrow");
+    assert_eq!(arrow.get("actual"), Some("\u{2192}"), "{stdout}");
+    let unwritable = message_of(
+        &messages,
+        "testFailed",
+        "tests/test_plugins.py::test_unwritable",
+    );
+    assert_eq!(unwritable.get("type"), None, "{stdout}");
+}
+
+/// a test named twice is two tests, one run again after others is another of the same name, and a
+/// file outside the root directory, which pytest gives no node id, is its own suite
+#[test]
+fn run_in_place_pytest_gives_each_test_an_id_of_its_own_in_teamcity_messages() {
+    let parent = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let dir = parent.path().join("project");
+    let outside = parent.path().join("outside");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let Some(python) = in_place_pytest_project(&dir) else {
+        return;
+    };
+    // runs the first test again once every test has run, and the second inside the first
+    fs::write(
+        dir.join("conftest.py"),
+        "import pytest\n\n\n\
+         @pytest.hookimpl(wrapper=True)\n\
+         def pytest_runtestloop(session):\n    result = yield\n    if len(session.items) > 1:\n        first = session.items[0]\n        first.ihook.pytest_runtest_protocol(item=first, nextitem=None)\n    return result\n\n\n\
+         @pytest.hookimpl(tryfirst=True)\n\
+         def pytest_runtest_protocol(item, nextitem):\n    if item.name == 'test_outer' and nextitem is not None:\n        item.ihook.pytest_runtest_protocol(item=nextitem, nextitem=None)\n",
+    )
+    .unwrap();
+    for name in ["test_one.py", "test_two.py"] {
+        fs::write(
+            outside.join(name),
+            "class TestSame:\n    def test_same(self):\n        pass\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.join("tests/test_inside.py"),
+        "def test_outer():\n    pass\n\n\ndef test_inner():\n    pass\n",
+    )
+    .unwrap();
+    let outside = dunce::canonicalize(&outside).unwrap();
+    let files: Vec<String> = ["test_one.py", "test_two.py"]
+        .iter()
+        .map(|name| outside.join(name).display().to_string())
+        .collect();
+
+    let (code, stdout) = in_place_pytest(
+        &dir,
+        cache.path(),
+        &python,
+        &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+        &[
+            "-p",
+            "no:cacheprovider",
+            "--rootdir",
+            &dunce::canonicalize(&dir).unwrap().display().to_string(),
+            "--keep-duplicates",
+            "tests/test_inside.py",
+            "tests/test_inside.py::test_inner",
+            &files[0],
+            &files[1],
+        ],
+    );
+    assert_eq!(code, Some(0), "{stdout}");
+    let messages = service_messages(&stdout);
+    let suites: Vec<_> = messages
+        .iter()
+        .filter(|message| message.kind == "testSuiteStarted")
+        .filter_map(|message| message.get("name"))
+        .filter(|name| name.ends_with(".py"))
+        .collect();
+    for file in &files {
+        assert_eq!(
+            suites.iter().filter(|suite| *suite == file).count(),
+            1,
+            "{stdout}"
+        );
+    }
+    // once where it is, once more as it is named twice, and inside `test_outer`
+    assert_eq!(
+        ids(&messages, "testFinished")
+            .iter()
+            .filter(|id| id.contains("test_inner"))
+            .count(),
+        3,
+        "{stdout}"
+    );
+    let mut started = ids(&messages, "testStarted");
+    let mut finished = ids(&messages, "testFinished");
+    started.sort_unstable();
+    finished.sort_unstable();
+    assert_eq!(started, finished, "{stdout}");
+}
+
+/// a test the run was interrupted in is left running, with the suites it is in, unless it had
+/// already failed
+#[test]
+fn run_in_place_pytest_leaves_an_interrupted_test_running_in_teamcity_messages() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_stops.by"),
+        "import pytest\n\n\n@pytest.fixture\ndef stops():\n    yield\n    raise KeyboardInterrupt\n\n\n\
+         def test_fails(stops):\n    assert 1 == 2\n\n\ndef test_stops(stops):\n    pass\n",
+    )
+    .unwrap();
+
+    for (test, finished) in [("test_fails", true), ("test_stops", false)] {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &[
+                "-p",
+                "no:cacheprovider",
+                &format!("tests/test_stops.by::{test}"),
+            ],
+        );
+        assert_eq!(code, Some(2), "{stdout}");
+        let messages = service_messages(&stdout);
+        for kind in ["testFailed", "testFinished", "testSuiteFinished"] {
+            assert_eq!(!ids(&messages, kind).is_empty(), finished, "{stdout}");
+        }
+    }
+}
+
+/// under pytest-xdist the tests run in its workers, and the pytest that started them writes the
+/// messages: each names the test it is of, which a worker's report says what it is, and a test its
+/// worker died in has failed, at its line even when it died setting up
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_reports_teamcity_messages_of_tests_in_xdist_workers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    if !imports(&python, "xdist") {
+        eprintln!("skipping: {python} cannot import xdist");
+        return;
+    }
+    fs::create_dir_all(dir.path().join("tests/in[a]")).unwrap();
+    fs::write(
+        dir.path().join("tests/in[a]/test_dies.by"),
+        "import os\nimport pytest\n\n\n@pytest.fixture\ndef dies():\n    os._exit(3)\n\n\n\
+         class TestDies:\n    def test_dies(self):\n        os._exit(3)\n\n    def test_after(self):\n        print(\"said\")\n\n\n\
+         def test_dies_setting_up(dies):\n    pass\n\n\n\
+         @pytest.mark.parametrize(\"to\", [\"a::b\"])\ndef test_patches(monkeypatch, to):\n    def refuse(path):\n        raise OSError\n    monkeypatch.setattr(os.path, \"abspath\", refuse)\n",
+    )
+    .unwrap();
+    // reports the death of a worker in a test as the failure it is known for
+    fs::write(
+        dir.path().join("conftest.py"),
+        "def pytest_handlecrashitem(crashitem, report, sched):\n    if crashitem.endswith('test_known'):\n        report.outcome = 'skipped'\n        report.wasxfail = 'known'\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_known.by"),
+        "import os\n\n\ndef test_known():\n    os._exit(3)\n",
+    )
+    .unwrap();
+    // sides of an `==` a worker cannot send as they are
+    fs::write(
+        dir.path().join("tests/test_sides.py"),
+        "import enum\n\n\nclass Color(str, enum.Enum):\n    RED = \"red\"\n\n\n\
+         class TestSides:\n    class TestNested:\n        def test_enum(self):\n            assert Color.RED == \"blue\"\n\n\n\
+         def test_surrogate():\n    left = [\"line\"] * 60\n    left[50] = \"\\ud800\"\n    assert \"\\n\".join(left) == \"\\n\".join([\"other\"] * 60)\n",
+    )
+    .unwrap();
+    let project = dunce::canonicalize(dir.path()).unwrap();
+    let tests = project.join("tests");
+    let calc = format!("file://{}", tests.join("test_calc.by").display());
+    let dies = format!(
+        "file://{}",
+        tests.join("in[a]").join("test_dies.by").display()
+    );
+    let in_dies = |test: &str| format!("tests/in[a]/test_dies.by::{test}");
+
+    let (code, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+        &["-p", "no:cacheprovider", "-n", "2"],
+    );
+    assert_eq!(code, Some(1), "{stdout}");
+    let messages = service_messages(&stdout);
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.kind == "testCount")
+            .filter_map(|message| message.get("count"))
+            .collect::<Vec<_>>(),
+        ["9"],
+        "{stdout}"
+    );
+    let known = message_of(&messages, "testIgnored", "tests/test_known.by::test_known");
+    assert_eq!(
+        known.get("message"),
+        Some("expected failure: known"),
+        "{stdout}"
+    );
+    assert!(
+        !ids(&messages, "testFailed").contains(&"tests/test_known.by::test_known"),
+        "{stdout}"
+    );
+    let sides = message_of(
+        &messages,
+        "testFailed",
+        "tests/test_sides.py::TestSides::TestNested::test_enum",
+    );
+    assert_eq!(
+        (sides.get("actual"), sides.get("expected")),
+        (Some("red"), Some("blue")),
+        "{stdout}"
+    );
+    message_of(
+        &messages,
+        "testFailed",
+        "tests/test_sides.py::test_surrogate",
+    );
+    let started = message_of(&messages, "testStarted", "tests/test_calc.by::test_sum");
+    assert_eq!(
+        (
+            started.get("parentNodeId"),
+            started.get("locationHint"),
+            started.get("metainfo")
+        ),
+        (
+            Some("tests/test_calc.by"),
+            Some(&*format!("{calc}:8")),
+            Some("tests/test_calc.by::test_sum")
+        ),
+        "{stdout}"
+    );
+    let failed = message_of(&messages, "testFailed", "tests/test_calc.by::test_sum");
+    assert_eq!(
+        (failed.get("actual"), failed.get("expected")),
+        (Some("3"), Some("4")),
+        "{stdout}"
+    );
+    for test in ["TestDies::test_dies", "test_dies_setting_up"] {
+        let failed = message_of(&messages, "testFailed", &in_dies(test));
+        assert!(
+            failed
+                .get("message")
+                .is_some_and(|message| message.contains("crashed while running")),
+            "{stdout}"
+        );
+    }
+    assert_eq!(
+        message_of(&messages, "testStarted", &in_dies("test_dies_setting_up")).get("locationHint"),
+        Some(&*format!("{dies}:18")),
+        "{stdout}"
+    );
+    // every test that started has finished, and every suite once the tests in it have
+    for (started, finished) in [
+        ("testStarted", "testFinished"),
+        ("testSuiteStarted", "testSuiteFinished"),
+    ] {
+        let mut started = ids(&messages, started);
+        let mut finished = ids(&messages, finished);
+        started.sort_unstable();
+        finished.sort_unstable();
+        assert_eq!(started, finished, "{stdout}");
+    }
+    let said = message_of(&messages, "testStdOut", &in_dies("TestDies::test_after"));
+    assert_eq!(said.get("out"), Some("said\n"), "{stdout}");
+    for suite in ["tests/test_calc.by", &in_dies("TestDies")] {
+        message_of(&messages, "testSuiteFinished", suite);
+    }
 }
 
 /// `--coverage` reports each `.by` module at its lines, the project's `.py` where it is, a `.by`

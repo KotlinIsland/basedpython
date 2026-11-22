@@ -29,6 +29,11 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
 - pytest collects a `.by` test module where it is, under its `.by` node id, with
     `--doctest-modules` and the `setup_module` of an `__init__.by` too, in each of its import
     modes. running pytest needs pytest 8.0 or later, and an older one is refused, saying so
+- under pytest-xdist `BY_TEST_REPORTER=teamcity` reports each test a worker runs, which named no
+    test there. each message says which test or suite it is of by a `nodeId`, so that tests running
+    at once are told apart, a file run in two goes is one suite, and an assertion comparing what
+    cannot be written, a side whose `repr` raises or half a surrogate pair, fails its own test
+    rather than ending the run
 - a module of the project named as one of the standard library's is the project's, as the
     checker reads it, in the program and in every python it starts. under `--coverage`, coverage.py and every module
     it imports stay imported from the environment, so a project module named as one of those is
