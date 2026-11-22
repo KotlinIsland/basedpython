@@ -1,7 +1,14 @@
 use ruff_db::Db as SourceDb;
+use ruff_db::system::SystemPath;
 
 #[salsa::db]
-pub trait Db: SourceDb {}
+pub trait Db: SourceDb {
+    /// whether an ignore file hides the basedpython source or stub `path` from the project, which
+    /// no directory is a package for holding: the build transpiles nothing of it
+    fn hides_source(&self, _path: &SystemPath) -> bool {
+        false
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod tests {

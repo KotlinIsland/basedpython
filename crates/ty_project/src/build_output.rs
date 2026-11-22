@@ -17,21 +17,29 @@
 //! does not make the output unreadable: module resolution reads the file system, not the
 //! project's file list, and a generated file an editor opens is still a file it can ask about
 
+use ruff_db::files::{File, directory_listing, system_path_to_directory, system_path_to_file};
+use ruff_db::source::source_text;
+use ruff_db::system::walk_directory::WalkDirectoryBuilder;
 use ruff_db::system::{System, SystemPath, SystemPathBuf};
 use ty_module_resolver::{BuildInput, left_out_by_the_build};
 
+use crate::walk::create_walker_builder;
 use crate::{Db, Project};
 
 pub use ty_module_resolver::BUILD_MANIFEST;
 
 /// whether `by build` leaves the path `path` of `project` out of the tree it lays the project out
 /// in by a rule of its own ([`left_out_by_the_build`]) or of the project's configuration: a
-/// directory `src.exclude` excludes, a basedpython source it excludes, and any other file
-/// `src.exclude` or `build.exclude` excludes
+/// directory `src.exclude` excludes, a basedpython source it excludes, any other file
+/// `src.exclude` or `build.exclude` excludes, and a basedpython source or stub an ignore file
+/// hides (`hidden_by_an_ignore_file`)
 ///
 /// `build.exclude` leaves a basedpython source in: the build transpiles every source of the
-/// project, and carries over only what is no source by `build.exclude`. what this does not cover
-/// is the build's to add: it lays out no symlink, and transpiles no source an ignore file hides
+/// project, and carries over only what is no source by `build.exclude`. an ignore file leaves in
+/// what is neither a basedpython source nor a stub, a generated module a `.gitignore` names among
+/// them, and takes out one that is altogether: the build transpiles none, and carries none over
+/// either, where a project depending on this one would read it. what this does not cover is the
+/// build's to add: it lays out no symlink
 pub fn leaves_out(db: &dyn Db, project: Project, path: &SystemPath, input: BuildInput) -> bool {
     let root = project.root(db);
     if !path.starts_with(root) {
@@ -43,9 +51,115 @@ pub fn leaves_out(db: &dyn Db, project: Project, path: &SystemPath, input: Build
     let settings = project.settings(db);
     match input {
         BuildInput::Directory => !settings.src().is_directory_included(path),
-        BuildInput::Source => !settings.src().is_file_included(path),
+        BuildInput::Source => {
+            !settings.src().is_file_included(path) || hidden_by_an_ignore_file(db, project, path)
+        }
         BuildInput::File => {
-            !settings.src().is_file_included(path) || !settings.build().is_file_included(path)
+            !settings.src().is_file_included(path)
+                || !settings.build().is_file_included(path)
+                || hidden_by_an_ignore_file(db, project, path)
+        }
+    }
+}
+
+/// whether `path` is a basedpython source or stub of `project` an ignore file hides from the walk
+/// the project's files are found by, as that walk decides it from the project root, which is where
+/// the build's starts whatever paths a check names: `.ignore` files, and inside a git repository
+/// `.gitignore` files, `.git/info/exclude` and git's global excludes, a directory's over its
+/// parent's and `.ignore` over `.gitignore`
+///
+/// such a file is no part of the project: nothing of the project is checked, built, shipped or
+/// read by a project depending on it because of it
+pub(crate) fn hidden_by_an_ignore_file(db: &dyn Db, project: Project, path: &SystemPath) -> bool {
+    if !matches!(path.extension(), Some("by" | "byi"))
+        || !path.starts_with(project.root(db))
+        || !project.settings(db).src().respect_ignore_files
+    {
+        return false;
+    }
+    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    system_path_to_directory(db, directory).is_ok_and(|directory| {
+        hidden_sources(db, directory)
+            .iter()
+            .any(|hidden| **hidden == *name)
+    })
+}
+
+/// the names of the basedpython sources and stubs directly in the project directory `directory` an
+/// ignore file hides ([`hidden_by_an_ignore_file`])
+#[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
+fn hidden_sources(db: &dyn Db, directory: File) -> Box<[Box<str>]> {
+    let Some(path) = directory.path(db).as_system_path() else {
+        return Box::default();
+    };
+    let Ok(listing) = directory_listing(db, path) else {
+        return Box::default();
+    };
+    let mut sources = listing
+        .iter()
+        .filter(|(name, file_type)| {
+            !file_type.is_directory()
+                && matches!(SystemPath::new(name).extension(), Some("by" | "byi"))
+        })
+        .peekable();
+    if sources.peek().is_none() {
+        return Box::default();
+    }
+    depend_on_ignore_files(db, path);
+    let Some(mut matcher) = create_walker_builder(db, [db.project().root(db)])
+        .map(WalkDirectoryBuilder::incremental_matcher)
+    else {
+        return Box::default();
+    };
+    sources
+        .filter(|(name, _)| matcher.is_ignored(&path.join(name), false))
+        .map(|(name, _)| Box::from(name))
+        .collect()
+}
+
+/// make the query asking depend on the contents of each ignore file that can hide a file of the
+/// directory `path`, which the matcher reads behind the database's back: the ignore files of the
+/// directory and of every directory above it, and the excludes of a git repository one of them is,
+/// those of the repository it is a worktree of among them
+///
+/// git's global excludes are read and not depended on: they are the user's, outside everything a
+/// running check is told the changes of. a change to them, as to an ignore file above what the
+/// running check watches, is seen by the next one
+fn depend_on_ignore_files(db: &dyn Db, path: &SystemPath) {
+    let depend = |path: SystemPathBuf| {
+        let file = system_path_to_file(db, path).ok()?;
+        let _ = file.revision(db);
+        Some(file)
+    };
+    for directory in path.ancestors() {
+        depend(directory.join(".ignore"));
+        depend(directory.join(".gitignore"));
+        // a directory in a repository, and in a worktree of one a file naming where its own is
+        let git = directory.join(".git");
+        match depend(git.clone()) {
+            None => {
+                depend(git.join("info/exclude"));
+            }
+            Some(pointer) => {
+                let text = source_text(db, pointer);
+                let Some(own) = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("gitdir: "))
+                else {
+                    continue;
+                };
+                let own = SystemPath::absolute(own, directory);
+                let Some(common) = depend(own.join("commondir")) else {
+                    continue;
+                };
+                let text = source_text(db, common);
+                if let Some(common) = text.lines().next() {
+                    depend(SystemPath::absolute(common, &own).join("info/exclude"));
+                }
+            }
         }
     }
 }
@@ -104,9 +218,154 @@ fn innermost_walk_root<'a>(
 
 #[cfg(test)]
 mod tests {
-    use ruff_db::system::{SystemPath, SystemPathBuf, TestSystem};
+    use std::time::SystemTime;
 
-    use super::{BUILD_MANIFEST, is_build_manifest, is_within_build_output};
+    use ruff_db::system::{
+        OsSystem, System as _, SystemPath, SystemPathBuf, TestSystem, WritableSystem as _,
+    };
+    use ty_module_resolver::BuildInput;
+
+    use super::{BUILD_MANIFEST, is_build_manifest, is_within_build_output, leaves_out};
+    use crate::watch::{ChangeEvent, ChangedKind};
+    use crate::{Db as _, ProjectDatabase, ProjectMetadata};
+
+    /// a project on disk, whose ignore files are edited while its database lives
+    struct Ignoring {
+        _temp: tempfile::TempDir,
+        system: OsSystem,
+        root: SystemPathBuf,
+        db: ProjectDatabase,
+    }
+
+    impl Ignoring {
+        /// the project in `project` below a directory holding `files`
+        fn new(project: &str, files: &[(&str, &str)]) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = SystemPath::from_std_path(temp.path()).unwrap();
+            let system = OsSystem::new(directory);
+            let directory = system.canonicalize_path(directory).unwrap();
+            for (path, contents) in files {
+                let path = directory.join(path);
+                system.create_directory_all(path.parent().unwrap()).unwrap();
+                system.write_file(&path, contents).unwrap();
+            }
+            let root = directory.join(project);
+            let system = OsSystem::new(&root);
+            let db =
+                ProjectDatabase::fallible(ProjectMetadata::new("p", root.clone()), system.clone())
+                    .unwrap();
+            Self {
+                _temp: temp,
+                system,
+                root,
+                db,
+            }
+        }
+
+        fn hides(&self, path: &str) -> bool {
+            let path = self.root.join(path);
+            let input = if path.extension() == Some("by") {
+                BuildInput::Source
+            } else {
+                BuildInput::File
+            };
+            leaves_out(&self.db, self.db.project(), &path, input)
+        }
+
+        /// replace the contents of a file that is already there
+        fn edit(&mut self, path: &str, contents: &str) {
+            let path = self.root.join(path);
+            self.system.write_file(&path, contents).unwrap();
+            // an edit within the file system's resolution of a time is one no database sees
+            let file = std::fs::File::options()
+                .write(true)
+                .open(path.as_std_path())
+                .unwrap();
+            file.set_modified(SystemTime::now() + std::time::Duration::from_secs(5))
+                .unwrap();
+            self.db.apply_changes(&[ChangeEvent::Changed {
+                path,
+                kind: ChangedKind::FileContent,
+            }]);
+        }
+    }
+
+    /// what an ignore file hides is a basedpython source or stub, and nothing else it names,
+    /// whichever way the build would take the file
+    #[test]
+    fn an_ignore_file_hides_basedpython_sources_alone() {
+        let project = Ignoring::new(
+            "",
+            &[
+                (".ignore", "gen.*\n"),
+                ("gen.by", ""),
+                ("gen.byi", ""),
+                ("gen.py", ""),
+                ("gen.json", ""),
+                ("kept.by", ""),
+            ],
+        );
+        assert!(project.hides("gen.by"));
+        assert!(project.hides("gen.byi"));
+        assert!(!project.hides("gen.py"));
+        assert!(!project.hides("gen.json"));
+        assert!(!project.hides("kept.by"));
+        // a source the build would carry over beside what it transpiles
+        let path = project.root.join("gen.by");
+        assert!(leaves_out(
+            &project.db,
+            project.db.project(),
+            &path,
+            BuildInput::File
+        ));
+    }
+
+    /// editing an ignore file that is already there hides what it comes to name, and shows what it
+    /// no longer does, though the file neither appears nor goes away
+    #[test]
+    fn an_edit_to_an_ignore_file_is_seen() {
+        for ignore in [".ignore", ".gitignore", "pkg/.ignore", ".git/info/exclude"] {
+            let mut project = Ignoring::new(
+                "",
+                &[
+                    (".git/HEAD", "ref: refs/heads/main\n"),
+                    (ignore, "# nothing yet\n"),
+                    ("pkg/mod.by", ""),
+                ],
+            );
+            assert!(!project.hides("pkg/mod.by"), "{ignore}");
+            project.edit(ignore, "mod.by\n");
+            assert!(project.hides("pkg/mod.by"), "{ignore}: hidden");
+            project.edit(ignore, "# nothing again\n");
+            assert!(!project.hides("pkg/mod.by"), "{ignore}: shown");
+        }
+    }
+
+    /// the excludes of the repository a worktree is of hide what is in the worktree, and an edit
+    /// to them is seen, wherever the repository is
+    #[test]
+    fn an_edit_to_the_excludes_of_a_worktrees_repository_is_seen() {
+        let mut project = Ignoring::new(
+            "worktree",
+            &[
+                ("main/.git/HEAD", "ref: refs/heads/main\n"),
+                ("main/.git/info/exclude", "# nothing yet\n"),
+                ("main/.git/worktrees/w/commondir", "../..\n"),
+                ("worktree/mod.by", ""),
+            ],
+        );
+        let directory = project.root.parent().unwrap().to_path_buf();
+        let own = directory.join("main/.git/worktrees/w");
+        let pointer = format!("gitdir: {own}\n");
+        project
+            .system
+            .write_file(&project.root.join(".git"), &pointer)
+            .unwrap();
+        assert!(!project.hides("mod.by"));
+        let exclude = directory.join("main/.git/info/exclude").to_string();
+        project.edit(&exclude, "mod.by\n");
+        assert!(project.hides("mod.by"));
+    }
 
     fn system_with(files: &[&str]) -> TestSystem {
         let system = TestSystem::default();

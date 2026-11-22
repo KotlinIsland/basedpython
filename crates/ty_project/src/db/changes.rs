@@ -223,6 +223,17 @@ impl ProjectDatabase {
                     continue;
                 }
 
+                // a repository's own excludes say what they hide of every worktree of it, whose
+                // directories their place doesn't tell
+                if path.ends_with(".git/info/exclude")
+                    && project.settings(self).src().respect_ignore_files
+                {
+                    result.database_changed |= File::sync_path(self, path);
+                    reload_project_files = true;
+
+                    continue;
+                }
+
                 if is_ignore_file(path) && project.settings(self).src().respect_ignore_files {
                     result.database_changed |= File::sync_path(self, path);
                     if let Some(directory) = path.parent() {

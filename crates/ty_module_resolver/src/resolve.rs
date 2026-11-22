@@ -1783,6 +1783,16 @@ fn resolve_file_module_with_filter(
             .get_or_init(|| by_typed || directory.path().declares_by_typed(resolver_state))
     };
 
+    // a source or stub an ignore file hides is no part of the project, and speaks for no module
+    // another file is there for
+    let hidden = |file: File| {
+        directory.path().search_path().is_first_party()
+            && file
+                .path(resolver_state.db)
+                .as_system_path()
+                .is_some_and(|path| resolver_state.db.hides_source(path))
+    };
+
     // a `.byi` beside a `.pyi` is the stub the `.pyi` was generated from, as a `.by` beside a
     // `.py` is the source the `.py` was: a build that ships its basedpython files ships both. the
     // `.byi` is what still says what python has no spelling for, and which of the two speaks for
@@ -1794,6 +1804,7 @@ fn resolve_file_module_with_filter(
             Some(pyi) => {
                 if let Some(byi) = byi()
                     && declares_by_typed()
+                    && !hidden(byi)
                 {
                     Some(byi)
                 } else {
@@ -1819,7 +1830,9 @@ fn resolve_file_module_with_filter(
     let source = match py_source {
         Some(py_source) => {
             if declares_by_typed() {
-                by_source().or(Some(py_source))
+                by_source()
+                    .filter(|source| !hidden(*source))
+                    .or(Some(py_source))
             } else {
                 Some(py_source)
             }
@@ -1827,7 +1840,10 @@ fn resolve_file_module_with_filter(
         None => by_source(),
     };
 
-    stub.or(source)
+    match (stub, source) {
+        (Some(stub), Some(source)) if hidden(stub) && !hidden(source) => Some(source),
+        _ => stub.or(source),
+    }
 }
 
 /// Whether `directory`, which has no initializer, is a regular package all the same.
@@ -1962,7 +1978,7 @@ const RUNTIME_PACKAGE_INITIALIZERS: [&str; 2] = ["__init__.py", "__init__.by"];
 /// ([`is_module_directory`]): a module in a directory whose name is not an identifier cannot be
 /// imported through this one, and a directory the build leaves out holds no module python
 /// imports. A build's own output, which holds a copy of every source it built, is not looked into
-/// either.
+/// either, and a module an ignore file hides from the project ([`Db::hides_source`]) is none.
 fn holds_basedpython_module(db: &dyn Db, directory: File, initializer: Initializer) -> bool {
     let FilePath::System(path) = directory.path(db) else {
         return false;
@@ -1985,6 +2001,7 @@ fn holds_basedpython_module(db: &dyn Db, directory: File, initializer: Initializ
                     && !(initializer == Initializer::Uncounted
                         && file.file_stem() == Some("__init__"))
                     && listing.entry_is_file(db, path, name)
+                    && !db.hides_source(&path.join(name))
                 {
                     return true;
                 }

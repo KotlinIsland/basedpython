@@ -144,6 +144,13 @@ exclude = ["tests", "**/*.snapshot"]
 is not part of what it ships — so `build.exclude` is for the things that belong
 in the project but not in the artifact
 
+a basedpython source or stub an ignore file hides, a `.gitignore` in a git
+repository among them, is no part of the project, as for `by check`: it is not
+built, and neither the wheel nor the source distribution holds it. an import of one
+is reported by `by check` and refused. any other file goes in whatever an ignore
+file says, so a generated `.py` a `.gitignore` names is shipped, and `build.exclude`
+is what keeps one out
+
 caches, virtual environments, version-control directories, `target`, and the
 output directory itself are excluded to begin with — by `src.exclude`, so a negation
 there takes them back for the build too:

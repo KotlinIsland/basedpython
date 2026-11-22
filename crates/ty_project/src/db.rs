@@ -625,7 +625,13 @@ impl SalsaMemoryDump {
 }
 
 #[salsa::db]
-impl ty_module_resolver::Db for ProjectDatabase {}
+impl ty_module_resolver::Db for ProjectDatabase {
+    fn hides_source(&self, path: &SystemPath) -> bool {
+        self.project.is_some_and(|project| {
+            crate::build_output::hidden_by_an_ignore_file(self, project, path)
+        })
+    }
+}
 
 #[salsa::db]
 impl SemanticDb for ProjectDatabase {

@@ -907,6 +907,38 @@ fn ignore_file_change_reloads_files_not_project_metadata() -> anyhow::Result<()>
     Ok(())
 }
 
+/// an ignore file's contents decide which basedpython sources are part of the project, so an edit
+/// to one already there changes what is said of an import of a source it comes to name, or no
+/// longer does
+#[test]
+fn an_edit_to_an_ignore_file_reports_an_import_of_what_it_hides() -> anyhow::Result<()> {
+    let mut case = setup([
+        ("hid.by", "H: int = 1\n"),
+        ("main.by", "import hid\n\nprint(hid.H)\n"),
+        (".ignore", "# hides nothing\n"),
+    ])?;
+    let reports = |case: &TestCase| -> Vec<String> {
+        case.db()
+            .check()
+            .iter()
+            .map(|diagnostic| diagnostic.id().to_string())
+            .collect()
+    };
+    assert_eq!(reports(&case), Vec::<String>::new());
+
+    update_file(case.project_path(".ignore"), "hid.by\n")?;
+    let changes = case.take_watch_changes(event_for_file(".ignore"));
+    case.apply_changes(&changes);
+    assert_eq!(reports(&case), ["shadowed-first-party-module"]);
+
+    update_file(case.project_path(".ignore"), "# hides nothing again\n")?;
+    let changes = case.stop_watch(event_for_file(".ignore"));
+    case.apply_changes(&changes);
+    assert_eq!(reports(&case), Vec::<String>::new());
+
+    Ok(())
+}
+
 #[test]
 fn src_file_filter_change_reloads_project_files() -> anyhow::Result<()> {
     let mut case = setup(|context: &mut SetupContext| {

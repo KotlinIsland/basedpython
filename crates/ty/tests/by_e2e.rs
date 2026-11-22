@@ -1463,8 +1463,9 @@ fn run_and_build_refuse_a_module_check_reads_and_the_build_leaves_out() {
 /// a module `by check` resolves where python, importing from the tree, finds nothing of its name
 /// is refused by `by run` and `by build` even where no other directory provides the name: one of
 /// an extra search path outside the project, which the build never lays out, and one an ignore
-/// file hides, which it never transpiles. `by check` reports the module of the extra search path
-/// at its import, no file of it being one `by check` checks
+/// file hides, `.ignore` anywhere and `.gitignore` in a git repository, which it never transpiles.
+/// `by check` reports each at its import, whether it checks the project or only the importing
+/// file, which the build reads its sources from the whole project for all the same
 #[test]
 fn run_and_build_refuse_a_module_the_build_never_lays_out() {
     struct Layout {
@@ -1474,8 +1475,6 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
         /// the module the program imports, which python finds nothing of
         module: &'static str,
         main: &'static str,
-        /// whether `by check` reports the module at its import
-        reported_at_import: bool,
     }
     let layouts = [
         Layout {
@@ -1484,7 +1483,6 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
             files: &[("../shared/helpers.py", "v = \"shared\"\n")],
             module: "helpers",
             main: "src/main.by",
-            reported_at_import: true,
         },
         Layout {
             name: "ignored",
@@ -1492,7 +1490,17 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
             files: &[(".ignore", "src/gen.by\n"), ("src/gen.by", "v = \"gen\"\n")],
             module: "gen",
             main: "src/main.by",
-            reported_at_import: false,
+        },
+        Layout {
+            name: "gitignored",
+            environment: "",
+            files: &[
+                (".git/HEAD", "ref: refs/heads/main\n"),
+                (".gitignore", "/src/gen.by\n"),
+                ("src/gen.by", "v = \"gen\"\n"),
+            ],
+            module: "gen",
+            main: "src/main.by",
         },
     ];
     for Layout {
@@ -1501,7 +1509,6 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
         files,
         module,
         main,
-        reported_at_import,
     } in layouts
     {
         let scratch = Scratch::new(format_args!("by_cli_never_laid_out_{name}"));
@@ -1538,21 +1545,26 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
                 && stderr.contains(&format!("python finds no `{module}` to import"))
         };
 
-        if reported_at_import {
+        for paths in [&[][..], &[main]] {
             let checked = by(&[
-                "check",
-                "--error",
-                "shadowed-first-party-module",
-                "--output-format",
-                "concise",
-            ]);
+                &[
+                    "check",
+                    "--error",
+                    "shadowed-first-party-module",
+                    "--output-format",
+                    "concise",
+                ][..],
+                paths,
+            ]
+            .concat());
             let stdout = String::from_utf8_lossy(&checked.stdout);
             assert!(
                 !checked.status.success()
                     && stdout.contains(&format!(
                         "{main}:1:1: error[shadowed-first-party-module] Module `{module}`"
                     )),
-                "{name}: `by check` reports the module at its import\n{checked:?}"
+                "{name}: `by check {}` reports the module at its import\n{checked:?}",
+                paths.join(" ")
             );
         }
 
@@ -1567,6 +1579,54 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
             refused(&built),
             "{name}: `by build` refuses the module\n{built:?}"
         );
+    }
+}
+
+/// an ignore file hides a basedpython source from the build, and nothing else: a module a
+/// `.gitignore` names, which a generator writes and the repository leaves out, is carried over and
+/// imported, and a `.gitignore` outside a git repository hides nothing, as the walk the project's
+/// files are found by reads it
+#[test]
+fn an_ignore_file_hides_only_a_basedpython_source_in_a_git_repository() {
+    let scratch = Scratch::new("by_cli_ignore_file_hides_only_sources");
+    let cache = tempfile::tempdir().expect("tempdir");
+    for (name, git) in [("repository", true), ("plain", false)] {
+        let dir = scratch.join(name);
+        write_project(
+            &dir,
+            &[
+                (
+                    "pyproject.toml",
+                    "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n",
+                ),
+                (".gitignore", "/generated.py\n/notes.by\n"),
+                ("generated.py", "V = 'generated'\n"),
+                ("notes.by", "N: str = 'notes'\n"),
+                (
+                    "main.by",
+                    "import generated\nimport notes\n\nprint(generated.V, notes.N)\n",
+                ),
+            ],
+        );
+        if git {
+            write_project(&dir, &[(".git/HEAD", "ref: refs/heads/main\n")]);
+        }
+        let ran = run_in_place(&dir, cache.path(), &["main"]);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        if git {
+            assert!(
+                !ran.status.success()
+                    && stderr.contains("Module `notes` resolves to another module")
+                    && !stderr.contains("Module `generated`"),
+                "{name}: the hidden source alone is reported\n{ran:?}"
+            );
+        } else {
+            assert_eq!(
+                String::from_utf8_lossy(&ran.stdout),
+                "generated notes\n",
+                "{name}: nothing is hidden\n{ran:?}"
+            );
+        }
     }
 }
 
