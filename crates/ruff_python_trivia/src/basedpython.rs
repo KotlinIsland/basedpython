@@ -1,5 +1,6 @@
 //! basedpython-specific trivia analysis.
 
+use ruff_source_file::find_newline;
 use ruff_text_size::{TextLen, TextRange, TextSize};
 
 /// How a triple-quoted basedpython string's body is auto-dedented.
@@ -18,14 +19,14 @@ pub enum TripleQuotedDedent<'a> {
         /// the runs of the body the dedent keeps, as ranges of the body in order
         ///
         /// the text the string holds is these runs read one after another: each line
-        /// of text after the indent the lines share, with the newline that ends it,
-        /// except that a blank line keeps only its newline, the opening newline is
-        /// dropped, and so is the line the closing quotes sit on together with the
-        /// newline before it. a line that starts inside a replacement field is kept
+        /// of text after the indent the lines share, with the line ending that ends it,
+        /// except that a blank line keeps only its line ending, the opening line ending
+        /// is dropped, and so is the line the closing quotes sit on together with the
+        /// line ending before it. a line that starts inside a replacement field is kept
         /// whole, in the run of the line before it, so the code of a replacement field
         /// is never split between runs. a run is never empty. what is dropped is
         /// whitespace and nothing else, so an escape sequence never straddles two runs,
-        /// save for a `\` ending the last line, whose newline is dropped: a reader of
+        /// save for a `\` ending the last line, whose line ending is dropped: a reader of
         /// the string rejects that one (`ruff_python_ast::str::dedent`)
         runs: Vec<TextRange>,
     },
@@ -46,13 +47,13 @@ pub enum TripleQuotedDedent<'a> {
 /// ranges of the body. a line that starts inside one continues the field's code,
 /// a string nested in it included, rather than starting a line of the string's
 /// text: it is no part of the indent the lines share, and nothing is stripped
-/// from it
+/// from it. a line ends at `\n`, `\r\n` or a lone `\r`, as python reads source
 pub fn dedent_triple_quoted_body<'a>(
     body: &'a str,
     fields: &[TextRange],
 ) -> TripleQuotedDedent<'a> {
     let lines = body_lines(body);
-    // the body opens with a newline and closes on the line the closing quotes sit on
+    // the body opens with a line ending and closes on the line the closing quotes sit on
     let [opening, content @ .., closing] = lines.as_slice() else {
         return TripleQuotedDedent::Unchanged;
     };
@@ -100,12 +101,12 @@ pub fn dedent_triple_quoted_body<'a>(
         let start = if !starts_text(line) {
             line.text.start()
         } else if is_blank(line) {
-            // a blank line is erased entirely; what is left of it is the newline that ends it
+            // a blank line is erased entirely; what is left of it is the line ending
             line.text.end()
         } else {
             line.text.start() + indent.text_len()
         };
-        // the last line's newline is the one before the closing line, which is dropped
+        // the last line's ending is the one before the closing line, which is dropped
         let end = if index + 1 < content.len() {
             line.full_end
         } else {
@@ -127,20 +128,20 @@ pub fn dedent_triple_quoted_body<'a>(
 
 /// a line of a body
 struct BodyLine {
-    /// the line, without the newline after it
+    /// the line, without the line ending after it
     text: TextRange,
-    /// where the newline after it ends, which is the end of the body for the last line
+    /// where the line ending after it ends, which is the end of the body for the last line
     full_end: TextSize,
 }
 
-/// the lines of `body`, the last one being whatever follows its last newline, even
+/// the lines of `body`, the last one being whatever follows its last line ending, even
 /// when that is nothing
 fn body_lines(body: &str) -> Vec<BodyLine> {
     let mut lines = Vec::new();
     let mut start = TextSize::default();
-    while let Some(index) = body[start.to_usize()..].find('\n') {
+    while let Some((index, ending)) = find_newline(&body[start.to_usize()..]) {
         let end = start + body[start.to_usize()..][..index].text_len();
-        let full_end = end + '\n'.text_len();
+        let full_end = end + ending.text_len();
         lines.push(BodyLine {
             text: TextRange::new(start, end),
             full_end,
@@ -233,6 +234,24 @@ mod tests {
         let body = "\n    a\n\n    b\n";
         let runs = runs(body, &[]).expect("a dedented body");
         assert!(runs.iter().all(|run| !run.is_empty()), "{runs:?}");
+    }
+
+    /// python reads `\r\n` and a lone `\r` as the end of a line, as it does `\n`. the runs
+    /// keep each line's own ending
+    #[test]
+    fn every_line_ending_ends_a_line() {
+        assert_eq!(
+            dedented("\r\n    a\r\n      b\r\n    ").as_deref(),
+            Some("a\r\n  b")
+        );
+        assert_eq!(
+            dedented("\r    a\r      b\r    ").as_deref(),
+            Some("a\r  b")
+        );
+        assert_eq!(
+            dedented("\r\n    a\n\r      b\r    ").as_deref(),
+            Some("a\n\r  b")
+        );
     }
 
     #[test]

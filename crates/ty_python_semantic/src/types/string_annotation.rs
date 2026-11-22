@@ -73,7 +73,7 @@ pub(crate) fn parse_string_annotation(
             }
         // Compare the raw contents (without quotes) of the expression with the parsed contents
         // contained in the string literal.
-        } else if &source[string_literal.content_range()] == string_literal.as_str() {
+        } else if string_literal.holds_source(source.as_str()) {
             match parsed_string_annotation(source.as_str(), string_literal) {
                 Ok(parsed) => return Some(parsed),
                 Err(ParseError { error, location }) => {

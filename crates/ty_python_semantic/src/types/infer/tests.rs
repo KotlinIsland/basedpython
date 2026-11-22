@@ -307,6 +307,42 @@ fn not_literal_string() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// a string annotation written over several lines is the same one in a file that ends its lines
+/// with `\r\n`
+#[test]
+fn string_annotation_over_crlf_lines() -> anyhow::Result<()> {
+    let source = "def f(x: \"\"\"\n    int |\n    str\n\"\"\"): ...\nf(b\"\")\n";
+    for source in [source.to_owned(), source.replace('\n', "\r\n")] {
+        let mut db = setup_db();
+        db.write_file("src/a.py", &source)?;
+        assert_file_diagnostics(&db, "src/a.py", &["Argument to function `f` is incorrect"]);
+    }
+    Ok(())
+}
+
+/// what a format spec says is wrong is pointed at where it is written, past a `\r\n` too, which
+/// the spec holds as one character
+#[test]
+fn format_spec_over_crlf_lines() -> anyhow::Result<()> {
+    let source =
+        "import datetime\n\ndef f(d: datetime.date) -> str:\n    return f\"\"\"{d:%Y\n%Q}\"\"\"\n";
+    for source in [source.to_owned(), source.replace('\n', "\r\n")] {
+        let mut db = setup_db();
+        db.write_file("src/a.py", &source)?;
+        let file = system_path_to_file(&db, "src/a.py")?;
+        let diagnostics = check_types(&db, program_file(&db, file));
+        let [diagnostic] = diagnostics.as_slice() else {
+            panic!("one diagnostic: {diagnostics:#?}");
+        };
+        let range = diagnostic
+            .primary_span()
+            .and_then(|span| span.range())
+            .expect("a range");
+        assert_eq!(&source[range], "%Q", "{source:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn multiplied_string() -> anyhow::Result<()> {
     let mut db = setup_db();

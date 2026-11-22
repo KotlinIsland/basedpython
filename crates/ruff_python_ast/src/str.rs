@@ -1,5 +1,7 @@
 use aho_corasick::{AhoCorasick, AhoCorasickKind, Anchored, Input, MatchKind, StartKind};
+use std::borrow::Cow;
 use std::fmt;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use ruff_python_trivia::basedpython::{TripleQuotedDedent, dedent_triple_quoted_body};
@@ -134,6 +136,41 @@ impl fmt::Display for DedentError {
             ),
         }
     }
+}
+
+/// `text`, written in a string literal, as python reads it: every line of source ends with
+/// `\n` once python has read it, so `\r\n` and a lone `\r` are `\n` in what a string holds
+pub fn normalize_newlines(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// where in `text`, the source of a literal or of a part of one, `span` of `value`, what it
+/// holds, was read from, or `None` when `text` does not hold `value` as written, an escape
+/// having been read in it
+pub fn span_as_written(text: &str, value: &str, span: &Range<usize>) -> Option<Range<usize>> {
+    if normalize_newlines(text) != value {
+        return None;
+    }
+    // a `\r\n` is one character of the value and two of the text
+    let written = |offset: usize| {
+        let mut read = 0;
+        let mut characters = text.char_indices().peekable();
+        while let Some((index, character)) = characters.next() {
+            if read >= offset {
+                return index;
+            }
+            read += character.len_utf8();
+            if character == '\r' {
+                characters.next_if(|(_, next)| *next == '\n');
+            }
+        }
+        text.len()
+    };
+    Some(written(span.start)..written(span.end))
 }
 
 /// Enumeration of the two kinds of quotes that can be used
@@ -464,7 +501,25 @@ mod tests {
     use super::{
         SINGLE_QUOTE_BYTE_PREFIXES, SINGLE_QUOTE_STR_PREFIXES, SINGLE_QUOTE_TEMPLATE_PREFIXES,
         TRIPLE_QUOTE_BYTE_PREFIXES, TRIPLE_QUOTE_STR_PREFIXES, TRIPLE_QUOTE_TEMPLATE_PREFIXES,
+        span_as_written,
     };
+
+    #[test]
+    fn a_span_is_found_past_each_line_ending() {
+        assert_eq!(
+            span_as_written("a\r\nbé\rc", "a\nbé\nc", &(1..2)),
+            Some(1..3)
+        );
+        assert_eq!(
+            span_as_written("a\r\nbé\rc", "a\nbé\nc", &(2..5)),
+            Some(3..6)
+        );
+        assert_eq!(
+            span_as_written("a\r\nbé\rc", "a\nbé\nc", &(6..7)),
+            Some(7..8)
+        );
+        assert_eq!(span_as_written("a\\tb", "a\tb", &(2..3)), None);
+    }
 
     #[test]
     fn prefix_uniqueness() {

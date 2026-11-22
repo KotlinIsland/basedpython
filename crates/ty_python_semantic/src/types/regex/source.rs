@@ -104,6 +104,18 @@ fn read_part(
     let at = |index: usize| content.start() + TextSize::of(&text[..index]);
     let mut characters = text.char_indices().peekable();
     while let Some((start, character)) = characters.next() {
+        // python reads every line ending as `\n`
+        if character == '\r' {
+            let newline = characters.next_if(|&(_, next)| next == '\n');
+            written.push(Written {
+                value: Some('\n'),
+                range: TextRange::new(
+                    at(start),
+                    newline.map_or(at(start + 1), |(index, _)| at(index + 1)),
+                ),
+            });
+            continue;
+        }
         if raw || character != '\\' {
             written.push(Written {
                 value: Some(character),
@@ -233,6 +245,16 @@ mod tests {
     #[test]
     fn a_raw_literal_holds_its_text() {
         assert_eq!(written(r#"r"\t(""#, r"\t(", 2..3).as_deref(), Some("("));
+    }
+
+    /// python reads every line ending as a newline, so one written `\r\n` is one character of
+    /// the pattern
+    #[test]
+    fn a_line_ending_is_one_character() {
+        for literal in ["\"\"\"a\r\nb\rc(\"\"\"", "r\"\"\"a\r\nb\rc(\"\"\""] {
+            assert_eq!(written(literal, "a\nb\nc(", 5..6).as_deref(), Some("("));
+            assert_eq!(written(literal, "a\nb\nc(", 1..2).as_deref(), Some("\r\n"));
+        }
     }
 
     #[test]

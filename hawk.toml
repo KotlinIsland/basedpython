@@ -1077,14 +1077,6 @@ reason = "line-ending values expose consistent byte and text length APIs"
 
 [[override]]
 lint = "hawk::unnecessary_public"
-crate = "ruff_source_file"
-item = "newlines::LineEnding::text_len"
-kind = "inherent_method"
-level = "expect"
-reason = "line-ending values expose consistent byte and text length APIs"
-
-[[override]]
-lint = "hawk::unnecessary_public"
 crate = "ty_ide"
 item = "all_symbols::AllSymbolInfo::<'db>::name_in_file"
 kind = "inherent_method"

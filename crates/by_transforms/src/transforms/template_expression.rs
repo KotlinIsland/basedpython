@@ -42,6 +42,7 @@
 //! [`_by_field_text`]: crate::runtime
 
 use ruff_python_ast::comparable::ComparableExpr;
+use ruff_python_ast::str::normalize_newlines;
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor};
 use ruff_python_ast::visitor::transformer::{self, Transformer};
 use ruff_python_ast::{
@@ -185,7 +186,7 @@ pub(crate) fn field_text(
         from = comment.end();
     }
     text.push_str(&source[TextRange::new(from, end)]);
-    text
+    normalize_newlines(&text).into_owned()
 }
 
 /// where python ends a field's expression: at the first character after its last token that

@@ -12,7 +12,9 @@
 //! same string as strftime codes, so applying the mini-language to it would
 //! invent errors
 
+use ruff_db::source::source_text;
 use ruff_python_ast as ast;
+use ruff_python_ast::str::span_as_written;
 use ruff_python_literal::format::{FormatSpec, FormatSpecError};
 use ruff_python_literal::mini_language::{FormatSpecViolation, FormatTarget};
 use ruff_python_literal::strftime::{self, DirectiveKind};
@@ -181,11 +183,18 @@ impl<'ast> WrittenSpec<'ast> {
         }
     }
 
-    /// the range of `span`, which is relative to the start of the spec text
-    fn span(&self, span: &std::ops::Range<usize>) -> TextRange {
-        let start = self.range.start() + TextSize::try_from(span.start).unwrap_or_default();
-        let end = self.range.start() + TextSize::try_from(span.end).unwrap_or_default();
-        TextRange::new(start, end)
+    /// the range of `span`, which is relative to the start of the spec text, or of the whole
+    /// spec when it does not hold that text as it is written
+    fn span(&self, context: &InferContext<'_, '_>, span: &std::ops::Range<usize>) -> TextRange {
+        let source = source_text(context.db(), context.file());
+        self.literal
+            .and_then(|literal| span_as_written(&source[self.range], literal, span))
+            .and_then(|span| {
+                let start = TextSize::try_from(span.start).ok()?;
+                let end = TextSize::try_from(span.end).ok()?;
+                Some(TextRange::new(start, end) + self.range.start())
+            })
+            .unwrap_or(self.range)
     }
 }
 
@@ -444,7 +453,7 @@ fn check_spec_content<'db>(
     };
     let at = spans
         .component(violation.component())
-        .map_or(spec.range, |span| spec.span(span));
+        .map_or(spec.range, |span| spec.span(context, span));
     let Some(builder) = context.report_lint(&INVALID_FORMAT_SPEC, at) else {
         return;
     };
@@ -478,7 +487,8 @@ fn check_strftime(context: &InferContext<'_, '_>, spec: &WrittenSpec<'_>, writte
             DirectiveKind::Dangling => "a `%` with no directive after it".to_string(),
             DirectiveKind::Portable | DirectiveKind::Platform | DirectiveKind::Escape => continue,
         };
-        let Some(builder) = context.report_lint(&INVALID_FORMAT_SPEC, spec.span(&directive.span))
+        let Some(builder) =
+            context.report_lint(&INVALID_FORMAT_SPEC, spec.span(context, &directive.span))
         else {
             continue;
         };

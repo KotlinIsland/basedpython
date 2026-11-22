@@ -504,6 +504,20 @@ mod tests {
         );
     }
 
+    /// a line ends at `\r\n` or a lone `\r` as it does at `\n`, so a source written with
+    /// either is dedented. each line keeps its own ending, which python reads as `\n`
+    #[test]
+    fn a_string_whose_lines_end_with_crlf_is_dedented() {
+        check(
+            "text = \"\"\"\r\n    a\r\n      b\r\n    \"\"\"\r\n",
+            "text = \"\"\"\\\na\r\n  b\\\n\"\"\"\r\n",
+        );
+        check(
+            "text = f\"\"\"\r    {1}a\r    \"\"\"\r",
+            "text = f\"\"\"\\\n{1}a\\\n\"\"\"\r",
+        );
+    }
+
     /// the quotes that close a literal are its own, whatever other quotes it holds
     #[test]
     fn single_quoted_triple_holding_double_quotes() {

@@ -262,6 +262,24 @@ mod tests {
         assert_diagnostics!(diagnostics);
     }
 
+    /// A line ending is a newline whichever way it is written, so an annotation written over
+    /// several lines is the same one in a file that ends its lines with `\r\n`.
+    #[test]
+    fn f722_annotation_over_crlf_lines() {
+        let source = "x: \"\"\"\r\n    int |\r\n    Undefined\r\n\"\"\" = 1\r\n";
+        for source in [source.replace("\r\n", "\n"), source.to_owned()] {
+            let diagnostics = test_snippet(
+                &source,
+                &LinterSettings::for_rules([
+                    Rule::ForwardAnnotationSyntaxError,
+                    Rule::UndefinedName,
+                ]),
+            );
+            let found: Vec<_> = diagnostics.iter().map(Diagnostic::name).collect();
+            assert_eq!(found, [Rule::UndefinedName.name().as_str()], "{source:?}");
+        }
+    }
+
     #[test_case(Rule::UnusedImport, Path::new("__init__.py"))]
     #[test_case(Rule::UnusedImport, Path::new("F401_24/__init__.py"))]
     #[test_case(Rule::UnusedImport, Path::new("F401_25__all_nonempty/__init__.py"))]

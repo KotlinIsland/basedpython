@@ -43,6 +43,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use ruff_python_ast::comparable::ComparableExpr;
+use ruff_python_ast::str::normalize_newlines;
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor};
 use ruff_python_ast::visitor::transformer::{self, Transformer};
 use ruff_python_ast::{
@@ -231,7 +232,9 @@ pub(crate) fn claim_lowered(
         {
             continue;
         }
-        let Some(text) = as_literal_text(debug.as_str(), flags, Braces::Double) else {
+        let Some(text) =
+            as_literal_text(&normalize_newlines(debug.as_str()), flags, Braces::Double)
+        else {
             errors.push(cannot_spell(debug.as_str()));
             continue;
         };
@@ -334,7 +337,9 @@ impl Rewrite<'_> {
                 {
                     // the code generator doubles a brace when it prints a literal element,
                     // so only what it does not know about is escaped here
-                    let Some(text) = as_literal_text(debug.as_str(), flags, Braces::Leave) else {
+                    let Some(text) =
+                        as_literal_text(&normalize_newlines(debug.as_str()), flags, Braces::Leave)
+                    else {
                         self.errors.borrow_mut().push(cannot_spell(debug.as_str()));
                         rebuilt.push(element.clone());
                         continue;

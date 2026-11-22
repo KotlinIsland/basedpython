@@ -59,7 +59,7 @@ pub fn parse_type_annotation(
     if let Some(string_literal) = string_expr.as_single_part_string() {
         // Compare the raw contents (without quotes) of the expression with the parsed contents
         // contained in the string literal.
-        if &source[string_literal.content_range()] == string_literal.as_str() {
+        if string_literal.holds_source(source) {
             parse_simple_type_annotation(string_literal, source)
         } else {
             // The raw contents of the string doesn't match the parsed content. This could be the

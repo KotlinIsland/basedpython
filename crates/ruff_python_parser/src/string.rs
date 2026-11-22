@@ -3,7 +3,7 @@
 use bstr::ByteSlice;
 use std::fmt;
 
-use ruff_python_ast::str::{Dedent, DedentError, dedent};
+use ruff_python_ast::str::{Dedent, DedentError, dedent, normalize_newlines};
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{self as ast, AnyStringFlags, AtomicNodeIndex, Expr, StringFlags};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -109,11 +109,12 @@ fn replacement_fields(elements: &ast::InterpolatedStringElements) -> Vec<TextRan
     elements.interpolations().map(Ranged::range).collect()
 }
 
-/// the text of `within` that `runs` keep
+/// the text of `within` that `runs` keep. each run ends its own line, so a `\r` ending one is
+/// no part of a `\r\n` with the `\n` the next one is
 fn text_of(source: &str, runs: &[TextRange], within: TextRange) -> String {
     runs.iter()
         .filter_map(|run| run.intersect(within))
-        .map(|kept| &source[kept])
+        .map(|kept| normalize_newlines(&source[kept]))
         .collect()
 }
 
@@ -384,7 +385,7 @@ impl<'src> StringParser<'src> {
         // Fast-path: if the f-string or t-string doesn't contain any escape sequences, return the literal.
         let Some(mut index) = memchr::memchr3(b'{', b'}', b'\\', self.source.as_bytes()) else {
             return Ok(ast::InterpolatedStringLiteralElement {
-                value: self.source.into(),
+                value: normalize_newlines(self.source).into(),
                 range: self.range,
                 node_index: AtomicNodeIndex::NONE,
             });
@@ -395,7 +396,7 @@ impl<'src> StringParser<'src> {
             // Add the characters before the escape sequence (or curly brace) to the string.
             let before_with_slash_or_brace = self.skip_bytes(index + 1);
             let before = &before_with_slash_or_brace[..before_with_slash_or_brace.len() - 1];
-            value.push_str(before);
+            value.push_str(&normalize_newlines(before));
 
             // Add the escaped character to the string.
             match self.source.as_bytes()[self.cursor - 1] {
@@ -460,7 +461,7 @@ impl<'src> StringParser<'src> {
             else {
                 // Add the rest of the string to the value.
                 let rest = &self.source[self.cursor..];
-                value.push_str(rest);
+                value.push_str(&normalize_newlines(rest));
                 break;
             };
 
@@ -489,7 +490,7 @@ impl<'src> StringParser<'src> {
         if self.flags.is_raw_string() {
             // For raw strings, no escaping is necessary.
             return Ok(StringType::Bytes(ast::BytesLiteral {
-                value: self.source.as_bytes().into(),
+                value: normalize_newlines(self.source).as_bytes().into(),
                 range: self.range,
                 flags: self.flags.into(),
                 node_index: AtomicNodeIndex::NONE,
@@ -499,7 +500,7 @@ impl<'src> StringParser<'src> {
         let Some(mut escape) = memchr::memchr(b'\\', self.source.as_bytes()) else {
             // If the string doesn't contain any escape sequences, return the owned string.
             return Ok(StringType::Bytes(ast::BytesLiteral {
-                value: self.source.as_bytes().into(),
+                value: normalize_newlines(self.source).as_bytes().into(),
                 range: self.range,
                 flags: self.flags.into(),
                 node_index: AtomicNodeIndex::NONE,
@@ -512,7 +513,7 @@ impl<'src> StringParser<'src> {
             // Add the characters before the escape sequence to the string.
             let before_with_slash = self.skip_bytes(escape + 1);
             let before = &before_with_slash[..before_with_slash.len() - 1];
-            value.extend_from_slice(before.as_bytes());
+            value.extend_from_slice(normalize_newlines(before).as_bytes());
 
             // Add the escaped character to the string.
             match self.parse_escaped_char()? {
@@ -528,7 +529,7 @@ impl<'src> StringParser<'src> {
             else {
                 // Add the rest of the string to the value.
                 let rest = &self.source[self.cursor..];
-                value.extend_from_slice(rest.as_bytes());
+                value.extend_from_slice(normalize_newlines(rest).as_bytes());
                 break;
             };
 
@@ -548,7 +549,7 @@ impl<'src> StringParser<'src> {
         if self.flags.is_raw_string() {
             // For raw strings, no escaping is necessary.
             return Ok(StringType::Str(ast::StringLiteral {
-                value: self.source.into(),
+                value: normalize_newlines(self.source).into(),
                 range: self.range,
                 flags: self.flags.into(),
                 node_index: AtomicNodeIndex::NONE,
@@ -558,7 +559,7 @@ impl<'src> StringParser<'src> {
         let Some(mut escape) = memchr::memchr(b'\\', self.source.as_bytes()) else {
             // If the string doesn't contain any escape sequences, return the owned string.
             return Ok(StringType::Str(ast::StringLiteral {
-                value: self.source.into(),
+                value: normalize_newlines(self.source).into(),
                 range: self.range,
                 flags: self.flags.into(),
                 node_index: AtomicNodeIndex::NONE,
@@ -572,7 +573,7 @@ impl<'src> StringParser<'src> {
             // Add the characters before the escape sequence to the string.
             let before_with_slash = self.skip_bytes(escape + 1);
             let before = &before_with_slash[..before_with_slash.len() - 1];
-            value.push_str(before);
+            value.push_str(&normalize_newlines(before));
 
             // Add the escaped character to the string.
             match self.parse_escaped_char()? {
@@ -587,7 +588,7 @@ impl<'src> StringParser<'src> {
             let Some(next_escape) = self.source[self.cursor..].find('\\') else {
                 // Add the rest of the string to the value.
                 let rest = &self.source[self.cursor..];
-                value.push_str(rest);
+                value.push_str(&normalize_newlines(rest));
                 break;
             };
 
@@ -694,6 +695,43 @@ f"""
                 "\n    \n    b\n    ",
                 "\n    a\n    b"
             ]
+        );
+    }
+
+    /// python reads source with every line ending as `\n`, so a string holds `\n` wherever
+    /// its text ends a line with `\r\n` or a lone `\r`. an escaped `\r` is a carriage return
+    #[test]
+    fn a_string_holds_every_line_ending_as_a_newline() {
+        let source = "'''a\r\nb\rc'''\r\nr'''a\r\nb'''\r\nf'''{x}a\r\nb'''\r\n'''\\r\\n\r\n'''\r\n";
+        assert_eq!(
+            string_values(source, false),
+            ["a\nb\nc", "a\nb", "a\nb", "\r\n\n"]
+        );
+        let bytes = crate::parse_unchecked_source(
+            "b'''a\r\nb'''\r\n",
+            ruff_python_ast::PySourceType::Python,
+        );
+        let ruff_python_ast::Expr::BytesLiteral(literal) = &*bytes.suite()[0]
+            .as_expr_stmt()
+            .expect("an expression statement")
+            .value
+        else {
+            panic!("a bytes literal")
+        };
+        assert_eq!(literal.value.bytes().collect::<Vec<u8>>(), b"a\nb");
+    }
+
+    /// a source whose lines end with `\r\n` is dedented as one whose lines end with `\n` is
+    #[test]
+    fn basedpython_dedents_a_string_whatever_its_line_endings() {
+        let source =
+            "'''\r\n    a\r\n      b\r\n    '''\r\nf'''\r\n    {x}a\r\n    b\r\n    '''\r\n";
+        assert_eq!(string_values(source, true), ["a\n  b", "a\nb"]);
+        // what is left of a blank line is its line ending, which a `\r` ending the line before
+        // it does not read as its own
+        assert_eq!(
+            string_values("'''\n    a\r   \n    b\n    '''\n", true),
+            ["a\n\nb"]
         );
     }
 

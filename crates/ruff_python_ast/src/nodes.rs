@@ -23,6 +23,7 @@ use crate::helpers::{
     BUILD_DEF_MARKER, ENUM_DEF_MARKER, EXTENSION_DEF_MARKER, PROTOCOL_CLASS_MARKER,
     VARIANT_TUPLE_MARKER, VARIANT_UNIT_MARKER,
 };
+use crate::str::normalize_newlines;
 use crate::str_prefix::{
     AnyStringPrefix, ByteStringPrefix, FStringPrefix, StringLiteralPrefix, TStringPrefix,
 };
@@ -2221,6 +2222,14 @@ impl StringLiteral {
             self.start() + self.flags.opener_len(),
             self.end() - self.flags.closer_len(),
         )
+    }
+
+    /// Returns `true` if this literal, written in `source`, holds the text between its quotes
+    /// as it is written there: no escape sequence is read in it, and no indentation stripped.
+    ///
+    /// A line ending is read as `\n` whichever way it is written.
+    pub fn holds_source(&self, source: &str) -> bool {
+        normalize_newlines(&source[self.content_range()]) == self.as_str()
     }
 }
 

@@ -136,6 +136,7 @@ use by_ir::ops::{
 };
 use by_ir::rtype::{Primitive, RType};
 use mapper::{Decline, Layouts, Lowered, map_fixed_tuple, map_type, map_type_with};
+use ruff_python_ast::str::normalize_newlines;
 use ruff_python_ast::{
     self as ast, CmpOp as AstCmpOp, Expr, ExprContext, Operator, Stmt, UnaryOp as AstUnaryOp,
     helpers,
@@ -18342,7 +18343,7 @@ impl Lowering<'_, '_> {
         let joined = self.builder.temp(RType::STR);
         self.builder.push(Op::StrConcat {
             dest: joined,
-            lhs: Value::Str(debug.as_str().to_string()),
+            lhs: Value::Str(normalize_newlines(debug.as_str()).into_owned()),
             rhs: Value::Register(dest),
             consumes_lhs: false,
             concatenation: Concatenation::Join,
