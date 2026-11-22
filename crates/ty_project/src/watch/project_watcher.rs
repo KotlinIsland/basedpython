@@ -4,10 +4,10 @@ use std::hash::Hasher;
 use tracing::info;
 
 use ruff_cache::{CacheKey, CacheKeyHasher};
-use ruff_db::files::Files;
+use ruff_db::files::{Files, system_path_to_directory};
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use rustc_hash::FxHashSet;
-use ty_module_resolver::system_module_search_paths;
+use ty_module_resolver::{editable_builds, system_module_search_paths};
 
 use crate::Project;
 use crate::db::{Db, ProjectDatabase};
@@ -314,13 +314,18 @@ fn watch_path_groups(db: &dyn Db, project: Project) -> ProjectWatchGroups {
         .collect();
 
     let environment = project.program(db).resolver_environment(db);
-    let mut search_paths: Vec<_> = system_module_search_paths(db, environment).collect();
+    // the build an editable install of a basedpython project imports from says in its record,
+    // which none of the directories it is imported from holds, what of it is imported
+    let paths_of = |environment| {
+        system_module_search_paths(db, environment).chain(
+            editable_builds(db, environment)
+                .filter(|build| system_path_to_directory(db, build).is_ok()),
+        )
+    };
+    let mut search_paths: Vec<_> = paths_of(environment).collect();
     for file in project.script_files(db).iter() {
         if let Some(script) = Script::for_file(db, file) {
-            search_paths.extend(system_module_search_paths(
-                db,
-                script.program(db).resolver_environment(db),
-            ));
+            search_paths.extend(paths_of(script.program(db).resolver_environment(db)));
         }
     }
 

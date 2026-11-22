@@ -36,7 +36,7 @@ use crate::runtime::RuntimeLayout;
 use crate::staging::{Staging, TreeLayout};
 
 /// The name of the record, at the root of the output tree.
-pub(crate) const BY_BUILD_FILENAME: &str = "_by_build.json";
+pub(crate) const BY_BUILD_FILENAME: &str = ty_module_resolver::BUILD_RECORD;
 
 /// which build of `by` is running, as the record and the map name it: a hash of the running
 /// executable's contents, or why it cannot be had

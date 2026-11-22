@@ -294,7 +294,9 @@ at the top of the project root, but none of it is something an install of the
 project imports, so none of it is importable through one: a top-level `helpers.py`
 of the project is not the `helpers` of the environment, any more than it is once
 the wheel is installed. the install's `.pth` runs an import hook it ships beside it,
-which reads what to import from the build, rather than naming directories of it
+which reads what to import from the build, rather than naming directories of it.
+`by check` of another project with the install in its environment reads the same
+`.pth` and resolves the same names from `build/`, where the hook finds them
 
 ## a single-module project
 

@@ -939,6 +939,59 @@ fn an_edit_to_an_ignore_file_reports_an_import_of_what_it_hides() -> anyhow::Res
     Ok(())
 }
 
+/// the record of the build an editable install of a basedpython project imports from, which is
+/// above every directory it is imported from, says what is imported: a build that adds a package
+/// to it adds one to the project the install is in the environment of
+#[test]
+fn a_build_that_adds_a_package_to_an_editable_install() -> anyhow::Result<()> {
+    let site_packages = if cfg!(windows) {
+        "venv/Lib/site-packages"
+    } else {
+        "venv/lib/python3.12/site-packages"
+    };
+    let mut case = setup(|context: &mut SetupContext| {
+        let python_home = context.join_root_path("base/bin");
+        context.write_file("base/bin/python", "")?;
+        context.write_file(
+            "venv/pyvenv.cfg",
+            &format!("home = {python_home}\nversion = 3.12\n"),
+        )?;
+        let build = context.join_root_path("lib/build");
+        context.write_file(
+            format!("{site_packages}/lib.pth"),
+            &format!(
+                "import _by_editable_lib; _by_editable_lib.install(\"{}\")\n",
+                build.as_str().replace('\\', "\\\\")
+            ),
+        )?;
+        context.write_file(format!("{site_packages}/_by_editable_lib.py"), "")?;
+        context.write_file(
+            "lib/build/_by_build.json",
+            r#"{"installs": {"lib": ["src"]}}"#,
+        )?;
+        context.write_file("lib/build/src/lib/__init__.py", "")?;
+        context.write_project_file("main.py", "import lib\nimport added\n")?;
+        context.write_project_file(
+            "pyproject.toml",
+            "[tool.ty.environment]\npython = \"../venv\"\n",
+        )
+    })?;
+    assert_eq!(case.db().check().len(), 1);
+
+    let build = case.root_path().join("lib/build");
+    std::fs::create_dir_all(build.join("src/added").as_std_path())?;
+    std::fs::write(build.join("src/added/__init__.py").as_std_path(), "")?;
+    update_file(
+        build.join("_by_build.json"),
+        r#"{"installs": {"added": ["src"], "lib": ["src"]}}"#,
+    )?;
+    let changes = case.stop_watch(event_for_file("_by_build.json"));
+    case.apply_changes(&changes);
+    assert_eq!(case.db().check().as_slice(), &[]);
+
+    Ok(())
+}
+
 #[test]
 fn src_file_filter_change_reloads_project_files() -> anyhow::Result<()> {
     let mut case = setup(|context: &mut SetupContext| {

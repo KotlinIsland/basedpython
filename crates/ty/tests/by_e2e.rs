@@ -14373,45 +14373,293 @@ fn check_and_the_wheel_build_ship_a_declared_namespace_package() {
     );
 }
 
-/// an editable install imports from the tree `by build` writes what a wheel of the project
-/// installs, where the wheel installs it, among the installed packages: an installed
-/// distribution's `helpers` is imported, not the module of the project root the wheel does not
-/// ship, nothing of the tree but the shipped packages is importable, a declared namespace package
-/// takes the portion another distribution installs along with its own, and a package a rebuild
-/// adds is imported without installing the project again. the editable wheel is rewritten by the
-/// backend itself
+/// an environment a test packages a project for and installs it into, as a frontend would: the
+/// packaging backend of this repository, run by the environment's own python with the `by` under
+/// test beside it, and a stand-in for `uv_build`, which no python the tests run on has to have,
+/// that packages what it is asked to as `uv_build` does
+struct Packaging {
+    python: PathBuf,
+    site_packages: PathBuf,
+    /// where the stand-in is, and the backend
+    modules: [PathBuf; 2],
+}
+
+impl Packaging {
+    /// the stand-in for `uv_build`: a wheel of every file below the directories `module-name`
+    /// names, each of which holds an initializer unless `namespace` is set
+    const UV_BUILD: &'static str = r#"
+import os, tomllib, zipfile
+
+
+def _project():
+    with open("pyproject.toml", "rb") as file:
+        return tomllib.load(file)
+
+
+def _stem():
+    project = _project()["project"]
+    return f"{project['name'].replace('-', '_')}-{project['version']}"
+
+
+def prepare_metadata_for_build_wheel(out, settings=None):
+    directory = _stem() + ".dist-info"
+    os.makedirs(os.path.join(out, directory))
+    with open(os.path.join(out, directory, "METADATA"), "w") as file:
+        file.write("Metadata-Version: 2.3\n")
+    return directory
+
+
+prepare_metadata_for_build_editable = prepare_metadata_for_build_wheel
+
+
+def _write(out, files):
+    name = _stem() + "-py3-none-any.whl"
+    record = _stem() + ".dist-info/RECORD"
+    files[record] = "".join(f"{path},,\n" for path in [*files, record]).encode()
+    with zipfile.ZipFile(os.path.join(out, name), "w") as archive:
+        for path, contents in files.items():
+            archive.writestr(path, contents)
+    return name
+
+
+def build_wheel(out, settings=None):
+    backend = _project()["tool"]["uv"]["build-backend"]
+    files = {}
+    for module in backend["module-name"]:
+        if not backend.get("namespace") and not any(
+            os.path.exists(os.path.join(module, "__init__" + suffix))
+            for suffix in (".py", ".pyi")
+        ):
+            raise Exception(f"Expected a Python module at: {module}/__init__.py")
+        for directory, _, names in os.walk(module):
+            for name in names:
+                path = os.path.join(directory, name)
+                with open(path, "rb") as file:
+                    files[path.replace(os.sep, "/")] = file.read()
+    return _write(out, files)
+
+
+def build_editable(out, settings=None):
+    return _write(out, {_stem() + ".pth": os.getcwd().encode()})
+"#;
+
+    /// an environment at `directory`, `None` on a python the backend reads no project with
+    fn new(directory: &Path) -> Option<Self> {
+        let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+        let modern = without_user_configuration(&mut Command::new(&python))
+            .args(["-c", "import tomllib"])
+            .output()
+            .expect("python runs");
+        if !modern.status.success() {
+            return None;
+        }
+        let venv = directory.join("venv");
+        let created = without_user_configuration(&mut Command::new(&python))
+            .args(["-m", "venv", "--without-pip"])
+            .arg(&venv)
+            .output()
+            .expect("python runs");
+        assert!(created.status.success(), "{created:?}");
+        let (scripts, executable) = if cfg!(windows) {
+            (venv.join("Scripts"), ".exe")
+        } else {
+            (venv.join("bin"), "")
+        };
+        let by = scripts.join(format!("by{executable}"));
+        fs::hard_link(by_executable(), &by)
+            .or_else(|_| fs::copy(by_executable(), &by).map(|_| ()))
+            .unwrap();
+        let python = scripts.join(format!("python{executable}"));
+        let site_packages = without_user_configuration(&mut Command::new(&python))
+            .args([
+                "-c",
+                "import sysconfig; print(sysconfig.get_paths()['purelib'])",
+            ])
+            .output()
+            .expect("python runs");
+        let site_packages = String::from_utf8_lossy(&site_packages.stdout);
+        let stand_in = directory.join("stand-in");
+        write_project(&stand_in, &[("uv_build.py", Self::UV_BUILD)]);
+        Some(Self {
+            site_packages: PathBuf::from(site_packages.trim()),
+            python,
+            modules: [
+                stand_in,
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python"),
+            ],
+        })
+    }
+
+    /// what the backend's hook `hook` makes of `project` in `out`
+    fn build(&self, project: &Path, hook: &str, out: &Path) -> std::process::Output {
+        let program = format!(
+            "import sys\nsys.path[:0] = sys.argv[1:3]\nimport basedpython.build as backend\n\
+             print(backend.{hook}(sys.argv[3]))"
+        );
+        without_user_configuration(&mut Command::new(&self.python))
+            .args(["-c", &program])
+            .args(&self.modules)
+            .arg(out)
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env("XDG_CACHE_HOME", test_cache_home())
+            .env_remove(EnvVars::VIRTUAL_ENV)
+            .current_dir(project)
+            .output()
+            .expect("python runs")
+    }
+
+    /// the artifact the backend's hook `hook` makes of `project`
+    fn built(&self, project: &Path, hook: &str) -> PathBuf {
+        let out = self.modules[0].join("dist").join(hook);
+        let built = self.build(project, hook, &out);
+        assert!(built.status.success(), "{hook}: {built:?}");
+        let name = String::from_utf8_lossy(&built.stdout);
+        out.join(name.trim().lines().last().unwrap())
+    }
+
+    /// the names of the files in the wheel or source distribution `archive`
+    fn names(&self, archive: &Path) -> std::collections::BTreeSet<String> {
+        let program = "\
+import sys, tarfile, zipfile
+path = sys.argv[1]
+names = zipfile.ZipFile(path).namelist() if path.endswith('.whl') else tarfile.open(path).getnames()
+print('\\n'.join(names))";
+        let listed = without_user_configuration(&mut Command::new(&self.python))
+            .args(["-c", program])
+            .arg(archive)
+            .output()
+            .expect("python runs");
+        assert!(listed.status.success(), "{listed:?}");
+        String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// put what is in `archive` into `directory`
+    fn extract(&self, archive: &Path, directory: &Path) {
+        let extracted = without_user_configuration(&mut Command::new(&self.python))
+            .args([
+                "-c",
+                "import shutil, sys; shutil.unpack_archive(*sys.argv[1:])",
+            ])
+            .arg(archive)
+            .arg(directory)
+            .arg(
+                if archive
+                    .extension()
+                    .is_some_and(|extension| extension == "whl")
+                {
+                    "zip"
+                } else {
+                    "gztar"
+                },
+            )
+            .output()
+            .expect("python runs");
+        assert!(extracted.status.success(), "{extracted:?}");
+    }
+
+    /// install what the backend's hook `hook` makes of `project`
+    fn install(&self, project: &Path, hook: &str) {
+        self.extract(&self.built(project, hook), &self.site_packages);
+    }
+
+    /// what the environment's python prints of `program`, the last line of what it raises after it
+    fn run(&self, program: &str) -> String {
+        let output = without_user_configuration(&mut Command::new(&self.python))
+            .args(["-I", "-c", program])
+            .current_dir(&self.modules[0])
+            .output()
+            .expect("python runs");
+        let raised = String::from_utf8_lossy(&output.stderr);
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            raised.lines().last().unwrap_or_default()
+        )
+    }
+
+    /// what `by check` of a project holding `main`, with this environment, says on each line of it
+    fn check(&self, main: &str) -> Vec<String> {
+        let dependent = self.modules[0].join("dependent");
+        write_project(
+            &dependent,
+            &[
+                (
+                    "pyproject.toml",
+                    "[project]\nname = \"dependent\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n",
+                ),
+                ("main.py", main),
+            ],
+        );
+        let checked = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(["check", "--output-format", "concise", "--python"])
+            .arg(self.python.parent().unwrap().parent().unwrap())
+            .current_dir(&dependent)
+            .output()
+            .expect("failed to spawn by");
+        String::from_utf8_lossy(&checked.stdout)
+            .lines()
+            .filter(|line| line.starts_with("main.py") && !line.contains("undeclared-dependency"))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// the `pyproject.toml` of a project packaged with `basedpython.build`
+const PACKAGED: &str = "[build-system]\nrequires = [\"basedpython\"]\n\
+                        build-backend = \"basedpython.build\"\n\n[project]\nname = \"s\"\n\
+                        version = \"0\"\nrequires-python = \">=3.11\"\n";
+
+/// a basedpython source or stub an ignore file hides is no part of the project: the build carries
+/// none over, where a project depending on this one would read it, and neither the wheel nor the
+/// source distribution holds one, nor does what is rebuilt from that, away from the repository
+/// whose ignore file hides it. a project depending on either install says the same of an import of
+/// one, and gets the same at runtime: nothing of a module that is only hidden, and the python of one
+/// beside python. what is no basedpython source is carried over, whatever an ignore file says
 #[test]
-fn an_editable_install_imports_what_a_wheel_installs() {
-    let scratch = Scratch::new("by_cli_editable_install");
+fn a_source_an_ignore_file_hides_is_shipped_nowhere() {
+    let scratch = Scratch::new("by_cli_hidden_source_ships_nowhere");
+    let Some(wheel) = Packaging::new(&scratch.join("wheel")) else {
+        return;
+    };
+    let editable = Packaging::new(&scratch.join("editable")).expect("the same python");
     let project = scratch.join("project");
-    let site = scratch.join("site-packages");
     write_project(
         &project,
         &[
+            ("pyproject.toml", PACKAGED),
+            (".git/HEAD", "ref: refs/heads/main\n"),
             (
-                "pyproject.toml",
-                "[build-system]\nrequires = [\"basedpython\"]\nbuild-backend = \"basedpython.build\"\n\n\
-                 [project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n\
-                 [tool.ty.environment]\nroot = [\"src\", \".\"]\nnamespace-packages = [\"src/acme\"]\n",
+                ".gitignore",
+                "secret.by\nboth.by\nstub.byi\ngenerated.py\n/src/hidden/\nbuild/\n",
             ),
-            (
-                "src/app/__init__.by",
-                "def main() -> str:\n    return \"app\"\n",
-            ),
-            ("src/acme/thing.by", "T: str = \"thing\"\n"),
-            ("helpers.py", "H = \"project\"\n"),
-            ("tests/test_app.py", "import app\n"),
+            ("src/app/__init__.by", ""),
+            ("src/app/main.by", "M: int = 1\n"),
+            ("src/app/secret.by", "TOKEN: str = \"s3cr3t\"\n"),
+            ("src/app/both.by", "B: int = 1\n"),
+            ("src/app/both.py", "B = \"python\"\n"),
+            ("src/app/stub.byi", "S: int\n"),
+            ("src/app/stub.py", "S = \"python\"\n"),
+            ("src/app/generated.py", "G = 1\n"),
+            ("src/hidden/__init__.by", "H: int = 1\n"),
+            ("src/hidden/data.json", "{}\n"),
         ],
     );
-    // what the environment installs beside the project: a distribution of a top-level `helpers`,
-    // and another portion of the namespace package
-    write_project(
-        &site,
-        &[
-            ("helpers/__init__.py", "H = \"distribution\"\n"),
-            ("acme/other.py", "O = \"other\"\n"),
-        ],
-    );
+    let hidden = |path: &str| {
+        [
+            "secret.",
+            "both.by",
+            "stub.byi",
+            "stub.pyi",
+            "hidden/__init__",
+        ]
+        .iter()
+        .any(|name| path.contains(name))
+    };
+
     let built = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .arg("build")
@@ -14419,52 +14667,399 @@ fn an_editable_install_imports_what_a_wheel_installs() {
         .output()
         .expect("failed to spawn by");
     assert!(built.status.success(), "{built:?}");
+    let mirror: Vec<String> = files_below(&project.join("build"))
+        .iter()
+        .map(|path| path.display().to_string().replace('\\', "/"))
+        .collect();
+    let mirror: Vec<&str> = mirror.iter().map(String::as_str).collect();
+    for path in ["src/app/main.by", "src/app/both.py", "src/app/generated.py"] {
+        assert!(mirror.contains(&path), "{path}: {mirror:?}");
+    }
+    assert!(!mirror.iter().any(|path| hidden(path)), "{mirror:?}");
 
-    // the editable wheel the packaging backend hands back: a `.pth` and the record of it
-    let wheel = scratch.join("s-0-py3-none-any.whl");
-    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    let backend = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python");
-    let rewrite = "\
-import sys, zipfile
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import basedpython.build as backend
-wheel, tree, site = map(Path, sys.argv[2:])
-with zipfile.ZipFile(wheel, 'w') as archive:
-    archive.writestr('s.pth', '/nowhere\\n')
-    archive.writestr('s-0.dist-info/RECORD', 's.pth,sha256=x,9\\ns-0.dist-info/RECORD,,\\n')
-backend._point_at_tree(wheel, tree)
-zipfile.ZipFile(wheel).extractall(site)
-";
-    let rewritten = without_user_configuration(&mut Command::new(&python))
-        .args(["-c", rewrite])
-        .arg(&backend)
-        .arg(&wheel)
-        .arg(project.join("build"))
-        .arg(&site)
+    let shipped = wheel.built(&project, "build_wheel");
+    let names = wheel.names(&shipped);
+    for path in [
+        "app/main.by",
+        "app/main.py",
+        "app/both.py",
+        "app/generated.py",
+    ] {
+        assert!(names.contains(path), "{path}: {names:?}");
+    }
+    assert!(!names.iter().any(|path| hidden(path)), "{names:?}");
+    assert!(
+        !names.iter().any(|path| path.starts_with("hidden/")),
+        "{names:?}"
+    );
+
+    let source = wheel.built(&project, "build_sdist");
+    let sources = wheel.names(&source);
+    assert!(sources.contains("s-0/src/app/main.by"), "{sources:?}");
+    assert!(!sources.iter().any(|path| hidden(path)), "{sources:?}");
+    let unpacked = scratch.join("unpacked");
+    wheel.extract(&source, &unpacked);
+    let rebuilt = wheel.built(&unpacked.join("s-0"), "build_wheel");
+    assert_eq!(
+        wheel.names(&rebuilt),
+        names,
+        "the wheel of the source distribution"
+    );
+
+    wheel.install(&project, "build_wheel");
+    editable.install(&project, "build_editable");
+    for (kind, install) in [("wheel", &wheel), ("editable", &editable)] {
+        assert_eq!(
+            install.check(
+                "from app.secret import TOKEN\nfrom app.both import B\nfrom app.stub import S\n\
+                 import hidden\nfrom typing import reveal_type\nreveal_type(B)\nreveal_type(S)\n"
+            ),
+            [
+                "main.py:1:6: error[unresolved-import] Cannot resolve imported module `app.secret`",
+                "main.py:4:8: error[unresolved-import] Cannot resolve imported module `hidden`",
+                "main.py:6:13: info[revealed-type] Revealed type: `Literal[\"python\"]`",
+                "main.py:7:13: info[revealed-type] Revealed type: `Literal[\"python\"]`",
+            ],
+            "{kind}"
+        );
+        assert_eq!(
+            install.run("from app.both import B; from app.stub import S; print(B, S)"),
+            "python python\n",
+            "{kind}"
+        );
+        for module in ["app.secret", "hidden"] {
+            assert_eq!(
+                install.run(&format!("import {module}")),
+                format!("ModuleNotFoundError: No module named '{module}'"),
+                "{kind}"
+            );
+        }
+    }
+}
+
+/// a source or stub an ignore file hides speaks for no module the project has python for: `by check`
+/// reads the python beside it, which is what runs, whatever the package declares of its sources
+#[test]
+fn check_reads_the_python_beside_a_source_an_ignore_file_hides() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            ("pyproject.toml", PACKAGED),
+            (".ignore", "both.by\nstub.byi\n"),
+            ("src/app/__init__.py", ""),
+            ("src/app/both.by", "B: int = 1\n"),
+            ("src/app/both.py", "B = \"python\"\n"),
+            ("src/app/stub.byi", "S: int\n"),
+            ("src/app/stub.py", "S = \"python\"\n"),
+            (
+                "src/app/main.by",
+                "from app.both import B\nfrom app.stub import S\n\nprint(B.upper(), S.upper())\n",
+            ),
+        ],
+    );
+    let ran = run_in_place(dir.path(), cache.path(), &["app.main"]);
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "PYTHON PYTHON\n",
+        "{ran:?}"
+    );
+    // a package that declares its sources authoritative, where a visible one would speak for it
+    write_project(dir.path(), &[("src/app/by.typed", "")]);
+    let checked = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .arg("check")
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    assert!(checked.status.success(), "{checked:?}");
+}
+
+/// a wheel ships what its project declares of the root that declares it: a directory of a declared
+/// namespace package's name in another root, a packaging root or the project root, is shipped on
+/// its own account or not at all, by a wheel and an editable install alike, and an import of a
+/// module in one from a module that is shipped is reported and refused
+#[test]
+fn a_namespace_package_is_shipped_from_the_root_that_declares_it() {
+    let scratch = Scratch::new("by_cli_namespace_of_one_root");
+    let Some(wheel) = Packaging::new(&scratch.join("wheel")) else {
+        return;
+    };
+    let editable = Packaging::new(&scratch.join("editable")).expect("the same python");
+    let project = scratch.join("project");
+    let pyproject = format!(
+        "{PACKAGED}[tool.ty.environment]\nroot = [\"src\", \"lib\", \".\"]\n\
+         package-roots = [\"src\", \"lib\"]\nnamespace-packages = [\"src/acme\"]\n"
+    );
+    write_project(
+        &project,
+        &[
+            ("pyproject.toml", &pyproject),
+            (
+                "src/app/__init__.by",
+                "from acme.one import ONE\n\nprint(ONE)\n",
+            ),
+            ("src/acme/one.by", "ONE: int = 1\n"),
+            ("lib/acme/two.py", "TWO = 2\n"),
+            ("acme/script.py", "print(\"a script of the project's\")\n"),
+        ],
+    );
+    let names = wheel.names(&wheel.built(&project, "build_wheel"));
+    let acme: Vec<&String> = names
+        .iter()
+        .filter(|name| name.starts_with("acme/"))
+        .collect();
+    assert_eq!(acme, ["acme/one.by", "acme/one.py"], "{names:?}");
+    // what is left out of the wheel is part of the project all the same
+    let sources = wheel.names(&wheel.built(&project, "build_sdist"));
+    assert!(sources.contains("s-0/lib/acme/two.py"), "{sources:?}");
+    assert!(sources.contains("s-0/acme/script.py"), "{sources:?}");
+    wheel.install(&project, "build_wheel");
+    editable.install(&project, "build_editable");
+    for (kind, install) in [("wheel", &wheel), ("editable", &editable)] {
+        assert_eq!(install.run("import app"), "1\n", "{kind}");
+        for module in ["acme.two", "acme.script"] {
+            assert_eq!(
+                install.run(&format!("import {module}")),
+                format!("ModuleNotFoundError: No module named '{module}'"),
+                "{kind}"
+            );
+            assert_eq!(
+                install.check(&format!("import {module}\n")).len(),
+                1,
+                "{kind}"
+            );
+        }
+    }
+
+    write_project(
+        &project,
+        &[(
+            "src/app/__init__.by",
+            "from acme.two import TWO\n\nprint(TWO)\n",
+        )],
+    );
+    let checked = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["check", "--output-format", "concise"])
         .current_dir(&project)
         .output()
-        .expect("python runs");
-    assert!(rewritten.status.success(), "{rewritten:?}");
+        .expect("failed to spawn by");
+    assert!(
+        !checked.status.success()
+            && String::from_utf8_lossy(&checked.stdout)
+                .contains("error[unshippable-first-party-module] Module `acme.two`"),
+        "{checked:?}"
+    );
+    for hook in ["build_wheel", "build_editable"] {
+        let refused = wheel.build(&project, hook, &scratch.join("refused"));
+        assert!(!refused.status.success(), "{hook}: {refused:?}");
+    }
+}
 
-    let import = |program: &str| {
-        let output = without_user_configuration(&mut Command::new(&python))
-            .args(["-I", "-c"])
-            .arg(format!(
-                "import site, sys\nsite.addsitedir(sys.argv[1])\n{program}"
-            ))
-            .arg(&site)
-            .current_dir(&scratch)
-            .output()
-            .expect("python runs");
-        assert!(output.status.success(), "{program}\n{output:?}");
-        String::from_utf8_lossy(&output.stdout).into_owned()
+/// a tree `by compile` writes is one an editable install imports from as it does from one `by build`
+/// writes, whether or not the sources are in it, as both write the same record of it
+#[test]
+fn an_editable_install_imports_what_by_compile_writes() {
+    let Some(native) = native_interpreter() else {
+        return;
     };
+    let scratch = Scratch::new("by_cli_editable_compiled");
+    let Some(install) = Packaging::new(&scratch.join("environment")) else {
+        return;
+    };
+    for (index, configuration) in ["", "[tool.basedpython.build]\nsources = false\n"]
+        .into_iter()
+        .enumerate()
+    {
+        let project = scratch.join(format!("project{index}"));
+        let pyproject = format!("{PACKAGED}{configuration}");
+        write_project(
+            &project,
+            &[
+                ("pyproject.toml", &pyproject),
+                ("src/app/__init__.by", "def f() -> int:\n    return 1\n"),
+                ("src/app/sub/mod.by", "def g() -> int:\n    return 2\n"),
+            ],
+        );
+        install.install(&project, "build_editable");
+        let program = "import app, app.sub.mod; print(app.f(), app.sub.mod.g())";
+        assert_eq!(install.run(program), "1 2\n", "{index}: built");
+        let record = || {
+            let record = fs::read_to_string(project.join("build/_by_build.json")).unwrap();
+            let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+            record["installs"].clone()
+        };
+        let built = record();
+        let compiled = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env(EnvVars::PYTHON, &native)
+            .arg("compile")
+            .current_dir(&project)
+            .output()
+            .expect("failed to spawn by");
+        assert!(compiled.status.success(), "{compiled:?}");
+        assert_eq!(record(), built, "{index}");
+        assert_eq!(install.run(program), "1 2\n", "{index}: compiled");
+    }
+}
+
+/// the import hook of an editable install answers for nothing of a record that is not what
+/// `by build` writes, and says nothing of any other import, whatever is in the record: it is asked
+/// about every name nothing ahead of it has, by every program of the environment
+#[test]
+fn the_hook_of_an_editable_install_survives_its_record() {
+    let scratch = Scratch::new("by_cli_editable_record");
+    let Some(install) = Packaging::new(&scratch.join("environment")) else {
+        return;
+    };
+    let project = scratch.join("project");
+    write_project(
+        &project,
+        &[
+            ("pyproject.toml", PACKAGED),
+            ("src/app/__init__.by", "A: int = 1\n"),
+        ],
+    );
+    install.install(&project, "build_editable");
+    let record = project.join("build/_by_build.json");
+    let written = fs::read(&record).unwrap();
+    let program = "\
+try:
+    import not_there
+except ModuleNotFoundError:
+    print('not there')
+import app
+print(app.A)";
+    assert_eq!(install.run(program), "not there\n1\n");
+    let deep = format!("{{\"not_there\": {}", "[".repeat(200_000));
+    for (name, contents) in [
+        ("nothing", &b""[..]),
+        ("not utf-8", b"\xff\xfe\"not_there\" \"app\""),
+        ("no json", b"\"not_there\" \"app\""),
+        ("no object", b"[\"not_there\", \"app\"]"),
+        (
+            "no object of installs",
+            b"{\"installs\": [\"not_there\", \"app\"]}",
+        ),
+        (
+            "not a number",
+            b"{\"installs\": {\"app\": [\"src\"]}, \"x\": NaN}",
+        ),
+        (
+            "no path",
+            b"{\"installs\": {\"app\": [\"a\\u0000b\"], \"not_there\": [\"\\u0000\"]}}",
+        ),
+        ("nested too deep", deep.as_bytes()),
+    ] {
+        fs::write(&record, contents).unwrap();
+        assert_eq!(
+            install.run(program),
+            "not there\nModuleNotFoundError: No module named 'app'",
+            "{name}"
+        );
+        assert_eq!(
+            install.check("import app\n"),
+            ["main.py:1:8: error[unresolved-import] Cannot resolve imported module `app`"],
+            "{name}"
+        );
+    }
+    fs::write(&record, written).unwrap();
+    assert_eq!(install.run(program), "not there\n1\n");
+}
+
+/// a project in a directory whose path is not ascii, or reads like an escape, is imported from as
+/// any other, whatever encoding python reads a `.pth` in, and by `by check` alike
+#[test]
+fn an_editable_install_of_a_project_at_an_unusual_path() {
+    let scratch = Scratch::new("by_cli_editable_path");
+    let Some(install) = Packaging::new(&scratch.join("environment")) else {
+        return;
+    };
+    let mut names = vec!["calf\u{e9} \u{1f600} 'quoted'"];
+    if cfg!(unix) {
+        names.extend([r"win\udemy", r"a\ud83d\n", "a\"b"]);
+    }
+    for name in names {
+        let project = scratch.join(name).join("project");
+        write_project(
+            &project,
+            &[
+                ("pyproject.toml", PACKAGED),
+                ("src/app/__init__.by", "A: int = 1\n"),
+            ],
+        );
+        install.install(&project, "build_editable");
+        let pth = fs::read(install.site_packages.join("s-0.pth")).unwrap();
+        assert!(pth.is_ascii(), "{name}: {pth:?}");
+        let canonical = canonical(&project.join("build/src/app/__init__.py"));
+        assert_eq!(
+            install.run(
+                "import app, os, sys\nsys.stdout.reconfigure(encoding='utf-8')\n\
+                 print(os.path.realpath(app.__file__))"
+            ),
+            format!("{canonical}\n")
+        );
+        assert_eq!(
+            install.check("import app\nfrom typing import reveal_type\nreveal_type(app.A)\n"),
+            ["main.py:3:13: info[revealed-type] Revealed type: `int`"],
+            "{name}"
+        );
+    }
+}
+
+/// an editable install imports from the tree `by build` writes what a wheel of the project
+/// installs, where the wheel installs it, among the installed packages: an installed
+/// distribution's `helpers` is imported, not the module of the project root the wheel does not
+/// ship, nothing of the tree but the shipped packages is importable, a declared namespace package
+/// takes the portion another distribution installs along with its own, and a package a rebuild
+/// adds is imported without installing the project again. `by check` of another project with it
+/// installed resolves what python imports of it, a stub package of its among them, and reports a
+/// module of its build the install does not import
+#[test]
+fn an_editable_install_imports_what_a_wheel_installs() {
+    let scratch = Scratch::new("by_cli_editable_install");
+    let Some(install) = Packaging::new(&scratch.join("environment")) else {
+        return;
+    };
+    let project = scratch.join("project");
+    let pyproject = format!(
+        "{PACKAGED}[tool.ty.environment]\nroot = [\"src\", \".\"]\n\
+         namespace-packages = [\"src/acme\"]\n"
+    );
+    write_project(
+        &project,
+        &[
+            ("pyproject.toml", &pyproject),
+            (
+                "src/app/__init__.by",
+                "def main() -> str:\n    return \"app\"\n",
+            ),
+            ("src/acme/thing.by", "T: str = \"thing\"\n"),
+            ("src/untyped-stubs/__init__.pyi", "U: int\n"),
+            ("helpers.py", "H = \"project\"\n"),
+            ("tests/test_app.py", "import app\n"),
+        ],
+    );
+    // what the environment installs beside the project: distributions of a top-level `helpers` and
+    // of the package the project's stubs are of, and another portion of the namespace package
+    write_project(
+        &install.site_packages,
+        &[
+            ("helpers/__init__.py", "H = \"distribution\"\n"),
+            ("untyped/__init__.py", "U = \"untyped\"\n"),
+            ("acme/other.py", "O = \"other\"\n"),
+        ],
+    );
+    install.install(&project, "build_editable");
     assert_eq!(
-        import(
-            "import app, helpers, acme.thing, acme.other\n\
+        install.run(
+            "import app, helpers, acme.thing, acme.other, os, pkgutil\n\
              print(app.main(), helpers.H, acme.thing.T, acme.other.O)\n\
-             print(app.__file__.endswith('build/src/app/__init__.py'.replace('/', __import__('os').sep)))\n\
+             print(app.__file__.endswith(os.path.join('build', 'src', 'app', '__init__.py')))\n\
+             names = {module.name for module in pkgutil.iter_modules()}\n\
+             print(names & {'app', 'acme', 'tests', 'untyped-stubs'})\n\
              for name in ['tests', 'src', 'scripts', '_by_launch', '_by_sourcemap']:\n\
              \x20   try:\n\
              \x20       __import__(name)\n\
@@ -14472,7 +15067,18 @@ zipfile.ZipFile(wheel).extractall(site)
              \x20   except ImportError:\n\
              \x20       pass\n"
         ),
-        "app distribution thing other\nTrue\n"
+        "app distribution thing other\nTrue\n{'app'}\n"
+    );
+    assert_eq!(
+        install.check(
+            "from typing import reveal_type\n\nfrom app import main\nimport acme.thing\n\
+             import tests.test_app\nfrom untyped import U\n\nreveal_type(main())\nreveal_type(U)\n"
+        ),
+        [
+            "main.py:5:8: error[unresolved-import] Cannot resolve imported module `tests.test_app`",
+            "main.py:8:13: info[revealed-type] Revealed type: `str`",
+            "main.py:9:13: info[revealed-type] Revealed type: `int`",
+        ]
     );
 
     write_project(&project, &[("src/extra/__init__.by", "E: int = 1\n")]);
@@ -14483,7 +15089,7 @@ zipfile.ZipFile(wheel).extractall(site)
         .output()
         .expect("failed to spawn by");
     assert!(rebuilt.status.success(), "{rebuilt:?}");
-    assert_eq!(import("import extra\nprint(extra.E)\n"), "1\n");
+    assert_eq!(install.run("import extra\nprint(extra.E)\n"), "1\n");
 }
 
 /// a wheel installs its packages into the directory every other distribution of the environment

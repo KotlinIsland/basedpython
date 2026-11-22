@@ -5076,6 +5076,7 @@ dependencies = [
  "ruff_text_size",
  "rustc-hash",
  "salsa",
+ "serde_json",
  "strum",
  "strum_macros",
  "tempfile",

@@ -252,7 +252,14 @@ impl<'a, 'db> ModuleSearchCursor<'a, 'db> {
 
         for directory in self.directories_allowed_for_enumeration() {
             for entry in directory.entries(db) {
-                if let Some(name) = self.enumerable_module_name(&entry) {
+                if let Some(name) = self.enumerable_module_name(&entry)
+                    && directory.answers_for(
+                        entry
+                            .file_name()
+                            .filter(|file_name| file_name.ends_with("-stubs"))
+                            .unwrap_or(name),
+                    )
+                {
                     *has_directory_by_name
                         .entry(CompactString::new(name))
                         .or_default() |= entry.file_type() == FileType::Directory;
@@ -1130,8 +1137,9 @@ fn discover_roots<'db, 'a>(
         }));
         // Defer file probes after stdlib until we know that stdlib does not win.
         pending_stub_paths.extend(stub_paths.after_stdlib.iter().filter(|search_path| {
-            ModuleDirectory::new(context, search_path.to_module_path(), Some(true))
-                .may_contain_name(stub_name)
+            search_path.answers_for(stub_name)
+                && ModuleDirectory::new(context, search_path.to_module_path(), Some(true))
+                    .may_contain_name(stub_name)
         }));
     }
 
@@ -1142,6 +1150,10 @@ fn discover_roots<'db, 'a>(
         // (which would normally result in the stdlib module being overridden).
         // TODO: offer a diagnostic if there is a first-party module of the same name
         if is_non_shadowable && !search_path.is_standard_library() {
+            continue;
+        }
+        // an editable install's import hook answers for some names alone
+        if !search_path.answers_for(root_component) {
             continue;
         }
 

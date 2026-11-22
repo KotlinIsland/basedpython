@@ -40,6 +40,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import _editable
+
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping, Sequence
 
@@ -174,7 +176,7 @@ def _point_at_tree(wheel: Path, tree: Path) -> None:
     hook, pth = _editable_files(name, tree)
     info, _ = entries[pointers[0]]
     entries[pointers[0]] = (info, pth)
-    hook_entry = f"_by_editable_{name}.py"
+    hook_entry = f"{_editable.MODULE_PREFIX}{name}.py"
     if hook_entry in entries:
         raise BuildError(f"the editable wheel already holds a `{hook_entry}`")
     hook_info = zipfile.ZipInfo(hook_entry, date_time=info.date_time)
@@ -192,9 +194,8 @@ def _point_at_tree(wheel: Path, tree: Path) -> None:
 def _editable_files(name: str, tree: Path) -> tuple[bytes, bytes]:
     """The import hook an editable install of the project `name` ships, and the
     `.pth` that runs it for `tree`."""
-    hook = (Path(__file__).parent / "_editable.py").read_bytes()
-    module = f"_by_editable_{name}"
-    pth = f"import {module}; {module}.install({str(tree.resolve())!r})\n"
+    hook = Path(_editable.__file__).read_bytes()
+    pth = _editable.pth_line(name, str(tree.resolve()))
     return hook, pth.encode("utf-8")
 
 

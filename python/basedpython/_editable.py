@@ -46,8 +46,41 @@ ENTRY_NAME = "__by_editable__"
 # the record `by build` writes at the top of its tree
 RECORD_NAME = "_by_build.json"
 
+# what the copy of this module an editable install of the distribution `d` ships is
+# named, `_by_editable_d`, so that two installs in one environment keep theirs apart
+MODULE_PREFIX = "_by_editable_"
+
 # the entries an install put on `sys.path`, each with the tree it stands for
 _trees: dict[str, str] = {}
+
+
+def pth_line(distribution: str, tree: str) -> str:
+    """The line of the `.pth` that installs the project `distribution` editable
+    from the build `tree`, an absolute path, which is all the `.pth` holds.
+
+    `by check` reads a `.pth` of exactly this form, for the names the install
+    answers and where from (`crates/ty_module_resolver/src/editable_hook.rs`), so the
+    build directory is written in one spelling alone (`_literal`).
+    """
+    module = MODULE_PREFIX + distribution
+    literal = _literal(tree)
+    return f"import {module}; {module}.install({literal})\n"
+
+
+def _literal(text: str) -> str:
+    r"""`text` as a python string literal of ascii alone, as python before 3.13 reads a
+    `.pth` in the locale's encoding: printable ascii stands for itself, but for a quote
+    and a backslash, which a backslash escapes, and any other character is the `\U` and
+    eight digits of its code point."""
+    escaped = "".join(
+        "\\" + character
+        if character in '"\\'
+        else character
+        if " " <= character <= "~"
+        else f"\\U{ord(character):08x}"
+        for character in text
+    )
+    return f'"{escaped}"'
 
 
 def install(tree: str) -> None:
@@ -60,18 +93,22 @@ def install(tree: str) -> None:
     _trees[entry] = tree
     if _path_hook not in sys.path_hooks:
         sys.path_hooks.insert(0, _path_hook)
-    if entry in sys.path:
-        return
-    here = os.path.dirname(os.path.abspath(__file__))
-    position = next(
-        (
-            index + 1
-            for index, directory in enumerate(sys.path)
-            if os.path.abspath(directory) == here
-        ),
-        len(sys.path),
-    )
-    sys.path.insert(position, entry)
+    # what python found for the entry before there was a hook to claim it: nothing
+    sys.path_importer_cache.pop(entry, None)
+    if entry not in sys.path:
+        sys.path.insert(_position(), entry)
+
+
+def _position() -> int:
+    """Where `sys.path` has what is right behind the directory holding this module."""
+    here = os.path.dirname(__file__)
+    if here in sys.path:
+        return sys.path.index(here) + 1
+    here = os.path.abspath(here)
+    for index, directory in enumerate(sys.path):
+        if os.path.abspath(directory) == here:
+            return index + 1
+    return len(sys.path)
 
 
 def _path_hook(entry: str) -> EditableFinder:
@@ -106,7 +143,7 @@ class EditableFinder:
             return None
         portions: list[str] = []
         for directory in directories:
-            finder = self._finder(os.path.join(self.tree, *directory.split("/")))
+            finder = self._finder(directory)
             if finder is None:
                 continue
             spec = finder.find_spec(fullname, target)
@@ -125,6 +162,18 @@ class EditableFinder:
         spec.submodule_search_locations = portions
         return spec
 
+    def iter_modules(self, prefix: str = "") -> list[tuple[str, bool]]:
+        """The packages of the entry, as `pkgutil.iter_modules` lists those of a
+        directory: no namespace package, which it lists of none."""
+        names = sorted(self._read_installs(self._read_record()))
+        return [
+            (prefix + name, True)
+            for name in names
+            if name.isidentifier()
+            and (spec := self.find_spec(name)) is not None
+            and spec.loader is not None
+        ]
+
     def invalidate_caches(self) -> None:
         self._record = None
         self._installs = None
@@ -142,7 +191,7 @@ class EditableFinder:
                     os.path.join(self.tree, RECORD_NAME), encoding="utf-8"
                 ) as record:
                     self._record = record.read()
-            except OSError:
+            except (OSError, ValueError):
                 self._record = ""
         return self._record
 
@@ -152,35 +201,53 @@ class EditableFinder:
         return self._installs
 
     def _finder(self, directory: str) -> Any:
-        """The finder python itself uses for `directory`, from the other path hooks."""
-        if directory not in self._finders:
-            self._finders[directory] = _finder_of(directory, sys.path_hooks)
-        return self._finders[directory]
+        """The finder python itself uses for the directory `directory` of the tree, from
+        the other path hooks, `None` where there is no such directory yet."""
+        finder = self._finders.get(directory)
+        if finder is None:
+            finder = _finder_of(self._path(directory), sys.path_hooks)
+            if finder is not None:
+                self._finders[directory] = finder
+        return finder
+
+    def _path(self, directory: str) -> str:
+        return (
+            self.tree
+            if directory == "."
+            else os.path.join(self.tree, *directory.split("/"))
+        )
 
 
-def _finder_of(directory: str, hooks: Sequence[Callable[[str], Any]]) -> Any:
+def _finder_of(path: str, hooks: Sequence[Callable[[str], Any]]) -> Any:
     for hook in hooks:
         if hook is _path_hook:
             continue
         try:
-            return hook(directory)
-        except ImportError:
+            return hook(path)
+        except (ImportError, ValueError):
+            # no directory of its kind, or no path at all
             continue
     return None
 
 
 def _installs_of(record: str) -> dict[str, list[str]]:
-    """What the record `record` lists under `installs`."""
+    """What the record `record` lists under `installs`, nothing for one that is not
+    what `by build` writes: the install then imports nothing of the project."""
     import json
 
     try:
-        installs = json.loads(record).get("installs", {})
-    except (ValueError, AttributeError):
+        installs = json.loads(record, parse_constant=_refuse).get("installs", {})
+    except (ValueError, AttributeError, RecursionError):
         return {}
     if not isinstance(installs, dict):
         return {}
     return {
         name: [directory for directory in directories if isinstance(directory, str)]
         for name, directories in installs.items()
-        if isinstance(name, str) and isinstance(directories, list)
+        if isinstance(directories, list)
     }
+
+
+def _refuse(constant: str) -> None:
+    """`NaN` and the infinities, which python's own reading takes and JSON has none of."""
+    raise ValueError(constant)

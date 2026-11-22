@@ -11,11 +11,11 @@ pub use module::Module;
 pub use module_name::{ImportingFile, ModuleName, ModuleNameResolutionError};
 pub use path::{SearchPath, SearchPathError};
 pub use resolve::{
-    BUILD_MANIFEST, PACKAGE_INITIALIZERS, SearchPaths, UNBUILT_DIRECTORIES, editable_search_paths,
-    file_to_module, is_directory_package_at, is_package_without_initializer_at, resolve_module,
-    resolve_module_confident, resolve_module_for_import_from, resolve_real_module,
-    resolve_real_module_confident, resolve_real_shadowable_module, runtime_file_to_module,
-    stub_file_to_real_module,
+    BUILD_MANIFEST, PACKAGE_INITIALIZERS, SearchPaths, UNBUILT_DIRECTORIES, editable_builds,
+    editable_search_paths, file_to_module, is_directory_package_at,
+    is_package_without_initializer_at, resolve_module, resolve_module_confident,
+    resolve_module_for_import_from, resolve_real_module, resolve_real_module_confident,
+    resolve_real_shadowable_module, runtime_file_to_module, stub_file_to_real_module,
 };
 pub use settings::{SearchPathSettings, SearchPathSettingsError};
 pub use strategy::{FallibleStrategy, MisconfigurationStrategy, UseDefaultStrategy};
@@ -25,6 +25,7 @@ pub use by_typed::{BY_TYPED, ExportIndex, Marker, built_marker, export_index};
 pub use distributions::{
     DistributionIndex, DistributionName, RequirementIndex, distribution_index, requirement_index,
 };
+pub use editable_hook::BUILD_RECORD;
 pub use list::{all_modules, list_modules, modules_where};
 pub use module_glob::{ModuleGlobError, ModuleGlobSet, ModuleGlobSetBuilder, ModuleNameMatch};
 pub use resolve::{ModuleResolveMode, SearchPathIterator, search_paths};
@@ -39,6 +40,7 @@ pub use shadowing::{
 mod by_typed;
 mod db;
 mod distributions;
+mod editable_hook;
 mod environment;
 mod list;
 mod module;
@@ -91,6 +93,9 @@ pub fn path_to_module_name<'db>(
     search_paths(db, resolver_environment, ModuleResolveMode::Typing)
         .filter_map(|search_path| {
             let name = search_path.relativize_system_path(path)?.to_module_name()?;
+            if !search_path.answers_for(name.first_component()) {
+                return None;
+            }
             // How much of `path` this search path accounts for. A vendored path accounts for none of
             // it and sorts last, which is right: nothing under the project is named by the stdlib.
             let depth = search_path

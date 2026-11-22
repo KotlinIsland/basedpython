@@ -57,6 +57,7 @@ use ruff_python_ast::{
 };
 
 use crate::db::Db;
+use crate::editable_hook::hooked_editable;
 use crate::module::{Module, ModuleKind};
 use crate::module_name::{ImportingFile, ModuleName};
 use crate::path::{
@@ -598,8 +599,11 @@ fn search_path_may_contain_stub_package(db: &dyn Db, search_path: &SearchPath) -
         return false;
     };
 
-    directory_listing(db, path)
-        .is_ok_and(|listing| listing.iter().any(|(name, _)| name.ends_with("-stubs")))
+    directory_listing(db, path).is_ok_and(|listing| {
+        listing
+            .iter()
+            .any(|(name, _)| name.ends_with("-stubs") && search_path.answers_for(name))
+    })
 }
 
 /// Get the search-paths for desperate resolution of absolute imports in this file.
@@ -1104,10 +1108,25 @@ pub fn editable_search_paths<'db>(
         .filter_map(SearchPath::as_system_path)
 }
 
+/// the builds the editable installs of basedpython projects in the environment import from, whose
+/// record says what of, and which of the directories [`editable_search_paths`] has a module in
+///
+/// a build that is gone, or of nothing yet, is one too
+pub fn editable_builds<'db>(
+    db: &'db dyn Db,
+    environment: ResolverEnvironment<'db>,
+) -> impl Iterator<Item = &'db SystemPath> {
+    site_packages_editables(db, environment)
+        .iter()
+        .flat_map(|paths| paths.builds.iter())
+        .map(SystemPathBuf::as_path)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 struct SitePackagesEditables {
     site_packages: SearchPath,
     editables: Box<[SearchPath]>,
+    builds: Box<[SystemPathBuf]>,
 }
 
 /// Discover editable roots without discarding entries that overlap static search paths.
@@ -1139,18 +1158,27 @@ fn site_packages_editables<'db>(
                 paths.push(SitePackagesEditables {
                     site_packages: site_packages.clone(),
                     editables: Box::default(),
+                    builds: Box::default(),
                 });
                 continue;
             }
         };
 
         let mut editables = Vec::new();
+        // the directories an editable install of a basedpython project imports from, each `.pth`
+        // that holds one putting its entry right behind `site-packages`, ahead of what the `.pth`
+        // files processed before it put there, and of every directory a `.pth` appends
+        let mut hooked: Vec<Vec<SearchPath>> = Vec::new();
+        let mut builds = Vec::new();
 
         // The Python documentation specifies that `.pth` files in `site-packages`
         // are processed in alphabetical order. `DirectoryListing` is already sorted.
         // https://docs.python.org/3/library/site.html#module-site
+        // python reads no hidden one.
         let pth_files = listing.iter().filter(|(name, file_type)| {
-            !file_type.is_directory() && SystemPath::new(name).extension() == Some("pth")
+            !file_type.is_directory()
+                && !name.starts_with('.')
+                && SystemPath::new(name).extension() == Some("pth")
         });
 
         for (name, _) in pth_files {
@@ -1164,6 +1192,17 @@ fn site_packages_editables<'db>(
             let contents = source_text(db, file);
             if let Some(error) = contents.read_error() {
                 tracing::warn!("Failed to read .pth file `{path}`: {error}");
+                continue;
+            }
+
+            if let Some(editable) = hooked_editable(
+                db,
+                site_packages_dir,
+                |entry| listing.entry_is_file(db, site_packages_dir, entry),
+                &contents,
+            ) {
+                hooked.push(editable.search_paths);
+                builds.push(editable.build);
                 continue;
             }
 
@@ -1196,7 +1235,13 @@ fn site_packages_editables<'db>(
 
         paths.push(SitePackagesEditables {
             site_packages: site_packages.clone(),
-            editables: editables.into_boxed_slice(),
+            editables: hooked
+                .into_iter()
+                .rev()
+                .flatten()
+                .chain(editables)
+                .collect(),
+            builds: builds.into_boxed_slice(),
         });
     }
 
@@ -1567,6 +1612,9 @@ fn resolve_stub_package_in_search_path<'db>(
     search_path: &SearchPath,
     stub_name: &str,
 ) -> Option<ModuleResolutionCandidate<'db>> {
+    if !search_path.answers_for(stub_name) {
+        return None;
+    }
     let mut candidate = ModuleResolutionCandidate::stub(context, search_path);
     resolve_component(
         context,

@@ -86,7 +86,7 @@ impl ModulePath {
             SearchPathInner::Extra(search_path)
             | SearchPathInner::FirstParty(search_path)
             | SearchPathInner::SitePackages(search_path)
-            | SearchPathInner::Editable(search_path)
+            | SearchPathInner::Editable(search_path, _)
             | SearchPathInner::StandardLibraryReal(search_path) => {
                 system_path_is_directory(resolver.db, &search_path.join(relative_path))
             }
@@ -174,7 +174,7 @@ impl ModulePath {
             SearchPathInner::Extra(search_path)
             | SearchPathInner::FirstParty(search_path)
             | SearchPathInner::SitePackages(search_path)
-            | SearchPathInner::Editable(search_path) => Some(search_path.join(relative_path)),
+            | SearchPathInner::Editable(search_path, _) => Some(search_path.join(relative_path)),
             SearchPathInner::StandardLibraryReal(stdlib_root)
             | SearchPathInner::StandardLibraryCustom(stdlib_root) => {
                 Some(stdlib_root.join(relative_path))
@@ -334,6 +334,12 @@ impl<'db> ModuleDirectory<'db> {
         }
     }
 
+    /// whether the directory answers for the name `name` of an entry of it: below a search root
+    /// every one, and at one the names the search path answers for ([`SearchPath::answers_for`])
+    pub(crate) fn answers_for(&self, name: &str) -> bool {
+        !self.path.relative_path.as_str().is_empty() || self.path.search_path().answers_for(name)
+    }
+
     /// Returns an existing child directory and retrieves its listing without
     /// changing this directory.
     ///
@@ -481,7 +487,7 @@ impl<'db> ModuleDirectory<'db> {
             SearchPathInner::Extra(root)
             | SearchPathInner::FirstParty(root)
             | SearchPathInner::SitePackages(root)
-            | SearchPathInner::Editable(root)
+            | SearchPathInner::Editable(root, _)
             | SearchPathInner::StandardLibraryReal(root) => {
                 system_path_to_file(context.db, root.join(&relative_path)).ok()
             }
@@ -609,7 +615,17 @@ enum SearchPathInner {
     StandardLibraryVendored(VendoredPathBuf),
     StandardLibraryReal(SystemPathBuf),
     SitePackages(SystemPathBuf),
-    Editable(SystemPathBuf),
+    Editable(SystemPathBuf, EditableNames),
+}
+
+/// the top-level names an editable install answers for from its directory
+#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize)]
+enum EditableNames {
+    /// every name of the directory, which a `.pth` naming it puts on `sys.path`
+    Every,
+    /// only these, of the build an import hook of an editable install of a basedpython project
+    /// imports them from (see [`crate::editable_hook`])
+    Only(Box<[Box<str>]>),
 }
 
 /// Unification of the various kinds of search paths
@@ -722,7 +738,32 @@ impl SearchPath {
     pub(crate) fn editable(system: &dyn System, root: SystemPathBuf) -> SearchPathResult<Self> {
         Ok(Self(Arc::new(SearchPathInner::Editable(
             Self::directory_path(system, root)?,
+            EditableNames::Every,
         ))))
+    }
+
+    /// Create a new search path pointing to a directory of the build an import hook of an
+    /// editable install imports the top-level names `names` from, and nothing else of it
+    pub(crate) fn editable_answering(
+        system: &dyn System,
+        root: SystemPathBuf,
+        names: Box<[Box<str>]>,
+    ) -> SearchPathResult<Self> {
+        Ok(Self(Arc::new(SearchPathInner::Editable(
+            Self::directory_path(system, root)?,
+            EditableNames::Only(names),
+        ))))
+    }
+
+    /// whether python, searching this search path for the top-level name `name`, looks in its
+    /// directory at all: an editable install's import hook answers for some names alone
+    pub(crate) fn answers_for(&self, name: &str) -> bool {
+        match &*self.0 {
+            SearchPathInner::Editable(_, EditableNames::Only(names)) => {
+                names.iter().any(|answered| &**answered == name)
+            }
+            _ => true,
+        }
     }
 
     #[must_use]
@@ -762,14 +803,14 @@ impl SearchPath {
 
     /// Is this search path provided by an editable installation?
     pub fn is_editable(&self) -> bool {
-        matches!(&*self.0, SearchPathInner::Editable(_))
+        matches!(&*self.0, SearchPathInner::Editable(_, _))
     }
 
     /// Is it plausible that this search path contains third-party code?
     pub(crate) fn can_contain_third_party_code(&self) -> bool {
         match &*self.0 {
             SearchPathInner::SitePackages(_)
-            | SearchPathInner::Editable(_)
+            | SearchPathInner::Editable(_, _)
             | SearchPathInner::Extra(_) => true,
             SearchPathInner::FirstParty(_)
             | SearchPathInner::StandardLibraryCustom(_)
@@ -786,7 +827,7 @@ impl SearchPath {
     /// stubs distribution, say — must not fire on one.
     pub fn is_installed_distribution(&self) -> bool {
         match &*self.0 {
-            SearchPathInner::SitePackages(_) | SearchPathInner::Editable(_) => true,
+            SearchPathInner::SitePackages(_) | SearchPathInner::Editable(_, _) => true,
             SearchPathInner::Extra(_)
             | SearchPathInner::FirstParty(_)
             | SearchPathInner::StandardLibraryCustom(_)
@@ -805,7 +846,7 @@ impl SearchPath {
             SearchPathInner::Extra(_)
             | SearchPathInner::FirstParty(_)
             | SearchPathInner::SitePackages(_)
-            | SearchPathInner::Editable(_) => matches!(extension, "pyi" | "py" | "byi" | "by"),
+            | SearchPathInner::Editable(_, _) => matches!(extension, "pyi" | "py" | "byi" | "by"),
         }
     }
 
@@ -836,7 +877,7 @@ impl SearchPath {
             | SearchPathInner::StandardLibraryCustom(search_path)
             | SearchPathInner::StandardLibraryReal(search_path)
             | SearchPathInner::SitePackages(search_path)
-            | SearchPathInner::Editable(search_path) => path.strip_prefix(search_path).ok(),
+            | SearchPathInner::Editable(search_path, _) => path.strip_prefix(search_path).ok(),
             SearchPathInner::StandardLibraryVendored(_) => None,
         }
     }
@@ -856,7 +897,7 @@ impl SearchPath {
             | SearchPathInner::StandardLibraryCustom(_)
             | SearchPathInner::StandardLibraryReal(_)
             | SearchPathInner::SitePackages(_)
-            | SearchPathInner::Editable(_) => None,
+            | SearchPathInner::Editable(_, _) => None,
             SearchPathInner::StandardLibraryVendored(search_path) => path
                 .strip_prefix(search_path)
                 .ok()
@@ -875,7 +916,7 @@ impl SearchPath {
             | SearchPathInner::StandardLibraryCustom(ref path)
             | SearchPathInner::StandardLibraryReal(ref path)
             | SearchPathInner::SitePackages(ref path)
-            | SearchPathInner::Editable(ref path) => SystemOrVendoredPathRef::System(path),
+            | SearchPathInner::Editable(ref path, _) => SystemOrVendoredPathRef::System(path),
             SearchPathInner::StandardLibraryVendored(ref path) => {
                 SystemOrVendoredPathRef::Vendored(path)
             }
@@ -904,7 +945,7 @@ impl SearchPath {
             SearchPathInner::StandardLibraryCustom(_) => "std-custom",
             SearchPathInner::StandardLibraryReal(_) => "std-real",
             SearchPathInner::SitePackages(_) => "site-packages",
-            SearchPathInner::Editable(_) => "editable",
+            SearchPathInner::Editable(_, _) => "editable",
             SearchPathInner::StandardLibraryVendored(_) => "std-vendored",
         }
     }
@@ -923,7 +964,7 @@ impl SearchPath {
             }
             SearchPathInner::StandardLibraryReal(_) => "runtime stdlib source code",
             SearchPathInner::SitePackages(_) => "site-packages",
-            SearchPathInner::Editable(_) => "editable install",
+            SearchPathInner::Editable(_, _) => "editable install",
             SearchPathInner::StandardLibraryVendored(_) => "stdlib typeshed stubs vendored by ty",
         }
     }
@@ -983,7 +1024,7 @@ impl fmt::Display for SearchPath {
             SearchPathInner::Extra(system_path_buf)
             | SearchPathInner::FirstParty(system_path_buf)
             | SearchPathInner::SitePackages(system_path_buf)
-            | SearchPathInner::Editable(system_path_buf)
+            | SearchPathInner::Editable(system_path_buf, _)
             | SearchPathInner::StandardLibraryReal(system_path_buf)
             | SearchPathInner::StandardLibraryCustom(system_path_buf) => system_path_buf.fmt(f),
             SearchPathInner::StandardLibraryVendored(vendored_path_buf) => vendored_path_buf.fmt(f),
