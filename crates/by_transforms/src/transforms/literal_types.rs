@@ -17,14 +17,17 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, Operator, PythonVersion, Stmt, UnaryOp};
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use ty_python_semantic::RuntimeSpelling;
 
 use crate::config::{Config, FloatLiteralLowering};
+use crate::transforms::annotation::callable_tuple_parameters;
 use crate::transforms::ast_driver::{PassContext, TypeAwarePass};
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::type_expr_walker::{
-    Recurse, RootKind, TypeExprVisitor, TypePos, keyword_field_value, walk_type_positions_skipping,
+    Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type, keyword_field_value,
+    narrowing_predicate, walk_type_positions_skipping,
 };
 use crate::type_info::{TypeInfo, trailing_name};
 
@@ -186,6 +189,11 @@ impl<'src> LiteralType<'src> {
             }
             return;
         }
+        // the type a narrowing predicate written as a type tests for
+        if let Some((_, target)) = narrowing_predicate(expr) {
+            self.emit_type_edits(target, false);
+            return;
+        }
         // the parameter list of a `Callable[[A, B], R]`
         if let Expr::List(list) = expr {
             for element in &list.elts {
@@ -206,6 +214,14 @@ impl<'src> LiteralType<'src> {
                 return;
             }
             if !self.is_type_subscript(&s.value) {
+                return;
+            }
+            // `Callable[(int, name: "a"), R]` writes the parameter list as a tuple
+            if let Some((parameters, returns)) = callable_tuple_parameters(self.types, s) {
+                for parameter in parameters.elts.iter().filter_map(callable_parameter_type) {
+                    self.emit_type_argument_edits(parameter);
+                }
+                self.emit_type_argument_edits(returns);
                 return;
             }
             // a string here is a literal type, as it is anywhere else in a `.by` type
@@ -247,7 +263,15 @@ impl<'src> LiteralType<'src> {
     /// non-literal name nodes between groups are left at their original ranges.
     fn emit_union_group_edits(&mut self, union_expr: &Expr) {
         let float_literals = self.float_lowering();
-        let parts = flatten_union(union_expr);
+        // a union that is literals throughout is one group, whatever parentheses are in it. any
+        // other group is written inside the parentheses its arms stand in
+        let mut parts = flatten_union(union_expr, None);
+        let one_group = parts
+            .iter()
+            .all(|part| part.is_none_literal_expr() || is_literal_expr(part, float_literals));
+        if !one_group {
+            parts = flatten_union(union_expr, Some(self.source));
+        }
         if !parts.iter().any(|p| {
             is_literal_expr(p, float_literals) || nominal_float_type(p, float_literals).is_some()
         }) {
@@ -267,6 +291,11 @@ impl<'src> LiteralType<'src> {
         macro_rules! flush_group {
             () => {
                 if let Some(start) = group_start.take() {
+                    let range = if one_group {
+                        union_expr.range()
+                    } else {
+                        TextRange::new(start, group_end)
+                    };
                     let replacement = if through_helper {
                         std::mem::take(&mut group_list).join(" | ")
                     } else {
@@ -274,10 +303,8 @@ impl<'src> LiteralType<'src> {
                         let lit_str = std::mem::take(&mut group_list).join(", ");
                         format!("{}[{lit_str}]", self.literal)
                     };
-                    self.edits.push(Fix::safe_edit(Edit::range_replacement(
-                        replacement,
-                        TextRange::new(start, group_end),
-                    )));
+                    self.edits
+                        .push(Fix::safe_edit(Edit::range_replacement(replacement, range)));
                 }
             };
         }
@@ -490,21 +517,42 @@ fn nominal_float_type(expr: &Expr, float_literals: FloatLiteralLowering) -> Opti
     }
 }
 
-fn flatten_union(expr: &Expr) -> Vec<&Expr> {
+/// the arms of the union `expr`. with `source`, a union in parentheses inside it is one arm
+fn flatten_union<'a>(expr: &'a Expr, source: Option<&str>) -> Vec<&'a Expr> {
     let mut parts = Vec::new();
-    flatten_into(expr, &mut parts);
+    flatten_into(expr, source, &mut parts);
     parts
 }
 
-fn flatten_into<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
-    if let Expr::BinOp(b) = expr {
-        if matches!(b.op, Operator::BitOr) {
-            flatten_into(&b.left, out);
-            flatten_into(&b.right, out);
-            return;
+fn flatten_into<'a>(expr: &'a Expr, source: Option<&str>, out: &mut Vec<&'a Expr>) {
+    let Expr::BinOp(union) = expr else {
+        out.push(expr);
+        return;
+    };
+    if union.op != Operator::BitOr {
+        out.push(expr);
+        return;
+    }
+    match source {
+        // the operator associates to the left, so only a left operand can be a union that is in
+        // no parentheses
+        Some(source) => {
+            let parenthesized = SimpleTokenizer::starts_at(union.left.end(), source)
+                .skip_trivia()
+                .next()
+                .is_some_and(|token| token.kind == SimpleTokenKind::RParen);
+            if parenthesized {
+                out.push(&union.left);
+            } else {
+                flatten_into(&union.left, Some(source), out);
+            }
+            out.push(&union.right);
+        }
+        None => {
+            flatten_into(&union.left, None, out);
+            flatten_into(&union.right, None, out);
         }
     }
-    out.push(expr);
 }
 
 #[cfg(test)]
@@ -537,6 +585,25 @@ mod tests {
     // -------------------------------------------------------------------------
     // Float and complex literal types, which PEP 586 has no `Literal[...]` for.
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn a_union_in_parentheses_is_a_group_of_its_own() {
+        check(
+            indoc! {"
+                a: (1 | \"a\") | int
+                b: int | (1 | \"a\") | None
+                c: (int, (1 | \"a\") | int)
+                d: (1 | \"a\") | (None | 2)
+            "},
+            indoc! {"
+                from typing import Literal
+                a: (Literal[1, \"a\"]) | int
+                b: int | (Literal[1, \"a\"]) | None
+                c: tuple[int, (Literal[1, \"a\"]) | int]
+                d: Literal[1, \"a\", None, 2]
+            "},
+        );
+    }
 
     #[test]
     fn a_float_literal_is_the_type_it_is_one_of() {

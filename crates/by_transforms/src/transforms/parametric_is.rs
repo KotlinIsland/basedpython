@@ -64,6 +64,7 @@ use ty_python_semantic::{
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::repeated_underscore::WrittenNames;
+use super::type_expr_walker::{predicate_types, predicate_types_in};
 use crate::type_info::TypeInfo;
 
 /// render a variance-code list as the python tuple literal `_parametric_is`
@@ -506,6 +507,10 @@ struct ParametricIs<'src, 'ti> {
     source: &'src str,
     written: WrittenNames<'src>,
     types: &'ti dyn TypeInfo,
+    /// the narrowing predicates written as a type
+    predicate_types: Vec<TextRange>,
+    /// each type tested against so far, with the parts of it the test passes through
+    types_left_out: Vec<(TextRange, Vec<TextRange>)>,
     edits: Vec<(TextRange, Vec<Fragment>)>,
     /// the runtime helpers the predicates emitted so far call
     runtimes: BTreeSet<PredicateRuntime>,
@@ -612,6 +617,13 @@ impl ParametricIs<'_, '_> {
         }
     }
 
+    /// whether `range` is in a type tested against that the test is written without
+    fn is_left_out(&self, range: TextRange) -> bool {
+        self.types_left_out.iter().any(|(target, kept)| {
+            target.contains_range(range) && !kept.iter().any(|kept| kept.contains_range(range))
+        })
+    }
+
     fn process_compare(&mut self, compare: &ast::ExprCompare) {
         let mut lhs: &Expr = compare.first_operand();
         for (index, rhs) in compare.comparators().iter().enumerate() {
@@ -627,6 +639,18 @@ impl ParametricIs<'_, '_> {
                 replacement.extend(self.lower_pair(lhs, rhs, negate));
                 replacement.push(Fragment::Lit(")".repeat(closing)));
                 let pair_range = TextRange::new(lhs.range().start(), rhs.range().end());
+                self.predicate_types
+                    .extend(predicate_types_in(rhs, self.types));
+                self.types_left_out.push((
+                    rhs.range(),
+                    replacement
+                        .iter()
+                        .filter_map(|fragment| match fragment {
+                            Fragment::Src(span) if rhs.range().contains_range(*span) => Some(*span),
+                            _ => None,
+                        })
+                        .collect(),
+                ));
                 self.edits.push((pair_range, replacement));
             }
             lhs = rhs;
@@ -733,8 +757,24 @@ impl<'ast> Visitor<'ast> for ParametricIs<'_, '_> {
             }
             return;
         }
+        // these are types wherever they are written
+        let is_type = match expr {
+            Expr::CallableType(_) | Expr::ProtocolType(_) => true,
+            Expr::Tuple(tuple) => tuple.is_anon_named_tuple,
+            _ => false,
+        };
+        if is_type {
+            self.predicate_types
+                .extend(predicate_types_in(expr, self.types));
+        }
         if let Expr::Compare(compare) = expr {
-            self.process_compare(compare);
+            // a narrowing predicate written as a type is no test, and a test in a type the
+            // probe is written without is not evaluated
+            if !self.predicate_types.contains(&compare.range())
+                && !self.is_left_out(compare.range())
+            {
+                self.process_compare(compare);
+            }
         }
         walk_expr(self, expr);
     }
@@ -773,6 +813,7 @@ impl TypeAwarePass for ParametricIsPass<'_> {
             super::ast_driver::Lowering::OptionalType,
             super::ast_driver::Lowering::RuntimeVariance,
             super::ast_driver::Lowering::TupleLiteralType,
+            super::ast_driver::Lowering::TypeIs,
             super::ast_driver::Lowering::Typeof,
             super::ast_driver::Lowering::VisibilityRename,
         ]
@@ -783,6 +824,8 @@ impl TypeAwarePass for ParametricIsPass<'_> {
             source: self.source,
             written: self.written,
             types,
+            predicate_types: predicate_types(stmts, types),
+            types_left_out: Vec::new(),
             edits: Vec::new(),
             runtimes: BTreeSet::new(),
         };
@@ -1412,6 +1455,37 @@ mod tests {
         assert!(
             out.contains("from builtins import str as str2")
                 && out.contains("return (type(a) is str2 and a == \"x\")"),
+            "{out}"
+        );
+    }
+
+    /// a narrowing predicate written as the type tested against is a type, not a test of its
+    /// own, wherever it is in that type
+    #[test]
+    fn a_predicate_tested_against_is_no_test() {
+        for (test, written) in [
+            ("fn(1) is (x is int)", "print(((fn(1), True)[1]))"),
+            ("fn(1) is not (x is int)", "print(((fn(1), False)[1]))"),
+            ("fn(1) is list[(x is int)]", "print((fn(1), False)[1])"),
+            ("fn(1) is ((x is int) | None)", "print(((fn(1), True)[1]))"),
+            (
+                "fn(1) is (n: (x is int), m: int)",
+                "print((fn(1), False)[1])",
+            ),
+        ] {
+            let out = out(&format!(
+                "def fn(x: object) -> x is int:\n    return isinstance(x, int)\nprint({test})\n"
+            ));
+            assert!(out.contains(written), "{test}: {out}");
+        }
+    }
+
+    /// a test in a type the test is written without is written nowhere
+    #[test]
+    fn a_test_in_a_type_left_out_is_left_out() {
+        let out = out("def f(v: object) -> bool:\n    return v is typeof (1 is int)\n");
+        assert!(
+            out.contains("return (type(v) is bool and v == True)"),
             "{out}"
         );
     }

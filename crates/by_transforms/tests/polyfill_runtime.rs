@@ -54,6 +54,58 @@ assert set(typing.get_type_hints(apply)) == {"fn", "t", "return"}, "annotations 
 print("ok")
 "#;
 
+/// a type naming the type parameters of two generics, one inside the other, which other lowerings
+/// write: local and evaluated, in a base, and as an alias's value
+const NESTED_RENAMES: &str = r#"
+import typing
+
+class Base[B]:
+    pass
+
+class Outer[Z](Base[(Z) -> int]):
+    type Alias[Q] = (map[Q], Z) -> Q
+    type Plain = (Z) -> list[Z]
+
+    def local[X](self, a: X) -> X:
+        v: ((X) -> Z) | None = None
+        w: dict[str, (X) -> (Z) -> X] = {}
+        return a if v is None and not w else a
+
+    def signature[X](self, a: X, k: (X) -> Z, j: list[(Z, (X) -> Z)]) -> Z:
+        type Inner[W] = ((X, W) -> Z)?
+        return k(a)
+
+    def evaluated[X](self, a: X, k: (X, (Z) -> X)? = None) -> X:
+        class Held:
+            held: list[(X) -> Z] = []
+        return a if not Held().held else a
+
+    def innermost[X](self, a: X, k: (X, Z) -> X) -> X:
+        def inner[W](w: W, k: (X, W) -> (Z) -> W) -> W:
+            return w
+        return inner(a, lambda x, w: lambda z: w)
+
+def outer[Z](z: Z) -> Z:
+    class Local:
+        def g[X](self, a: X) -> X:
+            v: dict[str, (X) -> Z] = {}
+            return a if v else a
+    assert Local().g(1) == 1
+    return z
+
+box = Outer[int]()
+assert box.local("a") == "a", "in a local annotation"
+assert box.signature("ab", len, []) == 2, "in a signature"
+assert box.evaluated(1) == 1, "in an evaluated type"
+assert box.innermost("s", lambda x, z: x) == "s", "of three generics"
+assert outer("z") == "z", "in a class a generic function declares"
+
+hints: dynamic = typing.get_type_hints(Outer.signature)
+assert hints["k"] == typing.Callable[[hints["a"]], hints["return"]], "each by its own name"
+
+print("ok")
+"#;
+
 /// the alias / bound positions, where the polyfill re-renders a whole statement
 /// and has to splice in what the other passes rewrote inside it
 const ALIASES: &str = r#"
@@ -572,6 +624,11 @@ fn run_at(interpreter: &Interpreter, program: &str, min_version: PythonVersion) 
 #[test]
 fn polyfilled_type_parameters_rename_everywhere() {
     run_on_oldest(RENAMES, PythonVersion::PY310, false);
+}
+
+#[test]
+fn polyfilled_type_parameters_of_nested_generics_rename_together() {
+    run_polyfilled_with_extensions(NESTED_RENAMES);
 }
 
 #[test]

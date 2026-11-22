@@ -8,24 +8,24 @@
 //! identical to PEP 742 `TypeIs[T]`; the parameter name is lost in
 //! lowering since `TypeIs` doesn't carry it.
 //!
-//! traversal is delegated to [`type_expr_walker`] (with `types = None`): the
-//! `a is T` written in a *return guard* is what this rewrites, and the same
-//! pair written in a body is a type test that [`parametric_is`] lowers. this
-//! pass claims the guard first, so the two never rewrite the same span. the
-//! walker hands every other pass the `T` in the guard's place, as the type it
-//! is, so `TypeIs[...]` passes it through with everything they lower inside it
+//! traversal is delegated to [`type_expr_walker`]: the `a is T` written as a
+//! type is what this rewrites, and the same pair written as a value is a type
+//! test that [`parametric_is`] lowers. the walker hands every other pass the `T`
+//! in the predicate's place, as the type it is, so `TypeIs[...]` passes it
+//! through with everything they lower inside it
 //!
 //! [`parametric_is`]: super::parametric_is
 //! [`type_expr_walker`]: crate::transforms::type_expr_walker
 
 use ruff_python_ast::helpers::{ReturnGuardForm, negated_narrowing_predicate, return_guards};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, ExprCompare, ModModule, Stmt, StmtFunctionDef};
+use ruff_python_ast::{Expr, ExprCompare, Stmt, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use super::ast_driver::{AstPass, Fragment, PassContext};
+use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::repeated_underscore::WrittenNames;
 use super::type_expr_walker::{Recurse, TypeExprVisitor, TypePos, walk_type_positions};
+use crate::type_info::TypeInfo;
 
 pub(crate) struct TypeIs<'src> {
     src: &'src str,
@@ -38,20 +38,23 @@ impl<'src> TypeIs<'src> {
     }
 }
 
-impl AstPass for TypeIs<'_> {
+impl TypeAwarePass for TypeIs<'_> {
+    fn lowering(&self) -> Option<super::ast_driver::Lowering> {
+        Some(super::ast_driver::Lowering::TypeIs)
+    }
+
     /// a return guard it rewrites into `TypeIs[T]` is the `is` pair the parametric lowering
     /// would otherwise have tested
     fn subsumes(&self) -> &'static [super::ast_driver::Lowering] {
         &[super::ast_driver::Lowering::ParametricIs]
     }
 
-    fn run(&self, module: &mut ModModule, ctx: &mut PassContext) {
+    fn run(&self, body: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
         let mut state = State {
             type_is: self.written.imported("typing", "TypeIs"),
             templates: Vec::new(),
             needs_import: false,
         };
-        let body: &[Stmt] = &module.body;
 
         // narrowing annotations that name a place python can't: an assertion guard, and a
         // predicate on something other than a parameter. both lower to what the function
@@ -68,7 +71,7 @@ impl AstPass for TypeIs<'_> {
         ctx.text_edits.append(&mut guards.edits);
         ctx.errors.append(&mut guards.errors);
 
-        walk_type_positions(body, None, &mut state);
+        walk_type_positions(body, Some(types), &mut state);
         ctx.template_edits.extend(state.templates);
         if state.needs_import {
             // typing.TypeIs landed in 3.13 (PEP 742). on older runtimes the
@@ -224,6 +227,35 @@ mod tests {
             transpile(input, &Config::test_default()).unwrap(),
             crate::python_passthrough::lazify_expected(expected)
         );
+    }
+
+    /// a predicate is a type wherever one is written: in an application written as a value, and
+    /// in a type another lowering writes whole
+    #[test]
+    fn a_predicate_in_any_type_is_a_type() {
+        for (source, written) in [
+            ("D = list[(x is int)]\n", "D = list[(TypeIs[int])]\n"),
+            ("y: (int, (x is int))\n", "y: tuple[int, TypeIs[int]]\n"),
+            (
+                "y: (n: (x is int?), m: int)\n",
+                "    n: TypeIs[int | None]\n",
+            ),
+            (
+                "y: ((n: int, m: (x is int))) -> int\n",
+                "    m: TypeIs[int]\n",
+            ),
+            ("y: {\"k\": (x is int)}\n", "    k: \"TypeIs[int]\"\n"),
+            ("y: protocol(a: (x is int))\n", "    a: \"TypeIs[int]\"\n"),
+            (
+                "y: ((x is int)) -> str\n",
+                "y: Callable[[TypeIs[int]], str]\n",
+            ),
+            ("y: f\"a{(x is int)}\"\n", "y: str\n"),
+        ] {
+            let out = transpile(source, &Config::test_default()).unwrap();
+            assert!(out.contains(written), "{source}{out}");
+            assert!(!out.contains("isinstance(x"), "{source}{out}");
+        }
     }
 
     /// `TypeIs` narrows to the type it names, and nothing in python's typing narrows to

@@ -33,7 +33,7 @@
 use std::fmt::Write as _;
 use std::hash::Hash;
 
-use ruff_python_ast::{Expr, ModModule, Operator};
+use ruff_python_ast::{Expr, ModModule};
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_text_size::Ranged;
 
@@ -184,151 +184,8 @@ pub(crate) fn shape(namer: &mut Namer, dict: &ruff_python_ast::ExprDict) -> Opti
 /// A field's type as python source, reading the type parameters of the generics around it by
 /// the names they have where the class is declared.
 fn field_type(namer: &mut Namer, expr: &Expr) -> String {
-    let rendered = render_field_type(namer, expr);
+    let rendered = namer.lower(expr);
     namer.read_type_parameters(expr.range(), &rendered)
-}
-
-/// Render a field's type expression as Python source, applying
-/// basedpython type-form lowerings (literal-type promotion, parenthesized
-/// tuple types, intersection) recursively, and writing every type the walk
-/// already named — a nested typed dict, an anonymous named tuple, an inline
-/// protocol — as its class.
-fn render_field_type(namer: &mut Namer, expr: &Expr) -> String {
-    if let Some(name) = namer.substitution_for(expr.range()) {
-        return name;
-    }
-    match expr {
-        Expr::BinOp(b) if matches!(b.op, Operator::BitOr) => render_union(namer, expr),
-        Expr::BinOp(b) if matches!(b.op, Operator::BitAnd) => {
-            let parts = flatten_bitand(expr);
-            let rendered: Vec<String> = parts.iter().map(|p| render_field_type(namer, p)).collect();
-            namer.imports.insert(("ty_extensions", "Intersection"));
-            format!(
-                "{}[{}]",
-                namer.written.imported("ty_extensions", "Intersection"),
-                rendered.join(", ")
-            )
-        }
-        Expr::Tuple(t) if t.parenthesized && !t.elts.is_empty() => {
-            let parts: Vec<String> = t.elts.iter().map(|e| render_field_type(namer, e)).collect();
-            format!("{}[{}]", namer.written.builtin("tuple"), parts.join(", "))
-        }
-        // `T?` → `T | None` (nested `T??` → `Optional[T | None]`) so an
-        // optional field type composes instead of leaking `?`
-        Expr::UnaryOp(u) if matches!(u.op, ruff_python_ast::UnaryOp::Optional) => {
-            let mut depth: usize = 1;
-            let mut inner: &Expr = u.operand.as_ref();
-            while let Expr::UnaryOp(u2) = inner {
-                if u2.op != ruff_python_ast::UnaryOp::Optional {
-                    break;
-                }
-                depth += 1;
-                inner = u2.operand.as_ref();
-            }
-            let inner_str = render_field_type(namer, inner);
-            if depth >= 2 {
-                namer.needs_optional_runtime = true;
-            }
-            format!(
-                "{}{inner_str} | None{}",
-                "Optional[".repeat(depth - 1),
-                "]".repeat(depth - 1)
-            )
-        }
-        _ if is_literal_value(expr) => {
-            namer.imports.insert(("typing", "Literal"));
-            format!(
-                "{}[{}]",
-                namer.written.imported("typing", "Literal"),
-                namer.src(expr.range())
-            )
-        }
-        _ => namer.lower(expr),
-    }
-}
-
-/// Render a `|` union, grouping consecutive bare literal arms into a
-/// single `Literal[…]` subscript.
-fn render_union(namer: &mut Namer, expr: &Expr) -> String {
-    let parts = flatten_bitor(expr);
-    let mut out_groups: Vec<String> = Vec::new();
-    let mut pending_list: Vec<String> = Vec::new();
-    let literal = namer.written.imported("typing", "Literal");
-    let flush = |pending: &mut Vec<String>, out: &mut Vec<String>| {
-        if !pending.is_empty() {
-            out.push(format!("{literal}[{}]", pending.join(", ")));
-            pending.clear();
-        }
-    };
-    for p in parts {
-        if is_literal_value(p) {
-            namer.imports.insert(("typing", "Literal"));
-            pending_list.push(namer.src(p.range()).to_owned());
-        } else {
-            flush(&mut pending_list, &mut out_groups);
-            out_groups.push(render_field_type(namer, p));
-        }
-    }
-    flush(&mut pending_list, &mut out_groups);
-    out_groups.join(" | ")
-}
-
-/// True when `expr` is a basedpython "bare literal" eligible for promotion to
-/// `Literal[…]` in a type expression: int, str/bytes, bool, hex/neg-int, or
-/// `None`
-fn is_literal_value(expr: &Expr) -> bool {
-    // a float or complex is no `Literal`, and the shared lowerer prints it the way the
-    // project spells one
-    matches!(
-        expr,
-        Expr::NumberLiteral(ruff_python_ast::ExprNumberLiteral {
-            value: ruff_python_ast::Number::Int(_),
-            ..
-        }) | Expr::StringLiteral(_)
-            | Expr::BytesLiteral(_)
-            | Expr::BooleanLiteral(_)
-            | Expr::NoneLiteral(_)
-    ) || matches!(
-        expr,
-        Expr::UnaryOp(u) if matches!(u.op, ruff_python_ast::UnaryOp::USub)
-            && matches!(
-                u.operand.as_ref(),
-                Expr::NumberLiteral(ruff_python_ast::ExprNumberLiteral {
-                    value: ruff_python_ast::Number::Int(_),
-                    ..
-                })
-            )
-    )
-}
-
-fn flatten_bitor(expr: &Expr) -> Vec<&Expr> {
-    fn walk<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
-        match expr {
-            Expr::BinOp(b) if matches!(b.op, Operator::BitOr) => {
-                walk(&b.left, out);
-                walk(&b.right, out);
-            }
-            _ => out.push(expr),
-        }
-    }
-    let mut out = Vec::new();
-    walk(expr, &mut out);
-    out
-}
-
-fn flatten_bitand(expr: &Expr) -> Vec<&Expr> {
-    fn walk<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
-        match expr {
-            Expr::BinOp(b) if matches!(b.op, Operator::BitAnd) => {
-                walk(&b.left, out);
-                walk(&b.right, out);
-            }
-            _ => out.push(expr),
-        }
-    }
-    let mut out = Vec::new();
-    walk(expr, &mut out);
-    out
 }
 
 impl AstPass for TypedDictLiteralPass {

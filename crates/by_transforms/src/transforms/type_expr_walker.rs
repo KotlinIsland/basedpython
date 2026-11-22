@@ -49,7 +49,7 @@ use super::type_is::replaced_guard;
 use crate::type_info::{TypeInfo, trailing_name};
 
 /// `a is T` written as a type, the narrowing predicate of a return guard, with its `T`
-fn narrowing_predicate(expr: &Expr) -> Option<(&ExprCompare, &Expr)> {
+pub(crate) fn narrowing_predicate(expr: &Expr) -> Option<(&ExprCompare, &Expr)> {
     let Expr::Compare(compare) = expr else {
         return None;
     };
@@ -159,6 +159,7 @@ pub(crate) fn walk_type_positions_skipping(
     let mut walker = TypePosWalker {
         types,
         claimed,
+        root: None,
         visitor,
     };
     for stmt in stmts {
@@ -182,9 +183,76 @@ pub(crate) fn walk_one_type_expr_with(
     let mut walker = TypePosWalker {
         types,
         claimed: &[],
+        root: None,
         visitor,
     };
     walker.visit_type_expr(expr, TypePos::Root);
+}
+
+/// walk every type-position expression in `value`, an expression that is not a type itself
+pub(crate) fn walk_value(
+    value: &Expr,
+    types: Option<&dyn TypeInfo>,
+    visitor: &mut dyn TypeExprVisitor,
+) {
+    let mut walker = TypePosWalker {
+        types,
+        claimed: &[],
+        root: None,
+        visitor,
+    };
+    walker.visit_expr(value);
+}
+
+/// every narrowing predicate `a is T` written as a type in `stmts`, wherever the type is,
+/// which is no test of `a`
+pub(crate) fn predicate_types(stmts: &[Stmt], types: &dyn TypeInfo) -> Vec<TextRange> {
+    let mut predicates = PredicateTypes {
+        types,
+        ranges: Vec::new(),
+    };
+    walk_type_positions(stmts, Some(types), &mut predicates);
+    predicates.ranges
+}
+
+/// [`predicate_types`] of `expr`, a type
+pub(crate) fn predicate_types_in(expr: &Expr, types: &dyn TypeInfo) -> Vec<TextRange> {
+    let mut predicates = PredicateTypes {
+        types,
+        ranges: Vec::new(),
+    };
+    walk_one_type_expr_with(expr, Some(types), &mut predicates);
+    predicates.ranges
+}
+
+struct PredicateTypes<'a> {
+    types: &'a dyn TypeInfo,
+    ranges: Vec<TextRange>,
+}
+
+impl TypeExprVisitor for PredicateTypes<'_> {
+    fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
+        // the holes of a template are types
+        if let Expr::FString(template) = expr {
+            for hole in template
+                .value
+                .elements()
+                .filter_map(|element| element.as_interpolation())
+            {
+                self.ranges
+                    .extend(predicate_types_in(&hole.expression, self.types));
+            }
+        }
+        Recurse::Descend
+    }
+
+    fn visit_predicate(&mut self, predicate: &ExprCompare) {
+        self.ranges.push(predicate.range());
+    }
+
+    fn descends_into_wholly_lowered(&self) -> bool {
+        true
+    }
 }
 
 /// the type positions directly inside `expr` when it is a type expression one lowering writes
@@ -237,13 +305,21 @@ fn wholly_lowered_interior(expr: &Expr) -> Option<Vec<&Expr>> {
 struct TypePosWalker<'a> {
     types: Option<&'a dyn TypeInfo>,
     claimed: &'a [TextRange],
+    /// the root the walk is inside, where it is inside one
+    root: Option<RootKind>,
     visitor: &'a mut dyn TypeExprVisitor,
 }
 
 impl TypePosWalker<'_> {
     fn visit_root(&mut self, expr: &Expr, kind: RootKind) {
+        let outer = self.root.replace(kind);
         self.visitor.enter_root(kind);
         self.visit_type_expr(expr, TypePos::Root);
+        // a root inside the value a type holds is left for the rest of that type
+        self.root = outer;
+        if let Some(outer) = outer {
+            self.visitor.enter_root(outer);
+        }
     }
 
     fn visit_type_expr(&mut self, expr: &Expr, pos: TypePos) {
@@ -294,6 +370,11 @@ impl TypePosWalker<'_> {
                 self.visit_type_expr(&u.operand, TypePos::Nested);
             }
             Expr::Subscript(s) => {
+                // the operand of a `typeof` is a value, whatever it is written as
+                if s.is_typeof {
+                    self.visit_expr(&s.slice);
+                    return;
+                }
                 if name_matches(&s.value, "Literal") {
                     // `Literal[1, "a"]` arguments are value tokens, not
                     // type expressions — don't descend

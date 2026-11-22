@@ -43,6 +43,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::rc::Rc;
 
 use ruff_python_ast::helpers::{MemberVisibility, property_backing_name};
 use ruff_python_ast::token::{Tokens, parenthesized_range};
@@ -128,10 +129,196 @@ impl<'ast> Visitor<'ast> for ValueRangeCollector<'_> {
     }
 }
 
+/// writes accessor bodies, for a property of a class and for one an `extension` adds
+#[derive(Clone)]
+pub(crate) struct AccessorBodies<'src> {
+    source: &'src str,
+    value_ranges: Rc<ValueRanges>,
+}
+
+impl<'src> AccessorBodies<'src> {
+    pub(crate) fn new(source: &'src str, value_ranges: ValueRanges) -> Self {
+        Self {
+            source,
+            value_ranges: Rc::new(value_ranges),
+        }
+    }
+
+    /// `stmt`'s source range, widened to take in the grouping parentheses around
+    /// it when it is a parenthesized expression
+    fn value_range(&self, stmt: &Stmt) -> TextRange {
+        self.value_ranges
+            .get(&stmt.range())
+            .copied()
+            .unwrap_or_else(|| stmt.range())
+    }
+
+    /// the fragments for one accessor's body
+    ///
+    /// the body is emitted as a **source passthrough**, so any lowering a sibling
+    /// pass emitted inside it survives — `super.a` becomes `super().a`, a `??`
+    /// expands, and so on. that means this pass's own `field` rewrite cannot ride
+    /// on the AST (which a passthrough ignores), so it is emitted as a text edit
+    /// per occurrence, materialized inside the passthrough by the driver
+    ///
+    /// a synthesized accessor (a pass-through getter or setter the author never
+    /// wrote) has no source to pass through, so it is rendered from the AST
+    ///
+    /// `backing_name` is the attribute the accessor's `field` is
+    pub(crate) fn fragments(
+        &self,
+        func: &StmtFunctionDef,
+        body_indent: &str,
+        backing_name: &str,
+        ctx: &mut PassContext,
+    ) -> Vec<Fragment> {
+        let Some(first) = func.body.first() else {
+            return vec![Fragment::Lit(format!("{body_indent}..."))];
+        };
+        if first.range().is_empty() {
+            // synthesized: nothing in the source corresponds to it
+            return vec![Fragment::Lit(render_body(&func.body, body_indent))];
+        }
+
+        for stmt in &func.body {
+            let mut finder = FieldAccessFinder {
+                backing: backing_name,
+                edits: Vec::new(),
+            };
+            finder.visit_stmt(stmt);
+            ctx.text_edits.extend(
+                finder
+                    .edits
+                    .into_iter()
+                    .map(|range| (range, format!("self.{backing_name}"))),
+            );
+        }
+
+        // a single-expression accessor (`get() = <expr>`) sits on the accessor's own
+        // line; a block accessor's statements start on lines of their own, and
+        // passing those through keeps their relative indentation intact
+        //
+        // the value is measured with its grouping parentheses, so a value written
+        // across several lines is still recognised as the accessor's own — the `(`
+        // is on the accessor's line even when the expression inside it is not. it
+        // is also passed through whole, parentheses included, which is what lets
+        // the continuation lines keep their source column: inside parentheses they
+        // are continuations rather than a block, so their depth means nothing
+        // a `get() = <expr>` accessor's `return` exists only in the AST, so the
+        // parser gives it the expression's own range; a `return` the author wrote
+        // starts at the keyword, several characters earlier. that is an exact fact
+        // about which shape this is, where the line position is only a proxy for it
+        // — and the proxy is wrong both for a value held off the accessor's line by a
+        // backslash, which came out as a body with no `return` at all, and for a
+        // suite written on the accessor's line, whose `get(): pass` came out as
+        // `return pass`
+        let synthesized_return = matches!(
+            first,
+            Stmt::Return(ret)
+                if ret.value.as_ref().is_some_and(|v| v.range() == first.range())
+        );
+        if synthesized_return {
+            return vec![
+                Fragment::Lit(format!("{body_indent}return ")),
+                Fragment::Src(self.value_range(first)),
+            ];
+        }
+        // a suite on the accessor's own line — `get(): pass`, `set(v): a = v; field = a`,
+        // and `set(v) = <expr>`, whose expression stands as the statement — can only
+        // hold simple statements, so each one becomes a body line of its own
+        if line_start(self.source, first.range().start())
+            == line_start(self.source, func.range().start())
+        {
+            let mut frags = Vec::new();
+            for (idx, stmt) in func.body.iter().enumerate() {
+                if idx > 0 {
+                    frags.push(Fragment::Lit("\n".to_owned()));
+                }
+                frags.push(Fragment::Lit(body_indent.to_owned()));
+                frags.push(Fragment::Src(self.value_range(stmt)));
+            }
+            frags
+        } else {
+            // the source body sits at the accessor suite's indent; the emitted
+            // `def`'s body sits at the method's. every line has to shift by the
+            // difference, or a statement whose body spans lines (an `if`) keeps
+            // its source column and lands at the wrong depth — invalid python
+            // when the shift is not a multiple of the block indent, and silently
+            // over-nested when it is
+            let source_indent = line_indent(self.source, first.range().start());
+            let spans = self.reindented_line_spans(func, source_indent, body_indent);
+            let mut frags = Vec::new();
+            for (idx, (prefix, span)) in spans.into_iter().enumerate() {
+                if idx > 0 {
+                    frags.push(Fragment::Lit("\n".to_owned()));
+                }
+                frags.push(Fragment::Lit(prefix));
+                frags.push(Fragment::Src(span));
+            }
+            frags
+        }
+    }
+
+    /// the accessor body as `(emitted indent, source span)` pairs, one per line
+    /// the body is re-indented at
+    ///
+    /// a line is only split off — and so re-indented — when its start is outside
+    /// every string literal in the body: the continuation lines of a multi-line
+    /// string are part of the value, and shifting them would change it. each span
+    /// stays a source range, so the sibling lowerings written inside the body
+    /// still materialize within it
+    fn reindented_line_spans(
+        &self,
+        func: &StmtFunctionDef,
+        source_indent: &str,
+        body_indent: &str,
+    ) -> Vec<(String, TextRange)> {
+        let mut strings = StringSpanFinder { spans: Vec::new() };
+        for stmt in &func.body {
+            strings.visit_stmt(stmt);
+        }
+        let inside_string =
+            |offset: TextSize| strings.spans.iter().any(|span| span.contains(offset));
+
+        let mut spans = Vec::new();
+        for stmt in &func.body {
+            let mut cursor = stmt.range().start();
+            let mut prefix = body_indent.to_owned();
+            let end = stmt.range().end();
+            // walk the statement's remaining lines, cutting at each newline whose
+            // following line begins outside a string
+            let mut offset = cursor;
+            while let Some(relative) = self.source[usize::from(offset)..usize::from(end)].find('\n')
+            {
+                let newline = offset + TextSize::try_from(relative).expect("offset fits u32");
+                let next_line = newline + TextSize::from(1u32);
+                offset = next_line;
+                if next_line >= end || inside_string(next_line) {
+                    continue;
+                }
+                spans.push((std::mem::take(&mut prefix), TextRange::new(cursor, newline)));
+                let line = &self.source[usize::from(next_line)..];
+                let indent = leading_whitespace(line);
+                // a blank line carries no indentation of its own, matching
+                // `indent_block`'s rule — re-indenting one would leave trailing
+                // whitespace behind
+                prefix = if line[indent.len()..].starts_with(['\n', '\r']) {
+                    String::new()
+                } else {
+                    reindent(indent, source_indent, body_indent)
+                };
+                cursor = next_line + TextSize::try_from(indent.len()).expect("indent fits u32");
+            }
+            spans.push((prefix, TextRange::new(cursor, end)));
+        }
+        spans
+    }
+}
+
 pub(crate) struct PropertiesPass<'src> {
     source: &'src str,
     written: WrittenNames<'src>,
-    value_ranges: ValueRanges,
+    bodies: AccessorBodies<'src>,
     min_version: ruff_python_ast::PythonVersion,
     /// a stub is never run, so an abstract property in one has no use for the runtime
     /// helper that reads through to an implementation later in the mro
@@ -142,26 +329,17 @@ impl<'src> PropertiesPass<'src> {
     pub(crate) fn new(
         source: &'src str,
         written: WrittenNames<'src>,
-        value_ranges: ValueRanges,
+        bodies: AccessorBodies<'src>,
         min_version: ruff_python_ast::PythonVersion,
         is_stub: bool,
     ) -> Self {
         Self {
             source,
             written,
-            value_ranges,
+            bodies,
             min_version,
             is_stub,
         }
-    }
-
-    /// `stmt`'s source range, widened to take in the grouping parentheses around
-    /// it when it is a parenthesized expression.
-    fn value_range(&self, stmt: &Stmt) -> TextRange {
-        self.value_ranges
-            .get(&stmt.range())
-            .copied()
-            .unwrap_or_else(|| stmt.range())
     }
 }
 
@@ -280,11 +458,7 @@ fn indent_block(rendered: &str, indent: &str) -> String {
 /// Renders an accessor body at `indent`. An empty body (only reachable when the
 /// accessor itself failed to parse) becomes `...` so the emitted `def` is still
 /// syntactically complete.
-///
-/// Shared with the extension lowering, which owns accessor-block members declared
-/// inside an `extension` body and has the same reason to render rather than pass
-/// the source through: a `get() = expr` accessor's `return` exists only in the AST.
-pub(crate) fn render_body(body: &[Stmt], indent: &str) -> String {
+fn render_body(body: &[Stmt], indent: &str) -> String {
     if body.is_empty() {
         return format!("{indent}...");
     }
@@ -340,165 +514,6 @@ impl PropertiesPass<'_> {
             return InitPlacement::ClassLevel;
         }
         InitPlacement::Existing(first.range().start())
-    }
-
-    /// The fragments for one accessor's body.
-    ///
-    /// The body is emitted as a **source passthrough**, so any lowering a sibling
-    /// pass emitted inside it survives — `super.a` becomes `super().a`, a `??`
-    /// expands, and so on. That means this pass's own `field` rewrite cannot ride
-    /// on the AST (which a passthrough ignores), so it is emitted as a text edit
-    /// per occurrence, materialized inside the passthrough by the driver.
-    ///
-    /// A synthesized accessor (a pass-through getter or setter the author never
-    /// wrote) has no source to pass through, so it is rendered from the AST.
-    fn accessor_body(
-        &self,
-        func: &StmtFunctionDef,
-        body_indent: &str,
-        backing_name: &str,
-        ctx: &mut PassContext,
-    ) -> Vec<Fragment> {
-        let Some(first) = func.body.first() else {
-            return vec![Fragment::Lit(format!("{body_indent}..."))];
-        };
-        if first.range().is_empty() {
-            // synthesized: nothing in the source corresponds to it
-            return vec![Fragment::Lit(render_body(&func.body, body_indent))];
-        }
-
-        for stmt in &func.body {
-            let mut finder = FieldAccessFinder {
-                backing: backing_name,
-                edits: Vec::new(),
-            };
-            finder.visit_stmt(stmt);
-            ctx.text_edits.extend(
-                finder
-                    .edits
-                    .into_iter()
-                    .map(|range| (range, format!("self.{backing_name}"))),
-            );
-        }
-
-        // a single-expression accessor (`get() = <expr>`) sits on the accessor's own
-        // line; a block accessor's statements start on lines of their own, and
-        // passing those through keeps their relative indentation intact.
-        //
-        // the value is measured with its grouping parentheses, so a value written
-        // across several lines is still recognised as the accessor's own — the `(`
-        // is on the accessor's line even when the expression inside it is not. it
-        // is also passed through whole, parentheses included, which is what lets
-        // the continuation lines keep their source column: inside parentheses they
-        // are continuations rather than a block, so their depth means nothing
-        // a `get() = <expr>` accessor's `return` exists only in the AST, so the
-        // parser gives it the expression's own range; a `return` the author wrote
-        // starts at the keyword, several characters earlier. that is an exact fact
-        // about which shape this is, where the line position is only a proxy for it
-        // — and the proxy is wrong both for a value held off the accessor's line by a
-        // backslash, which came out as a body with no `return` at all, and for a
-        // suite written on the accessor's line, whose `get(): pass` came out as
-        // `return pass`
-        let synthesized_return = matches!(
-            first,
-            Stmt::Return(ret)
-                if ret.value.as_ref().is_some_and(|v| v.range() == first.range())
-        );
-        if synthesized_return {
-            return vec![
-                Fragment::Lit(format!("{body_indent}return ")),
-                Fragment::Src(self.value_range(first)),
-            ];
-        }
-        // a suite on the accessor's own line — `get(): pass`, `set(v): a = v; field = a`,
-        // and `set(v) = <expr>`, whose expression stands as the statement — can only
-        // hold simple statements, so each one becomes a body line of its own
-        if line_start(self.source, first.range().start())
-            == line_start(self.source, func.range().start())
-        {
-            let mut frags = Vec::new();
-            for (idx, stmt) in func.body.iter().enumerate() {
-                if idx > 0 {
-                    frags.push(Fragment::Lit("\n".to_owned()));
-                }
-                frags.push(Fragment::Lit(body_indent.to_owned()));
-                frags.push(Fragment::Src(self.value_range(stmt)));
-            }
-            frags
-        } else {
-            // the source body sits at the accessor suite's indent; the emitted
-            // `def`'s body sits at the method's. every line has to shift by the
-            // difference, or a statement whose body spans lines (an `if`) keeps
-            // its source column and lands at the wrong depth — invalid python
-            // when the shift is not a multiple of the block indent, and silently
-            // over-nested when it is
-            let source_indent = line_indent(self.source, first.range().start());
-            let spans = self.reindented_line_spans(func, source_indent, body_indent);
-            let mut frags = Vec::new();
-            for (idx, (prefix, span)) in spans.into_iter().enumerate() {
-                if idx > 0 {
-                    frags.push(Fragment::Lit("\n".to_owned()));
-                }
-                frags.push(Fragment::Lit(prefix));
-                frags.push(Fragment::Src(span));
-            }
-            frags
-        }
-    }
-
-    /// The accessor body as `(emitted indent, source span)` pairs, one per line
-    /// the body is re-indented at.
-    ///
-    /// A line is only split off — and so re-indented — when its start is outside
-    /// every string literal in the body: the continuation lines of a multi-line
-    /// string are part of the value, and shifting them would change it. Each span
-    /// stays a source range, so the sibling lowerings written inside the body
-    /// still materialize within it.
-    fn reindented_line_spans(
-        &self,
-        func: &StmtFunctionDef,
-        source_indent: &str,
-        body_indent: &str,
-    ) -> Vec<(String, TextRange)> {
-        let mut strings = StringSpanFinder { spans: Vec::new() };
-        for stmt in &func.body {
-            strings.visit_stmt(stmt);
-        }
-        let inside_string =
-            |offset: TextSize| strings.spans.iter().any(|span| span.contains(offset));
-
-        let mut spans = Vec::new();
-        for stmt in &func.body {
-            let mut cursor = stmt.range().start();
-            let mut prefix = body_indent.to_owned();
-            let end = stmt.range().end();
-            // walk the statement's remaining lines, cutting at each newline whose
-            // following line begins outside a string
-            let mut offset = cursor;
-            while let Some(relative) = self.source[usize::from(offset)..usize::from(end)].find('\n')
-            {
-                let newline = offset + TextSize::try_from(relative).expect("offset fits u32");
-                let next_line = newline + TextSize::from(1u32);
-                offset = next_line;
-                if next_line >= end || inside_string(next_line) {
-                    continue;
-                }
-                spans.push((std::mem::take(&mut prefix), TextRange::new(cursor, newline)));
-                let line = &self.source[usize::from(next_line)..];
-                let indent = leading_whitespace(line);
-                // a blank line carries no indentation of its own, matching
-                // `indent_block`'s rule — re-indenting one would leave trailing
-                // whitespace behind
-                prefix = if line[indent.len()..].starts_with(['\n', '\r']) {
-                    String::new()
-                } else {
-                    reindent(indent, source_indent, body_indent)
-                };
-                cursor = next_line + TextSize::try_from(indent.len()).expect("indent fits u32");
-            }
-            spans.push((prefix, TextRange::new(cursor, end)));
-        }
-        spans
     }
 
     fn process_class(&self, class: &StmtClassDef, types: &dyn TypeInfo, ctx: &mut PassContext) {
@@ -697,7 +712,10 @@ impl PropertiesPass<'_> {
                 frags.push(Fragment::Lit(format!(": {abstract_body}")));
             } else {
                 frags.push(Fragment::Lit(":\n".to_owned()));
-                frags.extend(self.accessor_body(getter, &body_indent, &backing_name, ctx));
+                frags.extend(
+                    self.bodies
+                        .fragments(getter, &body_indent, &backing_name, ctx),
+                );
             }
 
             // setter
@@ -717,7 +735,10 @@ impl PropertiesPass<'_> {
                     frags.push(Fragment::Lit(format!(") -> None: {abstract_body}")));
                 } else {
                     frags.push(Fragment::Lit(") -> None:\n".to_owned()));
-                    frags.extend(self.accessor_body(setter, &body_indent, &backing_name, ctx));
+                    frags.extend(
+                        self.bodies
+                            .fragments(setter, &body_indent, &backing_name, ctx),
+                    );
                 }
             }
 

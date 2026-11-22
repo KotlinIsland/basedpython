@@ -8,8 +8,9 @@
 //! so `typeof typeof X` lowers to `TypeOf[TypeOf[X]]`.
 //!
 //! A `typeof` nested under a *structural* type-form (`&` / `|` / `and` / `or`
-//! / `not` / `?` / a callable arrow) is skipped: the unified type-expression
-//! lowerer (`callable`) rewrites the whole expression — `typeof x & int` →
+//! / `not` / `?` / a callable arrow / a tuple type / a decorated type) is
+//! skipped: the unified type-expression lowerer (`callable`) rewrites the
+//! whole expression — `typeof x & int` →
 //! `Intersection[TypeOf[x], int]` — via a sub-statement text edit, and this
 //! pass firing there would mark the statement changed, re-render it from the
 //! mutated AST, and drop that edit (leaving the `&` raw in the output). the
@@ -24,6 +25,7 @@ use ruff_python_ast::visitor::{Visitor, walk_expr as walk_expr_ref};
 use ruff_python_ast::{Expr, ExprContext, ExprName, Operator, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 
+use super::annotation::is_tuple_type;
 use super::type_expr_walker::{Recurse, TypeExprVisitor, TypePos, walk_type_positions_skipping};
 use crate::type_info::TypeInfo;
 
@@ -84,6 +86,8 @@ fn is_structural_type_form(expr: &Expr) -> bool {
         Expr::BinOp(b) => matches!(b.op, Operator::BitAnd | Operator::BitOr),
         Expr::BoolOp(_) | Expr::CallableType(_) => true,
         Expr::UnaryOp(u) => matches!(u.op, UnaryOp::Not | UnaryOp::Optional),
+        Expr::Tuple(tuple) => is_tuple_type(tuple),
+        Expr::Subscript(s) => s.is_type_decoration,
         _ => false,
     }
 }

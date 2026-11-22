@@ -30,6 +30,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use ruff_python_ast::helpers::{MemberVisibility, property_backing_name};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, PySourceType, Stmt};
 use ruff_python_parser::parse_unchecked_source;
@@ -37,6 +38,7 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::ExtensionMemberKind;
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::properties::AccessorBodies;
 use super::repeated_underscore::{WrittenNames, positional_only_count};
 use super::source_util::{is_synthetic_decorator, line_start};
 use crate::type_info::TypeInfo;
@@ -189,14 +191,21 @@ fn parameter_fragments(
 pub(crate) struct ExtensionBlockPass<'a> {
     source: &'a str,
     written: WrittenNames<'a>,
+    bodies: AccessorBodies<'a>,
     is_stub: bool,
 }
 
 impl<'a> ExtensionBlockPass<'a> {
-    pub(crate) fn new(source: &'a str, written: WrittenNames<'a>, is_stub: bool) -> Self {
+    pub(crate) fn new(
+        source: &'a str,
+        written: WrittenNames<'a>,
+        bodies: AccessorBodies<'a>,
+        is_stub: bool,
+    ) -> Self {
         Self {
             source,
             written,
+            bodies,
             is_stub,
         }
     }
@@ -304,15 +313,12 @@ impl<'a> ExtensionBlockPass<'a> {
                 fragments.push(Fragment::Lit(format!(": ...  {marker}")));
                 continue;
             };
-            // an accessor block's body is synthesized (a `get() = expr` accessor's
-            // `return` is nowhere in the source), so it has to be rendered rather
-            // than passed through. same trade-off the properties pass already
-            // makes: a basedpython construct inside an accessor body is not lowered
+            // a `get() = expr` accessor's `return` is nowhere in the source
             if func.property_construct_range().is_some() {
-                fragments.push(Fragment::Lit(format!(
-                    ":  {marker}\n{}",
-                    super::properties::render_body(&func.body, "    ")
-                )));
+                fragments.push(Fragment::Lit(format!(":  {marker}\n")));
+                // a stored field is refused, so a `field` here names nothing
+                let backing = property_backing_name(func.name.as_str(), MemberVisibility::Public);
+                fragments.extend(self.bodies.fragments(func, "    ", &backing, ctx));
                 continue;
             }
             let body_line_start = line_start(source, first_stmt.range().start());
@@ -364,6 +370,15 @@ impl TypeAwarePass for ExtensionBlockPass<'_> {
             super::ast_driver::Lowering::JustFloat,
             super::ast_driver::Lowering::DynamicKeyword,
             super::ast_driver::Lowering::FloatConst,
+            super::ast_driver::Lowering::AnonNamedTuple,
+            super::ast_driver::Lowering::KwSubscript,
+            super::ast_driver::Lowering::LiteralString,
+            super::ast_driver::Lowering::ProtocolType,
+            super::ast_driver::Lowering::SymbolicTypeOp,
+            super::ast_driver::Lowering::TemplateType,
+            super::ast_driver::Lowering::TupleLiteralType,
+            super::ast_driver::Lowering::TypedDictLiteral,
+            super::ast_driver::Lowering::TypeIs,
             super::ast_driver::Lowering::Modifiers,
             super::ast_driver::Lowering::ContextParams,
             super::ast_driver::Lowering::GenericPolyfill,
@@ -1290,5 +1305,33 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("optional chain"), "got:\n{err}");
+    }
+
+    /// an accessor's body is written as a class property's is, with whatever lowers in it
+    #[test]
+    fn an_accessor_body_is_lowered_as_a_property_s_is() {
+        let body = "        get():\n            def check(x: object) -> (x is int):\n                \
+                    return True\n            return (list[(int, 1)], check(1) ?? 2)\n";
+        let accessor = |construct: &str| {
+            let out = transpile(
+                &format!("{construct}:\n    let made: object\n{body}"),
+                &Config::test_default(),
+            )
+            .unwrap();
+            let start = out.find("def check").expect("the body is missing");
+            out[start..]
+                .lines()
+                .map(str::trim)
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let of_extension = accessor("extension int");
+        assert_eq!(of_extension, accessor("class A"));
+        assert!(
+            of_extension.contains("-> (TypeIs[int]):")
+                && of_extension.contains("list[tuple[int, Literal[1]]]"),
+            "{of_extension}"
+        );
     }
 }

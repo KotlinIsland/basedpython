@@ -239,6 +239,7 @@ impl State<'_> {
             self.types,
             ann,
             &substitutions,
+            &[],
             self.config,
             RootKind::Annotation,
         )

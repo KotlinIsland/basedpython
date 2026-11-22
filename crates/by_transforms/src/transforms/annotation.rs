@@ -1,7 +1,5 @@
-use std::cell::{Cell, RefCell};
-
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprSubscript, ExprTuple, PythonVersion, Stmt};
+use ruff_python_ast::{Expr, ExprSubscript, ExprTuple, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::Config;
@@ -14,16 +12,6 @@ use crate::transforms::type_expr_walker::{
 };
 use crate::type_info::TypeInfo;
 
-/// Whether a parameter-shape tuple element is a `*: *Args` variadic — one whose annotation is
-/// itself an unpack, and so names the whole run of fields rather than typing each one.
-fn is_unpacked_variadic(element: &Expr) -> bool {
-    let Expr::Named(named) = element else {
-        return false;
-    };
-    matches!(named.target.as_ref(), Expr::Starred(starred) if !starred.value.is_starred_expr())
-        && named.value.is_starred_expr()
-}
-
 /// Rewrites tuple literal types in type positions.
 ///
 /// `a: (int, str)` → `a: tuple[int, str]`
@@ -33,22 +21,11 @@ fn is_unpacked_variadic(element: &Expr) -> bool {
 /// whose base is a known type, e.g. `list[(int, str)]`). Pure runtime
 /// subscripts on unresolved names are left alone.
 pub(crate) struct TupleLiteralType<'src> {
-    source: &'src str,
     written: WrittenNames<'src>,
     types: &'src dyn TypeInfo,
-    min_version: PythonVersion,
-    /// set when a lowering spelled an `Unpack`, so the pass can ask for the import
-    needs_unpack_import: Cell<bool>,
-    /// the shared type-expression lowerer, used for every element this
-    /// transform re-emits. our replacement covers the whole tuple, so the
-    /// dedicated passes' edits inside it are dropped — without this an element
-    /// would reach the output as surface syntax
-    leaves: RefCell<CallableSyntax<'src>>,
-    /// the type expressions already lowered to a fixed spelling — an operation
-    /// `symbolic_type_op` folded, a synthesized type's class. our replacement
-    /// covers one nested inside a tuple type, so it has to carry that spelling
-    /// rather than re-emit the source
-    type_substitutions: &'src [(TextRange, String)],
+    /// the shared type-expression lowerer, which writes every tuple type this
+    /// transform replaces, and everything inside it
+    lowerer: CallableSyntax<'src>,
     edits: Vec<Fix>,
     templates: Vec<(TextRange, Vec<Fragment>)>,
 }
@@ -60,296 +37,39 @@ impl<'src> TupleLiteralType<'src> {
         quotes: &'src WrittenQuotes,
         types: &'src dyn TypeInfo,
         config: &Config,
-        type_substitutions: &'src [(TextRange, String)],
+        type_substitutions: &[(TextRange, String)],
     ) -> Self {
-        let mut leaves = CallableSyntax::new(source, written, quotes, config).with_types(types);
+        let mut lowerer = CallableSyntax::new(source, written, quotes, config).with_types(types);
         for (range, rendered) in type_substitutions {
-            leaves.add_substitution(*range, rendered.clone());
+            lowerer.add_substitution(*range, rendered.clone());
         }
         Self {
-            source,
             written,
             types,
-            min_version: config.min_version,
-            needs_unpack_import: Cell::new(false),
-            leaves: RefCell::new(leaves),
-            type_substitutions,
+            lowerer,
             edits: Vec::new(),
             templates: Vec::new(),
         }
     }
 
-    /// How an unpacked element of a tuple type is spelled for the target. The
-    /// star form is PEP 646, python 3.11; below that it is a *syntax* error
-    /// rather than something the `__future__` import could defer, so a tuple
-    /// type has to say `Unpack[...]` instead.
-    ///
-    /// `operand` is the type the element unpacks, where the source names one.
-    /// python carries out a star by iterating its operand, which the
-    /// `typing_extensions.TypeAliasType` a type alias is below 3.12 cannot do,
-    /// so a starred alias says `Unpack[...]` until 3.12.
-    fn unpack(&self, inner: &str, operand: Option<&Expr>) -> String {
-        let iterable = self.min_version >= PythonVersion::PY312
-            || !operand.is_some_and(|operand| self.types.is_type_alias(operand));
-        if self.min_version >= PythonVersion::PY311 && iterable {
-            format!("*{inner}")
-        } else {
-            self.needs_unpack_import.set(true);
-            format!("{}[{inner}]", self.written.imported("typing", "Unpack"))
+    /// whether `expr` is a tuple type, or holds one the walk does not visit on its own: an arm
+    /// of a union, an argument of a generic that is one
+    fn holds_tuple_type(&self, expr: &Expr) -> bool {
+        if self.lowerer.substitution_for(expr.range()).is_some() {
+            return false;
         }
-    }
-
-    /// The element type an unpacked tuple element wraps, whichever way [`Self::unpack`]
-    /// spelled the unpack.
-    fn strip_unpack<'a>(&self, element: &'a str) -> Option<&'a str> {
-        element.strip_prefix('*').or_else(|| {
-            element
-                .strip_prefix(&self.written.imported("typing", "Unpack"))
-                .and_then(|rest| rest.strip_prefix('['))
-                .and_then(|rest| rest.strip_suffix(']'))
-        })
-    }
-
-    fn src(&self, range: ruff_text_size::TextRange) -> &str {
-        &self.source[usize::from(range.start())..usize::from(range.end())]
-    }
-
-    /// Python source for an element `transform_annotation` does not itself
-    /// rewrite, lowered through the shared type-expression lowerer.
-    ///
-    /// Taking the source verbatim here would leak basedpython surface syntax:
-    /// `float` has to become `JustFloat`, `dynamic` has to become `Any`, and an
-    /// intersection or a callable arrow has to be spelled the python way. The
-    /// dedicated passes cannot reach inside a tuple type, because the shared
-    /// walker does not descend into a parenthesized tuple, and our replacement
-    /// covers the whole expression anyway.
-    fn fallback_src(&self, expr: &Expr) -> String {
-        self.leaves.borrow_mut().lower_type_expr(expr)
-    }
-
-    /// Returns a rewritten annotation string if any transformation is needed,
-    /// or `None` if the expression requires no change.
-    fn transform_annotation(&self, expr: &Expr) -> Option<String> {
         match expr {
-            // basedpython anonymous named tuple types are owned by the
-            // dedicated anon-NT transform; this transform must not touch
-            // them (its naive `tuple[...]` rewrite would emit invalid output
-            // like `tuple[name: str, age: int]`).
-            Expr::Tuple(t) if t.is_anon_named_tuple => None,
-
-            // Parenthesized tuple: `(int, str)` → `tuple[int, str]`.
-            // Empty tuple `()` lowers to `tuple[()]` — the only python form
-            // for the empty-tuple type. leaving `()` raw is invalid as an
-            // annotation
-            Expr::Tuple(t) if t.parenthesized => {
-                if t.elts.is_empty() {
-                    return Some(format!("{}[()]", self.written.builtin("tuple")));
-                }
-                // `*: T` and a bare unpack `*A` share one AST shape, so which
-                // one a `Starred` element is comes from the enclosing tuple:
-                // only the parameter-shape parser produces `*: T`
-                let parameter_shape = t.has_parameter_shape();
-                let lowered: Vec<String> = t
-                    .elts
-                    .iter()
-                    .map(|e| self.lower_tuple_element(e, parameter_shape))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if lowered.is_empty() {
-                    return Some(format!("{}[()]", self.written.builtin("tuple")));
-                }
-                // pure variadic `(*: T)` → `tuple[T, ...]` directly
-                // rather than the wrapped `tuple[*tuple[T, ...]]` form.
-                // `(*: *Args)` is not that shape: its element is already the
-                // unpack, and stripping it would leave a bare `Args` — which
-                // says nothing at all when `Args` is a `TypeVarTuple`
-                if parameter_shape
-                    && lowered.len() == 1
-                    && !t.elts.first().is_some_and(is_unpacked_variadic)
-                    && let Some(rest) = self.strip_unpack(&lowered[0])
-                {
-                    return Some(rest.to_owned());
-                }
-                Some(format!(
-                    "{}[{}]",
-                    self.written.builtin("tuple"),
-                    lowered.join(", ")
-                ))
+            Expr::Tuple(tuple) => is_tuple_type(tuple),
+            Expr::BinOp(binary) => {
+                self.holds_tuple_type(&binary.left) || self.holds_tuple_type(&binary.right)
             }
-
-            // `(int, str) * n` — an operation `symbolic_type_op` folded is the type it
-            // folded to
-            Expr::BinOp(b)
-                if let Some((_, rendered)) = self
-                    .type_substitutions
-                    .iter()
-                    .find(|(range, _)| *range == b.range()) =>
-            {
-                Some(rendered.clone())
-            }
-
-            // `A | B` — propagate into both operands
-            Expr::BinOp(b) => {
-                let left = self.transform_annotation(&b.left);
-                let right = self.transform_annotation(&b.right);
-                if left.is_some() || right.is_some() {
-                    let l = left.unwrap_or_else(|| self.fallback_src(&b.left));
-                    let r = right.unwrap_or_else(|| self.fallback_src(&b.right));
-                    Some(format!("{l} {} {r}", b.op.as_str()))
-                } else {
-                    None
+            Expr::Subscript(subscript) => match subscript.slice.as_ref() {
+                Expr::Tuple(arguments) if !arguments.parenthesized => {
+                    arguments.elts.iter().any(|e| self.holds_tuple_type(e))
                 }
-            }
-
-            // `X[...]` — propagate into slice only
-            Expr::Subscript(s) => {
-                // basedpython: `Callable[(int, str), R]` uses a tuple as a
-                // parameter list, not a tuple type. Lower to `Callable[[int,
-                // str], R]` (list form) so the runtime / type-checker reads
-                // it as parameters
-                if let Some((params_tuple, returns_expr)) = callable_tuple_parameters(self.types, s)
-                {
-                    let params_str = params_tuple
-                        .elts
-                        .iter()
-                        .map(|e| self.lower_callable_param(e))
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let returns_str = self
-                        .transform_annotation(returns_expr)
-                        .unwrap_or_else(|| self.fallback_src(returns_expr));
-                    let value_str = self.src(s.value.range());
-                    return Some(format!("{value_str}[[{params_str}], {returns_str}]"));
-                }
-
-                // The slice of a subscript may be a non-parenthesized tuple
-                // (e.g. `dict[str, int]` parses the slice as an unparenthesized
-                // Tuple). Propagate into each element individually rather than
-                // wrapping the whole slice in `tuple[...]`.
-                let slice_rewrite = match s.slice.as_ref() {
-                    Expr::Tuple(t) if !t.parenthesized => {
-                        let rewrites: Vec<Option<String>> = t
-                            .elts
-                            .iter()
-                            .map(|e| self.transform_annotation(e))
-                            .collect();
-                        if rewrites.iter().any(std::option::Option::is_some) {
-                            let parts = rewrites
-                                .into_iter()
-                                .zip(t.elts.iter())
-                                .map(|(r, e)| r.unwrap_or_else(|| self.fallback_src(e)))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            Some(parts)
-                        } else {
-                            None
-                        }
-                    }
-                    // `X[()]`: see `empty_tuple_argument`
-                    Expr::Tuple(t) if t.parenthesized && t.elts.is_empty() => {
-                        self.empty_tuple_argument(&s.value)
-                    }
-                    slice => self.transform_annotation(slice),
-                };
-                if let Some(slice_str) = slice_rewrite {
-                    let value_str = self.src(s.value.range());
-                    Some(format!("{value_str}[{slice_str}]"))
-                } else {
-                    None
-                }
-            }
-
-            _ => None,
-        }
-    }
-
-    /// what the slice `()` of a subscript of `value` is written as. python reads it as no
-    /// arguments at all, which is what it means for `tuple[()]` and for a parameter that takes
-    /// a run of them, and anywhere else it is one argument, the empty tuple
-    fn empty_tuple_argument(&self, value: &Expr) -> Option<String> {
-        self.types
-            .empty_slice_is_the_empty_tuple(value)
-            .then(|| format!("{}[()]", self.written.builtin("tuple")))
-    }
-
-    /// Lowers one element of a parameter-shape tuple to a Python type
-    /// expression suitable for the parameter list of `Callable[[...], R]`:
-    ///
-    /// - bare `int`        → `int`
-    /// - `name: T`         → `T` (Callable param list is positional-only)
-    /// - `*: T` / `*name: T`   → dropped (Callable list has no variadic)
-    /// - `**: T` / `**name: T` → dropped
-    fn lower_callable_param(&self, elt: &Expr) -> String {
-        callable_parameter_type(elt)
-            .map(|ty| {
-                self.transform_annotation(ty)
-                    .unwrap_or_else(|| self.fallback_src(ty))
-            })
-            .unwrap_or_default()
-    }
-
-    /// Lowers one element of a parameter-shape tuple to a Python type
-    /// expression suitable for `tuple[...]`:
-    ///
-    /// - bare `int`        → `int`
-    /// - `name: T`         → `T` (names dropped in tuple type)
-    /// - `*: T` / `*name: T` → `*tuple[T, ...]`
-    /// - `**: T` / `**name: T` → dropped (kwargs catch-all has no tuple equivalent)
-    ///
-    /// `parameter_shape` says the enclosing tuple came from the parameter-shape
-    /// parser, which is the only thing that tells a `*: T` variadic apart from a
-    /// bare `*A` unpack — they parse to the same `Starred`. An unpack lowers to
-    /// itself, since python spells it the same way.
-    fn lower_tuple_element(&self, elt: &Expr, parameter_shape: bool) -> String {
-        match elt {
-            // `*name: T` or `**name: T` → Named wrapping a Starred target
-            Expr::Named(named) => {
-                if let Expr::Starred(starred) = named.target.as_ref() {
-                    if matches!(starred.value.as_ref(), Expr::Starred(_)) {
-                        return String::new();
-                    }
-                    // `*: *Args` — the annotation is itself an unpack, so it names the
-                    // whole run of fields rather than typing each one. python spells
-                    // that the same way, so it lowers to itself
-                    if let Expr::Starred(unpacked) = named.value.as_ref() {
-                        let inner_src = self
-                            .transform_annotation(&unpacked.value)
-                            .unwrap_or_else(|| self.fallback_src(&unpacked.value));
-                        return self.unpack(&inner_src, Some(&unpacked.value));
-                    }
-                    let value_src = self
-                        .transform_annotation(&named.value)
-                        .unwrap_or_else(|| self.fallback_src(&named.value));
-                    return self.unpack(
-                        &format!("{}[{value_src}, ...]", self.written.builtin("tuple")),
-                        None,
-                    );
-                }
-                self.transform_annotation(&named.value)
-                    .unwrap_or_else(|| self.fallback_src(&named.value))
-            }
-            // `*: T` (anonymous variadic) → `*tuple[T, ...]`
-            // `**: T` (kwargs catch-all)  → dropped
-            Expr::Starred(s) => {
-                if matches!(s.value.as_ref(), Expr::Starred(_)) {
-                    return String::new();
-                }
-                let value_src = self
-                    .transform_annotation(&s.value)
-                    .unwrap_or_else(|| self.fallback_src(&s.value));
-                if parameter_shape {
-                    self.unpack(
-                        &format!("{}[{value_src}, ...]", self.written.builtin("tuple")),
-                        None,
-                    )
-                } else {
-                    self.unpack(&value_src, Some(&s.value))
-                }
-            }
-            _ => self
-                .transform_annotation(elt)
-                .unwrap_or_else(|| self.fallback_src(elt)),
+                slice => self.holds_tuple_type(slice),
+            },
+            _ => false,
         }
     }
 }
@@ -363,6 +83,10 @@ impl TypeExprVisitor for TupleLiteralType<'_> {
             && self.types.class_first_typevar_is_paramspec(&s.value)
         {
             return Recurse::Stop;
+        }
+        // the `?` of an optional is written where it stands, around whatever its operand becomes
+        if matches!(expr, Expr::UnaryOp(u) if u.op == UnaryOp::Optional) {
+            return Recurse::Descend;
         }
         // an unpacked annotation, `*args: *(int, str)`, keeps its star: `unpack` lowers that
         // to python's spelling on its own. rewriting the whole expression here would write over
@@ -389,21 +113,18 @@ impl TypeExprVisitor for TupleLiteralType<'_> {
             if !matches!(s.slice.as_ref(), Expr::Tuple(t) if t.parenthesized && t.elts.is_empty()) {
                 return Recurse::Descend;
             }
-            if let Some(argument) = self.empty_tuple_argument(&s.value) {
+            if self.types.empty_slice_is_the_empty_tuple(&s.value) {
                 self.edits.push(Fix::safe_edit(Edit::range_replacement(
-                    argument,
+                    format!("{}[()]", self.written.builtin("tuple")),
                     s.slice.range(),
                 )));
             }
             return Recurse::Stop;
         }
-        // `transform_annotation` is a deep recursive rewriter that produces
-        // a single replacement string for the whole expression. emit the
-        // edit at the expression's range and tell the walker to stop —
-        // descending further would have it re-fire on the same subtree
-        if let Some(rewritten) = self.transform_annotation(expr) {
+        if self.holds_tuple_type(expr) {
+            let lowered = self.lowerer.lower_type_expr(expr);
             self.edits.push(Fix::safe_edit(Edit::range_replacement(
-                rewritten,
+                lowered,
                 expr.range(),
             )));
         }
@@ -411,7 +132,7 @@ impl TypeExprVisitor for TupleLiteralType<'_> {
     }
 
     fn enter_root(&mut self, kind: RootKind) {
-        self.leaves.borrow_mut().set_root(kind);
+        self.lowerer.set_root(kind);
     }
 }
 
@@ -443,8 +164,7 @@ impl TypeAwarePass for TupleLiteralTypePass<'_> {
         Some(super::ast_driver::Lowering::TupleLiteralType)
     }
 
-    /// each element of a tuple type it replaces is printed by the shared type-expression
-    /// lowerer, and an operation `symbolic_type_op` folded inside one is written as the fold
+    /// a tuple type it replaces is printed by the shared type-expression lowerer
     fn subsumes(&self) -> &'static [super::ast_driver::Lowering] {
         super::callable::TYPE_EXPRESSION
     }
@@ -468,24 +188,35 @@ impl TypeAwarePass for TupleLiteralTypePass<'_> {
                 ctx.text_edits.push((range, repl));
             }
         }
-        if inner.needs_unpack_import.get() {
-            ctx.required_imports
-                .push(self.written.import_from("typing", &["Unpack"]));
-        }
-        // whatever the element lowerer spelled needs its own imports, and a
+        // whatever the lowerer spelled needs its own imports, and a
         // callable arrow among the elements needs its hoisted `Protocol` class.
         // our replacement covers the whole tuple, so the `callable` pass's own
         // visit never reaches these and cannot ask for them
-        let mut leaves = inner.leaves.borrow_mut();
-        let defs = leaves.class_defs().to_owned();
+        let defs = inner.lowerer.class_defs().to_owned();
         if !defs.is_empty() {
             ctx.required_imports
                 .push(format!("{}\n", defs.trim_end_matches('\n')));
         }
-        let (imports, helpers) = leaves.take_requirements();
+        let (imports, helpers) = inner.lowerer.take_requirements();
         ctx.required_imports.extend(imports);
         ctx.runtime.extend(helpers);
     }
+}
+
+/// whether `tuple` is a tuple type, `(int, str)`, rather than an anonymous named tuple or the
+/// arguments of a subscript
+pub(crate) fn is_tuple_type(tuple: &ExprTuple) -> bool {
+    tuple.parenthesized && !tuple.is_anon_named_tuple
+}
+
+/// whether a parameter-shape tuple element is a `*: *Args` variadic — one whose annotation is
+/// itself an unpack, and so names the whole run of fields rather than typing each one
+pub(crate) fn is_unpacked_variadic(element: &Expr) -> bool {
+    let Expr::Named(named) = element else {
+        return false;
+    };
+    matches!(named.target.as_ref(), Expr::Starred(starred) if !starred.value.is_starred_expr())
+        && named.value.is_starred_expr()
 }
 
 /// `(int, name: str)`, a `Callable` parameter list written as a tuple, as python's list
@@ -510,7 +241,7 @@ fn callable_parameter_list(parameters: &ExprTuple) -> Vec<Fragment> {
 /// the parameters and return of `Callable[(int, str), R]`, where basedpython writes the
 /// parameter list as a tuple. which value is `Callable` is the checker's answer, however it is
 /// spelled
-fn callable_tuple_parameters<'a>(
+pub(crate) fn callable_tuple_parameters<'a>(
     types: &dyn TypeInfo,
     subscript: &'a ExprSubscript,
 ) -> Option<(&'a ExprTuple, &'a Expr)> {
@@ -559,6 +290,42 @@ mod tests {
     #[test]
     fn single_element_tuple() {
         check("a: (int,)\n", "a: tuple[int]\n");
+    }
+
+    #[test]
+    fn a_tuple_under_an_optional() {
+        check(
+            indoc! {"
+                from typing import Callable
+                a: (int, str)?
+                b: Callable[(int, 1), str]?
+                c: list[()]?
+                d: (int, Callable[(int, name: str), list[()]?]?)?
+                e: Callable[(int, name: (str, 1)), str]
+            "},
+            indoc! {"
+                from typing import Callable, Literal
+                a: tuple[int, str] | None
+                b: Callable[[int, Literal[1]], str] | None
+                c: list[tuple[()]] | None
+                d: tuple[int, Callable[[int, str], list[tuple[()]] | None] | None] | None
+                e: Callable[[int, tuple[str, Literal[1]]], str]
+            "},
+        );
+    }
+
+    /// a `**` catch-all has no tuple equivalent, and a run of one type alone is the tuple itself
+    #[test]
+    fn a_lone_variadic_element() {
+        check(
+            "a: (*args: int, **kwargs: str)\nb: (*: int)\nc: (*: list[(int, 1)])\n",
+            indoc! {"
+                from typing import Literal
+                a: tuple[int, ...]
+                b: tuple[int, ...]
+                c: tuple[list[tuple[int, Literal[1]]], ...]
+            "},
+        );
     }
 
     /// a bare `*A` splices `A` in — python spells that the same way from 3.11,

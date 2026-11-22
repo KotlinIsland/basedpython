@@ -242,6 +242,13 @@ every class it reads. the passes lowering each kind write those names, and every
 other pass that prints a type expression whole is handed them alongside the
 symbolic folds and the template literal types, as `type_substitutions`
 
+a type that is printed whole, inside an arrow, a tuple type or a synthesized class, is
+printed through that one lowerer (`callable.rs`), whatever pass prints it. it has an
+arm for every form that holds a type, so the types inside are lowered however deep
+they are, and only what holds none is copied from the source. the tests in
+`ast_driver.rs` put each lowering's type in each of those forms in each pass that
+declares it writes it
+
 order matters: passes that target the same offset rely on a fixed sequence
 (e.g. `type_is` before `identity_swap`, `coalesce` before `none_chain`). the
 ordered lists live in `run_against_source`. a complete list of transforms is at
@@ -297,9 +304,13 @@ after the passes run, the driver assembles the output in one pass:
     every edit it writes out, and one it leaves out has been lost — whatever the
     wider edit prints there stands in for that source, however it spells it —
     and is a transpile error, unless the wider edit accounts for it: it deletes
-    what it covers, it writes the same thing at the same span, one pass wrote
-    both, or its pass declares that it writes the lost edit's lowering itself
-    (`TypeAwarePass::subsumes`, a list of `Lowering`s). a changed node accounts
+    what it covers, it writes the same thing at the same span, or its pass
+    declares that it writes the lost edit's lowering itself
+    (`TypeAwarePass::subsumes`, a list of `Lowering`s). the wider edit is the
+    nearest one that writes text of its own for that source, rather than passing
+    it through, even if it was left out too: a pass may write some of a construct
+    elsewhere, as an anonymous named tuple's class is declared ahead of the
+    module. that one then has to be accounted for in turn. a changed node accounts
     for nothing, and a lowering no pass declares is refused wherever another
     edit covers it, so a new lowering that lands inside a construct some pass
     writes itself fails the transpile until that pass takes it on. an edit a

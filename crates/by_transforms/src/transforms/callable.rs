@@ -28,17 +28,23 @@ use ruff_python_ast::helpers::{
     is_classvar_marker_id, is_final_marker_id, is_let_marker_id, predicate_guard,
     type_modifier_marker, use_site_variance_marker,
 };
-use ruff_python_ast::{Expr, ExprCallableType, Operator, PythonVersion, Stmt, UnaryOp};
+use ruff_python_ast::{
+    Expr, ExprCallableType, ExprSubscript, ExprTuple, Operator, PythonVersion, Stmt, UnaryOp,
+};
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::RuntimeSpelling;
 
+use super::annotation::{callable_tuple_parameters, is_tuple_type, is_unpacked_variadic};
 use super::ast_driver::{Lowering, PassContext, TypeAwarePass};
 use super::intersection::{collect_intersect, collect_union, is_intersection_node};
 use super::just_float::rewrite_type_expr_with_imports;
 use super::kw_subscript;
 use super::quotes::WrittenQuotes;
 use super::repeated_underscore::{WrittenNames, lowered_callable_parameters};
-use super::type_expr_walker::RootKind;
+use super::type_expr_walker::{
+    Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type, narrowing_predicate,
+    walk_value,
+};
 use crate::config::{Config, FloatLiteralLowering};
 use crate::type_info::{TypeInfo, UnpackedKwargsLowering};
 
@@ -60,6 +66,8 @@ pub(crate) const TYPE_EXPRESSION: &[Lowering] = &[
     Lowering::ProtocolType,
     Lowering::TypedDictLiteral,
     Lowering::KwSubscript,
+    Lowering::TypeIs,
+    Lowering::TupleLiteralType,
 ];
 
 #[expect(
@@ -106,6 +114,7 @@ pub(crate) struct CallableSyntax<'src> {
     min_version: ruff_python_ast::PythonVersion,
     needs_annotated_import: bool,
     needs_type_is_import: bool,
+    needs_unpack_import: bool,
     needs_optional_runtime: bool,
     /// the other runtime helpers what was written calls
     helpers: Vec<crate::runtime::Helper>,
@@ -127,6 +136,10 @@ pub(crate) struct CallableSyntax<'src> {
     /// substitution reaches every depth of the recursion below rather than only
     /// a subtree whose range matches exactly
     substitutions: Vec<(TextRange, String)>,
+    /// the edits other passes made of what this lowerer writes itself in a type. they are applied
+    /// to a value it copies from the source, the metadata of an `Annotated` say, where it writes
+    /// no type
+    copied: Vec<(TextRange, String)>,
     /// set while a leaf holding a use-site variance keyword or a type modifier is written out,
     /// so each one is written as the type it marks. see [`Self::lower_leaf`]
     writing_markers: bool,
@@ -175,12 +188,14 @@ impl<'src> CallableSyntax<'src> {
             min_version: config.min_version,
             needs_annotated_import: false,
             needs_type_is_import: false,
+            needs_unpack_import: false,
             needs_optional_runtime: false,
             helpers: Vec::new(),
             protocol_shapes: HashMap::new(),
             protocol_class_defs: String::new(),
             extra_imports: Vec::new(),
             substitutions: Vec::new(),
+            copied: Vec::new(),
             writing_markers: false,
             telling_variance: false,
         }
@@ -275,6 +290,7 @@ impl<'src> CallableSyntax<'src> {
             (self.needs_annotated_import, "typing", "Annotated"),
             (self.needs_type_is_import, "typing", "TypeIs"),
             (self.needs_union_import, "typing", "Union"),
+            (self.needs_unpack_import, "typing", "Unpack"),
         ] {
             if needed {
                 lines.push(self.written.import_from(module, &[name]));
@@ -306,7 +322,9 @@ impl<'src> CallableSyntax<'src> {
         self.needs_class_subscript_runtime = false;
         self.needs_specialization_runtime = false;
         self.needs_annotated_import = false;
+        self.needs_type_is_import = false;
         self.needs_union_import = false;
+        self.needs_unpack_import = false;
         self.needs_optional_runtime = false;
         (lines, helpers)
     }
@@ -342,8 +360,9 @@ impl<'src> CallableSyntax<'src> {
         // copied from the source here would keep them, and a string annotation cannot start with
         // them. the markers are written out only here, in text this lowerer is writing anyway:
         // asked whether a type needs rewriting at all, a marker alone answers no, so a type
-        // with nothing else to lower keeps its source and its own collapsed keyword
-        if !self.writing_markers && contains_keyword_marker(expr) {
+        // with nothing else to lower keeps its source and its own collapsed keyword. so does one
+        // whose only lowering is a narrowing predicate's, which `type_is` writes where it stands
+        if !self.writing_markers && (contains_keyword_marker(expr) || contains_predicate(expr)) {
             self.writing_markers = true;
             let written = self.rewrite(expr);
             self.writing_markers = false;
@@ -356,11 +375,12 @@ impl<'src> CallableSyntax<'src> {
         // composers below would re-render the subtree from source and leak the
         // surface syntax the other transform owns. this catches any container
         // `rewrite` does not descend into
-        if self
-            .substitutions
-            .iter()
-            .any(|(range, _)| expr.range().contains_range(*range) && *range != expr.range())
-        {
+        let holds = |edits: &[(TextRange, String)]| {
+            edits
+                .iter()
+                .any(|(range, _)| expr.range().contains_range(*range) && *range != expr.range())
+        };
+        if holds(&self.substitutions) || is_value(expr) && holds(&self.copied) {
             return self.sweep_substitutions(expr.range());
         }
         if let Some(types) = self.types
@@ -378,9 +398,65 @@ impl<'src> CallableSyntax<'src> {
         self.src(expr.range()).to_owned()
     }
 
-    /// Render `range`'s source with every substitution inside it applied.
+    /// Render `range`'s source with every substitution inside it applied, and the edits of other
+    /// passes to what it copies.
     fn sweep_substitutions(&self, range: TextRange) -> String {
-        sweep_substitutions(self.source, range, &self.substitutions)
+        self.sweep(range, &[])
+    }
+
+    /// [`Self::sweep_substitutions`], with each of `lowered` written in place of its source
+    fn sweep(&self, range: TextRange, lowered: &[(TextRange, String)]) -> String {
+        let mut edits: Vec<(TextRange, String)> =
+            lowered.iter().chain(&self.substitutions).cloned().collect();
+        for (copied, text) in &self.copied {
+            // an insertion ahead of a substitution is made beside it
+            let replaced = lowered
+                .iter()
+                .any(|(range, _)| range.contains_range(*copied))
+                || self.substitutions.iter().any(|(range, _)| {
+                    range.contains_range(*copied)
+                        && !(copied.is_empty() && copied.start() == range.start())
+                });
+            if !replaced {
+                edits.push((*copied, text.clone()));
+            }
+        }
+        sweep_substitutions(self.source, range, &edits)
+    }
+
+    /// `expr`, a value written inside a type, with each type written inside it lowered
+    fn value(&mut self, expr: &Expr) -> String {
+        struct TypesInValue<'a, 'src> {
+            lowerer: &'a mut CallableSyntax<'src>,
+            lowered: Vec<(TextRange, String)>,
+        }
+        impl TypeExprVisitor for TypesInValue<'_, '_> {
+            fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
+                let lowered = self.lowerer.rewrite_or_leaf(expr);
+                self.lowered.push((expr.range(), lowered));
+                Recurse::Stop
+            }
+
+            fn enter_root(&mut self, kind: RootKind) {
+                self.lowerer.set_root(kind);
+            }
+        }
+        let (evaluated, telling_variance, writing_markers) = (
+            self.evaluated,
+            self.telling_variance,
+            std::mem::take(&mut self.writing_markers),
+        );
+        let types = self.types;
+        let mut inside = TypesInValue {
+            lowerer: self,
+            lowered: Vec::new(),
+        };
+        walk_value(expr, types, &mut inside);
+        let lowered = inside.lowered;
+        self.evaluated = evaluated;
+        self.telling_variance = telling_variance;
+        self.writing_markers = writing_markers;
+        self.sweep(expr.range(), &lowered)
     }
 
     /// the return type of `ct` as python spells it. a narrowing predicate,
@@ -638,6 +714,160 @@ impl<'src> CallableSyntax<'src> {
         parts.join(", ")
     }
 
+    /// How an unpacked element of a tuple type is spelled for the target. The
+    /// star form is PEP 646, python 3.11; below that it is a *syntax* error
+    /// rather than something the `__future__` import could defer, so a tuple
+    /// type has to say `Unpack[...]` instead.
+    ///
+    /// `operand` is the type the element unpacks, where the source names one.
+    /// python carries out a star by iterating its operand, which the
+    /// `typing_extensions.TypeAliasType` a type alias is below 3.12 cannot do,
+    /// so a starred alias says `Unpack[...]` until 3.12.
+    fn unpack(&mut self, inner: &str, operand: Option<&Expr>) -> String {
+        let iterable = self.min_version >= PythonVersion::PY312
+            || !operand.is_some_and(|operand| {
+                self.types.is_some_and(|types| types.is_type_alias(operand))
+            });
+        if self.min_version >= PythonVersion::PY311 && iterable {
+            format!("*{inner}")
+        } else {
+            self.needs_unpack_import = true;
+            format!("{}[{inner}]", self.written.imported("typing", "Unpack"))
+        }
+    }
+
+    /// The type a tuple type (`(int, str)`) is: `tuple[int, str]`, and
+    /// `tuple[()]`, the only python form for the empty tuple type, for `()`.
+    ///
+    /// an element may also be written as a parameter is. `*: T` and a bare
+    /// unpack `*A` share one AST shape, so which one a `Starred` element is
+    /// comes from the tuple: only the parameter-shape parser produces `*: T`
+    fn tuple_type(&mut self, tuple: &ExprTuple) -> String {
+        let name = self.written.builtin("tuple");
+        let parameter_shape = tuple.has_parameter_shape();
+        let mut elements: Vec<String> = Vec::new();
+        // where each run of one type stands among them
+        let mut runs: Vec<usize> = Vec::new();
+        for element in &tuple.elts {
+            let any_number_of = match element {
+                // a `**` catch-all has no tuple equivalent, and is dropped
+                Expr::Named(named) if is_doubly_starred(&named.target) => continue,
+                Expr::Starred(starred) if starred.value.is_starred_expr() => continue,
+                // `*: *Args` and a bare `*Args` name the whole run of elements
+                Expr::Named(named)
+                    if is_unpacked_variadic(element)
+                        && let Expr::Starred(unpacked) = named.value.as_ref() =>
+                {
+                    let inner = self.rewrite_or_leaf(&unpacked.value);
+                    elements.push(self.unpack(&inner, Some(&unpacked.value)));
+                    continue;
+                }
+                Expr::Starred(starred) if !parameter_shape => {
+                    let inner = self.rewrite_or_leaf(&starred.value);
+                    elements.push(self.unpack(&inner, Some(&starred.value)));
+                    continue;
+                }
+                // `*: T` and `*name: T`
+                Expr::Named(named) if named.target.is_starred_expr() => &named.value,
+                Expr::Starred(starred) => &starred.value,
+                // the name of a `name: T` field is dropped
+                Expr::Named(named) => {
+                    elements.push(self.rewrite_or_leaf(&named.value));
+                    continue;
+                }
+                element => {
+                    elements.push(self.rewrite_or_leaf(element));
+                    continue;
+                }
+            };
+            let run = format!("{name}[{}, ...]", self.rewrite_or_leaf(any_number_of));
+            runs.push(elements.len());
+            elements.push(run);
+        }
+        match (elements.as_slice(), runs.as_slice()) {
+            ([], _) => format!("{name}[()]"),
+            // a tuple of one run alone is that run
+            ([run], [_]) => run.clone(),
+            _ => {
+                for run in runs {
+                    elements[run] = self.unpack(&elements[run], None);
+                }
+                format!("{name}[{}]", elements.join(", "))
+            }
+        }
+    }
+
+    /// The arguments of a subscript as written, each lowered where it needs to be, or `None`
+    /// where none does.
+    fn type_arguments(&mut self, subscript: &ExprSubscript) -> Option<String> {
+        let arguments = match subscript.slice.as_ref() {
+            Expr::Tuple(arguments) if !arguments.parenthesized => arguments.elts.as_slice(),
+            // `X[()]` is no arguments at all to python, which is what it means for `tuple[()]`
+            // and for a parameter that takes a run of them, and anywhere else it is one
+            // argument, the empty tuple
+            Expr::Tuple(empty) if empty.elts.is_empty() => {
+                return self
+                    .types
+                    .is_some_and(|types| types.empty_slice_is_the_empty_tuple(&subscript.value))
+                    .then(|| self.tuple_type(empty));
+            }
+            argument => std::slice::from_ref(argument),
+        };
+        let lowered: Vec<Option<String>> = arguments
+            .iter()
+            .enumerate()
+            .map(|(index, argument)| self.type_argument(subscript, index, argument))
+            .collect();
+        if lowered.iter().all(Option::is_none) {
+            return None;
+        }
+        let written: Vec<String> = lowered
+            .into_iter()
+            .zip(arguments)
+            .enumerate()
+            .map(|(index, (lowered, argument))| match lowered {
+                Some(text) => text,
+                None if is_metadata(subscript, index) => self.src(argument.range()).to_owned(),
+                None => self.lower_leaf(argument),
+            })
+            .collect();
+        Some(written.join(", "))
+    }
+
+    /// the argument at `index` of `subscript`, where it needs to be lowered
+    fn type_argument(
+        &mut self,
+        subscript: &ExprSubscript,
+        index: usize,
+        argument: &Expr,
+    ) -> Option<String> {
+        // `Annotated[T, meta…]` — only the first argument is a type. the rest is arbitrary
+        // metadata and stays as it is (lowering a string there would wrap it in `Literal[…]`),
+        // apart from what the value lowerings handed in as substitutions wrote
+        if is_metadata(subscript, index) {
+            let metadata = self.sweep_substitutions(argument.range());
+            return (metadata != self.src(argument.range())).then_some(metadata);
+        }
+        // `A[(int, str)]` where `class A[P: Parameters]` is given the parameter list
+        // `[int, str]`, rather than a tuple type
+        if index == 0
+            && let Expr::Tuple(parameters) = argument
+            && parameters.parenthesized
+            && !parameters.has_parameter_shape()
+            && self
+                .types
+                .is_some_and(|types| types.class_first_typevar_is_paramspec(&subscript.value))
+        {
+            let parameters: Vec<String> = parameters
+                .elts
+                .iter()
+                .map(|parameter| self.rewrite_or_leaf(parameter))
+                .collect();
+            return Some(format!("[{}]", parameters.join(", ")));
+        }
+        self.rewrite(argument)
+    }
+
     #[expect(
         clippy::needless_pass_by_value,
         reason = "shape ownership stays at call site for clarity"
@@ -789,6 +1019,20 @@ impl<'src> CallableSyntax<'src> {
                 Some(self.spell_union(&rendered))
             }
 
+            // a narrowing predicate written as a type. see `lower_leaf`
+            _ if let Some((_, target)) = narrowing_predicate(expr) => {
+                let rewritten = self.rewrite(target);
+                if rewritten.is_none() && !self.writing_markers {
+                    return None;
+                }
+                self.needs_type_is_import = true;
+                let target = rewritten.unwrap_or_else(|| self.lower_leaf(target));
+                Some(format!(
+                    "{}[{target}]",
+                    self.written.imported("typing", "TypeIs")
+                ))
+            }
+
             // `not T` → `Not[T]`
             Expr::UnaryOp(u) if matches!(u.op, UnaryOp::Not) => {
                 self.needs_not_import = true;
@@ -810,16 +1054,6 @@ impl<'src> CallableSyntax<'src> {
                     }
                     depth += 1;
                     inner = u2.operand.as_ref();
-                }
-                // the `?` already rewritten by the optional lowering, in a spelling for the
-                // target's version, is written with that rewrite: its insertion ahead of the
-                // operand would otherwise land inside the operand's rendering, with no tail
-                if self.substitutions.iter().any(|(range, _)| {
-                    !range.is_empty()
-                        && range.start() >= inner.end()
-                        && expr.range().contains_range(*range)
-                }) {
-                    return Some(self.sweep_substitutions(expr.range()));
                 }
                 let inner_str = self.rewrite_or_leaf(inner);
                 if depth >= 2 {
@@ -854,12 +1088,12 @@ impl<'src> CallableSyntax<'src> {
             // type
             Expr::Subscript(s) if s.is_type_decoration => {
                 self.needs_annotated_import = true;
-                let mut metadata = vec![self.src(s.value.range()).to_owned()];
+                let mut metadata = vec![self.sweep_substitutions(s.value.range())];
                 let mut inner: &Expr = s.slice.as_ref();
                 while let Expr::Subscript(nested) = inner
                     && nested.is_type_decoration
                 {
-                    metadata.push(self.src(nested.value.range()).to_owned());
+                    metadata.push(self.sweep_substitutions(nested.value.range()));
                     inner = nested.slice.as_ref();
                 }
                 metadata.reverse();
@@ -874,7 +1108,7 @@ impl<'src> CallableSyntax<'src> {
             // `typeof X` → `TypeOf[X]` (parser tags such subscripts with `is_typeof`)
             Expr::Subscript(s) if s.is_typeof => {
                 self.needs_typeof_import = true;
-                let inner = self.rewrite_or_leaf(&s.slice);
+                let inner = self.value(&s.slice);
                 Some(format!(
                     "{}[{inner}]",
                     self.written.imported("ty_extensions", "TypeOf")
@@ -894,11 +1128,11 @@ impl<'src> CallableSyntax<'src> {
             }
 
             // see `lower_leaf`
-            Expr::Subscript(_)
-                if self.writing_markers
-                    && let Some(inner) = keyword_marker_inner(expr) =>
-            {
-                Some(self.rewrite_or_leaf(inner))
+            Expr::Subscript(_) if let Some(inner) = keyword_marker_inner(expr) => {
+                match self.rewrite(inner) {
+                    None if self.writing_markers => Some(self.lower_leaf(inner)),
+                    rewritten => rewritten,
+                }
             }
 
             Expr::Subscript(s)
@@ -924,38 +1158,29 @@ impl<'src> CallableSyntax<'src> {
                 Some(text)
             }
 
+            // `Callable[(int, name: str), R]` writes the parameter list as a tuple, which is
+            // python's list
+            Expr::Subscript(s)
+                if let Some((parameters, returns)) = self
+                    .types
+                    .and_then(|types| callable_tuple_parameters(types, s)) =>
+            {
+                let parameters: Vec<String> = parameters
+                    .elts
+                    .iter()
+                    .filter_map(callable_parameter_type)
+                    .map(|ty| self.rewrite_or_leaf(ty))
+                    .collect();
+                let returns = self.rewrite_or_leaf(returns);
+                let callable = self.sweep_substitutions(s.value.range());
+                Some(format!(
+                    "{callable}[[{}], {returns}]",
+                    parameters.join(", ")
+                ))
+            }
+
             Expr::Subscript(s) => {
-                // `Annotated[T, meta…]` — only the first slice element is a type
-                // position; the rest is arbitrary metadata and must stay verbatim
-                // (lowering a string there would wrongly wrap it in `Literal[…]`),
-                // apart from what the value lowerings handed in as substitutions wrote
-                let annotated = is_named(&s.value, "Annotated");
-                let slice_rewrite = match s.slice.as_ref() {
-                    Expr::Tuple(t) if !t.parenthesized => {
-                        let rewrites: Vec<Option<String>> =
-                            t.elts.iter().map(|e| self.rewrite(e)).collect();
-                        if rewrites.iter().any(std::option::Option::is_some) {
-                            let parts: Vec<String> = rewrites
-                                .into_iter()
-                                .zip(t.elts.iter())
-                                .enumerate()
-                                .map(|(i, (r, e))| {
-                                    if annotated && i > 0 {
-                                        self.sweep_substitutions(e.range())
-                                    } else if let Some(text) = r {
-                                        text
-                                    } else {
-                                        self.lower_leaf(e)
-                                    }
-                                })
-                                .collect();
-                            Some(parts.join(", "))
-                        } else {
-                            None
-                        }
-                    }
-                    slice => self.rewrite(slice),
-                };
+                let slice_rewrite = self.type_arguments(s);
                 // an evaluated subscript has to survive being run. an annotation stays a type
                 // expression for whoever reads it, and is quoted instead
                 if self.evaluated
@@ -966,7 +1191,7 @@ impl<'src> CallableSyntax<'src> {
                 {
                     self.needs_class_subscript_runtime = true;
                     let slice = slice_rewrite.unwrap_or_else(|| self.lower_leaf(&s.slice));
-                    let value = self.src(s.value.range());
+                    let value = self.sweep_substitutions(s.value.range());
                     return Some(format!("_by_subscript({value}, {slice})"));
                 }
                 // read as a type, this is the specialization, whatever the class would answer
@@ -980,13 +1205,15 @@ impl<'src> CallableSyntax<'src> {
                 {
                     self.needs_specialization_runtime = true;
                     let slice = slice_rewrite.unwrap_or_else(|| self.lower_leaf(&s.slice));
-                    let value = self.src(s.value.range());
+                    let value = self.sweep_substitutions(s.value.range());
                     return Some(format!(
                         "{}({value}, {slice})",
                         self.written.helper(crate::runtime::SPECIALIZATION)
                     ));
                 }
-                slice_rewrite.map(|s_text| format!("{}[{s_text}]", self.src(s.value.range())))
+                let slice = slice_rewrite?;
+                let value = self.sweep_substitutions(s.value.range());
+                Some(format!("{value}[{slice}]"))
             }
 
             // list literal inside a subscript slice (e.g. `Callable[[A, B], R]`'s
@@ -1009,34 +1236,51 @@ impl<'src> CallableSyntax<'src> {
                 }
             }
 
-            // parenthesized tuple type literal: `(int, str)` → `tuple[int, str]`.
-            // a tuple with any named field is an anonymous named tuple, owned
-            // by `anon_named_tuple` — don't touch it here
-            Expr::Tuple(t)
-                if t.parenthesized
-                    && !t.elts.is_empty()
-                    && !t.elts.iter().any(|e| matches!(e, Expr::Named(_))) =>
-            {
-                let rewrites: Vec<Option<String>> =
-                    t.elts.iter().map(|e| self.rewrite(e)).collect();
-                // a parenthesized tuple literal is owned by `annotation`, which
-                // does not lower its leaves (the walker deliberately doesn't
-                // descend into it), so keep leaves verbatim to stay consistent —
-                // otherwise our `tuple[…]` and annotation's would disagree and
-                // leave an orphan import behind the dropped edit
-                let parts: Vec<String> = rewrites
-                    .into_iter()
-                    .zip(t.elts.iter())
-                    .map(|(r, e)| r.unwrap_or_else(|| self.src(e.range()).to_owned()))
-                    .collect();
-                Some(format!(
-                    "{}[{}]",
-                    self.written.builtin("tuple"),
-                    parts.join(", ")
-                ))
+            // an anonymous named tuple is owned by `anon_named_tuple`, whose class is a
+            // substitution
+            Expr::Tuple(t) if is_tuple_type(t) => Some(self.tuple_type(t)),
+
+            // an unpacked argument of a generic, `Pack[int, *(str, bool)]`
+            Expr::Starred(starred) => {
+                let inner = self.rewrite(&starred.value)?;
+                Some(self.unpack(&inner, Some(&starred.value)))
             }
 
-            _ => None,
+            // a type that holds no other: a name, a literal, or a template, a named tuple, an
+            // inline protocol or a dict literal type, which a substitution stands for. what else
+            // is written here is a value. a form that does hold a type is given an arm, rather
+            // than left to be copied from the source
+            Expr::Name(_)
+            | Expr::Attribute(_)
+            | Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::EllipsisLiteral(_)
+            | Expr::UnaryOp(_)
+            | Expr::FString(_)
+            | Expr::TString(_)
+            | Expr::Tuple(_)
+            | Expr::ProtocolType(_)
+            | Expr::ProtocolMethod(_)
+            | Expr::Dict(_)
+            | Expr::Named(_)
+            | Expr::Lambda(_)
+            | Expr::If(_)
+            | Expr::Set(_)
+            | Expr::ListComp(_)
+            | Expr::SetComp(_)
+            | Expr::DictComp(_)
+            | Expr::Generator(_)
+            | Expr::Await(_)
+            | Expr::Yield(_)
+            | Expr::YieldFrom(_)
+            | Expr::Compare(_)
+            | Expr::Call(_)
+            | Expr::Slice(_)
+            | Expr::IpyEscapeCommand(_)
+            | Expr::Statement(_) => None,
         }
     }
 }
@@ -1072,6 +1316,16 @@ fn declared_parameter_names(ct: &ExprCallableType) -> impl Iterator<Item = &str>
     })
 }
 
+/// whether `target` names a `**` catch-all
+fn is_doubly_starred(target: &Expr) -> bool {
+    matches!(target, Expr::Starred(starred) if starred.value.is_starred_expr())
+}
+
+/// whether the argument at `index` of `subscript` is metadata of an `Annotated`, which is a value
+fn is_metadata(subscript: &ExprSubscript, index: usize) -> bool {
+    index > 0 && is_named(&subscript.value, "Annotated")
+}
+
 /// whether `expr` is a `Name` / `Attribute` referring to the given identifier
 fn is_named(expr: &Expr, ident: &str) -> bool {
     match expr {
@@ -1099,6 +1353,9 @@ fn is_named(expr: &Expr, ident: &str) -> bool {
 /// fold (`T.a` → `int`), a typevar rename (`T` → `_T`). They are honoured on every
 /// rendering path, which is what lets one wide edit carry rewrites it subsumes.
 ///
+/// `copied` are the edits of passes whose lowering is written here, for the values in `expr` this
+/// copies.
+///
 /// `root` says where the text is written, which decides how a union in it is spelled
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn lower_type_expr_full(
@@ -1108,29 +1365,18 @@ pub(crate) fn lower_type_expr_full(
     types: &dyn TypeInfo,
     expr: &Expr,
     substitutions: &[(TextRange, String)],
+    copied: &[(TextRange, String)],
     config: &Config,
     root: RootKind,
 ) -> Option<String> {
     let mut inner = CallableSyntax::new(source, written, quotes, config).with_types(types);
     inner.set_root(root);
+    inner.copied = copied.to_vec();
     for (range, name) in substitutions {
         inner.add_substitution(*range, name.clone());
     }
-    if let Some(text) = inner.rewrite(expr) {
-        return Some(text);
-    }
-    if substitutions
-        .iter()
-        .any(|(range, _)| expr.range().contains_range(*range))
-    {
-        // nothing structural to lower, but a subsumed rewrite still has to reach the
-        // output, so render the expression through the substitution sweep
-        return Some(inner.lower_type_expr(expr));
-    }
-    // no structural type-form — fall back to the per-leaf composer
-    // (`float` → `JustFloat`, a literal → `Literal[…]`, `dynamic` → `Any`)
-    rewrite_type_expr_with_imports(source, written, types, expr, config.float_literals)
-        .map(|(text, _)| text)
+    let lowered = inner.lower_type_expr(expr);
+    (lowered != inner.src(expr.range())).then_some(lowered)
 }
 
 /// `range`'s source with every one of `substitutions` inside it applied
@@ -1170,9 +1416,33 @@ fn keyword_marker_inner(expr: &Expr) -> Option<&Expr> {
         .or_else(|| type_modifier_marker(expr).map(|(_, inner)| inner))
 }
 
+/// whether `expr`, written in a type, is a value whatever it holds
+fn is_value(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Attribute(_)
+            | Expr::Await(_)
+            | Expr::Call(_)
+            | Expr::DictComp(_)
+            | Expr::Generator(_)
+            | Expr::If(_)
+            | Expr::Lambda(_)
+            | Expr::ListComp(_)
+            | Expr::Set(_)
+            | Expr::SetComp(_)
+            | Expr::Yield(_)
+            | Expr::YieldFrom(_)
+    )
+}
+
 /// whether `expr` holds a use-site variance keyword or a type modifier anywhere
 fn contains_keyword_marker(expr: &Expr) -> bool {
     any_over_expr(expr, |node| keyword_marker_inner(node).is_some())
+}
+
+/// whether `expr`, a type, holds a narrowing predicate anywhere
+fn contains_predicate(expr: &Expr) -> bool {
+    any_over_expr(expr, |node| narrowing_predicate(node).is_some())
 }
 
 /// if `expr` is `Subscript(Name("__let__"|"__classvar__"|"__final__"), slice)`,
@@ -1191,19 +1461,15 @@ fn synthetic_let_slice(expr: &Expr) -> Option<&Expr> {
     None
 }
 
-impl crate::transforms::type_expr_walker::TypeExprVisitor for CallableSyntax<'_> {
-    fn visit(
-        &mut self,
-        expr: &Expr,
-        pos: crate::transforms::type_expr_walker::TypePos,
-    ) -> crate::transforms::type_expr_walker::Recurse {
+impl TypeExprVisitor for CallableSyntax<'_> {
+    fn visit(&mut self, expr: &Expr, pos: TypePos) -> Recurse {
         // the type a name stands for is a question for what reads it as a type argument or
         // through an alias. a base or a bound that is a name is the thing itself
-        if pos == crate::transforms::type_expr_walker::TypePos::Root
+        if pos == TypePos::Root
             && !self.telling_variance
             && matches!(expr, Expr::Name(_) | Expr::Attribute(_))
         {
-            return crate::transforms::type_expr_walker::Recurse::Stop;
+            return Recurse::Stop;
         }
         // ParamSpec-targeted subscripts (`A[(int, str)]` where `class
         // A[P: Parameters]`): the tuple slice is a parameter list lowered
@@ -1216,14 +1482,14 @@ impl crate::transforms::type_expr_walker::TypeExprVisitor for CallableSyntax<'_>
                 .as_ref()
                 .is_some_and(|t| t.class_first_typevar_is_paramspec(&s.value))
         {
-            return crate::transforms::type_expr_walker::Recurse::Stop;
+            return Recurse::Stop;
         }
         // `__let__[T]` / `__classvar__[T]` are modifier markers wrapping a
         // type expression. `modifiers` owns the outer wrapper; we only want
         // to rewrite the inner T. tell the walker to descend so it visits T
         // at the next level
         if synthetic_let_slice(expr).is_some() {
-            return crate::transforms::type_expr_walker::Recurse::Descend;
+            return Recurse::Descend;
         }
         // a bare top-level optional (`int?`, `int??`) is owned by
         // `optional_type`, which emits narrow edits (a zero-width `Optional[`
@@ -1234,7 +1500,11 @@ impl crate::transforms::type_expr_walker::TypeExprVisitor for CallableSyntax<'_>
         // callable arg/return is handled by `rewrite`'s recursion, where the
         // callable's wider edit cleanly subsumes the optional's narrow ones.)
         if matches!(expr, Expr::UnaryOp(u) if u.op == UnaryOp::Optional) {
-            return crate::transforms::type_expr_walker::Recurse::Descend;
+            return Recurse::Descend;
+        }
+        // an unpacked type keeps its star, `*args: *(int, str)`, which `unpack` lowers on its own
+        if matches!(expr, Expr::Starred(_)) {
+            return Recurse::Descend;
         }
         // a `typeof` the fold rewrites in the syntax tree is re-emitted from there, and
         // an edit of our own at the same node would be a second lowering of it that
@@ -1245,12 +1515,21 @@ impl crate::transforms::type_expr_walker::TypeExprVisitor for CallableSyntax<'_>
                 .owned_typeof
                 .is_some_and(|owned| !owned.contains(&s.range))
         {
-            return crate::transforms::type_expr_walker::Recurse::Stop;
+            return Recurse::Stop;
         }
         // a type another lowering replaces whole — a fold, a synthesized type's class — is
         // that lowering's own edit, which a wider edit of ours writes where it covers it
         if self.substitution_for(expr.range()).is_some() {
-            return crate::transforms::type_expr_walker::Recurse::Stop;
+            return Recurse::Stop;
+        }
+        // the empty slice `X[()]`, where it is an argument at all, is written by the tuple type
+        // lowering
+        if let Expr::Subscript(s) = expr
+            && !s.is_typeof
+            && !s.is_type_decoration
+            && matches!(s.slice.as_ref(), Expr::Tuple(t) if t.parenthesized && t.elts.is_empty())
+        {
+            return Recurse::Stop;
         }
         // a generic's type arguments are lowered one by one, each where it stands, so a
         // pass that writes one of them whole, a forward reference quoted where python reads
@@ -1260,7 +1539,7 @@ impl crate::transforms::type_expr_walker::TypeExprVisitor for CallableSyntax<'_>
             && !s.is_typeof
             && !s.is_type_decoration
         {
-            return crate::transforms::type_expr_walker::Recurse::Descend;
+            return Recurse::Descend;
         }
         // `rewrite` is the single type-expression lowerer — it owns every
         // structural type-form (callable arrows, `&` / `and`, `or`, `not`,
@@ -1272,7 +1551,7 @@ impl crate::transforms::type_expr_walker::TypeExprVisitor for CallableSyntax<'_>
                 expr.range(),
             )));
         }
-        crate::transforms::type_expr_walker::Recurse::Stop
+        Recurse::Stop
     }
 
     fn enter_root(&mut self, kind: RootKind) {
@@ -1365,6 +1644,8 @@ impl TypeAwarePass for CallableSyntaxPass<'_> {
             Lowering::ClassSubscript,
             Lowering::RuntimeVariance,
             Lowering::KwSubscript,
+            Lowering::TypeIs,
+            Lowering::TupleLiteralType,
         ]
     }
 

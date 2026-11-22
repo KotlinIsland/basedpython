@@ -42,10 +42,9 @@ class Person:
 >     wrote
 >
 > also not enforced: `field` referenced outside an accessor body is an ordinary
-> identifier rather than a parse error, and a basedpython-only construct written
-> *inside* an accessor body is not lowered — the accessor body is re-rendered
-> from the AST, so the pipeline's final syntax check reports it instead of
-> emitting bad python
+> identifier rather than a parse error. a basedpython-only construct written
+> *inside* an accessor body is lowered as it is anywhere else: the body is passed
+> through from the source, with the lowerings written inside it
 
 without accessors the declaration stays a plain attribute — no descriptor
 overhead

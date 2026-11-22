@@ -10,7 +10,7 @@ use ty_python_semantic::types::NameResolution;
 
 use crate::config::Config;
 use crate::transforms::ast_driver::Fragment;
-use crate::transforms::callable::{lower_type_expr_full, sweep_substitutions};
+use crate::transforms::callable::{TYPE_EXPRESSION, lower_type_expr_full, sweep_substitutions};
 use crate::transforms::quotes::WrittenQuotes;
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::type_expr_walker::RootKind;
@@ -70,17 +70,24 @@ pub(crate) struct GenericPolyfill<'src> {
     type_substitutions: Vec<(TextRange, String)>,
     /// the span of every type that lowers to a synthesized class, whose body reads each type
     /// parameter by the name this pass declares it under already — see
-    /// [`Namer::read_type_parameters`](super::synthesized_types::Namer::read_type_parameters)
-    synthesized: Vec<TextRange>,
+    /// [`Namer::read_type_parameters`](super::synthesized_types::Namer::read_type_parameters) —
+    /// and of every alias this pass replaces, whose value it writes under the names of the
+    /// generics around it too
+    written_whole: Vec<TextRange>,
     /// text edits earlier passes already emitted. one of these covering a type
     /// expression hides the source bytes our typevar rename would have patched
     /// — the arrow lowering's `(T) -> R` → `Callable[[T], R]` is the common case
     /// — so the covered expression is re-rendered through the rename instead,
     /// and the pending edit is superseded
     pending_edits: Vec<(TextRange, String)>,
+    /// the lowering each of `pending_edits` makes
+    pending_lowerings: Vec<Option<super::ast_driver::Lowering>>,
     /// ranges of `pending_edits` this pass re-rendered; the driver drops them so
     /// the stale un-renamed text cannot win the overlap race
     superseded: Vec<TextRange>,
+    /// the pending edits written again with the type parameters renamed, see
+    /// [`Self::reconcile_pending`]
+    reconciled: Vec<Reconciled>,
     /// template edits earlier passes already emitted, which a replacement of ours covering
     /// one writes out itself — see [`Self::carry_templates`]
     pending_templates: Vec<(TextRange, Vec<Fragment>)>,
@@ -98,6 +105,16 @@ pub(crate) struct GenericPolyfill<'src> {
     /// writes there — the `raises` runtime guard on a top-level `def` — below
     /// them. a statement between a decorator and its `def` is not python at all
     statement_prefixes: Vec<(TextSize, String)>,
+}
+
+/// a pending edit written again with the type parameters it names renamed
+struct Reconciled {
+    range: TextRange,
+    /// the text as the earlier pass wrote it
+    text: String,
+    /// the renames of every construct around the edit that renames a name in it, an inner one's
+    /// over an outer one's
+    renames: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -255,13 +272,15 @@ impl<'src> GenericPolyfill<'src> {
             enclosing_renames: Vec::new(),
             private_aliases: HashMap::new(),
             type_substitutions: ctx.type_substitutions.clone(),
-            synthesized: ctx
+            written_whole: ctx
                 .synthesized
                 .substitutions()
                 .map(|(range, _)| range)
                 .collect(),
             pending_edits: ctx.text_edits.clone(),
+            pending_lowerings: ctx.text_lowerings.clone(),
             superseded: Vec::new(),
+            reconciled: Vec::new(),
             pending_templates: ctx.template_edits.clone(),
             pending_template_lowerings: ctx.template_lowerings.clone(),
             carried_templates: Vec::new(),
@@ -276,7 +295,7 @@ impl<'src> GenericPolyfill<'src> {
     /// written with the rewrites inside it, so the written template stands for those
     ///
     /// a template whose lowering this pass writes itself where it re-renders a type, one of
-    /// [`SUBSUMED`], is left to that
+    /// [`SUBSUMED`] or of [`TYPE_EXPRESSION`], is left to that
     ///
     /// **this commits** as [`Self::subsume_within`] does: every template written here is
     /// withdrawn from the output. one quoting a span is not written, and the transpile is
@@ -286,6 +305,7 @@ impl<'src> GenericPolyfill<'src> {
         range: TextRange,
         mut substitutions: Vec<(TextRange, String)>,
     ) -> Vec<(TextRange, String)> {
+        let copied = self.copied_within(range);
         let mut templates: Vec<(usize, &(TextRange, Vec<Fragment>))> = self
             .pending_templates
             .iter()
@@ -297,7 +317,9 @@ impl<'src> GenericPolyfill<'src> {
                         .get(*index)
                         .copied()
                         .flatten()
-                        .is_some_and(|lowering| SUBSUMED.contains(&lowering))
+                        .is_some_and(|lowering| {
+                            SUBSUMED.contains(&lowering) || TYPE_EXPRESSION.contains(&lowering)
+                        })
             })
             .collect();
         // one inside another is written first, so the outer one carries it
@@ -310,7 +332,8 @@ impl<'src> GenericPolyfill<'src> {
                     false
                 }
                 Fragment::Src(span) => {
-                    written.push_str(&sweep_substitutions(self.source, *span, &substitutions));
+                    let edits = [substitutions.as_slice(), &copied].concat();
+                    written.push_str(&sweep_substitutions(self.source, *span, &edits));
                     false
                 }
                 // a type parameter list sits in no f-string
@@ -333,11 +356,10 @@ impl<'src> GenericPolyfill<'src> {
     /// take over every rewrite that already exists inside `range`, so that a
     /// replacement covering `range` can carry them: the symbolic folds
     /// (`Dim + 1` → `int`), the synthesized types' classes, and the text edits earlier passes
-    /// queued
-    /// (`kw_subscript`'s positional rebuild, `unpack`'s `Unpack[…]`). without
-    /// the second group a keyword subscript or a variadic inside a polyfilled
-    /// `type` alias value or a type-parameter bound reaches the output in its
-    /// `.by` spelling.
+    /// queued (`unpack`'s `Unpack[…]`). without the last group a variadic inside a polyfilled
+    /// `type` alias value or a type-parameter bound reaches the output in its `.by` spelling.
+    /// an edit of a lowering the shared type-expression lowerer writes is left to it, like the
+    /// templates of one — see [`Self::carry_templates`]
     ///
     /// **this commits**: every pending edit it returns is marked superseded, so
     /// the driver drops the original. the caller must therefore go on to emit a
@@ -353,8 +375,12 @@ impl<'src> GenericPolyfill<'src> {
         // a zero-width entry is an insertion — `unpack` spells `*Ts` as a
         // `Unpack[` replacement plus a `]` insertion — so it has to come along
         // too, or the subsumed rewrite arrives half-applied
-        for (pending, text) in &self.pending_edits {
+        for (index, (pending, text)) in self.pending_edits.iter().enumerate() {
             if !range.contains_range(*pending) {
+                continue;
+            }
+            self.superseded.push(*pending);
+            if self.written_by_the_lowerer(index) {
                 continue;
             }
             // a pending edit writing what a substitution already carries — a synthesized type
@@ -365,9 +391,35 @@ impl<'src> GenericPolyfill<'src> {
             {
                 within.push((*pending, text.clone()));
             }
-            self.superseded.push(*pending);
         }
         within
+    }
+
+    /// whether the pending edit at `index` is of a lowering the shared type-expression lowerer
+    /// writes itself, inside whatever it writes around it. a callable type is named by the class
+    /// the pass that wrote it declares
+    fn written_by_the_lowerer(&self, index: usize) -> bool {
+        self.pending_lowerings
+            .get(index)
+            .copied()
+            .flatten()
+            .is_some_and(|lowering| {
+                lowering != super::ast_driver::Lowering::Callable
+                    && TYPE_EXPRESSION.contains(&lowering)
+            })
+    }
+
+    /// the edits inside `range` that [`Self::subsume_within`] leaves to the shared type-expression
+    /// lowerer, which makes them only to a value it copies from the source
+    fn copied_within(&self, range: TextRange) -> Vec<(TextRange, String)> {
+        self.pending_edits
+            .iter()
+            .enumerate()
+            .filter(|(index, (pending, _))| {
+                range.contains_range(*pending) && self.written_by_the_lowerer(*index)
+            })
+            .map(|(_, edit)| edit.clone())
+            .collect()
     }
 
     /// reconcile this pass's typevar renames with the edits earlier passes
@@ -380,48 +432,54 @@ impl<'src> GenericPolyfill<'src> {
     /// the fix is to apply the rename to that pass's *replacement text* and drop
     /// the now-redundant narrow edit.
     ///
-    /// `from` is the index this construct's renames start at. splitting there is
-    /// what keeps an edit an *earlier* construct already reconciled from being
-    /// rewritten again under this construct's map, which would undo the renames
-    /// only the earlier map knew about
+    /// a type inside two generics may name the parameters of both
+    /// (`class C[Z]: def m[X](self): v: (X) -> Z`), and each is a construct with
+    /// renames of its own, visited outermost first. the replacement text is
+    /// written once, under the renames of all of them
+    ///
+    /// `from` is the index this construct's renames start at
     fn reconcile_pending(&mut self, renames: &HashMap<String, String>, from: usize) {
         if renames.is_empty() || from >= self.edits.len() {
             return;
         }
-        let mut rewritten: Vec<(TextRange, String)> = Vec::new();
-        let mut kept: Vec<Fix> = Vec::new();
+        let mut covered: Vec<TextRange> = Vec::new();
         for fix in self.edits.split_off(from) {
-            let covered: Vec<&(TextRange, String)> = fix
-                .edits()
-                .iter()
-                .filter_map(|edit| {
-                    // the *widest* covering edit is the one that wins the overlap
-                    // race, so it is the one that has to carry the rename —
-                    // patching a narrower edit nested inside it is dropped in turn
-                    self.pending_edits
-                        .iter()
-                        .filter(|(pending, _)| {
-                            pending.contains_range(edit.range())
-                                && !self.superseded.contains(pending)
-                        })
-                        .max_by_key(|(pending, _)| pending.len())
-                })
-                .collect();
-            if covered.is_empty() {
-                kept.push(fix);
-                continue;
-            }
-            for (range, text) in covered {
-                if !rewritten.iter().any(|(seen, _)| seen == range) {
-                    rewritten.push((*range, apply_renames_to_rendered(text, renames)));
+            let mut uncovered = true;
+            for edit in fix.edits() {
+                // the *widest* covering edit is the one that wins the overlap
+                // race, so it is the one that has to carry the rename —
+                // patching a narrower edit nested inside it is dropped in turn
+                let Some((range, text)) = self
+                    .pending_edits
+                    .iter()
+                    .filter(|(pending, _)| {
+                        pending.contains_range(edit.range())
+                            && (!self.superseded.contains(pending)
+                                || self.reconciled.iter().any(|seen| seen.range == *pending))
+                    })
+                    .max_by_key(|(pending, _)| pending.len())
+                else {
+                    continue;
+                };
+                uncovered = false;
+                if !covered.contains(range) {
+                    covered.push(*range);
+                    if let Some(seen) = self.reconciled.iter_mut().find(|seen| seen.range == *range)
+                    {
+                        seen.renames.extend(renames.clone());
+                    } else {
+                        self.superseded.push(*range);
+                        self.reconciled.push(Reconciled {
+                            range: *range,
+                            text: text.clone(),
+                            renames: renames.clone(),
+                        });
+                    }
                 }
             }
-        }
-        self.edits.extend(kept);
-        for (range, text) in rewritten {
-            self.superseded.push(range);
-            self.edits
-                .push(Fix::safe_edit(Edit::range_replacement(text, range)));
+            if uncovered {
+                self.edits.push(fix);
+            }
         }
     }
 
@@ -431,7 +489,7 @@ impl<'src> GenericPolyfill<'src> {
             expr,
             renames,
             Some(self.types),
-            &self.synthesized,
+            &self.written_whole,
             &mut self.edits,
         );
     }
@@ -441,10 +499,39 @@ impl<'src> GenericPolyfill<'src> {
         Rename {
             renames,
             types: Some(self.types),
-            written_whole: &self.synthesized,
+            written_whole: &self.written_whole,
             edits: &mut self.edits,
         }
         .visit_stmt(stmt);
+    }
+
+    /// the alias statements this pass replaces, see [`Self::replaces_alias`]
+    fn collect_replaced_aliases(&mut self, stmts: &[Stmt]) {
+        struct Collect<'a, 'b, 'src>(&'a GenericPolyfill<'src>, &'b mut Vec<TextRange>);
+        impl<'ast> Visitor<'ast> for Collect<'_, '_, '_> {
+            fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+                if let Stmt::TypeAlias(alias) = stmt
+                    && self.0.replaces_alias(alias)
+                {
+                    self.1.push(alias.range());
+                }
+                walk_stmt(self, stmt);
+            }
+        }
+        let mut replaced = Vec::new();
+        let mut collect = Collect(self, &mut replaced);
+        for stmt in stmts {
+            collect.visit_stmt(stmt);
+        }
+        self.written_whole.extend(replaced);
+    }
+
+    /// whether `alias` is written as a `TypeAliasType`, rather than kept as a `type` statement
+    fn replaces_alias(&self, alias: &StmtTypeAlias) -> bool {
+        match &alias.type_params {
+            Some(tp) => self.decided.declared(tp).is_some(),
+            None => !is_native(&self.config, &[]),
+        }
     }
 
     /// pre-scan for the module's `private type` aliases so a reference inside a
@@ -503,38 +590,6 @@ impl<'src> GenericPolyfill<'src> {
         })
     }
 
-    /// Lower one element of a parameter-shape tuple to a Python type
-    /// expression suitable for inclusion inside `tuple[...]`. Mirrors the
-    /// rules in `annotation.rs::lower_tuple_element`
-    fn lower_param_shape_elt(&mut self, elt: &Expr) -> String {
-        match elt {
-            Expr::Named(named) => {
-                if let Expr::Starred(starred) = named.target.as_ref() {
-                    if matches!(starred.value.as_ref(), Expr::Starred(_)) {
-                        return String::new();
-                    }
-                    return format!(
-                        "*{}[{}, ...]",
-                        self.written.builtin("tuple"),
-                        self.lowered_type(&named.value)
-                    );
-                }
-                self.lowered_type(&named.value)
-            }
-            Expr::Starred(s) => {
-                if matches!(s.value.as_ref(), Expr::Starred(_)) {
-                    return String::new();
-                }
-                format!(
-                    "*{}[{}, ...]",
-                    self.written.builtin("tuple"),
-                    self.lowered_type(&s.value)
-                )
-            }
-            _ => self.lowered_type(elt),
-        }
-    }
-
     fn line_start_of(&self, pos: TextSize) -> (TextSize, &str) {
         let start = super::source_util::line_start(self.source, pos);
         let indent = super::source_util::line_indent(self.source, pos);
@@ -562,6 +617,7 @@ impl<'src> GenericPolyfill<'src> {
             self.types,
             expr,
             &self.carry_templates(expr.range(), substitutions),
+            &self.copied_within(expr.range()),
             &self.config,
             RootKind::Evaluated,
         )
@@ -682,45 +738,7 @@ impl<'src> GenericPolyfill<'src> {
                                 extra_args.push(inner);
                             }
                         } else {
-                            // basedpython parameter-shape tuple bound — lower to
-                            // `tuple[...]` form before splicing into the
-                            // `bound=` keyword arg
-                            let bound_src = if let Expr::Tuple(t) = bound.as_ref()
-                                && t.parenthesized
-                                && t.has_parameter_shape()
-                                && !t.is_anon_named_tuple
-                                && !self.config.is_python
-                            {
-                                let inner = t
-                                    .elts
-                                    .iter()
-                                    .map(|e| self.lower_param_shape_elt(e))
-                                    .filter(|s| !s.is_empty())
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                if inner.is_empty() {
-                                    format!("{}[()]", self.written.builtin("tuple"))
-                                } else if t.elts.len() == 1
-                                    && let Some(rest) = inner.strip_prefix("*")
-                                {
-                                    rest.to_owned()
-                                } else {
-                                    format!("{}[{inner}]", self.written.builtin("tuple"))
-                                }
-                            } else {
-                                let substitutions = self.subsume_within(bound.range());
-                                lower_type_expr_full(
-                                    self.source,
-                                    self.written,
-                                    self.quotes,
-                                    self.types,
-                                    bound,
-                                    &self.carry_templates(bound.range(), substitutions),
-                                    &self.config,
-                                    RootKind::Evaluated,
-                                )
-                                .unwrap_or_else(|| self.src(bound.range()).to_owned())
-                            };
+                            let bound_src = self.lowered_type(bound);
                             extra_args.push(format!(
                                 "bound={}",
                                 through_classes(apply_renames_to_rendered(&bound_src, &visible))
@@ -872,27 +890,8 @@ impl<'src> GenericPolyfill<'src> {
                         && !t.is_anon_named_tuple
                     {
                         // .by: T: (int, str) is a tuple bound, but Python 3.12+
-                        // interprets (int, str) as positional constraints.
-                        // Lower each element with parameter-shape awareness:
-                        // `*: T` → `*tuple[T, ...]`, `name: T` → `T`,
-                        // `**: T` / `**name: T` → dropped
-                        let inner = t
-                            .elts
-                            .iter()
-                            .map(|e| self.lower_param_shape_elt(e))
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let replacement = if inner.is_empty() {
-                            format!("{}[()]", self.written.builtin("tuple"))
-                        } else if t.elts.len() == 1
-                            && let Some(rest) = inner.strip_prefix("*")
-                        {
-                            // pure variadic `(*: T)` → `tuple[T, ...]`
-                            rest.to_owned()
-                        } else {
-                            format!("{}[{inner}]", self.written.builtin("tuple"))
-                        };
+                        // interprets (int, str) as positional constraints
+                        let replacement = self.lowered_type(bound);
                         self.edits.push(Fix::safe_edit(Edit::range_replacement(
                             replacement,
                             bound.range(),
@@ -951,9 +950,11 @@ impl<'src> GenericPolyfill<'src> {
             // Emit rename edits for type params within base class expressions
             // as individual edits — this lets literal_types and auto_quote also
             // emit their own non-overlapping edits on the same expressions.
+            let mark = self.edits.len();
             for base_expr in &args.args {
                 self.rename_expr(base_expr, &rename_map);
             }
+            self.reconcile_pending(&rename_map, mark);
             if args.args.is_empty() && args.keywords.is_empty() {
                 // empty `()` → replace with `(Generic[_T])`; 2-char range, safe
                 self.edits.push(Fix::safe_edit(Edit::range_replacement(
@@ -1025,9 +1026,11 @@ impl<'src> GenericPolyfill<'src> {
             return;
         };
         if let Some(rename_map) = self.generic_class_renames.get(base.id.as_str()).cloned() {
+            let mark = self.edits.len();
             for stmt in &class.body {
                 self.rename_stmt(stmt, &rename_map);
             }
+            self.reconcile_pending(&rename_map, mark);
         }
     }
 
@@ -1117,17 +1120,17 @@ impl<'src> GenericPolyfill<'src> {
     fn process_type_alias(&mut self, alias: &StmtTypeAlias) {
         // `type Point = tuple[float, float]`
         //   → `Point = TypeAliasType("Point", tuple[float, float])`
-        let names = match &alias.type_params {
-            Some(tp) => match self.decided.declared(tp) {
-                Some((names, _)) => Some(names),
-                None => {
-                    self.lower_type_param_bounds(&tp.type_params);
-                    return;
-                }
-            },
-            None if is_native(&self.config, &[]) => return,
-            None => None,
-        };
+        if !self.replaces_alias(alias) {
+            if let Some(tp) = &alias.type_params {
+                self.lower_type_param_bounds(&tp.type_params);
+            }
+            return;
+        }
+        let names = alias
+            .type_params
+            .as_deref()
+            .and_then(|tp| self.decided.declared(tp))
+            .map(|(names, _)| names);
 
         // this replacement subsumes `modifiers`' `private ` deletion and the
         // rename of the definition site, so the private name has to be applied
@@ -1197,6 +1200,22 @@ impl<'src> GenericPolyfill<'src> {
             return;
         }
 
+        // the value reads the parameters of the generics around the alias too, where a name is
+        // one of theirs rather than one bound nearer it
+        let mut enclosing: HashMap<String, String> = HashMap::new();
+        for renames in &self.enclosing_renames {
+            enclosing.extend(renames.clone());
+        }
+        enclosing.retain(|name, _| !rename_map.contains_key(name));
+        let mut read: Vec<Fix> = Vec::new();
+        rename_in_expr(&alias.value, &enclosing, Some(self.types), &[], &mut read);
+        enclosing.retain(|name, _| {
+            read.iter()
+                .flat_map(Fix::edits)
+                .any(|edit| self.src(edit.range()) == name)
+        });
+        rename_map.extend(enclosing);
+
         // Everything that rewrites part of the value has to be spliced here: our
         // `alias.range()` edit subsumes the value, so an edit another pass emitted
         // on it alone is dropped. Symbolic folds (`T.a` → `int`, `Dim + 1` → `int`)
@@ -1231,6 +1250,7 @@ impl<'src> GenericPolyfill<'src> {
             self.types,
             &alias.value,
             &substitutions,
+            &self.copied_within(alias.value.range()),
             &self.config,
             RootKind::AliasValue,
         )
@@ -2177,6 +2197,8 @@ const SUBSUMED: &[super::ast_driver::Lowering] = &[
     super::ast_driver::Lowering::RuntimeVariance,
     super::ast_driver::Lowering::ClassSubscript,
     super::ast_driver::Lowering::KwSubscript,
+    super::ast_driver::Lowering::TypeIs,
+    super::ast_driver::Lowering::Typeof,
 ];
 
 impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
@@ -2187,7 +2209,8 @@ impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
     /// a header or alias it polyfills is re-printed with its type parameters renamed, and it
     /// re-renders what the lowerings inside wrote rather than their source — the symbolic
     /// folds, the `LiteralString` a `literal str` is written as, the private alias names, the
-    /// tuple, named tuple and match types, and the variance keywords as `TypeVar` arguments
+    /// tuple, named tuple and match types, the narrowing predicates and `typeof`s, and the
+    /// variance keywords as `TypeVar` arguments
     fn subsumes(&self) -> &'static [super::ast_driver::Lowering] {
         SUBSUMED
     }
@@ -2208,6 +2231,7 @@ impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
             PolyfilledTypeParams::decide(self.source, self.written, stmts, &self.config),
         );
         inner.collect_private_aliases(stmts);
+        inner.collect_replaced_aliases(stmts);
         for stmt in stmts {
             inner.visit_stmt(stmt);
         }
@@ -2237,6 +2261,12 @@ impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
         for (at, prefix) in std::mem::take(&mut inner.statement_prefixes) {
             ctx.statement_inserts
                 .push((at, vec![super::ast_driver::Fragment::Lit(prefix)]));
+        }
+        for reconciled in std::mem::take(&mut inner.reconciled) {
+            ctx.text_edits.push((
+                reconciled.range,
+                apply_renames_to_rendered(&reconciled.text, &reconciled.renames),
+            ));
         }
         for fix in inner.edits {
             for edit in fix.edits() {
@@ -2294,6 +2324,53 @@ mod tests {
         assert_eq!(
             transpile(input, &config).unwrap(),
             crate::python_passthrough::lazify_expected(expected)
+        );
+    }
+
+    /// a type another lowering writes whole, inside two generics, names the parameters of both
+    #[test]
+    fn a_type_naming_the_parameters_of_two_generics_renames_both() {
+        let config = Config {
+            min_version: PythonVersion::PY311,
+            ..Config::test_default()
+        };
+        for (annotation, written) in [
+            (
+                "v: ((X) -> Z) | None = None",
+                "v: Callable[[_X], _Z] | None = None",
+            ),
+            (
+                "v: list[(X) -> (Z) -> X] = []",
+                "v: list[Callable[[_X], Callable[[_Z], _X]]] = []",
+            ),
+            (
+                "type D[Q] = (map[Q], Z) -> X",
+                "TypeAliasType(\"D\", Callable[[_by_subscript(map, _Q), _Z], _X], type_params=(_Q,))",
+            ),
+        ] {
+            let out = transpile(
+                &format!("class C[Z]:\n    def m[X](self, a: X) -> X:\n        {annotation}\n        return a\n"),
+                &config,
+            )
+            .unwrap();
+            assert!(out.contains(written), "{out}");
+        }
+    }
+
+    /// the renames in a base reach the type another lowering writes there
+    #[test]
+    fn a_type_written_in_a_base_is_renamed() {
+        let out = transpile(
+            "class B[T]: ...\nclass C[Z](B[(Z) -> int]): ...\n",
+            &Config {
+                min_version: PythonVersion::PY311,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains("class C(B[Callable[[_Z], int]], Generic[_Z]): ..."),
+            "{out}"
         );
     }
 
@@ -3432,7 +3509,7 @@ mod tests {
                 _T_1 = TypeVar(\"_T_1\", bound=tuple[LiteralString, int])
                 def in_a_tuple(t: _T_1) -> _T_1:
                     return t
-                _T_2 = TypeVar(\"_T_2\", LiteralString,         int)
+                _T_2 = TypeVar(\"_T_2\", LiteralString, int)
                 def constrained(t: _T_2) -> _T_2:
                     return t
                 class C(Generic[_T]): ...

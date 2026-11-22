@@ -51,6 +51,7 @@ pub(crate) const CLASS_BODY: &[Lowering] = &[
     Lowering::SymbolicTypeOp,
     Lowering::LiteralString,
     Lowering::TemplateType,
+    Lowering::TypeIs,
     Lowering::Typeof,
     Lowering::AnonNamedTuple,
     Lowering::ProtocolType,
@@ -194,9 +195,9 @@ pub(crate) struct Namer<'src> {
     pub(crate) errors: Vec<String>,
     /// the `(module, name)` of each name a class body reads that the shared lowerer does not
     /// import itself: the `Literal` of a typed dict field's literal type, an `Intersection`
-    pub(crate) imports: BTreeSet<(&'static str, &'static str)>,
+    imports: BTreeSet<(&'static str, &'static str)>,
     /// set when a class body spells a nested optional `T??` with the runtime `Optional`
-    pub(crate) needs_optional_runtime: bool,
+    needs_optional_runtime: bool,
     typed_dict_base: typed_dict_literal::TypedDictBase,
     /// what an inline `protocol(...)` lowers onto
     protocol_base: super::protocol_base::ProtocolBase,
@@ -238,12 +239,6 @@ impl<'src> Namer<'src> {
 
     pub(crate) fn src(&self, range: TextRange) -> &'src str {
         &self.source[usize::from(range.start())..usize::from(range.end())]
-    }
-
-    /// what the type written at exactly `range` is printed as, when it is already lowered: a
-    /// class named before it, or a fold
-    pub(crate) fn substitution_for(&self, range: TextRange) -> Option<String> {
-        self.callable.substitution_for(range).map(str::to_owned)
     }
 
     /// `expr` printed as python, every type inside it named so far written as its class

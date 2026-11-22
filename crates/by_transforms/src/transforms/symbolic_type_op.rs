@@ -369,6 +369,11 @@ impl AstPass for SymbolicTypeOp {
             super::ast_driver::Lowering::JustFloat,
             super::ast_driver::Lowering::DynamicKeyword,
             super::ast_driver::Lowering::FloatConst,
+            super::ast_driver::Lowering::KwSubscript,
+            super::ast_driver::Lowering::LiteralString,
+            super::ast_driver::Lowering::TemplateType,
+            super::ast_driver::Lowering::TupleLiteralType,
+            super::ast_driver::Lowering::TypedDictLiteral,
             super::ast_driver::Lowering::Typeof,
         ]
     }
@@ -417,6 +422,37 @@ mod tests {
 
     /// before 3.12 a replacement field can't hold its f-string's own quote, so the strings of
     /// a fold written into one take the other quote
+    /// a fold is written as the type it is, whatever its operands are written as
+    #[test]
+    fn a_fold_writes_none_of_its_operands() {
+        for (operand, written) in [
+            ("KW[R=int]", "KW[int, int]"),
+            ("literal str", "LiteralString"),
+            ("f\"a{int}\"", "str"),
+            ("f\"a{1}\"", "Literal[\"a1\"]"),
+            ("(int, \"a\")", "tuple[int, Literal[\"a\"]]"),
+            ("{\"k\": int}", "dict[str, object]"),
+            ("1.5", "float"),
+        ] {
+            let out = transpile(
+                &format!(
+                    "class KW[T = int, R = str]: ...\na: ({operand},) * 2\nb: list[(str, {operand}) * 2]\n"
+                ),
+                &Config {
+                    min_version: PythonVersion::PY313,
+                    ..Config::test_default()
+                },
+            )
+            .unwrap();
+            for expected in [
+                format!("a: tuple[{written}, {written}]\n"),
+                format!("b: list[tuple[str, {written}, str, {written}]]\n"),
+            ] {
+                assert!(out.contains(&expected), "{operand}: {out}");
+            }
+        }
+    }
+
     #[test]
     fn a_fold_in_an_f_string_value_takes_the_other_quote() {
         assert_eq!(

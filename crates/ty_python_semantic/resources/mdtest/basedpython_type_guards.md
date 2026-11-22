@@ -117,6 +117,60 @@ def f() -> a is int:
     return True
 ```
 
+## what a predicate returns can be tested against one
+
+A predicate written as a type is a type, so a test against one tests the value for that type, and
+the predicate inside it tests nothing.
+
+```by
+def is_int(x: object) -> x is int:
+    return isinstance(x, int)
+
+reveal_type(is_int(1) is (x is int))  # revealed: True
+assert is_int(1) is (x is int)
+assert not (is_int(1) is not (x is int))
+assert is_int(1) is ((x is int) | None)
+```
+
+## a predicate in another type
+
+```by
+class Holder:
+    nested: (int, (x is int)) | None = None
+    named: (n: (x is int), m: int) | None = None
+    keyed: {"k": (x is int)} | None = None
+
+Predicates = list[(x is int)]
+assert Holder().nested is None
+```
+
+A predicate tests nothing however deep it is, and the type it names is a type too.
+
+```by
+type Named = (n: (int, (z is None)), m: int)
+type Keyed = {"k": list[(str, (z is (int, "a")))]}
+type Shaped = protocol(a: (int, (z is "a"))?)
+type Passed = ((int, (z is int)), list[(z is list[1])]) -> ((z is (int, str)) | None)
+
+Deep = list[(int, (int, (z is list["a"])))]
+
+def deepest(value: (n: (int, (z is bool)), m: int)?) -> None:
+    assert value is None
+
+deepest(None)
+```
+
+## a predicate is a test in the operand of a `typeof`
+
+```by
+def f(a: object):
+    tested: typeof (a is int) = True
+    reveal_type(tested)  # revealed: True
+    return tested
+
+assert f(1)
+```
+
 ## `asserts` narrows once the call returns
 
 ```by
