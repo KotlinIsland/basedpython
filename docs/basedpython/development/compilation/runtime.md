@@ -774,6 +774,38 @@ ORDERED = OrderedDict({Pair(1, 2): "a"})
 ORDERED[Pair(1, 2)]  # python: "a"; compiled: KeyError
 ```
 
+a type the body wrote with type arguments, or as a union, is left as the body made it as
+well. python has no way to write one, and none to find everything that holds one or is keyed
+on it, so a name rebound to another would stop agreeing with the rest. what holds one goes on
+agreeing with everything else the body gave it to, and it names the interpreted class:
+
+```python
+class Box[T]:
+    pass
+
+
+class Circle:
+    pass
+
+
+class Square:
+    pass
+
+
+IntBox = Box[int]
+Shape = Circle | Square
+KINDS = (IntBox, int)
+
+KINDS[0] is IntBox  # both: True
+IntBox is Box[int]  # python: True; compiled: False
+isinstance(IntBox(), Box)  # python: True; compiled: False
+isinstance(Circle(), Shape)  # python: True; compiled: False
+```
+
+a `type` statement evaluates what it names when it is first read, so one the body does not
+read itself names the compiled classes, and so does a type a compiled function evaluates.
+a class whose annotations hold one the body evaluated has no `__annotations__`
+
 ### what the body wrote over a definition's name
 
 installing a definition is only right while its name still holds what the definition
