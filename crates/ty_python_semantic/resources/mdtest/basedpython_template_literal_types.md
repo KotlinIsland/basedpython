@@ -59,6 +59,18 @@ def f(a: f"{str}", b: f"{Character}") -> None:
     reveal_type(b)  # revealed: Character
 ```
 
+## a hole may be any type
+
+```by
+def f(x: f"a{int?}") -> str:
+    return x
+
+def g(h: ((f"a{(n: int, m: str)}") -> str) -> str): ...
+
+assert f("a1") == "a1"
+assert f("aNone") == "aNone"
+```
+
 ## a hole spelled as a type alias is the type it stands for
 
 a hole is read for what it means rather than for how it was written, so an alias distributes the

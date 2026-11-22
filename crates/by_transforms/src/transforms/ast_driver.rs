@@ -3442,6 +3442,46 @@ mod subsumed_lowerings {
             "an_optional_target_tests_for_none_too",
         ),
         (
+            "TemplateTypePass",
+            Lowering::AnonNamedTuple,
+            "a_hole_is_written_as_no_type",
+        ),
+        (
+            "TemplateTypePass",
+            Lowering::KwSubscript,
+            "a_hole_is_written_as_no_type",
+        ),
+        (
+            "TemplateTypePass",
+            Lowering::Callable,
+            "a_hole_is_written_as_no_type",
+        ),
+        (
+            "TemplateTypePass",
+            Lowering::ClassSubscript,
+            "a_hole_is_written_as_no_type",
+        ),
+        (
+            "TemplateTypePass",
+            Lowering::VisibilityRename,
+            "a_hole_is_written_as_no_type",
+        ),
+        (
+            "TemplateTypePass",
+            Lowering::OptionalType,
+            "a_hole_is_written_as_no_type",
+        ),
+        (
+            "TemplateTypePass",
+            Lowering::ProtocolType,
+            "a_hole_is_written_as_no_type",
+        ),
+        (
+            "TemplateTypePass",
+            Lowering::Typeof,
+            "a_hole_is_written_as_no_type",
+        ),
+        (
             "TypedDictLiteralPass",
             Lowering::LiteralString,
             "by construction: a dict literal type's values are not read as type expressions, so \

@@ -24,6 +24,7 @@ use ruff_python_ast::{Expr, PythonVersion, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::AnonNamedTupleId;
 
+use super::annotation::callable_tuple_parameters;
 use super::anon_named_tuple;
 use super::ast_driver::Lowering;
 use super::callable::CallableSyntax;
@@ -32,7 +33,8 @@ use super::protocol_type;
 use super::quotes::WrittenQuotes;
 use super::repeated_underscore::WrittenNames;
 use super::type_expr_walker::{
-    Recurse, TypeExprVisitor, TypePos, walk_one_type_expr, walk_type_positions_skipping,
+    Recurse, TypeExprVisitor, TypePos, callable_parameter_type, walk_one_type_expr,
+    walk_type_positions_skipping,
 };
 use super::typed_dict_literal;
 use crate::config::Config;
@@ -491,6 +493,21 @@ impl<'ast> Visitor<'ast> for ValuePositions<'_, '_> {
         };
         if is_type {
             walk_one_type_expr(expr, self.namer);
+            return;
+        }
+        // the parameters of `Callable[(int, name: str), R]` are a list, whatever they are labelled
+        if let Expr::Subscript(subscript) = expr
+            && let Some((parameters, returns)) =
+                callable_tuple_parameters(self.namer.types, subscript)
+        {
+            for parameter in parameters.elts.iter().filter_map(callable_parameter_type) {
+                self.visit_expr(parameter);
+            }
+            self.visit_expr(returns);
+            return;
+        }
+        // a template literal type is written as none of the types in its holes
+        if expr.is_f_string_expr() && self.namer.callable.substitution_for(expr.range()).is_some() {
             return;
         }
         walk_expr(self, expr);

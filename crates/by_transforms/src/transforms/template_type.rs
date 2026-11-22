@@ -94,6 +94,21 @@ impl TypeAwarePass for TemplateTypePass<'_> {
         Some(super::ast_driver::Lowering::TemplateType)
     }
 
+    /// a template is written as the strings the checker reads it as, or as `str`, and as none
+    /// of the types in its holes
+    fn subsumes(&self) -> &'static [super::ast_driver::Lowering] {
+        &[
+            super::ast_driver::Lowering::AnonNamedTuple,
+            super::ast_driver::Lowering::Callable,
+            super::ast_driver::Lowering::ClassSubscript,
+            super::ast_driver::Lowering::KwSubscript,
+            super::ast_driver::Lowering::OptionalType,
+            super::ast_driver::Lowering::ProtocolType,
+            super::ast_driver::Lowering::Typeof,
+            super::ast_driver::Lowering::VisibilityRename,
+        ]
+    }
+
     fn run(&self, _stmts: &[Stmt], _types: &dyn TypeInfo, ctx: &mut PassContext) {
         if self.found.needs_literal_import {
             ctx.required_imports
@@ -189,6 +204,51 @@ mod tests {
             transpile(input, &at(min_version)).unwrap(),
             crate::python_passthrough::lazify_expected(expected)
         );
+    }
+
+    /// a template is written as none of the types in its holes, whatever lowers in them
+    #[test]
+    fn a_hole_is_written_as_no_type() {
+        for hole in [
+            "int?",
+            "KW[R=int]",
+            "(n: int, m: str)",
+            "protocol(a: int)",
+            "typeof 1.0",
+            "(x is int)",
+            "(int) -> str",
+            "(a: int) -> str",
+            "map[int]",
+            "Pv",
+            "list[(int) -> map[int]]",
+            "(n: f'b{int}', m: f'c{1 | 2}')",
+            "list[protocol(a: f'b{int}')]",
+        ] {
+            let template = format!("f\"a{{{hole}}}\"");
+            for (stmt, written) in [
+                (format!("y: {template}"), "y: str\n"),
+                (
+                    format!("y: (({template}) -> str) -> str"),
+                    "y: Callable[[Callable[[str], str]], str]\n",
+                ),
+                (format!("y = list[{template}]"), "y = list[str]\n"),
+                (format!("def f[T: {template}](t: T): ..."), "bound=str)\n"),
+            ] {
+                let out = transpile(
+                    &format!("class KW[T = int, R = str]: ...\nprivate class Pv: ...\n{stmt}\n"),
+                    &Config::test_default(),
+                )
+                .unwrap();
+                // an annotation holding a subscript python refuses is written as a string
+                let out = out.replace('"', "");
+                assert!(out.contains(written), "{stmt}: {out}");
+                // a type no one writes declares no class
+                assert!(
+                    !out.contains("NamedTuple") && !out.contains("Protocol"),
+                    "{stmt}: {out}"
+                );
+            }
+        }
     }
 
     /// before 3.12 a replacement field can't hold its f-string's own quote, so the strings

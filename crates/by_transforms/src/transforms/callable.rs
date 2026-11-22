@@ -1604,6 +1604,10 @@ impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for ValueCallableWalker<'_, '
         if matches!(expr, Expr::ProtocolType(_)) {
             return;
         }
+        // a template literal type is written as none of the types in its holes
+        if expr.is_f_string_expr() && self.inner.substitution_for(expr.range()).is_some() {
+            return;
+        }
         if matches!(expr, Expr::CallableType(_)) {
             if let Some(repl) = self.inner.rewrite(expr) {
                 self.inner
