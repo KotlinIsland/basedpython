@@ -685,6 +685,40 @@ how pytest-xdist's workers get it. `--coverage` measures the program with the ru
 `_start_coverage` and `_write_coverage`, and the report drops what ran out of the
 project's part of the run cache
 
+### django's test runner
+
+nothing of by's is in a run of `manage.py test` unless `BY_TEST_REPORTER` is set. then,
+once the program has imported `django.core.management.commands.test`, the module of the
+command, `_ByFinder` hands it to the run directory's `_by_django`, which replaces the
+`get_runner` the command reads its runner with. where that answers `DiscoverRunner`
+itself, the command is given a subclass of it, `_ReportingRunner`, and any other class
+is left alone:
+
+- `get_resultclass` answers a subclass of the result class django would use, so that of
+    `--debug-sql` and `--pdb` still does what it does, and reports each outcome as it is
+    added
+- what a failed `assertEqual` compared is kept as unittest writes it into the assertion's
+    message, while the run has `_common_shorten_repr` and `pprint` of `unittest.case` keep
+    what they write. nothing is written again: a value can change before the failure is
+    reported, and writing it can be seen by the test. it is the failure's when the frame
+    that wrote it is one of the failure's traceback
+- what a test writes is taken where the stream is written to: the `write` and `flush` of
+    `sys.stdout` and `sys.stderr` are replaced for the run, rather than the streams, which
+    a logging handler configured before the run holds. unittest's runner is given the
+    stream underneath, so what it writes stays its own. a write the stream would refuse,
+    closed, detached, or given text it cannot encode, is refused as it would be
+- the messages are written to a duplicate of the stream's descriptor, which a test that
+    closes or replaces the stream leaves open. a process forked of the run's reports
+    nothing
+- every entry of the report keeps what goes wrong in it from the run
+
+the messages are `_by_teamcity`'s, which `_by_pytest` writes its own with, and so are the
+ids of what they are about. whichever of the two reports takes `BY_TEST_REPORTER` out of
+the environment as its run begins, so a run a test starts is asked for nothing, and one
+that reports nothing leaves it, so a project's own runner that runs pytest is reported by
+pytest. `_by_pytest` puts it back as its run ends, and tells each of pytest-xdist's workers
+through its `workerinput`
+
 ### `--compiled`
 
 `by run --compiled` builds an extension of each `.by` module the program can import by a

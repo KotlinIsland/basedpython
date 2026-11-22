@@ -231,6 +231,7 @@ LAUNCHER = "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_run
 
 BY_CODE = [
     "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_coverage_plugin.py",
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_django.py",
     "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_project.py",
     "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_pytest.py",
     "/home/me/.cache/ty/basedpython-run/demo-1f2e…/runs/7a0c…/_by_repl.py",

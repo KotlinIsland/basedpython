@@ -71,13 +71,14 @@ impl EnvVars {
     /// Equivalent to the `--no-server` command-line argument.
     pub const BY_NO_PROJECT_SERVER: &'static str = "BY_NO_PROJECT_SERVER";
 
-    /// report the tests pytest runs under `by run` as service messages, `TeamCity`'s protocol
+    /// report the tests pytest, or django's `manage.py test`, runs under `by run` as service
+    /// messages, `TeamCity`'s protocol
     ///
     /// set this to `teamcity` for an IDE's test runner to read the run: a suite for each test
     /// file, named by the `.by` it was transpiled from, and one for each class in it, each test
-    /// with its pytest node id and where it is in the `.by`, and a failing `==` with what each
-    /// side was. a test pytest-xdist's workers run is reported by the pytest that started them.
-    /// any other value is refused
+    /// with its pytest node id and where it is in the `.by`, and a failing `==` or `assertEqual`
+    /// with what each side was. a test pytest-xdist's workers run is reported by the pytest that
+    /// started them. any other value is refused
     pub const BY_TEST_REPORTER: &'static str = "BY_TEST_REPORTER";
 
     /// the token `by repl --events` sends first on the connection it makes to an editor

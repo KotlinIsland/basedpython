@@ -780,13 +780,14 @@ impl Waived {
 /// program `by run` runs imports by name ahead of anything on `sys.path`. a module of the project
 /// of one of these names, a file or a package, is refused by `by build` and `by run` alike: the
 /// program could never import it, or a build would ship one of by's own under its name
-pub const OWN_MODULE_NAMES: [&str; 10] = [
+pub const OWN_MODULE_NAMES: [&str; 11] = [
     "_by_launch",
     "_by_runner",
     "_by_sourcemap",
     "_by_project",
     "_by_repl",
     "_by_pytest",
+    "_by_django",
     "_by_teamcity",
     "_by_coverage_plugin",
     "_by_boot",

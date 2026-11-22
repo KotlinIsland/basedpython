@@ -6577,6 +6577,65 @@ fn run_in_place_pytest_reports_teamcity_messages() {
     );
 }
 
+/// a run is reported by the pytest it was asked of, and a run a test starts is not asked to be: what
+/// that writes is the test's output. a pytest-xdist worker's test is no different, and a program that
+/// runs pytest twice is reported both times
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_reports_no_run_a_test_starts() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_starts.by"),
+        "import subprocess\nimport sys\n\n\n\
+         def test_starts():\n    let run = subprocess.run([sys.executable, \"-m\", \"pytest\", \"-p\", \"no:cacheprovider\", \"tests/test_calc.by::test_add\"], capture_output=True, text=True)\n    \
+         assert (run.returncode, \"teamcity\" in run.stdout) == (0, False)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("twice.by"),
+        "import sys\n\nimport pytest\n\nfor _ in range(2):\n    pytest.main(sys.argv[1:])\n",
+    )
+    .unwrap();
+    let env = [(EnvVars::BY_TEST_REPORTER, "teamcity")];
+    let mut alone = vec!["-p", "no:cacheprovider", "tests/test_starts.by"];
+    let mut runs = vec![alone.clone()];
+    if imports(&python, "xdist") {
+        alone.extend(["-n", "1"]);
+        runs.push(alone);
+    } else {
+        eprintln!("skipping the worker: {python} cannot import xdist");
+    }
+    for args in runs {
+        let (code, stdout) = in_place_pytest(dir.path(), cache.path(), &python, &env, &args);
+        assert_eq!(code, Some(0), "{stdout}");
+        assert_eq!(
+            ids(&service_messages(&stdout), "testStarted"),
+            ["tests/test_starts.by::test_starts"],
+            "{stdout}"
+        );
+    }
+
+    let output = in_place(dir.path(), cache.path())
+        .envs(env)
+        .args(["--python", &python, "twice"])
+        .args(["-p", "no:cacheprovider", "tests/test_calc.by::test_add"])
+        .output()
+        .expect("failed to spawn by");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.matches("##teamcity[enteredTheMatrix]").count(),
+        2,
+        "{stdout}"
+    );
+}
+
 /// what plugins and tests do to a run is told of the tests it is done to: a file run in two goes is
 /// one suite, a test run again by a plugin is one test, one that patches what says where it is ends
 /// nothing, a report given another node id is of its test, and a side of an `==` that cannot be
@@ -6938,6 +6997,748 @@ fn run_in_place_pytest_reports_teamcity_messages_of_tests_in_xdist_workers() {
     for suite in ["tests/test_calc.by", &in_dies("TestDies")] {
         message_of(&messages, "testSuiteFinished", suite);
     }
+}
+
+/// a django project in `dir` with a `.by` and a `.py` module of tests, and the interpreter to run
+/// it with, `$PYTHON`: `None`, having said so, for one that cannot import django
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn django_test_project(dir: &Path) -> Option<String> {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "django") {
+        eprintln!("skipping: {python} cannot import django");
+        return None;
+    }
+    for (path, text) in [
+        (
+            "manage.py",
+            "import os\nimport sys\n\nif __name__ == \"__main__\":\n    os.environ.setdefault(\"DJANGO_SETTINGS_MODULE\", \"site_settings\")\n    from django.core.management import execute_from_command_line\n\n    execute_from_command_line(sys.argv)\n",
+        ),
+        (
+            "site_settings.py",
+            "SECRET_KEY = \"x\"\nLOGGING = {\n    \"version\": 1,\n    \"handlers\": {\"console\": {\"class\": \"logging.StreamHandler\"}},\n    \"loggers\": {\"polls\": {\"handlers\": [\"console\"], \"level\": \"INFO\"}},\n}\n",
+        ),
+        (
+            "site_runner.py",
+            "from django.test.runner import DiscoverRunner\n\n\nclass OwnRunner(DiscoverRunner):\n    pass\n",
+        ),
+        ("polls/__init__.py", ""),
+        ("polls/tests/__init__.py", ""),
+        (
+            "polls/tests/test_greet.by",
+            r#"import logging
+
+from django.test import SimpleTestCase
+
+
+class GreetTests(SimpleTestCase):
+    def test_diff(self) -> None:
+        let greeting = "hello a"
+        self.assertEqual(greeting, "bye")
+
+    def test_pass(self) -> None:
+        print("printed")
+        logging.getLogger("polls").info("logged")
+        self.assertEqual(1, 1)
+"#,
+        ),
+        (
+            "polls/tests/test_views.py",
+            r#"from django.test import SimpleTestCase
+
+
+class ViewTests(SimpleTestCase):
+    def test_error(self):
+        raise RuntimeError("boom")
+
+    def test_skip(self):
+        self.skipTest("not today")
+
+    def test_sub(self):
+        for i in range(3):
+            with self.subTest(i=i):
+                self.assertLess(i, 2)
+
+
+class BrokenTests(SimpleTestCase):
+    @classmethod
+    def setUpClass(cls):
+        raise RuntimeError("not set up")
+
+    def test_never(self):
+        pass
+"#,
+        ),
+    ] {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    Some(python)
+}
+
+/// `by run manage test` in `dir` with `BY_TEST_REPORTER` set to `reporter`
+fn run_django_tests(
+    dir: &Path,
+    cache: &Path,
+    python: &str,
+    reporter: &str,
+    args: &[&str],
+) -> std::process::Output {
+    in_place(dir, cache)
+        .env(EnvVars::BY_TEST_REPORTER, reporter)
+        .args(["--python", python, "manage", "test"])
+        .args(args)
+        .output()
+        .expect("failed to spawn by")
+}
+
+/// with `BY_TEST_REPORTER=teamcity`, `manage.py test` run by django's own runner is reported as
+/// service messages: a tree of node ids, each a test's project file and the names in it, with its
+/// `.by` line, what a failed `assertEqual` compared, and what the test wrote, whether it printed it
+/// or a logging handler of the settings' did
+#[test]
+fn run_django_tests_reports_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = django_test_project(dir.path()) else {
+        return;
+    };
+
+    let output = run_django_tests(
+        dir.path(),
+        cache.path(),
+        &python,
+        "teamcity",
+        &["polls.tests.test_greet", "polls.tests.test_views"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+
+    let project = dunce::canonicalize(dir.path()).unwrap();
+    let url = |file: &str| {
+        let path = project.join("polls").join("tests").join(file);
+        format!("file://{}", path.display())
+    };
+    let greet = url("test_greet.by");
+    let views = url("test_views.py");
+    let class = "polls/tests/test_greet.by::GreetTests";
+    let view = "polls/tests/test_views.py::ViewTests";
+    let broken = "polls/tests/test_views.py::BrokenTests";
+    for message in [
+        "##teamcity[enteredTheMatrix]\n".to_owned(),
+        "##teamcity[testCount count='6']\n".to_owned(),
+        format!(
+            "##teamcity[testSuiteStarted name='polls/tests/test_greet.by' nodeId='polls/tests/test_greet.by' parentNodeId='0' locationHint='{greet}']\n"
+        ),
+        format!(
+            "##teamcity[testSuiteStarted name='GreetTests' nodeId='{class}' parentNodeId='polls/tests/test_greet.by' locationHint='{greet}:6']\n"
+        ),
+        format!(
+            "##teamcity[testStarted name='test_diff' nodeId='{class}::test_diff' parentNodeId='{class}' locationHint='{greet}:7' metainfo='{class}::test_diff']\n"
+        ),
+        "|nAssertionError: |'hello a|' != |'bye|'|n- hello a|n+ bye' type='comparisonFailure' expected='bye' actual='hello a']\n".to_owned(),
+        format!(
+            "##teamcity[testStdOut name='test_pass' nodeId='{class}::test_pass' parentNodeId='{class}' out='printed|n']\n"
+        ),
+        format!(
+            "##teamcity[testStdErr name='test_pass' nodeId='{class}::test_pass' parentNodeId='{class}' out='logged|n']\n"
+        ),
+        format!(
+            "##teamcity[testSuiteFinished name='GreetTests' nodeId='{class}' parentNodeId='polls/tests/test_greet.by']\n"
+        ),
+        format!(
+            "##teamcity[testFailed name='test_error' nodeId='{view}::test_error' parentNodeId='{view}' message='RuntimeError: boom' details='Traceback (most recent call last):|n"
+        ),
+        "|nRuntimeError: boom' error='true']\n".to_owned(),
+        format!(
+            "##teamcity[testIgnored name='test_skip' nodeId='{view}::test_skip' parentNodeId='{view}' message='not today']\n"
+        ),
+        format!(
+            "##teamcity[testFailed name='test_sub' nodeId='{view}::test_sub' parentNodeId='{view}' message='(i=2) AssertionError: 2 not less than 2' details='(i=2)|nTraceback"
+        ),
+        format!(
+            "##teamcity[testStarted name='setUpClass' nodeId='{broken}::setUpClass' parentNodeId='{broken}' locationHint='{views}:17' metainfo='{broken}']\n"
+        ),
+        format!(
+            "##teamcity[testFailed name='setUpClass' nodeId='{broken}::setUpClass' parentNodeId='{broken}' message='RuntimeError: not set up'"
+        ),
+        "##teamcity[testSuiteFinished name='polls/tests/test_views.py' nodeId='polls/tests/test_views.py' parentNodeId='0']\n".to_owned(),
+    ] {
+        assert!(stdout.contains(&message), "no `{message}`:\n{stdout}");
+    }
+    // the failure's traceback is at the `.by` line
+    assert!(
+        stdout.contains(&format!(
+            "File \"{}\", line 9, in test_diff|n    self.assertEqual(greeting, \"bye\")",
+            project
+                .join("polls")
+                .join("tests")
+                .join("test_greet.by")
+                .display()
+        )),
+        "{stdout}"
+    );
+    // the run starts with the first message, and all but that and the count are a node's
+    assert!(
+        stdout
+            .trim_start()
+            .starts_with("##teamcity[enteredTheMatrix]\n"),
+        "{stdout}"
+    );
+    for message in stdout
+        .lines()
+        .filter(|line| line.starts_with("##teamcity[test"))
+    {
+        assert!(
+            message.starts_with("##teamcity[testCount ")
+                || (message.contains(" nodeId='") && message.contains(" parentNodeId='")),
+            "{message}"
+        );
+    }
+    for (started, finished) in [
+        ("[testStarted ", "[testFinished "),
+        ("[testSuiteStarted ", "[testSuiteFinished "),
+    ] {
+        assert_eq!(
+            stdout.matches(started).count(),
+            stdout.matches(finished).count(),
+            "{stdout}"
+        );
+    }
+    // what the test wrote is the test's alone, and what django's runner writes is left as it is
+    assert!(!stdout.contains("\nprinted\n"), "{stdout}");
+    assert!(
+        !stderr.contains("logged") && stderr.contains("Ran 5 tests in "),
+        "{stderr}"
+    );
+}
+
+/// a module that cannot be imported, and a name there is none of in one that can, is a test of the
+/// file, which a module that was never imported is run again by
+#[test]
+fn run_django_tests_reports_what_cannot_be_loaded_in_its_file() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = django_test_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("polls/tests/test_bad.by"),
+        "import not_installed  # ty: ignore[unresolved-import]\n",
+    )
+    .unwrap();
+
+    let output = run_django_tests(
+        dir.path(),
+        cache.path(),
+        &python,
+        "teamcity",
+        &["polls.tests.test_bad", "polls.tests.test_views.NoTests"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    let bad = "polls/tests/test_bad.by";
+    let views = "polls/tests/test_views.py";
+    let project = dunce::canonicalize(dir.path()).unwrap();
+    let url = |file: &str| {
+        let path = project.join("polls").join("tests").join(file);
+        format!("file://{}", path.display())
+    };
+    for message in [
+        format!(
+            "##teamcity[testStarted name='test_bad' nodeId='{bad}::test_bad' parentNodeId='{bad}' locationHint='{}' metainfo='{bad}']\n",
+            url("test_bad.by")
+        ),
+        format!(
+            "##teamcity[testFailed name='test_bad' nodeId='{bad}::test_bad' parentNodeId='{bad}' message='ImportError: Failed to import test module"
+        ),
+        format!(
+            "##teamcity[testStarted name='NoTests' nodeId='{views}::NoTests' parentNodeId='{views}' locationHint='{}' metainfo='{views}::NoTests']\n",
+            url("test_views.py")
+        ),
+    ] {
+        assert!(stdout.contains(&message), "no `{message}`:\n{stdout}");
+    }
+}
+
+/// what reporting a run never does: change what the run comes to, or what a test sees. a value whose
+/// `repr` raises, one a tearDown or a `finally` has changed by the time the failure is reported, text
+/// the stream cannot encode, a test that closes or detaches standard output, writes that leave it
+/// inside a line, from the test, from a process it starts, and from the file descriptor, and a run of
+/// tests a test starts, which is not the one reported
+#[test]
+fn run_django_tests_reports_without_changing_the_run() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = django_test_project(dir.path()) else {
+        return;
+    };
+    for (name, text) in [
+        (
+            "test_values.py",
+            r#"import os
+import sys
+
+from django.test import SimpleTestCase
+
+
+class NoRepr:
+    def __repr__(self):
+        raise RuntimeError("no repr")
+
+
+class Counted:
+    written = 0
+
+    def __repr__(self):
+        Counted.written += 1
+        return f"written {Counted.written}"
+
+
+class Values(SimpleTestCase):
+    def setUp(self):
+        self.held = [1]
+
+    def tearDown(self):
+        self.held.clear()
+
+    def test_changed(self):
+        self.assertEqual(self.held, [2])
+
+    def test_changed_in_finally(self):
+        mine = {"a": 1}
+        try:
+            self.assertEqual(mine, {"a": 2})
+        finally:
+            mine.clear()
+
+    def test_no_repr(self):
+        self.assertEqual(NoRepr(), 1)
+
+    def test_own_error(self):
+        try:
+            self.assertEqual([1], [2])
+        except AssertionError:
+            raise AssertionError("another")
+
+    def test_subtest_no_repr(self):
+        with self.subTest(value=NoRepr()):
+            pass
+
+    def test_surrogate(self):
+        self.assertEqual("text\udce9 \U0001F600 é", "cafe")
+
+    def test_sets(self):
+        self.assertEqual({1}, {2})
+
+    def test_written_once(self):
+        value = Counted()
+        try:
+            self.assertEqual(value, 1)
+        except AssertionError:
+            pass
+        self.assertEqual(Counted.written, 1)
+"#,
+        ),
+        (
+            "test_streams.py",
+            r#"import os
+import subprocess
+import sys
+
+from django.test import SimpleTestCase
+
+
+class Streams(SimpleTestCase):
+    def test_a_descriptor(self):
+        os.write(1, b"descriptor")
+
+    def test_b_process(self):
+        subprocess.run([sys.executable, "-c", "print('process', end='')"])
+
+    def test_c_unencodable(self):
+        with self.assertRaises(UnicodeEncodeError):
+            sys.stdout.write("\udc80")
+        print("\udc80", file=sys.stderr)
+
+    def test_d_own_run(self):
+        run = subprocess.run(
+            [sys.executable, "manage.py", "test", "polls.tests.test_inner"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual((run.returncode, "teamcity" in run.stdout), (0, False), run.stderr)
+
+    def test_e_closes(self):
+        sys.stdout.close()
+
+    def test_f_after(self):
+        with self.assertRaises(ValueError):
+            print("closed")
+"#,
+        ),
+        (
+            "test_inner.py",
+            "from django.test import SimpleTestCase\n\n\nclass Inner(SimpleTestCase):\n    def test_inner(self):\n        pass\n",
+        ),
+    ] {
+        fs::write(dir.path().join("polls/tests").join(name), text).unwrap();
+    }
+    let outcome = |output: &std::process::Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let ran: Vec<String> = stderr
+            .lines()
+            .filter(|line| line.starts_with("Ran ") || line.starts_with("FAILED") || *line == "OK")
+            .map(|line| line.split(" in ").next().unwrap_or(line).to_owned())
+            .collect();
+        (output.status.code(), ran)
+    };
+    for (label, encoding) in [
+        ("polls.tests.test_values", "utf-8"),
+        ("polls.tests.test_values", "ascii"),
+        ("polls.tests.test_streams", "utf-8"),
+    ] {
+        let run = |reporter: &str| {
+            in_place(dir.path(), cache.path())
+                .env(EnvVars::BY_TEST_REPORTER, reporter)
+                .env("PYTHONIOENCODING", encoding)
+                .args(["--python", &python, "manage", "test", label])
+                .output()
+                .expect("failed to spawn by")
+        };
+        let plain = run("");
+        let reported = run("teamcity");
+        let stdout = String::from_utf8_lossy(&reported.stdout).replace("\r\n", "\n");
+        let stderr = String::from_utf8_lossy(&reported.stderr);
+        assert_eq!(outcome(&plain), outcome(&reported), "{stdout}{stderr}");
+        assert!(stdout.is_ascii(), "{stdout}");
+
+        // each message is a line of its own, and each test that started is finished
+        let messages: Vec<&str> = stdout
+            .lines()
+            .filter(|line| line.contains("##teamcity["))
+            .collect();
+        for message in &messages {
+            assert!(
+                message.starts_with("##teamcity[") && message.ends_with(']'),
+                "{message}"
+            );
+        }
+        let names = |kind: &str| -> Vec<&str> {
+            let start = format!("##teamcity[{kind} name='");
+            messages
+                .iter()
+                .filter_map(|message| message.strip_prefix(start.as_str())?.split('\'').next())
+                .collect()
+        };
+        assert_eq!(names("testStarted"), names("testFinished"), "{stdout}");
+        assert!(
+            stdout.contains(&format!(
+                "##teamcity[testCount count='{}']",
+                names("testStarted").len()
+            )),
+            "{stdout}"
+        );
+        if label.ends_with("test_values") {
+            for (test, compared) in [
+                ("test_changed", Some(("[2]", "[1]"))),
+                (
+                    "test_changed_in_finally",
+                    Some(("{|'a|': 2}", "{|'a|': 1}")),
+                ),
+                ("test_no_repr", None),
+                ("test_own_error", None),
+                ("test_sets", None),
+                (
+                    "test_surrogate",
+                    Some(("cafe", "text|0xdce9 |0xd83d|0xde00 |0x00e9")),
+                ),
+            ] {
+                let message = messages
+                    .iter()
+                    .find(|message| {
+                        message.starts_with(&format!("##teamcity[testFailed name='{test}' "))
+                    })
+                    .unwrap_or_else(|| panic!("no failure of {test}:\n{stdout}"));
+                match compared {
+                    Some((expected, actual)) => {
+                        let expected = expected.replace('[', "|[").replace(']', "|]");
+                        let actual = actual.replace('[', "|[").replace(']', "|]");
+                        assert!(
+                            message.contains(&format!(
+                                " type='comparisonFailure' expected='{expected}' actual='{actual}']"
+                            )),
+                            "{message}"
+                        );
+                    }
+                    None if test == "test_no_repr" => assert!(
+                        message.contains(
+                            " expected='1' actual='<polls.tests.test_values.NoRepr object at "
+                        ),
+                        "{message}"
+                    ),
+                    None => assert!(!message.contains("comparisonFailure"), "{message}"),
+                }
+            }
+        }
+    }
+}
+
+/// what could not be loaded is in the project's file it is of, whichever label asked for it, and a
+/// syntax error's message is the error
+#[test]
+fn run_django_tests_places_what_cannot_be_loaded() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = django_test_project(dir.path()) else {
+        return;
+    };
+    for (path, text) in [
+        ("polls/tests/tests.py", "import not_installed\n"),
+        (
+            "polls/tests/test_skipped.by",
+            "import unittest\n\nraise unittest.SkipTest(\"needs a thing\")\n",
+        ),
+        (
+            "polls/tests/test_syntax.py",
+            "from django.test import SimpleTestCase\n\n\nclass S(SimpleTestCase):\n    def test_s(self):\n        compile(\"def (\", \"<s>\", \"exec\")\n",
+        ),
+    ] {
+        fs::write(dir.path().join(path), text).unwrap();
+    }
+    let output = run_django_tests(
+        dir.path(),
+        cache.path(),
+        &python,
+        "teamcity",
+        &[
+            "--pattern",
+            "test_s*.py",
+            "polls.tests.tests",
+            "polls.tests.test_greet.Nope",
+            "polls.tests.test_views.ViewTests.nope",
+            "json.absent",
+            "polls",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let started: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("##teamcity[testStarted "))
+        .filter_map(|line| line.split(" nodeId='").nth(1)?.split('\'').next())
+        .collect();
+    for node in [
+        "polls/tests/tests.py::tests",
+        "polls/tests/test_greet.by::Nope",
+        "polls/tests/test_views.py::ViewTests::nope",
+        "polls/tests/test_skipped.by::test_skipped",
+        "unittest.loader._FailedTest.absent",
+    ] {
+        assert!(
+            started.contains(&node),
+            "no `{node}` in {started:?}\n{stdout}"
+        );
+    }
+    assert!(
+        started.iter().all(|node| !node.starts_with('/')),
+        "{started:?}"
+    );
+    assert!(
+        stdout.contains("##teamcity[testFailed name='test_s' ")
+            && stdout.contains(" message='SyntaxError: invalid syntax' "),
+        "{stdout}"
+    );
+}
+
+/// a run by a runner the project chose, a subclass of django's among them, is not reported, and
+/// neither is one `BY_TEST_REPORTER` does not ask for. a reporter there is none of is refused
+#[test]
+fn run_django_tests_reports_the_default_runner_alone() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = django_test_project(dir.path()) else {
+        return;
+    };
+    let label = "polls.tests.test_greet.GreetTests.test_pass";
+    let run = |reporter: &str, args: &[&str]| {
+        let output = run_django_tests(dir.path(), cache.path(), &python, reporter, args);
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    let (code, stdout, stderr) = run("", &[label]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        !stdout.contains("##teamcity") && stdout.contains("printed\n"),
+        "{stdout}"
+    );
+
+    let (code, stdout, stderr) = run(
+        "teamcity",
+        &["--testrunner", "site_runner.OwnRunner", label],
+    );
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(!stdout.contains("##teamcity"), "{stdout}");
+
+    let (code, stdout, stderr) = run("junit", &[label]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains(
+            "CommandError: BY_TEST_REPORTER is 'junit', and the one reporter is teamcity"
+        ),
+        "{stderr}"
+    );
+
+    let settings = fs::read_to_string(dir.path().join("site_settings.py")).unwrap();
+    fs::write(
+        dir.path().join("site_settings.py"),
+        format!("{settings}TEST_RUNNER = \"site_runner.OwnRunner\"\n"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run("teamcity", &[label]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(!stdout.contains("##teamcity"), "{stdout}");
+}
+
+/// what a run of django's tests is reported as is a tree as a run of pytest's is: each suite and test
+/// has an id of its own, the second of two tests named alike one followed by `#2`, and is started in
+/// a suite that is open and finished with nothing open in it, whichever process ran it
+#[test]
+fn run_django_tests_reports_each_node_by_an_id_of_its_own() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = django_test_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("polls/tests/test_twice.by"),
+        "from django.test import SimpleTestCase\n\n\n\
+         class Twice(SimpleTestCase):\n    def test_one(self):\n        pass\n\n\n\
+         First = Twice\n\n\n\
+         class Twice(SimpleTestCase):  # type: ignore\n    def test_one(self):\n        pass\n\n\n\
+         def tearDownModule():\n    raise RuntimeError(\"not torn down\")\n",
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("polls/tests/test_classes.by"),
+        "from django.test import SimpleTestCase\n\n\n\
+         class First(SimpleTestCase):\n    def test_one(self):\n        for i in range(2):\n            with self.subTest(i=i):\n                self.assertLess(i, 2)\n\n    \
+         def test_two(self):\n        self.skipTest(\"not today\")\n\n\n\
+         class Second(SimpleTestCase):\n    def test_one(self):\n        pass\n",
+    )
+    .unwrap();
+
+    let serial = [
+        "polls.tests.test_greet",
+        "polls.tests.test_views",
+        "polls.tests.test_classes",
+        "polls.tests.test_twice",
+    ];
+    // without `tblib`, django's processes send no failure
+    let parallel = [
+        "--parallel",
+        "2",
+        "polls.tests.test_greet.GreetTests.test_pass",
+        "polls.tests.test_classes",
+    ];
+    for (args, status, tests) in [(&serial[..], 1, 12), (&parallel, 0, 4)] {
+        let output = run_django_tests(dir.path(), cache.path(), &python, "teamcity", args);
+        let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(status), "{stdout}{stderr}");
+        let messages = service_messages(&stdout);
+        for (started, finished) in [
+            ("testStarted", "testFinished"),
+            ("testSuiteStarted", "testSuiteFinished"),
+        ] {
+            let mut started = ids(&messages, started);
+            let mut finished = ids(&messages, finished);
+            started.sort_unstable();
+            finished.sort_unstable();
+            assert_eq!(started, finished, "{stdout}");
+        }
+        assert_eq!(
+            ids(&messages, "testStarted").len(),
+            tests,
+            "{stdout}{stderr}"
+        );
+        let test = "polls/tests/test_twice.by::Twice::test_one";
+        let ran: Vec<&str> = ids(&messages, "testStarted")
+            .into_iter()
+            .filter(|id| id.starts_with(test))
+            .collect();
+        if args == serial {
+            let second = format!("{test}#2");
+            assert_eq!(ran, [test, &second], "{stdout}");
+            let second = message_of(&messages, "testStarted", &second);
+            assert_eq!(second.get("metainfo"), Some(test), "{stdout}");
+        }
+    }
+}
+
+/// a runner of the project's that runs pytest is reported as pytest is run anywhere else, and the
+/// tests it runs are asked to report no run of their own: one django makes in the same python is the
+/// test's
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_django_tests_reports_a_runner_that_runs_pytest() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = django_test_project(dir.path()) else {
+        return;
+    };
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    fs::write(
+        dir.path().join("site_runner.py"),
+        "import pytest\n\n\nclass Runner:\n    def __init__(self, **options):\n        pass\n\n    \
+         def run_tests(self, labels):\n        return pytest.main([\"-p\", \"no:cacheprovider\", \"-p\", \"no:django\", \"-s\", *labels])\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("polls/tests/test_command.by"),
+        "from django.core.management import call_command\n\n\n\
+         def test_command():\n    call_command(\"test\", \"polls.tests.test_inner\", testrunner=\"django.test.runner.DiscoverRunner\")\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("polls/tests/test_inner.py"),
+        "from django.test import SimpleTestCase\n\n\nclass Inner(SimpleTestCase):\n    def test_inner(self):\n        pass\n",
+    )
+    .unwrap();
+
+    let output = run_django_tests(
+        dir.path(),
+        cache.path(),
+        &python,
+        "teamcity",
+        &[
+            "--testrunner",
+            "site_runner.Runner",
+            "polls/tests/test_command.by",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stdout}{stderr}");
+    let messages = service_messages(&stdout);
+    assert_eq!(
+        ids(&messages, "testStarted"),
+        ["polls/tests/test_command.by::test_command"],
+        "{stdout}{stderr}"
+    );
 }
 
 /// `--coverage` reports each `.by` module at its lines, the project's `.py` where it is, a `.by`
@@ -20621,6 +21422,7 @@ fn run_declares_by_s_own_python_in_the_tree() {
         .collect();
     let expected: Vec<String> = [
         "_by_coverage_plugin.py",
+        "_by_django.py",
         "_by_project.py",
         "_by_pytest.py",
         "_by_repl.py",

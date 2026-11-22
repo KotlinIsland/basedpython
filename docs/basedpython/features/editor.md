@@ -1802,9 +1802,54 @@ unless a plugin reports the crash otherwise or has the test run again. a test wh
 died setting it up is still at its own line, but a class it is the first test of is at its
 file
 
+a run of tests a test starts is the test's, and is not reported
+
 every `locationHint` is `file://` and the absolute path of the project file, with
 `:` and the 1-based line of the `def` or `class` for a test or a class. any other
 value of `BY_TEST_REPORTER` is refused as a usage error
+
+`by run manage test` reports the same way, beside what django's runner writes, when
+the runner is django's own. a runner of the project's, named by `TEST_RUNNER` or
+`--testrunner`, is left as it is, whatever it is a subclass of, and so is the runner
+of a django older than 4.0. a run of tests a test starts is the test's, and is not reported.
+the run goes as it would unreported: what a test writes is refused where its stream would
+refuse it, and what cannot be reported is left out. what it writes:
+
+- `enteredTheMatrix` as the run starts, before the databases are made, and
+    `testCount` once the tests are loaded
+- each message on a line of its own, which starts after a line break of the message's
+    where something else can have left the stream inside a line, and in ascii, with every
+    other character as teamcity's `|0x` escape of its utf-16
+- every other message with a `nodeId` and a `parentNodeId`, `0` for a file's, which
+    is how the tree is built: django orders the tests by the kind of their class, and
+    a parallel run reports a class at a time, so one file's tests are not together.
+    the ids are those pytest would give, `polls/tests/test_greet.by::GreetTests::test_diff`,
+    relative to the project, followed by `#2` and so on when an earlier one was the same,
+    and the suites a file and the classes in it, as above
+- `testStarted` with the test's method as its `name`, and as `metainfo` the node id to
+    run it again by
+- `testStdOut` and `testStdErr` with what is written to the standard streams while the
+    test runs, a line at a time and as it is written, whoever writes it: a logging
+    handler the settings configure writes as the test does. what a process the test
+    starts writes, and what is written to the streams' file descriptors, is the run's,
+    and so is what the tests of a `--parallel` run write. with `--buffer`, unittest
+    keeps the output instead, and shows it in `details`
+- `testFailed` with the error's line as `message` and unittest's traceback as
+    `details`, every frame at its `.by` line, and `error='true'` for an error, which is
+    any exception but a failed assertion. a failed `assertEqual`, or another of
+    unittest's assertions that two values are equal, carries
+    `type='comparisonFailure'`, `actual`, the first value, and `expected`, the second,
+    each as unittest wrote it when the assertion failed, and two strings as they are. it
+    carries neither for two sets, which unittest writes only what differs of, nor in a
+    `--parallel` run, whose values are another process's. a test that failed
+    more than once, in a subtest or a cleanup, is one failure with every traceback,
+    a subtest's after what it was given, `(i=2)`
+- `testIgnored` for a test skipped, with the reason, or failing as expected
+- the failure of a `setUpClass`, `tearDownClass`, `setUpModule` or `tearDownModule` as a
+    test of that name in the class or the file, which is its `metainfo`
+- what could not be loaded, a module whose import raised or skipped, or a label naming
+    nothing, as a test of the project's file it is in, and of none where that is no file of
+    the project's
 
 ## endpoints
 
