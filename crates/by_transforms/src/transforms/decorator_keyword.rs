@@ -44,6 +44,7 @@ use ruff_python_ast::{
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{AstPass, Fragment, PassContext};
+use super::generics::some_hole;
 use super::repeated_underscore::WrittenNames;
 use crate::type_info::{SynthesizedType, TypeInfo};
 
@@ -341,11 +342,24 @@ impl State<'_> {
             }
         };
 
+        // the type parameters every one of them reads its annotations and body by
+        let type_params = func
+            .type_params
+            .as_deref()
+            .filter(|type_params| type_params.iter().any(|param| some_hole(param).is_none()));
+        let named = |header: &mut Vec<Fragment>, text: String, rest: String| {
+            header.push(Fragment::Lit(text));
+            header.extend(type_params.map(|type_params| Fragment::Src(type_params.range())));
+            header.push(Fragment::Lit(rest));
+        };
+
         // overload 1: applied to the function itself, with whatever options were given
         let mut header: Vec<Fragment> = Vec::new();
-        header.push(Fragment::Lit(format!(
-            "@{overload}\n{base_indent}def {fn_name}({decorated}: "
-        )));
+        named(
+            &mut header,
+            format!("@{overload}\n{base_indent}def {fn_name}"),
+            format!("({decorated}: "),
+        );
         decorated_type(&mut header);
         if !options.is_empty() {
             header.push(Fragment::Lit(format!("{decorated_marker}, *")));
@@ -357,9 +371,11 @@ impl State<'_> {
         return_type(&mut header);
         // overload 2: applied to the options alone, and what it hands back takes the
         // function
-        header.push(Fragment::Lit(format!(
-            ": ...\n{base_indent}@{overload}\n{base_indent}def {fn_name}("
-        )));
+        named(
+            &mut header,
+            format!(": ...\n{base_indent}@{overload}\n{base_indent}def {fn_name}"),
+            "(".to_owned(),
+        );
         if !options.is_empty() {
             header.push(Fragment::Lit("*".to_owned()));
             declared_options(&mut header);
@@ -372,9 +388,11 @@ impl State<'_> {
         // the overloads alone are the declaration; everything past here is what runs
         let declaration_end = header.len();
 
-        header.push(Fragment::Lit(format!(
-            "\n{base_indent}def {fn_name}({decorated}=None"
-        )));
+        named(
+            &mut header,
+            format!("\n{base_indent}def {fn_name}"),
+            format!("({decorated}=None"),
+        );
         if !options.is_empty() {
             header.push(Fragment::Lit(", *".to_owned()));
             for option in &options {
@@ -528,7 +546,7 @@ impl<'ast> Visitor<'ast> for State<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Config, transpile};
+    use crate::{Config, PythonVersion, transpile};
     use indoc::indoc;
 
     fn check(input: &str, expected: &str) {
@@ -1134,5 +1152,41 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.contains("only valid at module scope"), "got: {err}");
+    }
+
+    /// each overload, and the function they declare, has the type parameters the annotations and
+    /// the body read
+    #[test]
+    fn a_generic_decorator_def_declares_its_type_parameters() {
+        let source = "decorator def d[T](fn: (T) -> int, o: T | None = None):\n    return fn\n";
+        let at = |min_version| {
+            transpile(
+                source,
+                &Config {
+                    min_version,
+                    ..Config::test_default()
+                },
+            )
+            .unwrap()
+        };
+        let native = at(PythonVersion::PY313);
+        for line in [
+            "def d[T](fn: Callable[[T], int], *, o: T | None = ...) -> object: ...\n",
+            "def d[T](*, o: T | None = ...) -> Callable[[Callable[[T], int]], object]: ...\n",
+            "def d[T](fn=None, *, o=None):\n",
+        ] {
+            assert!(native.contains(line), "`{line}` is missing from:\n{native}");
+        }
+        let polyfilled = at(PythonVersion::PY311);
+        for line in [
+            "_T = TypeVar(\"_T\")\n@overload\n",
+            "def d(fn: Callable[[_T], int], *, o: _T | None = ...) -> object: ...\n",
+            "def d(fn=None, *, o=None):\n",
+        ] {
+            assert!(
+                polyfilled.contains(line),
+                "`{line}` is missing from:\n{polyfilled}"
+            );
+        }
     }
 }
