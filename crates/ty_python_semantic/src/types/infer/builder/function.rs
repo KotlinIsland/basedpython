@@ -995,7 +995,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // they are excluded from the fixture resolution below
         let parametrized = pytest::parametrized_names(db, function);
 
-        let file = self.file();
         let callable = function.signature(db);
         let Some(signature) = callable.iter().last() else {
             return;
@@ -1017,8 +1016,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 continue;
             };
 
-            match pytest::resolve_fixture(db, env, file, name.as_str()) {
-                Some(fixture) => {
+            match pytest::resolve_fixture(db, env, function, name.as_str()) {
+                pytest::FixtureResolution::Resolved(fixture) => {
                     // only an explicitly annotated parameter can disagree with
                     // its fixture; an unannotated one adopts the fixture's type,
                     // whether it is left gradual or given an anonymous hole
@@ -1052,7 +1051,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             .annotate(Annotation::secondary(span).message("fixture defined here"));
                     }
                 }
-                None => {
+                pytest::FixtureResolution::Undetermined => {}
+                pytest::FixtureResolution::Missing => {
                     if let Some(builder) = self.context.report_lint(&UNKNOWN_FIXTURE, range) {
                         builder
                             .into_diagnostic(format_args!("No fixture named `{name}` is defined"));

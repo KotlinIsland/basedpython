@@ -3159,6 +3159,68 @@ class C:
     }
 
     #[test]
+    fn references_pytest_entry_point_plugin_fixture() {
+        let mut builder = pytest_cursor_test_builder();
+        builder
+            .site_packages(
+                "pytest_widgets/__init__.py",
+                r#"
+                "#,
+            )
+            .site_packages(
+                "pytest_widgets/fixtures.py",
+                r#"
+                from _pytest.fixtures import fixture
+
+                @fixture
+                def widget(): ...
+                "#,
+            )
+            .site_packages(
+                "pytest_widgets/plugin.py",
+                r#"
+                from pytest_widgets.fixtures import widget
+                "#,
+            )
+            .site_packages(
+                "pytest_widgets-1.0.dist-info/entry_points.txt",
+                r#"
+                [pytest11]
+                widgets = pytest_widgets.plugin
+                "#,
+            );
+        let test = builder
+            .source(
+                "test_example.py",
+                r#"
+                def test_use(widget<CURSOR>):
+                    print(widget)
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.references(), @"
+        info[references]: Found 4 references
+         --> site-packages/pytest_widgets/fixtures.py:5:5
+          |
+        5 | def widget(): ...
+          |     ------
+          |
+         ::: site-packages/pytest_widgets/plugin.py:2:37
+          |
+        2 | from pytest_widgets.fixtures import widget
+          |                                     ------
+          |
+         ::: src/test_example.py:2:14
+          |
+        2 | def test_use(widget):
+          |              ------
+        3 |     print(widget)
+          |           ------
+        ");
+    }
+
+    #[test]
     fn references_pytest_fixture_declaration_through_external_stub() {
         let definition_test = external_stub_fixture_definition_cursor_test();
         let import_test = external_stub_fixture_cursor_test(

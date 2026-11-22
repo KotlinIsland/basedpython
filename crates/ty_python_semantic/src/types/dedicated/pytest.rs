@@ -2,40 +2,39 @@
 //!
 //! pytest fills a test or fixture parameter by *name* from a scoped registry
 //! of fixture providers: the function's own module, then the `conftest.py`
-//! chain from its directory up to the project, then pytest's builtin
-//! fixtures. no ordinary checker validates this, so a parameter annotated
-//! with a type that drifts from the fixture's real type checks the body
-//! against a lie, and a renamed fixture leaves a request that only fails at
+//! chain from its directory up to the project, then the plugins registered
+//! for the session, pytest's own among them. no ordinary checker validates
+//! this, so a parameter annotated with a type that drifts from the fixture's
+//! real type checks the body against a lie, and a renamed fixture leaves a request that only fails at
 //! collection time. an *unannotated* parameter is the common case, and
 //! nothing else in the language can type it: only the registry knows what
 //! pytest will bind, so [`injected_parameter_type`] supplies it.
 //!
 //! detection is semantic: a function is a fixture because a decorator
 //! resolves to `_pytest.fixtures.fixture` (`KnownFunction::PytestFixture`),
-//! through any alias or re-export. the builtin fixtures are themselves
-//! `@fixture`-decorated functions in the `_pytest` package, so they resolve
-//! through the very same [`module_fixtures`] machinery — the builtin table
-//! only maps a name to the `_pytest` submodule that defines it, and the
-//! types come from those (typed) modules, so a pytest upgrade updates them
-//! for free. see `docs/basedpython/frameworks/pytest.md`
+//! through any alias or re-export. a plugin's fixtures, pytest's builtin ones
+//! included, are found by [`fixtures`] among the plugins [`plugins`] says the
+//! session registers, and typed from their declarations, so an upgrade of one
+//! updates them for free. see `docs/basedpython/frameworks/pytest.md`
 
 use ruff_db::files::{File, FilePath, system_path_to_file};
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast};
 use rustc_hash::{FxHashMap, FxHashSet};
-use ty_module_resolver::{KnownModule, ModuleName, file_to_module, resolve_module_confident};
+use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::definition::Definition;
+use ty_python_core::scope::NodeWithScopeRef;
 use ty_python_core::{ProgramFile, semantic_index};
 
 use crate::Db;
 use crate::place::known_module_symbol;
-use crate::types::ProgramEnvironment;
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
 use crate::types::{
     FunctionType, KnownClass, KnownFunction, Type, definition_expression_type,
     infer_definition_types,
 };
+use crate::types::{ProgramEnvironment, UnionType};
 
 /// a pytest fixture provider resolved for a requested parameter name.
 pub(in crate::types) struct ResolvedFixture<'db> {
@@ -46,7 +45,7 @@ pub(in crate::types) struct ResolvedFixture<'db> {
     pub(in crate::types) provided_type: Option<Type<'db>>,
     /// the fixture's defining function, for a secondary annotation pointing
     /// at it. `None` for the special `request` fixture, which has no source
-    /// definition
+    /// definition. of several equally viable plugin fixtures, the first
     pub(in crate::types) definition: Option<Definition<'db>>,
 }
 
@@ -178,24 +177,185 @@ pub(in crate::types) fn conftest_chain(db: &dyn Db, file: File) -> Vec<File> {
     chain
 }
 
-/// resolve the fixture named `name` for `file`, in pytest's shadowing order:
-/// the file's own fixtures, then the `conftest.py` chain (nearest first),
-/// then the builtin fixtures. the first hit wins.
+/// what a fixture request resolves to
+pub(in crate::types) enum FixtureResolution<'db> {
+    Resolved(ResolvedFixture<'db>),
+    /// no fixture the checker can read is named so, but a plugin of the session that it cannot
+    /// read may provide one, so the request is neither typed nor reported
+    Undetermined,
+    /// no fixture is named so
+    Missing,
+}
+
+/// resolve the fixture named `name` that `function` requests, in pytest's shadowing order:
+/// the file's own fixtures, then the `conftest.py` chain (nearest first), then the plugins
+/// registered for the session (see `plugins`). the first hit wins
 pub(in crate::types) fn resolve_fixture<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
-    file: File,
+    function: FunctionType<'db>,
     name: &str,
-) -> Option<ResolvedFixture<'db>> {
-    if let Some(function) = module_fixtures(db, env.program_file_of(db, file)).get(name) {
-        return Some(resolved_from_function(db, env, *function));
-    }
-    for conftest in conftest_chain(db, file) {
-        if let Some(function) = module_fixtures(db, env.program_file_of(db, *conftest)).get(name) {
-            return Some(resolved_from_function(db, env, *function));
+) -> FixtureResolution<'db> {
+    let file = env.program_file_of(db, function.file(db));
+    let modules: Vec<_> = std::iter::once(file)
+        .chain(
+            conftest_chain(db, function.file(db))
+                .iter()
+                .map(|conftest| env.program_file_of(db, *conftest)),
+        )
+        .collect();
+    let mut may_be_bound_otherwise = false;
+    for module in &modules {
+        if let Some(fixture) = module_fixtures(db, *module).get(name)
+            // an override asks for the fixture it overrides
+            && fixture.definition(db) != function.definition(db)
+        {
+            return if may_be_bound_otherwise {
+                FixtureResolution::Undetermined
+            } else {
+                FixtureResolution::Resolved(resolved_from_function(db, env, *fixture))
+            };
         }
+        may_be_bound_otherwise |=
+            fixtures::module_may_bind_fixture(db, *module, name, function.definition(db));
     }
-    resolve_builtin_fixture(db, env, name)
+
+    // `request` is injected by pytest itself rather than defined as a
+    // fixture function; its type is `FixtureRequest`
+    if name == "request" {
+        let request = known_module_symbol(db, env, KnownModule::PytestFixtures, "FixtureRequest")
+            .place
+            .ignore_possibly_undefined()
+            .and_then(|request| request.to_instance_approximation(db, env));
+        return FixtureResolution::Resolved(ResolvedFixture {
+            provided_type: request,
+            definition: None,
+        });
+    }
+
+    if may_be_bound_otherwise
+        || modules
+            .iter()
+            .any(|module| plugins::binds_symbol(db, *module, "pytest_generate_tests"))
+        || arguments_may_be_supplied_otherwise(db, env, function)
+        // which session a module of fixtures that is neither a test module nor a `conftest.py` is
+        // part of depends on what names it as a plugin
+        || !is_test_file(db, function.file(db))
+    {
+        return FixtureResolution::Undetermined;
+    }
+
+    match fixtures::plugin_fixtures(db, file, &Name::new(name), function.definition(db)) {
+        fixtures::PluginFixtures::Found(definitions) => {
+            // the plugins providing these were registered in an order nothing records, so the
+            // parameter receives the value of any one of them
+            let provided: Option<Vec<_>> = definitions
+                .iter()
+                .map(|definition| plugin_fixture_type(db, env, *definition))
+                .collect();
+            FixtureResolution::Resolved(ResolvedFixture {
+                provided_type: provided.map(|provided| UnionType::from_elements(db, env, provided)),
+                definition: definitions.first().copied(),
+            })
+        }
+        fixtures::PluginFixtures::Missing => FixtureResolution::Missing,
+        fixtures::PluginFixtures::Undetermined => FixtureResolution::Undetermined,
+    }
+}
+
+/// the type a plugin's fixture declares that it provides, or `None` when it declares none
+///
+/// a plugin is third-party code, so nothing is recovered from its fixture's body
+fn plugin_fixture_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+) -> Option<Type<'db>> {
+    let function = fixtures::fixture_function(db, definition)?;
+    let module = parsed_module(db, function.python_file(db)).load(db);
+    let node = function.node(db, function.file(db), &module);
+    node.returns.as_ref()?;
+    let provided = function.signature(db).iter().last()?.return_ty;
+    if provided.is_dynamic() {
+        return None;
+    }
+
+    let definition = function.definition(db);
+    let index = semantic_index(db, definition.program_file(db));
+    if index
+        .node_scope(NodeWithScopeRef::Function(node))
+        .is_generator_function(index)
+    {
+        Some(unwrap_generator(db, env, provided))
+    } else if node.is_async {
+        // what awaits it, a plugin for asynchronous fixtures, decides what it provides
+        None
+    } else {
+        Some(provided)
+    }
+}
+
+/// whether something other than a fixture may supply an argument of `function`: a decorator that
+/// is neither the fixture decorator nor a mark, which may call it with arguments of its own, or a
+/// `parametrize` mark whose names cannot be read
+fn arguments_may_be_supplied_otherwise<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    function: FunctionType<'db>,
+) -> bool {
+    let definition = function.definition(db);
+    let module = parsed_module(db, function.python_file(db)).load(db);
+    let node = function.node(db, function.file(db), &module);
+    let types = infer_definition_types(db, definition);
+
+    let is_understood = |decorator: &ast::Decorator| {
+        let callee = match &decorator.expression {
+            ast::Expr::Call(call) => call.func.as_ref(),
+            expression => expression,
+        };
+        if is_pytest_fixture(db, types.expression_type(callee)) {
+            return true;
+        }
+        let ast::Expr::Attribute(mark) = callee else {
+            return false;
+        };
+        is_mark_generator(db, env, types.expression_type(mark.value.as_ref()))
+            && (mark.attr.as_str() != "parametrize"
+                || parametrize_marker(db, env, function, decorator).is_some())
+    };
+    if !node.decorator_list.iter().all(is_understood) {
+        return true;
+    }
+
+    let file = definition.program_file(db);
+    if !plugins::binds_symbol(db, file, "pytestmark") {
+        return false;
+    }
+    !fixtures::end_of_scope_definition(db, file, "pytestmark").is_some_and(|marks| {
+        let module = parsed_module(db, marks.python_file(db)).load(db);
+        let Some(value) = plugins::assigned_value(db, marks, &module) else {
+            return false;
+        };
+        let elements = match value {
+            ast::Expr::List(list) => list.elts.as_slice(),
+            ast::Expr::Tuple(tuple) => tuple.elts.as_slice(),
+            mark => std::slice::from_ref(mark),
+        };
+        elements.iter().all(|mark| {
+            let mark = match mark {
+                ast::Expr::Call(call) => call.func.as_ref(),
+                mark => mark,
+            };
+            mark.as_attribute_expr().is_some_and(|mark| {
+                mark.attr.as_str() != "parametrize"
+                    && is_mark_generator(
+                        db,
+                        env,
+                        definition_expression_type(db, marks, mark.value.as_ref()),
+                    )
+            })
+        })
+    })
 }
 
 fn resolved_from_function<'db>(
@@ -207,53 +367,6 @@ fn resolved_from_function<'db>(
         provided_type: fixture_provided_type(db, env, function),
         definition: Some(function.definition(db)),
     }
-}
-
-/// the pytest builtin fixtures we resolve, mapping the fixture name to the
-/// `_pytest` submodule whose `@fixture`-decorated function defines it. third
-/// party plugin fixtures (`pytest11` entry points) are not discovered in v1,
-/// which is why the unknown-fixture diagnostic ships off by default.
-const BUILTIN_FIXTURE_MODULES: &[(&str, &str)] = &[
-    ("tmp_path", "_pytest.tmpdir"),
-    ("tmp_path_factory", "_pytest.tmpdir"),
-    ("monkeypatch", "_pytest.monkeypatch"),
-    ("capsys", "_pytest.capture"),
-    ("capsysbinary", "_pytest.capture"),
-    ("capfd", "_pytest.capture"),
-    ("capfdbinary", "_pytest.capture"),
-    ("recwarn", "_pytest.recwarn"),
-    ("caplog", "_pytest.logging"),
-    ("pytestconfig", "_pytest.fixtures"),
-];
-
-fn resolve_builtin_fixture<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    name: &str,
-) -> Option<ResolvedFixture<'db>> {
-    // `request` is injected by pytest itself rather than defined as a
-    // fixture function; its type is `FixtureRequest`
-    if name == "request" {
-        let request = known_module_symbol(db, env, KnownModule::PytestFixtures, "FixtureRequest")
-            .place
-            .ignore_possibly_undefined()?
-            .to_instance_approximation(db, env)?;
-        return Some(ResolvedFixture {
-            provided_type: Some(request),
-            definition: None,
-        });
-    }
-
-    let (_, module_name) = BUILTIN_FIXTURE_MODULES
-        .iter()
-        .find(|(fixture_name, _)| *fixture_name == name)?;
-    let module = resolve_module_confident(
-        db,
-        env.resolver_environment(db),
-        &ModuleName::new(module_name)?,
-    )?;
-    let function = module_fixtures(db, env.program_file_of(db, module.file(db)?)).get(name)?;
-    Some(resolved_from_function(db, env, *function))
 }
 
 /// the type a parameter bound to `function` receives, or `None` when it
@@ -396,7 +509,10 @@ pub(in crate::types) fn injected_parameter_type<'db>(
     if parametrized_names(db, function).contains(name) {
         return None;
     }
-    resolve_fixture(db, env, function.file(db), name)?.provided_type
+    match resolve_fixture(db, env, function, name) {
+        FixtureResolution::Resolved(fixture) => fixture.provided_type,
+        FixtureResolution::Undetermined | FixtureResolution::Missing => None,
+    }
 }
 
 /// parse `@pytest.mark.parametrize` argnames — a comma-separated string or a
@@ -485,7 +601,9 @@ use crate::place::definitions::DefinitionResolution;
 use crate::types::may_exist_at_runtime;
 
 mod collection;
+mod config;
 mod fixtures;
+mod plugins;
 
 pub use collection::{
     CollectedTest, CollectedTestClass, PytestTest, collected_pytest_tests, pytest_tests_in_file,

@@ -5227,6 +5227,7 @@ dependencies = [
  "strum_macros",
  "test-case",
  "thiserror 2.0.20",
+ "toml 1.1.6+spec-1.1.0",
  "tracing",
  "ty_combine",
  "ty_module_resolver",

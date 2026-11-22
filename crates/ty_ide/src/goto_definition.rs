@@ -199,6 +199,88 @@ def f(items):
     }
 
     #[test]
+    fn goto_definition_uses_entry_point_plugin_fixture() {
+        let mut builder = CursorTest::builder().with_site_packages();
+        let test = builder
+            .site_packages(
+                "_pytest/__init__.pyi",
+                r#"
+                "#,
+            )
+            .site_packages(
+                "_pytest/config/__init__.py",
+                r#"
+                default_plugins = ()
+                "#,
+            )
+            .site_packages(
+                "_pytest/fixtures.pyi",
+                r#"
+                from typing import Any, Callable
+
+                def fixture(
+                    function: Callable[..., Any] | None = ...,
+                    *,
+                    name: str | None = ...,
+                ) -> Any: ...
+                "#,
+            )
+            .site_packages(
+                "pytest/__init__.pyi",
+                r#"
+                from _pytest.fixtures import fixture as fixture
+                "#,
+            )
+            .site_packages(
+                "pytest_widgets/__init__.py",
+                r#"
+                "#,
+            )
+            .site_packages(
+                "pytest_widgets/fixtures.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def widget(): ...
+                "#,
+            )
+            .site_packages(
+                "pytest_widgets/plugin.py",
+                r#"
+                from pytest_widgets.fixtures import widget
+                "#,
+            )
+            .site_packages(
+                "pytest_widgets-1.0.dist-info/entry_points.txt",
+                r#"
+                [pytest11]
+                widgets = pytest_widgets.plugin
+                "#,
+            )
+            .source(
+                "test_example.py",
+                r#"
+                def test_use(widget<CURSOR>): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:2:14
+          |
+        2 | def test_use(widget): ...
+          |              ^^^^^^ Clicking here
+        info: Found 1 definition
+         --> site-packages/pytest_widgets/fixtures.py:5:5
+          |
+        5 | def widget(): ...
+          |     ------
+        ");
+    }
+
+    #[test]
     fn goto_definition_parameter_declaration() {
         let test = cursor_test(
             r#"

@@ -6,10 +6,11 @@ that mirror the shapes pytest ships inline: the `@pytest.fixture` decorator (def
 fixtures and `parametrize` — against the real package.
 
 pytest fills a test or fixture parameter by *name* from a registry: the function's own module, then
-the `conftest.py` chain, then builtin fixtures. A parameter annotation that disagrees with the
-resolved fixture's type is an error; the fixture's provided type is its return annotation, with a
-yield fixture's `Iterator[T]` / `Generator[T, ...]` unwrapped to `T`. An *unannotated* parameter
-takes that provided type instead of the implicit `Unknown` an ordinary parameter would get.
+the `conftest.py` chain, then the plugins the session registers — pytest's own, and those of
+installed distributions. A parameter annotation that disagrees with the resolved fixture's type is
+an error; the fixture's provided type is its return annotation, with a yield fixture's `Iterator[T]`
+/ `Generator[T, ...]` unwrapped to `T`. An *unannotated* parameter takes that provided type instead
+of the implicit `Unknown` an ordinary parameter would get.
 
 ## Fixture resolution and type checking
 
@@ -154,17 +155,15 @@ def test_it(shared: int, overridden: str, local: bytes) -> None:
     reveal_type(local)  # revealed: bytes
 ```
 
-## Unknown fixture is opt-in
+## An unknown fixture is reported
 
-A parameter that resolves to no fixture is reported only when `unknown-fixture` is enabled; it ships
-off by default because plugin-provided fixtures are not yet discovered.
+A parameter that resolves to no fixture — in the module, the `conftest.py` chain, or any plugin the
+session registers — is reported: pytest fails such a test when it collects it. Which plugins pytest
+registers is read from its own `_pytest.config` module.
 
 ```toml
 [environment]
 python = "/.venv"
-
-[rules]
-unknown-fixture = "error"
 ```
 
 `/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
@@ -192,6 +191,13 @@ class FixtureFunctionMarker:
 def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
 @overload
 def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
 ```
 
 `test_unknown.py`:
@@ -238,6 +244,13 @@ class FixtureFunctionMarker:
 def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
 @overload
 def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
 ```
 
 `conftest.py`:
@@ -412,6 +425,1840 @@ def test_it(value) -> None:
 def test_mixed(other, value) -> None:
     reveal_type(other)  # revealed: other@test_mixed
     reveal_type(value)  # revealed: int
+```
+
+## Fixtures from installed plugins
+
+A distribution provides a pytest plugin through an entry point in the `pytest11` group of its
+metadata, and pytest registers each one when a session starts. A plugin's fixtures resolve after the
+module's and the `conftest.py` chain's, and take the types their declarations give them.
+
+### A plugin's fixtures resolve and take its types
+
+The entry point names the plugin module, which here imports its fixtures from another module, as
+pytest-django's does.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/fixtures.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/plugin.py`:
+
+```py
+from pytest_widgets.fixtures import widget
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = pytest_widgets.plugin
+```
+
+`test_widgets.py`:
+
+```py
+from pytest_widgets.fixtures import Widget
+
+def test_unannotated(widget) -> None:
+    reveal_type(widget)  # revealed: Widget
+
+def test_annotated(widget: Widget) -> None:  # no diagnostic
+    ...
+
+# error: [invalid-fixture-type] "Fixture `widget` provides `Widget`, but the parameter is annotated `int`"
+def test_mismatch(widget: int) -> None: ...
+```
+
+### A fixture declared by calling the decorator
+
+pytest-mock declares its fixtures by calling `pytest.fixture` on a function rather than decorating
+one. The binding's name is the fixture's name, unless the call gives another.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_mocking/__init__.py`:
+
+```py
+from typing import Iterator
+import pytest
+
+class Mocker: ...
+
+def _mocker() -> Iterator[Mocker]:
+    yield Mocker()
+
+mocker = pytest.fixture()(_mocker)
+class_mocker = pytest.fixture(scope="class")(_mocker)
+renamed = pytest.fixture(_mocker, name="other_mocker")
+```
+
+`/.venv/<path-to-site-packages>/pytest_mocking-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+pytest_mocking = pytest_mocking
+```
+
+`test_mocking.py`:
+
+```py
+def test_it(mocker, class_mocker, other_mocker) -> None:
+    reveal_type(mocker)  # revealed: Mocker
+    reveal_type(class_mocker)  # revealed: Mocker
+    reveal_type(other_mocker)  # revealed: Mocker
+
+def test_renamed(renamed) -> None:  # error: [unknown-fixture] "No fixture named `renamed` is defined"
+    ...
+```
+
+### A name no plugin provides is reported
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/__init__.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = pytest_widgets
+```
+
+`test_widgets.py`:
+
+```py
+def test_it(widget, gadget) -> None:  # error: [unknown-fixture] "No fixture named `gadget` is defined"
+    ...
+```
+
+### A project fixture shadows a plugin's
+
+A fixture in the module or a `conftest.py` is found before any plugin's.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/__init__.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = pytest_widgets
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def widget() -> str:
+    return "from the conftest"
+```
+
+`test_widgets.py`:
+
+```py
+def test_it(widget) -> None:
+    reveal_type(widget)  # revealed: str
+```
+
+### `-p no:` disables a plugin
+
+pytest reads `addopts` from the first configuration file it finds walking up from a test module, and
+a `-p no:<name>` there blocks the plugin registered under that name — an entry point's name.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/__init__.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = pytest_widgets
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+addopts = "-p no:widgets"
+```
+
+`test_widgets.py`:
+
+```py
+def test_it(widget) -> None:  # error: [unknown-fixture] "No fixture named `widget` is defined"
+    ...
+```
+
+### `-p no:` in `addopts` keeps a core plugin's fixtures
+
+pytest registers its own plugins before it reads `addopts`. Blocking one afterwards unregisters it,
+but its fixtures stay.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("tmpdir",)
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/tmpdir.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def tmp_path() -> bytes:
+    return b""
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = -p no:tmpdir
+```
+
+`test_tmp.py`:
+
+```py
+def test_it(tmp_path) -> None:
+    reveal_type(tmp_path)  # revealed: bytes
+```
+
+### A configuration further out may load a blocked plugin
+
+pytest uses the configuration nearest to what it is asked to run. Running the outer directory here
+loads the plugin that running the inner one blocks, so its fixtures are neither reported nor typed.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/__init__.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = pytest_widgets
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+```
+
+`inner/pytest.ini`:
+
+```text
+[pytest]
+addopts = -p no:widgets
+```
+
+`inner/test_widgets.py`:
+
+```py
+def test_it(widget) -> None:  # no diagnostic
+    reveal_type(widget)  # revealed: widget@test_it
+
+def test_unknown(gadget) -> None:  # error: [unknown-fixture] "No fixture named `gadget` is defined"
+    ...
+```
+
+### Native toml configuration depends on pytest's version
+
+pytest reads `[tool.pytest]` and `pytest.toml` since 9.0 and looks past them before, so a plugin
+blocked there is not known to be.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/__init__.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = pytest_widgets
+```
+
+`pytest.toml`:
+
+```toml
+[pytest]
+addopts = ["-p", "no:widgets"]
+```
+
+`test_widgets.py`:
+
+```py
+def test_it(widget) -> None:  # no diagnostic
+    ...
+```
+
+### `--disable-plugin-autoload` loads only the plugins `-p` names
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/__init__.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = pytest_widgets
+```
+
+`/.venv/<path-to-site-packages>/pytest_gadgets/__init__.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def gadget() -> int:
+    return 1
+```
+
+`/.venv/<path-to-site-packages>/pytest_gadgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+gadgets = pytest_gadgets
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts =
+    --disable-plugin-autoload
+    -p widgets
+```
+
+`test_widgets.py`:
+
+```py
+from pytest_widgets import Widget
+
+def test_it(widget, gadget) -> None:  # error: [unknown-fixture] "No fixture named `gadget` is defined"
+    reveal_type(widget)  # revealed: Widget
+```
+
+### `pytest_plugins` in a `conftest.py`
+
+A `conftest.py` names further plugins in `pytest_plugins`: modules, or the names of entry points.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`fixtures/shared.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def shared() -> bytes:
+    return b""
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = ["fixtures.shared"]
+```
+
+`tests/test_shared.py`:
+
+```py
+def test_it(shared) -> None:
+    reveal_type(shared)  # revealed: bytes
+```
+
+### Plugins registered in an unknown order are equally viable
+
+pytest loads the entry points in the order the filesystem lists the installed distributions, which
+nothing records. When two plugins provide a fixture of the same name, either may be the one pytest
+uses, so the parameter receives the type of either.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_first/__init__.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def resource() -> int:
+    return 1
+```
+
+`/.venv/<path-to-site-packages>/pytest_first-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+first = pytest_first
+```
+
+`/.venv/<path-to-site-packages>/pytest_second/__init__.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def resource() -> str:
+    return ""
+```
+
+`/.venv/<path-to-site-packages>/pytest_second-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+second = pytest_second
+```
+
+`test_resource.py`:
+
+```py
+def test_it(resource) -> None:
+    reveal_type(resource)  # revealed: int | str
+```
+
+### A plugin that cannot be read leaves unknown names unreported
+
+An entry point whose module the checker cannot resolve may provide any fixture, so a name no
+readable plugin provides is neither reported nor typed.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/__init__.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = pytest_widgets
+```
+
+`/.venv/<path-to-site-packages>/pytest_compiled-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+compiled = pytest_compiled
+```
+
+`test_widgets.py`:
+
+```py
+from pytest_widgets import Widget
+
+def test_it(widget, anything) -> None:  # no diagnostic
+    reveal_type(widget)  # revealed: Widget
+    reveal_type(anything)  # revealed: anything@test_it
+```
+
+### `pytest_plugins` that is not static leaves unknown names unreported
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`conftest.py`:
+
+```py
+def plugins() -> list[str]:
+    return []
+
+pytest_plugins = plugins()
+```
+
+`test_it.py`:
+
+```py
+def test_it(anything) -> None:  # no diagnostic
+    ...
+```
+
+### `pytest_generate_tests` can supply any argument
+
+The hook parametrizes a test with names it computes, which need no fixture.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_generating.py`:
+
+```py
+def pytest_generate_tests(metafunc): ...
+```
+
+`/.venv/<path-to-site-packages>/pytest_generating-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+generating = pytest_generating
+```
+
+`test_it.py`:
+
+```py
+def test_it(anything) -> None:  # no diagnostic
+    ...
+```
+
+### A plugin's binding that may hold a fixture leaves its name unreported
+
+pytest takes any attribute holding a fixture object as a fixture, however it was made.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_making.py`:
+
+```py
+import logging
+from missing import imported
+
+logger = logging.getLogger(__name__)
+```
+
+`/.venv/<path-to-site-packages>/pytest_making-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+making = pytest_making
+```
+
+`test_it.py`:
+
+```py
+# error: [unknown-fixture] "No fixture named `gadget` is defined"
+def test_it(imported, gadget) -> None: ...
+```
+
+A fixture whose name is computed, or that something other than pytest's decorator makes, may have
+any name:
+
+`computed/conftest.py`:
+
+```py
+pytest_plugins = ["pytest_naming"]
+```
+
+`/.venv/<path-to-site-packages>/pytest_naming.py`:
+
+```py
+import pytest
+
+def name() -> str:
+    return "gadget"
+
+@pytest.fixture(name=name())
+def implementation() -> int:
+    return 1
+```
+
+`computed/test_named.py`:
+
+```py
+def test_it(gadget) -> None:  # no diagnostic
+    ...
+```
+
+`made/conftest.py`:
+
+```py
+pytest_plugins = ["pytest_factory"]
+```
+
+`/.venv/<path-to-site-packages>/pytest_factory.py`:
+
+```py
+from missing import make
+
+resource = make("gadget")
+```
+
+`made/test_made.py`:
+
+```py
+def test_it(gadget) -> None:  # no diagnostic
+    ...
+```
+
+### A later plugin's binding that may be a fixture shadows an earlier plugin's fixture
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("tmpdir",)
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/tmpdir.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def tmp_path() -> bytes:
+    return b""
+```
+
+`/.venv/<path-to-site-packages>/pytest_shadowing.py`:
+
+```py
+from missing import make
+
+tmp_path = make()
+```
+
+`/.venv/<path-to-site-packages>/pytest_shadowing-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+shadowing = pytest_shadowing
+```
+
+`test_it.py`:
+
+```py
+def test_it(tmp_path: str) -> None:  # no diagnostic
+    ...
+```
+
+### An unannotated plugin fixture is gradual
+
+A plugin's fixture takes the type its declaration gives it. One that declares none resolves, and is
+left gradual: nothing is recovered from the body of a plugin's function.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_weaving.py`:
+
+```py
+import pytest
+
+class Thread:
+    weave: int
+
+@pytest.fixture
+def thread(first):
+    return Thread()
+
+@pytest.fixture
+def weave(thread):
+    return thread.weave
+
+@pytest.fixture
+def first(second):
+    return second
+
+@pytest.fixture
+def second(first, weave):
+    return first
+```
+
+`/.venv/<path-to-site-packages>/pytest_weaving-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+weaving = pytest_weaving
+```
+
+`test_weaving.py`:
+
+```py
+def test_it(thread, weave) -> None:
+    reveal_type(thread)  # revealed: thread@test_it
+    reveal_type(weave)  # revealed: weave@test_it
+
+def test_cycle(first, second) -> None:  # no diagnostic
+    ...
+```
+
+### What a plugin's fixture provides
+
+A fixture that yields provides what it yields, and one that returns an iterator provides the
+iterator. A decorator below the fixture's decides what the fixture returns, so the annotation no
+longer says.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_providing.py`:
+
+```py
+from contextlib import contextmanager
+from typing import Iterator
+import pytest
+
+@pytest.fixture
+def yielded() -> Iterator[int]:
+    yield 1
+
+@pytest.fixture
+def returned() -> Iterator[int]:
+    return iter([1, 2])
+
+@pytest.fixture
+@contextmanager
+def decorated() -> Iterator[int]:
+    yield 1
+```
+
+`/.venv/<path-to-site-packages>/pytest_providing-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+providing = pytest_providing
+```
+
+`test_it.py`:
+
+```py
+def test_it(yielded, returned, decorated) -> None:
+    reveal_type(yielded)  # revealed: int
+    reveal_type(returned)  # revealed: Iterator[int]
+    reveal_type(decorated)  # revealed: decorated@test_it
+```
+
+### A plugin's fixture is not used where something nearer may supply the argument
+
+A module or `conftest.py` that binds the name otherwise than by a decorated function, such as by
+importing a fixture, shadows a plugin's fixture of that name.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/__init__.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = pytest_widgets
+```
+
+`helpers.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def widget() -> str:
+    return ""
+```
+
+`imported/conftest.py`:
+
+```py
+from helpers import widget
+```
+
+`imported/test_imported.py`:
+
+```py
+def test_it(widget: str) -> None:  # no diagnostic
+    ...
+```
+
+`test_assigned.py`:
+
+```py
+import pytest
+
+def _widget() -> str:
+    return ""
+
+widget = pytest.fixture(_widget)
+
+def test_it(widget: str) -> None:  # no diagnostic
+    ...
+```
+
+A decorator that is not a mark may call the test with arguments of its own, as `mock.patch` and
+hypothesis' `given` do.
+
+`test_decorated.py`:
+
+```py
+from unittest import mock
+
+@mock.patch("os.getcwd")
+def test_it(widget: mock.MagicMock) -> None:  # no diagnostic
+    ...
+```
+
+A `pytestmark` may parametrize every test of its module, and a `pytest_generate_tests` hook may
+parametrize any of them.
+
+`test_marked.py`:
+
+```py
+import pytest
+from missing import marks  # error: [unresolved-import]
+
+pytestmark = marks
+
+def test_it(widget: str) -> None:  # no diagnostic
+    ...
+```
+
+`test_generated.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    metafunc.parametrize("widget", ["a"])
+
+def test_it(widget: str) -> None:  # no diagnostic
+    ...
+```
+
+### A fixture that overrides a plugin's receives the one it overrides
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/__init__.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = pytest_widgets
+```
+
+`test_override.py`:
+
+```py
+import pytest
+from pytest_widgets import Widget
+
+@pytest.fixture
+def widget(widget: Widget) -> int:  # no diagnostic
+    reveal_type(widget)  # revealed: Widget
+    return 1
+
+def test_it(widget) -> None:
+    reveal_type(widget)  # revealed: int
+```
+
+### A configuration below the project's root
+
+Running the project's root does not find the configuration of a directory below it.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets/__init__.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/pytest_widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = pytest_widgets
+```
+
+`tests/pytest.ini`:
+
+```text
+[pytest]
+addopts = -p no:widgets
+```
+
+`tests/test_widgets.py`:
+
+```py
+def test_it(widget) -> None:  # no diagnostic
+    ...
+```
+
+### `pytest_plugins` changed after it is assigned
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = []
+pytest_plugins.append("fixtures")
+```
+
+`test_it.py`:
+
+```py
+def test_it(anything) -> None:  # no diagnostic
+    ...
+```
+
+### A `conftest.py` of a sibling test directory
+
+Running the project's root loads `tests/conftest.py` before `src`'s tests are collected, so the
+plugins it names may serve them.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`tests/conftest.py`:
+
+```py
+pytest_plugins = ["fixtures"]
+```
+
+`src/test_it.py`:
+
+```py
+def test_it(anything) -> None:  # no diagnostic
+    ...
 ```
 
 ## Ordinary functions are untouched
