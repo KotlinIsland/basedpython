@@ -30,3 +30,11 @@ greet = lambda (name: str = "world") -> str: f"hello, {name}"
 reveal_type(greet())  # revealed: str
 reveal_type(greet("ty"))  # revealed: str
 ```
+
+## any type can be written in the signature
+
+```by
+pair = lambda (p: (int,) * 2) -> (int): p[0]
+reveal_type(pair((1, 2)))  # revealed: int
+assert pair((1, 2)) == 1
+```

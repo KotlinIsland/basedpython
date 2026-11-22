@@ -21,6 +21,7 @@ use std::cell::{Cell, RefCell};
 
 use ruff_python_ast::visitor::transformer::{Transformer, walk_expr};
 use ruff_python_ast::{Expr, Parameters, Stmt};
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 pub(crate) struct TypedLambda<'src> {
@@ -125,19 +126,27 @@ impl Transformer for TypedLambda<'_> {
         edits.push((TextRange::new(span.end() - one, span.end()), String::new()));
         // each `: annotation`, from the end of the name it follows
         for parameter in parameters {
-            if let Some(annotation) = parameter.annotation() {
+            // the annotation itself may be a node another pass put in its place, and its own
+            // range leaves out the parentheses around it
+            if parameter.annotation().is_some() {
                 edits.push((
-                    TextRange::new(parameter.name().range().end(), annotation.range().end()),
+                    TextRange::new(
+                        parameter.name().range().end(),
+                        parameter.as_parameter().range().end(),
+                    ),
                     String::new(),
                 ));
             }
         }
         // the ` -> return`, which sits between the list and the body's colon
         if let Some(returns) = lambda.returns.as_deref() {
-            edits.push((
-                TextRange::new(span.end(), returns.range().end()),
-                String::new(),
-            ));
+            let tail = TextRange::new(returns.range().end(), lambda.body.range().start());
+            let end = SimpleTokenizer::new(self.source, tail)
+                .skip_trivia()
+                .take_while(|token| token.kind() == SimpleTokenKind::RParen)
+                .last()
+                .map_or(returns.range().end(), |parenthesis| parenthesis.end());
+            edits.push((TextRange::new(span.end(), end), String::new()));
         }
     }
 }
@@ -192,6 +201,27 @@ mod tests {
         check(
             "f = lambda (s: str?): s ?? \"d\"\n",
             "f = lambda s: s if s is not None else \"d\"\n",
+        );
+    }
+
+    /// an operation in a type is replaced by what it folds to ahead of this, and what is cut is
+    /// cut whatever node stands there
+    #[test]
+    fn a_folded_annotation_is_stripped() {
+        check("f = lambda (x: (int,) * 2): x\n", "f = lambda x: x\n");
+        let out = transpile(
+            "f = lambda (*, x: 1 + 1 = 2, y: int) -> 1 + 1: x\n",
+            &crate::Config::test_default(),
+        )
+        .unwrap();
+        assert!(out.ends_with("f = lambda *, x = 2, y: x\n"), "{out}");
+    }
+
+    #[test]
+    fn a_parenthesized_annotation_is_stripped() {
+        check(
+            "f = lambda (x: (int), *a: (int), y: (str) = \"a\", **k: (int)) -> (int): (x)\n",
+            "f = lambda x, *a, y = \"a\", **k: (x)\n",
         );
     }
 
