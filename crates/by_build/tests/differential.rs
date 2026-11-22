@@ -51381,6 +51381,53 @@ Green ab 1.0 frozenset
 }
 
 #[test]
+fn a_loop_shares_its_bindings_where_the_project_asks_for_pythons() {
+    let source = "\
+def functions() -> list[int]:
+    made = []
+    for i in range(3):
+        made.append(lambda: i)
+    return [f() for f in made]
+
+def defined() -> list[int]:
+    made = []
+    for i in range(3):
+        def g() -> int:
+            return i
+        made.append(g)
+    return [f() for f in made]
+
+def generated():
+    for i in range(2):
+        yield lambda: i
+
+def comprehended() -> list[int]:
+    return [f() for f in [lambda: i for i in range(3)]]
+";
+    let calls = [
+        "m.functions()",
+        "m.defined()",
+        "[f() for f in list(m.generated())]",
+        "m.comprehended()",
+    ];
+    // a generator's closures over a binding of their own are not lowered, and neither is a
+    // comprehension counting in a cell its closures share
+    for (unique_loop_bindings, left) in [(true, &["generated"][..]), (false, &["comprehended"])] {
+        agree_built(
+            &format!("loopbindings{unique_loop_bindings}"),
+            source,
+            &calls,
+            Left::Exactly(left),
+            by_irbuild::Language::BasedPython,
+            Config {
+                unique_loop_bindings,
+                ..Config::default()
+            },
+        );
+    }
+}
+
+#[test]
 fn a_type_test_imports_the_module_its_class_is_in_when_python_does() {
     // `held` is imported by nothing but the test, so it runs at the first one that reads it
     let modules = [

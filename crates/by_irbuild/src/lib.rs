@@ -101,14 +101,6 @@ impl Language {
         }
     }
 
-    /// whether each iteration of a loop gets its own binding
-    ///
-    /// python shares one binding across a whole loop, so a closure made inside it
-    /// sees the last value. basedpython gives each iteration its own
-    fn unique_loop_bindings(self) -> bool {
-        matches!(self, Self::BasedPython)
-    }
-
     /// whether a parameter default that is not an immediate is evaluated once, where
     /// the `def` stands
     ///
@@ -181,6 +173,7 @@ pub fn build_module<'a>(
     let database = database.into();
     let db = database.db;
     let target = database.target_version(model);
+    let unique_loop_bindings = language == Language::BasedPython && fallback.unique_loop_bindings;
     let mut module = ModuleIr::new(module_name);
     let twin = match language {
         Language::BasedPython => match Twin::of(database, model, suite, &fallback, target) {
@@ -685,6 +678,7 @@ pub fn build_module<'a>(
         soundness: &soundness,
         private: &private,
         types: &types,
+        unique_loop_bindings,
         written: &written,
         recheck_licences,
         bind_functions_early,
@@ -1483,7 +1477,7 @@ fn lower_generator(
         )
         .collect();
     let never_written: HashSet<String> = bound.difference(&written).cloned().collect();
-    let per_iteration = if unit.language.unique_loop_bindings() {
+    let per_iteration = if unit.unique_loop_bindings {
         closures::loop_targets(&function.body)
     } else {
         HashSet::new()
@@ -7942,7 +7936,7 @@ fn lower_function_with_receiver(
     let never_written: HashSet<String> = bound.difference(&written).cloned().collect();
     // with per-iteration bindings a captured loop target is a *copy* rather than a
     // shared cell, and the environment holding it is re-allocated at each closure
-    let per_iteration = if unit.language.unique_loop_bindings() {
+    let per_iteration = if unit.unique_loop_bindings {
         closures::loop_targets(&function.body)
     } else {
         HashSet::new()
@@ -8573,9 +8567,8 @@ struct PropertyHalves {
 struct Unit<'a> {
     /// the environment the module is being checked in, which every type query needs
     env: &'a ProgramEnvironment<'a>,
-    /// the language the source is written in, which two lowerings here have to ask
-    /// about: whether a captured loop target is a shared cell or a per-closure copy,
-    /// and whether a computed parameter default is snapshotted at the `def`
+    /// the language the source is written in, which says whether a computed parameter default
+    /// is snapshotted at the `def`
     language: Language,
     /// the runtime soundness checks the interpreted build makes — see
     /// [`LowerOptions::soundness`]
@@ -8584,6 +8577,11 @@ struct Unit<'a> {
     private: &'a module_private::ModulePrivate<'a>,
     /// the module's type expressions, and what each is evaluated as
     types: &'a evaluated_types::EvaluatedTypes<'a>,
+    /// whether each iteration of a loop gets its own binding
+    ///
+    /// python shares one binding across a whole loop, so a closure made inside it sees the last
+    /// value. basedpython gives each iteration its own, unless the project asks for python's
+    unique_loop_bindings: bool,
     /// the names the module spells, and how each parameter list in it that repeats `_` is
     /// lowered, which is what every parameter is published under
     written: &'a by_transforms::WrittenNames<'a>,
