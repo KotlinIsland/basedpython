@@ -12968,6 +12968,12 @@ fn emit_module_init(module: &ModuleIr) -> String {
                     "    if (By_CarryTypeParameters(by_twin[{slot}], {type_name}_OBJ) < 0) return -1;"
                 );
             }
+            if class.generic && module.basedpython {
+                let _ = writeln!(
+                    installed,
+                    "    if (By_CarryVariance(by_twin[{slot}], {type_name}_OBJ) < 0) return -1;"
+                );
+            }
             if publishes_generic_hook(module, class) {
                 let _ = writeln!(
                     installed,

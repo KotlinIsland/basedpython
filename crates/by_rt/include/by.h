@@ -8361,6 +8361,32 @@ static inline int By_CarryDoc(PyObject *twin, PyObject *type) {
     return 0;
 }
 
+/* what the runtime was told a class's type parameters vary by, told of the type as well
+ *
+ * the decorator a `.by` class with type parameters is written with tells it of the twin's
+ * class, in a table every module of the process asks, and the type is the one they ask about.
+ * as that decorator does, this leaves a class the table cannot hold untold */
+static inline int By_CarryVariance(PyObject *twin, PyObject *type) {
+    PyObject *name, *registry, *table, *codes;
+    if (twin == NULL || type == NULL || twin == type) return 0;
+    name = PyUnicode_FromString("_by_variance_registry");
+    if (name == NULL) return -1;
+    registry = PyImport_GetModule(name);
+    Py_DECREF(name);
+    if (registry == NULL) return PyErr_Occurred() ? -1 : 0;
+    table = PyObject_GetAttrString(registry, "table");
+    Py_DECREF(registry);
+    codes = table == NULL ? NULL : PyObject_CallMethod(table, "get", "O", twin);
+    if (codes != NULL && codes != Py_None) (void)PyObject_SetItem(table, type, codes);
+    Py_XDECREF(codes);
+    Py_XDECREF(table);
+    if (PyErr_Occurred()) {
+        if (!PyErr_ExceptionMatches(PyExc_Exception)) return -1;
+        PyErr_Clear();
+    }
+    return 0;
+}
+
 /* the dataclass bookkeeping that has no slot to fill, carried off the twin's class
  *
  * `__dataclass_fields__` is a dict of `dataclasses.Field` objects and `__dataclass_params__`

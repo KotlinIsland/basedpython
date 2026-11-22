@@ -299,6 +299,10 @@ M0, M1 and M2 are done. what exists:
     class that writes one is declined, and one a base brings leaves the class to its interpreted
     definition at import
 
+- **variance** — what a class's type parameters vary by is told to a table every module of the
+    process asks, by a decorator the transpiler writes above the class. module init tells it the
+    same of the emitted type
+
 - **type expressions** — the ones a frame evaluates: the type arguments of `Box[int](1)`
     and those a typing construct is handed, `cast(list[int], xs)`. the checker's type for
     each node in one is the type it denotes, so each is lowered as the object python makes

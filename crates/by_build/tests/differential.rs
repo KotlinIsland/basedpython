@@ -51381,6 +51381,42 @@ Green ab 1.0 frozenset
 }
 
 #[test]
+fn a_compiled_class_is_told_what_its_type_parameters_vary_by() {
+    let Some(project) = AgreeingProject::new(
+        "varies",
+        &[(
+            "m",
+            "\
+class Held[out T]:
+    def __init__(self, x: T):
+        self._x = x
+
+    def get(self) -> T:
+        return self._x
+
+frozen data class Frozen[T]:
+    t: T
+
+def made() -> object:
+    return Held[int](1)
+",
+        )],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import sys, m
+told = sys.modules['_by_variance_registry'].table
+print(type(m.Held.get).__name__ == ('method_descriptor' if native else 'function'))
+print(told[m.Held], told[m.Frozen], told[type(m.made())])
+",
+        "True\n(1,) (1,) (1,)",
+    );
+}
+
+#[test]
 fn a_subscript_passes_keywords_to_a_compiled_class() {
     let Some(project) = AgreeingProject::new(
         "kwsubscript",
