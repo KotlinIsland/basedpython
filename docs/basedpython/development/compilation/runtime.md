@@ -1516,6 +1516,29 @@ lands in the instance's dict, as python's does, and that entry is what a read of
 answers, and what `vars()` names where the layout puts the field, until a write reaching
 the field's own descriptor again takes its place
 
+a class decorator moved to module init is not read with the rest: init applies it to the
+emitted type itself rather than reading what it did to the interpreted one, so a plain
+value it puts over a field reaches the type, and the module stays compiled. python's write
+in `__init__` then lands in the instance's dict beside the layout, as it does in python's,
+and reads, `vars()` and the state `copy` and `pickle` take answer as python's do:
+
+```python
+def default_x(cls):
+    cls.x = 0
+    return cls
+
+
+@default_x  # the last statement of its module, so the decorator runs at module init
+class Sub(Base):
+    def __init__(self) -> None:
+        super().__init__()  # `Base.__init__` assigns `self.x`
+        self.y = 2
+
+
+# from another module
+vars(mod.Sub())  # both: {'x': 1, 'y': 2}
+```
+
 once the module has been imported, a class another class extends takes a write as python's
 does, and a data descriptor written onto it, or onto a class over it, is honoured the same
 way: `Base.x = property(...)` from another module reaches every instance of `Base` and of
