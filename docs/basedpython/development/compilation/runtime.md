@@ -55,6 +55,13 @@ a type spec does not add. a class that reads or writes either is left to its
 interpreted definition, and so is one whose attribute name is only known at
 runtime, which is what a `setattr` on the receiver is.
 
+a class over `type` has no fields at all. an instance of it is a class, and what one of
+its methods assigns on the receiver goes through `type`'s own `__setattr__` into that
+class's namespace, where the class's instances read it too; python does not let such a
+class declare `__slots__` either. so a metaclass assigning on its receiver, as
+`cls.tag = name` in its `__init__` does, is left to its interpreted definition, and one
+that assigns nothing there is compiled
+
 #### the dict beside the layout
 
 the layout is not the whole instance. python lets a program give an object a name
@@ -1490,7 +1497,10 @@ each class for it:
     whose type answers the name with anything but the field's own descriptor is read and
     written through the attribute, as python reads and writes it. it is the same whatever
     wrote it: an assignment or a `setattr` in the module body, a class decorator, a
-    metaclass's `__prepare__` or `__init__`, an `__init_subclass__` or a `__set_name__`
+    metaclass's `__prepare__` or `__init__`, an `__init_subclass__` or a `__set_name__`. a
+    metaclass whose `__init__` assigns on the class it makes is interpreted, as [what the
+    layout is made of](#what-the-layout-is-made-of) says, so a class it makes after import,
+    by being called, holds what it assigned too
 - anything else, and anything at all over a field the class lays out itself, leaves the
     whole module interpreted
 

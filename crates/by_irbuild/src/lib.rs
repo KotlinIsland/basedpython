@@ -6790,6 +6790,18 @@ fn class_fields(
     } else {
         spec_built_where_needed(db, env, model, suite, class, base.as_ref(), layouts, fields)?
     };
+    // an instance of a class over `type` is itself a class, and what a method assigns on it
+    // goes through `type`'s own `__setattr__` into that class's namespace, where every
+    // instance of it reads the value: `cls.tag = "meta"` in a metaclass's `__init__`. python
+    // gives such a class no `__slots__` either, so there is no layout to keep it in
+    if let Some(field) = fields.first()
+        && derives_from_type(db, model, class)
+    {
+        return Err(Decline::new(format!(
+            "`{}` is assigned on an instance of a class over `type`, which keeps it in the namespace of the class that instance is",
+            field.name
+        )));
+    }
     metaclass_carries_the_body(db, model, class, base.as_ref(), layouts)?;
     runs_no_written_init_subclass(suite, class, base.as_ref(), layouts)?;
     leaves_subclasses_to_generic(class)?;
@@ -6802,6 +6814,21 @@ fn class_fields(
         }
     }
     Ok(fields)
+}
+
+/// whether `class` has `type` in its MRO, read off the class its statement binds and, for a
+/// decorated one whose name holds whatever the decorator handed back, off each base
+fn derives_from_type(
+    db: &dyn ty_python_semantic::Db,
+    model: &SemanticModel<'_>,
+    class: &ast::StmtClassDef,
+) -> bool {
+    ty_python_semantic::basedpython_class_type(model, class)
+        .is_some_and(|ty| ty.is_subclass_of_type(db))
+        || class.bases().iter().any(|base| {
+            base.inferred_type(model)
+                .is_some_and(|ty| ty.is_subclass_of_type(db))
+        })
 }
 
 /// refuse a class where a field and a method of the class, or of a base of ours, share a

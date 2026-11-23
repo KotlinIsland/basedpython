@@ -25728,6 +25728,56 @@ class Keyed(metaclass=ABCMeta):
 }
 
 #[test]
+fn a_metaclass_assigning_on_its_receiver_is_left_to_its_interpreted_definition() {
+    // an instance of a class over `type` is itself a class, and `cls.tag = ...` goes
+    // through `type`'s own `__setattr__` into that class's namespace, where its instances
+    // read it. python gives a metaclass no `__slots__`, so there is no layout to keep it in
+    // and the metaclass is left to its interpreted definition. one assigning nothing on
+    // its receiver stays compiled
+    let dir = agree_python_built_leaving(
+        "metareceiver",
+        "\
+class Meta(type):
+    def __init__(cls, name, bases, ns):
+        super().__init__(name, bases, ns)
+        cls.tag = name.lower()
+
+    def bump(cls) -> int:
+        cls.count = getattr(cls, \"count\", 0) + 1
+        return cls.count
+
+
+class Quiet(type):
+    def describe(cls) -> str:
+        return cls.__name__
+
+
+class M(metaclass=Meta):
+    pass
+
+
+def made() -> object:
+    c = Meta(\"C\", (), {})
+    return (c.tag, c().tag, \"tag\" in c.__dict__, c.bump(), c.bump(), c().count)
+",
+        &[
+            "(m.M.tag, m.M().tag, 'tag' in m.M.__dict__)",
+            "m.made()",
+            "m.Quiet('Q', (), {}).describe()",
+        ],
+        &["Meta"],
+    );
+    if let (Some(dir), Some((python, _))) = (dir, environment()) {
+        let kind = run(
+            &python,
+            &dir,
+            "import by_diff_metareceiver as m\nprint(type(m.Quiet.describe).__name__)\n",
+        );
+        assert_eq!(kind, "method_descriptor");
+    }
+}
+
+#[test]
 fn a_metaclass_that_remakes_a_class_level_constant_is_turned_down_after_the_call() {
     // the constants go into the namespace the metaclass is handed, which is enough for a
     // metaclass that only *reads* one. an `EnumType` does not read them: it builds a
@@ -53735,7 +53785,9 @@ fn a_property_put_over_a_field_outside_the_class_body_takes_python_s_writes() {
     // lays out, by a way other than its body binding it. the base's compiled `__init__`
     // asks the instance's type, so the setter takes its write and the field is never
     // written: the instance's `vars()`, and what `copy` and `pickle` take from it, hold
-    // only what the setter stored, as python's do. `P`, made by a call, is the same
+    // only what the setter stored, as python's do. `P`, made by a call, is the same.
+    // `Meta` assigns on its receiver, so it is left to its interpreted definition, and the
+    // class it makes holds what it assigned
     let Some(project) = AgreeingProject::new(
         "derivedpropertyover",
         &[
@@ -53832,7 +53884,7 @@ class Owned(Base):
 ",
             ),
         ],
-        &["Decorated", "Mid", "Hooked"],
+        &["Decorated", "Mid", "Hooked", "Meta"],
     ) else {
         return;
     };

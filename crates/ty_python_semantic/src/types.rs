@@ -3351,6 +3351,19 @@ impl<'db> Type<'db> {
         self.to_class_type(db).is_some()
     }
 
+    /// Whether this type is a class with `type` in its MRO, whose instances are classes.
+    ///
+    /// The native backend needs it: what such a class's methods assign on their receiver
+    /// lands in the receiving class's own namespace, which no instance layout can hold.
+    pub fn is_subclass_of_type(self, db: &'db dyn Db) -> bool {
+        self.to_class_type(db).is_some_and(|class| {
+            class
+                .iter_mro(db)
+                .filter_map(ClassBase::into_class)
+                .any(|base| base.is_known(db, KnownClass::Type))
+        })
+    }
+
     /// The name of this class's metaclass, where the type is a class and its metaclass
     /// settles on one class rather than on a union or a gradual type.
     ///
