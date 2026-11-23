@@ -12686,14 +12686,30 @@ fn emit_module_init(module: &ModuleIr) -> String {
                 );
             }
         }
+        // a class the install gate can stand down carries nothing onto its type: where it
+        // stood down its name keeps the interpreted definition, and the type is NULL where
+        // its construction refused or was built and never installed. so each step below
+        // that writes onto the type waits on that class's own install
+        let carry = |slot: usize, class: &ClassIr, step: String| -> String {
+            if install_gate(module, &held, class).is_empty() {
+                return format!("    {step}\n");
+            }
+            let type_name = class.type_name(module.name.dotted());
+            format!(
+                "    if ({type_name} != NULL && by_type[{slot}] == {type_name}_OBJ) {{ {step} }}\n"
+            )
+        };
         // and the docstring, which the adoption leaves behind for the same reason. before
         // any class decorator init applies, which may write one of its own
         for (slot, class) in twins.iter().enumerate() {
-            let _ = writeln!(
-                adopt_init,
-                "    if (By_CarryDoc(by_twin[{slot}], {}_OBJ) < 0) return -1;",
-                class.type_name(module.name.dotted())
-            );
+            adopt_init.push_str(&carry(
+                slot,
+                class,
+                format!(
+                    "if (By_CarryDoc(by_twin[{slot}], {}_OBJ) < 0) return -1;",
+                    class.type_name(module.name.dotted())
+                ),
+            ));
         }
         // the dataclass bookkeeping the adoption above leaves behind because it is spelled
         // as a dunder. it has no slot, so nothing about it can disagree with one — and it
@@ -12703,24 +12719,30 @@ fn emit_module_init(module: &ModuleIr) -> String {
             if !class.dataclass {
                 continue;
             }
-            let _ = writeln!(
-                adopt_init,
-                "    if (By_CarryDataclassMembers(by_twin[{slot}], {}_OBJ) < 0) return -1;",
-                class.type_name(module.name.dotted())
-            );
+            adopt_init.push_str(&carry(
+                slot,
+                class,
+                format!(
+                    "if (By_CarryDataclassMembers(by_twin[{slot}], {}_OBJ) < 0) return -1;",
+                    class.type_name(module.name.dotted())
+                ),
+            ));
         }
         // after the carry, which is where a frozen data class takes the `__getstate__` its
         // decorator wrote, and after `__slots__` is in every type's dict, which is what
         // `copyreg` reads. a class with a dict view answers its own state already
-        for class in &twins {
+        for (slot, class) in twins.iter().enumerate() {
             if slot_names(module, class).is_empty() || publishes_a_dict_view(module, class) {
                 continue;
             }
-            let _ = writeln!(
-                adopt_init,
-                "    if (By_PublishSlottedState({}_OBJ) < 0) return -1;",
-                class.type_name(module.name.dotted())
-            );
+            adopt_init.push_str(&carry(
+                slot,
+                class,
+                format!(
+                    "if (By_PublishSlottedState({}_OBJ) < 0) return -1;",
+                    class.type_name(module.name.dotted())
+                ),
+            ));
         }
         // and now that every type holds everything its body gave it, the methods those
         // values captured. this waits for the adoption because a table a factory installed

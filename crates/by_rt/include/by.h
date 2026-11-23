@@ -11005,6 +11005,7 @@ static inline int By_PublishSlottedState(PyObject *type) {
     const char *const *name;
     PyObject *method;
     Py_ssize_t expected = PyBaseObject_Type.tp_basicsize, names;
+    if (owner == NULL) return 0;
     if (PyType_IsSubtype(owner, &PyList_Type) || PyType_IsSubtype(owner, &PyDict_Type)) return 0;
     for (name = asked; *name != NULL; name++) {
         int same = By_AnswersAsObject(type, *name);

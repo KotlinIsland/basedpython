@@ -53064,6 +53064,29 @@ print(type(a.Root.r).__name__ == ('method_descriptor' if native else 'function')
 }
 
 #[test]
+fn a_slotted_class_whose_type_refuses_at_import_stands_down_alone() {
+    // `argparse.Namespace` is read from a stub, so only the import finds it a heap type and
+    // leaves `Held` to its interpreted definition. nothing compiled reads `Held`, so the rest
+    // of the module stays compiled, and nothing is written onto the type that was never built
+    agree(
+        "slottedstandsdown",
+        "\
+import argparse
+
+class Held(argparse.Namespace):
+    __slots__ = (\"y\",)
+
+def kept() -> int:
+    return 3
+",
+        &[
+            "(lambda h: (setattr(h, 'y', 2), h.y, isinstance(h, __import__('argparse').Namespace))[1:])(m.Held())",
+            "m.kept()",
+        ],
+    );
+}
+
+#[test]
 fn a_python_class_over_a_subscripted_base_leaves_the_base_interpreted() {
     let Some(compiled) = agree_python_built_leaving(
         "basesubscriptpy",
