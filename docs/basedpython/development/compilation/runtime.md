@@ -1478,7 +1478,8 @@ could not stand on the emitted type: where it names another base beside it, or b
 name of one of its fields, and where the other module can run while this one is still
 being imported, since a class built then stands on the interpreted definition the emitted
 type goes on to replace. `from pkg import *` counts as importing each submodule
-`pkg`'s `__all__` names
+`pkg`'s `__all__` names, and an import under `typing`'s own `TYPE_CHECKING` as one python
+never runs, where a `TYPE_CHECKING` the module binds to anything else counts as running
 
 a module imported by anything but a statement — `importlib.import_module`, `__import__`,
 `exec` — is not read. where such an import runs while this module is still being imported
