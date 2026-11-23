@@ -32999,6 +32999,46 @@ def proven() -> float:
 }
 
 #[test]
+fn a_loop_over_an_unboxed_list_sees_what_its_body_appends() {
+    agree_python(
+        "growingbuffer",
+        "\
+def grown() -> list[float]:
+    xs = [1.0, 2.0]
+    out: list[float] = []
+    for x in xs:
+        out.append(x)
+        if len(xs) < 6:
+            xs.append(x + 1)
+    return out
+
+def grown_by_a_callee() -> float:
+    xs = [1.0, 2.0]
+    total = 0.0
+    for x in xs:
+        total += x
+        if len(xs) < 6:
+            grow(xs)
+    return total
+
+def grow(xs: list[float]) -> None:
+    xs.append(1.5)
+
+def replaced() -> list[float]:
+    xs = [1.0, 2.0]
+    out: list[float] = []
+    for x in xs:
+        out.append(x)
+        x = 7.0
+        xs = [3.0, 4.0, 5.0]
+    out.append(x)
+    return out
+",
+        &["m.grown()", "m.grown_by_a_callee()", "m.replaced()"],
+    );
+}
+
+#[test]
 fn a_counter_tagged_inside_a_narrowed_loop_agrees_at_the_edges_of_the_short_range() {
     // inside a loop duplicated behind a narrowed bound, a counter the guard has just kept
     // below the bound, and whose writes keep it from ever falling below the short range,

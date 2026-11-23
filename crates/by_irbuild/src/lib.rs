@@ -10440,7 +10440,9 @@ fn buffer_safe(body: &[Stmt], name: &str, arrays: &ArrayEditions) -> bool {
                 }
             }
             Stmt::AnnAssign(node) => note(&node.target, &mut safe),
-            Stmt::For(node) => note(&node.iter, &mut safe),
+            // python reads a list's length at each step, and a loop over a buffer reads it
+            // once
+            Stmt::For(node) if !grows(&node.body, name) => note(&node.iter, &mut safe),
             _ => {}
         }
         for expr in crate::closures::statement_expressions(stmt) {
@@ -10498,6 +10500,25 @@ fn buffer_safe(body: &[Stmt], name: &str, arrays: &ArrayEditions) -> bool {
         }
     }
     mentions.iter().all(|mention| safe.contains(mention))
+}
+
+/// whether `body` may append to the buffer `name` holds, itself or by handing it to a callee
+fn grows(body: &[Stmt], name: &str) -> bool {
+    let is_name =
+        |expr: &Expr| matches!(expr, Expr::Name(candidate) if candidate.id.as_str() == name);
+    let mut grows = false;
+    for stmt in walk(body) {
+        for expr in crate::closures::statement_expressions(stmt) {
+            crate::closures::visit_expressions(expr, &mut |child| {
+                let Expr::Call(call) = child else { return };
+                let measures =
+                    matches!(call.func.as_ref(), Expr::Name(callee) if callee.id.as_str() == "len");
+                grows |= matches!(call.func.as_ref(), Expr::Attribute(method) if is_name(&method.value))
+                    || (!measures && call.arguments.args.iter().any(is_name));
+            });
+        }
+    }
+    grows
 }
 
 /// how a nested function answers for its annotations, where it wrote any — the factory
