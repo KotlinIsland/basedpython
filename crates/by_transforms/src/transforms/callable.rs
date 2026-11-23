@@ -18,6 +18,7 @@
 //!                                  def __call__(self, a: "int") -> "str": ...`
 //!                              and the annotation becomes `_Callable_<hash>`
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hash::Hash;
@@ -33,6 +34,7 @@ use ruff_python_ast::{
 };
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::RuntimeSpelling;
+use ty_python_semantic::types::SpecialFormType;
 
 use super::annotation::{callable_tuple_parameters, is_tuple_type, is_unpacked_variadic};
 use super::ast_driver::{Lowering, PassContext, TypeAwarePass};
@@ -47,7 +49,7 @@ use super::type_expr_walker::{
 };
 use super::unpack::ITERABLE_TYPE_ALIASES;
 use crate::config::{Config, FloatLiteralLowering};
-use crate::type_info::{TypeInfo, UnpackedKwargsLowering};
+use crate::type_info::{Reading, TypeInfo, UnpackedKwargsLowering};
 
 /// the lowerings [`CallableSyntax::lower_type_expr`] writes itself, wherever it prints a type
 /// expression, a symbolic fold and a synthesized type's class among them when it is handed the
@@ -158,6 +160,10 @@ pub(crate) struct CallableSyntax<'src> {
     /// which [`RuntimeVariancePass`](super::runtime_variance::RuntimeVariancePass) would have
     /// written were this lowerer not writing it instead
     telling_variance: bool,
+    /// why the reads the paths that reach them read differently have no spelling right on every
+    /// path, one each, which the pass refuses the transpile over. asked while writing, which
+    /// borrows the lowerer as it is
+    conflicts: RefCell<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -211,6 +217,7 @@ impl<'src> CallableSyntax<'src> {
             copied: Vec::new(),
             writing_markers: false,
             telling_variance: false,
+            conflicts: RefCell::new(Vec::new()),
         }
     }
 
@@ -551,7 +558,9 @@ impl<'src> CallableSyntax<'src> {
 
     /// How the operand of a bare `**X` expands, per ty's classifier.
     fn unpacked_kwargs(&self, expr: &Expr) -> Option<UnpackedKwargsLowering> {
-        self.types.and_then(|types| types.unpacked_kwargs(expr))
+        self.types
+            .and_then(|types| self.agreed(types.unpacked_kwargs(expr)))
+            .flatten()
     }
 
     /// `(prefix, paramspec_name)` if the last arrow parameter is a bare `**P` naming an
@@ -848,9 +857,28 @@ impl<'src> CallableSyntax<'src> {
     /// value
     fn is_metadata(&self, subscript: &ExprSubscript, index: usize) -> bool {
         index > 0
-            && self
-                .types
-                .is_some_and(|types| types.is_annotated_form(&subscript.value))
+            && self.types.is_some_and(|types| {
+                self.agreed(types.subscript_reading(&subscript.value))
+                    == Some(Some(SpecialFormType::Annotated))
+            })
+    }
+
+    /// the reading the paths that reach a read agree on, keeping why they do not where they
+    /// don't
+    fn agreed<T>(&self, reading: Reading<T>) -> Option<T> {
+        match reading {
+            Reading::Agreed(reading) => Some(reading),
+            Reading::Conflict(conflict) => {
+                self.conflicts.borrow_mut().push(conflict);
+                None
+            }
+        }
+    }
+
+    /// why the reads the paths that reach them read differently have no spelling right on every
+    /// path, one each
+    fn take_conflicts(&mut self) -> Vec<String> {
+        self.conflicts.take()
     }
 
     /// the argument at `index` of `subscript`, where it needs to be lowered
@@ -1401,8 +1429,8 @@ fn paramspec_tail<'ct>(
     types: Option<&dyn TypeInfo>,
 ) -> Option<(&'ct [Expr], &'ct Expr)> {
     ct.parameter_pack_tail().filter(|(_, pack)| {
-        types.and_then(|types| types.unpacked_kwargs(pack))
-            == Some(UnpackedKwargsLowering::ParameterPack)
+        types.and_then(|types| types.unpacked_kwargs(pack).agreed())
+            == Some(Some(UnpackedKwargsLowering::ParameterPack))
     })
 }
 
@@ -1495,6 +1523,10 @@ fn synthetic_let_slice(expr: &Expr) -> Option<&Expr> {
 }
 
 impl TypeExprVisitor for CallableSyntax<'_> {
+    fn reading_conflict(&mut self, conflict: String) {
+        self.conflicts.get_mut().push(conflict);
+    }
+
     fn visit(&mut self, expr: &Expr, pos: TypePos) -> Recurse {
         // the type a name stands for is a question for what reads it as a type argument or
         // through an alias. a base or a bound that is a name is the thing itself
@@ -1675,6 +1707,7 @@ impl TypeAwarePass for CallableSyntaxPass<'_> {
         // callable type) — the dedicated leaf passes' own import requests are
         // dropped along with their edits when our edit wins the overlap, so
         // they are re-requested here
+        ctx.errors.append(&mut inner.take_conflicts());
         let (imports, helpers) = inner.take_requirements();
         ctx.required_imports.extend(imports);
         ctx.runtime.extend(helpers);
@@ -2469,10 +2502,7 @@ mod tests {
     /// around it reads as
     #[test]
     fn a_read_inside_a_subscript_is_refused() {
-        for read in [
-            "A[int, A[int, (1, 2)]]",
-            "typing.Annotated[int, A[int, (1, 2)]]",
-        ] {
+        for read in ["A[int, A[int, (1, 2)]]", "list[A[int, (1, 2)]]"] {
             let refused = transpile(
                 &format!(
                     "import typing\n\
@@ -2490,6 +2520,32 @@ mod tests {
                 "{read}: {refused}"
             );
         }
+    }
+
+    /// a value of a class that is not final may be of a subclass that can be subscripted, so the
+    /// path that binds it reads as neither form
+    #[test]
+    fn a_path_of_a_class_that_is_not_final_reads_as_neither_form() {
+        let refused = transpile(
+            indoc! {"
+                import typing
+                class Base: ...
+                def make() -> Base: ...
+                def pick() -> bool: ...
+                A = typing.Annotated if pick() else make()
+                x = (A[int, (1, 2)]) -> int
+            "},
+            &Config::test_default(),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains(
+                "the paths that reach `A` disagree on whether it is a typing form: it is \
+                 `<special-form 'typing.Annotated'>` on one path and `Base`, which is not a \
+                 typing form, on another"
+            ),
+            "{refused}"
+        );
     }
 
     /// paths that bind `typing.Annotated` and `typing.Literal` disagree on which form the name is

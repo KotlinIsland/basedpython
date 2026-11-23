@@ -41,7 +41,8 @@ use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, Lowering, PassContext, TypeAwarePass};
 use super::repeated_underscore::WrittenNames;
-use crate::type_info::TypeInfo;
+use crate::type_info::{Reading, TypeInfo};
+use ty_python_semantic::types::SpecialFormType;
 
 pub(crate) struct ClassSubscriptPass<'src> {
     pub(crate) written: WrittenNames<'src>,
@@ -57,6 +58,9 @@ struct ClassSubscripts<'a> {
     /// whether the expression being visited is read as a type: a type argument of a
     /// subscript that specializes its value, or the type a test asks about
     in_type: bool,
+    /// why the subscripts whose value the paths that reach it read differently have no spelling
+    /// right on every path, one each, which the pass refuses the transpile over
+    conflicts: Vec<String>,
 }
 
 /// whether `expr` holds a subscript this would write as a call of its helper, were `expr` read
@@ -139,12 +143,23 @@ impl ClassSubscripts<'_> {
             ));
         }
         self.visit_reading(&subscript.value, false);
-        if self.types.is_literal_form(&subscript.value) {
+        // the reading decides only which subscripts of the slice this writes, so where the paths
+        // disagree on it they disagree on what this writes when the slice holds one it would
+        let form = match self.types.subscript_reading(&subscript.value) {
+            Reading::Agreed(form) => form,
+            Reading::Conflict(conflict) => {
+                if holds_doubted_subscript(self.types, &subscript.slice, self.min_version) {
+                    self.conflicts.push(conflict);
+                }
+                None
+            }
+        };
+        if form == Some(SpecialFormType::Literal) {
             return;
         }
         match subscript.slice.as_ref() {
             Expr::Tuple(tuple)
-                if !tuple.parenthesized && self.types.is_annotated_form(&subscript.value) =>
+                if !tuple.parenthesized && form == Some(SpecialFormType::Annotated) =>
             {
                 for (index, element) in tuple.elts.iter().enumerate() {
                     self.visit_reading(element, specializes && index == 0);
@@ -230,8 +245,10 @@ impl TypeAwarePass for ClassSubscriptPass<'_> {
             edits: Vec::new(),
             runtime: Vec::new(),
             in_type: false,
+            conflicts: Vec::new(),
         };
         subscripts.visit_body(stmts);
+        ctx.errors.append(&mut subscripts.conflicts);
         ctx.runtime.extend(subscripts.runtime);
         ctx.template_edits.extend(subscripts.edits);
     }

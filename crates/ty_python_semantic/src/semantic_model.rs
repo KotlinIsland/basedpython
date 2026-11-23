@@ -96,17 +96,14 @@ pub enum MethodReceiver {
     Class,
 }
 
-/// basedpython: how a subscript of a name reads on every path that reaches it, as
-/// `typing.Annotated` or `typing.Literal`, whose subscripts are written apart from any other's, or
-/// as neither — see [`SemanticModel::typing_form_reading`]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FormReading {
-    /// the form on every path that can subscript it
-    Form(SpecialFormType),
-    /// neither form on any path
-    NotForm,
-    /// one reading on one path and another on another, said so
-    Conflict(String),
+/// basedpython: what a name binds on each path that reaches it, apart from the dynamic paths, which
+/// constrain nothing, as gradual typing reads them — see [`SemanticModel::reference_paths`]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReferencePaths<'db> {
+    /// what each path that is not dynamic binds
+    pub paths: Vec<Type<'db>>,
+    /// the dynamic paths
+    pub dynamic: Vec<Type<'db>>,
 }
 
 /// The primary interface the LSP should use for querying semantic information about a [`File`].
@@ -1252,97 +1249,59 @@ impl<'db> SemanticModel<'db> {
         )
     }
 
-    /// basedpython: whether `expr` is `typing.Annotated`, whatever name it is reached by, whose
-    /// arguments after the first are values — see [`Self::typing_form_reading`]
-    pub fn is_annotated_form(&self, expr: &Expr) -> bool {
-        self.typing_form_reading(expr) == FormReading::Form(SpecialFormType::Annotated)
-    }
-
-    /// basedpython: whether `expr` is `typing.Literal`, whatever name it is reached by, whose
-    /// arguments are values — see [`Self::typing_form_reading`]
-    pub fn is_literal_form(&self, expr: &Expr) -> bool {
-        self.typing_form_reading(expr) == FormReading::Form(SpecialFormType::Literal)
-    }
-
-    /// basedpython: how a subscript of `expr` reads on every path that reaches it: as
-    /// `typing.Annotated` or `typing.Literal`, whose subscripts are written apart from any
-    /// other's, or as neither. a type variable with a bound reads as the bound (an unannotated
-    /// parameter holds one, bound by its default). a dynamic path constrains nothing, as gradual
-    /// typing reads it, and nor does one the checker says no subscript can succeed on. where two
-    /// paths read it differently no one spelling of the subscript is right on both, and the
-    /// reading is a conflict
-    pub fn typing_form_reading(&self, expr: &Expr) -> FormReading {
-        let env = self.program_environment();
-        let form_of = |member: Type<'db>| match member {
-            Type::SpecialForm(form @ (SpecialFormType::Annotated | SpecialFormType::Literal)) => {
-                Some(form)
-            }
-            _ => None,
-        };
-        let paths: Vec<(Type<'db>, Option<SpecialFormType>)> = self
-            .type_of_reference(expr)
+    /// basedpython: what `expr` binds on each path that reaches it, as
+    /// `type_of_reference` answers, with the dynamic paths apart
+    pub fn reference_paths(&self, expr: &Expr) -> ReferencePaths<'db> {
+        self.type_of_reference(expr)
             .map(|ty| self.paths_of(ty))
             .unwrap_or_default()
+    }
+
+    /// basedpython: what `expr` binds on each path that reaches it where a subscript of it can
+    /// succeed, with the typing form whose subscript is written apart from any other's,
+    /// `typing.Annotated` or `typing.Literal`, it is on that path, if either. a type variable with
+    /// a bound binds what the bound does (an unannotated parameter holds one, bound by its
+    /// default). a dynamic path is left out, as it constrains nothing, and so is a path no
+    /// runtime value of which can be subscripted
+    pub fn typing_form_paths(&self, expr: &Expr) -> Vec<(Type<'db>, Option<SpecialFormType>)> {
+        let env = self.program_environment();
+        self.reference_paths(expr)
+            .paths
             .into_iter()
             .flat_map(|path| match path {
                 Type::TypeVar(typevar) => typevar
                     .typevar(self.db)
                     .upper_bound(self.db, &env)
-                    .map_or_else(|| vec![path], |bound| self.paths_of(bound)),
+                    .map_or_else(|| vec![path], |bound| self.paths_of(bound).paths),
                 path => vec![path],
             })
             .filter(|path| !path.is_never_subscriptable(self.db, &env))
-            .map(|path| (path, form_of(path)))
-            .collect();
-        let Some(&(first, first_form)) = paths.first() else {
-            return FormReading::NotForm;
-        };
-        let Some(&(other, other_form)) = paths.iter().find(|(_, form)| *form != first_form) else {
-            return first_form.map_or(FormReading::NotForm, FormReading::Form);
-        };
-        let name = self.source_text_of(expr);
-        let first = first.display(self.db, &env);
-        let other = other.display(self.db, &env);
-        let whether = |form, not_form| {
-            format!(
-                "the paths that reach `{name}` disagree on whether it is a typing form: it is \
-                 `{form}` on one path and `{not_form}`, which is not a typing form, on another, \
-                 and no one spelling of its subscript is right on both"
-            )
-        };
-        // the two readings differ, so where the first is neither form the other is one
-        FormReading::Conflict(match (first_form, other_form) {
-            (Some(_), Some(_)) => format!(
-                "the paths that reach `{name}` disagree on which typing form it is: it is \
-                 `{first}` on one path and `{other}` on another, and no one spelling of its \
-                 subscript is right on both"
-            ),
-            (Some(_), None) => whether(first, other),
-            (None, _) => whether(other, first),
-        })
+            .map(|path| {
+                let form = match path {
+                    Type::SpecialForm(
+                        form @ (SpecialFormType::Annotated | SpecialFormType::Literal),
+                    ) => Some(form),
+                    _ => None,
+                };
+                (path, form)
+            })
+            .collect()
     }
 
-    /// the members of `ty`, leaving out a dynamic one, which constrains nothing
-    fn paths_of(&self, ty: Type<'db>) -> Vec<Type<'db>> {
+    /// the members of `ty`, with the dynamic ones apart
+    fn paths_of(&self, ty: Type<'db>) -> ReferencePaths<'db> {
         let members = match ty {
             Type::Union(union) => union.elements(self.db).to_vec(),
             ty => vec![ty],
         };
-        members
-            .into_iter()
-            .filter(|member| !member.is_dynamic())
-            .collect()
-    }
-
-    /// the source `expr` is written as
-    fn source_text_of(&self, expr: &Expr) -> String {
-        source_text(self.db, self.file())[expr.range()].to_owned()
+        let (dynamic, paths) = members.into_iter().partition(Type::is_dynamic);
+        ReferencePaths { paths, dynamic }
     }
 
     /// basedpython: the type of `expr`, a name, or an attribute whose base is one: the one the
     /// checker inferred, or, where it inferred none (inside a callable type written as a value),
     /// what the name holds where it is read and the attribute of that
-    pub fn type_of_reference(&self, expr: &Expr) -> Option<Type<'db>> {
+    fn type_of_reference(&self, expr: &Expr) -> Option<Type<'db>> {
         if let Some(ty) = expr.inferred_type(self) {
             return Some(ty);
         }

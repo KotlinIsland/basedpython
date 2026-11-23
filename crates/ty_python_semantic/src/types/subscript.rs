@@ -6,6 +6,7 @@ use std::fmt::{self, Display};
 
 use compact_str::{CompactString, ToCompactString};
 use ruff_python_ast as ast;
+use ruff_python_ast::helpers::TypeModifier;
 
 use crate::subscript::{PyIndex, PySlice};
 use crate::types::special_form::TypeQualifier;
@@ -817,17 +818,41 @@ fn typed_dict_subscript<'db>(
 }
 
 impl<'db> Type<'db> {
-    /// basedpython: whether a subscript of a value of this type cannot succeed whatever it is
-    /// subscripted with: the checker's own "not subscriptable" answer
+    /// basedpython: whether no runtime value of this type can be subscripted, whatever it is
+    /// subscripted with. that takes a type whose runtime class is known exactly, so that the
+    /// checker's lookup of the subscript dunders is the runtime's, and the checker's own "not
+    /// subscriptable" answer for it. a value of any other type may be of a subclass that defines
+    /// one
     pub(crate) fn is_never_subscriptable(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> bool {
-        matches!(
-            self.subscript(db, env, Type::unknown(), ast::ExprContext::Load, TypeContext::default()),
-            Err(error) if !error.any_method_available()
-        )
+        self.runtime_class_is_exact(db, env)
+            && matches!(
+                self.subscript(db, env, Type::unknown(), ast::ExprContext::Load, TypeContext::default()),
+                Err(error) if !error.any_method_available()
+            )
+    }
+
+    /// basedpython: whether every runtime value of this type is an instance of one class exactly,
+    /// or, for a class object, is one class exactly, whose metaclass is then known exactly too: a
+    /// literal, a function, an instance of a `@final` class or a `final A`, a class literal and
+    /// `type[A]` of a `@final` class
+    fn runtime_class_is_exact(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> bool {
+        match self {
+            Type::LiteralValue(_) | Type::FunctionLiteral(_) | Type::ClassLiteral(_) => true,
+            Type::NominalInstance(_) => self.nominal_class_is_exact(db, env),
+            Type::Restricted(restricted) => {
+                restricted.modifier(db) == TypeModifier::Final
+                    && matches!(restricted.value_type(db), Type::NominalInstance(_))
+            }
+            Type::SubclassOf(subclass_of) => subclass_of
+                .subclass_of()
+                .into_class(db, env)
+                .is_some_and(|class| class.is_final(db)),
+            _ => false,
+        }
     }
 
     pub(super) fn subscript(

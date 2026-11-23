@@ -16,7 +16,6 @@
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::any_over_expr;
-use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{Expr, Operator, PythonVersion, Stmt, UnaryOp};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -30,7 +29,8 @@ use crate::transforms::type_expr_walker::{
     Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type, keyword_field_value,
     narrowing_predicate, walk_type_positions_skipping, walk_value,
 };
-use crate::type_info::{TypeInfo, trailing_name};
+use crate::type_info::{Reading, TypeInfo, trailing_name};
+use ty_python_semantic::types::SpecialFormType;
 
 pub(crate) struct LiteralType<'src> {
     source: &'src str,
@@ -51,6 +51,9 @@ pub(crate) struct LiteralType<'src> {
     pub(crate) needs_literal_import: bool,
     /// every string the edits write as a literal type
     literal_strings: Vec<TextRange>,
+    /// why the subscripts whose value the paths that reach it read differently have no spelling
+    /// right on every path, one each, which the pass refuses the transpile over
+    conflicts: Vec<String>,
 }
 
 impl<'src> LiteralType<'src> {
@@ -71,6 +74,7 @@ impl<'src> LiteralType<'src> {
             edits: Vec::new(),
             needs_literal_import: false,
             literal_strings: Vec::new(),
+            conflicts: Vec::new(),
         }
     }
 
@@ -203,10 +207,17 @@ impl<'src> LiteralType<'src> {
                 self.emit_value_edits(&s.value);
                 return;
             }
-            if self.types.is_literal_form(&s.value) {
+            let form = match self.types.subscript_reading(&s.value) {
+                Reading::Agreed(form) => form,
+                Reading::Conflict(conflict) => {
+                    self.conflicts.push(conflict);
+                    return;
+                }
+            };
+            if form == Some(SpecialFormType::Literal) {
                 return;
             }
-            if self.types.is_annotated_form(&s.value) {
+            if form == Some(SpecialFormType::Annotated) {
                 if let Expr::Tuple(t) = s.slice.as_ref()
                     && !t.parenthesized
                     && let Some((first, metadata)) = t.elts.split_first()
@@ -401,6 +412,7 @@ impl TypeAwarePass for LiteralTypePass<'_> {
         let mut inner = LiteralType::new(self.source, self.written, types, self.float_literals);
         inner.union_operator_runs = self.union_operator_runs;
         walk_type_positions_skipping(stmts, Some(types), &ctx.claimed_type_op_ranges, &mut inner);
+        ctx.errors.append(&mut inner.conflicts);
         if inner.needs_literal_import {
             ctx.required_imports
                 .push(self.written.import_from("typing", &["Literal"]));
@@ -428,6 +440,10 @@ impl TypeExprVisitor for LiteralType<'_> {
 
     fn enter_root(&mut self, kind: RootKind) {
         self.in_application = kind == RootKind::Application;
+    }
+
+    fn reading_conflict(&mut self, conflict: String) {
+        self.conflicts.push(conflict);
     }
 }
 
@@ -558,40 +574,6 @@ fn flatten_into<'a>(expr: &'a Expr, source: Option<&str>, out: &mut Vec<&'a Expr
             flatten_into(&union.right, None, out);
         }
     }
-}
-
-/// why the subscripts and `**` unpackings of `stmts` have no spelling right on every path that
-/// reaches them, one message each — see [`TypeInfo::subscript_reading_conflict`] and
-/// [`TypeInfo::unpacking_reading_conflict`]
-pub(crate) fn reading_conflicts(stmts: &[Stmt], types: &dyn TypeInfo) -> Vec<String> {
-    struct Conflicts<'a> {
-        types: &'a dyn TypeInfo,
-        found: Vec<String>,
-    }
-
-    impl<'ast> Visitor<'ast> for Conflicts<'_> {
-        fn visit_expr(&mut self, expr: &'ast Expr) {
-            let conflict = match expr {
-                Expr::Subscript(subscript) => {
-                    self.types.subscript_reading_conflict(&subscript.value)
-                }
-                Expr::Starred(outer) => match &*outer.value {
-                    Expr::Starred(inner) => self.types.unpacking_reading_conflict(&inner.value),
-                    _ => None,
-                },
-                _ => None,
-            };
-            self.found.extend(conflict);
-            walk_expr(self, expr);
-        }
-    }
-
-    let mut conflicts = Conflicts {
-        types,
-        found: Vec::new(),
-    };
-    conflicts.visit_body(stmts);
-    conflicts.found
 }
 
 #[cfg(test)]
@@ -1213,6 +1195,49 @@ mod tests {
         check(
             "from typing import Annotated\na: Annotated[\"x\", \"meta\"]\n",
             "from typing import Annotated, Literal\na: Annotated[Literal[\"x\"], \"meta\"]\n",
+        );
+    }
+
+    /// no value of `None` can be subscripted, so the path that binds it constrains nothing and
+    /// the metadata is a value, as it is of `Annotated` on the other path
+    #[test]
+    fn a_path_bound_to_none_leaves_the_metadata_a_value() {
+        let out = transpile(
+            indoc! {"
+                try:
+                    from typing import Annotated
+                except ImportError:
+                    Annotated = None
+                def f(x: Annotated[int, (1, 2)]): ...
+            "},
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("def f(x: Annotated[int, (1, 2)]): ..."),
+            "{out}"
+        );
+    }
+
+    /// a subscript that runs as a value is written as it is, whatever the paths that reach its
+    /// value read it as
+    #[test]
+    fn a_subscript_written_as_a_value_is_not_refused() {
+        let out = transpile(
+            indoc! {"
+                import typing
+                forms = [typing.Annotated, typing.Literal]
+                f = forms[0]
+                x = f[int, \"meta\"]
+                y = [g[int, \"m\"] for g in forms]
+            "},
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("x = f[int, \"meta\"]")
+                && out.contains("y = [g[int, \"m\"] for g in forms]"),
+            "{out}"
         );
     }
 

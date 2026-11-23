@@ -30,8 +30,8 @@ use ruff_text_size::TextRange;
 use rustc_hash::FxHasher;
 pub use semantic_model::{
     Completion, DjangoLookupArgument, ExpectedStringLiteralCompletion, ExtensionOperatorRewrite,
-    FormReading, HasDefinition, HasType, ImplicitReceiverReference, LoweringModel,
-    MemberDefinition, MethodReceiver, NameKind, PreludeDunderReceiver, SemanticModel,
+    HasDefinition, HasType, ImplicitReceiverReference, LoweringModel, MemberDefinition,
+    MethodReceiver, NameKind, PreludeDunderReceiver, ReferencePaths, SemanticModel,
     basedpython_augmented_assignment_type, basedpython_class_type, star_imported_names,
 };
 use std::hash::BuildHasherDefault;

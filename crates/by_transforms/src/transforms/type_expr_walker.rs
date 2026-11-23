@@ -48,7 +48,8 @@ use ruff_python_ast::{CmpOp, Expr, ExprCompare, Operator, Parameters, Stmt, Type
 use ruff_text_size::{Ranged, TextRange};
 
 use super::type_is::replaced_guard;
-use crate::type_info::{TypeInfo, trailing_name};
+use crate::type_info::{Reading, TypeInfo, trailing_name};
+use ty_python_semantic::types::SpecialFormType;
 
 /// `a is T` written as a type, the narrowing predicate of a return guard, with its `T`
 pub(crate) fn narrowing_predicate(expr: &Expr) -> Option<(&ExprCompare, &Expr)> {
@@ -134,6 +135,12 @@ pub(crate) trait TypeExprVisitor {
     /// told of each type expression once everything the walk descended into below it has
     /// been visited, for a visitor that needs the inside of a type before the type itself
     fn leave(&mut self, _expr: &Expr) {}
+
+    /// told of a subscript whose value the paths that reach it read differently, as
+    /// `Annotated`, `Literal` or neither, which no one spelling is right for and which the walk
+    /// does not descend into. a visitor whose pass writes the type reports it, refusing the
+    /// transpile
+    fn reading_conflict(&mut self, _conflict: String) {}
 }
 
 /// walk every type-position expression in `stmts`. `types` enables detection
@@ -379,12 +386,19 @@ impl TypePosWalker<'_> {
                     self.visit_expr(&s.value);
                     return;
                 }
-                if self.is_literal(&s.value) {
+                let form = match self.subscript_reading(&s.value) {
+                    Reading::Agreed(form) => form,
+                    Reading::Conflict(conflict) => {
+                        self.visitor.reading_conflict(conflict);
+                        return;
+                    }
+                };
+                if form == Some(SpecialFormType::Literal) {
                     // `Literal[1, "a"]` arguments are value tokens, not
                     // type expressions — don't descend
                     return;
                 }
-                if self.is_annotated(&s.value) {
+                if form == Some(SpecialFormType::Annotated) {
                     // first slice element is a type position; the rest is metadata, values
                     // which may hold types as any value may
                     match s.slice.as_ref() {
@@ -452,19 +466,18 @@ impl TypePosWalker<'_> {
         }
     }
 
-    /// whether `value` is `Annotated`, as [`Self::is_callable`] answers
-    fn is_annotated(&self, value: &Expr) -> bool {
+    /// whether a subscript of `value` is `Annotated`, `Literal` or neither, as
+    /// [`Self::is_callable`] answers
+    fn subscript_reading(&self, value: &Expr) -> Reading<Option<SpecialFormType>> {
         match self.types {
-            Some(types) => types.is_annotated_form(value),
-            None => name_matches(value, "Annotated"),
-        }
-    }
-
-    /// whether `value` is `Literal`, as [`Self::is_callable`] answers
-    fn is_literal(&self, value: &Expr) -> bool {
-        match self.types {
-            Some(types) => types.is_literal_form(value),
-            None => name_matches(value, "Literal"),
+            Some(types) => types.subscript_reading(value),
+            None if name_matches(value, "Annotated") => {
+                Reading::Agreed(Some(SpecialFormType::Annotated))
+            }
+            None if name_matches(value, "Literal") => {
+                Reading::Agreed(Some(SpecialFormType::Literal))
+            }
+            None => Reading::Agreed(None),
         }
     }
 

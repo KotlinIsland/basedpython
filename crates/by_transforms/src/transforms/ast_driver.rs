@@ -1692,10 +1692,6 @@ pub(crate) fn run_against_source<'a>(
         parsed_handle.suite(),
         &semantic_model,
     ));
-    ctx.errors.extend(literal_types::reading_conflicts(
-        parsed_handle.suite(),
-        &semantic_model,
-    ));
 
     // resolve symbolic operations in type positions (`1 + 1` → `Literal[2]`)
     // up front, from the original parse where `typeof` operands are still

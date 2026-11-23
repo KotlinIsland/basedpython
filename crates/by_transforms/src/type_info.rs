@@ -3,6 +3,7 @@
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::trailing_lambda::RECEIVER_PARAMETER;
 use ruff_db::parsed::parsed_module;
+use ruff_db::source::source_text;
 use ruff_python_ast::helpers::is_dotted_name;
 use ruff_python_ast::{
     Expr, ExprCall, ExprName, ExprRef, ExprTuple, ParameterWithDefault, Stmt, StmtClassDef,
@@ -21,12 +22,12 @@ use ty_python_semantic::types::repeated_underscore::{
     RepeatedUnderscoreRead, UnderscoreLowering, UnderscoreRefusal,
 };
 use ty_python_semantic::types::{
-    DisplaySettings, DynamicType, KnownClass, KnownInstanceType, NameResolution, Type,
-    UnpackedKwargs, character,
+    DisplaySettings, DynamicType, KnownClass, KnownInstanceType, NameResolution, SpecialFormType,
+    Type, UnpackedKwargs, character,
 };
 use ty_python_semantic::{
-    AnonNamedTupleClass, AnonNamedTupleId, Db, FormReading, HasType, ImplicitReceiverReference,
-    LoweringModel, ProgramEnvironment, SemanticModel,
+    AnonNamedTupleClass, AnonNamedTupleId, Db, HasType, ImplicitReceiverReference, LoweringModel,
+    ProgramEnvironment, ReferencePaths, SemanticModel,
 };
 
 /// How the postfix `^` / `!` operators test the "absent" arm of an operand's
@@ -43,6 +44,24 @@ pub(crate) enum AbsentTest {
     /// result form — guard tests `isinstance(x, BaseException)` and returns
     /// the error value
     Result,
+}
+
+/// a reading every path that reaches a read agrees on, or why the paths disagree, said for the
+/// refusal a pass writing the read reports
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Reading<T> {
+    Agreed(T),
+    Conflict(String),
+}
+
+impl<T> Reading<T> {
+    /// the reading the paths agree on, if they do
+    pub(crate) fn agreed(self) -> Option<T> {
+        match self {
+            Self::Agreed(reading) => Some(reading),
+            Self::Conflict(_) => None,
+        }
+    }
 }
 
 /// How a callable arrow's bare `**X` lowers to python. Mirrors ty's
@@ -382,22 +401,11 @@ pub(crate) trait TypeInfo {
     /// — see [`SemanticModel::is_callable_form`]
     fn is_callable_form(&self, expr: &Expr) -> bool;
 
-    /// whether `expr` is `typing.Annotated`, however it is spelled — see
-    /// [`SemanticModel::is_annotated_form`]
-    fn is_annotated_form(&self, expr: &Expr) -> bool;
-
-    /// whether `expr` is `typing.Literal`, however it is spelled — see
-    /// [`SemanticModel::is_literal_form`]
-    fn is_literal_form(&self, expr: &Expr) -> bool;
-
-    /// why a subscript of `expr` has no spelling right on every path that reaches it: the paths
-    /// disagree on whether it is `typing.Annotated`, `typing.Literal` or neither. `None` when
-    /// they agree — see [`SemanticModel::typing_form_reading`]
-    fn subscript_reading_conflict(&self, expr: &Expr) -> Option<String>;
-
-    /// why a `**` unpacking of `expr` in a callable type has no spelling right on every path that
-    /// reaches it: the paths disagree on what it unpacks. `None` when they agree
-    fn unpacking_reading_conflict(&self, expr: &Expr) -> Option<String>;
+    /// the typing form a subscript of `value` is, however it is spelled, whose subscript is
+    /// written apart from any other's: `typing.Annotated` or `typing.Literal`, or neither, as
+    /// every path that reaches `value` reads it — see [`SemanticModel::typing_form_paths`]. a
+    /// pass that writes the subscript reports a conflict, which no one spelling is right for
+    fn subscript_reading(&self, value: &Expr) -> Reading<Option<SpecialFormType>>;
 
     /// the arguments of `call` that are type expressions, because the call is one of the
     /// typing constructs that spells a type through a call — `NewType("D", int)`,
@@ -843,9 +851,10 @@ pub(crate) trait TypeInfo {
     fn class_first_typevar_is_paramspec(&self, expr: &Expr) -> bool;
 
     /// how the bare `**X` of a callable arrow expands, resolved by the same classifier the
-    /// type checker uses so the lowering can't disagree with it. `None` when `X` is an
-    /// ordinary type, which makes the `**` an untyped-keyword catch-all
-    fn unpacked_kwargs(&self, expr: &Expr) -> Option<UnpackedKwargsLowering>;
+    /// type checker uses so the lowering can't disagree with it, as every path that reaches `X`
+    /// reads it. `None` when `X` is an ordinary type, which makes the `**` an untyped-keyword
+    /// catch-all. a pass that writes the callable type reports a conflict
+    fn unpacked_kwargs(&self, expr: &Expr) -> Reading<Option<UnpackedKwargsLowering>>;
 
     /// classify the "absent" arm of `expr`'s type for `^` / `!` propagation.
     /// returns [`AbsentTest::Result`] when any arm of the (possibly union)
@@ -1189,41 +1198,36 @@ impl TypeInfo for LoweringModel<'_> {
         SemanticModel::is_callable_form(self, expr)
     }
 
-    fn is_annotated_form(&self, expr: &Expr) -> bool {
-        SemanticModel::is_annotated_form(self, expr)
-    }
-
-    fn is_literal_form(&self, expr: &Expr) -> bool {
-        SemanticModel::is_literal_form(self, expr)
-    }
-
-    fn subscript_reading_conflict(&self, expr: &Expr) -> Option<String> {
-        match self.typing_form_reading(expr) {
-            FormReading::Conflict(message) => Some(message),
-            FormReading::Form(_) | FormReading::NotForm => None,
-        }
-    }
-
-    fn unpacking_reading_conflict(&self, expr: &Expr) -> Option<String> {
-        let Expr::Name(name) = expr else {
-            return None;
+    fn subscript_reading(&self, value: &Expr) -> Reading<Option<SpecialFormType>> {
+        let paths = self.typing_form_paths(value);
+        let Some(&(first, first_form)) = paths.first() else {
+            return Reading::Agreed(None);
         };
-        let readings = unpacked_kwargs_readings(self, expr)?;
-        let (first, first_reading) = readings.first()?;
-        let (other, other_reading) = readings
-            .iter()
-            .find(|(_, reading)| reading != first_reading)?;
+        let Some(&(other, other_form)) = paths.iter().find(|(_, form)| *form != first_form) else {
+            return Reading::Agreed(first_form);
+        };
         let db = self.db();
         let env = self.program_environment();
-        Some(format!(
-            "the paths that reach `**{}` disagree on what it unpacks: it is `{}`, {}, on one path \
-             and `{}`, {}, on another, and no one spelling of the callable type is right on both",
-            name.id,
-            first.display(db, &env),
-            describe_unpacked_kwargs(first_reading.as_ref()),
-            other.display(db, &env),
-            describe_unpacked_kwargs(other_reading.as_ref()),
-        ))
+        let name = &source_text(db, self.file())[value.range()];
+        let first = first.display(db, &env);
+        let other = other.display(db, &env);
+        let whether = |form, not_form| {
+            format!(
+                "the paths that reach `{name}` disagree on whether it is a typing form: it is \
+                 `{form}` on one path and `{not_form}`, which is not a typing form, on another, \
+                 and no one spelling of its subscript is right on both"
+            )
+        };
+        // the two readings differ, so where the first is neither form the other is one
+        Reading::Conflict(match (first_form, other_form) {
+            (Some(_), Some(_)) => format!(
+                "the paths that reach `{name}` disagree on which typing form it is: it is \
+                 `{first}` on one path and `{other}` on another, and no one spelling of its \
+                 subscript is right on both"
+            ),
+            (Some(_), None) => whether(first, other),
+            (None, _) => whether(other, first),
+        })
     }
 
     fn call_type_expression_arguments<'ast>(&self, call: &'ast ExprCall) -> Vec<&'ast Expr> {
@@ -1762,15 +1766,28 @@ impl TypeInfo for LoweringModel<'_> {
         )
     }
 
-    fn unpacked_kwargs(&self, expr: &Expr) -> Option<UnpackedKwargsLowering> {
-        // the reading of every path that reaches it, when they agree. where they do not, the
-        // transpile is refused (see `unpacking_reading_conflict`)
-        let readings = unpacked_kwargs_readings(self, expr)?;
-        let (_, first) = readings.first()?.clone();
-        readings
+    fn unpacked_kwargs(&self, expr: &Expr) -> Reading<Option<UnpackedKwargsLowering>> {
+        let readings = unpacked_kwargs_readings(self, expr);
+        let Some((first, first_reading)) = readings.first() else {
+            return Reading::Agreed(None);
+        };
+        let Some((other, other_reading)) = readings
             .iter()
-            .all(|(_, reading)| *reading == first)
-            .then_some(first)?
+            .find(|(_, reading)| reading != first_reading)
+        else {
+            return Reading::Agreed(first_reading.clone());
+        };
+        let db = self.db();
+        let env = self.program_environment();
+        Reading::Conflict(format!(
+            "the paths that reach `**{}` disagree on what it unpacks: it is `{}`, {}, on one path \
+             and `{}`, {}, on another, and no one spelling of the callable type is right on both",
+            &source_text(db, self.file())[expr.range()],
+            first.display(db, &env),
+            describe_unpacked_kwargs(first_reading.as_ref()),
+            other.display(db, &env),
+            describe_unpacked_kwargs(other_reading.as_ref()),
+        ))
     }
 
     fn subscript_is_getitem_call(&self, expr: &Expr) -> bool {
@@ -2390,22 +2407,17 @@ fn strip_binding_context_suffix(s: &str) -> String {
 /// how `**expr` unpacks on each path that reaches it, what the name holds where it is read, whether
 /// or not the checker inferred it there: it does not infer the types of a callable type written as
 /// a value. each path comes with what it binds, and `None` for one that unpacks nothing the
-/// lowering can name. a dynamic path constrains nothing, unless every path is one. `None` when the
+/// lowering can name. a dynamic path constrains nothing, unless every path is one. empty when the
 /// name holds nothing
 fn unpacked_kwargs_readings<'db>(
     model: &LoweringModel<'db>,
     expr: &Expr,
-) -> Option<Vec<(Type<'db>, Option<UnpackedKwargsLowering>)>> {
+) -> Vec<(Type<'db>, Option<UnpackedKwargsLowering>)> {
     let db = model.db();
     let env = &model.program_environment();
-    let ty = model.type_of_reference(expr)?;
-    let members = match ty {
-        Type::Union(union) => union.elements(db).to_vec(),
-        ty => vec![ty],
-    };
-    let (dynamic, members): (Vec<_>, Vec<_>) = members.into_iter().partition(Type::is_dynamic);
-    let members = if members.is_empty() { dynamic } else { members };
-    let readings = members
+    let ReferencePaths { paths, dynamic } = model.reference_paths(expr);
+    let members = if paths.is_empty() { dynamic } else { paths };
+    members
         .into_iter()
         .map(|ty| {
             // an unresolved name (but not an explicit `Any`) tells us nothing, so keep the
@@ -2430,8 +2442,7 @@ fn unpacked_kwargs_readings<'db>(
             });
             (ty, reading)
         })
-        .collect();
-    Some(readings)
+        .collect()
 }
 
 /// what a path unpacks, in words, which two paths a refusal names may display alike
