@@ -311,11 +311,17 @@ impl Verifier<'_> {
     }
 
     /// whether an [`Op::ArrayHoldLength`] of `array` into `register` runs before `op`, which
-    /// stands in `block`, however control reaches it
+    /// stands in `block`, however control reaches it, with neither register written again
+    /// between the two
     ///
-    /// a block holding the hold has run it by the time its terminator leaves, so the walk
-    /// from the entry stops there. an exception edge leaves from before any op of the block,
-    /// the hold among them, so it is followed from every block
+    /// the append reads where the elements are off what the hold read, so a write of either
+    /// register in between leaves it reading what another list, or no list, held. a block
+    /// that holds and writes neither again afterwards leaves the length held, one that
+    /// writes either after its last hold leaves it unheld, and the walk looks for a way to
+    /// `op` along which it is unheld: from the entry, or from past any block that leaves it
+    /// so. an exception edge leaves from whichever op of its block raised, which may come
+    /// before that block's hold or after a write that undid one, so it is taken as unheld
+    /// from every block the walk reaches and from every block that writes either register
     fn held_on_every_way_to(
         &self,
         block: BlockId,
@@ -323,12 +329,23 @@ impl Verifier<'_> {
         array: &Value,
         register: RegisterId,
     ) -> bool {
-        let holds = |ops: &[Op]| {
-            ops.iter().any(|candidate| {
-                matches!(candidate, Op::ArrayHoldLength { dest, array: held }
-                    if *dest == register && held == array)
-            })
+        let array_register = match array {
+            Value::Register(held) => Some(*held),
+            _ => None,
         };
+        let undoes = |written: Option<RegisterId>| {
+            written.is_some_and(|written| written == register || Some(written) == array_register)
+        };
+        // what an op does to the length: holds it, undoes a hold, or leaves it as it was
+        let effect = |candidate: &Op| -> Option<bool> {
+            if matches!(candidate, Op::ArrayHoldLength { dest, array: held }
+                if *dest == register && held == array)
+            {
+                return Some(true);
+            }
+            (undoes(candidate.dest()) || undoes(candidate.loop_cursor())).then_some(false)
+        };
+        let settles = |ops: &[Op]| ops.iter().rev().find_map(effect);
         let Some(here) = self.function.block(block) else {
             return false;
         };
@@ -336,12 +353,21 @@ impl Verifier<'_> {
             .ops
             .iter()
             .position(|candidate| std::ptr::eq(candidate, op))
-            .map_or(&here.ops[..], |at| &here.ops[..at]);
-        if holds(before) {
-            return true;
+            .map_or(&[][..], |at| &here.ops[..at]);
+        if let Some(held) = settles(before) {
+            return held;
+        }
+        let mut pending = vec![Function::entry()];
+        for candidate in &self.function.blocks {
+            let rewritten = undoes(candidate.terminator.dest());
+            if rewritten || settles(&candidate.ops) == Some(false) {
+                pending.extend(candidate.terminator.successors());
+            }
+            if rewritten || candidate.ops.iter().any(|op| effect(op) == Some(false)) {
+                pending.extend(candidate.error_target);
+            }
         }
         let mut seen = vec![false; self.function.blocks.len()];
-        let mut pending = vec![Function::entry()];
         while let Some(current) = pending.pop() {
             let Some(slot) = seen.get_mut(current.0) else {
                 continue;
@@ -356,7 +382,7 @@ impl Verifier<'_> {
                 continue;
             };
             pending.extend(at.error_target);
-            if !holds(&at.ops) {
+            if settles(&at.ops) != Some(true) || undoes(at.terminator.dest()) {
                 pending.extend(at.terminator.successors());
             }
         }
@@ -2526,6 +2552,40 @@ mod tests {
         ];
         f.blocks = vec![entry, held, append];
         f
+    }
+
+    #[test]
+    fn a_counted_append_needs_its_registers_left_alone_since_the_hold() {
+        let mut f = counted_append(true);
+        assert_eq!(verify(&f), Ok(()));
+        // the list register given another value after the hold
+        f.blocks[1].ops.push(Op::Assign {
+            dest: RegisterId(0),
+            src: Value::Register(RegisterId(0)),
+        });
+        let errors = verify(&f).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("does not fill on every way to it")),
+            "{errors:?}"
+        );
+        // and the length register, in the append's own block
+        let mut f = counted_append(true);
+        f.blocks[2].ops.insert(
+            0,
+            Op::Assign {
+                dest: RegisterId(2),
+                src: Value::Register(RegisterId(2)),
+            },
+        );
+        let errors = verify(&f).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("does not fill on every way to it")),
+            "{errors:?}"
+        );
     }
 
     #[test]
