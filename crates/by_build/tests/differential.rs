@@ -33278,6 +33278,47 @@ def rebound_after_growth() -> float:
 }
 
 #[test]
+fn a_count_an_appending_loop_keeps_survives_every_growth() {
+    // a hundred thousand appends grow the buffer many times over, and each growth moves the
+    // elements. the loop holds where they are beside the count, so a growth that left the
+    // old place held would write the rest where the buffer no longer is, and the checksum
+    // over every element would say so
+    let Some(compiled) = agree_leaving(
+        "bufferheldgrowth",
+        "\
+def appended(n: int) -> float:
+    out = [7.0]
+    x = 1.0
+    i = 0
+    while i < n:
+        out.append(x)
+        x = x + 3.0
+        i = i + 1
+    t = 0.0
+    j = 0
+    while j < len(out):
+        t = t + out[j] * (j % 7)
+        j = j + 1
+    return t + len(out)
+",
+        &["m.appended(100000)", "m.appended(0)"],
+        &[],
+    ) else {
+        return;
+    };
+    let module = "by_diff_bufferheldgrowth";
+    let c = std::fs::read_to_string(compiled.join(format!("{module}.c")))
+        .expect("the emitted C is kept");
+    let body = one_function(&c, &symbol("by", &[module, "appended"], "("));
+    assert!(
+        body.contains("By_ArrayNew(")
+            && body.contains("_cap = 0;")
+            && body.contains("By_ArrayGrowFull("),
+        "the list is not a buffer whose count the loop holds:\n{body}"
+    );
+}
+
+#[test]
 fn a_list_in_a_frame_that_suspends_is_a_real_list() {
     // a generator or a coroutine keeps what it holds across a suspension in fields of
     // objects, and an unboxed buffer has no object form, so its lists are real ones. so are
