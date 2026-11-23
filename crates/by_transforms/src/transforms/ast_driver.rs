@@ -35,6 +35,7 @@ use ruff_source_file::LineEnding;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use ty_python_semantic::fstring_fields::{FStringFields, LiteralValue};
 
+use super::operand::Operand;
 use super::quotes::WrittenQuotes;
 use super::source_util::{expression_on_one_line, preamble_offset};
 use super::{
@@ -89,6 +90,9 @@ pub(crate) enum SemanticSource<'p> {
 pub(crate) enum Fragment {
     Lit(String),
     Src(TextRange),
+    /// a passthrough of an expression, in parentheses where what it is written as would be
+    /// read as another expression without them
+    Operand(Operand),
     /// a passthrough written as a string, the forward reference python reads lazily: a
     /// type expression, with whatever lowers inside it lowered too. what it lowered to is
     /// recorded, so the names it reads are bound where they are imported. only
@@ -113,16 +117,25 @@ impl Fragment {
             .map(|fragment| match fragment {
                 Fragment::Lit(text) | Fragment::Code(text) => text.clone(),
                 Fragment::Str(value) => ty_python_semantic::python_str_literal(value),
-                Fragment::Src(_) | Fragment::Quote(_) => String::new(),
+                Fragment::Src(_) | Fragment::Operand(_) | Fragment::Quote(_) => String::new(),
             })
             .collect()
     }
 
+    /// `expr` as one of the arguments of a call. an unpacking says what it unpacks itself
+    pub(crate) fn argument(expr: &Expr) -> Self {
+        match expr {
+            Expr::Starred(starred) => Fragment::Src(starred.range()),
+            _ => Fragment::Operand(Operand::element(expr)),
+        }
+    }
+
     /// the source span this fragment passes through, quoted or not
-    fn passthrough(&self) -> Option<TextRange> {
+    pub(crate) fn passthrough(&self) -> Option<TextRange> {
         match self {
             Fragment::Lit(_) | Fragment::Str(_) | Fragment::Code(_) => None,
             Fragment::Src(span) => Some(*span),
+            Fragment::Operand(operand) => Some(operand.span()),
             Fragment::Quote(quoted) => Some(quoted.range()),
         }
     }
@@ -196,7 +209,9 @@ fn spell_strings<'t>(
                     helpers.extend(read);
                     spelled
                 }
-                Fragment::Lit(_) | Fragment::Src(_) | Fragment::Quote(_) => continue,
+                Fragment::Lit(_) | Fragment::Src(_) | Fragment::Operand(_) | Fragment::Quote(_) => {
+                    continue;
+                }
             };
             *fragment = Fragment::Lit(spelled);
         }
@@ -691,6 +706,10 @@ fn rewrites_covered_source(range: TextRange, frags: &[Fragment], source: &str) -
                     None => return true,
                 }
             }
+            Fragment::Operand(operand) => match source.get(operand.span().to_std_range()) {
+                Some(text) if operand.needs_parentheses(text) == Some(false) => text,
+                _ => return true,
+            },
         };
         match rest.strip_prefix(piece) {
             Some(tail) => rest = tail,
@@ -780,6 +799,34 @@ fn materialize_fragments(
                 out.push_generated(delimiter, anchor);
                 out.append(&quoted);
                 out.push_generated(delimiter, anchor);
+            }
+            Fragment::Operand(operand) => {
+                let span = operand.span();
+                let mut written = Replacement::default();
+                apply_within(
+                    &mut written,
+                    source,
+                    usize::from(span.start()),
+                    usize::from(span.end()),
+                    all,
+                    contained,
+                    true,
+                    emitted,
+                    env,
+                );
+                match operand.needs_parentheses(written.text()) {
+                    Some(true) => {
+                        out.push_generated("(", anchor);
+                        out.append(&written);
+                        out.push_generated(")", anchor);
+                    }
+                    Some(false) => out.append(&written),
+                    None => env.errors.borrow_mut().push(format!(
+                        "transform conflict: `{}` was written as `{}`, which is not an expression",
+                        &source[span],
+                        written.text()
+                    )),
+                }
             }
             Fragment::Src(span) => {
                 // a zero-width insertion at this span's end is normally deferred
@@ -914,9 +961,9 @@ fn splice(
                 SubPatch::Template(frags)
                 | SubPatch::Statement(frags)
                 | SubPatch::Relocating(frags)
-                | SubPatch::Rerendered(frags) => {
-                    frags.iter().any(|frag| matches!(frag, Fragment::Src(_)))
-                }
+                | SubPatch::Rerendered(frags) => frags
+                    .iter()
+                    .any(|frag| matches!(frag, Fragment::Src(_) | Fragment::Operand(_))),
             });
             let statement = i64::from(!matches!(e.2, SubPatch::Statement(_)));
             let relocating = i64::from(!matches!(e.2, SubPatch::Relocating(_)));
@@ -1862,12 +1909,12 @@ pub(crate) fn run_against_source<'a>(
     let just_float_pass = just_float::JustFloatPass::new(written);
     let float_const_pass = float_const::FloatConstPass::new();
     let kw_subscript_pass = kw_subscript::KwSubscriptPass::new(source_ref, config.min_version);
-    let generic_call_pass = generic_call::GenericCallStripPass::new(config.min_version);
+    let generic_call_pass = generic_call::GenericCallStripPass::new(source_ref, config.min_version);
     let reified_generic_pass =
         reified_generic::ReifiedGenericPass::new(source_ref, written, config.min_version);
     let reified_class_pass = reified_class::ReifiedClassPass::new(source_ref, config.min_version);
     let type_reification_pass =
-        type_reification::TypeReificationPass::new(written, config.min_version);
+        type_reification::TypeReificationPass::new(source_ref, written, config.min_version);
     let visibility_rename_pass = visibility_rename::VisibilityRenamePass {
         rewrites: visibility_rewrites,
     };
@@ -1929,10 +1976,10 @@ pub(crate) fn run_against_source<'a>(
     let context_params_pass = context_params::ContextParamsPass::new(source_ref, written);
     let extension_block_pass =
         extension::ExtensionBlockPass::new(source_ref, written, accessor_bodies, config.is_stub);
-    let extension_call_pass = extension::ExtensionCallPass { written };
+    let extension_call_pass = extension::ExtensionCallPass { source, written };
     let witness_dispatch_pass = conformance::WitnessDispatchPass;
     let conversion_pass = conversion::ConversionPass::new(source_ref);
-    let implicit_receiver_pass = implicit_receiver::ImplicitReceiverPass { written };
+    let implicit_receiver_pass = implicit_receiver::ImplicitReceiverPass { source, written };
     let django_lookup_pass = django_lookup::DjangoLookupPass;
     let frameworks_pass = frameworks::FrameworksPass::new(source_ref);
     let variance_pass = decl_site_variance::VarianceStripPass::new(source_ref);

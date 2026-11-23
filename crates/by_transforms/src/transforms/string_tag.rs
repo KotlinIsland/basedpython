@@ -162,7 +162,7 @@ impl State<'_> {
                     InterpolatedStringElement::Interpolation(interp) => {
                         frags.push(Fragment::Lit("_Interpolation(".to_owned()));
                         // value passes through as source so inner lowerings compose
-                        frags.push(Fragment::Src(interp.expression.range()));
+                        frags.push(Fragment::argument(&interp.expression));
                         frags.push(Fragment::Lit(", ".to_owned()));
                         frags.push(Fragment::Str(template_expression::field_text(
                             self.source,

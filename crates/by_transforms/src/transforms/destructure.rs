@@ -66,8 +66,9 @@ use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{AstPass, Fragment, PassContext};
+use super::operand::Operand;
 use super::repeated_underscore::WrittenNames;
-use super::source_util::{line_indent, line_start, standalone_expression, temporary_name};
+use super::source_util::{line_indent, line_start, temporary_name};
 
 pub(crate) struct DestructurePass<'src> {
     source: &'src str,
@@ -197,7 +198,7 @@ impl DestructureLower<'_> {
             return;
         }
         let indent = line_indent(self.source, let_stmt.range().start()).to_owned();
-        let subject = standalone_expression(self.source, let_stmt.value.range());
+        let subject = [subject_operand(&let_stmt.pattern, &let_stmt.value)];
 
         if let_stmt.orelse.is_empty() {
             let mut fragments = Vec::new();
@@ -463,10 +464,7 @@ impl DestructureLower<'_> {
         // there. `if True:` hosts the cases at the indentation their bodies
         // already have, so no body moves
         let mut header = vec![Fragment::Lit(format!("{subject_name} = "))];
-        header.extend(standalone_expression(
-            self.source,
-            match_stmt.subject.range(),
-        ));
+        header.push(Fragment::Operand(Operand::assigned(&*match_stmt.subject)));
         header.push(Fragment::Lit(format!(
             "\n{indent}{selector} = 0\n{indent}if True:"
         )));
@@ -495,13 +493,13 @@ impl DestructureLower<'_> {
             let guard = case
                 .guard
                 .as_deref()
-                .map(|guard| standalone_expression(self.source, guard.range()));
+                .map(|guard| [Fragment::Operand(Operand::header(guard))]);
             if !self.push_destructure_with_guard(
                 &mut fragments,
                 &guard_indent,
                 &[Fragment::Lit(subject_name.clone())],
                 &case.pattern,
-                guard.as_deref(),
+                guard.as_ref().map(<[Fragment; 1]>::as_slice),
                 &format!("{selector} = {}", index + 1),
             ) {
                 return;
@@ -786,6 +784,15 @@ fn contains_and_pattern(pattern: &Pattern) -> bool {
         // an `and` that cannot be hoisted is still an `and`: the statement has
         // to be rewritten for the error to be reported where it belongs
         || nested_conjunctions(pattern).map_or(true, |nested| !nested.is_empty())
+}
+
+/// what `pattern` destructures, as [`push_destructure`] takes it: a conjunction reads it from a
+/// name it assigns it to, and any other pattern in the header of a `match`
+pub(crate) fn subject_operand(pattern: &Pattern, subject: &Expr) -> Fragment {
+    Fragment::Operand(match pattern {
+        Pattern::MatchAnd(_) => Operand::assigned(subject),
+        _ => Operand::header(subject),
+    })
 }
 
 /// Whether the fragments are a single name, which a conjunction can re-read

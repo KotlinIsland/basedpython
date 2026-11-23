@@ -2285,3 +2285,126 @@ fn a_forward_reference_in_a_projection_a_pickle_or_a_function_relates_as_the_cla
     };
     run_program(&python, FORWARD_REFERENCES_THAT_HOLD_PROGRAM);
 }
+
+const OPERANDS_PROGRAM: &str = r#"
+from collections.abc import Generator
+
+def walrus(d: dict[str, int]) -> object:
+    if (v := d.get("k")) is not None:
+        return v
+    return "none"
+
+assert walrus({"k": 7}) == 7
+assert walrus({}) == "none"
+
+def bound(x: int?) -> tuple[bool, int?]:
+    answer = not (v := x) is None
+    return answer, v
+
+assert bound(7) == (True, 7)
+assert bound(None) == (False, None)
+
+def boolean(x: int?, y: int?, c: bool) -> list[object]:
+    return [
+        (x or y) is None,
+        (x and y) is None,
+        (x if c else y) is None,
+        (x ?? y) is None,
+        (  # of two lines
+            x  # or
+            or y
+        ) is not None,
+        f"{(x or y) is None}",
+        [1 for _ in [x] if (z := x or y) is None],
+        1 if (x or y) is not None else 2,
+    ]
+
+assert boolean(0, 3, True) == [False, False, False, False, True, "False", [], 1]
+assert boolean(0, None, False) == [True, False, True, False, False, "True", [1], 2]
+assert boolean(None, None, True) == [True, True, True, True, False, "True", [1], 2]
+
+def guarded(o: object, x: int?, y: int?) -> str:
+    match o:
+        case 1 if (x or y) is None:
+            return "neither"
+        case _ if (x or y) is int:
+            return "either"
+        case _:
+            return "no"
+
+assert guarded(1, None, None) == "neither"
+assert guarded(2, None, 1) == "either"
+assert guarded(2, None, None) == "no"
+
+def sent() -> Generator[int, object, list[object]]:
+    return [
+        (yield 1) is None,
+        (yield 2) is not None,
+        (yield 3) is int,
+        (yield 4) is int | str,
+        (yield 5) cast! int,
+    ]
+
+generator = sent()
+next(generator)
+for value in (None, None, 1, "a"):
+    generator.send(value)
+try:
+    generator.send(6)
+except StopIteration as stop:
+    assert stop.value == [True, False, True, True, 6], stop.value
+
+asserted = None
+try:
+    assert (asserted := 1) is None
+except AssertionError:
+    pass
+assert asserted == 1
+
+def first[T](x: T) -> T:
+    return x
+
+def second[T](x: T) -> T:
+    return x
+
+# the type argument python drops is the whole value's, and so is the call
+assert (first or second)[int](3) == 3
+assert (kept := first)[int](3) == 3 and kept(4) == 4
+
+print("ok")
+"#;
+
+#[test]
+fn a_tested_operand_is_the_one_the_source_grouped() {
+    let Some(python) = common::python(PythonVersion::PY310) else {
+        return;
+    };
+    run_program(&python, OPERANDS_PROGRAM);
+}
+
+const CONSTRUCTED_PROGRAM: &str = r#"
+class A[T]:
+    def __init__(self, x: T):
+        self.x = x
+
+# the specialization is of the whole callee, so a name bound in it is the class itself
+made = (bound := A)(1)
+assert bound === A
+assert getattr(made, "__orig_class__", None) == A[int]
+
+def either(c: bool) -> object:
+    return (A if c else A)(1)
+
+assert getattr(either(True), "__orig_class__", None) == A[int]
+assert getattr(either(False), "__orig_class__", None) == A[int]
+
+print("ok")
+"#;
+
+#[test]
+fn a_constructor_the_source_grouped_is_specialized_whole() {
+    let Some(python) = common::python(PythonVersion::PY312) else {
+        return;
+    };
+    run_program(&python, CONSTRUCTED_PROGRAM);
+}

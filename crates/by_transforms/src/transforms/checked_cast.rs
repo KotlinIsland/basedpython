@@ -16,7 +16,7 @@
 //!   `type | None`.
 //!
 //! Each is rewritten to a helper call (or plain `cast` when there is nothing to
-//! check). The value is a [`Fragment::Src`] passthrough, so lowerings inside it
+//! check). The value is a [`Fragment::Operand`] passthrough, so lowerings inside it
 //! still compose and it is evaluated exactly once.
 //!
 //! How a *checked* form validates is decided by the **same engine that decides
@@ -50,7 +50,8 @@ use ruff_python_ast::{CastKind, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
-use super::parametric_is::{PredicateRuntime, ProbeStrictness, build_predicate};
+use super::operand::Operand;
+use super::parametric_is::{Place, PredicateRuntime, ProbeStrictness, build_predicate};
 use super::quotes::WrittenQuotes;
 use super::repeated_underscore::WrittenNames;
 use crate::type_info::{CastCheck, SoundnessCheck, TypeInfo};
@@ -157,7 +158,7 @@ impl<'a> CastLower<'a> {
         type_arg: &Expr,
         helper: Helper,
     ) -> (Helper, Vec<Fragment>) {
-        let value_ref = || Fragment::Lit(CAST_VALUE_PARAM.to_owned());
+        let value_ref = |_: Place| Fragment::Lit(CAST_VALUE_PARAM.to_owned());
         let (predicate, needs) = build_predicate(
             self.types,
             self.written,
@@ -193,12 +194,12 @@ impl<'a> CastLower<'a> {
                     )),
                 ],
             ),
-            _ => (helper, vec![Fragment::Src(type_arg.range())]),
+            _ => (helper, vec![Fragment::Operand(Operand::element(type_arg))]),
         }
     }
 
     fn emit(&mut self, whole: TextRange, type_arg: &Expr, value_arg: &Expr, helper: Helper) {
-        let value_range = value_arg.range();
+        let value = Fragment::Operand(Operand::element(value_arg));
         // unchecked `typing.cast(type, value)` keeps the exact written type (it
         // never reaches `isinstance`) and takes the type first
         //
@@ -208,14 +209,14 @@ impl<'a> CastLower<'a> {
         // written as a string, as python's own spelling of such a cast is
         let (helper, first, rest) = if helper == Helper::TypingCast {
             let first = if self.types.reads_names_bound_where_written(type_arg) {
-                vec![Fragment::Src(type_arg.range())]
+                vec![Fragment::Operand(Operand::element(type_arg))]
             } else {
                 vec![self.quotes.quote_span(type_arg.range())]
             };
-            (helper, first, vec![Fragment::Src(value_range)])
+            (helper, first, vec![value])
         } else {
             let (helper, rest) = self.target(value_arg, type_arg, helper);
-            (helper, vec![Fragment::Src(value_range)], rest)
+            (helper, vec![value], rest)
         };
 
         self.used.insert(helper);

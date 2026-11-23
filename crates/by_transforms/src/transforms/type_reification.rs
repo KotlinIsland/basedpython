@@ -49,6 +49,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{PassContext, TypeAwarePass};
 use super::repeated_underscore::WrittenNames;
+use super::source_util::accessed_end;
 use crate::type_info::{TypeInfo, trailing_name};
 
 /// dunder assignments whose values static readers (linters, type checkers,
@@ -75,6 +76,7 @@ fn is_version_info(expr: &Expr) -> bool {
 }
 
 struct Reifier<'ti> {
+    source: &'ti str,
     types: &'ti dyn TypeInfo,
     written: WrittenNames<'ti>,
     min_version: PythonVersion,
@@ -120,7 +122,11 @@ impl<'ast> Visitor<'ast> for Reifier<'_> {
                         .constructor_specialization(call, self.min_version)
                 {
                     self.edits.push((
-                        TextRange::empty(call.func.range().end()),
+                        TextRange::empty(accessed_end(
+                            self.source,
+                            &call.func,
+                            call.arguments.start(),
+                        )),
                         format!("[{}]", self.written.spelled(&arguments)),
                     ));
                 }
@@ -148,13 +154,19 @@ impl<'ast> Visitor<'ast> for Reifier<'_> {
 }
 
 pub(crate) struct TypeReificationPass<'src> {
+    source: &'src str,
     written: WrittenNames<'src>,
     min_version: PythonVersion,
 }
 
 impl<'src> TypeReificationPass<'src> {
-    pub(crate) fn new(written: WrittenNames<'src>, min_version: PythonVersion) -> Self {
+    pub(crate) fn new(
+        source: &'src str,
+        written: WrittenNames<'src>,
+        min_version: PythonVersion,
+    ) -> Self {
         Self {
+            source,
             written,
             min_version,
         }
@@ -173,6 +185,7 @@ impl TypeAwarePass for TypeReificationPass<'_> {
             return;
         }
         let mut reifier = Reifier {
+            source: self.source,
             types,
             written: self.written,
             min_version: self.min_version,

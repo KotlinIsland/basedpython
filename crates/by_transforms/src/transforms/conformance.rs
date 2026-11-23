@@ -140,7 +140,7 @@ impl<'ast> Visitor<'ast> for WitnessDispatchLower<'_> {
                     attr.range(),
                     vec![
                         Fragment::Lit(dispatcher.to_owned()),
-                        Fragment::Src(attr.value.range()),
+                        Fragment::argument(&attr.value),
                         Fragment::Lit(format!(", {}, ", dispatch.interface)),
                         Fragment::Str(dispatch.member),
                         Fragment::Lit(")".to_owned()),

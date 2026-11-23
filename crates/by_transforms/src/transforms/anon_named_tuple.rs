@@ -497,7 +497,7 @@ impl<'src> AnonNamedTuple<'src> {
             if index > 0 {
                 fragments.push(Fragment::Lit(", ".to_owned()));
             }
-            fragments.push(Fragment::Src(value_expr.range()));
+            fragments.push(Fragment::argument(value_expr));
         }
         fragments.push(Fragment::Lit(")".to_owned()));
         self.needs_import = true;

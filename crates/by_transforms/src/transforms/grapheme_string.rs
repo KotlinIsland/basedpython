@@ -51,6 +51,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::coalesce::is_trivially_pure;
+use super::operand::Operand;
 use super::repeated_underscore::WrittenNames;
 use super::source_util::temporary_name;
 use super::walrus_scope::WalrusRegions;
@@ -100,7 +101,7 @@ impl<'ast> Visitor<'ast> for GraphemeString<'_> {
                 value,
                 vec![
                     Fragment::Lit("Character(".to_owned()),
-                    Fragment::Src(value.range()),
+                    Fragment::argument(value),
                     Fragment::Lit(")".to_owned()),
                 ],
             );
@@ -127,7 +128,7 @@ impl<'ast> Visitor<'ast> for GraphemeString<'_> {
         if !attr.ctx.is_load() || !self.types.is_string_like(&attr.value) {
             return;
         }
-        let receiver = attr.value.range();
+        let receiver = &attr.value;
         match attr.attr.as_str() {
             _ if self.callee_attrs.contains(&attr.range()) => {}
             // the number of grapheme clusters. python's `str.count` is the
@@ -138,13 +139,13 @@ impl<'ast> Visitor<'ast> for GraphemeString<'_> {
                     expr,
                     vec![
                         Fragment::Lit(format!("{}(_by_graphemes(", self.written.builtin("len"))),
-                        Fragment::Src(receiver),
+                        Fragment::argument(receiver),
                         Fragment::Lit("))".to_owned()),
                     ],
                 );
             }
-            "first" => self.element(expr, receiver, &attr.value, "0"),
-            "last" => self.element(expr, receiver, &attr.value, "-1"),
+            "first" => self.element(expr, receiver, "0"),
+            "last" => self.element(expr, receiver, "-1"),
             // `s.characters` — a `Sequence` of `Character`s over the graphemes
             // (a list, so it is indexable / sized / reversible)
             "characters" => {
@@ -154,7 +155,7 @@ impl<'ast> Visitor<'ast> for GraphemeString<'_> {
                     expr,
                     vec![
                         Fragment::Lit("[Character(_by_c) for _by_c in _by_graphemes(".to_owned()),
-                        Fragment::Src(receiver),
+                        Fragment::argument(receiver),
                         Fragment::Lit(")]".to_owned()),
                     ],
                 );
@@ -168,7 +169,7 @@ impl<'ast> Visitor<'ast> for GraphemeString<'_> {
                     vec![
                         Fragment::Str(String::new()),
                         Fragment::Lit(".join(_by_graphemes(".to_owned()),
-                        Fragment::Src(receiver),
+                        Fragment::argument(receiver),
                         Fragment::Lit(")[::-1])".to_owned()),
                     ],
                 );
@@ -179,7 +180,7 @@ impl<'ast> Visitor<'ast> for GraphemeString<'_> {
                 expr,
                 vec![
                     Fragment::Lit(format!("{}(", self.written.builtin("iter"))),
-                    Fragment::Src(receiver),
+                    Fragment::argument(receiver),
                     Fragment::Lit(")".to_owned()),
                 ],
             ),
@@ -197,15 +198,15 @@ impl GraphemeString<'_> {
     /// when empty). the receiver appears in both the emptiness guard and the
     /// grapheme call, so an impure receiver is hoisted into a `:=` temp
     /// (mirroring the `??` lowering) to run exactly once
-    fn element(&mut self, expr: &Expr, receiver: TextRange, receiver_expr: &Expr, index: &str) {
+    fn element(&mut self, expr: &Expr, receiver: &Expr, index: &str) {
         self.needs_grapheme_helper = true;
         self.needs_character_class = true;
-        let fragments = if is_trivially_pure(receiver_expr) {
+        let fragments = if is_trivially_pure(receiver) {
             vec![
                 Fragment::Lit("(Character(_by_graphemes(".to_owned()),
-                Fragment::Src(receiver),
+                Fragment::argument(receiver),
                 Fragment::Lit(format!(")[{index}]) if ")),
-                Fragment::Src(receiver),
+                Fragment::argument(receiver),
                 Fragment::Lit(" else None)".to_owned()),
             ]
         } else {
@@ -215,7 +216,7 @@ impl GraphemeString<'_> {
                     Fragment::Lit(format!(
                         "(Character(_by_graphemes({temp})[{index}]) if ({temp} := "
                     )),
-                    Fragment::Src(receiver),
+                    Fragment::Operand(Operand::value(receiver)),
                     Fragment::Lit(") else None)".to_owned()),
                 ]
             } else {
@@ -225,7 +226,7 @@ impl GraphemeString<'_> {
                     Fragment::Lit(format!(
                         "([Character(_by_graphemes({temp})[{index}]) for {temp} in ("
                     )),
-                    Fragment::Src(receiver),
+                    Fragment::argument(receiver),
                     Fragment::Lit(format!(",) if {temp}] or [None])[0]")),
                 ]
             }
@@ -248,50 +249,48 @@ impl GraphemeString<'_> {
         {
             return false;
         }
-        let recv = attr.value.range();
-        let args = &call.arguments.args;
-        let one_arg = || args.first().map(Ranged::range);
-        let fragments = match (attr.attr.as_str(), args.len()) {
-            ("character_at", 1) => {
+        let receiver = &attr.value;
+        let fragments = match (attr.attr.as_str(), &*call.arguments.args) {
+            ("character_at", [one_argument]) => {
                 self.needs_character_class = true;
                 vec![
                     Fragment::Lit("Character(_by_graphemes(".to_owned()),
-                    Fragment::Src(recv),
+                    Fragment::argument(receiver),
                     Fragment::Lit(")[".to_owned()),
-                    Fragment::Src(one_arg().unwrap()),
+                    Fragment::argument(one_argument),
                     Fragment::Lit("])".to_owned()),
                 ]
             }
-            ("prefix", 1) => {
+            ("prefix", [one_argument]) => {
                 self.needs_prefix_helper = true;
                 vec![
                     Fragment::Lit("_by_prefix(".to_owned()),
-                    Fragment::Src(recv),
+                    Fragment::argument(receiver),
                     Fragment::Lit(", ".to_owned()),
-                    Fragment::Src(one_arg().unwrap()),
+                    Fragment::argument(one_argument),
                     Fragment::Lit(")".to_owned()),
                 ]
             }
-            ("suffix", 1) => {
+            ("suffix", [one_argument]) => {
                 self.needs_suffix_helper = true;
                 vec![
                     Fragment::Lit("_by_suffix(".to_owned()),
-                    Fragment::Src(recv),
+                    Fragment::argument(receiver),
                     Fragment::Lit(", ".to_owned()),
-                    Fragment::Src(one_arg().unwrap()),
+                    Fragment::argument(one_argument),
                     Fragment::Lit(")".to_owned()),
                 ]
             }
-            ("drop_first", 0) => vec![
+            ("drop_first", []) => vec![
                 Fragment::Str(String::new()),
                 Fragment::Lit(".join(_by_graphemes(".to_owned()),
-                Fragment::Src(recv),
+                Fragment::argument(receiver),
                 Fragment::Lit(")[1:])".to_owned()),
             ],
-            ("drop_last", 0) => vec![
+            ("drop_last", []) => vec![
                 Fragment::Str(String::new()),
                 Fragment::Lit(".join(_by_graphemes(".to_owned()),
-                Fragment::Src(recv),
+                Fragment::argument(receiver),
                 Fragment::Lit(")[:-1])".to_owned()),
             ],
             _ => return false,

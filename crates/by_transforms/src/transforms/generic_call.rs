@@ -3,6 +3,7 @@ use ruff_python_ast::{Expr, ExprContext, PythonVersion, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::transforms::ast_driver::{PassContext, TypeAwarePass};
+use crate::transforms::source_util::accessed_end;
 use crate::type_info::TypeInfo;
 
 /// Strips explicit type arguments from a subscript of a generic function that erases them,
@@ -18,24 +19,30 @@ use crate::type_info::TypeInfo;
 /// each edit deletes what it covers, so a lowering of a type argument inside one has nothing
 /// to reach the output with, and no type argument is evaluated
 struct GenericCallStrip<'src> {
+    source: &'src str,
     types: &'src dyn TypeInfo,
     min_version: PythonVersion,
     edits: Vec<(TextRange, String)>,
 }
 
-pub(crate) struct GenericCallStripPass {
+pub(crate) struct GenericCallStripPass<'src> {
+    source: &'src str,
     min_version: PythonVersion,
 }
 
-impl GenericCallStripPass {
-    pub(crate) fn new(min_version: PythonVersion) -> Self {
-        Self { min_version }
+impl<'src> GenericCallStripPass<'src> {
+    pub(crate) fn new(source: &'src str, min_version: PythonVersion) -> Self {
+        Self {
+            source,
+            min_version,
+        }
     }
 }
 
-impl TypeAwarePass for GenericCallStripPass {
+impl TypeAwarePass for GenericCallStripPass<'_> {
     fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
         let mut inner = GenericCallStrip {
+            source: self.source,
             types,
             min_version: self.min_version,
             edits: Vec::new(),
@@ -57,14 +64,15 @@ impl<'ast> Visitor<'ast> for GenericCallStrip<'_> {
                 .types
                 .subscript_erases_type_arguments(&subscript.value, self.min_version)
         {
-            // these take any parentheses around the value with them, on both of its sides
-            let value = subscript.value.range();
-            let opening = TextRange::new(subscript.start(), value.start());
-            if !opening.is_empty() {
+            // these take any parentheses around the value with them, on both of its sides, unless
+            // what is written after it would then be read as part of it
+            let value = accessed_end(self.source, &subscript.value, subscript.end());
+            let opening = TextRange::new(subscript.start(), subscript.value.start());
+            if value == subscript.value.end() && !opening.is_empty() {
                 self.edits.push((opening, String::new()));
             }
             self.edits
-                .push((TextRange::new(value.end(), subscript.end()), String::new()));
+                .push((TextRange::new(value, subscript.end()), String::new()));
             self.visit_expr(&subscript.value);
             return;
         }

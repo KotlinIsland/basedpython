@@ -18,6 +18,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use crate::runtime::{self, Helper};
 use crate::transforms::ast_driver::{Fragment, Lowering, PassContext, TypeAwarePass};
+use crate::transforms::operand::Operand;
 use crate::type_info::{SubscriptTypeParam, SubscriptTypeParamKind, TypeInfo};
 
 /// one part of what a keyword subscript is written as
@@ -383,7 +384,9 @@ impl<'ast> Visitor<'ast> for KwSubscript<'_> {
                 .into_iter()
                 .map(|piece| match piece {
                     Piece::Text(text) => Ok(Fragment::Lit(text)),
-                    Piece::Value(value) => Ok(Fragment::Src(value.range())),
+                    Piece::Value(Expr::Starred(starred)) => Ok(Fragment::Src(starred.range())),
+                    // a keyword of a call, where a `:=` needs its parentheses
+                    Piece::Value(value) => Ok(Fragment::Operand(Operand::value(value))),
                     Piece::Helper(helper) => {
                         self.ctx.runtime.insert(helper);
                         Ok(Fragment::Lit(helper.name().to_owned()))

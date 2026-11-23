@@ -16,6 +16,7 @@ use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{Expr, Stmt};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::operand::Operand;
 use crate::type_info::TypeInfo;
 
 struct DjangoLookupLower<'a> {
@@ -31,7 +32,7 @@ impl<'ast> Visitor<'ast> for DjangoLookupLower<'_> {
                     lookup.argument,
                     vec![
                         Fragment::Lit(format!("{}=", lookup.key)),
-                        Fragment::Src(lookup.value),
+                        Fragment::Operand(Operand::value(&lookup.value)),
                     ],
                 ));
             }

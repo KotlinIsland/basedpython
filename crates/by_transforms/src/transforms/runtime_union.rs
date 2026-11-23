@@ -264,7 +264,7 @@ fn spell(arms: &[&Expr], form: Form) -> Vec<Fragment> {
         {
             fragments.push(Fragment::Lit(format!("{type_}(None)")));
         } else {
-            fragments.push(Fragment::Src(arm.range()));
+            fragments.push(Fragment::argument(arm));
         }
     }
     // the tuple's trailing comma is what makes a one-arm union a tuple rather

@@ -24,12 +24,13 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::ImplicitReceiverReference;
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
-use super::extension::{arguments_span, spine_has_optional};
+use super::extension::{arguments_fragment, spine_has_optional};
 use super::repeated_underscore::WrittenNames;
 use super::trailing_lambda::RECEIVER_PARAMETER;
 use crate::type_info::TypeInfo;
 
 struct ImplicitReceiverLower<'a> {
+    source: &'a str,
     types: &'a dyn TypeInfo,
     written: WrittenNames<'a>,
     /// the name the `functools` module is imported under
@@ -79,7 +80,7 @@ impl<'ast> Visitor<'ast> for ImplicitReceiverLower<'_> {
                                     "{}.partial({}, ",
                                     self.functools, attr.attr
                                 )),
-                                Fragment::Src(attr.value.range()),
+                                Fragment::argument(&attr.value),
                                 Fragment::Lit(")".to_owned()),
                             ],
                         ));
@@ -148,11 +149,11 @@ impl ImplicitReceiverLower<'_> {
     fn rewrite_receiver_call(&mut self, call: &ruff_python_ast::ExprCall, attr: &ExprAttribute) {
         let mut fragments = vec![
             Fragment::Lit(format!("{}(", attr.attr)),
-            Fragment::Src(attr.value.range()),
+            Fragment::argument(&attr.value),
         ];
-        if let Some(span) = arguments_span(&call.arguments) {
+        if let Some(arguments) = arguments_fragment(self.source, &call.arguments) {
             fragments.push(Fragment::Lit(", ".to_owned()));
-            fragments.push(Fragment::Src(span));
+            fragments.push(arguments);
         }
         fragments.push(Fragment::Lit(")".to_owned()));
         self.edits.push((call.range(), fragments));
@@ -170,12 +171,14 @@ fn chain_error(name: &str, verb: &str) -> String {
 }
 
 pub(crate) struct ImplicitReceiverPass<'src> {
+    pub(crate) source: &'src str,
     pub(crate) written: WrittenNames<'src>,
 }
 
 impl TypeAwarePass for ImplicitReceiverPass<'_> {
     fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
         let mut inner = ImplicitReceiverLower {
+            source: self.source,
             types,
             written: self.written,
             functools: self.written.imported_module("functools"),

@@ -9,39 +9,47 @@ use ruff_python_ast::helpers::consumed_keywords;
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{Visitor, walk_stmt};
 use ruff_python_ast::{
-    Decorator, Expr, Parameters, Stmt, StmtFunctionDef, StmtImportFrom, TypeParam, TypeParams,
+    Decorator, Expr, OperatorPrecedence, Parameters, Stmt, StmtFunctionDef, StmtImportFrom,
+    TypeParam, TypeParams,
 };
-use ruff_python_trivia::SimpleTokenizer;
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-/// the expression at `range` as fragments that stand on their own where a line break ends
-/// the statement: the value of an assignment a lowering writes, the test of an `if` it
-/// writes, the subject of a `match` it writes
-///
-/// an expression's range stops inside any parentheses the source grouped it with, and in
-/// them it may run over several lines (`(\n    a\n    .b()\n)`). re-emitted bare, its
-/// second line ends the statement early or starts one of its own: `x = a` above `.b()` is
-/// refused, and `x = [1]` above `+ [2]` runs `+[2]` as a statement of its own. so an
-/// expression written over more than one line gets parentheses of its own, which python
-/// accepts around any expression
-pub(crate) fn standalone_expression(source: &str, range: TextRange) -> Vec<Fragment> {
-    if source[range].contains(['\n', '\r']) {
-        vec![
-            Fragment::Lit("(".to_owned()),
-            Fragment::Src(range),
-            Fragment::Lit(")".to_owned()),
-        ]
+/// the end of the parentheses around `expr`, whose range stops inside them, or of `expr` where
+/// it has none. every parenthesis closed between it and what is written after it, ahead of
+/// `limit`, has to be one around it
+pub(crate) fn parenthesized_end(source: &str, expr: &Expr, limit: TextSize) -> TextSize {
+    SimpleTokenizer::new(source, TextRange::new(expr.end(), limit))
+        .skip_trivia()
+        .take_while(|token| token.kind() == SimpleTokenKind::RParen)
+        .last()
+        .map_or(expr.end(), |token| token.end())
+}
+
+/// where what is written straight after `expr`, an operand of a call, a subscript or an
+/// attribute that ends at `limit`, applies to the whole of it: inside parentheses around it, or
+/// after them where it binds less tightly than that
+pub(crate) fn accessed_end(source: &str, expr: &Expr, limit: TextSize) -> TextSize {
+    if OperatorPrecedence::from_expr(expr) < OperatorPrecedence::CallAttribute {
+        parenthesized_end(source, expr, limit)
     } else {
-        vec![Fragment::Src(range)]
+        expr.end()
     }
 }
 
-/// [`standalone_expression`] as text, for a pass that writes its edits as text
-pub(crate) fn standalone_expression_text(source: &str, range: TextRange) -> String {
-    if source[range].contains(['\n', '\r']) {
-        format!("({})", &source[range])
+/// `expr` as text that stands as the value of an assignment a lowering writes, for a pass that
+/// writes its edits as text
+///
+/// an expression's range stops inside any parentheses the source grouped it with, and a `:=`
+/// needs them there. in them it may also run over several lines (`(\n    a\n    .b()\n)`).
+/// re-emitted bare, its second line ends the statement early or starts one of its own: `x = a`
+/// above `.b()` is refused, and `x = [1]` above `+ [2]` runs `+[2]` as a statement of its own
+pub(crate) fn standalone_expression_text(source: &str, expr: &Expr) -> String {
+    let text = &source[expr.range()];
+    if expr.is_named_expr() || text.contains(['\n', '\r']) {
+        format!("({text})")
     } else {
-        source[range].to_owned()
+        text.to_owned()
     }
 }
 

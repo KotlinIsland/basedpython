@@ -66,24 +66,23 @@ use ruff_python_ast::{Expr, ParameterWithDefault, Stmt, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::operand::Operand;
 use super::repeated_underscore::{WrittenNames, rebound_underscore};
 use super::source_util::{
     PrologueStatement, body_prologue, first_body_statement, one_line, python_string_literal,
-    standalone_expression,
 };
 use crate::type_info::TypeInfo;
 
 /// what a `_MISSING`-marker guard does when the argument was not supplied
 pub(crate) enum Guard {
-    /// re-evaluate the written default per call (mutable defaults). the default
-    /// is carried as its source *range*, not its text: the guard re-emits it
-    /// through a [`Fragment::Src`] passthrough so the lowerings written inside
-    /// it (`?.`, `!`, an `is` test, a `context` argument) land in the body copy
-    /// rather than being dropped with the signature they came from
+    /// re-evaluate the written default per call (mutable defaults), carried as a
+    /// passthrough of its source rather than as its text, so the lowerings written
+    /// inside it (`?.`, `!`, an `is` test, a `context` argument) land in the body
+    /// copy rather than being dropped with the signature they came from
     Reevaluate {
         name: String,
         marker: String,
-        default: Vec<Fragment>,
+        default: Fragment,
     },
     /// raise — the parameter is required, its sentinel default only exists
     /// because python rejects a required parameter after a defaulted one
@@ -113,7 +112,7 @@ impl PrologueStatement for Guard {
                 frags.push(Fragment::Lit(format!(
                     "if {name} is {marker}:\n{base}    {name} = "
                 )));
-                frags.extend(default.iter().cloned());
+                frags.push(default.clone());
             }
             Guard::Required {
                 name,
@@ -356,7 +355,7 @@ pub(crate) fn parameter_guards(
                         name: crate::python_parameter_name(params, &pw.parameter, written_names)
                             .to_string(),
                         marker,
-                        default: standalone_expression(source, d.range()),
+                        default: Fragment::Operand(Operand::assigned(d)),
                     });
                 }
             }
@@ -394,7 +393,7 @@ pub(crate) fn parameter_guards(
                     name: crate::python_parameter_name(params, &pw.parameter, written_names)
                         .to_string(),
                     marker,
-                    default: standalone_expression(source, d.range()),
+                    default: Fragment::Operand(Operand::assigned(d)),
                 });
             }
             Some(_) => {}

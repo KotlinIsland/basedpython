@@ -34,7 +34,9 @@ use ruff_text_size::Ranged;
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::mutable_defaults::DefaultMarkers;
-use super::parametric_is::{PredicateNeeds, PredicateRuntime, ProbeStrictness, fragments_for_plan};
+use super::parametric_is::{
+    Place, PredicateNeeds, PredicateRuntime, ProbeStrictness, fragments_for_plan,
+};
 use super::repeated_underscore::WrittenNames;
 use super::soundness::RerenderedCheck;
 use super::source_util::{PrologueStatement, body_prologue};
@@ -114,7 +116,7 @@ impl TypeAwarePass for OperandGuardPass<'_> {
                 let name =
                     crate::python_parameter_name(&function.parameters, parameter, self.written)
                         .to_string();
-                let value = || Fragment::Lit(name.clone());
+                let value = |_: Place| Fragment::Lit(name.clone());
                 let mut guard = vec![Fragment::Lit("if not ".to_owned())];
                 // a default swapped for a sentinel is put back after this test: the sentinel
                 // stands for the default, which is inside the annotation, and only a direct
@@ -194,7 +196,7 @@ impl TypeAwarePass for OperandGuardPass<'_> {
 fn written_out(fragments: &[Fragment]) -> Option<String> {
     fragments
         .iter()
-        .all(|fragment| !matches!(fragment, Fragment::Src(_) | Fragment::Quote(_)))
+        .all(|fragment| fragment.passthrough().is_none())
         .then(|| Fragment::text_outside_fields(fragments))
 }
 

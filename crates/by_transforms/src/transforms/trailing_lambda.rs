@@ -42,6 +42,7 @@
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{ArgOrKeyword, Expr, ExprContext, Stmt, StmtFunctionDef, StmtReturn};
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
@@ -251,13 +252,26 @@ impl TrailingLambdaLower<'_, '_> {
             expression => expression,
         };
 
-        // the header colon sits between the called expression and the suite,
-        // with only whitespace before it
-        let Some(colon) = self.source
-            [usize::from(callee.range().end())..usize::from(stmt_range.end())]
-            .find(':')
-            .map(|i| callee.range().end() + TextSize::try_from(i).expect("offset fits u32"))
-        else {
+        // the header colon sits between the called expression and the suite, with
+        // nothing before it but the ends of the parentheses opened ahead of the callee
+        let mut closing = 0;
+        let mut colon = None;
+        for token in SimpleTokenizer::new(
+            self.source,
+            TextRange::new(callee.range().end(), stmt_range.end()),
+        )
+        .skip_trivia()
+        {
+            match token.kind() {
+                SimpleTokenKind::RParen => closing += 1,
+                SimpleTokenKind::Colon => {
+                    colon = Some(token.start());
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let Some(colon) = colon else {
             return;
         };
 
@@ -424,6 +438,8 @@ impl TrailingLambdaLower<'_, '_> {
             }
         }
 
+        fragments.push(Fragment::Lit(")".repeat(closing)));
+
         // basedpython: once the `once` block's call has run, return its captured
         // value to the enclosing function (an empty cell means it never returned)
         if !returns.is_empty() {
@@ -479,7 +495,7 @@ fn capture_return(ret: &StmtReturn, cell: &str) -> Vec<Fragment> {
     match &ret.value {
         Some(value) => vec![
             Fragment::Lit(format!("{cell}.append(")),
-            Fragment::Src(value.range()),
+            Fragment::argument(value),
             Fragment::Lit("); return".to_owned()),
         ],
         None => vec![Fragment::Lit(format!("{cell}.append(None); return"))],

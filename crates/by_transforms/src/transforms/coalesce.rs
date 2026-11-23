@@ -5,6 +5,7 @@ use ruff_python_trivia::CommentRanges;
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::operand::Operand;
 use super::repeated_underscore::WrittenNames;
 use super::walrus_scope::WalrusRegions;
 use crate::type_info::TypeInfo;
@@ -36,8 +37,9 @@ impl<'ast> Visitor<'ast> for NoneCoalesce<'_, 'ast> {
                 // a literal that cannot be `None` is the whole value, and the
                 // fallback never runs
                 if is_non_none_literal(&coalesce.left) {
+                    let left = self.written_beside(coalesce, &coalesce.left);
                     self.edits
-                        .push((expr.range(), vec![Fragment::Src(coalesce.left.range())]));
+                        .push((expr.range(), vec![Fragment::Operand(left)]));
                     self.visit_expr(&coalesce.left);
                     return;
                 }
@@ -96,13 +98,25 @@ impl<'ast> Visitor<'ast> for NoneCoalesce<'_, 'ast> {
 }
 
 impl NoneCoalesce<'_, '_> {
+    /// `operand` written as the last operand of the conditional expression `coalesce` becomes,
+    /// or as the whole of it. the edit replaces the parentheses the source wrote around it,
+    /// which may be all that let it run over several lines
+    fn written_beside(&self, coalesce: &ExprBinOp, operand: &Expr) -> Operand {
+        let written = Operand::value(operand);
+        if parenthesized_range(operand.into(), coalesce.into(), self.comments, self.source)
+            .is_some()
+        {
+            written.unbracketed()
+        } else {
+            written
+        }
+    }
+
     /// `a ?? b`, with `a` evaluated once and `b` only when `a` is `None`. each operand
     /// passes through as source, so a `??` written inside one lowers in place. the
     /// flag says whether the template is a conditional expression, which binds looser
     /// than any operator
     fn lower(&self, coalesce: &ExprBinOp) -> (Vec<Fragment>, bool) {
-        let left = Fragment::Src(coalesce.left.range());
-        let right = Fragment::Src(coalesce.right.range());
         // a wrapped optional (`int??`, a generic `T?`) keeps its present value
         // inside the runtime wrapper — the present branch unwraps with `.value`
         let unwrap = if self.types.wrapped_optional(&coalesce.left) {
@@ -112,11 +126,11 @@ impl NoneCoalesce<'_, '_> {
         };
         if is_trivially_pure(&coalesce.left) {
             let template = vec![
-                left.clone(),
+                Fragment::Src(coalesce.left.range()),
                 Fragment::Lit(format!("{unwrap} if ")),
-                left,
+                Fragment::Src(coalesce.left.range()),
                 Fragment::Lit(" is not None else ".to_owned()),
-                right,
+                Fragment::Operand(self.written_beside(coalesce, &coalesce.right)),
             ];
             return (template, true);
         }
@@ -127,9 +141,9 @@ impl NoneCoalesce<'_, '_> {
         if self.regions.allows(coalesce.range) {
             let template = vec![
                 Fragment::Lit(format!("{temp}{unwrap} if ({temp} := ")),
-                left,
+                Fragment::Operand(Operand::value(&*coalesce.left)),
                 Fragment::Lit(") is not None else ".to_owned()),
-                right,
+                Fragment::Operand(self.written_beside(coalesce, &coalesce.right)),
             ];
             (template, true)
         } else {
@@ -139,9 +153,9 @@ impl NoneCoalesce<'_, '_> {
             // are still evaluated in the scope they were written in
             let template = vec![
                 Fragment::Lit(format!("([{temp}{unwrap} for {temp} in (")),
-                left,
+                Fragment::argument(&coalesce.left),
                 Fragment::Lit(format!(",) if {temp} is not None] or [")),
-                right,
+                Fragment::argument(&coalesce.right),
                 Fragment::Lit("])[0]".to_owned()),
             ];
             (template, false)

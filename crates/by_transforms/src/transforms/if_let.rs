@@ -40,9 +40,10 @@ use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
-use super::destructure::{NameGen, push_destructure};
+use super::destructure::{NameGen, push_destructure, subject_operand};
+use super::operand::Operand;
 use super::repeated_underscore::WrittenNames;
-use super::source_util::{line_indent, standalone_expression, temporary_name};
+use super::source_util::{line_indent, temporary_name};
 use crate::type_info::TypeInfo;
 
 pub(crate) struct IfLetPass<'src> {
@@ -191,7 +192,7 @@ impl IfLetLower<'_, '_> {
                         &selector,
                         1,
                         clause.pattern,
-                        &standalone_expression(self.source, test.range()),
+                        &[guard_operand(clause.pattern, test)],
                         &mut self.names,
                     ) {
                         self.errors
@@ -208,7 +209,7 @@ impl IfLetLower<'_, '_> {
                         &selector,
                         index + 1,
                         clause.pattern,
-                        &standalone_expression(self.source, test.range()),
+                        &[guard_operand(clause.pattern, test)],
                         &mut self.names,
                     ) {
                         self.errors
@@ -252,9 +253,17 @@ impl IfLetLower<'_, '_> {
     }
 }
 
+/// a clause's subject, when it has a pattern, or its condition
+fn guard_operand(pattern: Option<&Pattern>, test: &Expr) -> Fragment {
+    match pattern {
+        Some(pattern) => subject_operand(pattern, test),
+        None => Fragment::Operand(Operand::header(test)),
+    }
+}
+
 /// Appends the guard that records clause `value` as taken: the destructuring a
 /// pattern clause stands for, a plain `if` for a condition. `test` is the clause's
-/// subject or condition, as [`standalone_expression`] writes it
+/// subject or condition, as [`guard_operand`] writes it
 fn push_guard(
     fragments: &mut Vec<Fragment>,
     indent: &str,

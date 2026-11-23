@@ -62,7 +62,7 @@ use ty_python_semantic::reified::{has_classmethod_binding, reified_type_param_na
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::repeated_underscore::WrittenNames;
-use super::source_util::line_indent;
+use super::source_util::{accessed_end, line_indent};
 use crate::type_info::TypeInfo;
 
 /// marker comment appended to the synthesized `@generic` decorator line. the
@@ -220,6 +220,7 @@ impl<'ast> Visitor<'ast> for ReifiedGeneric<'_> {
 
 /// inserts the inferred `[...]` specialization at bare reified call sites
 struct SpecializationInjector<'ti> {
+    source: &'ti str,
     types: &'ti dyn TypeInfo,
     written: WrittenNames<'ti>,
     min_version: PythonVersion,
@@ -241,18 +242,23 @@ impl<'ast> Visitor<'ast> for SpecializationInjector<'_> {
         {
             let suffix = self.written.spelled(&specialization.suffix);
             if specialization.through_helper {
-                let callee = call.func.range();
                 self.helper_edits.push((
-                    callee,
+                    call.func.range(),
                     vec![
                         Fragment::Lit("_by_specialized(".to_owned()),
-                        Fragment::Src(callee),
+                        Fragment::argument(&call.func),
                         Fragment::Lit(suffix),
                     ],
                 ));
             } else {
-                self.edits
-                    .push((TextRange::empty(call.func.range().end()), suffix));
+                self.edits.push((
+                    TextRange::empty(accessed_end(
+                        self.source,
+                        &call.func,
+                        call.arguments.start(),
+                    )),
+                    suffix,
+                ));
             }
         }
         walk_expr(self, expr);
@@ -296,6 +302,7 @@ impl TypeAwarePass for ReifiedGenericPass<'_> {
         // `generic.__getitem__` exactly like an explicit one. ty accepts a bare
         // call only when this injection exists, so the two stay in agreement
         let mut injector = SpecializationInjector {
+            source: self.source,
             types,
             written: self.written,
             min_version: self.min_version,

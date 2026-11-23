@@ -256,8 +256,8 @@ impl<'src> GenericPolyfill<'src> {
     /// [`SUBSUMED`] or of [`TYPE_EXPRESSION`], is left to that
     ///
     /// **this commits** as [`Self::subsume_within`] does: every template written here is
-    /// withdrawn from the output. one quoting a span is not written, and the transpile is
-    /// refused as having lost it
+    /// withdrawn from the output. one quoting a span, or whose operand is not written as an
+    /// expression, is not written, and the transpile is refused as having lost it
     fn carry_templates(
         &mut self,
         range: TextRange,
@@ -284,7 +284,7 @@ impl<'src> GenericPolyfill<'src> {
         templates.sort_by_key(|(_, (template, _))| template.len());
         for (index, (template, fragments)) in templates {
             let mut written = String::new();
-            let quotes = fragments.iter().any(|fragment| match fragment {
+            let unwritable = fragments.iter().any(|fragment| match fragment {
                 Fragment::Lit(text) | Fragment::Code(text) => {
                     written.push_str(text);
                     false
@@ -294,6 +294,20 @@ impl<'src> GenericPolyfill<'src> {
                     written.push_str(&sweep_substitutions(self.source, *span, &edits));
                     false
                 }
+                Fragment::Operand(operand) => {
+                    let edits = [substitutions.as_slice(), &copied].concat();
+                    let text = sweep_substitutions(self.source, operand.span(), &edits);
+                    match operand.needs_parentheses(&text) {
+                        Some(true) => {
+                            written.push('(');
+                            written.push_str(&text);
+                            written.push(')');
+                        }
+                        Some(false) => written.push_str(&text),
+                        None => return true,
+                    }
+                    false
+                }
                 // a type parameter list sits in no f-string
                 Fragment::Str(value) => {
                     written.push_str(&ty_python_semantic::python_str_literal(value));
@@ -301,7 +315,7 @@ impl<'src> GenericPolyfill<'src> {
                 }
                 Fragment::Quote(_) => true,
             });
-            if quotes {
+            if unwritable {
                 continue;
             }
             substitutions.retain(|(inner, _)| !template.contains_range(*inner));

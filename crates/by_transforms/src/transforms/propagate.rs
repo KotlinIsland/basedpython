@@ -194,7 +194,7 @@ impl<'ast> Visitor<'ast> for Propagate<'_> {
                 let temp = temporary_name(self.written, "prop", self.counter);
                 self.counter += 1;
                 let cond = absent_condition(absent, &temp, self.written);
-                let operand = standalone_expression_text(self.source, unary.operand.range());
+                let operand = standalone_expression_text(self.source, &unary.operand);
                 (
                     format!("{temp} = {operand}\n{indent}if {cond}: return {temp}\n{indent}"),
                     format!("{temp}{unwrap}"),

@@ -63,6 +63,7 @@ use ty_python_semantic::{
 };
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::operand::Operand;
 use super::repeated_underscore::WrittenNames;
 use super::type_expr_walker::{predicate_types, predicate_types_in};
 use crate::type_info::TypeInfo;
@@ -198,6 +199,24 @@ impl PredicateNeeds {
     }
 }
 
+/// where a predicate mentions the value or the target
+#[derive(Clone, Copy)]
+pub(crate) enum Place {
+    /// an argument of the call that makes the test
+    Argument,
+    /// an operand of the comparison that is the test
+    Compared,
+}
+
+impl Place {
+    fn operand(self, expr: &Expr) -> Fragment {
+        Fragment::Operand(match self {
+            Place::Argument => Operand::element(expr),
+            Place::Compared => Operand::compared(expr),
+        })
+    }
+}
+
 /// the bare (non-negated) runtime predicate for one target arm, referencing the
 /// value through `value_ref` so the caller controls how it is bound.
 ///
@@ -207,7 +226,7 @@ impl PredicateNeeds {
 fn arm_predicate(
     types: &dyn TypeInfo,
     written: WrittenNames,
-    value_ref: &dyn Fn() -> Fragment,
+    value_ref: &dyn Fn(Place) -> Fragment,
     value_expr: &Expr,
     arm: &Expr,
     probe: ProbeStrictness,
@@ -218,9 +237,9 @@ fn arm_predicate(
         needs.references_value = true;
         return vec![
             Fragment::Lit(format!("{}(", written.builtin("isinstance"))),
-            value_ref(),
+            value_ref(Place::Argument),
             Fragment::Lit(", ".to_owned()),
-            Fragment::Src(arm.range()),
+            Fragment::Operand(Operand::element(arm)),
             Fragment::Lit(")".to_owned()),
         ];
     };
@@ -234,7 +253,7 @@ pub(crate) fn fragments_for_plan(
     types: &dyn TypeInfo,
     written: WrittenNames,
     plan: ParametricIsPlan,
-    value_ref: &dyn Fn() -> Fragment,
+    value_ref: &dyn Fn(Place) -> Fragment,
     arm: &Expr,
     probe: ProbeStrictness,
     needs: &mut PredicateNeeds,
@@ -268,7 +287,7 @@ pub(crate) fn fragments_for_plan(
             for (index, (name, target)) in tokens.iter().enumerate() {
                 let lead = if index == 0 { "" } else { " and " };
                 frags.push(Fragment::Lit(format!("{lead}{name} == ")));
-                frags.push(Fragment::Src(*target));
+                frags.push(Fragment::Operand(Operand::compared(target)));
             }
             frags.push(Fragment::Lit(")".to_owned()));
             frags
@@ -283,9 +302,9 @@ pub(crate) fn fragments_for_plan(
             };
             let mut frags = vec![
                 Fragment::Lit(call.to_owned()),
-                value_ref(),
+                value_ref(Place::Argument),
                 Fragment::Lit(", ".to_owned()),
-                target_fragment(written, &target, arm),
+                target_fragment(written, &target, arm, Place::Argument),
             ];
             frags.push(Fragment::Lit(format!(", {})", variance_tuple(&codes))));
             frags
@@ -295,7 +314,7 @@ pub(crate) fn fragments_for_plan(
             needs.references_value = true;
             let mut frags = vec![
                 Fragment::Lit("_by_protocol_is(".to_owned()),
-                value_ref(),
+                value_ref(Place::Argument),
                 Fragment::Lit(", ".to_owned()),
             ];
             frags.extend(protocol_members_literal(written, &checks));
@@ -316,9 +335,9 @@ pub(crate) fn fragments_for_plan(
             needs.conformance_runtime = true;
             let mut frags = vec![
                 Fragment::Lit("_by_conforms(".to_owned()),
-                value_ref(),
+                value_ref(Place::Argument),
                 Fragment::Lit(", ".to_owned()),
-                target_fragment(written, &target, arm),
+                target_fragment(written, &target, arm, Place::Argument),
                 Fragment::Lit(", (".to_owned()),
             ];
             for name in &members {
@@ -338,16 +357,16 @@ pub(crate) fn fragments_for_plan(
             needs.references_value = true;
             if types.is_plain_value(arm) {
                 return vec![
-                    value_ref(),
+                    value_ref(Place::Compared),
                     Fragment::Lit(" is ".to_owned()),
-                    Fragment::Src(arm.range()),
+                    Fragment::Operand(Operand::compared(arm)),
                 ];
             }
             vec![
                 Fragment::Lit(format!("{}(", written.builtin("isinstance"))),
-                value_ref(),
+                value_ref(Place::Argument),
                 Fragment::Lit(", ".to_owned()),
-                Fragment::Src(arm.range()),
+                Fragment::Operand(Operand::element(arm)),
                 Fragment::Lit(")".to_owned()),
             ]
         }
@@ -356,7 +375,7 @@ pub(crate) fn fragments_for_plan(
             needs.cell_runtime = true;
             vec![
                 Fragment::Lit("_by_cell_is(".to_owned()),
-                value_ref(),
+                value_ref(Place::Argument),
                 Fragment::Lit(format!(", {})", written.spelled(&cell))),
             ]
         }
@@ -364,10 +383,10 @@ pub(crate) fn fragments_for_plan(
             needs.references_value = true;
             let mut frags = vec![
                 Fragment::Lit(format!("{}(", written.builtin("isinstance"))),
-                value_ref(),
+                value_ref(Place::Argument),
                 Fragment::Lit(", ".to_owned()),
             ];
-            frags.push(target_fragment(written, &target, arm));
+            frags.push(target_fragment(written, &target, arm, Place::Argument));
             frags.push(Fragment::Lit(")".to_owned()));
             frags
         }
@@ -378,13 +397,16 @@ pub(crate) fn fragments_for_plan(
             needs.references_value = true;
             vec![
                 Fragment::Lit(format!("{}(", written.builtin("callable"))),
-                value_ref(),
+                value_ref(Place::Argument),
                 Fragment::Lit(")".to_owned()),
             ]
         }
         ParametricIsPlan::IsNone => {
             needs.references_value = true;
-            vec![value_ref(), Fragment::Lit(" is None".to_owned())]
+            vec![
+                value_ref(Place::Compared),
+                Fragment::Lit(" is None".to_owned()),
+            ]
         }
         // the class guard is not redundant: python's `1 == True` would let a
         // `bool` satisfy `Literal[1]` without it
@@ -392,36 +414,36 @@ pub(crate) fn fragments_for_plan(
             needs.references_value = true;
             vec![
                 Fragment::Lit(format!("({}(", written.builtin("type"))),
-                value_ref(),
+                value_ref(Place::Argument),
                 Fragment::Lit(format!(") is {} and ", written.builtin(&class))),
-                value_ref(),
+                value_ref(Place::Compared),
                 Fragment::Lit(" == ".to_owned()),
-                target_fragment(written, &value, arm),
+                target_fragment(written, &value, arm, Place::Compared),
                 Fragment::Lit(")".to_owned()),
             ]
         }
         ParametricIsPlan::Identity(target) => {
             needs.references_value = true;
             vec![
-                value_ref(),
+                value_ref(Place::Compared),
                 Fragment::Lit(" is ".to_owned()),
-                target_fragment(written, &target, arm),
+                target_fragment(written, &target, arm, Place::Compared),
             ]
         }
         ParametricIsPlan::Subclass(target) => {
             needs.references_value = true;
             let mut frags = vec![
                 Fragment::Lit(format!("({}(", written.builtin("isinstance"))),
-                value_ref(),
+                value_ref(Place::Argument),
             ];
             frags.push(Fragment::Lit(format!(
                 ", {}) and {}(",
                 written.builtin("type"),
                 written.builtin("issubclass")
             )));
-            frags.push(value_ref());
+            frags.push(value_ref(Place::Argument));
             frags.push(Fragment::Lit(", ".to_owned()));
-            frags.push(target_fragment(written, &target, arm));
+            frags.push(target_fragment(written, &target, arm, Place::Argument));
             frags.push(Fragment::Lit("))".to_owned()));
             frags
         }
@@ -432,7 +454,7 @@ pub(crate) fn fragments_for_plan(
             needs.references_value = true;
             vec![
                 Fragment::Lit("_by_pattern_is(".to_owned()),
-                value_ref(),
+                value_ref(Place::Argument),
                 Fragment::Lit(", ".to_owned()),
                 Fragment::Str(pattern),
                 Fragment::Lit(")".to_owned()),
@@ -468,9 +490,14 @@ pub(crate) fn fragments_for_plan(
 
 /// how a plan's target is written: its own spelling, or the source the target
 /// was written as when the plan carries none
-fn target_fragment(written: WrittenNames, target: &TargetSpelling, arm: &Expr) -> Fragment {
+fn target_fragment(
+    written: WrittenNames,
+    target: &TargetSpelling,
+    arm: &Expr,
+    place: Place,
+) -> Fragment {
     match target {
-        TargetSpelling::Written => Fragment::Src(arm.range()),
+        TargetSpelling::Written => place.operand(arm),
         // a rebuilt target may hold a value of its own, such as the string a literal type
         // stands for
         TargetSpelling::Rebuilt(spelling) => Fragment::Code(written.spelled(spelling)),
@@ -486,7 +513,7 @@ fn target_fragment(written: WrittenNames, target: &TargetSpelling, arm: &Expr) -
 pub(crate) fn build_predicate(
     types: &dyn TypeInfo,
     written: WrittenNames,
-    value_ref: &dyn Fn() -> Fragment,
+    value_ref: &dyn Fn(Place) -> Fragment,
     value_expr: &Expr,
     target: &Expr,
     probe: ProbeStrictness,
@@ -523,7 +550,7 @@ impl ParametricIs<'_, '_> {
         if effect_free(lhs) {
             return result;
         }
-        let mut frags = vec![Fragment::Lit("(".to_owned()), Fragment::Src(lhs.range())];
+        let mut frags = vec![Fragment::Lit("(".to_owned()), Place::Argument.operand(lhs)];
         frags.push(Fragment::Lit(", ".to_owned()));
         frags.extend(result);
         frags.push(Fragment::Lit(")[1]".to_owned()));
@@ -540,9 +567,9 @@ impl ParametricIs<'_, '_> {
         // references is what tells the two cases apart: a single mention needs
         // no binding, and the lambda would only obscure the output
         let mentions = std::cell::Cell::new(0usize);
-        let counting = || {
+        let counting = |place: Place| {
             mentions.set(mentions.get() + 1);
-            Fragment::Src(lhs.range())
+            place.operand(lhs)
         };
         let (frags, needs) = build_predicate(
             self.types,
@@ -554,7 +581,7 @@ impl ParametricIs<'_, '_> {
         );
         let via_lambda = mentions.get() > 1 && !effect_free(lhs);
         let (frags, needs) = if via_lambda {
-            let param = || Fragment::Lit(UNION_VALUE_PARAM.to_owned());
+            let param = |_: Place| Fragment::Lit(UNION_VALUE_PARAM.to_owned());
             build_predicate(
                 self.types,
                 self.written,
@@ -605,7 +632,7 @@ impl ParametricIs<'_, '_> {
             result.push(Fragment::Lit(format!("(lambda {UNION_VALUE_PARAM}: ")));
             result.extend(frags);
             result.push(Fragment::Lit(")(".to_owned()));
-            result.push(Fragment::Src(lhs.range()));
+            result.push(Place::Argument.operand(lhs));
             result.push(Fragment::Lit(")".to_owned()));
             return result;
         }
@@ -645,10 +672,8 @@ impl ParametricIs<'_, '_> {
                     rhs.range(),
                     replacement
                         .iter()
-                        .filter_map(|fragment| match fragment {
-                            Fragment::Src(span) if rhs.range().contains_range(*span) => Some(*span),
-                            _ => None,
-                        })
+                        .filter_map(Fragment::passthrough)
+                        .filter(|span| rhs.range().contains_range(*span))
                         .collect(),
                 ));
                 self.edits.push((pair_range, replacement));

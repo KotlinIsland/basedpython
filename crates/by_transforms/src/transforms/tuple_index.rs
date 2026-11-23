@@ -40,11 +40,9 @@ impl<'ast> Visitor<'ast> for TupleIndex {
         } else {
             trimmed.parse().unwrap_or(0)
         };
-        // replace the `.N` bytes (everything after the operand) with `[N]`
-        self.edits.push((
-            TextRange::new(attr.value.range().end(), expr.range().end()),
-            format!("[{n}]"),
-        ));
+        // replace the `.N` bytes, which the name's range spans, with `[N]`. the operand's range
+        // stops inside any parentheses between the two
+        self.edits.push((attr.attr.range(), format!("[{n}]")));
     }
 }
 

@@ -31,6 +31,8 @@ use ty_python_semantic::{
 };
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::operand::Operand;
+use super::source_util::parenthesized_end;
 use crate::type_info::TypeInfo;
 
 /// emit the conversion the checker resolved at every conversion site
@@ -76,6 +78,7 @@ impl TypeAwarePass for ConversionPass<'_> {
 
     fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
         let mut collector = ConversionCollector {
+            source: self.source,
             types,
             sites: Vec::new(),
             prelude_dunders: Vec::new(),
@@ -212,9 +215,12 @@ impl TypeAwarePass for ConversionPass<'_> {
                 fragments.push(Fragment::Lit(prefix.clone()));
                 // the value passes through as source, so a peer pass rewriting
                 // something inside it still lands — unless the conversion says it
-                // replaces the value outright, which only an empty display does
-                if !replaces_value {
+                // replaces the value outright, which only an empty display does,
+                // and one that writes nothing leaves the value where it is
+                if prefix.is_empty() {
                     fragments.push(Fragment::Src(*value_range));
+                } else if !replaces_value {
+                    fragments.push(Fragment::Operand(Operand::element(value_range)));
                 }
                 fragments.push(Fragment::Lit(suffix.clone()));
                 let (closing_punctuation, rest) =
@@ -244,6 +250,7 @@ struct SiteConversions {
 }
 
 struct ConversionCollector<'a> {
+    source: &'a str,
     types: &'a dyn TypeInfo,
     sites: Vec<SiteConversions>,
     /// the `.__of__` spans of conversion dunders written out by hand that the
@@ -306,7 +313,7 @@ impl<'ast> ast::visitor::Visitor<'ast> for ConversionCollector<'_> {
                 // from the end of the receiver through the attribute name: the
                 // dot and any whitespace around it go with the member
                 Some(PreludeDunderReceiver::Class) => self.prelude_dunders.push(TextRange::new(
-                    attribute.value.range().end(),
+                    parenthesized_end(self.source, &attribute.value, attribute.range().end()),
                     attribute.range().end(),
                 )),
                 Some(PreludeDunderReceiver::Instance) => {

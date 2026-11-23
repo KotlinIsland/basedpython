@@ -32,15 +32,15 @@ use std::collections::{BTreeSet, HashMap};
 
 use ruff_python_ast::helpers::{MemberVisibility, property_backing_name};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{self as ast, Expr, PySourceType, Stmt};
+use ruff_python_ast::{self as ast, ArgOrKeyword, Expr, PySourceType, Stmt};
 use ruff_python_parser::parse_unchecked_source;
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use ty_python_semantic::ExtensionMemberKind;
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::properties::AccessorBodies;
 use super::repeated_underscore::{WrittenNames, positional_only_count};
-use super::source_util::{is_synthetic_decorator, line_start};
+use super::source_util::{is_synthetic_decorator, line_start, parenthesized_value_range};
 use crate::type_info::TypeInfo;
 
 /// the marker-comment prefix that ties a backing function to its extension
@@ -540,20 +540,25 @@ pub(super) fn spine_has_optional(expr: &Expr) -> bool {
     }
 }
 
-/// the source span of a call's arguments (positional and keyword), without
-/// the parentheses. `None` when the call has no arguments
-pub(super) fn arguments_span(arguments: &ast::Arguments) -> Option<TextRange> {
-    let starts = arguments
-        .args
-        .iter()
-        .map(|arg| arg.range().start())
-        .chain(arguments.keywords.iter().map(|kw| kw.range().start()));
-    let ends = arguments
-        .args
-        .iter()
-        .map(|arg| arg.range().end())
-        .chain(arguments.keywords.iter().map(|kw| kw.range().end()));
-    Some(TextRange::new(starts.min()?, ends.max()?))
+/// a call's arguments (positional and keyword), passed through without the parentheses of the
+/// call. `None` when the call has no arguments
+pub(super) fn arguments_fragment(source: &str, arguments: &ast::Arguments) -> Option<Fragment> {
+    if let ([argument], []) = (&*arguments.args, &*arguments.keywords) {
+        return Some(Fragment::argument(argument));
+    }
+    // an argument's range stops inside its own parentheses. what is written ahead of it, back
+    // to the argument before it or the parenthesis of the call, ends in those
+    let mut before = arguments.range().start() + TextSize::of('(');
+    let mut span: Option<TextRange> = None;
+    for argument in arguments.iter_source_order() {
+        let written = match argument {
+            ArgOrKeyword::Arg(arg) => parenthesized_value_range(source, arg.range(), before),
+            ArgOrKeyword::Keyword(keyword) => keyword.range(),
+        };
+        span = Some(span.map_or(written, |span| span.cover(written)));
+        before = written.end();
+    }
+    span.map(Fragment::Src)
 }
 
 /// The fragments an extension member *reference* lowers to, given the fragments
@@ -618,6 +623,7 @@ pub(super) fn member_reference_fragments(
 
 /// rewrites attribute accesses that ty resolved to extension members
 struct ExtensionCallLower<'a> {
+    source: &'a str,
     types: &'a dyn TypeInfo,
     written: WrittenNames<'a>,
     /// the name the `functools` module is imported under
@@ -632,8 +638,9 @@ struct ExtensionCallLower<'a> {
 }
 
 impl<'a> ExtensionCallLower<'a> {
-    fn new(types: &'a dyn TypeInfo, written: WrittenNames<'a>) -> Self {
+    fn new(source: &'a str, types: &'a dyn TypeInfo, written: WrittenNames<'a>) -> Self {
         Self {
+            source,
             types,
             written,
             functools: written.imported_module("functools"),
@@ -662,10 +669,10 @@ impl<'a> ExtensionCallLower<'a> {
     ) {
         if info.kind == ExtensionMemberKind::ClassMethod && !info.receiver_is_class {
             fragments.push(Fragment::Lit(format!("{}(", self.written.builtin("type"))));
-            fragments.push(Fragment::Src(receiver.range()));
+            fragments.push(Fragment::argument(receiver));
             fragments.push(Fragment::Lit(")".to_owned()));
         } else {
-            fragments.push(Fragment::Src(receiver.range()));
+            fragments.push(Fragment::argument(receiver));
         }
     }
 }
@@ -702,11 +709,11 @@ impl<'ast> Visitor<'ast> for ExtensionCallLower<'_> {
                             self.receiver_fragments(&info, &attr.value, &mut fragments);
                             written = true;
                         }
-                        if let Some(span) = arguments_span(&call.arguments) {
+                        if let Some(arguments) = arguments_fragment(self.source, &call.arguments) {
                             if written {
                                 fragments.push(Fragment::Lit(", ".to_owned()));
                             }
-                            fragments.push(Fragment::Src(span));
+                            fragments.push(arguments);
                             written = true;
                         }
                         // this template replaces the whole call, so `context`
@@ -749,7 +756,7 @@ impl<'ast> Visitor<'ast> for ExtensionCallLower<'_> {
                         match info.kind {
                             ExtensionMemberKind::Property => {
                                 fragments.push(Fragment::Lit(format!("{}(", info.function)));
-                                fragments.push(Fragment::Src(attr.value.range()));
+                                fragments.push(Fragment::argument(&attr.value));
                                 fragments.push(Fragment::Lit(")".to_owned()));
                             }
                             // a class-level property reads like an instance one but
@@ -758,13 +765,13 @@ impl<'ast> Visitor<'ast> for ExtensionCallLower<'_> {
                             ExtensionMemberKind::StaticProperty => {
                                 fragments.push(Fragment::Lit(format!("{}(", info.function)));
                                 if info.receiver_is_class {
-                                    fragments.push(Fragment::Src(attr.value.range()));
+                                    fragments.push(Fragment::argument(&attr.value));
                                 } else {
                                     fragments.push(Fragment::Lit(format!(
                                         "{}(",
                                         self.written.builtin("type")
                                     )));
-                                    fragments.push(Fragment::Src(attr.value.range()));
+                                    fragments.push(Fragment::argument(&attr.value));
                                     fragments.push(Fragment::Lit(")".to_owned()));
                                 }
                                 fragments.push(Fragment::Lit(")".to_owned()));
@@ -830,10 +837,10 @@ impl ExtensionCallLower<'_> {
             )));
         }
         fragments.push(Fragment::Lit(format!("{}(", rewrite.info.function)));
-        fragments.push(Fragment::Src(receiver.range()));
+        fragments.push(Fragment::argument(receiver));
         if let Some(argument) = argument {
             fragments.push(Fragment::Lit(", ".to_owned()));
-            fragments.push(Fragment::Src(argument.range()));
+            fragments.push(Fragment::argument(argument));
         }
         fragments.push(Fragment::Lit(")".to_owned()));
         if wrapper.is_some() {
@@ -858,12 +865,13 @@ fn operator_operands(expr: &Expr) -> Option<(&Expr, Option<&Expr>)> {
 }
 
 pub(crate) struct ExtensionCallPass<'src> {
+    pub(crate) source: &'src str,
     pub(crate) written: WrittenNames<'src>,
 }
 
 impl TypeAwarePass for ExtensionCallPass<'_> {
     fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
-        let mut inner = ExtensionCallLower::new(types, self.written);
+        let mut inner = ExtensionCallLower::new(self.source, types, self.written);
         for stmt in stmts {
             inner.visit_stmt(stmt);
         }

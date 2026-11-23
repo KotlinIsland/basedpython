@@ -120,15 +120,20 @@ impl ClassSubscripts<'_> {
         };
         if let Some(helper) = helper {
             self.runtime.push(helper);
+            // the elements of a tuple written without parentheses are arguments of their own
+            let arguments = match &*subscript.slice {
+                Expr::Tuple(tuple) if !tuple.parenthesized => Fragment::Src(tuple.range()),
+                slice => Fragment::argument(slice),
+            };
             // written as a whole, and without any parentheses around the value, so that a type
             // lowering writing this subscript itself leaves nothing of it behind
             self.edits.push((
                 subscript.range(),
                 vec![
                     Fragment::Lit(format!("{}(", self.written.helper(helper))),
-                    Fragment::Src(subscript.value.range()),
+                    Fragment::argument(&subscript.value),
                     Fragment::Lit(", ".to_owned()),
-                    Fragment::Src(subscript.slice.range()),
+                    arguments,
                     Fragment::Lit(")".to_owned()),
                 ],
             ));

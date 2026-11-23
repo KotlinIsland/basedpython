@@ -30,6 +30,7 @@ use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::operand::Operand;
 use crate::type_info::TypeInfo;
 
 /// Whether this keyword argument survives into python as it is written.
@@ -127,7 +128,7 @@ fn mapping(keyword: &Keyword) -> Vec<Fragment> {
         Fragment::Lit("**{".to_owned()),
         Fragment::Str(name.to_string()),
         Fragment::Lit(": ".to_owned()),
-        Fragment::Src(keyword.value.range()),
+        Fragment::Operand(Operand::value(&keyword.value)),
         Fragment::Lit("}".to_owned()),
     ]
 }
@@ -140,7 +141,7 @@ fn reordered(arguments: &Arguments) -> Vec<Fragment> {
         if index > 0 {
             fragments.push(Fragment::Lit(", ".to_owned()));
         }
-        fragments.push(Fragment::Src(arg.range()));
+        fragments.push(Fragment::argument(arg));
     }
     for (index, keyword) in arguments.keywords.iter().enumerate() {
         if index > 0 || !arguments.args.is_empty() {

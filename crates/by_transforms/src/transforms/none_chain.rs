@@ -2,9 +2,11 @@ use std::fmt::Write as _;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ExprName, Stmt};
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::transforms::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use crate::transforms::operand::Operand;
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::source_util::temporary_name;
 use crate::transforms::walrus_scope::WalrusRegions;
@@ -86,10 +88,11 @@ fn expand_chain<'a>(
 /// builds a `None if ... is None else ...` chain from guards and final result,
 /// using walrus assignment to avoid evaluating compound intermediate
 /// expressions twice. `trailers` — the calls, subscripts and attributes applied to
-/// the chain's last access — pass through after the result
+/// the chain's last access — pass through after the result, with `closing` ends of parentheses
+/// opened ahead of the chain among them
 ///
 /// returns fragments rather than text: a compound chain base is walrus-bound
-/// exactly once, and passing it through as a [`Fragment::Src`] span lets
+/// exactly once, and passing it through as a [`Fragment::Operand`] span lets
 /// sibling lowerings inside it (an extension call, a cast, …) materialize
 /// instead of being clobbered. only the first guard can carry the raw base —
 /// every later guard is an incremental `temp.suffix` — and a name-only base
@@ -106,11 +109,13 @@ fn build_expansion(
     temp: &str,
     base: TextRange,
     trailers: TextRange,
+    closing: usize,
     walrus: bool,
 ) -> Vec<Fragment> {
     let mut fragments: Vec<Fragment> = Vec::new();
     let mut s = String::new();
     let mut use_t = false;
+    let result_opening = "(".repeat(closing);
     let mut prev_guard: Option<&str> = None;
     // the comprehension's clauses, once a compound guard has opened one
     let mut clauses: Vec<Fragment> = Vec::new();
@@ -129,7 +134,7 @@ fn build_expansion(
             if position == 0 {
                 let _ = write!(s, "None if ({temp} := ");
                 fragments.push(Fragment::Lit(std::mem::take(&mut s)));
-                fragments.push(Fragment::Src(base));
+                fragments.push(Fragment::Operand(Operand::value(&base)));
                 let _ = write!(s, ") is None else ");
             } else {
                 let _ = write!(s, "None if ({temp} := {guard_expr}) is None else ");
@@ -141,7 +146,7 @@ fn build_expansion(
             }
             clauses.push(Fragment::Lit(format!(" for {temp} in (")));
             if position == 0 {
-                clauses.push(Fragment::Src(base));
+                clauses.push(Fragment::Operand(Operand::element(&base)));
             } else {
                 clauses.push(Fragment::Lit(guard_expr));
             }
@@ -153,9 +158,9 @@ fn build_expansion(
 
     if let Some(last) = prev_guard.filter(|_| use_t) {
         let incremental = &result[last.len() + 1..];
-        let _ = write!(s, "{temp}.{incremental}");
+        let _ = write!(s, "{result_opening}{temp}.{incremental}");
     } else {
-        s.push_str(result);
+        let _ = write!(s, "{result_opening}{result}");
     }
     fragments.push(Fragment::Lit(s));
     fragments.push(Fragment::Src(trailers));
@@ -304,6 +309,13 @@ impl<'ast> Visitor<'ast> for NoneChain<'_> {
         if let Some((head, form, guards, base)) = chain_head(expr, self.source, self.types) {
             let temp = pick_temp_var(WrittenNames::new(self.source), self.types, expr);
             let trailers = TextRange::new(head.range().end(), expr.range().end());
+            // the trailers close the parentheses the source opened ahead of the chain
+            let closing = SimpleTokenizer::new(
+                self.source,
+                TextRange::new(expr.range().start(), head.range().start()),
+            )
+            .filter(|token| token.kind() == SimpleTokenKind::LParen)
+            .count();
             let walrus = self.regions.allows(expr.range());
             if !walrus {
                 self.refuse_class_body_names(expr, head);
@@ -315,6 +327,7 @@ impl<'ast> Visitor<'ast> for NoneChain<'_> {
                 &temp,
                 base.range(),
                 trailers,
+                closing,
                 walrus,
             ));
             fragments.push(Fragment::Lit(")".to_owned()));
