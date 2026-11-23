@@ -32835,6 +32835,170 @@ def rebound(rows: int, columns: int, stop: int) -> int:
 }
 
 #[test]
+fn a_read_past_what_a_counted_loop_tested_is_checked() {
+    // `while i < len(xs)` proves `xs[i]` until the body moves `i`, and only for an `i` that
+    // cannot be below zero, where python reads from the end
+    agree_python(
+        "countedreads",
+        "\
+class Manager:
+    def __enter__(self) -> int:
+        return 9
+    def __exit__(self, *rest: object) -> None:
+        return None
+
+def moved_first() -> float:
+    xs = [1.0, 2.0]
+    i = 0
+    total = 0.0
+    while i < len(xs):
+        i += 1
+        total += xs[i]
+    return total
+
+def from_below() -> float:
+    xs = [1.0, 2.0]
+    i = -2
+    total = 0.0
+    while i < len(xs):
+        total += xs[i]
+        i += 1
+    return total
+
+def a_parameter(i: int) -> float:
+    xs = [1.0, 2.0]
+    total = 0.0
+    while i < len(xs):
+        total += xs[i]
+        i += 1
+    return total
+
+def unpacked() -> float:
+    xs = [1.0, 2.0]
+    i = 0
+    total = 0.0
+    while i < len(xs):
+        i, j = 9, 1
+        total += xs[i]
+    return total
+
+def walrus() -> float:
+    xs = [1.0, 2.0]
+    i = 0
+    total = 0.0
+    while i < len(xs):
+        if (i := 9) > 3:
+            total += xs[i]
+    return total
+
+def looped() -> float:
+    xs = [1.0, 2.0]
+    i = 0
+    total = 0.0
+    while i < len(xs):
+        for i, j in [(5, 1)]:
+            total += xs[i]
+    return total
+
+def matched(o: object) -> float:
+    xs = [1.0, 2.0]
+    i = 0
+    total = 0.0
+    while i < len(xs):
+        match o:
+            case int(i):
+                total += xs[i]
+    return total
+
+def managed() -> float:
+    xs = [1.0, 2.0]
+    i = 0
+    total = 0.0
+    while i < len(xs):
+        with Manager() as i:
+            total += xs[i]
+    return total
+
+def round_again() -> float:
+    xs = [1.0, 2.0, 3.0]
+    i = 0
+    total = 0.0
+    while i < len(xs):
+        k = 0
+        while k < 2:
+            total += xs[i]
+            i += 1
+            k += 1
+    return total
+
+def cleaned_up() -> float:
+    xs = [1.0, 2.0, 3.0]
+    i = 0
+    total = 0.0
+    while i < len(xs):
+        try:
+            total += xs[i]
+            i = i + 1
+        finally:
+            total += xs[i]
+    return total
+
+def another_list() -> float:
+    xs = [1.0, 2.0, 3.0]
+    i = 0
+    total = 0.0
+    while i < len(xs):
+        xs, j = [4.0], 2
+        total += xs[i]
+        i += 1
+    return total
+
+def nested_write() -> float:
+    xs = [1.0, 2.0, 3.0]
+    i = 0
+    total = 0.0
+    def back() -> None:
+        nonlocal i
+        i = -9
+    while i < len(xs):
+        back()
+        total += xs[i]
+        i += 1
+    return total
+
+def proven() -> float:
+    xs = [1.0, 2.0, 3.0]
+    i = 0
+    total = 0.0
+    while i < len(xs):
+        if xs[i] > 1.5:
+            total += xs[i]
+            i += 1
+            continue
+        total += xs[i] * 10
+        i += 1
+    return total
+",
+        &[
+            "_outcome(m.moved_first)",
+            "m.from_below()",
+            "m.a_parameter(-2)",
+            "_outcome(m.a_parameter, -9)",
+            "_outcome(m.unpacked)",
+            "_outcome(m.walrus)",
+            "_outcome(m.looped)",
+            "_outcome(m.matched, 5)",
+            "_outcome(m.managed)",
+            "_outcome(m.round_again)",
+            "_outcome(m.cleaned_up)",
+            "_outcome(m.another_list)",
+            "_outcome(m.nested_write)",
+            "m.proven()",
+        ],
+    );
+}
+
+#[test]
 fn a_counter_tagged_inside_a_narrowed_loop_agrees_at_the_edges_of_the_short_range() {
     // inside a loop duplicated behind a narrowed bound, a counter the guard has just kept
     // below the bound, and whose writes keep it from ever falling below the short range,

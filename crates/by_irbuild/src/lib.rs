@@ -1876,6 +1876,7 @@ fn lower_resume(
         arrays: unit.arrays,
         directs: unit.directs,
         in_range: Vec::new(),
+        counters: counters(function),
         mutable: unit.mutable,
         sealed: unit.sealed,
         slotted: unit.slotted,
@@ -7257,12 +7258,23 @@ fn takes_the_first_iterator(nested: Option<&closures::Nested>, signature: &mut S
     }
 }
 
-/// the `(index, array)` a `while` loop counts over, when it counts over one
+/// what the guard of a `while` loop proves of the reads in its body
+struct InRange {
+    /// the counter the guard bounds
+    index: String,
+    /// the array whose length bounds it
+    array: String,
+    /// where the body first moves the counter, or the start of the loop inside it that
+    /// does — from there on the guard says nothing, until it is tested again
+    until: TextSize,
+}
+
+/// the array a `while` loop counts over, when it counts over one
 ///
-/// the guard has to be exactly `i < len(A)`, `i` has to be a counter the body only
-/// ever advances by a positive literal, and `A` has to be left alone — a rebind or an
-/// `append` could move what the guard measured
-fn counted_over(node: &ast::StmtWhile) -> Option<(String, String)> {
+/// the guard has to be exactly `i < len(A)`, `i` has to be one of `counters` — which is
+/// what keeps it from going below zero, where python reads from the end — and `A` has to
+/// be left alone, since a rebind or an `append` could move what the guard measured
+fn counted_over(node: &ast::StmtWhile, counters: &HashSet<String>) -> Option<InRange> {
     let Expr::Compare(guard) = node.test.as_ref() else {
         return None;
     };
@@ -7293,48 +7305,89 @@ fn counted_over(node: &ast::StmtWhile) -> Option<(String, String)> {
     let [Expr::Name(array)] = call.arguments.args.as_ref() else {
         return None;
     };
-    let (index, array) = (index.id.to_string(), array.id.to_string());
-    counting_body(&node.body, &index, &array).then_some((index, array))
+    if !counters.contains(index.id.as_str()) || !leaves_alone(&node.body, array.id.as_str()) {
+        return None;
+    }
+    Some(InRange {
+        index: index.id.to_string(),
+        array: array.id.to_string(),
+        until: moved_from(&node.body, index.id.as_str()).unwrap_or_else(|| node.end()),
+    })
 }
 
-/// whether the body advances `index` only by a positive literal and leaves `array` be
-fn counting_body(body: &[Stmt], index: &str, array: &str) -> bool {
-    for statement in walk(body) {
-        let rebinds = |target: &Expr| {
-            matches!(target, Expr::Name(name)
-                if name.id.as_str() == array || name.id.as_str() == index)
-        };
-        match statement {
-            Stmt::Assign(node) => {
-                let [target] = node.targets.as_slice() else {
-                    return false;
-                };
-                let Expr::Name(name) = target else { continue };
-                if name.id.as_str() == array {
-                    return false;
-                }
-                if name.id.as_str() == index && !advances(&node.value, index) {
-                    return false;
-                }
-            }
-            // `i += 1` is the same advance written the other way
-            Stmt::AugAssign(node) => {
-                let Expr::Name(name) = node.target.as_ref() else {
-                    continue;
-                };
-                if name.id.as_str() == array {
-                    return false;
-                }
-                if name.id.as_str() == index
-                    && !(matches!(node.op, ast::Operator::Add) && positive_literal(&node.value))
+/// the locals of `function` that start at a literal no less than zero, and only ever grow:
+/// nothing binds one but a plain assignment of such a literal, `i = i + 1` or `i += 1`
+fn counters(function: &ast::StmtFunctionDef) -> HashSet<String> {
+    let mut bindings: HashMap<&str, usize> = HashMap::new();
+    for name in closures::written_names(&function.body) {
+        *bindings.entry(name).or_default() += 1;
+    }
+    for statement in walk(&function.body) {
+        let counts = match statement {
+            Stmt::Assign(node) => match node.targets.as_slice() {
+                [Expr::Name(name)] => (literal_int(&node.value).is_some_and(|value| value >= 0)
+                    || advances(&node.value, name.id.as_str()))
+                .then_some(name),
+                _ => None,
+            },
+            Stmt::AnnAssign(node) => match (node.target.as_ref(), &node.value) {
+                (Expr::Name(name), Some(value)) => literal_int(value)
+                    .is_some_and(|value| value >= 0)
+                    .then_some(name),
+                _ => None,
+            },
+            Stmt::AugAssign(node) => match node.target.as_ref() {
+                Expr::Name(name)
+                    if matches!(node.op, ast::Operator::Add) && positive_literal(&node.value) =>
                 {
-                    return false;
+                    Some(name)
                 }
-            }
-            Stmt::AnnAssign(node) if rebinds(&node.target) => return false,
-            Stmt::For(node) if rebinds(&node.target) => return false,
-            _ => {}
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(name) = counts
+            && let Some(left) = bindings.get_mut(name.id.as_str())
+        {
+            *left -= 1;
         }
+    }
+    let elsewhere: HashSet<&str> = function
+        .parameters
+        .iter()
+        .map(|parameter| parameter.name().as_str())
+        .chain(closures::nonlocal_names(function))
+        .collect();
+    let global = declared_globals(&function.body);
+    bindings
+        .into_iter()
+        .filter(|(name, left)| *left == 0 && !elsewhere.contains(name) && !global.contains(*name))
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
+/// where `body` first binds `index`, or the start of the first loop in it that does: what a
+/// trip round that loop left is read by the trip after it
+fn moved_from(body: &[Stmt], index: &str) -> Option<TextSize> {
+    body.iter()
+        .filter(|statement| {
+            closures::written_names(std::slice::from_ref(statement)).contains(&index)
+        })
+        .map(|statement| match statement {
+            Stmt::If(node) => std::iter::once(&node.body)
+                .chain(node.elif_else_clauses.iter().map(|clause| &clause.body))
+                .filter_map(|body| moved_from(body, index))
+                .min()
+                .unwrap_or_else(|| statement.start()),
+            _ => statement.start(),
+        })
+        .min()
+}
+
+/// whether nothing in `body` can change which array `array` is, or how long it is
+fn leaves_alone(body: &[Stmt], array: &str) -> bool {
+    if closures::written_names(body).contains(&array) {
+        return false;
     }
     // an `append` grows the array, and anything else it is handed could move it
     !walk(body).into_iter().any(|statement| {
@@ -8394,6 +8447,7 @@ fn lower_function_with_receiver(
         arrays: unit.arrays,
         directs: unit.directs,
         in_range: Vec::new(),
+        counters: counters(function),
         mutable: unit.mutable,
         sealed: unit.sealed,
         slotted: unit.slotted,
@@ -10629,8 +10683,10 @@ struct Lowering<'a, 'db> {
     accessors: &'a Accessors,
     /// the closure environment this frame allocates, when it makes closures
     environment: Option<Closures>,
-    /// the `(index, array)` pairs a counting loop has proved in range, innermost last
-    in_range: Vec<(String, String)>,
+    /// what the counting loops around this point have proved in range, innermost last
+    in_range: Vec<InRange>,
+    /// the frame's locals that only ever count up from zero — see [`counters`]
+    counters: HashSet<String>,
     /// the state machine this frame *is*, when it is a generator's `$resume`
     generator: Option<Generator>,
     /// how many delegations this frame has lowered, so each gets its own result local
@@ -12323,9 +12379,11 @@ impl Lowering<'_, '_> {
         let (Expr::Name(array), Expr::Name(index)) = (array, index) else {
             return false;
         };
-        self.in_range
-            .iter()
-            .any(|(counter, over)| counter == index.id.as_str() && over == array.id.as_str())
+        self.in_range.iter().any(|proven| {
+            proven.index == index.id.as_str()
+                && proven.array == array.id.as_str()
+                && index.end() <= proven.until
+        })
     }
 
     fn while_statement(&mut self, node: &ast::StmtWhile) -> Lowered<()> {
@@ -12334,8 +12392,13 @@ impl Lowering<'_, '_> {
         // that is the builtin `len`'s answer: a name bound to something else is not
         // asked here, and a `len` rebound at runtime refuses a buffer before the body
         // can run — see [`Self::len_call`]
-        let proven = counted_over(node)
-            .filter(|_| !self.native_callees.contains("len") && !self.binds("len"));
+        let proven = counted_over(node, &self.counters)
+            .filter(|_| !self.native_callees.contains("len") && !self.binds("len"))
+            // a name a nested function writes is a cell, and no register says so
+            .filter(|proven| {
+                matches!(self.place(&proven.index), Some(Place::Register(_)))
+                    && matches!(self.place(&proven.array), Some(Place::Register(_)))
+            });
         let header = self.builder.new_block();
         let body = self.builder.new_block();
         // the natural exit and the `break` exit are different blocks: `else` runs
@@ -12355,13 +12418,10 @@ impl Lowering<'_, '_> {
 
         self.builder.switch_to(body);
         self.loops.push((header, after, self.cleanups.len()));
-        if let Some(pair) = proven.clone() {
-            self.in_range.push(pair);
-        }
+        let outside = self.in_range.len();
+        self.in_range.extend(proven);
         let result = self.block(&node.body);
-        if proven.is_some() {
-            self.in_range.pop();
-        }
+        self.in_range.truncate(outside);
         self.loops.pop();
         result?;
         self.builder.terminate(Terminator::Goto(header));

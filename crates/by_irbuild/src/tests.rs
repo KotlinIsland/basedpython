@@ -5188,6 +5188,41 @@ def unproven(xs: list[float], n: int) -> float:
 }
 
 #[test]
+fn a_read_the_guard_says_nothing_of_is_checked() {
+    // each of these is past the end, or before the start, or may be, where it is made
+    for body in [
+        "        i = i + 1\n        out = out + xs[i]\n",
+        "        out = out + xs[i]\n        i, j = 9, 1\n",
+        "        if (i := 9) > 3:\n            out = out + xs[i]\n",
+        "        for i, j in [(5, 1)]:\n            out = out + xs[i]\n",
+        "        k = 0\n        while k < 2:\n            out = out + xs[i]\n            i += 1\n            k += 1\n",
+        "        out = out + xs[i]\n        i += 1\n        i = -2\n",
+        "        with o as i:\n            out = out + xs[i]\n",
+    ] {
+        let source = format!(
+            "\
+def reads(xs: list[float], o: object) -> float:
+    out = 0.0
+    i = 0
+    while i < len(xs):
+{body}    return out
+"
+        );
+        with_source(&source, |db, env, model, suite| {
+            let module =
+                crate::build_module(db, env, model, suite, "app", crate::Language::BasedPython);
+            for function in module.all_functions() {
+                assert!(
+                    !has_op(function, |op| matches!(op, Op::ArrayRead { .. })),
+                    "{}",
+                    print_function(function)
+                );
+            }
+        });
+    }
+}
+
+#[test]
 fn a_field_a_path_may_skip_is_optional() {
     // an `if` with no `else` leaves a path that fills nothing, which does not cost the
     // class its layout — the field is there, with a byte beside it saying whether it
