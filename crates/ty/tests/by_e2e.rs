@@ -13276,6 +13276,80 @@ def main():
     );
 }
 
+/// `run --compiled` lowers a module out of the project, as `compile` does: lowered from its own
+/// text alone, `Round` was a name the module could not see through to the class it aliases, and
+/// `x is Round` raised `TypeError: isinstance() arg 2 must be a type` where the interpreted run
+/// answered
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_compiled_lowers_a_module_against_the_rest_of_the_project() {
+    let Some(python) = native_interpreter() else {
+        eprintln!("skipping: no interpreter new enough for a native build");
+        return;
+    };
+
+    let dir = tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("shapes.by"),
+        "class Circle:
+    pass
+
+class Square:
+    pass
+
+type Round = Circle
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("m.by"),
+        "from shapes import Round
+
+def is_round(x: object) -> bool:
+    return x is Round
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import m, shapes
+
+def main():
+    print(m.is_round(shapes.Circle()), m.is_round(shapes.Square()), m.is_round.__code__.co_filename)
+",
+    )
+    .unwrap();
+
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["run", "--compiled", "--python"])
+        .arg(&python)
+        .arg("main")
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
+        eprintln!("skipping: no working C toolchain");
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "by run --compiled failed:\n{stderr}"
+    );
+    // a compiled function is installed behind a forwarder, so the answer came from the
+    // extension rather than from the source it embeds
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "True False <by native forwarder>",
+        "stderr:\n{stderr}"
+    );
+}
+
 /// a whole-project `compile` analyses each module at the version of the interpreter it builds
 /// for, as the fallback the module embeds is transpiled for, rather than at the project's. the
 /// project declares no version, so it is checked at ty's newest python: analysed there, the

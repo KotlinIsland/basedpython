@@ -212,6 +212,8 @@ struct PreparedRun {
     entry: Option<Entry>,
     /// the stamps the run was given, which `config` holds with those it worked out for itself
     given_stamps: BTreeMap<String, String>,
+    /// the python environment the program is checked against, `None` for the project's own
+    checked_against: Option<SystemPathBuf>,
 }
 
 /// resolve and read the project around the working directory for `target`, on the interpreter
@@ -326,6 +328,7 @@ fn prepare_run(
         roots,
         entry,
         given_stamps,
+        checked_against,
     }))
 }
 
@@ -373,6 +376,7 @@ pub(crate) fn stage_in_place(
         roots,
         entry,
         given_stamps,
+        checked_against,
     } = match prepare_run(min_version, lowering, python_flag, run_target, &cache_root)? {
         Ok(prepared) => prepared,
         Err(status) => return Ok(Err(status)),
@@ -428,6 +432,8 @@ pub(crate) fn stage_in_place(
             compile_in_place(
                 &mut cache,
                 &db,
+                &project,
+                checked_against.as_deref(),
                 &entries,
                 entry,
                 &search_path,
@@ -561,22 +567,74 @@ fn running_compile_options(project: &ResolvedProject, config: Config) -> by_buil
     options
 }
 
-/// the module `entry` describes lowered for `by run --compiled` to build as `name`
-fn lowered_for_running(
-    entry: &TracebackEntry,
-    name: by_ir::ModuleName,
-    options: &by_build::Options,
-    toolchain: &by_build::Toolchain,
-) -> by_ir::function::ModuleIr {
-    // the text the transpile ran on, not a fresh read of the file: a `.by` saved between the two
-    // would give this native module a different source than the sourcemap and its digest describe
-    let source = &entry.by_source;
-    let mut lowered = by_build::lower_source(source, name, options, Some(toolchain));
-    lowered.lines = Some(by_ir::function::LineTable::new(
-        entry.by_path.display().to_string(),
-        source,
-    ));
-    lowered
+/// the project `by run --compiled` lowers the program's modules out of: checked against the
+/// packages the program runs with, and analysed at the version of the interpreter it builds for,
+/// which is the version the python of each module's interpreted definitions is transpiled for
+struct RunLowering {
+    db: FrozenProjectDatabase,
+    files: HashMap<PathBuf, ruff_db::files::File>,
+}
+
+impl RunLowering {
+    fn build(
+        project: &ResolvedProject,
+        checked_against: Option<&SystemPath>,
+        options: &by_build::Options,
+        toolchain: &by_build::Toolchain,
+    ) -> anyhow::Result<Self> {
+        let (db, files, _, _) = build_project_db_for(
+            &project.discovered,
+            BY_SOURCES,
+            None,
+            checked_against,
+            Some(by_build::analysis_version(options, Some(toolchain))),
+            None,
+        )?;
+        Ok(Self {
+            db,
+            files: files.into_iter().collect(),
+        })
+    }
+
+    /// the module `entry` describes lowered for `by run --compiled` to build as `name`
+    fn lower(
+        &self,
+        entry: &TracebackEntry,
+        name: by_ir::ModuleName,
+        options: &by_build::Options,
+    ) -> anyhow::Result<by_ir::function::ModuleIr> {
+        let db = &*self.db;
+        let file = self.files.get(&entry.by_path).copied().with_context(|| {
+            format!(
+                "{} is not in the project the run compiles",
+                entry.by_path.display()
+            )
+        })?;
+        // the native module has to be built from the text the transpile ran on, which the
+        // sourcemap and its digest describe, and this database read the file again
+        if ruff_db::source::source_text(db, file).as_str() != entry.by_source {
+            anyhow::bail!(
+                "{} changed while the run was compiling it — run it again",
+                entry.by_path.display()
+            );
+        }
+        let program_file = ty_python_semantic::Db::program_file(db, file);
+        let parsed = ruff_db::parsed::parsed_module(db, program_file.python_file(db)).load(db);
+        let model = ty_python_semantic::LoweringModel::new(db, program_file);
+        let mut lowered = by_irbuild::build_module(
+            db,
+            &model.program_environment(),
+            &model,
+            parsed.suite(),
+            name,
+            options.lowering(),
+        );
+        lowered.lines = Some(by_ir::function::LineTable::new(
+            entry.by_path.display().to_string(),
+            &entry.by_source,
+        ));
+        Ok(lowered)
+    }
 }
 
 /// say that `by run --compiled` compiled none of the program's modules, `entry` alone running
@@ -625,9 +683,15 @@ fn in_place_module_name(search_path: &[PathBuf], by_path: &Path) -> Option<by_ir
 /// the program to run `main` of with `search_path` on `sys.path`: each
 /// under the name the program imports it as. a module that has none, and the one that runs as
 /// `__main__`, which takes a code object, run their transpiles
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a separate input the run already holds"
+)]
 fn compile_in_place(
     cache: &mut RunCache,
     db: &ProjectDatabase,
+    project: &ResolvedProject,
+    checked_against: Option<&SystemPath>,
     entries: &[TracebackEntry],
     main: &Entry,
     search_path: &[PathBuf],
@@ -641,6 +705,7 @@ fn compile_in_place(
         Entry::Script(script) => Some(canonical(&script.file)),
     };
     let mut compiled = Vec::new();
+    let mut lowering: Option<RunLowering> = None;
     for entry in entries {
         if main_file.as_ref() == Some(&canonical(&entry.by_path)) {
             continue;
@@ -649,25 +714,33 @@ fn compile_in_place(
             continue;
         };
         let dotted = name.dotted().to_owned();
-        let extension = by_build::prepare_lowered(
-            lowered_for_running(entry, name, options, toolchain),
-            &entry.by_source,
-            toolchain,
-            options,
-        )
-        .and_then(|prepared| {
-            cache.store_extension(
-                &prepared.identity(toolchain),
-                &toolchain.ext_suffix,
-                |directory| {
-                    prepared
-                        .build(toolchain, directory)?
-                        .extension
-                        .context("a build compiles an extension")
-                },
-            )
-        })
-        .with_context(|| format!("could not compile {}", entry.by_path.display()))?;
+        let lowering = match &mut lowering {
+            Some(lowering) => lowering,
+            None => lowering.insert(RunLowering::build(
+                project,
+                checked_against,
+                options,
+                toolchain,
+            )?),
+        };
+        let extension = lowering
+            .lower(entry, name, options)
+            .and_then(|lowered| {
+                by_build::prepare_lowered(lowered, &entry.by_source, toolchain, options)
+            })
+            .and_then(|prepared| {
+                cache.store_extension(
+                    &prepared.identity(toolchain),
+                    &toolchain.ext_suffix,
+                    |directory| {
+                        prepared
+                            .build(toolchain, directory)?
+                            .extension
+                            .context("a build compiles an extension")
+                    },
+                )
+            })
+            .with_context(|| format!("could not compile {}", entry.by_path.display()))?;
         compiled.push(CompiledModule {
             by_path: entry.by_path.clone(),
             name: dotted,
