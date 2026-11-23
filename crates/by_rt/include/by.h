@@ -10774,10 +10774,13 @@ static int By_InstanceDictField(PyObject *owner, const By_DictField *field, PyOb
 
 /* the whole of an instance's state as a plain dict, built fresh
  *
- * the layout first and the extras after, because that is the order the object acquired
- * them: `__init__` writes the fields and anything else is put on afterwards. an extra
- * standing under a field's own name is already the answer the read above gave, so it is
- * not written twice and the field keeps its position */
+ * the layout first and the extras after, which is the order the object acquired them where
+ * `__init__` writes the fields and anything else is put on afterwards. a field that arrived
+ * after another name, or after a field laid out past it, is named in its layout's place
+ * where python names it last: nothing records when a field arrived, and the development
+ * docs' runtime model says what that leaves. an extra standing under a field's own name is
+ * already the answer the read above gave, so it is not written twice and the field keeps
+ * its position */
 static PyObject *By_InstanceMapping(PyObject *owner, const By_DictField *fields) {
     PyObject *out = PyDict_New();
     PyObject *extras;

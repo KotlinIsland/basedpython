@@ -1210,6 +1210,53 @@ an instance answers the same either way. a descriptor is the one place a generic
 read finds a field held outside a dict, so taking them away would mean a read of every
 attribute going through a lookup of the class's own
 
+### the order `vars()` names an instance's attributes in
+
+python's instance dict names each attribute in the order it was last added: a name written
+again keeps its place, and one deleted and written again moves to the end. a compiled
+instance keeps its fields in its layout, so `vars()`, `__getstate__` and the state `copy`
+and `pickle` take name the fields the instance holds first, in the order its class lays
+them out, and every other name after them, in the order the dict holds them. the two agree
+for an instance whose fields were each first written before any other name and in that
+order, as an `__init__` assigning them writes them, and differ wherever a field arrived
+later:
+
+```python
+class Base:
+    def __init__(self) -> None:
+        self.x = 1
+        self.y = 2
+
+
+# from another module
+o = mod.Base()
+del o.x
+o.x = 3
+list(vars(o))  # python: ['y', 'x']; compiled: ['x', 'y']
+
+o = mod.Base.__new__(mod.Base)
+o.extra = 1
+o.x = 3
+list(vars(o))  # python: ['extra', 'x']; compiled: ['x', 'extra']
+
+
+class Sub(mod.Base):
+    def __init__(self) -> None:
+        self.extra = 0
+        super().__init__()
+
+
+list(vars(Sub()))  # python: ['extra', 'x', 'y']; compiled: ['x', 'y', 'extra']
+```
+
+a `__dict__` handed out is a mapping of its own, which takes each change from then on in
+python's order: with `d = vars(o)` held before `del o.x`, `list(d)`, `vars(o)` and the
+copied and pickled state are `['y', 'x']` as python's are. what it starts from is the order
+above. keeping python's order everywhere would mean every write of a field asking whether
+the field was absent, and where it was, whether the instance holds a later field or any
+other name, and handing the instance such a mapping where it does, which would then be
+told about every write after
+
 ### the name python's messages give a class with a dunder field
 
 python's own messages name a class by the name its `class` statement gave it —
