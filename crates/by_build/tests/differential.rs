@@ -53605,6 +53605,77 @@ print(type(a.Base.get).__name__ == type(a.Other.get).__name__ == ('method_descri
 }
 
 #[test]
+fn an_import_under_typing_s_own_type_checking_reaches_no_module_however_it_is_named() {
+    // `typing`'s `TYPE_CHECKING` read off the module under another name, or imported under
+    // one, is still `False` wherever python runs, so neither `b` nor `d` runs while `a` and
+    // `c` are being imported, and both bases are emitted
+    let Some(project) = AgreeingProject::new(
+        "derivedcheckingnamed",
+        &[
+            (
+                "a",
+                "\
+import typing as t
+
+class Root:
+    def r(self) -> int:
+        return 1
+
+if t.TYPE_CHECKING:
+    import b
+",
+            ),
+            (
+                "b",
+                "\
+from a import Root
+
+class Sub(Root):
+    def r(self) -> int:
+        return 3
+",
+            ),
+            (
+                "c",
+                "\
+from typing import TYPE_CHECKING as TC
+
+class Kept:
+    def r(self) -> int:
+        return 1
+
+if TC:
+    import d
+",
+            ),
+            (
+                "d",
+                "\
+from c import Kept
+
+class Sub(Kept):
+    def r(self) -> int:
+        return 3
+",
+            ),
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import sys, a, c
+print('b' in sys.modules, 'd' in sys.modules)
+import b, d
+print(isinstance(b.Sub(), a.Root), isinstance(d.Sub(), c.Kept), b.Sub().r(), d.Sub().r())
+print(type(a.Root.r).__name__ == type(c.Kept.r).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "False False\nTrue True 3 3\nTrue",
+    );
+}
+
+#[test]
 fn a_property_put_over_a_field_outside_the_class_body_takes_python_s_writes() {
     // each class of `b` comes to hold a `property` under the name of the field `a.Base`
     // lays out, by a way other than its body binding it. the base's compiled `__init__`
