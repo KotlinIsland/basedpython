@@ -398,8 +398,11 @@ dependencies = [
  "ruff_ranged_value",
  "ruff_source_file",
  "ruff_text_size",
+ "salsa",
  "thin-vec",
+ "ty_module_resolver",
  "ty_project",
+ "ty_python_core",
  "ty_python_semantic",
 ]
 

@@ -11,6 +11,7 @@
 pub mod annotations;
 mod closures;
 mod comprehension_scopes;
+mod derived_elsewhere;
 mod evaluated_types;
 mod evaluation_order;
 mod generators;
@@ -358,7 +359,8 @@ pub fn build_module<'a>(
     // - a decorator, which may write onto the class it is handed, and a name a frame
     //   declares `global`, which may be bound to something else — `decorated` holds both
     // - a base, and being one: a subclass may override a method, and a direct call on a
-    //   receiver typed as the base would not see it
+    //   receiver typed as the base would not see it. a subclass in another module of the
+    //   project counts, and python cannot build one over a type that is not mutable
     // - a written `__new__`, which is published by *assigning* it onto the finished
     //   type, the only way to reach the slot fixup a class statement runs and a type
     //   spec does not. an immutable type refuses that assignment
@@ -369,9 +371,13 @@ pub fn build_module<'a>(
             _ => None,
         })
         .collect();
+    let elsewhere = derived_elsewhere::derived_elsewhere(db, model, suite);
     let mut mutable: HashSet<&str> = HashSet::new();
     for class in &declared {
-        if decorated.contains(class.name.as_str()) || writes_new(class) {
+        if decorated.contains(class.name.as_str())
+            || writes_new(class)
+            || elsewhere.contains_key(class.name.as_str())
+        {
             mutable.insert(class.name.as_str());
         }
         if let Some(base) = base_class(db, env, model, suite, class, &layouts)
@@ -898,8 +904,10 @@ pub fn build_module<'a>(
     // the module binds in a block, an attribute of something holding it — holds that class's
     // interpreted definition while the emitted classes are built, since only a class's own
     // name is given its emitted type as it is built. a class over one stands on the
-    // interpreted definition, and has to be interpreted with it
-    let on_interpreted: HashMap<String, (String, String)> = suite
+    // interpreted definition, and has to be interpreted with it. so does a class another
+    // module derives from where that module can run while this one is still being imported —
+    // see [`derived_elsewhere`]
+    let mut built_on_interpreted: HashMap<String, String> = suite
         .iter()
         .filter_map(|stmt| match stmt {
             Stmt::ClassDef(class) => Some(class),
@@ -915,19 +923,39 @@ pub fn build_module<'a>(
                 }
                 let ours = derivation.ours_under(std::slice::from_ref(base));
                 let reached = ours.into_iter().next()?;
+                let written = &source.as_str()[base.range()];
                 Some((
                     class.name.to_string(),
-                    (source.as_str()[base.range()].to_string(), reached),
+                    format!(
+                        "its base `{written}` holds the interpreted definition of `{reached}` \
+                         while the emitted classes are built"
+                    ),
                 ))
             })
         })
         .collect();
+    for class in &declared {
+        if let Some(derived) = elsewhere.get(class.name.as_str())
+            && derived.during_import
+        {
+            built_on_interpreted
+                .entry(class.name.to_string())
+                .or_insert_with(|| {
+                    format!(
+                        "`{}` derives from it in a module this one's imports reach, which can be \
+                         built on the interpreted definition the name holds while this module is \
+                         still being imported",
+                        derived.subclass
+                    )
+                });
+        }
+    }
     prune_unbuildable(
         &mut module,
         &ranges,
         &extends,
         &nested_extends,
-        &on_interpreted,
+        &built_on_interpreted,
         &disturbed_definitions(suite),
         &carries_a_written_decorator,
     );
@@ -2160,7 +2188,7 @@ fn prune_unbuildable(
     ranges: &HashMap<String, (u32, u32)>,
     extends: &[(String, Vec<String>)],
     nested_extends: &[(String, Vec<String>)],
-    on_interpreted: &HashMap<String, (String, String)>,
+    built_on_interpreted: &HashMap<String, String>,
     disturbed: &Disturbed,
     decorated: &HashSet<String>,
 ) {
@@ -2487,19 +2515,11 @@ fn prune_unbuildable(
                     })
                 })
             };
-            let interpreted_base = || {
-                on_interpreted.get(&class.name).map(|(base, ours)| {
-                    format!(
-                        "its base `{base}` holds the interpreted definition of `{ours}` while the \
-                         emitted classes are built"
-                    )
-                })
-            };
             match rebound(&class.name, class.exported)
                 .or_else(|| hung_on(&class.name, class.exported))
                 .or_else(|| below(&class.name))
                 .or(declined_base)
-                .or_else(interpreted_base)
+                .or_else(|| built_on_interpreted.get(&class.name).cloned())
                 .or_else(interpreted_subclass)
                 .or_else(nested_subclass)
                 .or_else(|| class.methods.iter().find_map(&unbuildable))

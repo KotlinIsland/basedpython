@@ -23,7 +23,10 @@ ruff_ranged_value = { workspace = true }
 ruff_source_file = { workspace = true }
 thin-vec = { workspace = true }
 ruff_text_size = { workspace = true }
+salsa = { workspace = true }
+ty_module_resolver = { workspace = true }
 ty_project = { workspace = true, features = ["testing"] }
+ty_python_core = { workspace = true }
 ty_python_semantic = { workspace = true }
 
 

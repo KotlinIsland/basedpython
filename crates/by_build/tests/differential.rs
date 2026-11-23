@@ -52484,6 +52484,180 @@ True True True",
 }
 
 #[test]
+fn a_class_another_module_derives_from_is_one_python_can_derive_from() {
+    // the subclass is built on the emitted type `m.Root` holds once `m` has been imported,
+    // which python derives from only where it is a mutable heap type
+    let Some(project) = AgreeingProject::new(
+        "derivedelsewhere",
+        &[
+            (
+                "m",
+                "\
+class Root:
+    def r(self) -> int:
+        return 3
+
+class Out[T]:
+    def __init__(self, x: T) -> None:
+        self.x = x
+
+def rooted(o: object) -> bool:
+    return isinstance(o, Root)
+",
+            ),
+            (
+                "n",
+                "\
+import m
+
+class N(m.Root):
+    pass
+
+class Typed(m.Out[int]):
+    pass
+",
+            ),
+        ],
+        &["Typed"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import m, n
+print(m.rooted(n.N()), n.N().r(), isinstance(n.Typed(1), m.Out), n.Typed(2).x)
+print(type(m.Root.r).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "True 3 True 2\nTrue",
+    );
+}
+
+#[test]
+fn a_class_a_module_its_imports_reach_derives_from_is_left_interpreted() {
+    // `b` runs while `a` is still being imported, and its class is built on the interpreted
+    // definition `a.Root` holds then
+    let Some(project) = AgreeingProject::new(
+        "derivedincycle",
+        &[
+            (
+                "a",
+                "\
+class Root:
+    def r(self) -> int:
+        return 1
+
+class Apart:
+    def p(self) -> int:
+        return 2
+
+import b
+
+def rooted() -> bool:
+    return isinstance(b.Sub(), Root)
+",
+            ),
+            (
+                "b",
+                "\
+from a import Root
+
+class Sub(Root):
+    def r(self) -> int:
+        return 3
+",
+            ),
+            (
+                "c",
+                "\
+from a import Apart
+
+class Other(Apart):
+    pass
+",
+            ),
+        ],
+        &["Root"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import a, c
+print(a.rooted(), a.b.Sub().r(), c.Other().p(), isinstance(c.Other(), a.Apart))
+print(type(a.Apart.p).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "True 3 2 True\nTrue",
+    );
+}
+
+#[test]
+fn an_import_only_the_checker_reads_reaches_no_module() {
+    // python never runs the body of `if TYPE_CHECKING:`, so `a` never runs `b` while it is
+    // being imported, and `b.Sub` is built on the emitted `a.Root`. the `else` of the same
+    // test runs, so `c` does run then, and `a.Ran` is left interpreted
+    let Some(project) = AgreeingProject::new(
+        "derivedchecking",
+        &[
+            (
+                "a",
+                "\
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from b import Sub
+
+class Root:
+    def r(self) -> int:
+        return 1
+
+class Ran:
+    def p(self) -> int:
+        return 2
+
+if TYPE_CHECKING:
+    pass
+else:
+    import c
+
+def named(s: Sub) -> str:
+    return type(s).__name__
+",
+            ),
+            (
+                "b",
+                "\
+from a import Root
+
+class Sub(Root):
+    def r(self) -> int:
+        return 3
+",
+            ),
+            (
+                "c",
+                "\
+from a import Ran
+
+class Other(Ran):
+    pass
+",
+            ),
+        ],
+        &["Ran"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import a, b
+print(isinstance(b.Sub(), a.Root), b.Sub().r(), a.named(b.Sub()), isinstance(a.c.Other(), a.Ran))
+print(type(a.Root.r).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "True 3 Sub True\nTrue",
+    );
+}
+
+#[test]
 fn a_python_class_over_a_subscripted_base_leaves_the_base_interpreted() {
     let Some(compiled) = agree_python_built_leaving(
         "basesubscriptpy",
