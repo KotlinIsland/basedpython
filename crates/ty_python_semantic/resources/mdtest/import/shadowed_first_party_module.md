@@ -1450,6 +1450,64 @@ if TYPE_CHECKING:
     import app  # no diagnostic
 ```
 
+## An import in code `by check` takes for unreachable
+
+`by check` reads the code as it runs on one version of python, with `TYPE_CHECKING` true, while the
+program runs on every version from that one on, with `TYPE_CHECKING` false. An import in code it
+takes for unreachable can still run, so it is reported there too. Here python imports `app` from the
+script's directory on python 3.14, and on any version in the `else` of `if TYPE_CHECKING:`.
+
+```toml
+[environment]
+root = ["lib"]
+python-version = "3.12"
+```
+
+`lib/app/__init__.py`:
+
+```py
+def main() -> None: ...
+```
+
+`scripts/app.py`:
+
+```py
+print("a tool")
+```
+
+`scripts/newer.py`:
+
+```py
+import sys
+
+if sys.version_info >= (3, 14):
+    import app  # error: [shadowed-first-party-module]
+```
+
+`scripts/fallback.py`:
+
+```py
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    pass
+else:
+    import app  # error: [shadowed-first-party-module]
+```
+
+A name is reported at the first import of it, wherever that is, even in code that never runs, which
+`by check` cannot tell from code that runs on a newer python:
+
+`scripts/older.py`:
+
+```py
+import sys
+
+if sys.version_info < (3, 9):
+    import app  # error: [shadowed-first-party-module]
+import app  # no diagnostic
+```
+
 ## The program a script runs
 
 Each module the script's program imports is imported with the script's directory at the head of

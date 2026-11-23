@@ -22,7 +22,8 @@ import a module it resolved.
 
 `uv build` refuses to package a project with such a module, whether or not the rule is enabled,
 asking the same question, unless a suppression comment suppresses each report of it. An import in
-`if TYPE_CHECKING:`, which the program never runs, is not asked about.
+`if TYPE_CHECKING:`, which the program never runs, is not asked about. Any other is, and is reported
+in code `by check` takes for unreachable too, as `shadowed-first-party-module` explains.
 
 ## Examples
 

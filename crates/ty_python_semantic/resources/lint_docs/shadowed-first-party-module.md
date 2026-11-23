@@ -56,10 +56,15 @@ with that directory first, and reported at the import of the script that brings 
 `by build` and `by run` refuse a project with such a module, whether or not the rule is enabled,
 asking the same question of the project as they lay it out, unless a suppression comment suppresses
 each report of it. An import in `if TYPE_CHECKING:`, which the program never runs, is not asked
-about. `by run` given a script by its path asks it of the names that script's program imports, with
-the script's own directory at the head, even of a module of a module root, which `by check` reads as
-a module, with the project root at the head. A module of the standard library or the installed
-packages imports what it imports unasked.
+about. Any other is, and is reported in code `by check` takes for unreachable too: it reads the code
+as it runs on one version of python, with `TYPE_CHECKING` true, while the program runs on every
+version from that one on, with `TYPE_CHECKING` false, so the `else` of `if TYPE_CHECKING:` runs, and
+so can `if sys.version_info >= (3, 14):`. It cannot tell such code from code that never runs, as
+`if sys.version_info < (3, 9):` in a project for python 3.12 and later, so an import in either is
+reported, and refused. `by run` given a script by its path asks it of the names that script's
+program imports, with the script's own directory at the head, even of a module of a module root,
+which `by check` reads as a module, with the project root at the head. A module of the standard
+library or the installed packages imports what it imports unasked.
 
 ## Examples
 

@@ -409,7 +409,9 @@ fn report(
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let context = InferContext::new(db, &env, global_scope(db, file), source_file, file, &parsed);
     for (module, range, at_import) in sites {
-        let Some(builder) = context.report_lint(report.lint, range) else {
+        // an import ty takes for unreachable can still run, and `by build` and `by run` refuse
+        // what it imports there too: they leave out only an import of `if TYPE_CHECKING:`
+        let Some(builder) = context.report_lint_in_any_code(report.lint, range) else {
             continue;
         };
         let name = module.name();

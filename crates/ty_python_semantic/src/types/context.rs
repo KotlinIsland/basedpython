@@ -413,7 +413,21 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
         lint: &'static LintMetadata,
         ranged: T,
     ) -> Option<LintDiagnosticGuardBuilder<'ctx, 'db>> {
-        LintDiagnosticGuardBuilder::new(self, lint, ranged.range())
+        LintDiagnosticGuardBuilder::new(self, lint, ranged.range(), Reachability::Reachable)
+    }
+
+    /// basedpython: [`Self::report_lint`], in code ty takes for unreachable too
+    ///
+    /// for a lint about what a statement does once python runs it, such as what an import
+    /// imports: ty reads the code as it runs on one python version, with `TYPE_CHECKING` true,
+    /// so code it takes for unreachable can still run, as the `else` of `if TYPE_CHECKING:` or a
+    /// branch of `if sys.version_info >= (3, 14):` does
+    pub(super) fn report_lint_in_any_code<'ctx, T: Ranged>(
+        &'ctx self,
+        lint: &'static LintMetadata,
+        ranged: T,
+    ) -> Option<LintDiagnosticGuardBuilder<'ctx, 'db>> {
+        LintDiagnosticGuardBuilder::new(self, lint, ranged.range(), Reachability::Any)
     }
 
     /// Optionally return a builder for a diagnostic guard.
@@ -675,6 +689,15 @@ impl Drop for LintDiagnosticGuard<'_, '_> {
     }
 }
 
+/// basedpython: the code a lint diagnostic is reported in
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Reachability {
+    /// only code ty takes for reachable
+    Reachable,
+    /// any code, as [`InferContext::report_lint_in_any_code`] reports in
+    Any,
+}
+
 /// A builder for constructing a lint diagnostic guard.
 ///
 /// This type exists to separate the phases of "check if a diagnostic should
@@ -749,6 +772,7 @@ impl<'db, 'ctx> LintDiagnosticGuardBuilder<'db, 'ctx> {
         ctx: &'ctx InferContext<'db, 'ctx>,
         lint: &'static LintMetadata,
         range: TextRange,
+        reachability: Reachability,
     ) -> Option<LintDiagnosticGuardBuilder<'db, 'ctx>> {
         let lint_id = LintId::of(lint);
 
@@ -763,7 +787,7 @@ impl<'db, 'ctx> LintDiagnosticGuardBuilder<'db, 'ctx> {
         // Suppress diagnostics in unreachable code. This checks both whether
         // the scope itself is unreachable and whether the specific statement or
         // expression containing this diagnostic is unreachable.
-        if !ctx.is_range_reachable(range) {
+        if reachability == Reachability::Reachable && !ctx.is_range_reachable(range) {
             return None;
         }
 
