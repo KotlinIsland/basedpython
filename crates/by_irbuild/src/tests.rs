@@ -597,6 +597,24 @@ def mode() -> object:
 }
 
 #[test]
+fn a_class_or_static_method_filling_a_type_slot_declines() {
+    // python reaches the method through the descriptor its name holds, so a subscript hands
+    // a class method the class and a static method nothing, where the slot hands the instance
+    for (class, decorator) in [("ClsM", "@classmethod"), ("Stat", "@staticmethod")] {
+        let source = format!(
+            "\
+class {class}:
+    {decorator}
+    def __getitem__(first: object, k: int) -> object:
+        return (first, k)
+"
+        );
+        let reason = decline_for(&source, class);
+        assert!(reason.contains("the type slot it fills"), "{reason}");
+    }
+}
+
+#[test]
 fn a_private_symbol_the_module_has_a_name_for_reads_the_next_name() {
     // `_LIMIT` is the module's own, so the transpile binds `private LIMIT` as `_LIMIT2`
     let ir = ir("\

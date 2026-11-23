@@ -7671,6 +7671,16 @@ fn method_binding(
             "a `classmethod` or `staticmethod` that suspends is not lowered yet",
         ));
     }
+    // python reaches one of these through the descriptor the name holds, so it hands a class
+    // method the class and a static method no receiver at all, where a slot this emits hands
+    // every method the instance
+    if fills_a_type_slot(&function.name) {
+        return Err(Decline::new(format!(
+            "`{}` as a `classmethod` or `staticmethod` is called through what the name binds, \
+             and the type slot it fills hands every method the instance",
+            function.name
+        )));
+    }
     decorators.clear();
     Ok(binding)
 }
