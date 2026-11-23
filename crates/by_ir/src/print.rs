@@ -770,6 +770,7 @@ fn print_op(function: &Function, op: &Op) -> String {
             class,
             field,
         } => format!("require {}.<{class}.{field}>", value(receiver)),
+        Op::RequireBound { src } => format!("require bound {}", value(src)),
         Op::FieldIsSet {
             dest,
             receiver,

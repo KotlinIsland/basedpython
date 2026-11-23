@@ -17374,12 +17374,18 @@ impl Lowering<'_, '_> {
     /// `read`, the value the expression at `range` read out of `place`, copied out of the
     /// local's register where a binding later in the statement may overwrite it first. every
     /// other place is read into a register of the read's own
+    ///
+    /// a local's register is read here as well, for the test of whether it is bound, which
+    /// python makes before it evaluates anything further on
     fn taken_now(
         &mut self,
         range: TextRange,
         place: &Place,
         read: (Value, RType),
     ) -> (Value, RType) {
+        if let (Place::Register(_), (value @ Value::Register(_), _)) = (place, &read) {
+            self.builder.push(Op::RequireBound { src: value.clone() });
+        }
         match read {
             (Value::Register(id), ty)
                 if matches!(place, Place::Register(_)) && self.rebound_later.contains(&range) =>

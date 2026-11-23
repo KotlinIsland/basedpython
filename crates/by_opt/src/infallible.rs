@@ -272,6 +272,8 @@ fn op_can_fail(module: &ModuleIr, function: &by_ir::function::Function, op: &Op)
         Op::AsyncIter { .. } | Op::AsyncContext { .. } => true,
         // a field the instance does not have is an `AttributeError`
         Op::RequireField { .. } => true,
+        // the test of an unbound local is the operand test above, and is all it does
+        Op::RequireBound { .. } => false,
         // and asking whether it has one is a load and a comparison
         Op::FieldIsSet { .. } => false,
         // the name is resolved, and one bound nowhere is a `NameError`

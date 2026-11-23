@@ -18,7 +18,7 @@
 use std::collections::VecDeque;
 
 use crate::function::Function;
-use crate::ops::{BlockId, Value};
+use crate::ops::{BlockId, Op, Value};
 
 /// flag every local this function may read before writing
 ///
@@ -42,6 +42,19 @@ pub fn mark(function: &mut Function) {
         if let Some(decl) = function.registers.get_mut(id) {
             decl.may_be_unassigned = true;
         }
+    }
+    // a read that cannot find its local unbound has nothing to test
+    let registers = &function.registers;
+    for block in &mut function.blocks {
+        block.ops.retain(|op| match op {
+            Op::RequireBound {
+                src: Value::Register(id),
+            } => registers
+                .get(id.index())
+                .is_some_and(|decl| decl.may_be_unassigned),
+            Op::RequireBound { .. } => false,
+            _ => true,
+        });
     }
 }
 

@@ -384,6 +384,7 @@ fn retarget(op: &mut Op, new_dest: RegisterId) {
         | Op::LeaveGenerator { .. }
         | Op::LicenceHolds { .. }
         | Op::RequireField { .. }
+        | Op::RequireBound { .. }
         | Op::CheckSound { .. }
         | Op::Line { .. }
         | Op::SetField { .. }

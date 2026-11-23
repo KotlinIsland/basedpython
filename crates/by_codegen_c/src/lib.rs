@@ -6744,6 +6744,10 @@ fn emit_half(
         // the unbox and release an element read took into its own C, which are not
         // emitted again where they stand
         let mut taken_by_read: usize = 0;
+        // the flagged registers this block has already tested or written, each of which
+        // holds a value until a `del` unbinds it: a read of a local tests it where python
+        // evaluates its name, and the operation that takes it would otherwise test it again
+        let mut bound: HashSet<RegisterId> = HashSet::new();
         for (at, op) in block.ops.iter().enumerate() {
             if taken_by_read > 0 {
                 taken_by_read -= 1;
@@ -6777,7 +6781,17 @@ fn emit_half(
                 tested_by_arithmetic.push(test);
                 continue;
             }
-            let mut fragment = guard_unassigned(function, &op.operands(), edge);
+            let operands = op.operands();
+            let untested: Vec<&Value> = operands
+                .iter()
+                .copied()
+                .filter(|value| !matches!(value, Value::Register(id) if bound.contains(id)))
+                .collect();
+            let mut fragment = guard_unassigned(function, &untested, edge);
+            bound.extend(operands.iter().filter_map(|value| match value {
+                Value::Register(id) => Some(*id),
+                _ => None,
+            }));
             // the read in between leaves the tests waiting for the arithmetic after it
             let unset = if matches!(op, Op::GetField { .. }) {
                 String::new()
@@ -6810,6 +6824,10 @@ fn emit_half(
                     out.push_str(&mark_assigned(function, each));
                     if let Some(dest) = each.dest() {
                         written.insert(dest);
+                        bound.insert(dest);
+                    }
+                    if let Some(unbound) = each.unbinds() {
+                        bound.remove(&unbound);
                     }
                 }
                 taken_by_read = taken.len() - 1;
@@ -6857,10 +6875,20 @@ fn emit_half(
             out.push_str(&mark_assigned(function, op));
             if let Some(dest) = op.dest() {
                 written.insert(dest);
+                bound.insert(dest);
+            }
+            if let Some(unbound) = op.unbinds() {
+                bound.remove(&unbound);
             }
         }
         let edge = sites.edge(module, line, in_generator_expression, block.error_target);
-        let mut fragment = guard_unassigned(function, &block.terminator.operands(), edge);
+        let untested: Vec<&Value> = block
+            .terminator
+            .operands()
+            .into_iter()
+            .filter(|value| !matches!(value, Value::Register(id) if bound.contains(id)))
+            .collect();
+        let mut fragment = guard_unassigned(function, &untested, edge);
         // the half the test says yes to keeps the test, and reaches the other half by
         // calling it. the call is not counted against the recursion limit: the frame this
         // body is running in has already been counted, and the call makes no new one
@@ -10088,6 +10116,8 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
             out.push_str(&assign_owned(module, function, *dest, &expr));
             out
         }
+        // the test is the one every operand of a local some path leaves unbound is given
+        Op::RequireBound { .. } => String::new(),
         Op::RequireField {
             receiver,
             class,

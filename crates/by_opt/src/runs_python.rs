@@ -927,6 +927,7 @@ fn op_itself_runs_python(function: &Function, op: &Op, held: &Held) -> bool {
         // exception of the interpreter's own class
         Op::GetField { .. }
         | Op::RequireField { .. }
+        | Op::RequireBound { .. }
         | Op::FieldIsSet { .. }
         | Op::GetCell { .. } => false,
 

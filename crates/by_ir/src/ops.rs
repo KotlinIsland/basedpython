@@ -1194,6 +1194,14 @@ pub enum Op {
         class: String,
         field: String,
     },
+    /// the read of a local, where python evaluates its name
+    ///
+    /// python raises `UnboundLocalError` as it evaluates the name of a local holding
+    /// nothing, before anything to its right is evaluated. an operation tests the locals it
+    /// takes, and in `j + h()` that is after `h()` has run. this stands where the name is
+    /// evaluated, and is kept only for a local some path leaves unbound — see
+    /// [`crate::unbound_locals::mark`]. it does nothing where the local is bound
+    RequireBound { src: Value },
     /// whether `receiver` has `field`, as [`Self::RequireField`] asks it, for a
     /// question that has an answer other than raising: a class pattern naming an
     /// attribute the instance lacks does not match
@@ -1567,6 +1575,7 @@ impl Op {
             Self::LicenceHolds { class, .. } => vec![class.as_str()],
             Self::Unbox { to, .. } => to.instance_classes(),
             Self::Assign { .. }
+            | Self::RequireBound { .. }
             | Self::IntBinary { .. }
             | Self::FloatBinary { .. }
             | Self::IntCompare { .. }
@@ -1841,6 +1850,7 @@ impl Op {
             | Self::LeaveGenerator { .. }
             | Self::LicenceHolds { .. }
             | Self::RequireField { .. }
+            | Self::RequireBound { .. }
             | Self::CheckSound { .. }
             | Self::Line { .. }
             | Self::SetField { .. }
@@ -1976,6 +1986,7 @@ impl Op {
             | Self::LeaveGenerator { .. }
             | Self::LicenceHolds { .. }
             | Self::RequireField { .. }
+            | Self::RequireBound { .. }
             | Self::CheckSound { .. }
             | Self::Line { .. }
             | Self::SetField { .. }
@@ -2005,6 +2016,7 @@ impl Op {
             | Self::AccessorStands { src, .. }
             | Self::FieldStands { src, .. }
             | Self::LicenceHolds { src, .. }
+            | Self::RequireBound { src }
             | Self::DictShadows { src, .. }
             | Self::IsMissing { src, .. }
             | Self::IsMapping { src, .. }
@@ -2257,6 +2269,7 @@ impl Op {
             | Self::AccessorStands { src, .. }
             | Self::FieldStands { src, .. }
             | Self::LicenceHolds { src, .. }
+            | Self::RequireBound { src }
             | Self::DictShadows { src, .. }
             | Self::IsMissing { src, .. }
             | Self::IsMapping { src, .. }

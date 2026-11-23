@@ -33272,6 +33272,83 @@ def indexed_by_a_bool() -> float:
 }
 
 #[test]
+fn an_unbound_local_raises_before_anything_to_its_right_is_evaluated() {
+    // python tests a local as it evaluates its name, so `j + h()` with `j` unbound raises
+    // without calling `h`, and of two unbound locals the error names the one read first
+    let Some(compiled) = agree_python_built(
+        "localreadorder",
+        "\
+LOG = []
+
+def h():
+    LOG.append('h')
+    return 1
+
+def added(n):
+    if n > 5:
+        j = 1
+    return j + h()
+
+def compared(n):
+    if n > 5:
+        j = 1.5
+    return j < h()
+
+def indexed(n, xs):
+    if n > 5:
+        j = 1
+    return xs[j + h()]
+
+def augmented(n):
+    if n > 5:
+        j = 1
+        i = 2
+    j -= i
+    return j
+
+def unbound_after(n):
+    j -= i
+    for j in range(3):
+        pass
+    for i in range(2):
+        pass
+    return j
+
+def run(f, *args):
+    LOG.clear()
+    try:
+        return f(*args)
+    except UnboundLocalError as error:
+        return f'UnboundLocalError: {error} {LOG}'
+",
+        &[
+            "m.run(m.added, 3)",
+            "m.run(m.compared, 3)",
+            "m.run(m.indexed, 3, [1, 2, 3])",
+            "m.run(m.augmented, 3)",
+            "m.run(m.unbound_after, 3)",
+            "m.run(m.added, 7)",
+            "m.run(m.augmented, 7)",
+        ],
+    ) else {
+        return;
+    };
+    // the reads test `j` and `i`, and the subtraction taking them tests neither again
+    let module = "by_diff_localreadorder";
+    let c = std::fs::read_to_string(compiled.join(format!("{module}.c")))
+        .expect("the emitted C is kept");
+    let body = one_function(&c, &symbol("by", &[module, "augmented"], "("));
+    for name in ["j", "i"] {
+        assert_eq!(
+            body.matches(&format!("By_RaiseUnboundLocal(\"{name}\")"))
+                .count(),
+            1,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn a_counter_tagged_inside_a_narrowed_loop_agrees_at_the_edges_of_the_short_range() {
     // inside a loop duplicated behind a narrowed bound, a counter the guard has just kept
     // below the bound, and whose writes keep it from ever falling below the short range,

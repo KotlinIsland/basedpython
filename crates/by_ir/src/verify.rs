@@ -1687,6 +1687,9 @@ impl Verifier<'_> {
                     self.error(Some(block), format!("r{} is not declared", dest.0));
                 }
             }
+            // a local of any representation is read here, and an immediate a pass put in
+            // its place is one that is always bound
+            Op::RequireBound { .. } => {}
             Op::RequireField {
                 receiver, class, ..
             }
