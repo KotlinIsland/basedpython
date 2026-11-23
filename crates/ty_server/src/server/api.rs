@@ -185,6 +185,10 @@ pub(super) fn request(req: server::Request) -> Task {
         requests::EndpointsHandler::METHOD => {
             background_request_task::<requests::EndpointsHandler>(req, BackgroundSchedule::Worker)
         }
+        // the django projects and what django makes of them, for a structure view
+        requests::DjangoStructureHandler::METHOD => background_request_task::<
+            requests::DjangoStructureHandler,
+        >(req, BackgroundSchedule::Worker),
         // the project's api lockfile, which is generated from every module rather than read
         requests::ApiLockHandler::METHOD => {
             background_request_task::<requests::ApiLockHandler>(req, BackgroundSchedule::Worker)

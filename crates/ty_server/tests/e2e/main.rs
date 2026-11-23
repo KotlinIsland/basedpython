@@ -45,6 +45,7 @@ mod configuration;
 mod data_flow;
 mod declaration;
 mod diagnostic_snapshots;
+mod django_structure;
 mod django_templates;
 mod docstring_stub;
 mod endpoints;
