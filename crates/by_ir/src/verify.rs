@@ -310,6 +310,59 @@ impl Verifier<'_> {
         });
     }
 
+    /// whether an [`Op::ArrayHoldLength`] of `array` into `register` runs before `op`, which
+    /// stands in `block`, however control reaches it
+    ///
+    /// a block holding the hold has run it by the time its terminator leaves, so the walk
+    /// from the entry stops there. an exception edge leaves from before any op of the block,
+    /// the hold among them, so it is followed from every block
+    fn held_on_every_way_to(
+        &self,
+        block: BlockId,
+        op: &Op,
+        array: &Value,
+        register: RegisterId,
+    ) -> bool {
+        let holds = |ops: &[Op]| {
+            ops.iter().any(|candidate| {
+                matches!(candidate, Op::ArrayHoldLength { dest, array: held }
+                    if *dest == register && held == array)
+            })
+        };
+        let Some(here) = self.function.block(block) else {
+            return false;
+        };
+        let before = here
+            .ops
+            .iter()
+            .position(|candidate| std::ptr::eq(candidate, op))
+            .map_or(&here.ops[..], |at| &here.ops[..at]);
+        if holds(before) {
+            return true;
+        }
+        let mut seen = vec![false; self.function.blocks.len()];
+        let mut pending = vec![Function::entry()];
+        while let Some(current) = pending.pop() {
+            let Some(slot) = seen.get_mut(current.0) else {
+                continue;
+            };
+            if std::mem::replace(slot, true) {
+                continue;
+            }
+            if current == block {
+                return false;
+            }
+            let Some(at) = self.function.block(current) else {
+                continue;
+            };
+            pending.extend(at.error_target);
+            if !holds(&at.ops) {
+                pending.extend(at.terminator.successors());
+            }
+        }
+        true
+    }
+
     /// an operation answering with the type object of a class, or building an instance of
     /// one, must name a class the module emits
     ///
@@ -1405,18 +1458,15 @@ impl Verifier<'_> {
                         "an array append",
                     );
                     // the append reads where the elements are and how many fit off what the
-                    // hold read beside the count
-                    let held = matches!(length, Value::Register(register) if self
-                        .function
-                        .blocks
-                        .iter()
-                        .flat_map(|block| &block.ops)
-                        .any(|op| matches!(op, Op::ArrayHoldLength { dest, .. } if dest == register)));
+                    // hold read beside the count, so a hold of this array into this register
+                    // has to have run on every way to it
+                    let held = matches!(length, Value::Register(register)
+                        if self.held_on_every_way_to(block, op, array, *register));
                     if !held {
                         self.error(
                             Some(block),
                             format!(
-                                "an append counts in {length:?}, which no held array length fills"
+                                "an append counts in {length:?}, which a held length of {array:?} does not fill on every way to it"
                             ),
                         );
                     }
@@ -2432,6 +2482,60 @@ mod tests {
             errors.iter().any(|e| e
                 .message
                 .contains("does not stand as itself in its float place")),
+            "{errors:?}"
+        );
+    }
+
+    /// `xs` held into `n` on one branch only, and appended to past where the two meet
+    fn counted_append(held_on_both: bool) -> Function {
+        let xs = Value::Register(RegisterId(0));
+        let n = RegisterId(2);
+        let hold = Op::ArrayHoldLength {
+            dest: n,
+            array: xs.clone(),
+        };
+        let mut entry = BasicBlock::new(Terminator::Branch {
+            cond: Value::Register(RegisterId(1)),
+            then_block: BlockId(1),
+            else_block: BlockId(2),
+        });
+        if held_on_both {
+            entry.ops.push(hold.clone());
+        }
+        let mut held = BasicBlock::new(Terminator::Goto(BlockId(2)));
+        held.ops.push(hold);
+        let mut append = BasicBlock::new(Terminator::Return(Value::Register(RegisterId(3))));
+        append.ops.push(Op::ArrayPush {
+            dest: RegisterId(3),
+            array: xs.clone(),
+            value: Value::Register(n),
+            length: Some(Value::Register(n)),
+        });
+        append.ops.push(Op::ArrayStoreLength {
+            array: xs,
+            length: Value::Register(n),
+        });
+        let mut f = add();
+        f.convention = CallConvention::Native;
+        f.ret = RType::BIT;
+        f.registers = vec![
+            reg("xs", RType::Array(Box::new(RType::fixed(IntWidth::I64)))),
+            reg("cond", RType::BIT),
+            temp(RType::fixed(IntWidth::I64)),
+            temp(RType::BIT),
+        ];
+        f.blocks = vec![entry, held, append];
+        f
+    }
+
+    #[test]
+    fn a_counted_append_needs_its_length_held_on_every_way_to_it() {
+        assert_eq!(verify(&counted_append(true)), Ok(()));
+        let errors = verify(&counted_append(false)).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("does not fill on every way to it")),
             "{errors:?}"
         );
     }
