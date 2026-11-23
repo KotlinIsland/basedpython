@@ -659,7 +659,7 @@ fn own_names(def: &ast::StmtFunctionDef) -> HashSet<&str> {
 }
 
 /// the names a function declares `nonlocal`
-fn nonlocal_names(def: &ast::StmtFunctionDef) -> Vec<&str> {
+pub(crate) fn nonlocal_names(def: &ast::StmtFunctionDef) -> Vec<&str> {
     crate::walk(&def.body)
         .into_iter()
         .filter_map(|stmt| match stmt {

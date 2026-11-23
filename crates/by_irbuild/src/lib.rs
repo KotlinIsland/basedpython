@@ -7930,7 +7930,12 @@ fn lower_function_with_receiver(
         unit.sealed,
         unit.arrays,
     );
-    locals_here.retain(|(name, _)| !declared_global.contains(name));
+    // a name this frame declares `nonlocal` is a local of a frame further up, and what
+    // nests here reaches it there as well
+    let declared_nonlocal = closures::nonlocal_names(function);
+    locals_here.retain(|(name, _)| {
+        !declared_global.contains(name) && !declared_nonlocal.contains(&name.as_str())
+    });
     // an override's `_`s take the names of the method it overrides, and the python binds
     // `_` to the first of them at the top of the body, so `_` is a local holding that
     // parameter's value as well as whatever the body writes to it

@@ -42523,6 +42523,72 @@ def declared_only() -> object:
 }
 
 #[test]
+fn a_frame_hands_a_nonlocal_name_on_to_what_nests_in_it() {
+    agree_python(
+        "nonlocalmiddle",
+        "\
+def read_below() -> object:
+    n = 0
+    def middle() -> object:
+        nonlocal n
+        n += 1
+        return (lambda: n)(), list(n + k for k in [1, 2])
+    return middle(), n
+
+def written_below() -> object:
+    n = 0
+    s = 'a'
+    def middle() -> object:
+        nonlocal n, s
+        k = n
+        s += 'b'
+        def below() -> object:
+            nonlocal n, s, k
+            n += 5
+            k += 2
+            s += 'c'
+            return (lambda: (n, s, k))()
+        return below(), n, s, k
+    return middle(), n, s
+
+def looped() -> object:
+    n = 0
+    def middle() -> object:
+        nonlocal n
+        for n in range(3):
+            pass
+        return [k + n for k in [1, 2]]
+    return middle(), n
+
+def walrus_in_a_generator() -> object:
+    i = 5
+    def nested() -> None:
+        nonlocal i
+        any((i := k) for k in range(2))
+    nested()
+    return i
+
+def generated() -> object:
+    n = 0
+    def middle() -> object:
+        nonlocal n
+        n = 4
+        yield (lambda: n)()
+        n = 7
+        yield sum(n for _ in [1])
+    return list(middle()), n
+",
+        &[
+            "m.read_below()",
+            "m.written_below()",
+            "m.looped()",
+            "m.walrus_in_a_generator()",
+            "m.generated()",
+        ],
+    );
+}
+
+#[test]
 fn a_loop_binding_beside_a_shared_cell_agrees() {
     // one environment object cannot be both a fresh binding per iteration and a
     // cell that outlives them — so it is two, and the closure reaches the cell
