@@ -52713,6 +52713,34 @@ def generator():
 }
 
 #[test]
+fn what_a_generator_holds_across_a_suspension_is_let_go_of_once_taken_back() {
+    // the exception a handler is handling is held across the `yield`, and python lets go of
+    // it where the handler ends, not where the generator does
+    let Some(compiled) = agree_python_built_leaving(
+        "parkreleased",
+        "\
+LOG = []
+
+class Tracked(Exception):
+    def __del__(self):
+        LOG.append('del')
+
+def suspended():
+    try:
+        raise Tracked()
+    except Tracked as e:
+        yield str(type(e).__name__)
+    yield list(LOG)
+",
+        &["list(m.suspended())"],
+        &["Tracked"],
+    ) else {
+        return;
+    };
+    drop(compiled);
+}
+
+#[test]
 fn a_loop_shares_its_bindings_where_the_project_asks_for_pythons() {
     let source = "\
 def functions() -> list[int]:

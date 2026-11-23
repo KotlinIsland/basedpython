@@ -523,18 +523,30 @@ pub(crate) fn park_live_registers(
             // sharing a block with an error edge would read as absent in the handler.
             // a field read cannot fail, so the block holding only reloads has no error
             // edge to be entered from
-            let rest = by_ir::function::BasicBlock {
-                ops: std::mem::replace(
-                    &mut block.ops,
+            //
+            // a reload leaves the field empty, as python's stack lets go of what it held
+            // once it is taken, so a handled exception parked across a `yield` goes when its
+            // handler ends rather than with the generator
+            let reloads = live
+                .iter()
+                .map(|id| Op::GetField {
+                    dest: *id,
+                    receiver: Value::Register(RegisterId(0)),
+                    class: class.to_string(),
+                    field: park_field(*id),
+                })
+                .chain(
                     live.iter()
-                        .map(|id| Op::GetField {
-                            dest: *id,
+                        .filter(|id| holds_its_own_reference(&function.registers, **id))
+                        .map(|id| Op::UnsetCell {
                             receiver: Value::Register(RegisterId(0)),
                             class: class.to_string(),
                             field: park_field(*id),
-                        })
-                        .collect(),
-                ),
+                        }),
+                )
+                .collect();
+            let rest = by_ir::function::BasicBlock {
+                ops: std::mem::replace(&mut block.ops, reloads),
                 terminator: std::mem::replace(&mut block.terminator, Terminator::Goto(moved)),
                 owned_at_exit: None,
                 range: block.range,
@@ -587,6 +599,13 @@ pub(crate) fn park_live_registers(
     }
 
     Ok(fields)
+}
+
+/// whether `id` holds a reference of its own, which a field it is parked in holds a second of
+fn holds_its_own_reference(registers: &[by_ir::function::RegisterDecl], id: RegisterId) -> bool {
+    registers
+        .get(id.index())
+        .is_some_and(|decl| decl.ty.is_object_reference() && !decl.borrowed)
 }
 
 /// what to call a register in a message: its source name, or its number
