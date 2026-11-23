@@ -33152,6 +33152,89 @@ def comprehended() -> float:
 }
 
 #[test]
+fn a_loop_over_an_unboxed_list_sees_an_append_made_through_any_name() {
+    // python's iterator measures the list at every step, so an append made while the loop
+    // runs is iterated too, whether it is made through another parameter holding the same
+    // list or by a call standing inside an assignment target
+    let Some(compiled) = agree_leaving(
+        "bufferloopalias",
+        "\
+def walked_while_the_other_grows(xs: list[float], ys: list[float]) -> float:
+    t = 0.0
+    for x in xs:
+        t += x
+        if len(ys) < 8:
+            ys.append(x + 1.0)
+    return t
+
+def one_list_walked() -> float:
+    a = [1.0, 2.0]
+    return walked_while_the_other_grows(a, a)
+
+def push(xs: list[float]) -> float:
+    if len(xs) < 6:
+        xs.append(1.0)
+    return 0.0
+
+def grown_in_a_subscript_target() -> float:
+    xs = [1.0, 2.0, 3.0]
+    out: dict[float, float] = {}
+    n = 0.0
+    for x in xs:
+        n += 1.0
+        out[push(xs)] = x
+    return n
+
+def grown_in_a_deleted_target() -> float:
+    xs = [1.0, 2.0]
+    d: dict[float, float] = {}
+    n = 0.0
+    for x in xs:
+        n += 1.0
+        d[0.0] = 1.0
+        del d[push(xs)]
+    return n
+
+def grown_in_a_loop_target() -> float:
+    xs = [1.0, 2.0]
+    d: dict[float, float] = {}
+    n = 0.0
+    for x in xs:
+        n += 1.0
+        for d[push(xs)] in [1.0]:
+            pass
+    return n
+",
+        &[
+            "m.one_list_walked()",
+            "m.grown_in_a_subscript_target()",
+            "m.grown_in_a_deleted_target()",
+            "m.grown_in_a_loop_target()",
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    let module = "by_diff_bufferloopalias";
+    let c = std::fs::read_to_string(compiled.join(format!("{module}.c")))
+        .expect("the emitted C is kept");
+    assert_calls_edition(
+        &c,
+        module,
+        "one_list_walked",
+        "walked_while_the_other_grows",
+        "0_arrfloat1_arrfloat",
+    );
+    for caller in [
+        "grown_in_a_subscript_target",
+        "grown_in_a_deleted_target",
+        "grown_in_a_loop_target",
+    ] {
+        assert_calls_edition(&c, module, caller, "push", "0_arrfloat");
+    }
+}
+
+#[test]
 fn a_counter_tagged_inside_a_narrowed_loop_agrees_at_the_edges_of_the_short_range() {
     // inside a loop duplicated behind a narrowed bound, a counter the guard has just kept
     // below the bound, and whose writes keep it from ever falling below the short range,

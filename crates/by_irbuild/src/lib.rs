@@ -10916,9 +10916,7 @@ fn buffer_safe(body: &[Stmt], name: &str, arrays: &ArrayEditions) -> bool {
                 }
             }
             Stmt::AnnAssign(node) => note(&node.target, &mut safe),
-            // python reads a list's length at each step, and a loop over a buffer reads it
-            // once
-            Stmt::For(node) if !grows(&node.body, name) => note(&node.iter, &mut safe),
+            Stmt::For(node) => note(&node.iter, &mut safe),
             _ => {}
         }
         for expr in crate::closures::statement_expressions(stmt) {
@@ -10976,25 +10974,6 @@ fn buffer_safe(body: &[Stmt], name: &str, arrays: &ArrayEditions) -> bool {
         }
     }
     mentions.iter().all(|mention| safe.contains(mention))
-}
-
-/// whether `body` may append to the buffer `name` holds, itself or by handing it to a callee
-fn grows(body: &[Stmt], name: &str) -> bool {
-    let is_name =
-        |expr: &Expr| matches!(expr, Expr::Name(candidate) if candidate.id.as_str() == name);
-    let mut grows = false;
-    for stmt in walk(body) {
-        for expr in crate::closures::statement_expressions(stmt) {
-            crate::closures::visit_expressions(expr, &mut |child| {
-                let Expr::Call(call) = child else { return };
-                let measures =
-                    matches!(call.func.as_ref(), Expr::Name(callee) if callee.id.as_str() == "len");
-                grows |= matches!(call.func.as_ref(), Expr::Attribute(method) if is_name(&method.value))
-                    || (!measures && call.arguments.args.iter().any(is_name));
-            });
-        }
-    }
-    grows
 }
 
 /// how a nested function answers for its annotations, where it wrote any — the factory
@@ -14191,13 +14170,6 @@ impl Lowering<'_, '_> {
             .local(format!("$array{}", self.contexts), array_ty.clone());
         self.contexts += 1;
         self.builder.assign(held, array);
-        let length = self
-            .builder
-            .local(format!("$len{}", self.contexts), width.clone());
-        self.builder.push(Op::ArrayLen {
-            dest: length,
-            array: Value::Register(held),
-        });
         let counter = self
             .builder
             .local(format!("$i{}", self.contexts), width.clone());
@@ -14213,7 +14185,14 @@ impl Lowering<'_, '_> {
         let after = self.builder.new_block();
         self.builder.terminate(Terminator::Goto(header));
 
+        // python's iterator measures the list at every step, so an append made while the
+        // loop runs, through this name or any other holding the list, is iterated too
         self.builder.switch_to(header);
+        let length = self.builder.temp(width.clone());
+        self.builder.push(Op::ArrayLen {
+            dest: length,
+            array: Value::Register(held),
+        });
         let more = self.builder.temp(RType::BIT);
         self.builder.push(Op::IntCompare {
             dest: more,
