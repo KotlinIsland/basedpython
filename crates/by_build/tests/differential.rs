@@ -52511,6 +52511,119 @@ def take(o: Out[int]) -> int:
 }
 
 #[test]
+fn an_operand_is_the_value_it_had_when_python_evaluated_it() {
+    // a walrus further on in the statement rebinds the name after the operand was read
+    agree_python(
+        "operandorder",
+        "\
+def g(a, b):
+    return [a, b]
+
+def call():
+    j = 1
+    return g(j, (j := 5))
+
+def binary():
+    j = 1
+    return j + (j := 5)
+
+def displays():
+    j = 1
+    return (j, (j := 5)), [j, (j := 6)], {j: (j := 7)}, f'{j}{(j := 8)}{j}'
+
+def compared():
+    j = 1
+    return j < (j := 5), 0 < j < (j := 0), j
+
+def counted():
+    j = 1
+    return list(range(j, (j := 5)))
+
+def augmented():
+    j = 1
+    j += (j := 5)
+    return j
+
+def subscripted():
+    j = 2
+    xs = list(range(10))
+    ys = [0] * 10
+    ys[(j := 7)] = j
+    return xs[j:(j := 9)], ys
+
+def keywords():
+    j = 1
+    return g(b=(j := 2), a=j), g(j, b=(j := 3))
+
+def method():
+    s = 'ab'
+    return s.replace('a', (s := 'zz')), s
+
+def in_comprehension():
+    j = 1
+    return j + sum([(j := k) for k in range(4)]), j
+
+def floats():
+    x = 1.5
+    return x + (x := 2.5), x
+
+def lambda_default():
+    j = 1
+    return j + (lambda a=(j := 5): a)(), j
+
+def decorated():
+    def d1(f):
+        return 'd1'
+    def d2(f):
+        return 'd2'
+    j = d1
+    @j
+    def f(a=(j := d2)):
+        pass
+    k = d1
+    @k
+    @(k := d2)
+    def g():
+        pass
+    return f, g
+
+def header():
+    log = []
+    def made(tag):
+        log.append('evaluated ' + tag)
+        def decorator(f):
+            log.append('applied ' + tag)
+            return f
+        return decorator
+    def default(value):
+        log.append('default ' + str(value))
+        return value
+    @made('a')
+    @made('b')
+    def f(x=default(1), *, y=default(2)):
+        return x + y
+    return log, f()
+",
+        &[
+            "m.call()",
+            "m.binary()",
+            "m.displays()",
+            "m.compared()",
+            "m.counted()",
+            "m.augmented()",
+            "m.subscripted()",
+            "m.keywords()",
+            "m.method()",
+            "m.in_comprehension()",
+            "m.floats()",
+            "m.lambda_default()",
+            "m.decorated()",
+            "m.header()",
+        ],
+    );
+}
+
+#[test]
 fn a_loop_shares_its_bindings_where_the_project_asks_for_pythons() {
     let source = "\
 def functions() -> list[int]:

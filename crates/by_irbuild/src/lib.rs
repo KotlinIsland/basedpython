@@ -12,6 +12,7 @@ pub mod annotations;
 mod closures;
 mod comprehension_scopes;
 mod evaluated_types;
+mod evaluation_order;
 mod generators;
 pub mod mapper;
 mod module_private;
@@ -1919,6 +1920,7 @@ fn lower_resume(
         unwound: Vec::new(),
         comprehensions: 0,
         unnarrowed: None,
+        rebound_later: evaluation_order::reads_rebound_later(&function.body),
         language: unit.language,
         soundness: unit.soundness,
         private: unit.private,
@@ -8891,6 +8893,7 @@ fn lower_function_with_receiver(
         unwound: Vec::new(),
         comprehensions: 0,
         unnarrowed: None,
+        rebound_later: evaluation_order::reads_rebound_later(&function.body),
         generator: None,
         delegations: 0,
         contexts: 0,
@@ -11222,6 +11225,10 @@ struct Lowering<'a, 'db> {
     /// whatever the name answered, a class rebound after import included. named by its
     /// range, which no expression inside it shares
     unnarrowed: Option<TextRange>,
+    /// the reads of a local a binding later in the same statement may overwrite before the
+    /// read is taken, which are copied out of the register as they are evaluated — see
+    /// [`evaluation_order`]
+    rebound_later: HashSet<TextRange>,
 }
 
 /// the builtins that run whatever they are handed to its end before they answer, so a
@@ -11849,7 +11856,11 @@ impl Lowering<'_, '_> {
                     )));
                 }
                 let location = self.location(&node.target)?;
-                let (target, target_ty) = self.read_location(&location)?;
+                let read = self.read_location(&location)?;
+                let (target, target_ty) = match &location {
+                    Location::Place(place) => self.taken_now(node.target.range(), place, read),
+                    _ => read,
+                };
                 let (rhs, rhs_ty) = self.expression(&node.value)?;
                 let op = binary_op(node.op)?;
                 match &location {
@@ -13815,6 +13826,7 @@ impl Lowering<'_, '_> {
         // construction. this is the shape the whole representation exists for
         if let Expr::Name(target) = node.target.as_ref()
             && let Expr::Name(source) = node.iter.as_ref()
+            && !self.rebound_later.contains(&source.range)
             // the *register's* representation, not the checker's type: `list[float]`
             // says nothing about whether this local earned a buffer
             && let Some(place) = self.place(source.id.as_str())
@@ -16179,6 +16191,14 @@ impl Lowering<'_, '_> {
         };
         let class = environment.class.clone();
         let register = environment.register;
+        // python evaluates each decorator where the `def` stands, in this frame and from the
+        // top down, before the defaults, and applies them to the function it then makes, the
+        // innermost first. `@functools.wraps(func)` reads `func` out of this frame's own
+        // registers, at the moment the closure is made
+        let mut decorators = Vec::with_capacity(node.decorator_list.len());
+        for decorator in &node.decorator_list {
+            decorators.push(self.callable(&decorator.expression)?);
+        }
         let defaults = self.computed_defaults(&node.parameters)?;
         self.refresh_environment(node.name.as_str())?;
         self.store_computed_defaults(node.name.as_str(), defaults);
@@ -16197,31 +16217,14 @@ impl Lowering<'_, '_> {
             method: node.name.to_string(),
             env: Value::Register(register),
         });
-        // each decorator wraps what the one inside it produced, so the outermost
-        // is applied last — the same order the `def` statement itself applies them
         let mut made = Value::Register(closure);
-        for decorator in node.decorator_list.iter().rev() {
+        for callee in decorators.into_iter().rev() {
             let wrapped = self.builder.temp(RType::OBJECT);
-            // the decorator expression is evaluated *here*, where the `def` stands, in
-            // this frame — which is what python does and what makes an arbitrary
-            // expression safe to take: `@functools.wraps(func)` reads `func` out of
-            // this frame's own registers, at the moment the closure is made
-            if let Expr::Name(name) = &decorator.expression
-                && !self.binds(name.id.as_str())
-            {
-                self.builder.push(Op::CallPython {
-                    dest: wrapped,
-                    callee: self.private.bound_as(name.id.as_str()).to_string(),
-                    args: vec![made],
-                });
-            } else {
-                let callee = self.callable(&decorator.expression)?;
-                self.builder.push(Op::CallValue {
-                    dest: wrapped,
-                    callee,
-                    args: vec![made],
-                });
-            }
+            self.builder.push(Op::CallValue {
+                dest: wrapped,
+                callee,
+                args: vec![made],
+            });
             made = Value::Register(wrapped);
         }
         self.write_place(&place, made, &RType::OBJECT)?;
@@ -17040,7 +17043,8 @@ impl Lowering<'_, '_> {
                 };
                 let place = self.binding(name.id.as_str(), &ty);
                 self.write_place(&place, value, &ty)?;
-                self.read_place(&place)
+                let read = self.read_place(&place)?;
+                Ok(self.taken_now(node.range, &place, read))
             }
             Expr::EllipsisLiteral(_) => {
                 let dest = self.builder.temp(RType::OBJECT);
@@ -17082,7 +17086,10 @@ impl Lowering<'_, '_> {
                         });
                         self.narrow_global_read(dest, expr)
                     }
-                    Some(place) => self.read_place(&place),
+                    Some(place) => {
+                        let read = self.read_place(&place)?;
+                        Ok(self.taken_now(node.range, &place, read))
+                    }
                 }
             }
             // a `yield` is a field write and a return. the code after it becomes a new
@@ -17212,6 +17219,27 @@ impl Lowering<'_, '_> {
                 "`{}` is not lowered yet",
                 expression_kind(other)
             ))),
+        }
+    }
+
+    /// `read`, the value the expression at `range` read out of `place`, copied out of the
+    /// local's register where a binding later in the statement may overwrite it first. every
+    /// other place is read into a register of the read's own
+    fn taken_now(
+        &mut self,
+        range: TextRange,
+        place: &Place,
+        read: (Value, RType),
+    ) -> (Value, RType) {
+        match read {
+            (Value::Register(id), ty)
+                if matches!(place, Place::Register(_)) && self.rebound_later.contains(&range) =>
+            {
+                let held = self.builder.temp(ty.clone());
+                self.builder.assign(held, Value::Register(id));
+                (Value::Register(held), ty)
+            }
+            read => read,
         }
     }
 

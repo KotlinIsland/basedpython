@@ -776,7 +776,7 @@ def outer() -> int:
         "{reasons:?}"
     );
     let ir = ir(source);
-    assert!(ir.contains("pycall _deco("), "{ir}");
+    assert!(ir.contains("= global _deco"), "{ir}");
 }
 
 #[test]

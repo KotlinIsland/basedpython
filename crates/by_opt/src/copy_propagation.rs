@@ -195,6 +195,13 @@ fn substitute_copies(function: &mut Function) {
             substitutions.insert(*dest, *source);
         }
     }
+    // a copy of a copy was judged against the copy it reads, which is only that value while
+    // the copy it reads is still made. so where both would go, the inner one stays and only
+    // the outer is substituted: in `r4 = x; r5 = r4; x = ...; use r5` reading `r5` as `x`
+    // would read what `x` holds after it was rebound, and reading it as `r4` would read a
+    // register nothing writes any more
+    let substituted: Vec<RegisterId> = substitutions.keys().copied().collect();
+    substitutions.retain(|_, source| !substituted.contains(source));
     if substitutions.is_empty() {
         return;
     }
@@ -646,6 +653,32 @@ mod tests {
         run(&mut m);
         let printed = print_function(&m.functions[0]);
         assert!(printed.contains("= len r1"), "{printed}");
+    }
+
+    #[test]
+    fn a_copy_of_a_copy_of_a_register_rewritten_before_the_read_reads_what_it_copied() {
+        // `r1 = s; r2 = r1; s = 'bb'; len r2`: `r1` may be read as `s`, since nothing writes
+        // `s` before its one read, but then `r2` is read as `r1` with `r1` gone
+        let mut builder = FunctionBuilder::new("f", RType::INT);
+        let source = builder.local("s", RType::STR);
+        let first = builder.temp(RType::STR);
+        let second = builder.temp(RType::STR);
+        let out = builder.temp(RType::INT);
+        builder.assign(source, Value::Str("a".to_string()));
+        builder.assign(first, Value::Register(source));
+        builder.assign(second, Value::Register(first));
+        builder.assign(source, Value::Str("bb".to_string()));
+        builder.push(Op::Len {
+            dest: out,
+            src: Value::Register(second),
+        });
+        builder.terminate(Terminator::Return(Value::Register(out)));
+        let mut m = module(builder.finish());
+        run(&mut m);
+        let printed = print_function(&m.functions[0]);
+        assert_eq!(verify(&m.functions[0]), Ok(()), "{printed}");
+        assert!(printed.contains("r2 = s"), "{printed}");
+        assert!(printed.contains("= len r2"), "{printed}");
     }
 
     #[test]
