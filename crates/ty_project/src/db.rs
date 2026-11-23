@@ -855,7 +855,7 @@ pub(crate) mod testing {
     pub struct TestDb {
         storage: salsa::Storage<Self>,
         /// `None` for a database built by [`Self::new`], which records nothing
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         events: Option<Events>,
         files: Files,
         uv_environments: UvEnvironments,
@@ -880,10 +880,10 @@ pub(crate) mod testing {
         /// A database that records every salsa event, for tests that assert on which
         /// queries ran. Read the events back with [`Self::take_salsa_events`].
         ///
-        /// Only this crate's own tests assert on the event stream, so unlike the rest of
-        /// [`TestDb`] this is not part of what the `testing` feature hands to other crates.
-        #[cfg(test)]
-        pub(crate) fn with_salsa_events(project: ProjectMetadata) -> Self {
+        /// A crate above this one asserts on the event stream through the `testing` feature:
+        /// `ty_ide` checks that an edit leaves the queries of unrelated modules unrun.
+        #[cfg(any(test, feature = "testing"))]
+        pub fn with_salsa_events(project: ProjectMetadata) -> Self {
             Self::build(project, true)
         }
 
@@ -902,7 +902,7 @@ pub(crate) mod testing {
                 vendored: ty_vendored::file_system().clone(),
                 files: Files::default(),
                 uv_environments,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "testing"))]
                 events,
                 project: None,
             };
@@ -1017,8 +1017,8 @@ pub(crate) mod testing {
         /// Only a database built by [`Self::with_salsa_events`] has any to take. Reading
         /// them back from one built by [`Self::new`] would hand an assertion that a query
         /// did not run an empty list, which it passes whatever ran.
-        #[cfg(test)]
-        pub(crate) fn take_salsa_events(&mut self) -> Vec<salsa::Event> {
+        #[cfg(any(test, feature = "testing"))]
+        pub fn take_salsa_events(&mut self) -> Vec<salsa::Event> {
             let events = self
                 .events
                 .as_ref()
