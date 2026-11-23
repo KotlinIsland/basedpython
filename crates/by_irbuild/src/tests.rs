@@ -3839,9 +3839,10 @@ class OnLaid(Alias, codecs.Codec):
 
 #[test]
 fn a_name_the_module_binds_twice_declines_rather_than_pick_a_class() {
-    // `Over` was built on `Root` and the name holds `Other` by the time the module body
-    // ends, so neither class is the answer: the one the class statement saw is gone, and
-    // the one the emitted module would look up is not what it extends
+    // `Over` is built on whatever `Alias` holds when the class statement runs, which the
+    // emitted module cannot look up by name afterwards, so it is left interpreted. what it
+    // was built on is `Other`'s interpreted definition, so `Other` is left interpreted with
+    // it, or `isinstance(Over(), Other)` would answer `False`
     let reasons = declines(
         "\
 class Root:
@@ -3865,11 +3866,18 @@ class Over(Alias):
     );
     assert_eq!(
         reasons,
-        vec![(
-            "Over".to_string(),
-            "a base the module binds more than once stands for the class bound last, not the one it was built on"
-                .to_string()
-        )]
+        vec![
+            (
+                "Over".to_string(),
+                "a base the module binds more than once stands for the class bound last, not the one it was built on"
+                    .to_string()
+            ),
+            (
+                "Other".to_string(),
+                "`Over` declined, so it extends the interpreted definition rather than this type"
+                    .to_string()
+            )
+        ]
     );
 }
 

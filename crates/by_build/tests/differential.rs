@@ -52409,6 +52409,108 @@ TypeError: m() missing required argument: 'b' (2, 4) TypeError: m() missing requ
 }
 
 #[test]
+fn a_class_over_a_base_written_other_than_by_its_name_leaves_the_base_interpreted() {
+    // a subclass the module leaves to its interpreted definition is built on the base's own
+    // interpreted definition, and so is one whose base holds that while the emitted classes
+    // are built. either way the base is left interpreted too, or it would not be the class
+    // the subclass derives from
+    let Some(project) = AgreeingProject::new(
+        "basewritten",
+        &[(
+            "m",
+            "\
+from typing import TYPE_CHECKING
+
+class Out[T]:
+    def __init__(self, x: T) -> None:
+        self.x = x
+
+class Plain:
+    pass
+
+class Root:
+    pass
+
+class Mid(Root):
+    pass
+
+Alias = Out
+bases = (Plain,)
+
+class ByAlias(Alias[int]):
+    pass
+
+class Starred(*bases):  # type: ignore
+    pass
+
+if TYPE_CHECKING:
+    Checked = object
+else:
+    Checked = Mid
+
+class Unchecked(Checked):
+    pass
+
+def take(o: Out[int]) -> object:
+    return o.x
+
+def rooted(o: object) -> bool:
+    return isinstance(o, Root)
+",
+        )],
+        &[
+            "ByAlias",
+            "Starred",
+            "Out",
+            "Plain",
+            "Unchecked",
+            "Root",
+            "Mid",
+            "take",
+        ],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import m
+print(m.take(m.ByAlias(1)), isinstance(m.ByAlias(1), m.Out), isinstance(m.Starred(), m.Plain))
+print(m.rooted(m.Unchecked()), issubclass(m.Unchecked, m.Root), m.rooted(m.Mid()))
+",
+        "\
+1 True True
+True True True",
+    );
+}
+
+#[test]
+fn a_python_class_over_a_subscripted_base_leaves_the_base_interpreted() {
+    let Some(compiled) = agree_python_built_leaving(
+        "basesubscriptpy",
+        "\
+class Out[T]:
+    def __init__(self, x: T) -> None:
+        self.x = x
+
+class SubInt(Out[int]):
+    pass
+
+def take(o: Out[int]) -> int:
+    return o.x
+",
+        &[
+            "m.take(m.SubInt(1))",
+            "isinstance(m.SubInt(1), m.Out)",
+            "issubclass(m.SubInt, m.Out)",
+        ],
+        &["SubInt", "Out", "take"],
+    ) else {
+        return;
+    };
+    drop(compiled);
+}
+
+#[test]
 fn a_loop_shares_its_bindings_where_the_project_asks_for_pythons() {
     let source = "\
 def functions() -> list[int]:

@@ -839,59 +839,43 @@ pub fn build_module<'a>(
             _ => None,
         })
         .collect();
-    // every class the module writes, and the names its header extends. syntactic
-    // on purpose: what the interpreted definition builds on is whatever the name
-    // resolves to in the module namespace when the `class` statement runs, which
-    // is this module's compiled type wherever it emitted one. a name the module
-    // aliases stands for the class it was bound to, the same as in a base
+    // every class the module body writes, and each class of the module's own it derives
+    // from — directly or not, through whatever its header writes. what the interpreted
+    // definition builds on is whatever its bases evaluate to when the `class` statement runs,
+    // which is this module's interpreted definition wherever the module emits a type in its
+    // place: module init runs the whole of the python first and installs the emitted types
+    // over the names afterwards
     //
-    // the whole module body and not only its top level: a `class` under a
-    // module-level `if` is written by the same body, in the same namespace, at the
-    // same time — nothing about standing in a block makes it a different statement.
-    // `smtplib` writes `class SMTP_SSL(SMTP)` under `if _have_ssl:`, and reading only
-    // the top level meant `SMTP` was emitted with nothing recorded as extending it.
-    // [`walk`] stops at a nested `def` or `class`, which is the boundary that matters:
-    // what those write is bound somewhere other than the module namespace
+    // the whole module body and not only its top level: a `class` under a module-level `if`
+    // is written by the same body, in the same namespace, at the same time. `smtplib` writes
+    // `class SMTP_SSL(SMTP)` under `if _have_ssl:`. [`walk`] stops at a nested `def` or
+    // `class`, which is the boundary that matters: what those write is bound somewhere other
+    // than the module namespace
+    let derivation = Derivation::of(db, env, model, suite);
     let extends: Vec<(String, Vec<String>)> = walk(suite)
         .into_iter()
         .filter_map(|stmt| match stmt {
-            Stmt::ClassDef(class) => Some((
-                class.name.to_string(),
-                class
-                    .bases()
-                    .iter()
-                    .filter_map(|base| match base {
-                        Expr::Name(name) => {
-                            // a name this cannot settle stands for itself here, which is
-                            // what the interpreted definition looked up
-                            Some(
-                                base_stands_for(suite, name.id.as_str())
-                                    .unwrap_or(name.id.as_str())
-                                    .to_string(),
-                            )
-                        }
-                        _ => None,
-                    })
-                    .collect(),
-            )),
+            Stmt::ClassDef(class) => {
+                Some((class.name.to_string(), derivation.ours_under(class.bases())))
+            }
             _ => None,
         })
         .collect();
     // and the classes written *inside* a class body, under the name they are reached by.
     // one of those is never emitted — it is copied off the interpreted definition whole —
-    // so the type it stands on is whatever its base name held while that body ran, which
-    // is the interpreted definition's own class. an emitted type under that name would
-    // leave the copy standing on a second, orphaned copy of a type this module also
-    // publishes, and `isinstance` would answer `False` where python answers `True`. it is
-    // the same situation a module-level class this module does not emit is in, and it
-    // takes the same answer: the base gives up its emission
+    // so the type it stands on is whatever its bases held while that body ran, which is
+    // the interpreted definition's own class. an emitted type under that name would leave
+    // the copy standing on a second, orphaned copy of a type this module also publishes,
+    // and `isinstance` would answer `False` where python answers `True`. it is the same
+    // situation a module-level class this module does not emit is in, and it takes the
+    // same answer: the base gives up its emission
     let nested_extends: Vec<(String, Vec<String>)> = walk(suite)
         .into_iter()
         .filter_map(|stmt| match stmt {
             Stmt::ClassDef(class) => Some(class),
             _ => None,
         })
-        .flat_map(|class| classes_written_in(suite, &class.name, &class.body))
+        .flat_map(|class| classes_written_in(&derivation, &class.name, &class.body))
         .collect();
     // a definition that keeps its decorator runs it where it stands, so which
     // definitions carry one at all is what says whose window a decline reopens
@@ -909,11 +893,40 @@ pub fn build_module<'a>(
         })
         .map(|(name, _)| name.to_string())
         .collect();
+    // a base read through anything but the name of one of this module's classes — an alias
+    // the module binds in a block, an attribute of something holding it — holds that class's
+    // interpreted definition while the emitted classes are built, since only a class's own
+    // name is given its emitted type as it is built. a class over one stands on the
+    // interpreted definition, and has to be interpreted with it
+    let on_interpreted: HashMap<String, (String, String)> = suite
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::ClassDef(class) => Some(class),
+            _ => None,
+        })
+        .filter_map(|class| {
+            class.bases().iter().find_map(|base| {
+                if let Expr::Name(name) = base
+                    && base_stands_for(suite, name.id.as_str())
+                        .is_ok_and(|stands| class_written(suite, stands).is_some())
+                {
+                    return None;
+                }
+                let ours = derivation.ours_under(std::slice::from_ref(base));
+                let reached = ours.into_iter().next()?;
+                Some((
+                    class.name.to_string(),
+                    (source.as_str()[base.range()].to_string(), reached),
+                ))
+            })
+        })
+        .collect();
     prune_unbuildable(
         &mut module,
         &ranges,
         &extends,
         &nested_extends,
+        &on_interpreted,
         &disturbed_definitions(suite),
         &carries_a_written_decorator,
     );
@@ -2138,6 +2151,7 @@ fn prune_unbuildable(
     ranges: &HashMap<String, (u32, u32)>,
     extends: &[(String, Vec<String>)],
     nested_extends: &[(String, Vec<String>)],
+    on_interpreted: &HashMap<String, (String, String)>,
     disturbed: &Disturbed,
     decorated: &HashSet<String>,
 ) {
@@ -2464,10 +2478,19 @@ fn prune_unbuildable(
                     })
                 })
             };
+            let interpreted_base = || {
+                on_interpreted.get(&class.name).map(|(base, ours)| {
+                    format!(
+                        "its base `{base}` holds the interpreted definition of `{ours}` while the \
+                         emitted classes are built"
+                    )
+                })
+            };
             match rebound(&class.name, class.exported)
                 .or_else(|| hung_on(&class.name, class.exported))
                 .or_else(|| below(&class.name))
                 .or(declined_base)
+                .or_else(interpreted_base)
                 .or_else(interpreted_subclass)
                 .or_else(nested_subclass)
                 .or_else(|| class.methods.iter().find_map(&unbuildable))
@@ -5259,7 +5282,11 @@ fn nested_class_names_its_bases(nested: &ast::StmtClassDef) -> Lowered<()> {
 /// a block in the body is walked too: a `class` under an `if` is written by the same body
 /// at the same time, the way [`nested_bindings`] takes it. what a nested `def` writes is
 /// not, which is [`walk`]'s own boundary and the reason it is used here
-fn classes_written_in(suite: &[Stmt], owner: &str, body: &[Stmt]) -> Vec<(String, Vec<String>)> {
+fn classes_written_in(
+    derivation: &Derivation<'_>,
+    owner: &str,
+    body: &[Stmt],
+) -> Vec<(String, Vec<String>)> {
     walk(body)
         .into_iter()
         .filter_map(|statement| match statement {
@@ -5268,23 +5295,365 @@ fn classes_written_in(suite: &[Stmt], owner: &str, body: &[Stmt]) -> Vec<(String
         })
         .flat_map(|nested| {
             let qualified = format!("{owner}.{}", nested.name);
-            let bases = nested
-                .bases()
-                .iter()
-                .filter_map(|base| match base {
-                    Expr::Name(name) => Some(
-                        base_stands_for(suite, name.id.as_str())
-                            .unwrap_or(name.id.as_str())
-                            .to_string(),
-                    ),
-                    _ => None,
-                })
-                .collect();
-            let mut found = classes_written_in(suite, &qualified, &nested.body);
+            let bases = derivation.ours_under(nested.bases());
+            let mut found = classes_written_in(derivation, &qualified, &nested.body);
             found.push((qualified, bases));
             found
         })
         .collect()
+}
+
+/// which of the classes a module body writes a class statement derives from
+///
+/// two answers are taken together, and either is enough. the checker's: the class each base
+/// is, and every class in its method resolution order, which follows an alias, a dotted
+/// name, a subscript of a generic class, and a class of another module that derives from
+/// one of these. and the module's own text, for what the checker does not answer: every
+/// class of the module a name in the base can be bound to, by any binding of that name
+/// anywhere in the module, followed through what those bindings read. where the checker
+/// reads the base as a class, the text is followed only through the bindings the checker
+/// takes to be unreachable, which python may run all the same — a base bound under
+/// `if TYPE_CHECKING:` — and not through the type arguments of a subscript. where it does
+/// not, as for `*bases`, a call or a union, every binding is followed
+struct Derivation<'a> {
+    db: &'a dyn ty_python_semantic::Db,
+    env: &'a ProgramEnvironment<'a>,
+    model: &'a SemanticModel<'a>,
+    /// the classes the module may emit: those its body writes at its top level
+    classes: Vec<&'a ast::StmtClassDef>,
+    /// what each name the module binds anywhere is bound to
+    bound: HashMap<&'a str, Vec<BoundTo<'a>>>,
+}
+
+/// what a binding of a name reads
+#[derive(Clone, Copy)]
+enum BoundTo<'a> {
+    Expr(&'a Expr),
+    Body(&'a [Stmt]),
+}
+
+impl<'a> Derivation<'a> {
+    fn of(
+        db: &'a dyn ty_python_semantic::Db,
+        env: &'a ProgramEnvironment<'a>,
+        model: &'a SemanticModel<'a>,
+        suite: &'a [Stmt],
+    ) -> Self {
+        let classes = suite
+            .iter()
+            .filter_map(|statement| match statement {
+                Stmt::ClassDef(class) => Some(class),
+                _ => None,
+            })
+            .collect();
+        let mut bindings = NameBindings::default();
+        ast::visitor::walk_body(&mut bindings, suite);
+        Self {
+            db,
+            env,
+            model,
+            classes,
+            bound: bindings.bound,
+        }
+    }
+
+    /// the classes of the module's own that a class written with `bases` derives from
+    fn ours_under(&self, bases: &'a [Expr]) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut push = |name: &str| {
+            if !found.iter().any(|known| known == name) {
+                found.push(name.to_string());
+            }
+        };
+        for base in bases {
+            let ty = match base {
+                Expr::Starred(_) => None,
+                base => base.inferred_type(self.model),
+            };
+            let class =
+                ty.and_then(|ty| ty_python_semantic::type_hierarchy_prepare(self.db, self.env, ty));
+            let resolved = class.is_some();
+            let mro = ty
+                .map(|ty| ty_python_semantic::type_hierarchy_mro(self.db, self.env, ty))
+                .unwrap_or_default();
+            for entry in class.into_iter().chain(mro) {
+                if entry.file.file(self.db) != self.model.file() {
+                    continue;
+                }
+                if let Some(class) = self
+                    .classes
+                    .iter()
+                    .find(|class| class.name.range() == entry.selection_range)
+                {
+                    push(class.name.as_str());
+                }
+            }
+            for name in self.named_in(base, resolved) {
+                push(name);
+            }
+        }
+        found
+    }
+
+    /// every class of the module's own a name in `base` can be bound to, leaving out the type
+    /// arguments of a subscript where `class` says the base is a class
+    ///
+    /// a class of the module's that is called makes an instance of it, which python asks for
+    /// the bases it stands for, so what it reaches is what the class reads
+    fn named_in(&self, base: &'a Expr, class: bool) -> Vec<&'a str> {
+        let mut found = Vec::new();
+        // each name with whether it is read only to be called, and whether the checker's
+        // answer covers what it is bound to: a binding the checker reads is in that answer
+        // already, and one it does not read — code it takes to be unreachable — is followed
+        let mut pending: Vec<(&str, bool, bool)> = NamesRead::of(BoundTo::Expr(base), class)
+            .into_iter()
+            .map(|(name, called)| (name, called, class))
+            .collect();
+        let mut seen: HashSet<(&str, bool, bool)> = HashSet::new();
+        while let Some((name, called, checked)) = pending.pop() {
+            if !seen.insert((name, called, checked)) {
+                continue;
+            }
+            let unchecked = |read: BoundTo<'a>| {
+                NamesRead::of(read, false)
+                    .into_iter()
+                    .map(|(name, called)| (name, called, false))
+            };
+            let ours = self
+                .classes
+                .iter()
+                .find(|class| class.name.as_str() == name);
+            match ours {
+                Some(_) if !called => found.push(name),
+                Some(ours) if !checked => {
+                    pending.extend(unchecked(BoundTo::Body(&ours.body)));
+                    for header in ours.arguments.iter().flat_map(|arguments| {
+                        arguments
+                            .args
+                            .iter()
+                            .chain(arguments.keywords.iter().map(|keyword| &keyword.value))
+                    }) {
+                        pending.extend(unchecked(BoundTo::Expr(header)));
+                    }
+                }
+                _ => {}
+            }
+            for bound in self.bound.get(name).into_iter().flatten() {
+                let read = match bound {
+                    BoundTo::Expr(value) if checked => value
+                        .inferred_type(self.model)
+                        .is_none_or(|ty| ty.is_never()),
+                    BoundTo::Body(_) if checked => false,
+                    _ => true,
+                };
+                if read {
+                    pending.extend(unchecked(*bound));
+                }
+            }
+        }
+        found
+    }
+}
+
+/// every name read in what is visited, each with whether it is read only to be called, and
+/// the type arguments of a subscript left out where asked
+struct NamesRead<'a> {
+    skip_slices: bool,
+    names: Vec<(&'a str, bool)>,
+}
+
+impl<'a> NamesRead<'a> {
+    fn of(read: BoundTo<'a>, skip_slices: bool) -> Vec<(&'a str, bool)> {
+        let mut names = Self {
+            skip_slices,
+            names: Vec::new(),
+        };
+        match read {
+            BoundTo::Expr(expr) => ast::visitor::Visitor::visit_expr(&mut names, expr),
+            BoundTo::Body(body) => ast::visitor::Visitor::visit_body(&mut names, body),
+        }
+        names.names
+    }
+}
+
+impl<'a> ast::visitor::Visitor<'a> for NamesRead<'a> {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Name(name) => self.names.push((name.id.as_str(), false)),
+            Expr::Call(call) if let Expr::Name(callee) = call.func.as_ref() => {
+                self.names.push((callee.id.as_str(), true));
+                ast::visitor::Visitor::visit_arguments(self, &call.arguments);
+            }
+            Expr::Subscript(subscript) if self.skip_slices => {
+                self.skip_slices = false;
+                ast::visitor::Visitor::visit_expr(self, &subscript.value);
+                self.skip_slices = true;
+            }
+            _ => ast::visitor::walk_expr(self, expr),
+        }
+    }
+}
+
+/// what every binding of a name in the module namespace reads: one the module body makes, and
+/// one a function or a class body makes of a name it declares `global`
+#[derive(Default)]
+struct NameBindings<'a> {
+    bound: HashMap<&'a str, Vec<BoundTo<'a>>>,
+    /// the names the scope being walked declares `global`, or `None` at the module's own
+    scope: Option<HashSet<&'a str>>,
+}
+
+impl<'a> NameBindings<'a> {
+    /// whether the scope being walked binds `name` in the module namespace
+    fn reaches_the_module(&self, name: &str) -> bool {
+        self.scope
+            .as_ref()
+            .is_none_or(|globals| globals.contains(name))
+    }
+
+    fn bind_name(&mut self, name: &'a str, to: BoundTo<'a>) {
+        if self.reaches_the_module(name) {
+            self.bound.entry(name).or_default().push(to);
+        }
+    }
+
+    fn bind(&mut self, target: &'a Expr, to: BoundTo<'a>) {
+        for (name, _) in NamesRead::of(BoundTo::Expr(target), false) {
+            self.bind_name(name, to);
+        }
+    }
+
+    /// walk `body`, a scope of its own that declares `global` what it says it does
+    fn scope(&mut self, body: &'a [Stmt]) {
+        let globals = walk(body)
+            .into_iter()
+            .filter_map(|statement| match statement {
+                Stmt::Global(node) => Some(node.names.iter().map(ast::Identifier::as_str)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let enclosing = self.scope.replace(globals);
+        ast::visitor::Visitor::visit_body(self, body);
+        self.scope = enclosing;
+    }
+}
+
+/// every name a pattern binds
+#[derive(Default)]
+struct PatternNames<'a> {
+    names: Vec<&'a str>,
+}
+
+impl<'a> ast::visitor::Visitor<'a> for PatternNames<'a> {
+    fn visit_pattern(&mut self, pattern: &'a ast::Pattern) {
+        match pattern {
+            ast::Pattern::MatchAs(ast::PatternMatchAs {
+                name: Some(name), ..
+            })
+            | ast::Pattern::MatchStar(ast::PatternMatchStar {
+                name: Some(name), ..
+            })
+            | ast::Pattern::MatchMapping(ast::PatternMatchMapping {
+                rest: Some(name), ..
+            }) => self.names.push(name.as_str()),
+            _ => {}
+        }
+        ast::visitor::walk_pattern(self, pattern);
+    }
+}
+
+impl<'a> ast::visitor::Visitor<'a> for NameBindings<'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            // what a `def` or `class` statement evaluates where it stands is walked here, and
+            // its body as a scope of its own
+            Stmt::FunctionDef(function) => {
+                self.bind_name(function.name.as_str(), BoundTo::Body(&function.body));
+                for decorator in &function.decorator_list {
+                    self.visit_expr(&decorator.expression);
+                }
+                for parameter in function.parameters.iter_non_variadic_params() {
+                    if let Some(default) = &parameter.default {
+                        self.visit_expr(default);
+                    }
+                }
+                self.scope(&function.body);
+                return;
+            }
+            Stmt::ClassDef(class) => {
+                for base in class.bases() {
+                    self.bind_name(class.name.as_str(), BoundTo::Expr(base));
+                }
+                for decorator in &class.decorator_list {
+                    self.visit_expr(&decorator.expression);
+                }
+                if let Some(arguments) = &class.arguments {
+                    self.visit_arguments(arguments);
+                }
+                self.scope(&class.body);
+                return;
+            }
+            Stmt::Assign(assign) => {
+                for target in &assign.targets {
+                    self.bind(target, BoundTo::Expr(&assign.value));
+                }
+            }
+            Stmt::AnnAssign(assign) => {
+                if let Some(value) = &assign.value {
+                    self.bind(&assign.target, BoundTo::Expr(value));
+                }
+            }
+            Stmt::AugAssign(assign) => self.bind(&assign.target, BoundTo::Expr(&assign.value)),
+            Stmt::For(node) => self.bind(&node.target, BoundTo::Expr(&node.iter)),
+            Stmt::Match(node) => {
+                for case in &node.cases {
+                    let mut names = PatternNames::default();
+                    ast::visitor::Visitor::visit_pattern(&mut names, &case.pattern);
+                    for name in names.names {
+                        self.bind_name(name, BoundTo::Expr(&node.subject));
+                    }
+                }
+            }
+            Stmt::Try(node) => {
+                for handler in &node.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    if let (Some(name), Some(class)) = (&handler.name, &handler.type_) {
+                        self.bind_name(name.as_str(), BoundTo::Expr(class));
+                    }
+                }
+            }
+            Stmt::With(node) => {
+                for item in &node.items {
+                    if let Some(target) = &item.optional_vars {
+                        self.bind(target, BoundTo::Expr(&item.context_expr));
+                    }
+                }
+            }
+            _ => {}
+        }
+        ast::visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            // a walrus binds in the scope it stands in, a comprehension's included
+            Expr::Named(named) => self.bind(&named.target, BoundTo::Expr(&named.value)),
+            // and a lambda's body is a scope of its own, which declares nothing `global`
+            Expr::Lambda(lambda) => {
+                if let Some(parameters) = &lambda.parameters {
+                    for parameter in parameters.iter_non_variadic_params() {
+                        if let Some(default) = &parameter.default {
+                            self.visit_expr(default);
+                        }
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        ast::visitor::walk_expr(self, expr);
+    }
 }
 
 /// whether an expression is a plain name or a dotted path rooted at one
