@@ -4102,26 +4102,41 @@ fn run_and_build_refuse_an_import_of_a_module_the_build_does_not_lay_out() {
     }
 }
 
-/// `by check` reports what `by run` and `by build` refuse of an import: an import of a module the
-/// build leaves out whose first import is in code `by check` takes for unreachable. with the rule
-/// off, `by run` and `by build` refuse it, before python fails to import it
+/// `by check` reports what `by run` and `by build` refuse of an import: a relative import python
+/// cannot resolve once it runs the module as the name the program imports it as, which `by check`
+/// reads as another, and an import of a module the build leaves out whose first import is in code
+/// `by check` takes for unreachable. with the rule off, `by run` and `by build` refuse each,
+/// before python fails to import it
 #[test]
 fn check_reports_what_run_and_build_refuse_of_an_import() {
     let project = "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n";
-    let layouts: [(&str, &str, ProjectFiles<'_>, &str, &str); 1] = [(
-        "helper",
-        "[tool.basedpython.build]\nexclude = [\"helper.py\"]\n",
-        &[
-            ("helper.py", "X = 1\n"),
-            (
-                "main.by",
-                "import sys\n\nif sys.version_info < (3, 9):\n    import helper\nimport helper\n\n\
+    let layouts: [(&str, &str, ProjectFiles<'_>, &str, &str); 2] = [
+        (
+            "mod",
+            "[tool.ty.environment]\nroot = [\".\", \"lib\"]\n",
+            &[
+                ("lib/other.py", "v = 1\n"),
+                ("lib/mod.py", "from . import other\n"),
+                ("main.by", "import mod\n\nprint(mod.other.v)\n"),
+            ],
+            "Module `mod` fails to import once the project is built",
+            "there `from . import other` fails, as the module is in no package",
+        ),
+        (
+            "helper",
+            "[tool.basedpython.build]\nexclude = [\"helper.py\"]\n",
+            &[
+                ("helper.py", "X = 1\n"),
+                (
+                    "main.by",
+                    "import sys\n\nif sys.version_info < (3, 9):\n    import helper\nimport helper\n\n\
                      print(helper.X)\n",
-            ),
-        ],
-        "Module `helper` resolves to another module once the project is built",
-        "python finds no `helper` to import",
-    )];
+                ),
+            ],
+            "Module `helper` resolves to another module once the project is built",
+            "python finds no `helper` to import",
+        ),
+    ];
     for (module, configuration, files, reported, refused) in layouts {
         let dir = tempdir().expect("tempdir");
         let cache = tempdir().expect("tempdir");

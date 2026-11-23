@@ -416,7 +416,8 @@ fn report(
         };
         let name = module.name();
         let mut diagnostic = builder.into_diagnostic(format_args!(
-            "Module `{name}` resolves to another module {}",
+            "Module `{name}` {} {}",
+            module.wrong(),
             report.once
         ));
         diagnostic.info(module.checked().describe(&format!("`{name}`")));
@@ -425,11 +426,11 @@ fn report(
             report.laid_out,
             module.imported().describe(name)
         ));
-        diagnostic.info(if at_import {
+        diagnostic.info(module.rule(if at_import {
             report.import_rule
         } else {
             report.rule
-        });
+        }));
     }
     diagnostics.extend(&context.finish());
 }

@@ -34,6 +34,10 @@
 //! directories the build never lays out, which a build, a run or a test writes into all the time.
 //! inside a directory the build leaves out by such a rule, where python finds nothing, nothing is
 //! asked about. a directory that is itself a search path provides no name to the one holding it
+//!
+//! a name the program imports runs its module as that name, whose relative imports python resolves
+//! against it, while `by check` reads a file below roots nested in one another as the name the
+//! first of them gives it: such a module is asked about for each of its relative imports too
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::btree_map::Entry;
@@ -55,11 +59,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::distributions::{DistributionName, distribution_index};
 use crate::module::{Module, ModuleKind};
 use crate::resolve::{
-    BUILD_MANIFEST, PACKAGE_INITIALIZERS, UNBUILT_DIRECTORIES, resolve_module_after_first_party,
+    BUILD_MANIFEST, PACKAGE_INITIALIZERS, UNBUILT_DIRECTORIES, file_to_module,
+    resolve_module_after_first_party,
 };
 use crate::{
-    Db, ImportingFile, ModuleName, ModuleResolveMode, ResolverEnvironment, is_directory_package_at,
-    resolve_module_confident, resolve_real_module_confident, search_paths,
+    Db, ImportingFile, ModuleName, ModuleResolveMode, ResolverEnvironment, ResolverFile,
+    is_directory_package_at, resolve_module_confident, resolve_real_module_confident, search_paths,
 };
 
 /// what reads a module file
@@ -1002,6 +1007,16 @@ struct Walk<'db, 'a> {
     /// every search path, and the project root: no name in another one's directory is its own
     roots: BTreeSet<SystemPathBuf>,
     listings: RefCell<FxHashMap<PythonDirectory, Rc<PythonListing>>>,
+    /// what [`Walk::runs_as`] found of each file python runs as each name, where that holds
+    /// whichever module python is running already
+    runs: RefCell<FxHashMap<(File, ModuleName), Option<Renamed>>>,
+    /// each file and name python has run so far for the name [`Walk::renamed_import`] asks about,
+    /// with the depth of the shallowest one still running that its answer read (see
+    /// [`Walk::runs_as`])
+    entered: RefCell<FxHashMap<(File, ModuleName), usize>>,
+    /// the keys of `entered` whose answer may yet change: those of the modules still running,
+    /// and of each finished one whose answer read a module still running
+    ran: RefCell<Vec<(File, ModuleName)>>,
     found: Vec<ShadowedModule>,
     /// whether the names asked about are ones the program imports, of which one the build leaves
     /// out is no less a module of the program for it (see [`Walk::missing`])
@@ -1518,6 +1533,270 @@ impl Walk<'_, '_> {
         self.tree.leaves_out(self.db, entry, input)
     }
 
+    /// what python imports the module `name` as, importing each package it is in first, searching
+    /// `top` for the name at the top
+    fn import_through(&self, name: &ModuleName, top: &[PythonDirectory]) -> Imported {
+        let mut path = top.to_vec();
+        let mut current: Option<ModuleName> = None;
+        let mut imported = Imported::Nothing;
+        for component in name.components() {
+            let Some(component_name) = ModuleName::new(component) else {
+                return Imported::Nothing;
+            };
+            let next = match current.take() {
+                Some(mut parent) => {
+                    path = match &imported {
+                        Imported::Loaded {
+                            package: Some((directory, _)),
+                            ..
+                        } => vec![directory.clone()],
+                        Imported::Namespace(portions) => portions.clone(),
+                        // python searches the package where `by check` finds it, past the tree
+                        Imported::Builtin(_)
+                        | Imported::Stdlib(_)
+                        | Imported::Started(_)
+                        | Imported::Clash(_)
+                        | Imported::Installed => vec![PythonDirectory::Rest],
+                        Imported::Loaded { package: None, .. } | Imported::Nothing => {
+                            return Imported::Nothing;
+                        }
+                    };
+                    parent.extend(&component_name);
+                    parent
+                }
+                None => component_name,
+            };
+            imported = self.import(&next, &path, component);
+            current = Some(next);
+        }
+        imported
+    }
+
+    /// the source file python runs for the module of the project `by check` resolves the name
+    /// `checked_name` to as `checked`, where `by check` reads it as another name than `run_as`, the
+    /// name python runs it as, with the name it reads it as and whether it is a package's
+    /// initializer
+    ///
+    /// for a stub `by check` reads in place of a source, that is the source beside it
+    fn renamed(
+        &self,
+        run_as: &ModuleName,
+        checked_name: &ModuleName,
+        checked: &Checked,
+    ) -> Option<(File, ModuleName, bool)> {
+        let Checked::File {
+            path, first: true, ..
+        } = checked
+        else {
+            return None;
+        };
+        let file = if is_stub(path) {
+            let module =
+                resolve_real_module_confident(self.db, self.resolver_environment, checked_name)?;
+            if !module
+                .search_path(self.db)
+                .is_some_and(|search_path| search_path.is_first_party() || search_path.is_extra())
+            {
+                return None;
+            }
+            module.file(self.db)?
+        } else {
+            system_path_to_file(self.db, path.as_system_path()?).ok()?
+        };
+        let module = file_to_module(
+            self.db,
+            ResolverFile::new(self.db, file, self.resolver_environment),
+        )?;
+        let checked_as = module.name(self.db);
+        (checked_as != run_as)
+            .then(|| (file, checked_as.clone(), module.kind(self.db).is_package()))
+    }
+
+    /// of the module `name`, which python and `by check` agree on, and `by check` resolves as
+    /// `checked`, the first relative import python resolves otherwise than `by check`, as a
+    /// disagreement, `None` where it resolves each one as `by check` does
+    ///
+    /// python resolves a relative import against the package of the name it runs the module as,
+    /// and runs the file of `name` as `name`, where `by check` reads it as the name the first of its
+    /// search paths holding it gives it: under nested roots, `lib/mod.py` of the roots `.` and
+    /// `lib` is `lib.mod` to `by check`, and runs as `mod` for `import mod`, where
+    /// `from . import other` finds no package. `top` is the directories python searches for a name
+    /// at the top
+    fn renamed_import(
+        &self,
+        name: &ModuleName,
+        checked: &Checked,
+        top: &[PythonDirectory],
+    ) -> Option<ShadowedModule> {
+        let (file, checked_as, package) = self.renamed(name, name, checked)?;
+        // python imports `name` into a program that has run none of the project yet
+        self.entered.borrow_mut().clear();
+        self.ran.borrow_mut().clear();
+        let (renamed, _) = self.runs_as(file, &checked_as, package, name, top, 0);
+        let renamed = renamed?;
+        Some(ShadowedModule {
+            name: name.clone(),
+            checked: Resolution::of(checked),
+            imported: Import::Renamed(Box::new(renamed)),
+            checked_file: self.checked_file(name, checked),
+        })
+    }
+
+    /// the first relative import python resolves otherwise than `by check` running `file`, which
+    /// `by check` reads as `checked_as`, as `run_as`, in the order python runs them: a module python
+    /// runs as another name through one, which runs before the rest of the file, is asked about in
+    /// turn, and one python has run already is one an import takes as it is, as python takes it
+    ///
+    /// `depth` is how many modules python is running around this one. the second of the pair is
+    /// the depth of the shallowest module still running that the answer read: an answer that read
+    /// one is what python does with that module part run, and differs where python runs this one
+    /// first, so only an answer that read none is kept for every name the walk asks about. in
+    /// `lib/pkg/a.py` importing `b` and then failing, with `b` importing `a`, `pkg.b` read while
+    /// `pkg.a` runs finds nothing, while `import pkg.b` runs `a` and fails
+    fn runs_as(
+        &self,
+        file: File,
+        checked_as: &ModuleName,
+        package: bool,
+        run_as: &ModuleName,
+        top: &[PythonDirectory],
+        depth: usize,
+    ) -> (Option<Renamed>, usize) {
+        let key = (file, run_as.clone());
+        if let Some(found) = self.runs.borrow().get(&key) {
+            return (found.clone(), usize::MAX);
+        }
+        // a module python has run, or is running, is one an import takes as it is. had it failed,
+        // so would the import that ran it
+        if let Some(&read) = self.entered.borrow().get(&key) {
+            return (None, read);
+        }
+        let position = self.ran.borrow().len();
+        self.entered.borrow_mut().insert(key.clone(), depth);
+        self.ran.borrow_mut().push(key.clone());
+        let (found, read) =
+            self.first_renamed_import(file, checked_as, package, run_as, top, depth + 1);
+        let ran = self.ran.borrow_mut().split_off(position);
+        let mut entered = self.entered.borrow_mut();
+        if read >= depth {
+            // what this one ran, it ran whole: where it found nothing, nothing it ran can find
+            // anything, whichever runs first
+            let mut runs = self.runs.borrow_mut();
+            for each in ran {
+                if found.is_none() || each == key {
+                    runs.insert(each.clone(), found.clone());
+                }
+                entered.insert(each, usize::MAX);
+            }
+            (found, usize::MAX)
+        } else {
+            // what this one ran read a module still running, through this one if not directly
+            for each in &ran {
+                if let Some(each_read) = entered.get_mut(each) {
+                    *each_read = (*each_read).min(read);
+                }
+            }
+            self.ran.borrow_mut().extend(ran);
+            (found, read)
+        }
+    }
+
+    /// [`Self::runs_as`], once for each file and name
+    fn first_renamed_import(
+        &self,
+        file: File,
+        checked_as: &ModuleName,
+        package: bool,
+        run_as: &ModuleName,
+        top: &[PythonDirectory],
+        depth: usize,
+    ) -> (Option<Renamed>, usize) {
+        let mut read = usize::MAX;
+        let resolver_file = ResolverFile::new(self.db, file, self.resolver_environment);
+        let importing = ImportingFile::ResolverFile(resolver_file);
+        for relative in relative_imports(self.db, resolver_file) {
+            // one `by check` cannot resolve is `unresolved-import`'s to report
+            let Ok(mut checked_name) =
+                ModuleName::from_identifier_parts(self.db, importing, None, relative.level)
+            else {
+                continue;
+            };
+            let renamed = |outcome| Renamed {
+                file: file.path(self.db).clone(),
+                run_as: run_as.clone(),
+                checked_as: checked_as.clone(),
+                statement: relative.statement.clone(),
+                outcome,
+            };
+            let mut python_name = match python_relative(run_as, package, relative.level) {
+                Ok(base) => base,
+                Err(failure) => return (Some(renamed(RenamedImport::Fails(failure))), read),
+            };
+            // python imports each package below the one it is relative to, then the module, then
+            // each name it imports that is a submodule
+            let mut names = Vec::new();
+            for component in relative.module.iter().flat_map(ModuleName::components) {
+                let Some(component) = ModuleName::new(component) else {
+                    continue;
+                };
+                python_name.extend(&component);
+                checked_name.extend(&component);
+                names.push((python_name.clone(), checked_name.clone()));
+            }
+            for imported in &relative.names {
+                let (mut python_name, mut checked_name) =
+                    (python_name.clone(), checked_name.clone());
+                python_name.extend(imported);
+                checked_name.extend(imported);
+                names.push((python_name, checked_name));
+            }
+            for (python_name, checked_name) in names {
+                let imported = self.import_through(&python_name, top);
+                let resolved = Checked::of(
+                    self.db,
+                    resolve_module_confident(self.db, self.resolver_environment, &checked_name),
+                );
+                if matches!(
+                    self.agreement(&checked_name, &imported, &resolved),
+                    Agreement::Disagreement
+                ) {
+                    let imported = Import::of(&imported);
+                    // where python takes the name `by check` reads as it takes this one, the
+                    // disagreement is that name's own, which is asked about at the file's imports
+                    if imported == Import::of(&self.import_through(&checked_name, top)) {
+                        continue;
+                    }
+                    return (
+                        Some(renamed(RenamedImport::Imports {
+                            python: python_name,
+                            imported,
+                            checked: checked_name,
+                            resolved: Resolution::of(&resolved),
+                        })),
+                        read,
+                    );
+                }
+                if let Some((next, next_checked_as, next_package)) =
+                    self.renamed(&python_name, &checked_name, &resolved)
+                {
+                    let (found, next_read) = self.runs_as(
+                        next,
+                        &next_checked_as,
+                        next_package,
+                        &python_name,
+                        top,
+                        depth,
+                    );
+                    read = read.min(next_read);
+                    if found.is_some() {
+                        return (found, read);
+                    }
+                }
+            }
+        }
+        (None, read)
+    }
+
     fn report(&mut self, name: ModuleName, imported: &Imported, checked: &Checked) {
         let checked_file = self.checked_file(&name, checked);
         self.found
@@ -1558,6 +1837,9 @@ pub fn shadowed_modules(
 /// a module of a module root below another, `src/inner/mod.by` of the roots `src` and
 /// `src/inner`, which the build lays out as `mod` while `by check` reads `import inner.mod` too,
 /// is one the built program cannot import
+///
+/// a name the two agree on is one where python resolves each relative import of its module as
+/// `by check` does, running the module as that name
 pub fn shadowed_imports(
     db: &dyn Db,
     resolver_environment: ResolverEnvironment<'_>,
@@ -1603,14 +1885,27 @@ pub fn shadowed_imports(
                         db,
                         resolve_module_confident(db, resolver_environment, &current),
                     );
-                    let inside = match walk.agreement(&current, &python, &checked) {
-                        Agreement::Settled => None,
-                        Agreement::Disagreement => {
+                    let agreement = walk.agreement(&current, &python, &checked);
+                    // a module the two agree on runs as the name python imports it as
+                    let renamed = match agreement {
+                        Agreement::Disagreement => None,
+                        Agreement::Settled | Agreement::Package(_) => {
+                            walk.renamed_import(&current, &checked, &top)
+                        }
+                    };
+                    let inside = match (agreement, renamed) {
+                        (_, Some(renamed)) => {
+                            reported.insert(current.clone());
+                            walk.found.push(renamed);
+                            None
+                        }
+                        (Agreement::Settled, None) => None,
+                        (Agreement::Disagreement, None) => {
                             reported.insert(current.clone());
                             walk.report(current.clone(), &python, &checked);
                             None
                         }
-                        Agreement::Package(inside) => {
+                        (Agreement::Package(inside), None) => {
                             if matches!(python, Imported::Nothing)
                                 && matches!(checked, Checked::Namespace)
                             {
@@ -1689,6 +1984,9 @@ fn walk_of<'db, 'a>(
         tree,
         roots,
         listings: RefCell::default(),
+        runs: RefCell::default(),
+        entered: RefCell::default(),
+        ran: RefCell::default(),
         found: Vec::new(),
         imported,
         started: match search {
@@ -1897,78 +2195,168 @@ pub fn imported_names(
     resolver_environment: ResolverEnvironment<'_>,
     file: File,
 ) -> Vec<(ModuleName, TextRange)> {
-    struct Imports<'db, 'a> {
-        db: &'db dyn Db,
-        importing: ImportingFile<'db>,
-        found: &'a mut Vec<(ModuleName, TextRange)>,
-    }
-
-    impl<'ast> StatementVisitor<'ast> for Imports<'_, '_> {
-        fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-            match stmt {
-                Stmt::Import(import) => {
-                    for alias in &import.names {
-                        if let Some(name) = ModuleName::new(&alias.name) {
-                            self.found.push((name, import.range()));
-                        }
-                    }
-                }
-                Stmt::ImportFrom(import) => {
-                    if let Ok(module) =
-                        ModuleName::from_import_statement(self.db, self.importing, import)
-                    {
-                        self.found.push((module.clone(), import.range()));
-                        for alias in &import.names {
-                            if let Some(submodule) = ModuleName::new(&alias.name) {
-                                let mut name = module.clone();
-                                name.extend(&submodule);
-                                self.found.push((name, import.range()));
-                            }
-                        }
-                    }
-                }
-                // a clause the program never runs, as `TYPE_CHECKING` is false to it, imports
-                // nothing: one of `TYPE_CHECKING`, and every clause after one of
-                // `not TYPE_CHECKING`, which the program takes
-                Stmt::If(node) => {
-                    let mut after_not = is_not_type_checking_condition(&node.test);
-                    if !is_type_checking_condition(&node.test) {
-                        self.visit_body(&node.body);
-                    }
-                    for clause in &node.elif_else_clauses {
-                        let type_checking = match &clause.test {
-                            Some(test) if is_type_checking_condition(test) => true,
-                            Some(test) if is_not_type_checking_condition(test) => {
-                                let type_checking = after_not;
-                                after_not = true;
-                                type_checking
-                            }
-                            _ => after_not,
-                        };
-                        if !type_checking {
-                            self.visit_body(&clause.body);
-                        }
-                    }
-                }
-                _ => walk_stmt(self, stmt),
-            }
-        }
-    }
-
+    let importing = ImportingFile::File(file, resolver_environment);
     let python_file = PythonFile::new(db, file, resolver_environment.python_version(db));
     let parsed = parsed_module(db, python_file).load(db);
     let mut found = Vec::new();
-    let mut imports = Imports {
-        db,
-        importing: ImportingFile::File(file, resolver_environment),
-        found: &mut found,
-    };
-    imports.visit_body(parsed.suite());
+    RuntimeImports(|stmt: &Stmt| match stmt {
+        Stmt::Import(import) => {
+            for alias in &import.names {
+                if let Some(name) = ModuleName::new(&alias.name) {
+                    found.push((name, import.range()));
+                }
+            }
+        }
+        Stmt::ImportFrom(import) => {
+            if let Ok(module) = ModuleName::from_import_statement(db, importing, import) {
+                found.push((module.clone(), import.range()));
+                for alias in &import.names {
+                    if let Some(submodule) = ModuleName::new(&alias.name) {
+                        let mut name = module.clone();
+                        name.extend(&submodule);
+                        found.push((name, import.range()));
+                    }
+                }
+            }
+        }
+        _ => {}
+    })
+    .visit_body(parsed.suite());
     found
 }
 
-/// what `by check` resolves a [`ShadowedModule`] to
+/// a relative `from ... import` of a module file
 #[derive(Debug, PartialEq, Eq, get_size2::GetSize)]
+struct RelativeImport {
+    level: u32,
+    /// the module after the dots, `None` for `from . import name`
+    module: Option<ModuleName>,
+    /// the names it imports, each a submodule where there is one of the name, none for `*`
+    names: Box<[ModuleName]>,
+    /// the statement, as a clause: `from . import other`
+    statement: Box<str>,
+}
+
+/// every relative import statement of `file` the program can run, at any depth of the file, in
+/// source order, as [`imported_names`] reads them
+///
+/// a check of a module that imports the file asks for them, and asks again only where they change
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+fn relative_imports<'db>(db: &'db dyn Db, file: ResolverFile<'db>) -> Box<[RelativeImport]> {
+    let resolver_environment = file.environment(db);
+    let file = file.file(db);
+    let python_file = PythonFile::new(db, file, resolver_environment.python_version(db));
+    let parsed = parsed_module(db, python_file).load(db);
+    let mut found = Vec::new();
+    RuntimeImports(|stmt: &Stmt| {
+        let Stmt::ImportFrom(import) = stmt else {
+            return;
+        };
+        if import.level == 0 {
+            return;
+        }
+        let module = match import.module.as_deref().map(ModuleName::new) {
+            Some(Some(module)) => Some(module),
+            Some(None) => return,
+            None => None,
+        };
+        let aliases = import
+            .names
+            .iter()
+            .map(|alias| match &alias.asname {
+                Some(asname) => format!("{} as {asname}", alias.name),
+                None => alias.name.to_string(),
+            })
+            .collect::<Vec<_>>();
+        let statement = format!(
+            "from {}{} import {}",
+            ".".repeat(import.level as usize),
+            import.module.as_deref().unwrap_or_default(),
+            aliases.join(", ")
+        )
+        .into_boxed_str();
+        found.push(RelativeImport {
+            level: import.level,
+            module,
+            names: import
+                .names
+                .iter()
+                .filter_map(|alias| ModuleName::new(&alias.name))
+                .collect(),
+            statement,
+        });
+    })
+    .visit_body(parsed.suite());
+    found.into_boxed_slice()
+}
+
+/// calls its function with every import statement the program can run, at any depth: all but
+/// those of a clause the program never runs, as `TYPE_CHECKING` is false to it, which are one of
+/// `TYPE_CHECKING`, and every clause after one of `not TYPE_CHECKING`, which the program takes
+struct RuntimeImports<F>(F);
+
+impl<'ast, F: FnMut(&'ast Stmt)> StatementVisitor<'ast> for RuntimeImports<F> {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        match stmt {
+            Stmt::Import(_) | Stmt::ImportFrom(_) => (self.0)(stmt),
+            Stmt::If(node) => {
+                let mut after_not = is_not_type_checking_condition(&node.test);
+                if !is_type_checking_condition(&node.test) {
+                    self.visit_body(&node.body);
+                }
+                for clause in &node.elif_else_clauses {
+                    let type_checking = match &clause.test {
+                        Some(test) if is_type_checking_condition(test) => true,
+                        Some(test) if is_not_type_checking_condition(test) => {
+                            let type_checking = after_not;
+                            after_not = true;
+                            type_checking
+                        }
+                        _ => after_not,
+                    };
+                    if !type_checking {
+                        self.visit_body(&clause.body);
+                    }
+                }
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+}
+
+/// the package python resolves a relative import `level` packages up against, in the module
+/// python runs as `run_as`, a package's initializer where `package`
+///
+/// python resolves it against the package the module is in, which for a package's initializer
+/// is the package itself, and fails where the module is in no package, or where the import goes
+/// above the top-level package
+fn python_relative(
+    run_as: &ModuleName,
+    package: bool,
+    level: u32,
+) -> Result<ModuleName, RelativeFailure> {
+    let mut base = if package {
+        run_as.clone()
+    } else {
+        run_as.parent().ok_or(RelativeFailure::NoPackage)?
+    };
+    for _ in 1..level {
+        base = base.parent().ok_or(RelativeFailure::BeyondTop)?;
+    }
+    Ok(base)
+}
+
+/// why python fails a relative import
+#[derive(Copy, Clone, Debug, PartialEq, Eq, get_size2::GetSize)]
+enum RelativeFailure {
+    /// the module is in no package, as a top-level module is not
+    NoPackage,
+    /// the import goes above the top-level package
+    BeyondTop,
+}
+
+/// what `by check` resolves a [`ShadowedModule`] to
+#[derive(Clone, Debug, PartialEq, Eq, get_size2::GetSize)]
 pub enum Resolution {
     /// a module file: a source or a stub, a package's initializer among them
     File(FilePath),
@@ -1980,6 +2368,15 @@ pub enum Resolution {
 }
 
 impl Resolution {
+    fn of(checked: &Checked) -> Self {
+        match checked {
+            Checked::File { path, .. } => Resolution::File(path.clone()),
+            Checked::Directory { path, .. } => Resolution::Directory(path.clone()),
+            Checked::Namespace => Resolution::Namespace,
+            Checked::Unresolved => Resolution::Unresolved,
+        }
+    }
+
     /// what `by check` does with the name `name`, as a clause
     pub fn describe(&self, name: &str) -> String {
         match self {
@@ -1997,7 +2394,7 @@ impl Resolution {
 }
 
 /// what python, importing from the tree, imports a [`ShadowedModule`] as
-#[derive(Debug, PartialEq, Eq, get_size2::GetSize)]
+#[derive(Clone, Debug, PartialEq, Eq, get_size2::GetSize)]
 pub enum Import {
     /// the module or package of this file, laid out from it or outside the tree
     File(SystemPathBuf),
@@ -2024,6 +2421,38 @@ pub enum Import {
     Installed,
     /// nothing: the import fails
     Nothing,
+    /// the module file `by check` resolves it to, which python runs as a name `by check` does not
+    /// read the file as, where a relative import resolves otherwise, of the file or of one python
+    /// runs as another name through one
+    Renamed(Box<Renamed>),
+}
+
+/// a module file python runs as another name than `by check` reads it as, with a relative import
+/// of it that python resolves otherwise
+#[derive(Clone, Debug, PartialEq, Eq, get_size2::GetSize)]
+pub struct Renamed {
+    file: FilePath,
+    /// the name python runs it as
+    run_as: ModuleName,
+    /// the name `by check` reads it as
+    checked_as: ModuleName,
+    /// the relative import, as a clause
+    statement: Box<str>,
+    outcome: RenamedImport,
+}
+
+/// what python does with a relative import of a [`Renamed`] module
+#[derive(Clone, Debug, PartialEq, Eq, get_size2::GetSize)]
+enum RenamedImport {
+    Fails(RelativeFailure),
+    /// it imports `python`, which python imports as `imported`, while `by check` reads it as an
+    /// import of `checked`, which it resolves as `resolved`
+    Imports {
+        python: ModuleName,
+        imported: Import,
+        checked: ModuleName,
+        resolved: Resolution,
+    },
 }
 
 impl Import {
@@ -2087,6 +2516,54 @@ impl Import {
                  standard library or the installed packages provide"
             ),
             Import::Nothing => format!("python finds no `{name}` to import"),
+            Import::Renamed(renamed) => {
+                let Renamed {
+                    file,
+                    run_as,
+                    checked_as,
+                    statement,
+                    outcome,
+                } = &**renamed;
+                let runs = format!(
+                    "python imports `{name}`, and runs `{file}` as the module `{run_as}`, which \
+                     `by check` reads as `{checked_as}`: there `{statement}`"
+                );
+                match outcome {
+                    RenamedImport::Fails(RelativeFailure::NoPackage) => {
+                        format!("{runs} fails, as the module is in no package")
+                    }
+                    RenamedImport::Fails(RelativeFailure::BeyondTop) => {
+                        format!("{runs} fails, as it goes above the top-level package")
+                    }
+                    RenamedImport::Imports {
+                        python,
+                        imported,
+                        checked,
+                        resolved,
+                    } => format!(
+                        "{runs} imports `{python}`, and {}, while {}",
+                        imported.describe(python),
+                        resolved.describe(&format!("`{checked}`"))
+                    ),
+                }
+            }
+        }
+    }
+
+    fn of(imported: &Imported) -> Self {
+        match imported {
+            Imported::Loaded { origin, .. } => match origin {
+                Origin::File(file) => Import::File(file.clone()),
+                Origin::Initializer(directory) => Import::Package(directory.clone()),
+                Origin::Collision(files) => Import::Collision(files.clone()),
+            },
+            Imported::Namespace(_) => Import::Namespace,
+            Imported::Builtin(since) => Import::Builtin(*since),
+            Imported::Stdlib(since) => Import::Stdlib(*since),
+            Imported::Started(since) => Import::Started(*since),
+            Imported::Clash(owners) => Import::Clash(owners.clone()),
+            Imported::Installed => Import::Installed,
+            Imported::Nothing => Import::Nothing,
         }
     }
 }
@@ -2126,6 +2603,12 @@ pub const WHEEL_IMPORT_RULE: &str = "a wheel installs the packages of the projec
     imports a package before a module of one name and a module before a namespace package, and \
     never reads a stub";
 
+/// how python resolves a relative import of a module it runs as another name than `by check` reads
+/// it as, as a clause
+const RENAMED_IMPORT_RULE: &str = "python resolves a relative import against the package of \
+    the name it imports the module as, and `by check` against the package of the name the first of \
+    its search paths holding the module's file gives it";
+
 /// a module name `by check` resolves to another module than python imports from the tree the
 /// build lays the project out in
 #[derive(Debug, PartialEq, Eq, get_size2::GetSize)]
@@ -2144,31 +2627,45 @@ impl ShadowedModule {
         checked: &Checked,
         checked_file: Option<SystemPathBuf>,
     ) -> Self {
-        let checked = match checked {
-            Checked::File { path, .. } => Resolution::File(path.clone()),
-            Checked::Directory { path, .. } => Resolution::Directory(path.clone()),
-            Checked::Namespace => Resolution::Namespace,
-            Checked::Unresolved => Resolution::Unresolved,
-        };
-        let imported = match imported {
-            Imported::Loaded { origin, .. } => match origin {
-                Origin::File(file) => Import::File(file.clone()),
-                Origin::Initializer(directory) => Import::Package(directory.clone()),
-                Origin::Collision(files) => Import::Collision(files.clone()),
-            },
-            Imported::Namespace(_) => Import::Namespace,
-            Imported::Builtin(since) => Import::Builtin(*since),
-            Imported::Stdlib(since) => Import::Stdlib(*since),
-            Imported::Started(since) => Import::Started(*since),
-            Imported::Clash(owners) => Import::Clash(owners.clone()),
-            Imported::Installed => Import::Installed,
-            Imported::Nothing => Import::Nothing,
-        };
         Self {
             name,
-            checked,
-            imported,
+            checked: Resolution::of(checked),
+            imported: Import::of(imported),
             checked_file,
+        }
+    }
+
+    /// what is wrong with the module, as the predicate of a sentence about it
+    pub fn wrong(&self) -> &'static str {
+        match &self.imported {
+            Import::Renamed(renamed) => match renamed.outcome {
+                RenamedImport::Fails(_)
+                | RenamedImport::Imports {
+                    imported: Import::Nothing,
+                    ..
+                } => "fails to import",
+                RenamedImport::Imports { .. } => "imports another module",
+            },
+            _ => "resolves to another module",
+        }
+    }
+
+    /// how python imports what it does, as a clause: `rule`, how it searches for a name, but for
+    /// a relative import of a module python runs as another name than `by check` reads it as
+    pub fn rule(&self, rule: &'static str) -> &'static str {
+        match &self.imported {
+            Import::Renamed(_) => RENAMED_IMPORT_RULE,
+            _ => rule,
+        }
+    }
+
+    /// what puts it right, as an imperative clause
+    pub fn remedy(&self) -> &'static str {
+        match &self.imported {
+            Import::Renamed(_) => {
+                "import the module as `by check` reads it, or make its relative import absolute"
+            }
+            _ => "rename, move or remove one of them",
         }
     }
 

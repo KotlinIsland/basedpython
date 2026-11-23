@@ -561,10 +561,12 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
             None => (String::new(), MIRROR_IMPORT_RULE),
         };
         anyhow::anyhow!(
-            "{}, while once the project is laid out{running}, {} — {rule}, so the program would \
-             not run the module that was checked: rename, move or remove one of them",
+            "{}, while once the project is laid out{running}, {} — {}, so the program would not \
+             run the module that was checked: {}",
             module.checked().describe(&format!("the module `{name}`")),
             module.imported().describe(name),
+            module.rule(rule),
+            module.remedy(),
         )
     };
     let reported = Reported::of(db, false);
@@ -737,11 +739,12 @@ fn unshippable_module_of(
     };
     let name = module.name();
     anyhow::bail!(
-        "{}, while once a wheel of the project is installed, {} — {WHEEL_IMPORT_RULE}, so the \
-         installed program would not run the module that was checked: rename, move or remove one \
-         of them",
+        "{}, while once a wheel of the project is installed, {} — {}, so the installed program \
+         would not run the module that was checked: {}",
         module.checked().describe(&format!("the module `{name}`")),
         module.imported().describe(name),
+        module.rule(WHEEL_IMPORT_RULE),
+        module.remedy(),
     )
 }
 

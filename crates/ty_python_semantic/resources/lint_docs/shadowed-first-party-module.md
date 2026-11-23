@@ -53,6 +53,14 @@ only as a script, with its own directory at the head. Each name the program it s
 the script imports and what each module of the project it imports imports in turn, is asked about
 with that directory first, and reported at the import of the script that brings it in.
 
+A file below module roots nested in one another is a module of each of them: `lib/mod.py` of the
+roots `.` and `lib` is `lib.mod` and `mod`. `by check` reads it as the name the first of them gives
+it, and resolves its relative imports against that name, while python resolves them against the name
+the program imports it as, so `import mod` runs it in no package, where `from . import other` fails.
+Such an import is reported where python fails a relative import of the module, or takes one for
+another module than `by check` does, and so is one where a module python runs as another name
+through a relative import does.
+
 `by build` and `by run` refuse a project with such a module, whether or not the rule is enabled,
 asking the same question of the project as they lay it out, unless a suppression comment suppresses
 each report of it. An import in `if TYPE_CHECKING:`, which the program never runs, is not asked

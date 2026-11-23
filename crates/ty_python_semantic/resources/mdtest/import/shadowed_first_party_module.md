@@ -1282,6 +1282,277 @@ import app  # no diagnostic
 import src  # no diagnostic
 ```
 
+## A module python runs as another name
+
+A file below roots nested in one another is a module of each of them. `by check` reads it as the
+name the first of them gives it, and resolves its relative imports against that name, while python
+resolves them against the name the program imports it as. Here `by check` reads `lib/mod.py` as
+`lib.mod`, where `from . import other` imports `lib.other`, while `import mod` runs it as the
+top-level module `mod`, which is in no package, so the import fails.
+
+```toml
+[environment]
+root = [".", "lib"]
+```
+
+`lib/other.py`:
+
+```py
+v = 1
+```
+
+`lib/mod.py`:
+
+```py
+from . import other
+```
+
+`main.py`:
+
+```py
+# snapshot: shadowed-first-party-module
+import mod
+```
+
+```snapshot
+error[shadowed-first-party-module]: Module `mod` fails to import once the project is built
+ --> src/main.py:2:1
+  |
+2 | import mod
+  | ^^^^^^^^^^
+info: `by check` resolves `mod` to `/src/lib/mod.py`
+info: once `by build` or `by run` lays the project out, python imports `mod`, and runs `/src/lib/mod.py` as the module `mod`, which `by check` reads as `lib.mod`: there `from . import other` fails, as the module is in no package
+info: python resolves a relative import against the package of the name it imports the module as, and `by check` against the package of the name the first of its search paths holding the module's file gives it
+```
+
+Imported as `lib.mod`, it runs as the module `by check` reads:
+
+`checked.py`:
+
+```py
+import lib.mod  # no diagnostic
+```
+
+A relative import python resolves as `by check` does, to the same module, is no disagreement:
+
+`lib/app/__init__.py`:
+
+```py
+```
+
+`lib/app/sibling.py`:
+
+```py
+v = 1
+```
+
+`lib/app/mod.py`:
+
+```py
+from . import sibling
+```
+
+`app_main.py`:
+
+```py
+import app.mod  # no diagnostic
+```
+
+## A relative import above the top-level package of the name python runs a module as
+
+Run as `pkg.sub`, `lib/pkg/sub.py` is in the top-level package `pkg`, so `from .. import top` goes
+above it. A module python runs as another name through a relative import, as `pkg/__init__.py` runs
+`lib/pkg/sub.py` as `pkg.sub`, is asked about in turn.
+
+```toml
+[environment]
+root = [".", "lib"]
+```
+
+`lib/top.py`:
+
+```py
+v = 1
+```
+
+`lib/pkg/__init__.py`:
+
+```py
+from .sub import x
+```
+
+`lib/pkg/sub.py`:
+
+```py
+from .. import top
+
+x = top.v
+```
+
+`main.py`:
+
+```py
+import pkg.sub  # error: [shadowed-first-party-module]
+```
+
+`through_package.py`:
+
+```py
+import pkg  # error: [shadowed-first-party-module]
+```
+
+## Modules that import each other through relative imports
+
+While `import pkg.a` runs `lib/pkg/a.py`, `from . import a` in `lib/pkg/b.py` takes the `pkg.a`
+still running as it is, so `pkg.b` finds nothing wrong there. `import pkg.b` on its own runs
+`lib/pkg/a.py` in full, which fails.
+
+```toml
+[environment]
+root = [".", "lib"]
+```
+
+`lib/top.py`:
+
+```py
+v = 1
+```
+
+`lib/pkg/__init__.py`:
+
+```py
+```
+
+`lib/pkg/a.py`:
+
+```py
+from . import b
+from .. import top
+```
+
+`lib/pkg/b.py`:
+
+```py
+from . import a
+```
+
+`main.py`:
+
+```py
+import pkg.a  # error: [shadowed-first-party-module]
+import pkg.b  # error: [shadowed-first-party-module]
+```
+
+## A relative import python takes for another module
+
+Run as `ns.b`, `lib/ns/b.py` is in the namespace package `ns`, which the project root provides a
+portion of too, ahead of `lib`. So python takes `from . import c` for `ns/c.py`, while `by check`
+reads it as `lib.ns.c`.
+
+```toml
+[environment]
+root = [".", "lib"]
+```
+
+`ns/c.py`:
+
+```py
+v = "top"
+```
+
+`lib/ns/c.py`:
+
+```py
+v = "lib"
+```
+
+`lib/ns/b.py`:
+
+```py
+from . import c
+```
+
+`main.py`:
+
+```py
+# snapshot: shadowed-first-party-module
+import ns.b
+```
+
+```snapshot
+error[shadowed-first-party-module]: Module `ns.b` imports another module once the project is built
+ --> src/main.py:2:1
+  |
+2 | import ns.b
+  | ^^^^^^^^^^^
+info: `by check` resolves `ns.b` to `/src/lib/ns/b.py`
+info: once `by build` or `by run` lays the project out, python imports `ns.b`, and runs `/src/lib/ns/b.py` as the module `ns.b`, which `by check` reads as `lib.ns.b`: there `from . import c` imports `ns.c`, and python imports `ns.c` from `/src/ns/c.py`, while `by check` resolves `lib.ns.c` to `/src/lib/ns/c.py`
+info: python resolves a relative import against the package of the name it imports the module as, and `by check` against the package of the name the first of its search paths holding the module's file gives it
+```
+
+## A relative import of a module the build leaves out
+
+Where python finds nothing of a relative import under either name, as of a directory named `env`,
+which the build never lays out, the disagreement is the module's own, reported at the import in the
+module alone.
+
+```toml
+[environment]
+root = [".", "lib"]
+```
+
+`lib/pkg/env/__init__.py`:
+
+```py
+v = 1
+```
+
+`lib/pkg/__init__.py`:
+
+```py
+from . import env  # error: [shadowed-first-party-module]
+```
+
+`main.py`:
+
+```py
+import pkg  # no diagnostic
+```
+
+## A stub beside a module python runs as another name
+
+`by check` reads the stub in place of `lib/mod.py`, which is the module python runs, so it is the
+relative imports of `lib/mod.py` that python resolves.
+
+```toml
+[environment]
+root = [".", "lib"]
+```
+
+`lib/other.py`:
+
+```py
+v = 1
+```
+
+`lib/mod.pyi`:
+
+```pyi
+other: object
+```
+
+`lib/mod.py`:
+
+```py
+from . import other
+```
+
+`main.py`:
+
+```py
+import mod  # error: [shadowed-first-party-module]
+```
+
 ## A module below no root
 
 A file below no module root is in the project root, which python searches first for a program run
