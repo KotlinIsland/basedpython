@@ -1543,14 +1543,17 @@ once the module has been imported, a class another class extends takes a write a
 does, and a data descriptor written onto it, or onto a class over it, is honoured the same
 way: `Base.x = property(...)` from another module reaches every instance of `Base` and of
 the classes over it. a plain value is not. written over a field after import, it stands
-where python looks in the instance's dict, and an instance holding the field answers with
-the value rather than its own:
+where python looks in the instance's dict, and an instance already holding the field
+answers with the value rather than its own, or, read by compiled code expecting the
+field's type, raises `TypeError` where the value is not one. an instance made afterwards
+keeps the field in its dict beside the layout and answers as python's does:
 
 ```python
 # from another module, once `mod` has been imported
 o = mod.Base()
 mod.Base.x = 5
 o.x  # python: 1; compiled: 5
+mod.Base().x  # both: 1
 ```
 
 ### a class another module derives from
