@@ -13288,9 +13288,9 @@ impl Lowering<'_, '_> {
         let Expr::Name(target) = node.target.as_ref() else {
             return self.for_over_iterable(node);
         };
-        // the counting loop increments its variable *in place*, which a shared cell
-        // cannot be — a generator's locals are fields, so `for i in range(n)` inside
-        // one takes the protocol path instead. slower, and it compiles
+        // a target held in a cell or a field takes the protocol path — a generator's
+        // locals are fields, so `for i in range(n)` inside one is stepped by the iterator
+        // `range` makes. slower, and it compiles
         if !matches!(
             self.place(target.id.as_str()),
             None | Some(Place::Register(_))
@@ -13361,7 +13361,12 @@ impl Lowering<'_, '_> {
             return self.for_over_value(node, Value::Register(iterable), &RType::OBJECT);
         }
 
-        let index = self.binding_register(target.id.as_str(), &RType::INT)?;
+        // what the loop counts in is no name of the program's: the body may rebind the
+        // target, or `del` it, and python's loop goes on from the last item the range
+        // gave. the target is bound to each item as the body is entered, so a range that
+        // gives none leaves it as it was
+        let target = self.binding(target.id.as_str(), &RType::INT);
+        let index = self.builder.temp(RType::INT);
         // the stop bound is read once into its own register, so a call or a
         // mutated local cannot change the trip count mid-loop
         let limit = self.builder.temp(RType::INT);
@@ -13458,6 +13463,7 @@ impl Lowering<'_, '_> {
         self.builder.terminate(Terminator::Goto(body));
 
         self.builder.switch_to(body);
+        self.write_place(&target, Value::Register(index), &RType::INT)?;
         self.for_pattern(node)?;
         // `continue` jumps to the step, not the header, or the index never moves
         self.loops.push((step_block, after, self.cleanups.len()));
@@ -14687,13 +14693,13 @@ impl Lowering<'_, '_> {
         self.coerce(value, &ty, &RType::INT)
     }
 
-    /// as [`Self::binding`], where the lowering needs a *register* — a loop counter
-    /// it increments in place, say. a shared cell cannot be one
+    /// as [`Self::binding`], for the target of a comprehension clause counting over
+    /// `range`. a target that is a shared cell is not lowered there
     fn binding_register(&mut self, name: &str, ty: &RType) -> Lowered<RegisterId> {
         match self.binding(name, ty) {
             Place::Register(id) => Ok(id),
             _ => Err(Decline::new(format!(
-                "`{name}` is a shared closure cell, which cannot be a loop counter yet"
+                "`{name}` is a shared closure cell, which a counted comprehension cannot bind yet"
             ))),
         }
     }
@@ -18512,7 +18518,10 @@ impl Lowering<'_, '_> {
             start,
             stop,
         } = range;
-        let counter = self.binding_register(name.id.as_str(), &RType::INT)?;
+        let target = self.binding_register(name.id.as_str(), &RType::INT)?;
+        // a later clause may bind the same name, so the counter is no name of the
+        // program's — see [`Self::for_statement`]
+        let counter = self.builder.temp(RType::INT);
         let bound = self
             .builder
             .local(format!("$stop{}", self.contexts), RType::INT);
@@ -18620,6 +18629,7 @@ impl Lowering<'_, '_> {
         self.builder.terminate(Terminator::Goto(body));
 
         self.builder.switch_to(body);
+        self.store(target, Value::Register(counter), &RType::INT)?;
         for condition in &generator.ifs {
             let cond = self.condition(condition)?;
             let kept = self.builder.new_block();
@@ -18641,15 +18651,13 @@ impl Lowering<'_, '_> {
         });
 
         self.builder.switch_to(count);
-        let stepped = self.builder.temp(RType::INT);
         self.builder.push(Op::IntBinary {
-            dest: stepped,
+            dest: counter,
             op: BinOp::Add,
             lhs: Value::Register(counter),
             rhs: Value::Int(1),
             mutation: Mutation::Fresh,
         });
-        self.builder.assign(counter, Value::Register(stepped));
         self.builder.terminate(Terminator::Goto(header));
 
         self.builder.switch_to(exit);

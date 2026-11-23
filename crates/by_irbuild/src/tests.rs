@@ -6638,6 +6638,16 @@ def both(a: int, *rest: int, **named: object) -> int:
     );
 }
 
+/// the register a counting loop steps in place by `step`
+fn loop_counter(ir: &str, step: i64) -> &str {
+    ir.lines()
+        .find_map(|line| {
+            let (dest, value) = line.trim().split_once(" = ")?;
+            (value == format!("{dest} + {step}")).then_some(dest)
+        })
+        .unwrap_or_else(|| panic!("no counter is stepped by {step}: {ir}"))
+}
+
 #[test]
 fn a_for_over_range_lowers_to_a_counting_loop() {
     let ir = ir("\
@@ -6647,9 +6657,30 @@ def total(n: int) -> int:
         acc = acc + i
     return acc
 ");
-    assert!(ir.contains("i = 0"), "{ir}");
-    assert!(ir.contains("i < "), "the comparison counts up: {ir}");
-    assert!(ir.contains("i = i + 1"), "{ir}");
+    let counter = loop_counter(&ir, 1);
+    assert!(ir.contains(&format!("{counter} = 0")), "{ir}");
+    assert!(
+        ir.contains(&format!("{counter} < ")),
+        "the comparison counts up: {ir}"
+    );
+    assert!(ir.contains(&format!("i = {counter}")), "{ir}");
+}
+
+#[test]
+fn a_loop_over_range_counts_in_no_name_of_the_program() {
+    // the body may write the target and the program may read it after the last step, and
+    // neither has anything to do with which item comes next
+    let ir = ir("\
+def rebound(n: int) -> int:
+    seen = 0
+    for i in range(n):
+        i = i + 1
+        seen = seen + i
+    return i
+");
+    let counter = loop_counter(&ir, 1);
+    assert_ne!(counter, "i", "{ir}");
+    assert!(ir.contains(&format!("i = {counter}")), "{ir}");
 }
 
 #[test]
@@ -6661,11 +6692,11 @@ def countdown(n: int) -> int:
         last = i
     return last
 ");
+    let counter = loop_counter(&ir, -1);
     assert!(
-        ir.contains("i > "),
+        ir.contains(&format!("{counter} > ")),
         "a negative step compares the other way: {ir}"
     );
-    assert!(ir.contains("i = i + -1"), "{ir}");
 }
 
 #[test]
@@ -6708,7 +6739,7 @@ def first_even(n: int) -> int:
 ");
     assert!(ir.contains("branch"), "{ir}");
     // `continue` must reach the step block, or the index never advances
-    assert!(ir.contains("i = i + 1"), "{ir}");
+    loop_counter(&ir, 1);
 }
 
 #[test]

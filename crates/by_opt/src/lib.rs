@@ -16,6 +16,7 @@ pub(crate) mod fold;
 mod guard_loops;
 pub(crate) mod infallible;
 mod liveness;
+mod loop_counters;
 mod proved_narrowings;
 mod push_lengths;
 pub(crate) mod refcount;
@@ -40,6 +41,11 @@ struct Pass {
 
 /// the passes, in order
 const PASSES: &[Pass] = &[
+    // first, so every other pass over a loop sees one register wherever one will do
+    Pass {
+        name: "loop-counters",
+        run: loop_counters::run,
+    },
     Pass {
         name: "copy-propagation",
         run: copy_propagation::run,

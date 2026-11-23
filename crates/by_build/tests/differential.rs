@@ -3963,6 +3963,232 @@ def bound_is_read_once(n: int) -> int:
     );
 }
 
+/// a loop over `range` goes on from the last item the range gave, whatever the body does to
+/// the target, and leaves the target holding the last thing bound to it
+const REBOUND_LOOP_TARGETS: &str = "\
+class Manager:
+    def __enter__(self) -> int:
+        return 44
+    def __exit__(self, *rest: object) -> None:
+        return None
+
+def assigned(n: int) -> object:
+    out: list[object] = []
+    for i in range(n):
+        out.append(i)
+        i = 7
+        out.append(i)
+    return out
+
+def advanced(n: int) -> object:
+    out: list[object] = []
+    for i in range(n):
+        out.append(i)
+        i += 1
+    return out
+
+def counted_down(n: int) -> object:
+    out: list[object] = []
+    for i in range(n, 0, -2):
+        out.append(i)
+        i -= 5
+    return out
+
+def walrus(n: int) -> object:
+    out: list[object] = []
+    for i in range(1, n):
+        out.append(i)
+        if (i := 9) > 3:
+            out.append(i)
+    return out
+
+def unpacked(n: int) -> object:
+    out: list[object] = []
+    for i in range(n):
+        i, j = 8, i
+        out.append((i, j))
+    return out
+
+def nested(n: int) -> object:
+    out: list[object] = []
+    for i in range(n):
+        for i in range(2):
+            out.append(i)
+        out.append(i)
+    return out
+
+def managed(n: int) -> object:
+    out: list[object] = []
+    for i in range(n):
+        with Manager() as i:
+            out.append(i)
+    return out
+
+def caught(n: int) -> object:
+    out: list[object] = []
+    for i in range(n):
+        out.append(i)
+        try:
+            raise ValueError(i)
+        except ValueError as i:
+            out.append(str(i))
+    return out
+
+def deleted(n: int) -> object:
+    out: list[object] = []
+    for i in range(n):
+        out.append(i)
+        del i
+        try:
+            out.append(i)
+        except UnboundLocalError as error:
+            out.append(str(error))
+    return out
+
+def matched(n: int) -> object:
+    out: list[object] = []
+    for i in range(n):
+        match [n, 2]:
+            case [i, _]:
+                out.append(i)
+    return out
+
+def in_a_comprehension(n: int) -> object:
+    out: list[object] = []
+    for i in range(n):
+        out.append(i)
+        [(i := k) for k in range(2)]
+        out.append(i)
+    return out
+
+def of_another_type(n: int) -> object:
+    out: list[object] = []
+    for i in range(n):
+        out.append(i)
+        i = 'x'
+        out.append(i)
+    return out
+
+def past_the_word(n: int) -> object:
+    out: list[object] = []
+    big = 2 ** 62 - 2
+    for i in range(big, big + n):
+        out.append(i)
+        i = 0
+    return out
+
+def two_clauses(n: int) -> object:
+    return [i for i in range(n) for i in range(i + 2)]
+
+def summed(n: int) -> int:
+    total = 0
+    for i in range(n):
+        total += i
+        i = 100
+        total += i
+    return total
+
+def after(n: int) -> object:
+    for i in range(n):
+        pass
+    return i
+
+def after_a_step(n: int) -> object:
+    for i in range(1, n, 3):
+        pass
+    return i
+
+def after_none(n: int) -> object:
+    i = 9
+    for i in range(n):
+        pass
+    return i
+
+def after_a_break(n: int) -> object:
+    for i in range(n):
+        if i == 2:
+            break
+    else:
+        return (i, 'else')
+    return i
+
+def after_a_rebind(n: int) -> object:
+    for i in range(n):
+        i = -1
+    return i
+
+def over_itself(i: int) -> object:
+    out: list[object] = []
+    for i in range(i):
+        out.append(i)
+    for i in range(1, i):
+        out.append(i)
+    return out
+
+def after_raising(n: int) -> object:
+    try:
+        for i in range(n):
+            i = 10 // (i - 1)
+    except ZeroDivisionError:
+        return i
+    return (i, 'through')
+
+def twice(n: int) -> object:
+    out: list[object] = []
+    for o in range(2):
+        for i in range(n):
+            i += o
+        out.append(i)
+        n = 0
+    return out
+";
+
+const REBOUND_LOOP_CALLS: &[&str] = &[
+    "[(f.__name__, f(n)) for f in (m.assigned, m.advanced, m.counted_down, m.walrus, m.unpacked, m.nested) for n in (0, 1, 4)]",
+    "[(f.__name__, f(n)) for f in (m.managed, m.caught, m.deleted, m.matched) for n in (0, 1, 4)]",
+    "[(f.__name__, f(n)) for f in (m.in_a_comprehension, m.of_another_type, m.past_the_word, m.two_clauses, m.summed) for n in (0, 1, 4)]",
+    "[(f.__name__, f(n)) for f in (m.after, m.after_a_step, m.after_a_break, m.after_a_rebind, m.after_raising, m.twice) for n in (2, 4)]",
+    "_outcome(m.after, 0)",
+    "_outcome(m.after_a_step, 1)",
+    "_outcome(m.after_none, 0)",
+    "_outcome(m.after_none, 3)",
+    "_outcome(m.after_a_break, 0)",
+    "_outcome(m.after_a_rebind, 0)",
+    "_outcome(m.after_raising, 0)",
+    "_outcome(m.twice, 0)",
+    "[m.over_itself(n) for n in (0, 1, 2, 5)]",
+];
+
+#[test]
+fn a_loop_over_range_is_stepped_whatever_its_body_does_to_the_target() {
+    agree("loopstep", REBOUND_LOOP_TARGETS, REBOUND_LOOP_CALLS);
+}
+
+#[test]
+fn a_python_loop_over_range_is_stepped_whatever_its_body_does_to_the_target() {
+    agree_python("loopsteppy", REBOUND_LOOP_TARGETS, REBOUND_LOOP_CALLS);
+}
+
+#[test]
+fn a_loop_over_range_is_stepped_whatever_a_nested_function_does_to_the_target() {
+    agree_python(
+        "loopstepcell",
+        "\
+def captured(n: int) -> object:
+    out: list[object] = []
+    def rebind() -> None:
+        nonlocal i
+        i = 33
+    for i in range(n):
+        out.append(i)
+        rebind()
+        out.append(i)
+    return out
+",
+        &["[m.captured(n) for n in (0, 1, 4)]"],
+    );
+}
+
 #[test]
 fn a_range_the_counting_loop_cannot_take_falls_back_rather_than_declining() {
     // plain python, so an unannotated parameter really is gradual — which is what
