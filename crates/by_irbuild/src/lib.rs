@@ -8316,7 +8316,7 @@ fn lower_function_with_receiver(
 
     // the environment is allocated *before the body*, not at the first `def`: a
     // shared cell can be read or written before the `def` that closes over it
-    let mut per_closure: Option<Vec<String>> = None;
+    let mut per_closure: Option<PerClosure> = None;
     if let Some((environment, register)) = environment.as_ref().zip(env_register) {
         let mut values = Vec::with_capacity(environment.fields.len());
         for field in &environment.fields {
@@ -8343,14 +8343,33 @@ fn lower_function_with_receiver(
         }
         // an environment with no cells *of its own* is re-allocated at each closure
         // instead, so a loop's values are the ones the closure was written with
-        if (shared.is_empty() || split) && !per_iteration.is_empty() {
-            per_closure = Some(
-                environment
+        if (cells_here.is_empty() || split) && !per_iteration.is_empty() {
+            per_closure = Some(PerClosure {
+                fields: environment
                     .fields
                     .iter()
                     .map(|field| field.name.clone())
                     .collect(),
-            );
+                seeds: nested
+                    .iter()
+                    .map(|entry| {
+                        // a reader of the names its annotations mention is made over the
+                        // environment of the `def` they are written on
+                        let reader = entry
+                            .annotations
+                            .as_ref()
+                            .and_then(|annotations| annotations.reader.as_deref())
+                            .and_then(|reader| {
+                                nested.iter().find(|entry| entry.def.name == *reader)
+                            });
+                        let seeds = std::iter::once(entry)
+                            .chain(reader)
+                            .flat_map(|entry| entry.captures.iter().cloned())
+                            .collect();
+                        (entry.def.name.to_string(), seeds)
+                    })
+                    .collect(),
+            });
         } else {
             builder.push(Op::NewInstance {
                 dest: register,
@@ -9007,13 +9026,25 @@ struct Closures {
     /// the register holding the environment this one's `$outer` points at, when
     /// that is a *sibling* of this frame rather than the frame's own receiver
     outer: Option<RegisterId>,
-    /// the field names to re-seed at each closure, when the environment is
-    /// allocated *there* rather than once per frame.
+    /// what each closure's environment is seeded with, when one is allocated *there*
+    /// rather than once per frame.
     ///
     /// that is what makes a loop's binding per-iteration: the closure holds the
     /// values as they were where it was written. only an environment with no cells
     /// can work this way — a cell exists to be shared, and a fresh one is not
-    per_closure: Option<Vec<String>>,
+    per_closure: Option<PerClosure>,
+}
+
+/// how the environment of a frame allocating one at each closure is seeded
+#[derive(Clone)]
+struct PerClosure {
+    /// every field of the environment, in the order the class declares them
+    fields: Vec<String>,
+    /// nested function name -> the fields it reads
+    ///
+    /// the other fields are another closure's, and what they hold where this one is made
+    /// may not have been bound yet, so they are left unset
+    seeds: HashMap<String, HashSet<String>>,
 }
 
 /// a function's representations, derived without lowering its body
@@ -15593,7 +15624,6 @@ impl Lowering<'_, '_> {
                 "an asynchronous generator expression is not lowered yet",
             ));
         }
-        self.refresh_environment()?;
         let Some(environment) = &self.environment else {
             return Err(Decline::new(
                 "a generator expression is not lowered where the frame has no environment \
@@ -15617,6 +15647,8 @@ impl Lowering<'_, '_> {
             src: iterable,
             cursor: None,
         });
+        // the iterable may make a closure of its own, over an environment of its own
+        self.refresh_environment(&method)?;
         let dest = self.builder.temp(RType::OBJECT);
         self.builder.push(Op::CallNative {
             dest: Some(dest),
@@ -15629,7 +15661,6 @@ impl Lowering<'_, '_> {
 
     /// a lambda: the closure over this frame's environment, by the generated name
     fn lambda(&mut self, node: &ast::ExprLambda) -> Lowered<(Value, RType)> {
-        self.refresh_environment()?;
         let Some(environment) = &self.environment else {
             return Err(Decline::new("a lambda is not lowered yet"));
         };
@@ -15638,9 +15669,12 @@ impl Lowering<'_, '_> {
         };
         let class = environment.class.clone();
         let register = environment.register;
-        if let Some(parameters) = &node.parameters {
-            self.store_computed_defaults(&method, parameters)?;
-        }
+        let defaults = match &node.parameters {
+            Some(parameters) => self.computed_defaults(parameters)?,
+            None => Vec::new(),
+        };
+        self.refresh_environment(&method)?;
+        self.store_computed_defaults(&method, defaults);
         let dest = self.builder.temp(RType::OBJECT);
         self.builder.push(Op::MakeClosure {
             dest,
@@ -15655,19 +15689,15 @@ impl Lowering<'_, '_> {
     ///
     /// python evaluates a default once, where the `def` runs, and hands that one object
     /// to every call that omits the parameter — which is where the mutable-default
-    /// behaviour comes from. so this runs where the `def` stands, and writes into the
-    /// environment the closure is about to be made over.
+    /// behaviour comes from. so this runs where the `def` stands, and what it answers is
+    /// parked in the environment the closure is then made over.
     ///
     /// which means the environment has to be the one *this* `def` makes. a frame
     /// allocates its environment once, so a `def` reached twice would overwrite the
     /// object the first closure was given and the two would share — python gives each
     /// its own. an environment re-allocated at each closure is the one exception, and
     /// is exactly what a captured loop binding already asks for
-    fn store_computed_defaults(
-        &mut self,
-        method: &str,
-        parameters: &ast::Parameters,
-    ) -> Lowered<()> {
+    fn computed_defaults(&mut self, parameters: &ast::Parameters) -> Lowered<Vec<(String, Value)>> {
         let computed: Vec<&ast::ParameterWithDefault> = named_parameters(parameters)
             .filter(|parameter| {
                 parameter
@@ -15677,7 +15707,7 @@ impl Lowering<'_, '_> {
             })
             .collect();
         if computed.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // basedpython has no mutable-default gotcha: such a default is re-evaluated at
         // each call, in the callee's own scope, so there is nothing to snapshot here.
@@ -15691,43 +15721,59 @@ impl Lowering<'_, '_> {
         let Some(environment) = &self.environment else {
             return Err(Decline::new("a nested function is not lowered yet"));
         };
-        let (class, register) = (environment.class.clone(), environment.register);
         if !self.loops.is_empty() && environment.per_closure.is_none() {
             return Err(Decline::new(
                 "a `def` in a loop whose default is not an immediate would hand every \
                  closure the one object, where python gives each its own",
             ));
         }
+        let mut values = Vec::with_capacity(computed.len());
         for parameter in computed {
             let Some(expr) = &parameter.default else {
                 continue;
             };
             let (value, ty) = self.expression(expr)?;
             let value = self.widen_to_object(value, &ty);
+            // a later default may rebind the local this one was read from
+            let held = self.builder.temp(RType::OBJECT);
+            self.builder.assign(held, value);
+            values.push((parameter.parameter.name.to_string(), Value::Register(held)));
+        }
+        Ok(values)
+    }
+
+    /// park what [`Self::computed_defaults`] evaluated in the environment the closure is
+    /// made over
+    ///
+    /// apart from evaluating them, because a default may make a closure of its own, and an
+    /// environment allocated at each closure is this one's only once that has been done
+    fn store_computed_defaults(&mut self, method: &str, defaults: Vec<(String, Value)>) {
+        let Some(environment) = &self.environment else {
+            return;
+        };
+        let (class, register) = (environment.class.clone(), environment.register);
+        for (parameter, value) in defaults {
             self.builder.push(Op::SetField {
                 receiver: Value::Register(register),
                 class: class.clone(),
-                field: by_ir::function::receiver_default_field(
-                    method,
-                    parameter.parameter.name.as_str(),
-                ),
+                field: by_ir::function::receiver_default_field(method, &parameter),
                 value,
                 moves: false,
                 present: false,
             });
         }
-        Ok(())
     }
 
     /// bind a nested function's name to a closure over this frame's environment
     fn nested_def(&mut self, node: &ast::StmtFunctionDef) -> Lowered<()> {
-        self.refresh_environment()?;
         let Some(environment) = &self.environment else {
             return Err(Decline::new("a nested function is not lowered yet"));
         };
         let class = environment.class.clone();
         let register = environment.register;
-        self.store_computed_defaults(node.name.as_str(), &node.parameters)?;
+        let defaults = self.computed_defaults(&node.parameters)?;
+        self.refresh_environment(node.name.as_str())?;
+        self.store_computed_defaults(node.name.as_str(), defaults);
 
         // a `def` binds its name like any other statement, so it goes wherever the name
         // lives. that is a register in the ordinary case and a *shared cell* whenever
@@ -15775,28 +15821,36 @@ impl Lowering<'_, '_> {
         // licenses calling it at its native entry. a decorator makes that false: the
         // name holds whatever the decorator returned, and the entry point would skip
         // it. so does any later binding of the name, which `settled` is what rules out
+        //
+        // and so does an environment allocated at each closure, once the frame makes
+        // another: the register then holds that one's
         if node.decorator_list.is_empty()
             && let Some(environment) = &mut self.environment
             && environment.settled.contains(node.name.as_str())
+            && environment
+                .per_closure
+                .as_ref()
+                .is_none_or(|made| made.seeds.len() == 1)
         {
             environment.ready.insert(node.name.to_string());
         }
         Ok(())
     }
 
-    /// allocate a fresh environment for the closure being made here
+    /// allocate a fresh environment for the closure `method` being made here
     ///
     /// a frame whose environment holds a loop binding re-allocates it at each
     /// closure, seeded from the values as they stand *there* — which is what gives
     /// each iteration its own binding. an environment with cells is allocated once
     /// per frame instead, because a cell exists to be shared
-    fn refresh_environment(&mut self) -> Lowered<()> {
+    fn refresh_environment(&mut self, method: &str) -> Lowered<()> {
         let Some(environment) = &self.environment else {
             return Ok(());
         };
-        let Some(fields) = environment.per_closure.clone() else {
+        let Some(PerClosure { fields, seeds }) = environment.per_closure.clone() else {
             return Ok(());
         };
+        let seeds = seeds.get(method).cloned().unwrap_or_default();
         let (class, register) = (environment.class.clone(), environment.register);
         let outer = environment.outer.unwrap_or(RegisterId(0));
         let mut values = Vec::with_capacity(fields.len());
@@ -15805,7 +15859,7 @@ impl Lowering<'_, '_> {
                 values.push(Some(Value::Register(outer)));
                 continue;
             }
-            values.push(match self.place(name) {
+            values.push(match self.place(name).filter(|_| seeds.contains(name)) {
                 Some(place) => Some(self.read_place(&place)?.0),
                 None => None,
             });

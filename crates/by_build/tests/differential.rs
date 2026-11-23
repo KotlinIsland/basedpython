@@ -42564,6 +42564,102 @@ def parameters(xs: list[int], step: int) -> list[object]:
     );
 }
 
+#[test]
+fn closures_over_the_bindings_of_different_loops_each_hold_their_own() {
+    agree(
+        "loopbindings",
+        "\
+def two_comprehensions() -> object:
+    return [f() for f in [lambda: i for i in range(3)]], [f() for f in [lambda: i for i in range(4)]]
+
+def two_loops() -> object:
+    made: list[() -> int] = []
+    for i in range(3):
+        made.append(lambda: i)
+    for j in range(3):
+        made.append(lambda: j)
+    return [f() for f in made]
+
+def of_different_types() -> object:
+    out: list[object] = []
+    for s in ['a', 'b']:
+        def word() -> str:
+            return s
+        out.append(word())
+    for t in [1.5, 2.5]:
+        def number() -> float:
+            return t
+        out.append(number())
+    return out
+
+def under_a_shared_cell() -> object:
+    n = 0
+    def middle() -> object:
+        nonlocal n
+        n += 1
+        return [f() for f in [lambda: i + n for i in range(3)]]
+    return middle(), n
+
+def called_after_another_was_made() -> object:
+    out: list[object] = []
+    for i in range(3):
+        def held() -> int:
+            return i
+        i = 7
+        out.append((lambda: i)())
+        out.append(held())
+    for j in range(2):
+        out.append((lambda: j)())
+        out.append(held())
+    return out
+
+def nested_loops() -> object:
+    out: list[object] = []
+    for i in range(3):
+        def outer() -> int:
+            return i
+        for j in range(2):
+            def inner() -> int:
+                return i + j
+            out.append((inner(), outer()))
+    return out
+",
+        &[
+            "m.two_comprehensions()",
+            "m.two_loops()",
+            "m.of_different_types()",
+            "m.under_a_shared_cell()",
+            "m.called_after_another_was_made()",
+            "m.nested_loops()",
+        ],
+    );
+}
+
+#[test]
+fn a_default_keeps_the_value_it_was_given_where_a_later_one_rebinds_the_name() {
+    agree_python(
+        "defaultsheld",
+        "\
+def written(o: object) -> object:
+    x = o
+    def nested(a=x, b=(x := [5])):
+        return a, b
+    return nested(), x
+
+def anonymous(o: object) -> object:
+    x = o
+    f = lambda a=x, b=(x := [5]): (a, b)
+    return f(), x
+
+def closures(o: object) -> object:
+    def nested(a=(lambda: o), b=[f() for f in [lambda: o]]):
+        return a(), b
+    return nested()
+",
+        &["m.written(1)", "m.anonymous(1)", "m.closures(1)"],
+    );
+}
+
 /// what binds a name in a frame is every form python has, and whichever frame it is bound in
 /// is the one every function nested in it reads
 #[test]
