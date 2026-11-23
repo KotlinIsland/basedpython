@@ -9757,6 +9757,9 @@ typedef struct {
  *   access of the field asks the instance's type before it reaches the offset — see
  *   `By_ArmField`
  *
+ * a dunder is the type machinery's own, and one the statement left, such as the
+ * `__module__` every class holds, is left to what the class's construction already decides
+ * about a field of that name, as one written afterwards is left to `By_DunderApart`.
  * anything else under the name of a field the type publishes itself would sit behind the
  * type's own descriptor, where the adoption leaves it, and a plain value over a field a
  * base lays out would answer every read the instance's dict ought to. the twin and the
@@ -9770,7 +9773,7 @@ static inline int By_FieldWrittenOver(PyObject *bodies, PyObject *statements, Py
     PyObject *twin = PyDict_GetItemString(dict, name);
     PyObject *now, *key, *held, *written;
     const By_LaidOutField *field;
-    int modelled;
+    int modelled, dunder;
     if (rebuilt) {
         PyObject *record = By_ClassBody(bound, name);
         if (record == NULL || !PyTuple_Check(record) || PyTuple_GET_SIZE(record) != 2) return 1;
@@ -9790,8 +9793,9 @@ static inline int By_FieldWrittenOver(PyObject *bodies, PyObject *statements, Py
         }
         held = PyDict_GetItem(now, key);
         written = PyDict_GetItem(body, key);
+        dunder = By_IsDunder(key);
         Py_DECREF(key);
-        if (held == NULL) continue;
+        if (held == NULL || (dunder && held == written)) continue;
         switch (field->reached) {
         case BY_FIELD_DEFAULTED:
             modelled = held == written && Py_TYPE(held)->tp_descr_set == NULL;
