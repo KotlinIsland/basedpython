@@ -95,6 +95,7 @@ pub(crate) fn nested_functions(
     per_iteration: &HashSet<String>,
 ) -> Lowered<Vec<Nested>> {
     let mut out = Vec::new();
+    let globals = crate::declared_globals(body);
     // anywhere in the body, not only at the top level: a `def` inside a loop is the
     // case the shared-cell rule exists for
     let mut definitions: Vec<(ast::StmtFunctionDef, Synthesized)> = Vec::new();
@@ -116,10 +117,23 @@ pub(crate) fn nested_functions(
         // and so is a generator expression, which python compiles to exactly that
         for generator in generator_expressions(stmt) {
             let name = format!("{GENERATOR_EXPRESSION}{}", definitions.len());
-            definitions.push((
-                synthesize_generator(generator, &name),
-                Synthesized::GeneratorExpression(generator.range),
-            ));
+            let mut def = synthesize_generator(generator, &name);
+            // a walrus in one binds in the frame the expression stands in, where the name
+            // may be a declared `global`
+            let walrus: Vec<ast::Identifier> = walrus_targets(&def.body)
+                .into_iter()
+                .filter(|name| globals.contains(*name))
+                .map(|name| ast::Identifier::new(name, generator.range))
+                .collect();
+            if !walrus.is_empty() {
+                let declaration = Stmt::Global(ast::StmtGlobal {
+                    node_index: ruff_python_ast::AtomicNodeIndex::NONE,
+                    range: generator.range,
+                    names: walrus,
+                });
+                def.body.insert(0, declaration);
+            }
+            definitions.push((def, Synthesized::GeneratorExpression(generator.range)));
         }
     }
 
@@ -396,8 +410,7 @@ pub(crate) fn bound_only_by_their_def(body: &[Stmt]) -> HashSet<String> {
         }
 
         fn visit_alias(&mut self, alias: &'a ast::Alias) {
-            let bound = alias.asname.as_ref().unwrap_or(&alias.name);
-            self.bind(bound.as_str());
+            self.bind(bound_by_import(alias));
         }
 
         // [`pattern_names`] already descends, so this must not walk on as well or a
@@ -477,12 +490,7 @@ fn generator_expressions(stmt: &Stmt) -> Vec<&ast::ExprGenerator> {
                     }
                 }
                 Expr::Lambda(node) => {
-                    for default in node
-                        .parameters
-                        .iter()
-                        .flat_map(|parameters| parameters.iter())
-                        .filter_map(ast::AnyParameterRef::default)
-                    {
+                    for default in lambda_defaults(node) {
                         self.visit_expr(default);
                     }
                 }
@@ -698,49 +706,141 @@ fn global_names(def: &ast::StmtFunctionDef) -> Vec<&str> {
         .collect()
 }
 
-/// every name a body assigns to
+/// every name `body` binds in the frame it runs in, whatever the form it is bound by
+///
+/// a `del` counts: python makes the name a local of the frame as an assignment does. what a
+/// nested `def`, `class` or lambda binds is bound in a frame of its own, and so is a
+/// comprehension's variable — except under the spelling [`crate::comprehension_scopes`]
+/// gives it, which says the comprehension is lowered into this frame. a walrus in a
+/// comprehension binds here either way
 pub(crate) fn written_names(body: &[Stmt]) -> Vec<&str> {
-    let mut out = Vec::new();
-    for stmt in crate::walk(body) {
-        match stmt {
-            Stmt::Assign(node) => {
-                for target in &node.targets {
-                    if let Expr::Name(name) = target {
-                        out.push(name.id.as_str());
-                    }
-                }
-            }
-            Stmt::AnnAssign(node) => {
-                if let Expr::Name(name) = node.target.as_ref() {
-                    out.push(name.id.as_str());
-                }
-            }
-            Stmt::AugAssign(node) => {
-                if let Expr::Name(name) = node.target.as_ref() {
-                    out.push(name.id.as_str());
-                }
-            }
-            // every name the target binds, an unpacking's included: `for a, b in pairs`
-            // binds `a` and `b` as surely as `for a in xs` binds `a`
-            Stmt::For(node) => visit_expressions(&node.target, &mut |child| {
+    let mut scan = Bindings::default();
+    scan.visit_body(body);
+    scan.bound.extend(scan.deleted);
+    scan.bound
+}
+
+/// as [`written_names`], without the names `body` only ever deletes
+pub(crate) fn bound_names(body: &[Stmt]) -> Vec<&str> {
+    let mut scan = Bindings::default();
+    scan.visit_body(body);
+    scan.bound
+}
+
+#[derive(Default)]
+struct Bindings<'a> {
+    bound: Vec<&'a str>,
+    deleted: Vec<&'a str>,
+}
+
+impl<'a> Bindings<'a> {
+    fn comprehension(&mut self, clauses: &'a [ast::Comprehension]) {
+        for clause in clauses {
+            self.visit_expr(&clause.iter);
+            visit_expressions(&clause.target, &mut |child| {
                 if let Expr::Name(name) = child
                     && name.ctx == ast::ExprContext::Store
+                    && crate::comprehension_scopes::is_respelled(name.id.as_str())
                 {
-                    out.push(name.id.as_str());
+                    self.bound.push(name.id.as_str());
                 }
-            }),
-            Stmt::FunctionDef(node) => out.push(node.name.as_str()),
-            // a `case` pattern binds in the frame the `match` stands in, and it binds
-            // without being an assignment — so none of the arms above reaches it
-            Stmt::Match(node) => {
-                for case in &node.cases {
-                    out.extend(pattern_names(&case.pattern));
-                }
+            });
+            for condition in &clause.ifs {
+                self.visit_expr(condition);
             }
-            _ => {}
         }
     }
-    out
+}
+
+impl<'a> Visitor<'a> for Bindings<'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::FunctionDef(ast::StmtFunctionDef { name, .. })
+            | Stmt::ClassDef(ast::StmtClassDef { name, .. }) => {
+                self.bound.push(name.as_str());
+                for expr in statement_expressions(stmt) {
+                    self.visit_expr(expr);
+                }
+            }
+            Stmt::TypeAlias(node) => self.visit_expr(&node.name),
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Name(node) => match node.ctx {
+                ast::ExprContext::Store => self.bound.push(node.id.as_str()),
+                ast::ExprContext::Del => self.deleted.push(node.id.as_str()),
+                ast::ExprContext::Load | ast::ExprContext::Invalid => {}
+            },
+            Expr::Lambda(node) => {
+                for default in lambda_defaults(node) {
+                    self.visit_expr(default);
+                }
+            }
+            Expr::ListComp(node) => {
+                self.comprehension(&node.generators);
+                self.visit_expr(&node.elt);
+            }
+            Expr::SetComp(node) => {
+                self.comprehension(&node.generators);
+                self.visit_expr(&node.elt);
+            }
+            Expr::Generator(node) => {
+                self.comprehension(&node.generators);
+                self.visit_expr(&node.elt);
+            }
+            Expr::DictComp(node) => {
+                self.comprehension(&node.generators);
+                if let Some(key) = &node.key {
+                    self.visit_expr(key);
+                }
+                self.visit_expr(&node.value);
+            }
+            _ => visitor::walk_expr(self, expr),
+        }
+    }
+
+    fn visit_except_handler(&mut self, handler: &'a ast::ExceptHandler) {
+        let ast::ExceptHandler::ExceptHandler(node) = handler;
+        self.bound
+            .extend(node.name.as_ref().map(ast::Identifier::as_str));
+        visitor::walk_except_handler(self, handler);
+    }
+
+    fn visit_alias(&mut self, alias: &'a ast::Alias) {
+        self.bound.push(bound_by_import(alias));
+    }
+
+    fn visit_pattern(&mut self, pattern: &'a ast::Pattern) {
+        self.bound.extend(pattern_name(pattern));
+        visitor::walk_pattern(self, pattern);
+    }
+}
+
+/// the name an alias of an `import` or a `from … import` binds
+///
+/// `import a.b` binds `a`, and only an alias of an `import` can be dotted
+pub(crate) fn bound_by_import(alias: &ast::Alias) -> &str {
+    match &alias.asname {
+        Some(name) => name.as_str(),
+        None => {
+            let name = alias.name.as_str();
+            name.split_once('.').map_or(name, |(package, _)| package)
+        }
+    }
+}
+
+/// the name a `case` pattern binds itself, apart from the patterns inside it
+fn pattern_name(pattern: &ast::Pattern) -> Option<&str> {
+    match pattern {
+        ast::Pattern::MatchAs(node) => node.name.as_ref(),
+        ast::Pattern::MatchStar(node) => node.name.as_ref(),
+        ast::Pattern::MatchMapping(node) => node.rest.as_ref(),
+        _ => None,
+    }
+    .map(ast::Identifier::as_str)
 }
 
 /// every name a `case` pattern binds
@@ -755,13 +855,7 @@ fn pattern_names(pattern: &ast::Pattern) -> Vec<&str> {
     struct Collect<'a>(Vec<&'a str>);
     impl<'a> Visitor<'a> for Collect<'a> {
         fn visit_pattern(&mut self, pattern: &'a ast::Pattern) {
-            let bound = match pattern {
-                ast::Pattern::MatchAs(node) => node.name.as_ref(),
-                ast::Pattern::MatchStar(node) => node.name.as_ref(),
-                ast::Pattern::MatchMapping(node) => node.rest.as_ref(),
-                _ => None,
-            };
-            self.0.extend(bound.map(ast::Identifier::as_str));
+            self.0.extend(pattern_name(pattern));
             visitor::walk_pattern(self, pattern);
         }
     }
@@ -944,7 +1038,7 @@ fn pattern_expressions(pattern: &ast::Pattern) -> Vec<&Expr> {
 /// resolve `self` as a global and raise `NameError`: the nested function's only
 /// mention of `self` is inside a target, so nothing recorded that it reads the frame
 /// around it at all
-fn target_reads(stmt: &Stmt) -> Vec<&Expr> {
+pub(crate) fn target_reads(stmt: &Stmt) -> Vec<&Expr> {
     let mut out = Vec::new();
     let targets: Vec<&Expr> = match stmt {
         Stmt::Assign(node) => node.targets.iter().collect(),
@@ -1016,6 +1110,40 @@ pub(crate) fn visit_expressions<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)
         _marker: std::marker::PhantomData,
     }
     .visit_expr(expr);
+}
+
+/// as [`visit_expressions`], over what the frame `expr` stands in evaluates itself: of a
+/// lambda, its defaults
+pub(crate) fn visit_frame_expressions<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
+    struct Walk<'a, 'f, F> {
+        f: &'f mut F,
+        _marker: std::marker::PhantomData<&'a ()>,
+    }
+    impl<'a, F: FnMut(&'a Expr)> Visitor<'a> for Walk<'a, '_, F> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            (self.f)(expr);
+            if let Expr::Lambda(node) = expr {
+                for default in lambda_defaults(node) {
+                    self.visit_expr(default);
+                }
+            } else {
+                visitor::walk_expr(self, expr);
+            }
+        }
+    }
+    Walk {
+        f,
+        _marker: std::marker::PhantomData,
+    }
+    .visit_expr(expr);
+}
+
+/// the defaults of a lambda's parameters, which the frame it stands in evaluates
+fn lambda_defaults(node: &ast::ExprLambda) -> impl Iterator<Item = &Expr> {
+    node.parameters
+        .iter()
+        .flat_map(|parameters| parameters.iter())
+        .filter_map(ast::AnyParameterRef::default)
 }
 
 /// every name a `for` or a comprehension in `body` binds

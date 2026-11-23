@@ -42360,6 +42360,168 @@ def parameters(xs: list[int], step: int) -> list[object]:
     );
 }
 
+/// what binds a name in a frame is every form python has, and whichever frame it is bound in
+/// is the one every function nested in it reads
+#[test]
+fn a_name_is_bound_in_the_frame_its_binding_stands_in() {
+    agree_python(
+        "boundnames",
+        "\
+class Manager:
+    def __enter__(self) -> int:
+        return 4
+    def __exit__(self, *rest: object) -> None:
+        return None
+
+def imported() -> object:
+    import json
+    import os.path
+    from math import floor as down, pi
+    def nested() -> object:
+        return json.__name__, os.path.sep, down(pi)
+    return nested()
+
+def imported_below() -> object:
+    def each() -> object:
+        yield os.sep
+        yield os.path.sep
+    import os.path
+    return list(each())
+
+def imported_over(x: int) -> object:
+    import json as x
+    return x.__name__
+
+def imported_over_a_loop_target(n: int) -> object:
+    out: list[object] = []
+    for i in range(n):
+        out.append(i)
+        import json as i
+        out.append(i.__name__)
+    return out
+
+def rebound_by_an_import() -> object:
+    import json as held
+    def nested() -> None:
+        nonlocal held
+        import math as held
+    nested()
+    return held.__name__
+
+def read_above_its_import() -> object:
+    for k in range(2):
+        try:
+            if k == 0:
+                return json.loads
+        except UnboundLocalError as error:
+            return str(error)
+        import json
+
+def unpacked() -> object:
+    x = 1
+    def nested() -> object:
+        x, y = 7, 8
+        return x, y
+    return nested(), x
+
+def managed() -> object:
+    x = 1
+    def nested() -> object:
+        with Manager() as x:
+            return x
+    return nested(), x
+
+def caught() -> object:
+    x: object = 1
+    def nested() -> object:
+        try:
+            raise ValueError('v')
+        except ValueError as x:
+            return str(x)
+    return nested(), x
+
+def imported_inside() -> object:
+    x: object = 1
+    def nested() -> object:
+        import json as x
+        return x.__name__
+    return nested(), x
+
+def walrus() -> object:
+    x = 1
+    def nested() -> object:
+        if (x := 4):
+            return x
+        return 0
+    return nested(), x
+
+def walrus_in_a_target() -> object:
+    x = 1
+    def nested() -> object:
+        y = [0]
+        y[(x := 0)] = 4
+        return x, y
+    return nested(), x
+
+def walrus_in_a_comprehension() -> object:
+    x = 1
+    def nested() -> object:
+        [(x := k) for k in range(3)]
+        return x
+    return nested(), x
+
+def walrus_in_a_lambda() -> object:
+    x = 1
+    f = lambda: [(x := 5), x]
+    return f(), x, (lambda: (x := 5) + x)() + x
+
+def walrus_in_a_lambda_alone() -> object:
+    f = lambda: (Manager := 5)
+    return f(), Manager.__name__
+
+def walrus_of_a_global() -> object:
+    global shown
+    shown = 5
+    any((shown := k) for k in range(2))
+    return shown
+
+def recursive_comprehension() -> object:
+    f = lambda n: [(f(n - 1), x)[1] for x in [n, n + 1]] if n else []
+    return f(3)
+
+def declared_only() -> object:
+    x = 1
+    def nested() -> object:
+        x: int
+        try:
+            return x
+        except UnboundLocalError as error:
+            return str(error)
+    return nested(), x
+",
+        &[
+            "m.imported()",
+            "m.imported_below()",
+            "m.imported_over(1)",
+            "m.imported_over_a_loop_target(3)",
+            "m.rebound_by_an_import()",
+            "m.read_above_its_import()",
+            "m.unpacked()",
+            "m.managed()",
+            "m.caught()",
+            "m.imported_inside()",
+            "m.walrus()",
+            "m.walrus_in_a_target()",
+            "m.walrus_in_a_comprehension()",
+            "m.walrus_in_a_lambda()",
+            "m.walrus_in_a_lambda_alone()",
+            "m.walrus_of_a_global()",
+            "m.recursive_comprehension()",
+            "m.declared_only()",
+        ],
+    );
+}
+
 #[test]
 fn a_loop_binding_beside_a_shared_cell_agrees() {
     // one environment object cannot be both a fresh binding per iteration and a

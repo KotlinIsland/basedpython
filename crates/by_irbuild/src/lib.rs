@@ -10155,8 +10155,12 @@ fn local_representations(
         // desugared into it, under a spelling of its own (see `comprehension_scopes`) —
         // so a closure inside one captures it like any other
         let mut targets: Vec<(String, RType)> = Vec::new();
-        for expr in crate::closures::statement_expressions(stmt) {
-            crate::closures::visit_expressions(expr, &mut |child| {
+        for expr in crate::closures::statement_expressions(stmt)
+            .into_iter()
+            .chain(crate::closures::target_reads(stmt))
+        {
+            // what a lambda's body binds is the lambda's own
+            crate::closures::visit_frame_expressions(expr, &mut |child| {
                 // `x := v` binds wherever it stands, so it is a write like any other —
                 // and one that hides inside an expression rather than standing as a
                 // statement, which is why it is looked for here
@@ -10295,6 +10299,12 @@ fn local_representations(
             Stmt::FunctionDef(node) => {
                 record(node.name.as_str(), RType::OBJECT, &mut found);
             }
+            Stmt::Import(ast::StmtImport { names, .. })
+            | Stmt::ImportFrom(ast::StmtImportFrom { names, .. }) => {
+                for alias in names {
+                    record(closures::bound_by_import(alias), RType::OBJECT, &mut found);
+                }
+            }
             // a `case` pattern binds the subject, or a piece of it. every name it binds
             // has to be recorded, because this is what says a name is a *local* of the
             // frame: a name bound only by a pattern and left out here was read out of
@@ -10317,6 +10327,15 @@ fn local_representations(
                 }
             }
             _ => {}
+        }
+    }
+
+    // a name is a local of the frame whatever binds it. the forms above say what it holds,
+    // and one bound in none of them — by a bare `x: int`, say — holds an object. a `del`
+    // alone makes a local that never holds anything
+    for name in crate::closures::bound_names(body) {
+        if !found.contains_key(name) {
+            record(name, RType::OBJECT, &mut found);
         }
     }
 
@@ -11079,10 +11098,7 @@ impl Lowering<'_, '_> {
             // statement does — the interpreter's own import machinery does the work
             Stmt::Import(node) => {
                 for alias in &node.names {
-                    let bound = alias.asname.as_ref().map_or_else(
-                        || alias.name.split('.').next().unwrap_or(""),
-                        |name| name.as_str(),
-                    );
+                    let bound = closures::bound_by_import(alias);
                     let module = self.builder.temp(RType::OBJECT);
                     self.builder.push(Op::CallPython {
                         dest: module,

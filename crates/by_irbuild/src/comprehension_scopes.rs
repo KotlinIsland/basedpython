@@ -67,6 +67,11 @@ pub(crate) fn scoped(function: &ast::StmtFunctionDef) -> Lowered<ast::StmtFuncti
     }
 }
 
+/// whether `name` is a spelling this gave a comprehension's variable
+pub(crate) fn is_respelled(name: &str) -> bool {
+    name.contains(MARKER)
+}
+
 /// what one scope does to a name it binds
 #[derive(Clone)]
 enum Binding {
