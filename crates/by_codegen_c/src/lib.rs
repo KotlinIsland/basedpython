@@ -10135,6 +10135,16 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
             }
             out
         }
+        // the cell is emptied before what it held is let go of, so a `__del__` that reads
+        // it finds it unset
+        Op::UnsetCell {
+            receiver,
+            class,
+            field,
+        } => {
+            let fields = receiver_fields(module, class, field, receiver);
+            format!("    Py_CLEAR({fields}->{});\n", mangle_member(field))
+        }
         Op::GetAttr {
             dest,
             receiver,

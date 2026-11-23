@@ -1678,6 +1678,19 @@ impl Verifier<'_> {
                     self.expect_dest(block, *dest, &RType::BIT, "a field test");
                 }
             }
+            Op::UnsetCell {
+                receiver, class, ..
+            } => {
+                self.expect(
+                    block,
+                    receiver,
+                    &RType::Instance {
+                        class: class.clone(),
+                        exact: false,
+                    },
+                    "a cell unset",
+                );
+            }
             Op::SetField {
                 receiver,
                 class,

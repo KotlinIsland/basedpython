@@ -212,7 +212,8 @@ fn op_can_fail(module: &ModuleIr, function: &by_ir::function::Function, op: &Op)
         | Op::PushHandled { .. }
         | Op::PopHandled { .. }
         | Op::Release { .. }
-        | Op::SetField { .. } => false,
+        | Op::SetField { .. }
+        | Op::UnsetCell { .. } => false,
         // a header write into a buffer this frame holds
         Op::ArrayStoreLength { .. } => false,
 

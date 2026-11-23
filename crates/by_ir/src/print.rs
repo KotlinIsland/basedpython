@@ -790,6 +790,11 @@ fn print_op(function: &Function, op: &Op) -> String {
             if *moves { "move " } else { "" },
             value(v)
         ),
+        Op::UnsetCell {
+            receiver,
+            class,
+            field,
+        } => format!("unset cell {}.<{class}.{field}>", value(receiver)),
         Op::GetAttr {
             dest,
             receiver,

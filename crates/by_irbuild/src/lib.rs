@@ -1415,6 +1415,8 @@ fn lower_generator(
         .collect();
     // the constructor seeds every one of them, so they are as assigned as a parameter
     let mut assigned = generators::definitely_assigned(function, *unit.written);
+    // a handler leaves the name it binds unbound where it ends, whatever bound it before
+    assigned.retain(|name| !handler_names(&function.body).contains(name.as_str()));
     assigned.extend(captured.iter().cloned());
     let mut signed = signature(
         db,
@@ -9326,6 +9328,8 @@ enum Cleanup {
     },
     /// a generator's parked loop iterator, let go of on the way out of the loop
     Iterator(Place),
+    /// the name an `except ... as` binds, unbound on the way out of its handler
+    Unbind(Place),
 }
 
 /// an assignment target with its location parts already evaluated
@@ -11086,6 +11090,22 @@ fn computed_default_names(def: &ast::StmtFunctionDef) -> Vec<String> {
                 .is_some_and(|expr| literal_value(expr).is_none())
         })
         .map(|parameter| parameter.parameter.name.to_string())
+        .collect()
+}
+
+/// the names the `except ... as` clauses of a frame's body bind
+fn handler_names(body: &[Stmt]) -> HashSet<&str> {
+    walk(body)
+        .into_iter()
+        .filter_map(|statement| match statement {
+            Stmt::Try(node) => Some(&node.handlers),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|handler| {
+            let ast::ExceptHandler::ExceptHandler(handler) = handler;
+            handler.name.as_ref().map(ast::Identifier::as_str)
+        })
         .collect()
 }
 
@@ -12978,6 +12998,7 @@ impl Lowering<'_, '_> {
                 value: Value::Register(previous),
             }),
             Cleanup::Iterator(parked) => self.clear_parked(&parked),
+            Cleanup::Unbind(place) => self.unbind_handled(&place)?,
             Cleanup::Context {
                 manager,
                 is_async,
@@ -13530,10 +13551,17 @@ impl Lowering<'_, '_> {
             }
 
             self.builder.switch_to(matched);
-            if let Some(bound) = &handler.name {
-                let target = self.binding(bound.as_str(), &RType::OBJECT);
-                self.write_place(&target, Value::Register(exception), &RType::OBJECT)?;
-            }
+            // python unbinds the name on every way out of the handler, as though the body
+            // were wrapped in `try: … finally: e = None; del e`, which is what breaks the
+            // cycle through the exception's traceback and the frame holding it
+            let unbound = match &handler.name {
+                Some(bound) => {
+                    let target = self.binding(bound.as_str(), &RType::OBJECT);
+                    self.write_place(&target, Value::Register(exception), &RType::OBJECT)?;
+                    Some(target)
+                }
+                None => None,
+            };
 
             // the body gets its own block for the same reason the `try` body does,
             // and its own error target so leaving by raising still unwinds
@@ -13553,9 +13581,15 @@ impl Lowering<'_, '_> {
                 previous: handled,
                 exception,
             });
+            if let Some(place) = &unbound {
+                self.cleanups.push(Cleanup::Unbind(place.clone()));
+            }
             self.handling.push(exception);
             let body = self.block(&handler.body);
             self.handling.pop();
+            if unbound.is_some() {
+                self.cleanups.pop();
+            }
             self.cleanups.pop();
             if !node.finalbody.is_empty() {
                 self.cleanups.pop();
@@ -13571,6 +13605,9 @@ impl Lowering<'_, '_> {
             // both exits put the handled exception back and run `finally`; they
             // differ only in what happens after
             self.builder.switch_to(normal);
+            if let Some(place) = &unbound {
+                self.unbind_handled(place)?;
+            }
             self.builder.push(Op::PopHandled {
                 value: Value::Register(handled),
             });
@@ -13583,6 +13620,9 @@ impl Lowering<'_, '_> {
             self.builder.switch_to(raised);
             let pending = self.builder.temp(RType::OBJECT);
             self.builder.push(Op::FetchException { dest: pending });
+            if let Some(place) = &unbound {
+                self.unbind_handled(place)?;
+            }
             self.builder.push(Op::PopHandled {
                 value: Value::Register(handled),
             });
@@ -13623,6 +13663,59 @@ impl Lowering<'_, '_> {
         self.builder.switch_to(after);
         if !after_reached {
             self.builder.terminate(Terminator::Unreachable);
+        }
+        Ok(())
+    }
+
+    /// unbind the name an `except ... as` bound, as python does where the handler ends:
+    /// `e = None; del e`, which never fails, so a body that unbound the name itself leaves
+    /// nothing to refuse
+    fn unbind_handled(&mut self, place: &Place) -> Lowered<()> {
+        match place {
+            Place::Register(id) => {
+                self.store(*id, Value::None, &RType::NONE)?;
+                self.builder.push(Op::DeleteLocal { dest: *id });
+            }
+            Place::Global { name } => {
+                self.write_place(place, Value::None, &RType::NONE)?;
+                let status = self.builder.temp(RType::BIT);
+                self.builder.push(Op::DeleteGlobal {
+                    dest: status,
+                    name: name.clone(),
+                });
+            }
+            Place::Cell {
+                receiver,
+                class,
+                name,
+                ty,
+                ..
+            } if *ty == RType::OBJECT => self.builder.push(Op::UnsetCell {
+                receiver: Value::Register(*receiver),
+                class: class.clone(),
+                field: name.clone(),
+            }),
+            Place::Chained { path, name, ty }
+                if *ty == RType::OBJECT
+                    && path
+                        .last()
+                        .is_some_and(|outer| self.field_is_cell(outer, name)) =>
+            {
+                let (path, name) = (path.clone(), name.clone());
+                let class = path.last().cloned().unwrap_or_default();
+                let receiver = self.enclosing_environment(&path);
+                self.builder.push(Op::UnsetCell {
+                    receiver: Value::Register(receiver),
+                    class,
+                    field: name,
+                });
+            }
+            _ => {
+                return Err(Decline::new(
+                    "the name an `except ... as` binds is held where it cannot be left \
+                     unbound when the handler ends",
+                ));
+            }
         }
         Ok(())
     }

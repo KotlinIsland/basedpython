@@ -52624,6 +52624,95 @@ def header():
 }
 
 #[test]
+fn a_name_an_except_clause_binds_is_unbound_where_its_handler_ends() {
+    agree_python(
+        "handlerunbinds",
+        "\
+def read(f):
+    try:
+        return f()
+    except NameError as error:
+        return type(error).__name__
+
+def fell_through():
+    try:
+        raise ValueError('v')
+    except ValueError as e:
+        pass
+    try:
+        return e
+    except UnboundLocalError:
+        return 'unbound'
+
+def bound_before():
+    e = 5
+    try:
+        raise ValueError('v')
+    except ValueError as e:
+        e = 3
+    try:
+        return e
+    except UnboundLocalError:
+        return 'unbound'
+
+def in_a_loop():
+    out = []
+    for i in range(3):
+        try:
+            raise ValueError('v')
+        except ValueError as i:
+            out.append(str(i))
+            if len(out) > 1:
+                continue
+        try:
+            out.append(i)
+        except UnboundLocalError:
+            out.append('unbound')
+    return out
+
+def through_a_closure():
+    try:
+        raise ValueError('v')
+    except ValueError as e:
+        def g():
+            return str(e)
+        before = g()
+    return before, read(g)
+
+def raised_out():
+    try:
+        try:
+            raise ValueError('v')
+        except ValueError as e:
+            raise KeyError('k')
+    except KeyError:
+        try:
+            return e
+        except UnboundLocalError:
+            return 'unbound'
+
+def generator():
+    try:
+        raise ValueError('v')
+    except ValueError as e:
+        yield str(e)
+    try:
+        yield e
+    except UnboundLocalError:
+        yield 'unbound'
+",
+        &[
+            "m.fell_through()",
+            "m.bound_before()",
+            "m.in_a_loop()",
+            "m.through_a_closure()",
+            "m.raised_out()",
+            "list(m.generator())",
+        ],
+    );
+}
+
+#[test]
 fn a_loop_shares_its_bindings_where_the_project_asks_for_pythons() {
     let source = "\
 def functions() -> list[int]:

@@ -1211,6 +1211,14 @@ pub enum Op {
         /// earlier write or test of the same field of the same object proves it
         present: bool,
     },
+    /// leave a cell of an emitted class unset, letting go of what it held, so the next
+    /// read of it raises as a read of a name with no value does. the cell an
+    /// `except ... as e` binds is unbound this way where its handler ends
+    UnsetCell {
+        receiver: Value,
+        class: String,
+        field: String,
+    },
     /// `receiver.name`
     GetAttr {
         dest: RegisterId,
@@ -1543,7 +1551,8 @@ impl Op {
             | Self::RequireField { class, .. }
             | Self::FieldIsSet { class, .. }
             | Self::HoldsLayout { class, .. }
-            | Self::SetField { class, .. } => vec![class.as_str()],
+            | Self::SetField { class, .. }
+            | Self::UnsetCell { class, .. } => vec![class.as_str()],
             // a method reached directly rather than through the type, which only a
             // class the emitter laid out has
             Self::CallNative { owner, .. } => owner.as_deref().into_iter().collect(),
@@ -1825,7 +1834,8 @@ impl Op {
             | Self::RequireField { .. }
             | Self::CheckSound { .. }
             | Self::Line { .. }
-            | Self::SetField { .. } => None,
+            | Self::SetField { .. }
+            | Self::UnsetCell { .. } => None,
         }
     }
 
@@ -1958,7 +1968,8 @@ impl Op {
             | Self::RequireField { .. }
             | Self::CheckSound { .. }
             | Self::Line { .. }
-            | Self::SetField { .. } => None,
+            | Self::SetField { .. }
+            | Self::UnsetCell { .. } => None,
         }
     }
 
@@ -2078,7 +2089,8 @@ impl Op {
             | Self::ReadAttribute { receiver, .. }
             | Self::GetField { receiver, .. }
             | Self::RequireField { receiver, .. }
-            | Self::FieldIsSet { receiver, .. } => vec![receiver],
+            | Self::FieldIsSet { receiver, .. }
+            | Self::UnsetCell { receiver, .. } => vec![receiver],
             Self::ImportFrom { module, .. } => vec![module],
             Self::SetField {
                 receiver, value, ..
@@ -2331,7 +2343,8 @@ impl Op {
             | Self::ReadAttribute { receiver, .. }
             | Self::GetField { receiver, .. }
             | Self::RequireField { receiver, .. }
-            | Self::FieldIsSet { receiver, .. } => vec![receiver],
+            | Self::FieldIsSet { receiver, .. }
+            | Self::UnsetCell { receiver, .. } => vec![receiver],
             Self::ImportFrom { module, .. } => vec![module],
             Self::SetField {
                 receiver, value, ..

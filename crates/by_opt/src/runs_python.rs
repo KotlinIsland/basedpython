@@ -1014,7 +1014,7 @@ fn op_itself_runs_python(function: &Function, op: &Op, held: &Held) -> bool {
 
         // a store lets go of the value it replaces, and a published `__dict__` holds
         // whatever python last wrote into it
-        Op::SetField { .. } => true,
+        Op::SetField { .. } | Op::UnsetCell { .. } => true,
 
         // allocations the collector tracks, which can start a collection
         Op::NewInstance { .. }

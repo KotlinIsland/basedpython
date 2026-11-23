@@ -385,7 +385,8 @@ fn retarget(op: &mut Op, new_dest: RegisterId) {
         | Op::RequireField { .. }
         | Op::CheckSound { .. }
         | Op::Line { .. }
-        | Op::SetField { .. } => {}
+        | Op::SetField { .. }
+        | Op::UnsetCell { .. } => {}
     }
 }
 
