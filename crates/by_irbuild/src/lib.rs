@@ -7941,6 +7941,17 @@ fn lower_function_with_receiver(
         return Ok((constructor, classes));
     }
 
+    let written_signature = signature(
+        db,
+        env,
+        model,
+        *unit.written,
+        function,
+        layouts,
+        receiver,
+        arrays,
+    )?;
+    let required_after_a_default = written_signature.required_after_a_default();
     let Signature {
         params,
         defaults,
@@ -7951,21 +7962,12 @@ fn lower_function_with_receiver(
         ret,
         deferring,
         computed_defaults,
-    } = signature(
-        db,
-        env,
-        model,
-        *unit.written,
-        function,
-        layouts,
-        receiver,
-        arrays,
-    )?;
+    } = written_signature;
 
     // a boundary that hands the call on takes the twin off the interpreted class, and
     // for a class method that is already *bound* — to the interpreted class, not to the
     // one in slot zero. handing it the class as well would give the body two of them
-    if binding == Binding::Class && !computed_defaults.is_empty() {
+    if binding == Binding::Class && (!computed_defaults.is_empty() || required_after_a_default) {
         return Err(Decline::new(
             "a `classmethod` whose default is not an immediate would reach a twin already bound to the interpreted class",
         ));
@@ -8220,6 +8222,14 @@ fn lower_function_with_receiver(
     builder.variadic(vararg, kwarg);
     builder.binding_kinds(posonly, kwonly);
     builder.deferring(deferring);
+    // the interpreted definition is who raises for one of these left out, and a nested function
+    // has none
+    if matches!(receiver, Some(Receiver::Implicit(_))) && required_after_a_default {
+        return Err(Decline::new(
+            "a required parameter after a defaulted one is the interpreted definition's to \
+             refuse a call without, and a nested function has none",
+        ));
+    }
     // a nested function has no interpreted twin to hold its computed defaults, so the
     // environment it carries holds them and the boundary fills them itself
     if matches!(receiver, Some(Receiver::Implicit(_))) && !computed_defaults.is_empty() {
@@ -9074,6 +9084,25 @@ struct Signature {
     ///
     /// see [`by_ir::function::Function::computed_defaults`]
     computed_defaults: Vec<usize>,
+}
+
+impl Signature {
+    /// whether a parameter python would have be given a default is required here: basedpython
+    /// lets one follow a defaulted one, and the interpreted definition declares it a default
+    /// that stands for no argument at all
+    fn required_after_a_default(&self) -> bool {
+        let packed = usize::from(self.vararg) + usize::from(self.kwarg);
+        let positional = self
+            .params
+            .len()
+            .saturating_sub(packed)
+            .saturating_sub(self.kwonly);
+        !by_ir::function::required_after_a_default(positional, |index| {
+            self.defaults.get(index).is_some_and(Option::is_some)
+                || self.computed_defaults.contains(&index)
+        })
+        .is_empty()
+    }
 }
 
 /// the compiled body an operator reaches directly, and the representations it speaks

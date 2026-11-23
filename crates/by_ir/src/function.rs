@@ -31,6 +31,28 @@ pub enum DefaultsHeldBy {
     Receiver,
 }
 
+/// the positional parameters, by index, that have no default though one before them has:
+/// basedpython lets a required parameter follow a defaulted one, python does not, and the
+/// interpreted definition declares it a default that stands for no argument at all
+///
+/// one place, because the lowering that refuses what such a parameter cannot be lowered for
+/// and the boundary that hands a call omitting one to the interpreted definition are in
+/// different crates
+pub fn required_after_a_default(
+    positional: usize,
+    defaulted: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let mut after_default = false;
+    (0..positional)
+        .filter(|&index| {
+            let has_one = defaulted(index);
+            let required = after_default && !has_one;
+            after_default |= has_one;
+            required
+        })
+        .collect()
+}
+
 /// the environment field a nested function's computed default for `parameter` is kept in
 ///
 /// one place, because the frame that writes the field and the boundary that reads it are
@@ -551,17 +573,13 @@ impl Function {
         let packed = usize::from(self.vararg) + usize::from(self.kwarg);
         let named = self.param_count.saturating_sub(packed);
         let positional = named.saturating_sub(self.kwonly);
-        let defaulted = |index: usize| self.defaults.get(index).is_some_and(Option::is_some);
-        let mut after_default = false;
-        let mut indices = Vec::new();
-        for index in 0..named {
-            let computed = self.computed_defaults.contains(&index);
-            if computed || (index < positional && after_default && !defaulted(index)) {
-                indices.push(index);
-            }
-            after_default |= index < positional && (computed || defaulted(index));
-        }
-        indices
+        let required = required_after_a_default(positional, |index| {
+            self.computed_defaults.contains(&index)
+                || self.defaults.get(index).is_some_and(Option::is_some)
+        });
+        (0..named)
+            .filter(|index| self.computed_defaults.contains(index) || required.contains(index))
+            .collect()
     }
 
     /// whether the parameter at `index` is keyword-only

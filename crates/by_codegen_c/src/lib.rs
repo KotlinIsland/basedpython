@@ -1734,7 +1734,8 @@ struct Bound<'a> {
     ///
     /// a keyword-only parameter may be required *after* one with a default, so this is
     /// a mask rather than a count. a computed default leaves the parameter optional: it
-    /// is the value that is unavailable, not the arity
+    /// is the value that is unavailable, not the arity. so does a default only the
+    /// interpreted definition holds, which is asked about a call that leaves it out
     required: Vec<bool>,
     posonly: usize,
     kwonly: usize,
@@ -1748,10 +1749,12 @@ impl<'a> Bound<'a> {
         let packed = usize::from(function.vararg) + usize::from(function.kwarg);
         let named = function.param_count.saturating_sub(packed);
         let params = function.params().get(skip..named).unwrap_or_default();
+        let handed_on = function.twin_defaults();
         let required = (skip..skip + params.len())
             .map(|position| {
                 !(function.defaults.get(position).is_some_and(Option::is_some)
-                    || function.computed_defaults.contains(&position))
+                    || function.computed_defaults.contains(&position)
+                    || handed_on.contains(&position))
             })
             .collect();
         Self {

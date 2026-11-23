@@ -52378,6 +52378,37 @@ class Sub(Cell):
 }
 
 #[test]
+fn a_call_leaving_out_a_required_parameter_after_a_defaulted_one_is_refused_as_python_refuses_it() {
+    let Some(project) = AgreeingProject::new(
+        "requiredafter",
+        &[(
+            "m",
+            "\
+def f(a: int = 1, b: int) -> object:
+    return (a, b)
+
+class K:
+    def m(self, a: int = 2, b: int) -> object:
+        return (a, b)
+",
+        )],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import m
+print(tried(m.f), tried(m.f, 1), m.f(1, 2), m.f(b=3), tried(m.f, 1, 2, 3))
+print(tried(m.K().m), m.K().m(b=4), tried(m.K().m, 5))
+",
+        "\
+TypeError: f() missing required argument: 'b' TypeError: f() missing required argument: 'b' (1, 2) (1, 3) TypeError: f() takes from 0 to 2 positional arguments but 3 were given
+TypeError: m() missing required argument: 'b' (2, 4) TypeError: m() missing required argument: 'b'",
+    );
+}
+
+#[test]
 fn a_loop_shares_its_bindings_where_the_project_asks_for_pythons() {
     let source = "\
 def functions() -> list[int]:
