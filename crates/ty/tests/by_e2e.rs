@@ -6788,7 +6788,11 @@ fn run_in_place_pytest_gives_each_test_an_id_of_its_own_in_teamcity_messages() {
         .iter()
         .filter(|message| message.kind == "testSuiteStarted")
         .filter_map(|message| message.get("name"))
-        .filter(|name| name.ends_with(".py"))
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension == "py")
+        })
         .collect();
     for file in &files {
         assert_eq!(
