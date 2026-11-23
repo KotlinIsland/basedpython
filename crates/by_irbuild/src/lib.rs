@@ -1370,7 +1370,7 @@ fn lower_generator(
     // representation and the read is an infallible `GetField`
     // a declared `global` is not one of them: it lives in the module namespace, which
     // already outlives every suspension
-    let declared_global = declared_globals(&function.body);
+    let declared_global = frame_globals(function, captures);
     let mut representations = local_representations(
         db,
         env,
@@ -1526,8 +1526,13 @@ fn lower_generator(
     } else {
         HashSet::new()
     };
-    let nested =
-        closures::nested_functions(&function.body, &bound, &never_written, &per_iteration)?;
+    let nested = closures::nested_functions(
+        &function.body,
+        &bound,
+        &never_written,
+        &per_iteration,
+        &declared_global,
+    )?;
     if unit.unique_loop_bindings {
         unit.rewrites.same_bindings(&nested, &per_iteration)?;
     }
@@ -1604,7 +1609,7 @@ fn lower_generator(
             ..unit
         },
         function,
-        &frame_name(function, captures),
+        captures,
         &class,
         &fields,
         &assigned,
@@ -1853,7 +1858,7 @@ type ResumeLowering = (
 fn lower_resume(
     unit: Unit<'_>,
     function: &ast::StmtFunctionDef,
-    python_name: &str,
+    captures: Option<&closures::Nested>,
     class: &str,
     fields: &[by_ir::function::FieldDecl],
     assigned: &HashSet<String>,
@@ -1870,7 +1875,7 @@ fn lower_resume(
     } = unit;
 
     let mut builder = FunctionBuilder::new(generators::RESUME_METHOD.to_string(), RType::OBJECT);
-    builder.frame_name(python_name);
+    builder.frame_name(frame_name(function, captures));
     builder.at(span(function.range));
     let receiver = builder.param(
         "$gen".to_string(),
@@ -1905,7 +1910,7 @@ fn lower_resume(
         model,
         builder,
         locals: HashMap::new(),
-        globals: declared_globals(&function.body),
+        globals: frame_globals(function, captures),
         native_callees,
         decorated: unit.decorated,
         suite: unit.facts.suite,
@@ -8224,7 +8229,7 @@ fn lower_function_with_receiver(
     // both halves of it are the module namespace, reached through `Place::Global`.
     // keeping it out of the locals here is what makes that true — a register declared
     // for it would be what a nested function captured, and the two would disagree
-    let declared_global = declared_globals(&function.body);
+    let declared_global = frame_globals(function, captures);
     // a decorator is applied at module init to the installed native function, so the
     // body still compiles. `decorator_path` says which expressions mean the same thing
     // evaluated there as they did where the `def` stood.
@@ -8416,8 +8421,13 @@ fn lower_function_with_receiver(
     } else {
         HashSet::new()
     };
-    let nested =
-        closures::nested_functions(&function.body, &bound, &never_written, &per_iteration)?;
+    let nested = closures::nested_functions(
+        &function.body,
+        &bound,
+        &never_written,
+        &per_iteration,
+        &declared_global,
+    )?;
     if unit.unique_loop_bindings {
         unit.rewrites.same_bindings(&nested, &per_iteration)?;
     }
@@ -11001,6 +11011,21 @@ fn declared_global_anywhere(body: &[Stmt]) -> HashSet<String> {
             _ => {}
         }
     }
+    out
+}
+
+/// the names global in `function`'s frame: the ones it declares, and the ones it is handed
+/// as a nested function — see [`closures::Nested::globals`]
+fn frame_globals(
+    function: &ast::StmtFunctionDef,
+    captures: Option<&closures::Nested>,
+) -> HashSet<String> {
+    let mut out = declared_globals(&function.body);
+    out.extend(
+        captures
+            .into_iter()
+            .flat_map(|nested| nested.globals.iter().cloned()),
+    );
     out
 }
 

@@ -52741,6 +52741,63 @@ def suspended():
 }
 
 #[test]
+fn a_name_a_middle_function_declares_global_is_global_in_what_nests_in_it() {
+    // `outer`'s own `x` is a cell its closures share, which a frame further in that reaches
+    // `outer`'s environment for another name finds by walking past the declaration
+    agree_python(
+        "globalchain",
+        "\
+x = 'module'
+
+def outer():
+    x = 'first'
+    tag = '!'
+    def peek():
+        return x
+    x = 'outer'
+    def mid():
+        global x
+        return (lambda: x + tag)(), [x + tag for _ in [0]], (lambda: (lambda: x + tag)())()
+    def deep():
+        global x
+        def inner():
+            def innermost():
+                return x + tag
+            return innermost()
+        return inner()
+    return mid(), deep(), peek()
+",
+        &["m.outer()"],
+    );
+}
+
+#[test]
+fn a_function_handed_a_global_keeps_its_docstring() {
+    // the declaration a nested function inherits is no statement of its body
+    agree_python(
+        "globaldoc",
+        "\
+LIMIT = 3
+
+def configure():
+    global LIMIT
+    LIMIT = 4
+    def helper():
+        'scaled limit'
+        return LIMIT * 2
+    def deeper():
+        'outer'
+        def inner():
+            'inner'
+            return LIMIT
+        return inner(), inner.__doc__
+    return helper(), helper.__doc__, deeper(), deeper.__doc__
+",
+        &["m.configure()", "m.LIMIT"],
+    );
+}
+
+#[test]
 fn a_loop_shares_its_bindings_where_the_project_asks_for_pythons() {
     let source = "\
 def functions() -> list[int]:

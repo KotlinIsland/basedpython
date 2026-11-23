@@ -61,6 +61,10 @@ pub(crate) struct Nested {
     pub(crate) captures: Vec<String>,
     /// the captures that either frame *writes*, so both must see one cell
     pub(crate) shared: Vec<String>,
+    /// the names that are global in this function though it declares none of them: one a
+    /// frame further out declares `global` and this function reads without binding, and a
+    /// walrus in a generator expression binding a name its frame declares `global`
+    pub(crate) globals: Vec<String>,
     /// the enclosing names a written `def`'s annotations read, and the sibling that lists
     /// their values — see [`ANNOTATION_READER`]
     pub(crate) annotations: Option<AnnotationNames>,
@@ -87,15 +91,16 @@ const ANNOTATION_READER: &str = "$annotations";
 ///
 /// `bound` is what the enclosing function binds — its parameters and locals. a
 /// name the nested function reads that is not its own and *is* bound out here is a
-/// capture
+/// capture. `globals` is every name global in the enclosing function, whether it
+/// declares it or is handed it — see [`Nested::globals`]
 pub(crate) fn nested_functions(
     body: &[Stmt],
     bound: &HashSet<String>,
     never_written: &HashSet<String>,
     per_iteration: &HashSet<String>,
+    globals: &HashSet<String>,
 ) -> Lowered<Vec<Nested>> {
     let mut out = Vec::new();
-    let globals = crate::declared_globals(body);
     // anywhere in the body, not only at the top level: a `def` inside a loop is the
     // case the shared-cell rule exists for
     let mut definitions: Vec<(ast::StmtFunctionDef, Synthesized)> = Vec::new();
@@ -117,22 +122,7 @@ pub(crate) fn nested_functions(
         // and so is a generator expression, which python compiles to exactly that
         for generator in generator_expressions(stmt) {
             let name = format!("{GENERATOR_EXPRESSION}{}", definitions.len());
-            let mut def = synthesize_generator(generator, &name);
-            // a walrus in one binds in the frame the expression stands in, where the name
-            // may be a declared `global`
-            let walrus: Vec<ast::Identifier> = walrus_targets(&def.body)
-                .into_iter()
-                .filter(|name| globals.contains(*name))
-                .map(|name| ast::Identifier::new(name, generator.range))
-                .collect();
-            if !walrus.is_empty() {
-                let declaration = Stmt::Global(ast::StmtGlobal {
-                    node_index: ruff_python_ast::AtomicNodeIndex::NONE,
-                    range: generator.range,
-                    names: walrus,
-                });
-                def.body.insert(0, declaration);
-            }
+            let def = synthesize_generator(generator, &name);
             definitions.push((def, Synthesized::GeneratorExpression(generator.range)));
         }
     }
@@ -177,7 +167,28 @@ pub(crate) fn nested_functions(
 
     for (def, synthesized) in definitions {
         let def = &def;
-        let own = own_names(def);
+        // a name global in this frame is global in every function nested in it that does
+        // not bind it itself, however deep: python resolves a free name to the nearest
+        // enclosing scope that binds it or declares it `global`, so the declaration stands
+        // in the way of a frame further out that binds it. a walrus in a generator
+        // expression binds in this frame, where the name may be global too
+        let walrus = match synthesized {
+            Synthesized::GeneratorExpression(_) => walrus_targets(&def.body),
+            _ => Vec::new(),
+        };
+        let mut own = own_names(def);
+        let nonlocal = nonlocal_names(def);
+        let mut inherited: Vec<String> = Vec::new();
+        for name in read_names(&def.body)
+            .into_iter()
+            .chain(walrus.iter().copied())
+        {
+            let binds = (own.contains(name) && !walrus.contains(&name)) || nonlocal.contains(&name);
+            if globals.contains(name) && !binds && !inherited.iter().any(|known| known == name) {
+                inherited.push(name.to_string());
+            }
+        }
+        own.extend(inherited.iter().map(String::as_str));
         let mut captures: Vec<String> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         for name in read_names(&def.body) {
@@ -201,10 +212,6 @@ pub(crate) fn nested_functions(
         // and a nested `nonlocal` write makes it shared even if it is never read. so does
         // a walrus inside a generator expression, which python binds in the frame the
         // expression stands in rather than in the generator's own
-        let walrus = match synthesized {
-            Synthesized::GeneratorExpression(_) => walrus_targets(&def.body),
-            _ => Vec::new(),
-        };
         for name in nonlocal_names(def).into_iter().chain(walrus) {
             if bound.contains(name) {
                 if !captures.iter().any(|capture| capture == name) {
@@ -227,6 +234,7 @@ pub(crate) fn nested_functions(
             },
             captures,
             shared,
+            globals: inherited,
             annotations: match synthesized {
                 Synthesized::Written => annotations.remove(def.name.as_str()),
                 _ => None,
