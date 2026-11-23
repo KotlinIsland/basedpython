@@ -934,20 +934,40 @@ pub fn build_module<'a>(
             })
         })
         .collect();
+    // and a class whose emitted type the class another module derives from it could not
+    // stand on, for the reasons a class written here over it declines for
     for class in &declared {
-        if let Some(derived) = elsewhere.get(class.name.as_str())
-            && derived.during_import
-        {
+        let Some(subclasses) = elsewhere.get(class.name.as_str()) else {
+            continue;
+        };
+        let during = subclasses
+            .iter()
+            .find(|subclass| subclass.during_import)
+            .map(|subclass| {
+                format!(
+                    "`{}` derives from it in a module this one's imports reach, which can be \
+                     built on the interpreted definition the name holds while this module is \
+                     still being imported",
+                    subclass.name
+                )
+            });
+        let unfit = || {
+            let fields = layouts.get(class.name.as_str())?;
+            subclasses.iter().find_map(|subclass| {
+                let refused = match subclass.statement() {
+                    Some(statement) => stands_under(fields, statement).err()?.reason,
+                    None => "its `class` statement cannot be read back".to_string(),
+                };
+                Some(format!(
+                    "`{}` derives from it in another module, and {refused}",
+                    subclass.name
+                ))
+            })
+        };
+        if let Some(reason) = during.or_else(unfit) {
             built_on_interpreted
                 .entry(class.name.to_string())
-                .or_insert_with(|| {
-                    format!(
-                        "`{}` derives from it in a module this one's imports reach, which can be \
-                         built on the interpreted definition the name holds while this module is \
-                         still being imported",
-                        derived.subclass
-                    )
-                });
+                .or_insert(reason);
         }
     }
     prune_unbuildable(
@@ -6012,11 +6032,9 @@ fn base_class(
             let mut paths = Vec::with_capacity(bases.len());
             for (base, name) in bases.iter().zip(named) {
                 if let Some(name) = name
-                    && layouts.get(name).is_some_and(|fields| !fields.is_empty())
+                    && let Some(fields) = layouts.get(name)
                 {
-                    return Err(Decline::new(
-                        "a base this module lays out cannot stand beside one it does not",
-                    ));
+                    laid_out_beside_another(fields)?;
                 }
                 let path = match name {
                     Some(name) => (*name).to_string(),
@@ -6044,6 +6062,67 @@ fn base_class(
             Ok(Some(ClassBase::External(paths)))
         }
     }
+}
+
+/// refuse a base this module lays out with `fields`, standing among several bases
+///
+/// the layout would have to be inherited from the outside and laid out here at the same
+/// time. asked of a class this module writes and of one another module derives from it,
+/// which is built on this module's emitted type either way
+fn laid_out_beside_another(fields: &[by_ir::function::FieldDecl]) -> Lowered<()> {
+    if fields.is_empty() {
+        return Ok(());
+    }
+    Err(Decline::new(
+        "a base this module lays out cannot stand beside one it does not",
+    ))
+}
+
+/// refuse a class this module lays out with `fields` where `subclass`, a class another
+/// module writes over it, is one its emitted type cannot stand under
+///
+/// that class is built on the emitted type wherever it is built, so the questions are the
+/// ones a class written over it in this module is asked about the base it stands on: that
+/// it stands beside no other base, and that its body binds nothing under a field's name. a
+/// value, a method, a `property` or a slot of that name stands in the subclass ahead of
+/// the descriptor the field publishes, and this class's compiled code reaches the field
+/// with no lookup at all:
+///
+/// ```python
+/// class Prop(Base):          # in another module, over `Base`, which assigns `self.x`
+///     @property
+///     def x(self) -> int:    # python runs the setter from `Base.__init__`
+///         return 10
+/// ```
+fn stands_under(
+    fields: &[by_ir::function::FieldDecl],
+    subclass: &ast::StmtClassDef,
+) -> Lowered<()> {
+    if subclass.bases().len() > 1 || subclass.bases().iter().any(Expr::is_starred_expr) {
+        laid_out_beside_another(fields)?;
+    }
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let mut names = Vec::new();
+    nested_bindings(&subclass.body, &mut names).map_err(|_| {
+        Decline::new("its body binds what cannot be read off it, and one may be a field's name")
+    })?;
+    names.extend(walrus_bindings(&subclass.body));
+    if let Some(value) = declared_slots(subclass) {
+        names.extend(slot_names(value)?);
+    }
+    for name in names {
+        if fields
+            .iter()
+            .any(|field| field.name == mangled(Some(&subclass.name), name))
+        {
+            return Err(Decline::new(format!(
+                "its body binds `{name}`, which stands ahead of the field of that name this class lays out"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// the name a base written as a plain name stands for in this module's own namespace
@@ -7214,7 +7293,40 @@ fn spec_built_where_needed(
             "a class with fields of its own needs `type` for every base's metaclass, and {found}"
         )));
     }
+    if let Some(written) = bases_written_in_source(db, env, model, class) {
+        return Err(Decline::new(format!(
+            "a class whose fields sit past a base's instance needs a base python frees itself, and {written} is a `class` statement's type"
+        )));
+    }
     Ok(fields)
+}
+
+/// the first of a class's bases, where every one of them is a class a `class` statement in
+/// python source makes
+///
+/// such a class is a heap type whichever definition stands under its name at import: the
+/// interpreted one, or the type the module writing it emits, which is a heap type wherever
+/// a class derives from it. so the base python lays the class out over is one, and it frees
+/// an instance through `Py_TYPE(self)`, which finds the appending class's deallocator and
+/// calls it back. `By_SpecClass` refuses it at import for that reason, and asking here says
+/// so in the build's report. a base read from a stub may be a type python allocates and
+/// frees, and is left to that refusal
+fn bases_written_in_source(
+    db: &dyn ty_python_semantic::Db,
+    env: &ProgramEnvironment<'_>,
+    model: &SemanticModel<'_>,
+    class: &ast::StmtClassDef,
+) -> Option<String> {
+    let bases = class.bases();
+    for base in bases {
+        let ty = base.inferred_type(model)?;
+        let written = ty_python_semantic::type_hierarchy_prepare(db, env, ty)?;
+        if written.file.file(db).is_stub(db) {
+            return None;
+        }
+    }
+    let first = bases.first()?;
+    Some(dotted_path(first).map_or_else(|| "the base".to_string(), |path| format!("`{path}`")))
 }
 
 /// the fields, unless a class keyword stands between them and the only construction that

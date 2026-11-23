@@ -1824,8 +1824,9 @@ struct AgreeingProject {
 
 impl AgreeingProject {
     /// build `modules`, each a name and its source, with exactly the definitions `left` names
-    /// left to the interpreted build. `None` where there is no toolchain to build with, or it is for a python older than
-    /// `type` statements
+    /// left to the interpreted build. `pkg/__init__` names the package `pkg` and `pkg/a` its
+    /// submodule `pkg.a`. `None` where there is no toolchain to build with, or it is for a
+    /// python older than `type` statements
     fn new(tag: &str, modules: &[(&str, &str)], left: &[&str]) -> Option<Self> {
         let (python, toolchain) = environment()?;
         if !supports(&toolchain, (3, 12)) {
@@ -1881,7 +1882,10 @@ impl AgreeingProject {
                 &model.program_environment(),
                 &model,
                 parsed.suite(),
-                ModuleName::new(*name),
+                match name.strip_suffix("/__init__") {
+                    Some(package) => ModuleName::package(package.replace('/', ".")),
+                    None => ModuleName::new(name.replace('/', ".")),
+                },
                 options.lowering(),
             );
             match build_lowered(lowered, source, &toolchain, &built.compiled, &options) {
@@ -1905,8 +1909,11 @@ impl AgreeingProject {
             // a module holding its helpers says of the classes of a stub what the whole program
             // reads of them
             let python = with_told_rows(&python, program.told().values()).unwrap_or(python);
-            std::fs::write(built.interpreted.join(format!("{name}.py")), python)
-                .expect("the interpreted module is written");
+            let path = built.interpreted.join(format!("{name}.py"));
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("the package directory is created");
+            }
+            std::fs::write(path, python).expect("the interpreted module is written");
         }
         let names: Vec<&str> = declined.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
@@ -53064,6 +53071,51 @@ print(type(a.Root.r).__name__ == ('method_descriptor' if native else 'function')
 }
 
 #[test]
+fn a_class_another_module_keeps_slots_past_is_built_on_its_emitted_type() {
+    // `n.Slotted` keeps `y` past an instance of `m.Base`, which is a heap type whichever
+    // definition stands under the name, and python frees one through the instance's own type.
+    // so `n.Slotted` is left to its interpreted definition, built on the emitted `m.Base`
+    let Some(project) = AgreeingProject::new(
+        "derivedslots",
+        &[
+            (
+                "m",
+                "\
+class Base:
+    def __init__(self, x: int) -> None:
+        self.x = x
+
+    def get(self) -> int:
+        return self.x
+",
+            ),
+            (
+                "n",
+                "\
+import m
+
+class Slotted(m.Base):
+    __slots__ = (\"y\",)
+",
+            ),
+        ],
+        &["Slotted"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import m, n
+s = n.Slotted(1)
+s.y = 2
+print(s.get(), s.y, hasattr(s, '__dict__'), isinstance(s, m.Base))
+print(type(m.Base.get).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "1 2 True True\nTrue",
+    );
+}
+
+#[test]
 fn a_slotted_class_whose_type_refuses_at_import_stands_down_alone() {
     // `argparse.Namespace` is read from a stub, so only the import finds it a heap type and
     // leaves `Held` to its interpreted definition. nothing compiled reads `Held`, so the rest
@@ -53083,6 +53135,214 @@ def kept() -> int:
             "(lambda h: (setattr(h, 'y', 2), h.y, isinstance(h, __import__('argparse').Namespace))[1:])(m.Held())",
             "m.kept()",
         ],
+    );
+}
+
+#[test]
+fn a_class_another_module_derives_from_beside_another_base_is_left_interpreted() {
+    // a layout of `a`'s own cannot stand beside another base, the same as in a class `a`
+    // writes: `n.C` would raise `multiple bases have instance lay-out conflict`. `a.Mix` lays
+    // nothing out, so it can
+    let Some(project) = AgreeingProject::new(
+        "derivedbeside",
+        &[
+            (
+                "a",
+                "\
+class A:
+    def __init__(self) -> None:
+        self.x = 1
+
+class B:
+    def __init__(self) -> None:
+        self.y = 2
+
+class Mix:
+    def hello(self) -> str:
+        return \"hi\"
+",
+            ),
+            (
+                "n",
+                "\
+import a
+
+class C(a.A, a.B):
+    def __init__(self) -> None:
+        a.A.__init__(self)
+        a.B.__init__(self)
+
+class E(a.A, Exception):
+    pass
+
+class M(a.Mix, a.B):
+    pass
+",
+            ),
+        ],
+        &["A", "B"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import a, n
+c = n.C()
+print(c.x, c.y, [k.__name__ for k in n.C.__mro__], n.E().x, isinstance(n.E(), Exception), n.M().hello(), n.M().y)
+print(type(a.Mix.hello).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "1 2 ['C', 'A', 'B', 'object'] 1 True hi 2\nTrue",
+    );
+}
+
+#[test]
+fn a_class_another_module_binds_a_field_s_name_in_is_left_interpreted() {
+    // `n.Prop`'s `x` stands ahead of the field `a.Base` lays out, and python runs its setter
+    // from `Base.__init__`. `n.Keep` overrides a method, which a field is not
+    let Some(project) = AgreeingProject::new(
+        "derivedproperty",
+        &[
+            (
+                "a",
+                "\
+class Base:
+    def __init__(self, x: int) -> None:
+        self.x = x
+
+class Over:
+    def __init__(self, w: int) -> None:
+        self.w = w
+
+    def twice(self) -> int:
+        return self.w * 2
+",
+            ),
+            (
+                "n",
+                "\
+import a
+
+class Prop(a.Base):
+    @property
+    def x(self) -> int:
+        return 10
+
+    @x.setter
+    def x(self, v: int) -> None:
+        self._x = v
+
+class Keep(a.Over):
+    def twice(self) -> int:
+        return self.w * 3
+",
+            ),
+        ],
+        &["Base", "Prop"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import a, n, copy, pickle
+p = n.Prop(1)
+print(p.x, vars(p), vars(copy.copy(p)), vars(pickle.loads(pickle.dumps(p))), n.Keep(2).twice())
+print(type(a.Over.twice).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "10 {'_x': 1} {'_x': 1} {'_x': 1} 6\nTrue",
+    );
+}
+
+#[test]
+fn a_star_import_of_a_package_reaches_what_its_all_names() {
+    // `from pkg import *` imports `pkg.b`, which `pkg/__init__`'s `__all__` names, while
+    // `pkg.a` is still being imported. `qkg` has no `__all__`, so its star import imports
+    // nothing, and `rkg` computes its `__all__`, so every submodule is counted
+    let Some(project) = AgreeingProject::new(
+        "derivedstar",
+        &[
+            ("pkg/__init__", "__all__ = [\"b\"]\n"),
+            (
+                "pkg/a",
+                "\
+class Base:
+    def r(self) -> int:
+        return 1
+
+from pkg import *
+",
+            ),
+            (
+                "pkg/b",
+                "\
+from pkg.a import Base
+
+class Sub(Base):
+    def r(self) -> int:
+        return 2
+",
+            ),
+            ("qkg/__init__", "\n"),
+            (
+                "qkg/a",
+                "\
+class Kept:
+    def r(self) -> int:
+        return 1
+
+from qkg import *
+",
+            ),
+            (
+                "qkg/b",
+                "\
+from qkg.a import Kept
+
+class Sub(Kept):
+    def r(self) -> int:
+        return 2
+",
+            ),
+            (
+                "rkg/__init__",
+                "\
+def _names() -> list[str]:
+    return [\"b\"]
+
+__all__ = _names()
+",
+            ),
+            (
+                "rkg/a",
+                "\
+class Guessed:
+    def r(self) -> int:
+        return 1
+
+from rkg import *
+",
+            ),
+            (
+                "rkg/b",
+                "\
+from rkg.a import Guessed
+
+class Sub(Guessed):
+    def r(self) -> int:
+        return 2
+",
+            ),
+        ],
+        &["Base", "Guessed"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import pkg.a, pkg.b, qkg.a, qkg.b, rkg.a, rkg.b
+print(isinstance(pkg.b.Sub(), pkg.a.Base), isinstance(qkg.b.Sub(), qkg.a.Kept), isinstance(rkg.b.Sub(), rkg.a.Guessed), pkg.b.Sub().r())
+print(type(qkg.a.Kept.r).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "True True True 2\nTrue",
     );
 }
 

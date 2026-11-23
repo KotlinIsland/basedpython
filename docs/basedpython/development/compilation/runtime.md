@@ -1468,6 +1468,71 @@ from the class the decorator handed back. `setattr(Point, "__repr__", f)` after 
 `data class Point`, or a write over one of its fields, leaves the module interpreted, and
 what the decorator wrote itself does not
 
+### a class another module derives from
+
+a class another module of the project derives from is emitted as a mutable type, which
+python can derive from, and the other module's class is built on it once this module has
+been imported. the build reads every module's `import` and `class` statements to find
+those, and leaves such a class to its interpreted definition where what derives from it
+could not stand on the emitted type: where it names another base beside it, or binds the
+name of one of its fields, and where the other module can run while this one is still
+being imported, since a class built then stands on the interpreted definition the emitted
+type goes on to replace. `from pkg import *` counts as importing each submodule
+`pkg`'s `__all__` names
+
+a module imported by anything but a statement — `importlib.import_module`, `__import__`,
+`exec` — is not read. where such an import runs while this module is still being imported
+and builds a class over one of this module's, that class stands on the interpreted
+definition, and nothing reports it:
+
+```python
+# pkg/a.py
+import importlib
+
+
+class Base: ...
+
+
+importlib.import_module("pkg.b")
+
+
+# pkg/b.py
+from pkg.a import Base
+
+
+class Sub(Base): ...
+
+
+# from another module
+isinstance(pkg.b.Sub(), pkg.a.Base)  # python: True; compiled: False
+```
+
+and a class made by a call rather than a statement — `type(name, bases, ns)`,
+`types.new_class` — is not read either. it derives from whatever type the name holds: one
+nothing derives from is immutable and refuses to be a base, and a mutable one takes it, but
+a `property` in its namespace named for a field is passed over by the base's compiled
+`__init__`, which writes the field itself, so the instance's `vars()`, and what `copy` and
+`pickle` take from it, hold both:
+
+```python
+class Root:
+    def __init__(self, x: int) -> None:
+        self.x = x
+
+
+class Kid(Root): ...
+
+
+class Lone:
+    pass
+
+
+# from another module
+type("L", (mod.Lone,), {})  # python: a class; compiled: TypeError: type 'Lone' is not an acceptable base type
+P = type("P", (mod.Root,), {"x": property(getter, setter)})
+vars(P(1))  # python: what the setter stored; compiled: that, and `x` beside it
+```
+
 ### an instance's `__class__` reassigned
 
 python moves an instance to another class with `o.__class__ = Other` wherever the two lay

@@ -7,11 +7,25 @@
 //! emitted one then replaces, so `isinstance` answers `False` where python answers `True`.
 //! the other module runs while this one is still being imported only where this one's
 //! imports reach it, and an import python never runs reaches nothing
+//!
+//! the class it builds is laid out over the emitted type, so it has to be one that type can
+//! stand under: it is asked what a class written in this module over the same base is asked
+//! about it
+//!
+//! what this reads is `import` and `class` statements, so two shapes go unseen. a module
+//! imported by anything else — `importlib.import_module`, `__import__`, `exec` — reaches
+//! nothing, and where such an import runs while this module is still being imported the
+//! class it builds stands on the interpreted definition: `isinstance` against the emitted
+//! type answers `False` where python answers `True`, with nothing reported. and a class made
+//! by a call — `type("S", (Root,), ns)`, `types.new_class` — is asked nothing: it derives
+//! from whichever type the name holds, which refuses to be a base where nothing else derives
+//! from it, and a name its namespace binds over a field stands ahead of a field this
+//! module's compiled code reaches with no lookup
 
 use std::collections::{HashMap, HashSet};
 
 use ruff_db::files::File;
-use ruff_db::parsed::parsed_module;
+use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
@@ -19,23 +33,39 @@ use ty_module_resolver::{ImportingFile, ModuleName, ResolverEnvironment, SearchP
 use ty_python_core::{ProgramFile, semantic_index};
 use ty_python_semantic::{Db, SemanticModel};
 
-/// a class another module of the project derives from
-pub(crate) struct DerivedElsewhere {
-    /// the dotted name of one class deriving from it
-    pub(crate) subclass: String,
-    /// whether the module of a class deriving from it can run while this module is still
-    /// being imported
+/// a class of another module of the project that derives from one of this module's,
+/// directly or through other classes
+pub(crate) struct Subclass {
+    /// its dotted name
+    pub(crate) name: String,
+    /// whether its module can run while this module is still being imported
     pub(crate) during_import: bool,
+    /// the module that writes it, held so its statement can be read back
+    parsed: ParsedModuleRef,
+    /// the range of its `class` statement there
+    range: TextRange,
+}
+
+impl Subclass {
+    /// the `class` statement that writes it
+    pub(crate) fn statement(&self) -> Option<&ast::StmtClassDef> {
+        let mut statements = Statements::default();
+        statements.visit_body(self.parsed.suite());
+        statements
+            .classes
+            .into_iter()
+            .find(|class| class.range() == self.range)
+    }
 }
 
 /// each class the module body writes at its top level that a class of another first-party
-/// module derives from, by name. a module that is not source of the project, such as one a
-/// build wrote, is no other module of it
+/// module derives from, by name, with every such class. a module that is not source of the
+/// project, such as one a build wrote, is no other module of it
 pub(crate) fn derived_elsewhere(
     db: &dyn Db,
     model: &SemanticModel<'_>,
     suite: &[Stmt],
-) -> HashMap<String, DerivedElsewhere> {
+) -> HashMap<String, Vec<Subclass>> {
     let classes: Vec<&ast::StmtClassDef> = suite
         .iter()
         .filter_map(|statement| match statement {
@@ -49,7 +79,7 @@ pub(crate) fn derived_elsewhere(
     let ours = model.file();
     let environment = model.program_file().resolver_environment(db);
     let project = project(db, environment);
-    let found: Vec<(&ast::StmtClassDef, &[(File, String)])> = classes
+    let found: Vec<(&ast::StmtClassDef, &[Derived])> = classes
         .into_iter()
         .filter_map(|class| {
             let subclasses = project.subclasses.get(&(ours, class.name.range()))?;
@@ -62,31 +92,44 @@ pub(crate) fn derived_elsewhere(
     let reached = reached_from(db, environment, project, model.program_file(), suite);
     found
         .into_iter()
-        .filter_map(|(class, subclasses)| {
-            let during = subclasses.iter().find(|(file, _)| reached.contains(file));
-            let (_, subclass) = during.or_else(|| subclasses.first())?;
-            Some((
-                class.name.to_string(),
-                DerivedElsewhere {
-                    subclass: subclass.clone(),
-                    during_import: during.is_some(),
-                },
-            ))
+        .map(|(class, subclasses)| {
+            let subclasses = subclasses
+                .iter()
+                .map(|derived| Subclass {
+                    name: derived.name.clone(),
+                    during_import: reached.contains(&derived.file),
+                    parsed: parsed_module(db, db.program_file(derived.file).python_file(db))
+                        .load(db),
+                    range: derived.range,
+                })
+                .collect();
+            (class.name.to_string(), subclasses)
         })
         .collect()
+}
+
+/// a class of one module of the project deriving from a class of another
+#[derive(Debug, PartialEq, Eq)]
+struct Derived {
+    /// the module that writes it
+    file: File,
+    /// its dotted name
+    name: String,
+    /// the range of its `class` statement
+    range: TextRange,
 }
 
 /// what one pass over every first-party module of the project finds
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Project {
     /// a class, by its file and the range of its name, and each class of another module that
-    /// derives from it, with that module's file and the subclass's dotted name
-    subclasses: HashMap<(File, TextRange), Vec<(File, String)>>,
+    /// derives from it, directly or through other classes
+    subclasses: HashMap<(File, TextRange), Vec<Derived>>,
     /// the modules of the project each one's import statements name, wherever they stand,
     /// leaving out the statements python never runs
     imports: HashMap<File, Vec<File>>,
-    /// every module of the project
-    files: HashSet<File>,
+    /// every module of the project, with its name
+    modules: HashMap<File, ModuleName>,
 }
 
 /// every class statement and every import of the first-party modules of the project, taken
@@ -102,9 +145,9 @@ fn project<'db>(db: &'db dyn Db, environment: ResolverEnvironment<'db>) -> Proje
                 .is_some_and(|file| db.is_project_source(file))
     });
     let mut project = Project {
-        files: modules
+        modules: modules
             .iter()
-            .filter_map(|module| module.file(db))
+            .filter_map(|module| Some((module.file(db)?, module.name(db).clone())))
             .collect(),
         ..Project::default()
     };
@@ -122,26 +165,32 @@ fn project<'db>(db: &'db dyn Db, environment: ResolverEnvironment<'db>) -> Proje
             let Some(ty) = ty_python_semantic::basedpython_class_type(&model, class) else {
                 continue;
             };
-            for base in ty_python_semantic::type_hierarchy_supertypes(db, &env, ty) {
+            // every class it inherits from rather than only its bases: a class built over a
+            // subclass of `Root` lays itself out over `Root` as surely as one built on it
+            for base in ty_python_semantic::type_hierarchy_mro(db, &env, ty) {
                 let base_file = base.file.file(db);
-                if base_file != file && project.files.contains(&base_file) {
+                if base_file != file && project.modules.contains_key(&base_file) {
                     project
                         .subclasses
                         .entry((base_file, base.selection_range))
                         .or_default()
-                        .push((file, format!("{}.{}", module.name(db), class.name)));
+                        .push(Derived {
+                            file,
+                            name: format!("{}.{}", module.name(db), class.name),
+                            range: class.range(),
+                        });
                 }
             }
         }
         let mut imported =
-            imported_modules(db, environment, &project.files, program_file, &statements);
+            imported_modules(db, environment, &project.modules, program_file, &statements);
         imported.shrink_to_fit();
         project.imports.insert(file, imported);
     }
     project.subclasses.values_mut().for_each(Vec::shrink_to_fit);
     project.subclasses.shrink_to_fit();
     project.imports.shrink_to_fit();
-    project.files.shrink_to_fit();
+    project.modules.shrink_to_fit();
     project
 }
 
@@ -159,7 +208,7 @@ fn reached_from(
         None => {
             let mut statements = Statements::default();
             statements.visit_body(suite);
-            imported_modules(db, environment, &project.files, ours, &statements)
+            imported_modules(db, environment, &project.modules, ours, &statements)
         }
     };
     let mut reached: HashSet<File> = HashSet::new();
@@ -176,7 +225,8 @@ fn reached_from(
 
 /// the modules of the project an import statement among `statements` names, with every
 /// package above each: importing `a.b.c` runs `a` and `a.b` first, and `from a import b` runs
-/// the submodule `a.b` where there is one
+/// the submodule `a.b` where there is one. `from a import *` runs each submodule of `a` its
+/// `__all__` names, and none where it has none
 ///
 /// a statement under `if TYPE_CHECKING:`, whose body only the checker reads, imports nothing.
 /// what the checker otherwise takes to be unreachable is not left out: it rules out the `else`
@@ -189,7 +239,7 @@ fn reached_from(
 fn imported_modules(
     db: &dyn Db,
     environment: ResolverEnvironment<'_>,
-    files: &HashSet<File>,
+    modules: &HashMap<File, ModuleName>,
     program_file: ProgramFile<'_>,
     statements: &Statements<'_>,
 ) -> Vec<File> {
@@ -198,7 +248,7 @@ fn imported_modules(
     let resolved = |name: &ModuleName| {
         ty_module_resolver::resolve_module(db, importing, name)
             .and_then(|module| module.file(db))
-            .filter(|found| *found != file && files.contains(found))
+            .filter(|found| *found != file && modules.contains_key(found))
     };
     let mut imported = Vec::new();
     for (import, test) in &statements.imports {
@@ -216,7 +266,12 @@ fn imported_modules(
                     continue;
                 };
                 for alias in &node.names {
-                    if let Some(imported) = ModuleName::new(alias.name.as_str()) {
+                    if alias.name.as_str() == "*" {
+                        let Some(package) = resolved(&module) else {
+                            continue;
+                        };
+                        names.extend(starred_submodules(db, modules, package, &module));
+                    } else if let Some(imported) = ModuleName::new(alias.name.as_str()) {
                         let mut submodule = module.clone();
                         submodule.extend(&imported);
                         names.push(submodule);
@@ -236,6 +291,167 @@ fn imported_modules(
         }
     }
     imported
+}
+
+/// the submodules of `package`, written in `file`, that `from package import *` imports
+///
+/// python imports each name the package's `__all__` gives that is not yet an attribute of
+/// it, and where it has no `__all__` it imports nothing beyond what the package imported
+/// itself. every name is counted, as if none were an attribute yet, and where something
+/// gives `__all__` names that cannot be read off the source every submodule of the package
+/// is
+///
+/// ```python
+/// # pkg/__init__.py
+/// __all__ = ["b"]
+///
+/// # pkg/a.py
+/// from pkg import *  # imports `pkg.b`
+/// ```
+fn starred_submodules(
+    db: &dyn Db,
+    modules: &HashMap<File, ModuleName>,
+    file: File,
+    package: &ModuleName,
+) -> Vec<ModuleName> {
+    let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let mut all = DunderAll::default();
+    all.visit_body(parsed.suite());
+    if all.unread {
+        return modules
+            .values()
+            .filter(|name| name.parent().as_ref() == Some(package))
+            .cloned()
+            .collect();
+    }
+    all.names
+        .iter()
+        .filter_map(|name| ModuleName::new(name))
+        .map(|name| {
+            let mut submodule = package.clone();
+            submodule.extend(&name);
+            submodule
+        })
+        .collect()
+}
+
+/// the names a module gives its `__all__`, wherever it gives them
+///
+/// a literal list, tuple or string assigned to it, added to it with `+=`, or handed to its
+/// `extend`, `append` or `insert` is read. a method that only takes names away is passed
+/// over, since a name counted that python then dropped only adds a module to the graph.
+/// anything else that binds the name or reaches the list could give it names, and leaves it
+/// unread
+#[derive(Default)]
+struct DunderAll {
+    names: Vec<String>,
+    unread: bool,
+}
+
+impl DunderAll {
+    const NAME: &'static str = "__all__";
+
+    fn is_all(expr: &Expr) -> bool {
+        matches!(expr, Expr::Name(name) if name.id.as_str() == Self::NAME)
+    }
+
+    /// take the names a literal list or tuple gives, or mark the list unread where it is
+    /// not one
+    fn take(&mut self, value: &Expr) {
+        let entries = match value {
+            Expr::List(list) => &list.elts,
+            Expr::Tuple(tuple) => &tuple.elts,
+            _ => {
+                self.unread = true;
+                return;
+            }
+        };
+        for entry in entries {
+            self.take_one(entry);
+        }
+    }
+
+    /// take the one name a literal string gives
+    fn take_one(&mut self, value: &Expr) {
+        match value {
+            Expr::StringLiteral(literal) => self.names.push(literal.value.to_string()),
+            _ => self.unread = true,
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for DunderAll {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::Assign(node) if node.targets.iter().any(Self::is_all) => {
+                if node.targets.len() == 1 {
+                    self.take(&node.value);
+                } else {
+                    self.unread = true;
+                }
+                self.visit_expr(&node.value);
+            }
+            Stmt::AnnAssign(node) if Self::is_all(&node.target) => {
+                if let Some(value) = &node.value {
+                    self.take(value);
+                    self.visit_expr(value);
+                }
+            }
+            Stmt::AugAssign(node) if Self::is_all(&node.target) => {
+                if node.op == ast::Operator::Add {
+                    self.take(&node.value);
+                } else {
+                    self.unread = true;
+                }
+                self.visit_expr(&node.value);
+            }
+            Stmt::Import(ast::StmtImport { names, .. })
+            | Stmt::ImportFrom(ast::StmtImportFrom { names, .. })
+                if names.iter().any(|alias| {
+                    alias.asname.as_ref().unwrap_or(&alias.name).as_str() == Self::NAME
+                }) =>
+            {
+                self.unread = true;
+            }
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Call(call) = expr
+            && let Expr::Attribute(attribute) = call.func.as_ref()
+            && Self::is_all(&attribute.value)
+        {
+            match attribute.attr.as_str() {
+                "extend" => match call.arguments.args.as_ref() {
+                    [value] if call.arguments.keywords.is_empty() => self.take(value),
+                    _ => self.unread = true,
+                },
+                "append" => match call.arguments.args.as_ref() {
+                    [value] if call.arguments.keywords.is_empty() => self.take_one(value),
+                    _ => self.unread = true,
+                },
+                "insert" => match call.arguments.args.as_ref() {
+                    [_, value] if call.arguments.keywords.is_empty() => self.take_one(value),
+                    _ => self.unread = true,
+                },
+                "remove" | "pop" | "clear" | "sort" | "reverse" | "index" | "count" | "copy" => {}
+                _ => self.unread = true,
+            }
+            for argument in &call.arguments.args {
+                self.visit_expr(argument);
+            }
+            for keyword in &call.arguments.keywords {
+                self.visit_expr(&keyword.value);
+            }
+            return;
+        }
+        if Self::is_all(expr) {
+            self.unread = true;
+            return;
+        }
+        visitor::walk_expr(self, expr);
+    }
 }
 
 /// whether the checker takes the statement at `range`, whose innermost enclosing `if` tests
