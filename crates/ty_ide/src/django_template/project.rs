@@ -2341,7 +2341,7 @@ pub(super) fn enclosing_settings_file(db: &dyn Db, project: Project, file: File)
 /// the project's files come in no order worth relying on, and both consumers
 /// have to land on the same file twice running.
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-fn settings_naming(db: &dyn Db, project: Project) -> Box<[SettingsNaming]> {
+pub(crate) fn settings_naming(db: &dyn Db, project: Project) -> Box<[SettingsNaming]> {
     settings_source::settings_namings(db, &project.files(db)).into_boxed_slice()
 }
 

@@ -39,7 +39,10 @@ pub use code_lens::{DjangoCodeLens, DjangoLensAction, DjangoLensTarget};
 pub use completion::{TemplateCompletion, TemplateEdit};
 pub use hover::{DisplayTemplateHover, TemplateHover};
 pub use inlay_hints::{TemplateInlayHint, TemplateInlayHintKind};
-pub(crate) use project::root_urlconf as django_root_urlconf;
+pub(crate) use project::{
+    resolve_template as resolve_django_template, root_urlconf as django_root_urlconf,
+    settings_naming as django_settings_naming,
+};
 pub(crate) use python::{
     string_completions as django_string_completions, string_definition as django_string_definition,
 };
@@ -621,6 +624,24 @@ pub(crate) mod tests {
             installed: &[(&str, &str)],
             rules: &[(&str, Level)],
         ) -> Self {
+            Self::installed(sources, installed, rules, false)
+        }
+
+        /// [`Self::with_site_packages`], with a database that records which queries run, for a
+        /// test that asserts an edit leaves some unrun
+        pub(crate) fn recording_with_site_packages(
+            sources: &[(&str, &str)],
+            installed: &[(&str, &str)],
+        ) -> Self {
+            Self::installed(sources, installed, &[], true)
+        }
+
+        fn installed(
+            sources: &[(&str, &str)],
+            installed: &[(&str, &str)],
+            rules: &[(&str, Level)],
+            record_events: bool,
+        ) -> Self {
             let root = SystemPathBuf::from("/src");
             let site_packages = SystemPathBuf::from("/site-packages");
 
@@ -642,7 +663,11 @@ pub(crate) mod tests {
                 });
             }
 
-            let mut db = TestDb::new(metadata);
+            let mut db = if record_events {
+                TestDb::with_salsa_events(metadata)
+            } else {
+                TestDb::new(metadata)
+            };
 
             for (path, contents) in installed {
                 db.write_file(site_packages.join(path), dedent(contents).as_ref())

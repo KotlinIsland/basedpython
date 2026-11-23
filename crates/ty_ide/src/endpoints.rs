@@ -512,17 +512,7 @@ fn django_endpoints(db: &dyn Db) -> Vec<Endpoint> {
     };
     let mut walks: Vec<(ProgramFile<'_>, DjangoWalk<'_>)> = roots
         .into_iter()
-        .map(|root| {
-            let mut walk = DjangoWalk {
-                db,
-                application: target(db, &ResolvedDefinition::Module(root)),
-                found: Vec::new(),
-                included: FxHashSet::default(),
-                walking: Vec::new(),
-            };
-            walk.module(root, &[]);
-            (root, walk)
-        })
+        .map(|root| (root, DjangoWalk::from_root(db, root)))
         .collect();
     let included: FxHashSet<ProgramFile<'_>> = walks
         .iter()
@@ -531,7 +521,34 @@ fn django_endpoints(db: &dyn Db) -> Vec<Endpoint> {
     if walks.len() > 1 {
         walks.retain(|(root, _)| !included.contains(root));
     }
-    walks.into_iter().flat_map(|(_, walk)| walk.found).collect()
+    walks
+        .into_iter()
+        .flat_map(|(root, walk)| {
+            let application = target(db, &ResolvedDefinition::Module(root));
+            walk.found.into_iter().map(move |route| Endpoint {
+                framework: Framework::Django,
+                methods: Vec::new(),
+                path: route.path,
+                handler: target(db, &route.handler),
+                declaration: route.declaration,
+                application: Some(application.clone()),
+            })
+        })
+        .collect()
+}
+
+/// a route of django's url tree, with what handles it
+pub(crate) struct DjangoRoute<'db> {
+    /// the whole path, as [`Endpoint::path`] writes it
+    pub(crate) path: String,
+    pub(crate) handler: ResolvedDefinition<'db>,
+    /// the `path(...)` or `re_path(...)` call
+    pub(crate) declaration: FileRange,
+}
+
+/// every route of the url tree django walks from the urlconf module `root`
+pub(crate) fn django_routes<'db>(db: &'db dyn Db, root: ProgramFile<'db>) -> Vec<DjangoRoute<'db>> {
+    DjangoWalk::from_root(db, root).found
 }
 
 /// whether `file` assigns `urlpatterns` at its top level
@@ -569,8 +586,7 @@ struct RoutePart {
 /// the url tree walked from one urlconf module
 struct DjangoWalk<'db> {
     db: &'db dyn Db,
-    application: EndpointTarget,
-    found: Vec<Endpoint>,
+    found: Vec<DjangoRoute<'db>>,
     /// every module an `include()` reached
     included: FxHashSet<ProgramFile<'db>>,
     /// the modules whose patterns are being walked, outermost first: one that includes a module
@@ -579,6 +595,17 @@ struct DjangoWalk<'db> {
 }
 
 impl<'db> DjangoWalk<'db> {
+    fn from_root(db: &'db dyn Db, root: ProgramFile<'db>) -> Self {
+        let mut walk = DjangoWalk {
+            db,
+            found: Vec::new(),
+            included: FxHashSet::default(),
+            walking: Vec::new(),
+        };
+        walk.module(root, &[]);
+        walk
+    }
+
     fn module(&mut self, file: ProgramFile<'db>, prefix: &[RoutePart]) {
         if self.walking.contains(&file) {
             return;
@@ -725,19 +752,20 @@ impl<'db> DjangoWalk<'db> {
                 }
             })
             .collect::<String>();
-        self.found.push(Endpoint {
-            framework: Framework::Django,
-            methods: Vec::new(),
+        self.found.push(DjangoRoute {
             path: format!("/{path}"),
-            handler: target(self.db, handler),
+            handler: handler.clone(),
             declaration: FileRange::new(file.file(self.db), call.range()),
-            application: Some(self.application.clone()),
         });
     }
 }
 
 /// the qualified name of what `call` calls, where every definition of it agrees
-fn callee(db: &dyn Db, model: &SemanticModel<'_>, call: &ast::ExprCall) -> Option<String> {
+pub(crate) fn callee(
+    db: &dyn Db,
+    model: &SemanticModel<'_>,
+    call: &ast::ExprCall,
+) -> Option<String> {
     let definitions = GotoTarget::Expression(call.func.as_ref().into())
         .expression_definitions(model, ImportAliasResolution::ResolveAliases)?;
     let mut names = definitions.iter().map(|resolved| {
@@ -750,7 +778,7 @@ fn callee(db: &dyn Db, model: &SemanticModel<'_>, call: &ast::ExprCall) -> Optio
 }
 
 /// the one thing `expr` names
-fn single_definition<'db>(
+pub(crate) fn single_definition<'db>(
     model: &SemanticModel<'db>,
     expr: &ast::Expr,
 ) -> Option<ResolvedDefinition<'db>> {

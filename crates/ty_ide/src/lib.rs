@@ -16,6 +16,7 @@ mod conflict_markers;
 mod data_flow;
 mod declaration;
 mod diff_ignored;
+mod django_structure;
 mod django_template;
 mod doc_highlights;
 mod docstring;
@@ -85,6 +86,12 @@ pub use conflict_markers::{ConflictVersions, ConflictedText};
 pub use data_flow::{Finding, FindingKind, data_flow_at};
 pub use declaration::{ClassName, Declaration, DeclarationAt, DeclaredKind, declaration_at};
 pub use diff_ignored::{DiffIgnoredRanges, diff_ignored_ranges};
+pub use django_structure::{
+    DjangoAdminStructure, DjangoAppStructure, DjangoCommandStructure, DjangoDatabaseStructure,
+    DjangoFieldStructure, DjangoModelStructure, DjangoProjectStructure, DjangoReceiverStructure,
+    DjangoRelationStructure, DjangoViewStructure, RelationKind, StructureSymbol, ViewKind,
+    django_structure,
+};
 pub use django_template::{
     DisplayTemplateHover, DjangoChecker, DjangoCodeLens, DjangoLensAction, DjangoLensTarget,
     PreparedTemplateRename, TemplateCompletion, TemplateEdit, TemplateHover, TemplateInlayHint,
