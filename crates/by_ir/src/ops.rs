@@ -859,6 +859,10 @@ pub enum Op {
     /// the destination decides the representation: a tagged `int` where the length
     /// reaches source code, a fixed width where the lowering made the counter itself
     ArrayLen { dest: RegisterId, array: Value },
+    /// how many elements it holds, read on the way into a loop that only appends to it
+    /// into the register that counts them while the loop runs, with where the elements
+    /// are and how many fit beside it — see [`Self::ArrayPush`]
+    ArrayHoldLength { dest: RegisterId, array: Value },
     /// read one element at an index already known to be in range, so it needs no
     /// check.
     ///
@@ -872,11 +876,14 @@ pub enum Op {
     },
     /// append one, growing the buffer when it is full
     ///
-    /// the buffer's register is written in place when a growth moves it. with `length`,
+    /// a growth moves the elements and never the header, so the register, and every other
+    /// one holding the same list, still holds it afterwards. with `length`,
     /// the number of elements is the machine register it names rather than the buffer's
     /// own header, and the append advances that register in place: a loop that only
     /// appends keeps the count to itself, and writes it back with
-    /// [`Self::ArrayStoreLength`] before anything reads the buffer again
+    /// [`Self::ArrayStoreLength`] before anything reads the buffer again. the register is
+    /// the one an [`Self::ArrayHoldLength`] filled, which keeps where the elements are and
+    /// how many fit beside it, and a growth refreshes those
     ArrayPush {
         dest: RegisterId,
         array: Value,
@@ -1609,6 +1616,7 @@ impl Op {
             | Self::ArrayGet { .. }
             | Self::ArraySet { .. }
             | Self::ArrayLen { .. }
+            | Self::ArrayHoldLength { .. }
             | Self::ArrayRead { .. }
             | Self::ArrayPush { .. }
             | Self::ArrayStoreLength { .. }
@@ -1812,6 +1820,7 @@ impl Op {
             | Self::ArrayGet { dest, .. }
             | Self::ArraySet { dest, .. }
             | Self::ArrayLen { dest, .. }
+            | Self::ArrayHoldLength { dest, .. }
             | Self::ArrayRead { dest, .. }
             | Self::DeleteItem { dest, .. }
             | Self::DeleteAttr { dest, .. }
@@ -1946,6 +1955,7 @@ impl Op {
             | Self::ArrayGet { dest, .. }
             | Self::ArraySet { dest, .. }
             | Self::ArrayLen { dest, .. }
+            | Self::ArrayHoldLength { dest, .. }
             | Self::ArrayRead { dest, .. }
             | Self::DeleteItem { dest, .. }
             | Self::DeleteAttr { dest, .. }
@@ -2176,7 +2186,7 @@ impl Op {
             Self::MakeSlice {
                 lower, upper, step, ..
             } => vec![lower, upper, step],
-            Self::ArrayLen { array, .. } => vec![array],
+            Self::ArrayLen { array, .. } | Self::ArrayHoldLength { array, .. } => vec![array],
             Self::DeleteItem {
                 container, index, ..
             } => vec![container, index],
@@ -2434,7 +2444,7 @@ impl Op {
                 container, index, ..
             } => vec![container, index],
             Self::DeleteAttr { receiver, .. } => vec![receiver],
-            Self::ArrayLen { array, .. } => vec![array],
+            Self::ArrayLen { array, .. } | Self::ArrayHoldLength { array, .. } => vec![array],
             Self::ArrayPush {
                 array,
                 value,

@@ -351,6 +351,7 @@ fn retarget(op: &mut Op, new_dest: RegisterId) {
         | Op::ArrayGet { dest, .. }
         | Op::ArraySet { dest, .. }
         | Op::ArrayLen { dest, .. }
+        | Op::ArrayHoldLength { dest, .. }
         | Op::ArrayRead { dest, .. }
         | Op::DeleteItem { dest, .. }
         | Op::DeleteAttr { dest, .. }

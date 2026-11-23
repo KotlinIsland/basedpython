@@ -6637,6 +6637,15 @@ fn emit_half(
         }
     }
     let owned = owned_registers(function);
+    let held: HashSet<RegisterId> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.ops)
+        .filter_map(|op| match op {
+            Op::ArrayHoldLength { dest, .. } => Some(*dest),
+            _ => None,
+        })
+        .collect();
 
     for (index, decl) in function.registers.iter().enumerate() {
         // a parameter is already declared — it is the signature — and it arrives
@@ -6649,6 +6658,15 @@ fn emit_half(
                 ctype(module, &decl.ty),
                 local(RegisterId(index)),
                 decl.ty.undefined()
+            );
+        }
+        // a count a loop holds keeps where the elements are and how many fit beside it
+        if held.contains(&RegisterId(index)) {
+            let _ = writeln!(out, "    void *{} = NULL;", held_items(RegisterId(index)));
+            let _ = writeln!(
+                out,
+                "    Py_ssize_t {} = 0;",
+                held_capacity(RegisterId(index))
             );
         }
         // a local some path reaches without writing carries the answer to whether it
@@ -7311,14 +7329,23 @@ fn returned_by_move(
 /// the C type of an array operand's elements
 fn element_ctype(module: &ModuleIr, function: &Function, array: &Value) -> String {
     match operand_type(function, array) {
-        Some(RType::Array(element)) => ctype(module, &element),
+        Some(RType::Array(element)) => stored_ctype(module, &element),
         _ => "char".to_string(),
     }
 }
 
-/// the C type of an array operand itself
-fn array_ctype(module: &ModuleIr, function: &Function, array: &Value) -> String {
-    operand_type(function, array).map_or_else(|| "void *".to_string(), |ty| ctype(module, &ty))
+/// the C type an array stores its elements as
+///
+/// a `bool` is held in a `char` register, and a store through a `char` may write any
+/// object at all as far as the C compiler knows — the header's length and element pointer
+/// among them — so each would be loaded again after every store into a `list[bool]`. a
+/// buffer only ever holds `0` or `1`, which is what `_Bool` holds, and a store through one
+/// writes nothing else
+fn stored_ctype(module: &ModuleIr, element: &RType) -> String {
+    match element {
+        RType::Primitive(Primitive::Bool | Primitive::Bit) => "_Bool".to_string(),
+        other => ctype(module, other),
+    }
 }
 
 /// the representation of an operand, where it is a register
@@ -7889,6 +7916,16 @@ fn global_namespace_op(
     ));
     out.push_str("    }\n");
     out
+}
+
+/// where the elements of a buffer a loop holds the count of are, beside the count `length`
+fn held_items(length: RegisterId) -> String {
+    format!("{}_items", local(length))
+}
+
+/// how many elements fit in a buffer a loop holds the count of, beside the count `length`
+fn held_capacity(length: RegisterId) -> String {
+    format!("{}_cap", local(length))
 }
 
 /// the tests that turn a read of an unwritten local into `UnboundLocalError`
@@ -9128,7 +9165,7 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
             let RType::Array(element) = &decl.ty else {
                 return String::new();
             };
-            let (ctype, width) = (ctype(module, &decl.ty), ctype(module, element));
+            let (ctype, width) = (ctype(module, &decl.ty), stored_ctype(module, element));
             let mut out = String::new();
             let _ = writeln!(
                 out,
@@ -9156,9 +9193,7 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
             out
         }
         Op::ArrayGet { dest, array, index } => {
-            let Some(width) = function.register(*dest).map(|decl| ctype(module, &decl.ty)) else {
-                return String::new();
-            };
+            let width = element_ctype(module, function, array);
             let mut out = String::new();
             let _ = writeln!(
                 out,
@@ -9208,6 +9243,15 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
                 value_expr(value)
             );
             out
+        }
+        Op::ArrayHoldLength { dest, array } => {
+            let a = value_expr(array);
+            format!(
+                "    {} = ((ByArrayHeader *){a})->len;\n    {} = ((ByArrayHeader *){a})->items;\n    {} = ((ByArrayHeader *){a})->cap;\n",
+                local(*dest),
+                held_items(*dest),
+                held_capacity(*dest)
+            )
         }
         Op::ArrayLen { dest, array } => {
             let raw = format!("((ByArrayHeader *){})->len", value_expr(array));
@@ -9261,23 +9305,34 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
             value,
             length: Some(length),
         } => {
+            let Value::Register(held) = length else {
+                return format!(
+                    "#error \"an append counts in {length:?}, which is no register\"\n"
+                );
+            };
             let width = element_ctype(module, function, array);
-            let (a, l) = (value_expr(array), value_expr(length));
+            let (l, items, cap) = (local(*held), held_items(*held), held_capacity(*held));
             let mut out = String::new();
-            // the count is the register's rather than the header's, so the header is never
-            // stored to and loaded back on every append: only the capacity is read, and it
-            // changes only when the buffer grows
-            let _ = writeln!(out, "    {{ ByArrayHeader *by_a = (ByArrayHeader *){a};");
+            // the count, where the elements are and how many fit are the registers' rather
+            // than the header's, so nothing is stored to the header and loaded back on every
+            // append: only a growth changes the other two, and it reads them again
+            let _ = writeln!(out, "    if (BY_UNLIKELY({l} >= {cap})) {{");
             let _ = writeln!(
                 out,
-                "      if (BY_UNLIKELY({l} >= by_a->cap)) {{ by_a = By_ArrayGrowFull(by_a, sizeof({width})); if (by_a == NULL) goto {}; {a} = ({})by_a; }}",
-                error_label(error_target),
-                array_ctype(module, function, array)
+                "      ByArrayHeader *by_a = (ByArrayHeader *){};",
+                value_expr(array)
             );
-            let _ = writeln!(out, "      {} = 0;", local(*dest));
             let _ = writeln!(
                 out,
-                "      (({width} *)By_ArrayItems(by_a))[{l}++] = {}; }}",
+                "      if (By_ArrayGrowFull(by_a, sizeof({width})) < 0) goto {};",
+                error_label(error_target),
+            );
+            let _ = writeln!(out, "      {items} = by_a->items;");
+            let _ = writeln!(out, "      {cap} = by_a->cap; }}");
+            let _ = writeln!(out, "    {} = 0;", local(*dest));
+            let _ = writeln!(
+                out,
+                "    (({width} *){items})[{l}++] = {};",
                 value_expr(value)
             );
             out
@@ -9297,26 +9352,19 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
             let mut out = String::new();
             let _ = writeln!(
                 out,
-                "    {{ ByArrayHeader *by_a = By_ArrayGrow((ByArrayHeader *){}, sizeof({width}));",
+                "    {{ ByArrayHeader *by_a = (ByArrayHeader *){};",
                 value_expr(array)
             );
             let _ = writeln!(
                 out,
-                "      if (by_a == NULL) goto {};",
+                "      if (By_ArrayGrow(by_a, sizeof({width})) < 0) goto {};",
                 error_label(error_target)
             );
             let _ = writeln!(out, "      {} = 0;", local(*dest));
             let _ = writeln!(
                 out,
-                "      (({width} *)By_ArrayItems(by_a))[by_a->len++] = {};",
+                "      (({width} *)By_ArrayItems(by_a))[by_a->len++] = {}; }}",
                 value_expr(value)
-            );
-            // a grow may have moved the buffer, so the register has to follow it
-            let _ = writeln!(
-                out,
-                "      {} = ({})by_a; }}",
-                value_expr(array),
-                array_ctype(module, function, array)
             );
             out
         }
@@ -13898,7 +13946,10 @@ mod tests {
             "if (BY_UNLIKELY(by_t == NULL)) goto by_error;",
             "r2.f0 = by_t;",
         );
-        before("if (by_a == NULL) goto by_error;", "r3 = 0;");
+        before(
+            "if (By_ArrayGrow(by_a, sizeof(_Bool)) < 0) goto by_error;",
+            "r3 = 0;",
+        );
     }
 
     /// an unboxed counter compared against a bound that is still tagged. the

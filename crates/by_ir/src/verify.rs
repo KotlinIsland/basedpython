@@ -1350,6 +1350,17 @@ impl Verifier<'_> {
                 };
                 self.expect_dest(block, *dest, &wanted, "an array length");
             }
+            Op::ArrayHoldLength { dest, array } => {
+                if self.array_element(block, array).is_none() {
+                    return;
+                }
+                self.expect_dest(
+                    block,
+                    *dest,
+                    &RType::fixed(IntWidth::I64),
+                    "a held array length",
+                );
+            }
             Op::DeleteItem {
                 dest,
                 container,
@@ -1393,6 +1404,22 @@ impl Verifier<'_> {
                         &RType::fixed(IntWidth::I64),
                         "an array append",
                     );
+                    // the append reads where the elements are and how many fit off what the
+                    // hold read beside the count
+                    let held = matches!(length, Value::Register(register) if self
+                        .function
+                        .blocks
+                        .iter()
+                        .flat_map(|block| &block.ops)
+                        .any(|op| matches!(op, Op::ArrayHoldLength { dest, .. } if dest == register)));
+                    if !held {
+                        self.error(
+                            Some(block),
+                            format!(
+                                "an append counts in {length:?}, which no held array length fills"
+                            ),
+                        );
+                    }
                 }
                 let Some(element) = self.array_element(block, array) else {
                     return;

@@ -424,7 +424,10 @@ M3 is largely covered by the protocol escape hatches (correct, not yet fast).
     count**, so it retains and releases inside the ownership discipline rather than
     beside it, and the verifier rejects boxing one: a list that escapes has to have
     been a real list all along, because building one from the buffer is a *copy* and
-    a copy is a different list
+    a copy is a different list. the header is the list's identity and never moves: the
+    elements are allocated apart from it, as `PyListObject` keeps `ob_item`, so a
+    caller and a callee, two parameters handed one list, and the copy a `for` keeps all
+    see each append, and a loop measures the list at every step as python's iterator does
 
 M4–M5 are open; the M6 items above are done. the coroutine family, which the open
 questions below used to defer, is done too — so what is left of *coverage* is

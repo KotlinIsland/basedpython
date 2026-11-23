@@ -12416,11 +12416,19 @@ static inline char By_DeleteAttr(PyObject *receiver, const char *name) {
  * and releases exactly like everything else, so the refcount pass, the borrow pass
  * and the verifier's release-set check all apply to it unchanged — it lives inside
  * the ownership discipline rather than beside it.
+ *
+ * the header is the list's identity, and its address never changes: the elements are
+ * allocated apart from it, as `PyListObject` keeps `ob_item` apart from itself, and
+ * growing moves only them. every register holding the list — the caller's and a
+ * callee's, two parameters handed the same list, the copy a `for` keeps — is then a
+ * pointer to the one header, so each sees an append made through any other, and none
+ * is left pointing at memory a growth gave back
  */
 typedef struct {
     Py_ssize_t refs;
     Py_ssize_t len;
     Py_ssize_t cap;
+    void *items;
 } ByArrayHeader;
 
 static inline void By_ArrayIncRef(ByArrayHeader *array) {
@@ -12428,26 +12436,32 @@ static inline void By_ArrayIncRef(ByArrayHeader *array) {
 }
 
 static inline void By_ArrayDecRef(ByArrayHeader *array) {
-    if (array != NULL && --array->refs == 0) PyMem_Free(array);
+    if (array != NULL && --array->refs == 0) {
+        PyMem_Free(array->items);
+        PyMem_Free(array);
+    }
 }
 
-/* allocate a buffer for `cap` elements of `width` bytes, with the header inline
- * so one allocation holds both */
+/* allocate a list with room for `cap` elements of `width` bytes */
 static inline ByArrayHeader *By_ArrayNew(Py_ssize_t cap, size_t width) {
     if (cap < 0) cap = 0;
-    ByArrayHeader *array = (ByArrayHeader *)PyMem_Malloc(sizeof(ByArrayHeader) + (size_t)cap * width);
-    if (array == NULL) {
+    ByArrayHeader *array = (ByArrayHeader *)PyMem_Malloc(sizeof(ByArrayHeader));
+    void *items = cap == 0 ? NULL : PyMem_Malloc((size_t)cap * width);
+    if (array == NULL || (cap != 0 && items == NULL)) {
+        PyMem_Free(array);
+        PyMem_Free(items);
         PyErr_NoMemory();
         return NULL;
     }
     array->refs = 1;
     array->len = 0;
     array->cap = cap;
+    array->items = items;
     return array;
 }
 
-/* the elements, which sit immediately after the header */
-static inline void *By_ArrayItems(ByArrayHeader *array) { return (void *)(array + 1); }
+/* the elements, which may move whenever the list grows */
+static inline void *By_ArrayItems(ByArrayHeader *array) { return array->items; }
 
 /* the index a `list` would use, normalized and bounds-checked the same way — a
  * negative index counts from the end, and out of range is `IndexError`. a read and a
@@ -12516,24 +12530,29 @@ static inline Py_ssize_t By_ArrayStoreIndex(ByArrayHeader *array, ByTagged tagge
     return By_ArrayIndexTaggedIn(array, tagged, "list assignment index out of range");
 }
 
-/* grow a full buffer, doubling so a run of appends stays amortized constant */
-BY_COLD ByArrayHeader *By_ArrayGrowFull(ByArrayHeader *array, size_t width) {
-    if (array == NULL) return NULL;
+/* grow a full buffer, doubling so a run of appends stays amortized constant. only the
+ * elements move, so every register holding the header still holds the list; -1 is a
+ * failure with `MemoryError` set */
+BY_COLD int By_ArrayGrowFull(ByArrayHeader *array, size_t width) {
     Py_ssize_t cap = array->cap < 4 ? 4 : array->cap * 2;
-    ByArrayHeader *grown =
-        (ByArrayHeader *)PyMem_Realloc(array, sizeof(ByArrayHeader) + (size_t)cap * width);
-    if (grown == NULL) {
+    if ((size_t)cap > PY_SSIZE_T_MAX / width) {
         PyErr_NoMemory();
-        return NULL;
+        return -1;
     }
-    grown->cap = cap;
-    return grown;
+    void *items = PyMem_Realloc(array->items, (size_t)cap * width);
+    if (items == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    array->items = items;
+    array->cap = cap;
+    return 0;
 }
 
 /* grow to hold one more */
-static inline ByArrayHeader *By_ArrayGrow(ByArrayHeader *array, size_t width) {
-    if (array == NULL) return NULL;
-    if (array->len < array->cap) return array;
+static inline int By_ArrayGrow(ByArrayHeader *array, size_t width) {
+    if (array == NULL) return -1;
+    if (array->len < array->cap) return 0;
     return By_ArrayGrowFull(array, width);
 }
 

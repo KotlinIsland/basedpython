@@ -241,7 +241,7 @@ fn op_can_fail(module: &ModuleIr, function: &by_ir::function::Function, op: &Op)
             true
         }
         // the index came from the lowering, so it is in range by construction
-        Op::ArrayLen { .. } | Op::ArrayRead { .. } => false,
+        Op::ArrayLen { .. } | Op::ArrayHoldLength { .. } | Op::ArrayRead { .. } => false,
 
         // building a tuple drives an iterator, which can fail
         Op::ToTuple { .. } => true,

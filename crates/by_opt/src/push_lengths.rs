@@ -17,6 +17,10 @@
 //! written back on every way out that reaches something reading the buffer — an exception
 //! a handler catches included. nothing inside the loop reads the header's length, and no
 //! other name can reach the buffer, so nothing can tell the header was behind
+//!
+//! where the elements are and how many fit are held beside the count, for the same reason:
+//! the elements live apart from the header, and each append would otherwise load both back
+//! after storing an element. only a growth changes them, and it reads them again
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -215,7 +219,7 @@ fn hold(function: &mut Function, header: BlockId, body: &[BlockId], array: Regis
     // and on the way in, from wherever the loop is entered
     let preheader = BlockId(function.blocks.len());
     function.blocks.push(block(
-        vec![Op::ArrayLen {
+        vec![Op::ArrayHoldLength {
             dest: length,
             array: Value::Register(array),
         }],

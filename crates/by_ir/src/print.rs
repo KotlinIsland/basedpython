@@ -491,6 +491,9 @@ fn print_op(function: &Function, op: &Op) -> String {
             value(v)
         ),
         Op::ArrayLen { dest, array } => format!("{} = arraylen {}", name(*dest), value(array)),
+        Op::ArrayHoldLength { dest, array } => {
+            format!("{} = arraylen {} held", name(*dest), value(array))
+        }
         Op::DeleteItem {
             dest,
             container,

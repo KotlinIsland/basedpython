@@ -33038,6 +33038,98 @@ def replaced() -> list[float]:
     );
 }
 
+/// asserts that `caller`, in the C of `module`, calls the unboxed edition of `callee` that
+/// takes buffers where `signature` says, as [`by_ir::rtype::tuple_mangle`] spells each with
+/// its position: a test of what a buffer does across a call says nothing once the call hands
+/// over a list instead
+fn assert_calls_edition(c: &str, module: &str, caller: &str, callee: &str, signature: &str) {
+    let edition = symbol("by", &[module, &format!("{callee}$arr{signature}")], "(");
+    let body = one_function(c, &symbol("by", &[module, caller], "("));
+    assert!(
+        body.contains(&edition),
+        "`{caller}` does not call `{edition}`:\n{body}"
+    );
+}
+
+#[test]
+fn an_unboxed_list_is_one_list_to_every_name_holding_it_while_it_grows() {
+    // the caller and the callee hold one list, so do two parameters handed the same list,
+    // and so does the copy a `for` keeps of the list it walks. an append through any of
+    // them, far past the room the list started with, is seen through every other
+    let Some(compiled) = agree_leaving(
+        "bufferidentity",
+        "\
+def push_many(xs: list[float], n: int) -> None:
+    for k in range(n):
+        xs.append(float(k))
+
+def grown_by_a_callee() -> float:
+    a = [1.0, 2.0]
+    push_many(a, 1000)
+    return a[500] + a[-1] + float(len(a))
+
+def appended_through_the_other(xs: list[float], ys: list[float], n: int) -> float:
+    for k in range(n):
+        ys.append(float(k))
+    return xs[0] + xs[n] + float(len(xs))
+
+def one_list_twice() -> float:
+    a = [1.0, 2.0]
+    return appended_through_the_other(a, a, 1000)
+
+def grown_after_a_loop(n: int) -> float:
+    xs = [1.0, 2.0]
+    t = 0.0
+    for x in xs:
+        t += x
+    for k in range(n):
+        xs.append(3.0)
+    return t + xs[n - 1] + float(len(xs))
+
+def measured_while_the_other_grows(xs: list[float], ys: list[float]) -> float:
+    t = 0.0
+    i = 0
+    while i < len(xs):
+        if len(ys) < 500:
+            ys.append(1.0)
+        t += xs[i]
+        i += 1
+    return t
+
+def one_list_measured() -> float:
+    a = [1.0, 2.0]
+    return measured_while_the_other_grows(a, a) + float(len(a))
+",
+        &[
+            "m.grown_by_a_callee()",
+            "m.one_list_twice()",
+            "m.grown_after_a_loop(1000)",
+            "m.one_list_measured()",
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    let module = "by_diff_bufferidentity";
+    let c = std::fs::read_to_string(compiled.join(format!("{module}.c")))
+        .expect("the emitted C is kept");
+    for (caller, callee, signature) in [
+        ("grown_by_a_callee", "push_many", "0_arrfloat"),
+        (
+            "one_list_twice",
+            "appended_through_the_other",
+            "0_arrfloat1_arrfloat",
+        ),
+        (
+            "one_list_measured",
+            "measured_while_the_other_grows",
+            "0_arrfloat1_arrfloat",
+        ),
+    ] {
+        assert_calls_edition(&c, module, caller, callee, signature);
+    }
+}
+
 #[test]
 fn a_counter_tagged_inside_a_narrowed_loop_agrees_at_the_edges_of_the_short_range() {
     // inside a loop duplicated behind a narrowed bound, a counter the guard has just kept

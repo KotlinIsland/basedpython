@@ -940,6 +940,7 @@ fn op_itself_runs_python(function: &Function, op: &Op, held: &Held) -> bool {
         Op::ArrayNew { .. }
         | Op::ArrayGet { .. }
         | Op::ArrayLen { .. }
+        | Op::ArrayHoldLength { .. }
         | Op::ArrayRead { .. }
         | Op::ArrayPush { .. }
         | Op::ArrayStoreLength { .. } => false,
