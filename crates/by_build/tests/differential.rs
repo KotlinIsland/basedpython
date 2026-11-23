@@ -33271,6 +33271,66 @@ def rebound_after_growth() -> float:
 }
 
 #[test]
+fn a_list_in_a_frame_that_suspends_is_a_real_list() {
+    // a generator or a coroutine keeps what it holds across a suspension in fields of
+    // objects, and an unboxed buffer has no object form, so its lists are real ones. so are
+    // a coroutine's that never suspends, which an `await` reaches through an edition of its
+    // own that shares the coroutine's signature
+    agree(
+        "buffersuspend",
+        "\
+import asyncio
+
+def across_yield():
+    buf = [0.5, 1.5]
+    for x in buf:
+        yield x
+        if len(buf) < 6:
+            buf.append(2.5)
+
+def before_yield():
+    buf = [0.5, 1.5]
+    t = 0.0
+    for x in buf:
+        t += x
+    yield t
+
+async def tick() -> None:
+    pass
+
+async def across_await() -> float:
+    buf = [0.5, 1.5]
+    t = 0.0
+    for x in buf:
+        await tick()
+        t += x
+        if len(buf) < 6:
+            buf.append(2.5)
+    return t
+
+async def never_awaits() -> float:
+    buf = [0.5, 1.5]
+    t = 0.0
+    for x in buf:
+        t += x
+        if len(buf) < 6:
+            buf.append(2.5)
+    return t
+
+async def awaits_the_other() -> float:
+    return await never_awaits()
+",
+        &[
+            "list(m.across_yield())",
+            "list(m.before_yield())",
+            "asyncio.run(m.across_await())",
+            "asyncio.run(m.never_awaits())",
+            "asyncio.run(m.awaits_the_other())",
+        ],
+    );
+}
+
+#[test]
 fn a_list_indexed_by_anything_but_an_int_is_a_real_list() {
     // an unboxed list's own read and write take an `int` index. a slice, read or written,
     // and an index in an unpacking target reach the list as python's `list` does

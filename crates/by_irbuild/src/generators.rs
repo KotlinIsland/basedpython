@@ -141,6 +141,16 @@ pub(crate) fn never_suspends(function: &ast::StmtFunctionDef) -> bool {
     !search.found
 }
 
+/// whether `function` holds every list as a real one rather than as an unboxed buffer
+///
+/// a generator and a coroutine keep their parameters and locals in fields of a state object,
+/// a field holds an object, and a buffer has no object form. the straight edition of a
+/// coroutine that [never suspends](never_suspends) holds none either: a call reaches the one
+/// or the other, and they share one signature
+pub(crate) fn holds_no_buffers(function: &ast::StmtFunctionDef) -> bool {
+    function.is_async || is_generator(&function.body)
+}
+
 /// whether any suspension point is written under here
 struct Suspensions {
     found: bool,

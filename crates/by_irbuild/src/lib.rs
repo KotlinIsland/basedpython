@@ -1399,15 +1399,8 @@ fn lower_generator(
     // a declared `global` is not one of them: it lives in the module namespace, which
     // already outlives every suspension
     let declared_global = frame_globals(function, captures);
-    let mut representations = local_representations(
-        db,
-        env,
-        model,
-        &function.body,
-        layouts,
-        unit.sealed,
-        unit.arrays,
-    );
+    let mut representations =
+        local_representations(db, env, model, function, layouts, unit.sealed, unit.arrays);
     representations.retain(|(name, _)| !declared_global.contains(name));
     // a capture is copied into the state object where the environment holds it as a
     // value neither frame writes. every other one — a cell some frame writes, or a name
@@ -8384,15 +8377,8 @@ fn lower_function_with_receiver(
     // a nested function lives on a generated environment class, whose fields are
     // the captures. it has to exist before the body is lowered, because the `def`
     // statement allocates it
-    let mut locals_here = local_representations(
-        db,
-        env,
-        model,
-        &function.body,
-        layouts,
-        unit.sealed,
-        unit.arrays,
-    );
+    let mut locals_here =
+        local_representations(db, env, model, function, layouts, unit.sealed, unit.arrays);
     // a name this frame declares `nonlocal` is a local of a frame further up, and what
     // nests here reaches it there as well
     let declared_nonlocal = closures::nonlocal_names(function);
@@ -8527,18 +8513,11 @@ fn lower_function_with_receiver(
     let cell = |name: &str| {
         let mut stored = representation(name);
         for writer in closures::nonlocal_writers(&function.body, name) {
-            let written = local_representations(
-                db,
-                env,
-                model,
-                &writer.body,
-                layouts,
-                unit.sealed,
-                unit.arrays,
-            )
-            .into_iter()
-            .find(|(candidate, _)| candidate == name)
-            .map(|(_, rtype)| rtype);
+            let written =
+                local_representations(db, env, model, writer, layouts, unit.sealed, unit.arrays)
+                    .into_iter()
+                    .find(|(candidate, _)| candidate == name)
+                    .map(|(_, rtype)| rtype);
             stored = stored
                 .zip(written)
                 .map(|(left, right)| covering(&left, &right));
@@ -9598,6 +9577,9 @@ fn array_editions(
     arrays: &ArrayEditions,
     supplied: &SuppliedArrays,
 ) -> Vec<ArraySignature> {
+    if generators::holds_no_buffers(function) {
+        return Vec::new();
+    }
     // a variadic parameter holds a tuple or a dict the boundary built, never a buffer
     let named = || {
         function
@@ -9757,7 +9739,7 @@ fn signature(
         db,
         env,
         model,
-        &function.body,
+        function,
         layouts,
         &HashSet::new(),
         &ArrayEditions::new(),
@@ -10593,11 +10575,12 @@ fn local_representations(
     db: &dyn ty_python_semantic::Db,
     env: &ProgramEnvironment<'_>,
     model: &SemanticModel<'_>,
-    body: &[Stmt],
+    function: &ast::StmtFunctionDef,
     layouts: &Layouts,
     sealed: &HashSet<String>,
     arrays: &ArrayEditions,
 ) -> Vec<(String, RType)> {
+    let body = &function.body;
     let mut order: Vec<String> = Vec::new();
     let mut found: HashMap<String, RType> = HashMap::new();
 
@@ -10658,7 +10641,11 @@ fn local_representations(
     // is where the representation is chosen, and the elements are right there —
     // *and* the name must never escape, or the function would decline where it used
     // to compile
+    let no_buffers = generators::holds_no_buffers(function);
     let display_array = |expr: &Expr| -> Option<RType> {
+        if no_buffers {
+            return None;
+        }
         // a comprehension is the usual way one of these is built, and its element
         // expression says the representation as directly as a display's items do
         if let Expr::ListComp(comprehension) = expr {
