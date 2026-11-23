@@ -7651,21 +7651,52 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         }
         return settled ? By_NewRef(value) : NULL;
     }
-    /* a property and the two method wrappers hold functions they will not let go of, so
-     * what they hold is settled where it stands and never replaced */
-    if (Py_TYPE(value) == &PyProperty_Type || Py_TYPE(value) == &PyStaticMethod_Type
-        || Py_TYPE(value) == &PyClassMethod_Type) {
-        static const char *const parts[] = {"fget", "fset", "fdel", "__func__"};
-        int settled = 1;
-        for (index = 0; index < 4; index++) {
-            PyObject *part = PyObject_GetAttrString(value, parts[index]);
-            if (part == NULL) {
+    /* a `property` cannot be written either, so where one of its halves has to move, a
+     * settled copy is built from the settled halves, as a tuple's is. `S.x = property(get,
+     * _set)` after the `class` statement holds the interpreted `_set`, and a copy holding
+     * the function standing under that name is the one the type has to be given */
+    if (Py_TYPE(value) == &PyProperty_Type) {
+        static const char *const halves[] = {"fget", "fset", "fdel"};
+        PyObject *settled[3] = {NULL, NULL, NULL};
+        PyObject *doc, *copy = NULL;
+        int moved = 0, refused = 0;
+        for (index = 0; index < 3; index++) {
+            PyObject *half = PyObject_GetAttrString(value, halves[index]);
+            if (half == NULL) {
                 PyErr_Clear();
-                continue;
+                refused = 1;
+                break;
             }
-            if (!By_SettlesInPlace(part, twins, depth - 1)) settled = 0;
-            Py_DECREF(part);
+            settled[index] = By_SettledValue(half, twins, depth - 1);
+            if (settled[index] == NULL) refused = 1;
+            else if (settled[index] != half) moved = 1;
+            Py_DECREF(half);
+            if (refused) break;
         }
+        if (!refused && !moved) copy = By_NewRef(value);
+        if (!refused && moved) {
+            doc = PyObject_GetAttrString(value, "__doc__");
+            if (doc != NULL) {
+                copy = PyObject_CallFunctionObjArgs((PyObject *)&PyProperty_Type, settled[0],
+                                                   settled[1], settled[2], doc, NULL);
+                Py_DECREF(doc);
+            }
+            if (copy == NULL) PyErr_Clear();
+        }
+        for (index = 0; index < 3; index++) Py_XDECREF(settled[index]);
+        return copy;
+    }
+    /* the two method wrappers hold functions they will not let go of, so what they hold is
+     * settled where it stands and never replaced */
+    if (Py_TYPE(value) == &PyStaticMethod_Type || Py_TYPE(value) == &PyClassMethod_Type) {
+        PyObject *part = PyObject_GetAttrString(value, "__func__");
+        int settled;
+        if (part == NULL) {
+            PyErr_Clear();
+            return By_NewRef(value);
+        }
+        settled = By_SettlesInPlace(part, twins, depth - 1);
+        Py_DECREF(part);
         return settled ? By_NewRef(value) : NULL;
     }
     return NULL;
@@ -7920,12 +7951,37 @@ static int By_AdoptMethodTwins(PyObject *source, PyObject *target) {
  * could not. that is what lets a class keep the methods a factory installed on it after
  * the `class` statement: `multiprocessing.managers` installs sixteen closures on
  * `SyncManager` that way, and a rule that only tested for a twin refused all of them.
+ * a value that refuses is still carried as it stands where a base of the type answers the
+ * name, as `By_CarryRewrittenMembers` carries one: left out, the name would be answered
+ * by the base, and `S.x = property(...)` over a field the base lays out would go unseen.
+ * a descriptor of a twin's own is the exception, since it reads a layout the type does
+ * not have
  *
  * a dunder is never carried. a name written into `tp_dict` does not fill a type slot,
  * so an adopted `__ge__` would answer `a.__ge__(b)` while `a >= b` still went to the
  * slot — two answers where the interpreted class has one. `__annotations__` and 3.14's
  * `__annotate__` are the exceptions, and `By_CarryAnnotations` says why: they fill no
  * slot, so there is nothing for them to disagree with */
+/* whether `value` is a descriptor read off a type that one of this module's twins is, or
+ * stands on, which reaches into an instance of that type's own layout and nothing else's */
+static int By_ReadsATwinLayout(PyObject *value, const By_Twins *twins) {
+    PyObject *owner;
+    int reads;
+    if (By_MethodDescriptorOf(value) == NULL && Py_TYPE(value) != &PyWrapperDescr_Type
+        && Py_TYPE(value) != &PyClassMethodDescr_Type && Py_TYPE(value) != &PyGetSetDescr_Type
+        && Py_TYPE(value) != &PyMemberDescr_Type) {
+        return 0;
+    }
+    owner = PyObject_GetAttrString(value, "__objclass__");
+    if (owner == NULL) {
+        PyErr_Clear();
+        return 1;
+    }
+    reads = !By_SettlesInPlace(owner, twins, BY_SETTLE_DEPTH);
+    Py_DECREF(owner);
+    return reads;
+}
+
 static inline int By_AdoptTwinAttributes(const By_Twins *twins) {
     Py_ssize_t index;
     for (index = 0; index < twins->count; index++) {
@@ -7964,7 +8020,19 @@ static inline int By_AdoptTwinAttributes(const By_Twins *twins) {
             value = PyDict_GetItem(source, key);
             if (value == NULL) continue;
             carried = By_TwinReplacement(value, twins);
-            if (carried == NULL) continue;
+            if (carried == NULL) {
+                if (PyErr_Occurred()) {
+                    Py_DECREF(names);
+                    return -1;
+                }
+                /* left behind, the name would be answered by whatever a base of the type
+                 * holds under it, which is no answer the module body gave */
+                if (_PyType_Lookup((PyTypeObject *)type, key) == NULL
+                    || By_ReadsATwinLayout(value, twins)) {
+                    continue;
+                }
+                carried = Py_NewRef(value);
+            }
             failed = PyDict_SetItem(target, key, carried) < 0;
             Py_DECREF(carried);
             if (failed) {
@@ -9659,6 +9727,88 @@ static inline int By_BodyOutgrewClass(PyObject *bodies, PyObject *statements, Py
     return 0;
 }
 
+/* how a field of a class's layout is reached through its emitted type: by a descriptor in
+ * the type's own dict, by one standing beside a class-level value the class body wrote, or
+ * by the descriptor of the base of ours that laid the field out */
+enum { BY_FIELD_OWN, BY_FIELD_DEFAULTED, BY_FIELD_INHERITED };
+
+typedef struct {
+    const char *name;
+    int reached;
+} By_LaidOutField;
+
+/* whether the class's twin holds anything under the name of one of `fields` that the
+ * emitted type cannot answer the name with, so that init has to leave the module as its
+ * interpreted definition built it
+ *
+ * python keeps a field in the instance's dict, where a class holds nothing under its name,
+ * so whatever the class does hold there is something the emitted type has to model: a
+ * `property` an `__init_subclass__`, a metaclass or a decorator wrote while the class was
+ * made, or one the module body wrote afterwards, takes python's write in `__init__` and
+ * every read, and a plain value stands behind what the instance holds. three things a
+ * class holds there are modelled:
+ *
+ * - the class-level value of a defaulted field, as its statement left it, where that is
+ *   no data descriptor: one would take python's writes, where the value only answers a
+ *   read the instance has nothing of its own for
+ * - the slot python's own `__slots__` made for the field, which is the same storage
+ * - a data descriptor over a field a base of ours lays out. the type publishes nothing of
+ *   its own there, so the adoption carries the descriptor onto it, and every compiled
+ *   access of the field asks the instance's type before it reaches the offset — see
+ *   `By_ArmField`
+ *
+ * anything else under the name of a field the type publishes itself would sit behind the
+ * type's own descriptor, where the adoption leaves it, and a plain value over a field a
+ * base lays out would answer every read the instance's dict ought to. the twin and the
+ * dict it is read against are found as `By_BodyOutgrewClass` finds them, and a class whose
+ * name no longer holds what its statement built is left alone here too */
+static inline int By_FieldWrittenOver(PyObject *bodies, PyObject *statements, PyObject *bound,
+                                      PyObject *dict, const char *name,
+                                      const By_LaidOutField *fields, int rebuilt) {
+    PyObject *body = By_ClassBody(bodies, name);
+    PyObject *statement = By_ClassBody(statements, name);
+    PyObject *twin = PyDict_GetItemString(dict, name);
+    PyObject *now, *key, *held, *written;
+    const By_LaidOutField *field;
+    int modelled;
+    if (rebuilt) {
+        PyObject *record = By_ClassBody(bound, name);
+        if (record == NULL || !PyTuple_Check(record) || PyTuple_GET_SIZE(record) != 2) return 1;
+        statement = PyTuple_GET_ITEM(record, 0);
+        body = PyTuple_GET_ITEM(record, 1);
+    }
+    if (body == NULL || twin == NULL || twin != statement) return 0;
+    if (!PyDict_Check(body) || !PyType_Check(twin)) return 0;
+    now = ((PyTypeObject *)twin)->tp_dict;
+    if (now == NULL) return 0;
+    for (field = fields; field->name != NULL; field++) {
+        key = PyUnicode_FromString(field->name);
+        if (key == NULL) {
+            /* a question that cannot be asked is answered the way that cannot be wrong */
+            PyErr_Clear();
+            return 1;
+        }
+        held = PyDict_GetItem(now, key);
+        written = PyDict_GetItem(body, key);
+        Py_DECREF(key);
+        if (held == NULL) continue;
+        switch (field->reached) {
+        case BY_FIELD_DEFAULTED:
+            modelled = held == written && Py_TYPE(held)->tp_descr_set == NULL;
+            break;
+        case BY_FIELD_INHERITED:
+            modelled = Py_TYPE(held)->tp_descr_set != NULL;
+            break;
+        default:
+            modelled = held == written && Py_IS_TYPE(held, &PyMemberDescr_Type)
+                       && ((PyDescrObject *)held)->d_type == (PyTypeObject *)twin;
+            break;
+        }
+        if (!modelled) return 1;
+    }
+    return 0;
+}
+
 /* the answer a class pattern gives when the attribute it named is simply absent
  *
  * a missing attribute is *no match*, not an error — `case Point(z=1):` against a
@@ -10110,6 +10260,8 @@ typedef struct {
     PyTypeObject *by_owner;
 } By_FieldDefaultObject;
 
+static int By_FieldEntry(PyObject *owner, PyObject **key, const char *name, PyObject **out);
+
 static PyObject *By_FieldDefault_get(PyObject *self, PyObject *object, PyObject *type) {
     By_FieldDefaultObject *field = (By_FieldDefaultObject *)self;
     (void)type;
@@ -10121,7 +10273,15 @@ static PyObject *By_FieldDefault_get(PyObject *self, PyObject *object, PyObject 
                      field->by_name, field->by_owner->tp_name, Py_TYPE(object)->tp_name);
         return NULL;
     }
-    if (!field->by_present(object)) return By_NewRef(*field->by_value);
+    if (!field->by_present(object)) {
+        /* a write that went to the instance's dict is what python's read finds before the
+         * class's value, and the getter, which would ask, is not reached here */
+        PyObject *key = NULL, *held;
+        int found = By_FieldEntry(object, &key, field->by_name, &held);
+        Py_XDECREF(key);
+        if (found != 0) return held;
+        return By_NewRef(*field->by_value);
+    }
     return field->by_get(object, NULL);
 }
 
@@ -10158,26 +10318,23 @@ static PyTypeObject By_FieldDefaultType = {
     .tp_descr_set = By_FieldDefault_set,
 };
 
-/* publish the attribute a defaulted field answers through, replacing the plain copy
+/* publish the attribute a defaulted field answers through, replacing the plain copy, on
+ * the class whose body wrote the value
  *
- * `hold` is set for the class whose body wrote the value: `By_CopyClassConstant` has put
- * it in the type's dict already, and this takes it into the module's cell before the
- * descriptor goes over the top of it. a subclass that inherits the field passes zero and
- * shares the cell, which is what makes the base's value the one a subclass with nothing of
- * its own answers with */
+ * `By_CopyClassConstant` has put the value in the type's dict already, and this takes it
+ * into the module's cell before the descriptor goes over the top of it. a subclass that
+ * inherits the field publishes nothing of its own and reaches this descriptor, which is
+ * what makes the base's value the one a subclass with nothing of its own answers with */
 static inline int By_HoldFieldDefault(PyTypeObject *type, const char *name, PyObject **cell,
-                                      int hold, getter get, setter set,
-                                      By_FieldPresent present) {
+                                      getter get, setter set, By_FieldPresent present) {
     By_FieldDefaultObject *field;
-    if (hold) {
-        PyObject *value = PyDict_GetItemString(type->tp_dict, name); /* borrowed */
-        if (value == NULL) {
-            PyErr_Format(PyExc_SystemError, "`%s.%s` has a class-level value and was never bound",
-                         type->tp_name, name);
-            return -1;
-        }
-        Py_XSETREF(*cell, By_NewRef(value));
+    PyObject *value = PyDict_GetItemString(type->tp_dict, name); /* borrowed */
+    if (value == NULL) {
+        PyErr_Format(PyExc_SystemError, "`%s.%s` has a class-level value and was never bound",
+                     type->tp_name, name);
+        return -1;
     }
+    Py_XSETREF(*cell, By_NewRef(value));
     if (PyType_Ready(&By_FieldDefaultType) < 0) return -1;
     field = PyObject_GC_New(By_FieldDefaultObject, &By_FieldDefaultType);
     if (field == NULL) return -1;
@@ -10235,6 +10392,9 @@ static inline void By_ArmField(ByAccessorLicence *licence, PyObject *type, const
 
 #ifdef BY_LICENCE_RECHECK
 
+static PyObject *By_InstanceExtras(PyObject *owner);
+static PyTypeObject By_InstanceDictType;
+
 /* re-ask the lookup a field read or written at its offset skipped: that the receiver is
  * exactly the class, the class answers a read (or, where `writes`, a write) the generic way,
  * and the name still resolves on the class to the descriptor this module published for the
@@ -10275,8 +10435,8 @@ static void By_RecheckField(PyObject *o, PyObject *type, const char *class_name,
         return;
     }
     PyObject *found = _PyType_Lookup(owner, key);
-    Py_DECREF(key);
     if (found == NULL) {
+        Py_DECREF(key);
         By_LicenceFailed(class_name, name, "the name no longer resolves on the class", NULL);
         return;
     }
@@ -10285,9 +10445,21 @@ static void By_RecheckField(PyObject *o, PyObject *type, const char *class_name,
                     || (Py_IS_TYPE(found, &By_FieldDefaultType)
                         && ((By_FieldDefaultObject *)found)->by_get == get);
     if (!published) {
+        Py_DECREF(key);
         By_LicenceFailed(class_name, name,
                          "the class no longer publishes the compiled field", Py_TYPE(found)->tp_name);
+        return;
     }
+    /* a mapping handed out names the field beside the layout, and the licence compared the
+     * two; a plain dict holding the name holds what the layout does not */
+    PyObject *extras = By_InstanceExtras(o);
+    int held = extras != NULL && PyDict_Check(extras)
+                       && !Py_IS_TYPE(extras, &By_InstanceDictType)
+                   ? PyDict_Contains(extras, key)
+                   : 0;
+    Py_DECREF(key);
+    if (held < 0) PyErr_Clear();
+    if (held != 0) By_LicenceFailed(class_name, name, "the instance's dict holds the field", NULL);
 }
 
 #endif /* BY_LICENCE_RECHECK */
@@ -10343,6 +10515,9 @@ typedef struct {
      * never wrote one, and python's `__dict__` does not name a class attribute. every
      * other field reports its own absence by raising, which the read below reads */
     By_FieldPresent present;
+    /* the field's own getter, which a read of the mapping goes through for the reason the
+     * setter below is written through */
+    getter get;
     /* the field's own setter, which also deletes, and NULL where the class publishes
      * none. a write through `__dict__` naming the field is a write of the field, and
      * reaching it through the setter rather than the attribute is what keeps a subclass's
@@ -10375,28 +10550,215 @@ static PyObject **By_InstanceDictSlot(PyObject *owner) {
     return (PyObject **)((char *)owner + offset);
 }
 
+/* `By_InstanceExtras` of an instance keeping a managed dict */
+BY_COLD PyObject *By_ManagedExtras(PyObject *owner) {
+    PyObject **slot = _PyObject_GetDictPtr(owner);
+    return slot == NULL ? NULL : *slot;
+}
+
 /* the dict an emitted instance keeps beside its layout, borrowed, or NULL
  *
  * read rather than asked for, for the reason [`By_DictShadowsAt`] gives, and because
  * `PyObject_GenericGetDict` *creates* one — an instance that was only ever looked at
- * would come away carrying an empty dict it never needed */
-static PyObject *By_InstanceExtras(PyObject *owner) {
-    PyObject **slot = By_InstanceDictSlot(owner);
-    return slot == NULL ? NULL : *slot;
+ * would come away carrying an empty dict it never needed
+ *
+ * an emitted type keeps its dict in a word of its own or in its base's, but a class python
+ * derives from one with no dict word at all is given a managed dict, which only a call
+ * reaches: `type("R", (D,), {})` over a `class D(dict)` keeps there what a write past a
+ * value `R` holds under a field's name put in it. 3.13 answers that call for a type keeping
+ * its attributes inline by building the dict first, and a type laying out a field is never
+ * one of those, since its instances are bigger than an `object` */
+BY_HOT PyObject *By_InstanceExtras(PyObject *owner) {
+    Py_ssize_t offset = Py_TYPE(owner)->tp_dictoffset;
+    if (BY_LIKELY(offset > 0)) return *(PyObject **)((char *)owner + offset);
+    return offset == 0 ? NULL : By_ManagedExtras(owner);
+}
+
+static PyTypeObject By_InstanceDictType;
+
+/* `By_FieldEntry` of an instance keeping a dict, which is every read of a field through its
+ * descriptor once a `__dict__` has been handed out */
+BY_HOT int By_LookUpFieldEntry(PyObject *extras, PyObject **key, const char *name,
+                               PyObject **out) {
+    PyObject *held;
+    if (!PyDict_Check(extras)) return 0;
+    if (*key == NULL && (*key = PyUnicode_InternFromString(name)) == NULL) return -1;
+    held = PyDict_GetItemWithError(extras, *key);
+    if (held == NULL) return PyErr_Occurred() ? -1 : 0;
+    *out = By_NewRef(held);
+    return 1;
+}
+
+/* what an instance's dict holds under the name of one of its layout fields: 1 with a new
+ * reference in `out`, 0 where it holds nothing under the name, and -1 with an exception
+ * set. `key` caches the name, and a NULL there is filled with an interned copy the caller
+ * keeps
+ *
+ * python keeps a field in the instance's dict, where an emitted instance keeps it in its
+ * layout, so the dict holds the name only where python's own write went past the layout:
+ * a class ahead of the one publishing the field held a value under the name that is no
+ * data descriptor, or the publishing class's descriptor had been written over, and the
+ * write landed in the dict as python's does. a write that reaches the layout afterwards
+ * takes the entry out again (see `By_DropFieldEntry`), or names it in a mapping `__dict__`
+ * handed out. compiled code reads and writes the layout directly only where
+ * `By_FieldUnheld` finds the instance's dict agreeing with it, which an instance whose
+ * `__class__` was set to the class after such a write does not. so an entry here is never
+ * older than what the layout holds, and is the one python's dict holds */
+BY_HOT int By_FieldEntry(PyObject *owner, PyObject **key, const char *name, PyObject **out) {
+    PyObject *extras = By_InstanceExtras(owner);
+    *out = NULL;
+    if (extras == NULL) return 0;
+    return By_LookUpFieldEntry(extras, key, name, out);
+}
+
+/* `By_DropFieldEntry` of an instance keeping a dict */
+static int By_DropEntryIn(PyObject *extras, PyObject **key, const char *name, int deleting) {
+    int held;
+    if (!PyDict_Check(extras)) return 0;
+    if (!deleting && Py_IS_TYPE(extras, &By_InstanceDictType)) return 0;
+    if (*key == NULL && (*key = PyUnicode_InternFromString(name)) == NULL) return -1;
+    held = PyDict_Contains(extras, *key);
+    if (held <= 0) return held;
+    /* a mapping handed out is a `dict` subclass whose own writes reach the layout, so the
+     * entry is taken out of its storage directly */
+    return PyDict_DelItem(extras, *key) < 0 ? -1 : 1;
+}
+
+/* take a field's entry out of an instance's dict, for a write or a delete that has just
+ * reached the layout: 1 where there was one, 0 where there was none, and -1 with an
+ * exception set
+ *
+ * a mapping `__dict__` handed out keeps its entry on a write, which has already named
+ * there what the layout now holds, in the place python's dict keeps the name; `deleting`
+ * takes the entry out of that mapping too */
+BY_HOT int By_DropFieldEntry(PyObject *owner, PyObject **key, const char *name, int deleting) {
+    PyObject *extras = By_InstanceExtras(owner);
+    if (extras == NULL) return 0;
+    return By_DropEntryIn(extras, key, name, deleting);
+}
+
+/* whether a field of an instance whose type is exactly the class publishing it may be read
+ * and written at its offset, given the dict `dict` the instance keeps beside its layout:
+ * 1 where that dict holds nothing under the field's name, 0 where it holds what the layout
+ * cannot be shown to hold, and 2 with the entry, borrowed, in `entry` where a mapping
+ * `__dict__` handed out holds one, for the caller to compare with the layout
+ *
+ * the field's descriptor stands under the name, so python's dict is what answers for it,
+ * and an entry no write through the layout put there is what python's read finds. one
+ * gets there by `__class__`: an instance of a class over this one keeps a write in its dict
+ * where that class held a value under the name, and `o.__class__ = Base` afterwards keeps
+ * the dict as it was. a plain dict holding the name is never written by compiled code, so
+ * a store at the offset would leave the entry standing however the two compare, while a
+ * mapping handed out is given every write the layout takes, and agrees with it until
+ * something writes the mapping past it
+ *
+ * a question that cannot be asked is answered the way that cannot be wrong, by taking the
+ * attribute protocol, which asks it again and raises what python raises */
+static int By_FieldEntryIn(PyObject *dict, PyObject **key, const char *name,
+                           PyObject **entry) {
+    PyObject *held;
+    if (!PyDict_Check(dict)) return 0;
+    if (*key == NULL && (*key = PyUnicode_InternFromString(name)) == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    held = PyDict_GetItemWithError(dict, *key);
+    if (held == NULL) {
+        if (!PyErr_Occurred()) return 1;
+        PyErr_Clear();
+        return 0;
+    }
+    if (!Py_IS_TYPE(dict, &By_InstanceDictType)) return 0;
+    *entry = held;
+    return 2;
+}
+
+/* `By_FieldEntryIn` for each representation a field keeps, answering whether the field
+ * stands at its offset. `present` is whether the layout holds a value at all, and `held`
+ * is that value; an entry agrees with it only where reading the layout answers what
+ * python's read of the entry does
+ *
+ * a field kept as an object agrees only with the very object, and one kept unboxed agrees
+ * with an exact `int`, `float` or `bool` of the same value, which is what its read boxes:
+ * a float is compared bit for bit, so `-0.0` and a `nan` differ from `0.0` and from each
+ * other as their boxes would. a representation with no comparison here takes the
+ * protocol wherever the mapping holds the name */
+BY_COLD char By_FieldUnheld(PyObject *dict, PyObject **key, const char *name) {
+    PyObject *entry;
+    return (char)(By_FieldEntryIn(dict, key, name, &entry) == 1);
+}
+
+BY_COLD char By_FieldUnheldObject(PyObject *dict, PyObject **key, const char *name,
+                                  int present, PyObject *held) {
+    PyObject *entry;
+    int found = By_FieldEntryIn(dict, key, name, &entry);
+    if (found != 2) return (char)found;
+    return (char)(present && entry == held);
+}
+
+BY_COLD char By_FieldUnheldInt(PyObject *dict, PyObject **key, const char *name,
+                               int present, ByTagged held) {
+    PyObject *entry;
+    Py_ssize_t value;
+    int found = By_FieldEntryIn(dict, key, name, &entry);
+    if (found != 2) return (char)found;
+    if (!present) return 0;
+    if (!By_IsShort(held)) return (char)(entry == By_LongOf(held));
+    if (!PyLong_CheckExact(entry)) return 0;
+    value = PyLong_AsSsize_t(entry);
+    if (value == -1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        return 0;
+    }
+    return (char)(value == By_ShortValue(held));
+}
+
+BY_COLD char By_FieldUnheldFloat(PyObject *dict, PyObject **key, const char *name,
+                                 int present, double held) {
+    PyObject *entry;
+    double value;
+    int found = By_FieldEntryIn(dict, key, name, &entry);
+    if (found != 2) return (char)found;
+    if (!present || !PyFloat_CheckExact(entry)) return 0;
+    value = PyFloat_AS_DOUBLE(entry);
+    return (char)(memcmp(&value, &held, sizeof value) == 0);
+}
+
+BY_COLD char By_FieldUnheldBool(PyObject *dict, PyObject **key, const char *name,
+                                int present, char held) {
+    PyObject *entry;
+    int found = By_FieldEntryIn(dict, key, name, &entry);
+    if (found != 2) return (char)found;
+    return (char)(present && entry == (held ? Py_True : Py_False));
 }
 
 /* one layout field's value: 1 with a new reference, 0 when the instance has none, and
  * -1 with an exception set
  *
- * the value comes from the attribute rather than from the field's getter, because the
- * attribute is where python's own precedence is applied — a class publishing no setters
- * leaves its fields as non-data descriptors, and a name written onto such an instance
- * goes to the dict and shadows the layout from then on */
+ * a field is what python keeps in the instance's dict, so it is read the way that dict is:
+ * through the field's own getter, whatever the instance's type answers the name with,
+ * which answers with the dict's own entry where a write went there instead of the layout
+ * (see `By_FieldEntry`). a subclass whose `property` took the write in `__init__` leaves
+ * the field unwritten, and python's `vars()` leaves the name out, while one put on the
+ * class after the field was written leaves it in. a field with a presence predicate is
+ * asked the dict itself where the layout holds nothing, since its getter is never reached
+ * there
+ *
+ * a class publishing no setters leaves its fields as non-data descriptors, and a name
+ * written onto such an instance goes to the dict and shadows the layout from then on, so
+ * the attribute is read there instead, since that is where python's own precedence is
+ * applied */
 static int By_InstanceDictField(PyObject *owner, const By_DictField *field, PyObject **out) {
     PyObject *value;
     *out = NULL;
-    if (field->present != NULL && !field->present(owner)) return 0;
-    value = PyObject_GetAttrString(owner, field->name);
+    if (field->present != NULL && !field->present(owner)) {
+        PyObject *key = NULL;
+        int held = By_FieldEntry(owner, &key, field->name, out);
+        Py_XDECREF(key);
+        return held;
+    }
+    value = field->set != NULL ? field->get(owner, NULL)
+                               : PyObject_GetAttrString(owner, field->name);
     if (value == NULL) {
         if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return -1;
         PyErr_Clear();
@@ -10450,8 +10812,6 @@ static PyObject *By_InstanceMapping(PyObject *owner, const By_DictField *fields)
     }
     return out;
 }
-
-static PyTypeObject By_InstanceDictType;
 
 /* what an emitted class answers `__dict__` with, and what it keeps in its dict word from
  * then on
@@ -11044,8 +11404,15 @@ static inline int By_PublishSlottedState(PyObject *type) {
  * pair, wherever the instance has one written; one it has not is left out */
 static inline PyObject *By_InstanceState(PyObject *owner, const By_DictField *fields,
                                          const char *const *slots) {
-    PyObject *state = By_InstanceMapping(owner, fields);
-    PyObject *held, *pair;
+    PyObject *extras = By_InstanceExtras(owner);
+    PyObject *state, *held, *pair;
+    /* a mapping already handed out is kept as the object acquires its state, in the order
+     * python's dict would hold it, where one built afresh puts the layout first */
+    if (extras != NULL && Py_IS_TYPE(extras, &By_InstanceDictType)) {
+        state = PyDict_Copy(extras);
+    } else {
+        state = By_InstanceMapping(owner, fields);
+    }
     if (state == NULL) return NULL;
     if (PyDict_Size(state) == 0) {
         Py_SETREF(state, By_NewRef(Py_None));

@@ -119,8 +119,14 @@ the layout stays the storage and a published `__dict__` is a real `dict` that ev
 write to the instance updates, so a reference held across a later write cannot go
 stale, and `isinstance(vars(o), dict)` holds for the code that tests it. the mapping
 is installed in the instance's dict word, which is what lets python's own attribute
-machinery put a stray name straight into it. a field read pays nothing for any of
-this; a field write pays one test of that word.
+machinery put a stray name straight into it. a field write pays one test of that word,
+and so does a field read of a class something extends, which compiled code reads at its
+offset only where the word holds no dict naming the field otherwise than the layout — see
+[an instance's `__class__` reassigned](#an-instances-__class__-reassigned). an instance
+whose word holds a dict, a mapping handed out or one holding a stray name, pays a lookup of
+the field's name in it besides, which is several times what the read costs without one,
+and still about half of a read through the attribute. a read of a class nothing extends
+pays nothing.
 
 one difference is loud: `type(vars(o))` names the mapping rather than `dict`.
 
@@ -1468,6 +1474,62 @@ from the class the decorator handed back. `setattr(Point, "__repr__", f)` after 
 `data class Point`, or a write over one of its fields, leaves the module interpreted, and
 what the decorator wrote itself does not
 
+### a name written onto a class over a field
+
+python keeps what `__init__` assigns in the instance's dict, where a class holds nothing
+under the name. an emitted class keeps it in its layout instead, and reaches it through a
+descriptor in the type's dict: the class that lays the field out publishes it, and a class
+over that one reaches the same descriptor through its base, as python reaches an instance
+attribute through no class at all. so whatever a class comes to hold under a field's name
+stands where python's class holds nothing, and once the module body has run, init reads
+each class for it:
+
+- a data descriptor — a `property`, or anything else with a `__set__` — over a field a base
+    of the module's own lays out is carried onto the class and honoured. compiled code
+    reaches a field at its offset only after asking the instance's type, and an instance
+    whose type answers the name with anything but the field's own descriptor is read and
+    written through the attribute, as python reads and writes it. it is the same whatever
+    wrote it: an assignment or a `setattr` in the module body, a class decorator, a
+    metaclass's `__prepare__` or `__init__`, an `__init_subclass__` or a `__set_name__`
+- anything else, and anything at all over a field the class lays out itself, leaves the
+    whole module interpreted
+
+```python
+class Base:
+    def __init__(self) -> None:
+        self.x = 1
+
+
+class Sub(Base): ...
+
+
+Sub.x = property(lambda self: 10, lambda self, v: None)  # carried: `Sub().x` is 10 in both
+# where the module writes this instead
+Base.x = property(lambda self: 10)  # the module runs interpreted
+```
+
+the instance's `vars()`, and the state `copy` and `pickle` take from it, name a field only
+where the instance holds one, as python's dict does: a field a subclass's `property` took
+the write for is left out, and one written before a `property` was put over it is kept. a
+write python makes past a value the class holds under the name that is no data descriptor
+lands in the instance's dict, as python's does, and that entry is what a read of the field
+answers, and what `vars()` names where the layout puts the field, until a write reaching
+the field's own descriptor again takes its place
+
+once the module has been imported, a class another class extends takes a write as python's
+does, and a data descriptor written onto it, or onto a class over it, is honoured the same
+way: `Base.x = property(...)` from another module reaches every instance of `Base` and of
+the classes over it. a plain value is not. written over a field after import, it stands
+where python looks in the instance's dict, and an instance holding the field answers with
+the value rather than its own:
+
+```python
+# from another module, once `mod` has been imported
+o = mod.Base()
+mod.Base.x = 5
+o.x  # python: 1; compiled: 5
+```
+
 ### a class another module derives from
 
 a class another module of the project derives from is emitted as a mutable type, which
@@ -1539,10 +1601,10 @@ isinstance(pkg.b.Sub(), pkg.a.Base)  # python: True; compiled: False
 
 and a class made by a call rather than a statement — `type(name, bases, ns)`,
 `types.new_class` — is not read either. it derives from whatever type the name holds: one
-nothing derives from is immutable and refuses to be a base, and a mutable one takes it, but
-a `property` in its namespace named for a field is passed over by the base's compiled
-`__init__`, which writes the field itself, so the instance's `vars()`, and what `copy` and
-`pickle` take from it, hold both:
+nothing derives from is immutable and refuses to be a base, and a mutable one takes it. a
+`property` in such a class's namespace named for a field is honoured, as one in a class
+statement's is — see [a name written onto a class over a
+field](#a-name-written-onto-a-class-over-a-field):
 
 ```python
 class Root:
@@ -1560,7 +1622,7 @@ class Lone:
 # from another module
 type("L", (mod.Lone,), {})  # python: a class; compiled: TypeError: type 'Lone' is not an acceptable base type
 P = type("P", (mod.Root,), {"x": property(getter, setter)})
-vars(P(1))  # python: what the setter stored; compiled: that, and `x` beside it
+vars(P(1))  # both: what the setter stored, and no `x`
 ```
 
 ### an instance's `__class__` reassigned
@@ -1611,6 +1673,26 @@ mod.Lone().__class__ = mod.Base  # python: moved; compiled: TypeError
 where python refuses too — an instance of a class written in python moved to `int` — the
 two refuse with the same words. the refusal is what keeps a method reached directly working
 on the layout its class was compiled with
+
+a class python derives from a compiled one at run time lays its instances out as its base
+does, so the move between the two is taken either way, and the instance keeps its dict. a
+write python made past a value the derived class held under a field's name is in that
+dict rather than in the layout, as [a name written onto a class over a
+field](#a-name-written-onto-a-class-over-a-field) says, and once the instance is moved onto
+the compiled class its reads answer with that entry, as python's do. compiled code reads
+and writes a field at its offset only where the instance's dict holds nothing under the
+field's name, or is a `__dict__` handed out naming the very value the layout holds, and
+otherwise goes through the field's descriptor, which answers with the entry:
+
+```python
+# from another module
+R = type("R", (mod.Base,), {})
+o = R()
+R.x = 0
+o.put(5)  # lands in o's dict: `R.x` stands ahead of the field
+o.__class__ = mod.Base
+o.get()  # both: 5
+```
 
 ### the `__new__` a class with an unset field publishes
 

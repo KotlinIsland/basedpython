@@ -53605,6 +53605,626 @@ print(type(a.Base.get).__name__ == type(a.Other.get).__name__ == ('method_descri
 }
 
 #[test]
+fn a_property_put_over_a_field_outside_the_class_body_takes_python_s_writes() {
+    // each class of `b` comes to hold a `property` under the name of the field `a.Base`
+    // lays out, by a way other than its body binding it. the base's compiled `__init__`
+    // asks the instance's type, so the setter takes its write and the field is never
+    // written: the instance's `vars()`, and what `copy` and `pickle` take from it, hold
+    // only what the setter stored, as python's do. `P`, made by a call, is the same
+    let Some(project) = AgreeingProject::new(
+        "derivedpropertyover",
+        &[
+            (
+                "a",
+                "\
+class Base:
+    def __init__(self) -> None:
+        self.x = 1
+
+    def get(self) -> int:
+        return self.x
+
+class Kid(Base):
+    pass
+",
+            ),
+            (
+                "b",
+                "\
+from a import Base
+
+def _set(s: object, v: object) -> None:
+    s.__dict__[\"seen\"] = v
+
+def _ten(s: object) -> int:
+    return 10
+
+def _twenty(s: object) -> int:
+    return 20
+
+def _thirty(s: object) -> int:
+    return 30
+
+def _forty(s: object) -> int:
+    return 40
+
+def _fifty(s: object) -> int:
+    return 50
+
+def _sixty(s: object) -> int:
+    return 60
+
+def _seventy(s: object) -> int:
+    return 70
+
+class Assigned(Base):
+    pass
+
+Assigned.x = property(_ten, _set)
+
+class Set(Base):
+    pass
+
+setattr(Set, \"x\", property(_twenty, _set))
+
+def deco(cls):
+    cls.x = property(_thirty, _set)
+    return cls
+
+@deco
+class Decorated(Base):
+    pass
+
+class Mid(Base):
+    def __init_subclass__(cls) -> None:
+        cls.x = property(_forty, _set)
+
+class Hooked(Mid):
+    pass
+
+class Meta(type):
+    def __init__(cls, name, bases, ns):
+        super().__init__(name, bases, ns)
+        cls.x = property(_fifty, _set)
+
+class Made(Base, metaclass=Meta):
+    pass
+
+class Prepared(type):
+    @classmethod
+    def __prepare__(mcs, name, bases, **kw):
+        return {\"x\": property(_sixty, _set)}
+
+class Namespaced(Base, metaclass=Prepared):
+    pass
+
+class Named:
+    def __set_name__(self, owner, name):
+        owner.x = property(_seventy, _set)
+
+class Owned(Base):
+    marker = Named()
+",
+            ),
+        ],
+        &["Decorated", "Mid", "Hooked"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import a, b, copy, pickle
+for c in (b.Assigned, b.Set, b.Decorated, b.Hooked, b.Made, b.Namespaced, b.Owned):
+    o = c()
+    print(c.__name__, o.x, o.get(), vars(o), vars(copy.copy(o)), vars(pickle.loads(pickle.dumps(o))))
+P = type('P', (a.Base,), {'x': property(b._ten, b._set)})
+p = P()
+print(p.x, p.get(), vars(p), vars(copy.deepcopy(p)))
+print(type(a.Base.get).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "\
+Assigned 10 10 {'seen': 1} {'seen': 1} {'seen': 1}
+Set 20 20 {'seen': 1} {'seen': 1} {'seen': 1}
+Decorated 30 30 {'seen': 1} {'seen': 1} {'seen': 1}
+Hooked 40 40 {'seen': 1} {'seen': 1} {'seen': 1}
+Made 50 50 {'seen': 1} {'seen': 1} {'seen': 1}
+Namespaced 60 60 {'seen': 1} {'seen': 1} {'seen': 1}
+Owned 70 70 {'seen': 1} {'seen': 1} {'seen': 1}
+10 10 {'seen': 1} {'seen': 1}
+True",
+    );
+}
+
+#[test]
+fn a_property_put_on_a_base_after_import_reaches_every_class_over_it() {
+    // the class over `Base` reaches the field through `Base`'s own descriptor rather than
+    // one of its own, so a `property` written onto `Base` once the module is imported
+    // stands ahead of the field for its instances too, and `Sub.x`, written in `b`'s body,
+    // still stands ahead of that
+    let Some(project) = AgreeingProject::new(
+        "derivedpropertyafter",
+        &[
+            (
+                "a",
+                "\
+class Base:
+    def __init__(self) -> None:
+        self.x = 1
+
+    def get(self) -> int:
+        return self.x
+
+class Kid(Base):
+    pass
+
+class Grown(Base):
+    def __init__(self) -> None:
+        super().__init__()
+        self.y = 2
+
+    def both(self) -> int:
+        return self.x + self.y
+",
+            ),
+            (
+                "b",
+                "\
+from a import Base
+
+def _ten(s: object) -> int:
+    return 10
+
+class Sub(Base):
+    pass
+
+Sub.x = property(_ten)
+",
+            ),
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import a, b
+held = a.Kid()
+def _set(s, v):
+    s.__dict__['seen'] = v
+a.Base.x = property(lambda s: 90, _set)
+for o in (a.Base(), a.Kid(), a.Grown(), held):
+    print(o.x, o.get(), vars(o))
+print(a.Grown().both(), b.Sub.x.fget(None), tried(b.Sub).split(':')[0])
+print(type(a.Base.get).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "\
+90 90 {'seen': 1}
+90 90 {'seen': 1}
+90 90 {'seen': 1, 'y': 2}
+90 90 {'x': 1}
+92 10 AttributeError
+True",
+    );
+}
+
+#[test]
+fn a_property_put_over_a_field_in_the_module_body_is_carried_or_stands_the_module_down() {
+    // over a field the base lays out, the `property` is carried onto `Sub` and honoured.
+    // over the field `Base` lays out itself, or as a plain value, nothing the emitted type
+    // publishes can answer for it, and the module is left as its interpreted definition
+    // built it
+    let carried = agree_python_built(
+        "propertyoverfield",
+        "\
+class Base:
+    def __init__(self) -> None:
+        self.x = 1
+
+    def get(self) -> int:
+        return self.x
+
+
+class Sub(Base):
+    pass
+
+
+def _set(s: object, v: object) -> None:
+    s.__dict__[\"seen\"] = v
+
+
+Sub.x = property(lambda s: 10, _set)
+
+
+def made() -> object:
+    o = Sub()
+    return (o.x, o.get(), vars(o), vars(__import__(\"copy\").copy(o)))
+",
+        &["m.made()", "m.Sub().get()"],
+    );
+    // the agreement above holds as well where the module was left interpreted, and the
+    // carried `property` is only answered by the emitted type where it was not
+    if let (Some(dir), Some((python, _))) = (carried, environment()) {
+        let kind = run(
+            &python,
+            &dir,
+            "import by_diff_propertyoverfield as m\nprint(type(m.Base.get).__name__)\n",
+        );
+        assert_eq!(kind, "method_descriptor");
+    }
+    agree_python(
+        "propertyoverownfield",
+        "\
+class Base:
+    def __init__(self) -> None:
+        self.x = 1
+
+    def get(self) -> int:
+        return self.x
+
+
+class Sub(Base):
+    pass
+
+
+Base.x = property(lambda s: 10, lambda s, v: None)
+",
+        &[
+            "(m.Base().x, m.Base().get(), vars(m.Base()), vars(m.Sub()))",
+            "type(m.Base.get).__name__",
+        ],
+    );
+    agree_python(
+        "valueoverfield",
+        "\
+class Base:
+    def __init__(self) -> None:
+        self.x = 1
+
+    def get(self) -> int:
+        return self.x
+
+
+class Sub(Base):
+    pass
+
+
+Sub.x = 5
+",
+        &[
+            "(m.Sub().x, m.Sub().get(), vars(m.Sub()), m.Sub.x)",
+            "type(m.Base.get).__name__",
+        ],
+    );
+}
+
+#[test]
+fn a_field_python_s_write_left_in_the_dict_is_what_every_read_of_it_answers() {
+    // a class holding a value under a field's name that is no data descriptor stands ahead
+    // of the field's own descriptor, so python's write in `put` goes to the instance's dict
+    // and the layout keeps what it held before. the field's getter, the instance's
+    // `vars()` and the state `copy` and `pickle` take all answer with the entry, in the
+    // place the layout gives the field, and a write that reaches the layout again, or a
+    // delete, takes the entry out. `Defaulted` publishes its field beside a class-level
+    // value, and an instance holding only the entry answers with it rather than that value
+    let Some(project) = AgreeingProject::new(
+        "fieldentry",
+        &[
+            (
+                "a",
+                "\
+class Base:
+    def __init__(self) -> None:
+        self.x = 1
+        self.y = 2
+
+    def get(self) -> int:
+        return self.x
+
+    def put(self, v: int) -> None:
+        self.x = v
+
+    def drop(self) -> None:
+        del self.x
+
+
+class Defaulted:
+    x = 0
+
+    def __init__(self) -> None:
+        self.x = 1
+        self.y = 2
+
+    def get(self) -> int:
+        return self.x
+",
+            ),
+            (
+                "b",
+                "\
+from a import Base, Defaulted
+
+
+def _seventy() -> int:
+    return 70
+
+
+def _eighty(s: object) -> int:
+    return 80
+
+
+class P(Base):
+    pass
+
+
+class NonData(Base):
+    pass
+
+
+NonData.x = staticmethod(_seventy)
+
+
+class Fn(Base):
+    pass
+
+
+Fn.x = _eighty
+
+
+class OnDefaulted(Defaulted):
+    pass
+",
+            ),
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import a, b, copy, pickle
+def show(o):
+    return (tried(lambda: o.x), tried(o.get), dict(vars(o)), dict(vars(copy.copy(o))))
+Q = type('Q', (a.Base,), {})
+o = Q()
+Q.x = 0
+o.put(5)
+print(show(o))
+held = vars(o)
+del Q.x
+print(show(o))
+o.put(6)
+print(show(o), dict(held))
+p = b.P()
+b.P.x = 0
+p.put(5)
+print(show(p), vars(pickle.loads(pickle.dumps(p))))
+print(vars(b.NonData()), vars(b.Fn()), list(b.Fn().__getstate__()))
+n = b.NonData()
+del b.NonData.x
+print(show(n))
+R = type('R', (a.Base,), {'x': 0})
+r = R()
+del R.x
+print(show(r), tried(r.drop), show(r), tried(r.drop))
+r.put(7)
+print(r.x, r.get(), sorted(vars(r).items()))
+d = b.OnDefaulted()
+b.OnDefaulted.x = 9
+d.__init__()
+del b.OnDefaulted.x
+print(show(d))
+e = a.Base()
+a.Base.x = 0
+e.put(5)
+print(show(e))
+print(type(a.Base.get).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "\
+(5, 5, {'x': 5, 'y': 2}, {'x': 5, 'y': 2})
+(5, 5, {'x': 5, 'y': 2}, {'x': 5, 'y': 2})
+(6, 6, {'x': 6, 'y': 2}, {'x': 6, 'y': 2}) {'x': 6, 'y': 2}
+(5, 5, {'x': 5, 'y': 2}, {'x': 5, 'y': 2}) {'x': 5, 'y': 2}
+{'x': 1, 'y': 2} {'x': 1, 'y': 2} ['x', 'y']
+(1, 1, {'x': 1, 'y': 2}, {'x': 1, 'y': 2})
+(1, 1, {'x': 1, 'y': 2}, {'x': 1, 'y': 2}) None (\"AttributeError: 'R' object has no attribute 'x'\", \"AttributeError: 'R' object has no attribute 'x'\", {'y': 2}, {'y': 2}) AttributeError: 'R' object has no attribute 'x'
+7 7 [('x', 7), ('y', 2)]
+(1, 1, {'x': 1, 'y': 2}, {'x': 1, 'y': 2})
+(5, 5, {'x': 5, 'y': 2}, {'x': 5, 'y': 2})
+True",
+    );
+}
+
+#[test]
+fn an_instance_given_the_class_by_assigning_its_class_reads_what_its_dict_holds() {
+    // python's write past a value a class over `Base` holds under a field's name lands in
+    // the instance's dict, and `o.__class__ = a.Base` afterwards keeps that dict as it was.
+    // the instance is then exactly the class whose fields compiled code reads and writes at
+    // their offsets, while python's read answers with the dict. a plain dict holding the
+    // name, or a mapping `__dict__` handed out that names another value than the layout,
+    // sends the access through the field's descriptor; the float is compared bit for bit,
+    // so `-0.0` in the mapping over `0.0` in the layout is not taken for it
+    let Some(project) = AgreeingProject::new(
+        "classswap",
+        &[
+            (
+                "a",
+                "\
+class Base:
+    def __init__(self) -> None:
+        self.x = 1
+        self.f = 0.0
+        self.s = 'a'
+        self.b = False
+
+    def get(self) -> int:
+        return self.x
+
+    def put(self, v: int) -> None:
+        self.x = v
+
+    def bump(self) -> int:
+        self.x = self.x + 1
+        return self.x
+
+    def drop(self) -> None:
+        del self.x
+
+    def read(self) -> tuple[float, str, bool]:
+        return (self.f, self.s, self.b)
+
+    def write(self, f: float, s: str, b: bool) -> None:
+        self.f = f
+        self.s = s
+        self.b = b
+",
+            ),
+            (
+                "b",
+                "\
+from a import Base
+
+
+class P(Base):
+    pass
+",
+            ),
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import a
+def show(o):
+    return (tried(lambda: o.x), tried(o.get), tried(o.read), dict(vars(o)))
+def moved(view):
+    R = type('R', (a.Base,), {})
+    o = R()
+    if view:
+        vars(o)
+    R.x = 0
+    R.f = 0
+    R.s = 0
+    R.b = 0
+    o.put(5)
+    o.write(-0.0, 'z', True)
+    o.__class__ = a.Base
+    return o
+for view in (False, True):
+    o = moved(view)
+    print(show(o))
+    o.put(7)
+    o.write(2.5, 'w', False)
+    print(show(o))
+    o = moved(view)
+    print(o.bump(), show(o))
+    o = moved(view)
+    o.drop()
+    print(show(o))
+R = type('R', (a.Base,), {})
+o = R.__new__(R)
+R.x = 0
+o.x = 5
+o.__class__ = a.Base
+print(tried(o.get), tried(o.read))
+o = a.Base()
+held = vars(o)
+o.put(3)
+o.write(1.5, 'q', True)
+print(show(o), held)
+print(type(a.Base.get).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "\
+(5, 5, (-0.0, 'z', True), {'x': 5, 'f': -0.0, 's': 'z', 'b': True})
+(7, 7, (2.5, 'w', False), {'x': 7, 'f': 2.5, 's': 'w', 'b': False})
+6 (6, 6, (-0.0, 'z', True), {'x': 6, 'f': -0.0, 's': 'z', 'b': True})
+(\"AttributeError: 'Base' object has no attribute 'x'\", \"AttributeError: 'Base' object has no attribute 'x'\", (-0.0, 'z', True), {'f': -0.0, 's': 'z', 'b': True})
+(5, 5, (-0.0, 'z', True), {'x': 5, 'f': -0.0, 's': 'z', 'b': True})
+(7, 7, (2.5, 'w', False), {'x': 7, 'f': 2.5, 's': 'w', 'b': False})
+6 (6, 6, (-0.0, 'z', True), {'x': 6, 'f': -0.0, 's': 'z', 'b': True})
+(\"AttributeError: 'Base' object has no attribute 'x'\", \"AttributeError: 'Base' object has no attribute 'x'\", (-0.0, 'z', True), {'f': -0.0, 's': 'z', 'b': True})
+5 AttributeError: 'Base' object has no attribute 'f'
+(3, 3, (1.5, 'q', True), {'x': 3, 'f': 1.5, 's': 'q', 'b': True}) {'x': 3, 'f': 1.5, 's': 'q', 'b': True}
+True",
+    );
+}
+
+#[test]
+fn a_field_python_s_write_left_in_a_managed_dict_is_what_its_getter_answers() {
+    // a class keeping its fields past a base's instance is a 3.12 type
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 12))) {
+        return;
+    }
+    // `D` keeps its fields past `dict`'s instance and has no dict word of its own, so the
+    // class python derives from it is given a managed dict, which no offset reaches. the
+    // write past `R.x` lands there, and once `R.x` is gone the read reaches the field's
+    // getter, which answers with that entry as it does for a dict at an offset, until a
+    // write through the field's setter takes the entry out
+    let Some(compiled) = agree_python_built(
+        "manageddictentry",
+        "\
+class D(dict):
+    def __init__(self) -> None:
+        super().__init__()
+        self.x = 1
+
+    def get(self) -> int:
+        return self.x
+
+    def put(self, v: int) -> None:
+        self.x = v
+
+
+class L(list):
+    def __init__(self) -> None:
+        super().__init__()
+        self.x = 1
+
+    def get(self) -> int:
+        return self.x
+
+    def put(self, v: int) -> None:
+        self.x = v
+
+
+def past(c):
+    R = type('R', (c,), {})
+    o = R()
+    R.x = 0
+    o.put(5)
+    del R.x
+    return (o.x, o.get(), vars(o))
+
+
+def again(c):
+    R = type('R', (c,), {})
+    o = R()
+    R.x = 0
+    o.put(5)
+    del R.x
+    o.put(6)
+    return (o.x, o.get())
+",
+        &["m.past(m.D)", "m.past(m.L)", "m.again(m.D)"],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_manageddictentry as m\n\
+             print(type(m.D.get).__name__, type(m.L.get).__name__)\n",
+        ),
+        "method_descriptor method_descriptor"
+    );
+}
+
+#[test]
 fn a_python_class_over_a_subscripted_base_leaves_the_base_interpreted() {
     let Some(compiled) = agree_python_built_leaving(
         "basesubscriptpy",

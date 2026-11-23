@@ -6089,8 +6089,13 @@ fn laid_out_beside_another(fields: &[by_ir::function::FieldDecl]) -> Lowered<()>
 /// ones a class written over it in this module is asked about the base it stands on: that
 /// it stands beside no other base, and that its body binds nothing under a field's name. a
 /// value, a method, a `property` or a slot of that name stands in the subclass ahead of
-/// the descriptor the field publishes, and this class's compiled code reaches the field
-/// with no lookup at all:
+/// the descriptor the field publishes. this class's compiled code asks the instance's type
+/// before it reaches a field at its offset, and reads and writes an instance whose type
+/// answers the name with anything else through the attribute, so such a name is honoured
+/// however it got there: one put on the subclass after its statement, or by a decorator, a
+/// metaclass or an `__init_subclass__`, is left to that. one the subclass's body binds is
+/// read here, and the class is left interpreted for it rather than reached through the
+/// attribute for every instance of the subclass:
 ///
 /// ```python
 /// class Prop(Base):          # in another module, over `Base`, which assigns `self.x`

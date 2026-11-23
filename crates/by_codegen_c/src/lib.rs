@@ -371,6 +371,16 @@ pub fn emit_module(module: &ModuleIr) -> String {
             class_licence(module, &class)
         );
     }
+    for (class, field) in field_licences(module) {
+        if class_named(module, &class).is_some_and(|owner| licence_asks_dict(module, owner, &field))
+        {
+            let _ = writeln!(
+                out,
+                "static PyObject *{} = NULL;",
+                field_licence_key(module, &class, &field)
+            );
+        }
+    }
     if !module.classes.is_empty() {
         out.push('\n');
     }
@@ -2127,11 +2137,17 @@ fn mark_present(field: &by_ir::function::FieldDecl, storage: &str) -> String {
 /// deallocation safe — it releases every field unconditionally, relying on the zero
 /// `tp_alloc` left being harmless for each representation, and a member left dangling
 /// behind a cleared byte would be released a second time there
+///
+/// `entry` is the key cache of a field python keeps in the instance's dict, where a write
+/// can have left the field's value instead of the layout (see [`field_entry_key`]): the
+/// delete takes that entry out as well, and an instance holding only the entry has the
+/// attribute, as python's has
 fn delete_field(
     module: &ModuleIr,
     owner: &ClassIr,
     field: &by_ir::function::FieldDecl,
     storage: &str,
+    entry: Option<&str>,
 ) -> String {
     let Some(absent) = field_absent(field, storage) else {
         return "\x20   if (by_value == NULL) {\n\
@@ -2168,8 +2184,20 @@ fn delete_field(
     };
     let release = dec_ref(&field.ty, "by_old")
         .map_or_else(String::new, |release| format!("\x20       {release}\n"));
+    let (take_entry, missing) = match entry {
+        Some(key) => (
+            format!(
+                "\x20       int by_entry = By_DropFieldEntry(selfobj, &{key}, {}, 1);\n\
+                 \x20       if (by_entry < 0) return -1;\n",
+                c_string(&field.name)
+            ),
+            format!("if (by_entry) return 0; {missing}"),
+        ),
+        None => (String::new(), missing),
+    };
     format!(
         "\x20   if (by_value == NULL) {{\n\
+         {take_entry}\
          \x20       if ({absent}) {{ {missing} return -1; }}\n\
          \x20       {ty} by_old = {member};\n\
          {clear}\
@@ -2371,6 +2399,11 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
 
     // getters and setters, so python sees ordinary attributes
     for field in published_fields(class) {
+        if let Some(key) = field_entry_key(module, class, &type_name, field) {
+            let _ = writeln!(out, "static PyObject *{key} = NULL;");
+        }
+    }
+    for field in published_fields(class) {
         // python's own answer for an attribute the instance never got, and the
         // getter is where a caller from python meets it
         let absent = match field_absent(field, "self") {
@@ -2380,9 +2413,20 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
             ),
             None => String::new(),
         };
+        // a write that went to the instance's dict rather than the layout is what python's
+        // dict holds, and so what a read reaching the field's descriptor answers
+        let entry = field_entry_key(module, class, &type_name, field).map_or_else(
+            String::new,
+            |key| {
+                format!(
+                    "\x20   {{ PyObject *by_entry; if (BY_UNLIKELY(By_FieldEntry(selfobj, &{key}, {}, &by_entry) != 0)) return by_entry; }}\n",
+                    c_string(&field.name)
+                )
+            },
+        );
         let _ = writeln!(
             out,
-            "static PyObject *{type_name}_get_{}(PyObject *selfobj, void *closure) {{\n                 (void)closure;\n                 {}\n{absent}                 return {};\n}}",
+            "static PyObject *{type_name}_get_{}(PyObject *selfobj, void *closure) {{\n                 (void)closure;\n                 {}\n{entry}{absent}                 return {};\n}}",
             mangle(&field.name),
             bind_self(module, field_owner(module, class, &field.name), "selfobj"),
             box_borrowed(&field.ty, &format!("self->{}", field.member()))
@@ -2415,6 +2459,15 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
             continue;
         }
         let (take, release) = old_value(module, field, "self");
+        let key = field_entry_key(module, class, &type_name, field);
+        // the layout holds the field now, so an entry a write left in the dict instead is
+        // no longer what python's dict holds
+        let drop_entry = key.as_deref().map_or_else(String::new, |key| {
+            format!(
+                "\x20   if (By_DropFieldEntry(selfobj, &{key}, {}, 0) < 0) return -1;\n",
+                c_string(&field.name)
+            )
+        });
         let _ = writeln!(
             out,
             "static int {type_name}_set_{}(PyObject *selfobj, PyObject *by_value, void *closure) {{\n\
@@ -2428,6 +2481,7 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
              {}\
              {}\
              \x20   {release}\n\
+             {drop_entry}\
              \x20   return 0;\n}}\n",
             mangle(&field.name),
             bind_self(module, field_owner(module, class, &field.name), "selfobj"),
@@ -2435,7 +2489,8 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
                 module,
                 field_owner(module, class, &field.name),
                 field,
-                "self"
+                "self",
+                key.as_deref()
             ),
             ctype(module, &field.ty),
             unbox_checked(module, &field.ty, "by_value"),
@@ -2500,11 +2555,16 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
             } else {
                 "NULL".to_string()
             };
-            let _ = writeln!(out, "    {{{}, {present}, {set}}},", c_string(&field.name));
+            let _ = writeln!(
+                out,
+                "    {{{}, {present}, {type_name}_get_{}, {set}}},",
+                c_string(&field.name),
+                mangle(&field.name)
+            );
         }
         let _ = write!(
             out,
-            "    {{NULL, NULL, NULL}}\n}};\n\
+            "    {{NULL, NULL, NULL, NULL}}\n}};\n\
              static PyObject *{type_name}_get___dict__(PyObject *selfobj, void *closure) {{\n\
              \x20   (void)closure;\n\
              \x20   return By_InstanceDict(selfobj, {type_name}_dictfields);\n}}\n\
@@ -2548,7 +2608,7 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
         // leaving it out is also what makes an install that never happened *loud*: the
         // attribute is then missing outright, rather than quietly answering a read off the
         // class with a descriptor that hands back itself
-        if field_default(module, class, field).is_some() {
+        if field_default(module, class, field).is_some() || !publishes_field(module, class, field) {
             continue;
         }
         let setter = if class.exported {
@@ -3670,6 +3730,25 @@ fn held_in_a_slot(module: &ModuleIr, class: &ClassIr, name: &str) -> bool {
     slot_names(module, class).contains(&name)
 }
 
+/// the cache of the key a field of `class` is looked up under in an instance's dict, or
+/// `None` for a field python keeps in a slot
+///
+/// python keeps every other field in the instance's dict, and its write lands there rather
+/// than in the layout wherever the instance's type answers the name with a value that is
+/// no data descriptor, ahead of the field's own descriptor: `Sub.x = 0` over a field
+/// `Base.__init__` assigns. the field's getter answers with that entry and its setter takes
+/// it out, as `By_FieldEntry` says. a slot is storage python keeps apart from the dict, and
+/// a write that goes past it leaves the slot as it stood, in python's instance as in ours
+fn field_entry_key(
+    module: &ModuleIr,
+    class: &ClassIr,
+    type_name: &str,
+    field: &by_ir::function::FieldDecl,
+) -> Option<String> {
+    (!held_in_a_slot(module, class, &field.name))
+        .then(|| format!("{type_name}_key_{}", mangle(&field.name)))
+}
+
 /// whether this class answers `__getstate__` over the whole of an instance's state
 ///
 /// only where the object keeps state outside the dict python's own answer reads, and only
@@ -4366,7 +4445,11 @@ fn publishing_class<'a>(
     let mut current = class;
     // bounded by the class count, for the reason [`inherits_layout`] gives
     for _ in 0..=module.classes.len() {
-        if current.fields.iter().any(|decl| decl.name == field) {
+        if current
+            .fields
+            .iter()
+            .any(|decl| decl.name == field && publishes_field(module, current, decl))
+        {
             return Some(current);
         }
         current = current
@@ -4376,6 +4459,40 @@ fn publishing_class<'a>(
             .and_then(|base| class_named(module, base))?;
     }
     None
+}
+
+/// whether `class`'s type holds `field`'s descriptor in its own dict
+///
+/// a field an in-module base laid out is reached through that base's descriptor, the way
+/// python reaches an instance attribute through no class at all: a descriptor of the
+/// subclass's own would stand in its dict ahead of whatever a base is given afterwards,
+/// so `Base.x = property(...)` written after import would go unseen by the subclass's
+/// instances. a field whose class-level value this class writes is the exception, since
+/// the value is published by the class that writes it
+fn publishes_field(module: &ModuleIr, class: &ClassIr, field: &by_ir::function::FieldDecl) -> bool {
+    if let Some((_, true)) = field_default(module, class, field) {
+        return true;
+    }
+    let mut current = class
+        .base
+        .as_ref()
+        .and_then(ClassBase::in_module)
+        .and_then(|base| class_named(module, base));
+    // bounded by the class count, for the reason [`inherits_layout`] gives
+    for _ in 0..=module.classes.len() {
+        let Some(base) = current else {
+            return true;
+        };
+        if base.fields.iter().any(|decl| decl.name == field.name) {
+            return false;
+        }
+        current = base
+            .base
+            .as_ref()
+            .and_then(ClassBase::in_module)
+            .and_then(|base| class_named(module, base));
+    }
+    true
 }
 
 /// the fields this class keeps in storage of its own
@@ -4647,6 +4764,102 @@ fn field_licences(module: &ModuleIr) -> BTreeSet<(String, String)> {
         }
     }
     wanted
+}
+
+/// the cache of the key a field licence looks the field up under in the instance's dict
+fn field_licence_key(module: &ModuleIr, class: &str, field: &str) -> String {
+    format!(
+        "by_field_key_{}_{}_{}",
+        mangle(module.name.dotted()),
+        mangle(class),
+        mangle(field)
+    )
+}
+
+/// whether a field licence on `owner` asks the instance's dict about `field`: not where an
+/// instance of exactly `owner` keeps no dict python could hold the field in
+///
+/// python keeps a field held in a slot apart from the dict, and reads the slot whatever
+/// the dict holds, so neither instance has anything to ask there
+fn licence_asks_dict(module: &ModuleIr, owner: &ClassIr, field: &str) -> bool {
+    !held_in_a_slot(module, owner, field)
+        && (instance_dict(module, owner) || inherits_layout(module, owner))
+}
+
+/// the dict an instance of exactly `owner` keeps beside its layout, as a borrowed
+/// `PyObject *` that is NULL where it keeps none
+fn licence_dict_word(module: &ModuleIr, owner: &ClassIr, receiver: &str) -> String {
+    if instance_dict(module, owner) {
+        // the word is written out at its offset rather than read off the type, which keeps
+        // the test an instance with no dict pays to one load
+        format!(
+            "*(PyObject **)((char *)(PyObject *){receiver} + offsetof({}, {BY_DICT_MEMBER}))",
+            owner.struct_name(module.name.dotted())
+        )
+    } else {
+        // a class taking its layout from a base outside the module keeps whatever dict that
+        // base gives it, which only its type can say where to find
+        format!("By_InstanceExtras((PyObject *){receiver})")
+    }
+}
+
+/// the second half of a field licence, after the class's own: whether the dict an instance
+/// keeps beside its layout agrees with the layout about `field`
+///
+/// the class's licence says the instance is exactly the class and the field's descriptor
+/// still stands under its name, and from python's side that leaves the instance's dict
+/// answering for the field. the dict holds the name only where a write went past the
+/// layout, which an instance of exactly this class reaches by `__class__` assignment from
+/// a class over it — `Sub.x = 0`, `o.x = 5`, then `o.__class__ = Base` — or where a mapping
+/// `__dict__` handed out names what the layout holds. so the dict is asked, and only where
+/// there is one: nearly every instance has none, and pays one load for the question. see
+/// `By_FieldEntryIn` for what is asked
+fn field_unheld(
+    module: &ModuleIr,
+    owner: &ClassIr,
+    field: &str,
+    receiver: &Value,
+    stands: &str,
+) -> String {
+    if !licence_asks_dict(module, owner, field) {
+        return String::new();
+    }
+    let word = licence_dict_word(module, owner, &value_expr(receiver));
+    let Some(decl) = field_decl(module, &owner.name, field) else {
+        return format!("    {stands} = 0;\n");
+    };
+    let key = field_licence_key(module, &owner.name, field);
+    let name = c_string(field);
+    let storage = receiver_fields(module, &owner.name, field, receiver);
+    let member = format!("{storage}->{}", decl.member());
+    let present = if decl.has_presence_byte() {
+        format!("{storage}->{}", decl.presence())
+    } else {
+        field_absent(decl, &storage)
+            .map_or_else(|| "1".to_string(), |absent| format!("!({absent})"))
+    };
+    let ask = match &decl.ty {
+        RType::Primitive(Primitive::Int) => {
+            format!("By_FieldUnheldInt(by_dict, &{key}, {name}, {present}, {member})")
+        }
+        RType::Primitive(Primitive::Float) => {
+            format!("By_FieldUnheldFloat(by_dict, &{key}, {name}, {present}, {member})")
+        }
+        RType::Primitive(Primitive::Bool | Primitive::Bit) => {
+            format!("By_FieldUnheldBool(by_dict, &{key}, {name}, {present}, {member})")
+        }
+        RType::Primitive(Primitive::None) => {
+            format!("By_FieldUnheldObject(by_dict, &{key}, {name}, {present}, Py_None)")
+        }
+        ty if ctype(module, ty).ends_with('*') && !matches!(ty, RType::Array(_)) => format!(
+            "By_FieldUnheldObject(by_dict, &{key}, {name}, {present}, (PyObject *){member})"
+        ),
+        _ => format!("By_FieldUnheld(by_dict, &{key}, {name})"),
+    };
+    format!(
+        "    if ({stands}) {{ PyObject *by_dict = {word}; \
+         if (BY_UNLIKELY(by_dict != NULL)) {stands} = {ask}; }}\n"
+    )
 }
 
 /// every `(class, property)` pair some read or write in this module tests
@@ -8399,9 +8612,6 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
         // holds — see [`class_licence`]
         Op::AccessorStands {
             dest, src, class, ..
-        }
-        | Op::FieldStands {
-            dest, src, class, ..
         } => {
             let Some(owner) = class_named(module, class) else {
                 return format!("    {} = 0;\n", local(*dest));
@@ -8412,6 +8622,25 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
                 value_expr(src),
                 owner.type_name(module.name.dotted()),
                 class_licence(module, class),
+            )
+        }
+        // and a field is asked about the instance's dict besides — see [`field_unheld`]
+        Op::FieldStands {
+            dest,
+            src,
+            class,
+            field,
+        } => {
+            let Some(owner) = class_named(module, class) else {
+                return format!("    {} = 0;\n", local(*dest));
+            };
+            format!(
+                "    {} = By_AccessorStands((PyObject *){}, {}_OBJ, &{});\n{}",
+                local(*dest),
+                value_expr(src),
+                owner.type_name(module.name.dotted()),
+                class_licence(module, class),
+                field_unheld(module, owner, field, src, &local(*dest)),
             )
         }
         Op::LicenceHolds {
@@ -12276,6 +12505,40 @@ fn reached_without_lookup(class: &ClassIr) -> Vec<&str> {
         .collect()
 }
 
+/// every field an instance of `class` holds in a layout of this module's, by name, with how
+/// the type reaches it as `By_LaidOutField` names it: the nearest class declaring a name is
+/// the one whose declaration counts
+fn laid_out_fields<'a>(module: &'a ModuleIr, class: &'a ClassIr) -> Vec<(&'a str, &'static str)> {
+    let mut fields: Vec<(&str, &str)> = Vec::new();
+    let mut current = Some(class);
+    // bounded by the class count, for the reason [`inherits_layout`] gives
+    for _ in 0..=module.classes.len() {
+        let Some(declaring) = current else {
+            break;
+        };
+        for field in &declaring.fields {
+            if fields.iter().any(|(name, _)| *name == field.name) {
+                continue;
+            }
+            let reached = if declaring.name != class.name || !publishes_field(module, class, field)
+            {
+                "BY_FIELD_INHERITED"
+            } else if field_default(module, class, field).is_some() {
+                "BY_FIELD_DEFAULTED"
+            } else {
+                "BY_FIELD_OWN"
+            };
+            fields.push((field.name.as_str(), reached));
+        }
+        current = declaring
+            .base
+            .as_ref()
+            .and_then(ClassBase::in_module)
+            .and_then(|base| class_named(module, base));
+    }
+    fields
+}
+
 fn emit_module_init(module: &ModuleIr) -> String {
     let mut out = String::new();
 
@@ -12433,6 +12696,33 @@ fn emit_module_init(module: &ModuleIr) -> String {
         };
         conditions.push(format!(
             "By_BodyOutgrewClass(by_bodies, by_statements, by_bound, dict, {}, {members}, {})",
+            c_string(&class.name),
+            i32::from(class.records_what_it_bound())
+        ));
+    }
+    // and every class whose twin holds something under a field's name that the emitted type
+    // cannot answer the name with — see `By_FieldWrittenOver`
+    for (at, class) in module
+        .classes
+        .iter()
+        .filter(|class| class.exported)
+        .enumerate()
+    {
+        let fields = laid_out_fields(module, class);
+        if fields.is_empty() {
+            continue;
+        }
+        let listed = fields
+            .iter()
+            .map(|(name, reached)| format!("{{{}, {reached}}}", c_string(name)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            outgrown_members,
+            "    static const By_LaidOutField by_laid_out_{at}[] = {{{listed}, {{NULL, 0}}}};"
+        );
+        conditions.push(format!(
+            "By_FieldWrittenOver(by_bodies, by_statements, by_bound, dict, {}, by_laid_out_{at}, {})",
             c_string(&class.name),
             i32::from(class.records_what_it_bound())
         ));
@@ -13132,9 +13422,11 @@ fn emit_module_init(module: &ModuleIr) -> String {
         }
         // and a field's class-level value goes the same way: the copy has put it in the
         // type's dict, and this takes it into the cell and puts the one descriptor that
-        // answers both a class read and an instance read over the top of it
+        // answers both a class read and an instance read over the top of it. only the
+        // class writing the value publishes it: a subclass reaches the base's descriptor,
+        // as it reaches every field a base laid out
         for field in &class.fields {
-            let Some((cell, holds)) = field_default(module, class, field) else {
+            let Some((cell, true)) = field_default(module, class, field) else {
                 continue;
             };
             let setter = if class.exported {
@@ -13144,9 +13436,8 @@ fn emit_module_init(module: &ModuleIr) -> String {
             };
             let _ = writeln!(
                 installed,
-                "    if (By_HoldFieldDefault((PyTypeObject *){type_name}_OBJ, {}, &{cell}, {}, {type_name}_get_{}, {setter}, {type_name}_has_{}) < 0) return -1;",
+                "    if (By_HoldFieldDefault((PyTypeObject *){type_name}_OBJ, {}, &{cell}, {type_name}_get_{}, {setter}, {type_name}_has_{}) < 0) return -1;",
                 c_string(&field.name),
-                i32::from(holds),
                 mangle(&field.name),
                 mangle(&field.name)
             );
