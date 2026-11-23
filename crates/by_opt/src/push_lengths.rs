@@ -101,6 +101,11 @@ fn candidate(
 /// was handed, since handing it over would be a write of that other register — and a
 /// parameter's buffer is its caller's too. so the loop may append to any number of those,
 /// each of which then has a length of its own, and may read no other buffer at all
+///
+/// the length is read on the way into the loop, before anything in it runs, so a register
+/// some path leaves unassigned is never one: python raises `UnboundLocalError` where the
+/// loop first reaches the name, and on a way in where it is unassigned there is no buffer
+/// to read a length off
 fn only_appended(function: &Function, body: &[BlockId], array: RegisterId) -> bool {
     let is_array = |register: RegisterId| {
         function
@@ -109,7 +114,9 @@ fn only_appended(function: &Function, body: &[BlockId], array: RegisterId) -> bo
     };
     let made_here = |register: RegisterId| {
         register.index() >= function.param_count
-            && is_array(register)
+            && function
+                .register(register)
+                .is_some_and(|decl| matches!(decl.ty, RType::Array(_)) && !decl.may_be_unassigned)
             && function
                 .blocks
                 .iter()
@@ -406,6 +413,22 @@ mod tests {
                 .is_some_and(|target| stored.contains(&target))),
             "{printed}"
         );
+    }
+
+    #[test]
+    fn a_buffer_some_path_leaves_unassigned_keeps_its_length_in_the_header() {
+        let mut function = appending(false, false);
+        let out = function
+            .registers
+            .iter()
+            .position(|decl| decl.name.as_deref() == Some("out"))
+            .expect("the buffer has a register");
+        function.registers[out].may_be_unassigned = true;
+        let registers = function.registers.len();
+        let function = held(function);
+        let printed = by_ir::print::print_function(&function);
+        assert_eq!(function.registers.len(), registers, "{printed}");
+        assert!(stores(&function).is_empty(), "{printed}");
     }
 
     #[test]
