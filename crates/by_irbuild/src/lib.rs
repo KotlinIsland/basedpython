@@ -9632,13 +9632,19 @@ fn array_editions(
     let names: Vec<&str> = named()
         .map(|parameter| parameter.parameter.name.as_str())
         .collect();
+    let int_index = |index: &Expr| {
+        index
+            .inferred_type(model)
+            .and_then(|ty| map_type_with(db, env, ty, layouts).ok())
+            .is_some_and(|rtype| indexes_a_buffer(&rtype))
+    };
     found
         .into_iter()
         .filter(|signature| {
             signature.iter().all(|(index, _)| {
                 names
                     .get(*index)
-                    .is_some_and(|name| buffer_safe(&function.body, name, arrays))
+                    .is_some_and(|name| buffer_safe(&function.body, name, arrays, &int_index))
             })
         })
         .collect()
@@ -10618,6 +10624,8 @@ fn local_representations(
             .unwrap_or(RType::OBJECT)
     };
 
+    let int_index = |index: &Expr| indexes_a_buffer(&peek(index));
+
     // every plain name a target *list* binds, each with its own checker type: a
     // slot holds an object, and the name narrows back to what it is declared as
     let target_names = |target: &Expr| -> Vec<(String, RType)> {
@@ -10726,7 +10734,7 @@ fn local_representations(
                 // own type may be narrower than what the binding is declared as
                 [Expr::Name(name)] => {
                     let rtype = display_array(&node.value)
-                        .filter(|_| buffer_safe(body, name.id.as_str(), arrays))
+                        .filter(|_| buffer_safe(body, name.id.as_str(), arrays, &int_index))
                         .unwrap_or_else(|| peek(&node.value));
                     record(name.id.as_str(), rtype, &mut found);
                 }
@@ -10739,7 +10747,7 @@ fn local_representations(
             Stmt::AnnAssign(node) => {
                 if let (Expr::Name(name), Some(value)) = (node.target.as_ref(), &node.value) {
                     let rtype = display_array(value)
-                        .filter(|_| buffer_safe(body, name.id.as_str(), arrays))
+                        .filter(|_| buffer_safe(body, name.id.as_str(), arrays, &int_index))
                         .unwrap_or_else(|| peek(value));
                     record(name.id.as_str(), rtype, &mut found);
                 }
@@ -10882,13 +10890,23 @@ fn local_representations(
 
 /// whether `name` is only ever used in ways an unboxed buffer can serve
 ///
-/// the safe uses are the ones with a native form: `name[i]` either way, `len(name)`,
-/// and `for x in name`. anything else — an argument, a return, a container, a
-/// capture — needs a real `list`, so the name keeps one.
+/// the safe uses are the ones with a native form: `name[i]` either way with an `int`
+/// index, `len(name)`, and `for x in name`. anything else — a slice, an argument, a
+/// return, a container, a capture — needs a real `list`, so the name keeps one.
+/// `int_index` says whether an index expression is an `int`, which is the one kind of
+/// index the buffer's own read and write take
+///
+/// every mention counts, the ones inside an assignment target among them: `del name[i]`
+/// or `name[1:], y = v` reaches the list as surely as an expression does
 ///
 /// deciding it *here* rather than declining later is the difference between a buffer
 /// being an optimization and being a coverage regression
-fn buffer_safe(body: &[Stmt], name: &str, arrays: &ArrayEditions) -> bool {
+fn buffer_safe(
+    body: &[Stmt],
+    name: &str,
+    arrays: &ArrayEditions,
+    int_index: &dyn Fn(&Expr) -> bool,
+) -> bool {
     let mut safe: HashSet<(u32, u32)> = HashSet::new();
     let mut mentions: Vec<(u32, u32)> = Vec::new();
 
@@ -10899,29 +10917,32 @@ fn buffer_safe(body: &[Stmt], name: &str, arrays: &ArrayEditions) -> bool {
             safe.insert(span(candidate.range));
         }
     };
+    let note_indexed = |subscript: &ast::ExprSubscript, safe: &mut HashSet<(u32, u32)>| {
+        if int_index(&subscript.slice) {
+            note(&subscript.value, safe);
+        }
+    };
 
     for stmt in walk(body) {
         match stmt {
-            // the binding itself, and a write through a subscript
+            // `xs[i] = v` writes *into* the buffer, which is as native a form as reading
+            // one. a binding of the name itself is not a mention of it at all
             Stmt::Assign(node) => {
                 for target in &node.targets {
-                    note(target, &mut safe);
-                    // `xs[i] = v` writes *into* the buffer, which is as native a form as
-                    // reading one. the name here is the thing indexed, not the thing
-                    // assigned, and only the target side of an assignment is walked for
-                    // names — so without this a single indexed write costs the buffer
                     if let Expr::Subscript(subscript) = target {
-                        note(&subscript.value, &mut safe);
+                        note_indexed(subscript, &mut safe);
                     }
                 }
             }
-            Stmt::AnnAssign(node) => note(&node.target, &mut safe),
-            Stmt::For(node) => note(&node.iter, &mut safe),
+            Stmt::For(node) if node.target.is_name_expr() => note(&node.iter, &mut safe),
             _ => {}
         }
-        for expr in crate::closures::statement_expressions(stmt) {
+        for expr in crate::closures::statement_expressions(stmt)
+            .into_iter()
+            .chain(crate::closures::target_reads(stmt))
+        {
             crate::closures::visit_expressions(expr, &mut |child| match child {
-                Expr::Subscript(subscript) => note(&subscript.value, &mut safe),
+                Expr::Subscript(subscript) => note_indexed(subscript, &mut safe),
                 // `xs.append(v)` pushes onto the buffer rather than escaping it
                 Expr::Call(call)
                     if matches!(call.func.as_ref(), Expr::Attribute(attribute)
@@ -10960,20 +10981,16 @@ fn buffer_safe(body: &[Stmt], name: &str, arrays: &ArrayEditions) -> bool {
             });
         }
     }
-    // a target is not visited as an expression on every path, so collect those too
-    for stmt in walk(body) {
-        if let Stmt::AugAssign(node) = stmt
-            && let Expr::Subscript(subscript) = node.target.as_ref()
-        {
-            note(&subscript.value, &mut safe);
-            if let Expr::Name(candidate) = subscript.value.as_ref()
-                && candidate.id.as_str() == name
-            {
-                mentions.push(span(candidate.range));
-            }
-        }
-    }
     mentions.iter().all(|mention| safe.contains(mention))
+}
+
+/// whether an index of this representation is one an unboxed buffer's read and write take
+/// as they are, an `int`, which [`Lowering::array_index`] asks for
+fn indexes_a_buffer(rtype: &RType) -> bool {
+    matches!(
+        rtype,
+        RType::Primitive(Primitive::Int | Primitive::Fixed(_))
+    )
 }
 
 /// how a nested function answers for its annotations, where it wrote any — the factory

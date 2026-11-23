@@ -33235,6 +33235,43 @@ def grown_in_a_loop_target() -> float:
 }
 
 #[test]
+fn a_list_indexed_by_anything_but_an_int_is_a_real_list() {
+    // an unboxed list's own read and write take an `int` index. a slice, read or written,
+    // and an index in an unpacking target reach the list as python's `list` does
+    agree_python(
+        "bufferindexkind",
+        "\
+def read_slice() -> int:
+    xs = [1.0, 2.0, 3.0]
+    ys = xs[1:3]
+    return len(ys)
+
+def store_slice() -> float:
+    xs = [1.0, 2.0, 3.0]
+    xs[0:1] = [5.0, 6.0]
+    return xs[3] + len(xs)
+
+def stored_by_unpacking() -> float:
+    xs = [1.0, 2.0, 3.0]
+    xs[5:], y = [9.0], 2.0
+    return xs[3] + len(xs) + y
+
+def indexed_by_a_bool() -> float:
+    xs = [1.0, 2.0, 3.0]
+    i = True
+    xs[i] = 7.0
+    return xs[1] + xs[False]
+",
+        &[
+            "m.read_slice()",
+            "m.store_slice()",
+            "m.stored_by_unpacking()",
+            "m.indexed_by_a_bool()",
+        ],
+    );
+}
+
+#[test]
 fn a_counter_tagged_inside_a_narrowed_loop_agrees_at_the_edges_of_the_short_range() {
     // inside a loop duplicated behind a narrowed bound, a counter the guard has just kept
     // below the bound, and whose writes keep it from ever falling below the short range,
