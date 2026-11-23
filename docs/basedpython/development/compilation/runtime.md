@@ -1479,7 +1479,36 @@ name of one of its fields, and where the other module can run while this one is 
 being imported, since a class built then stands on the interpreted definition the emitted
 type goes on to replace. `from pkg import *` counts as importing each submodule
 `pkg`'s `__all__` names, and an import under `typing`'s own `TYPE_CHECKING` as one python
-never runs, where a `TYPE_CHECKING` the module binds to anything else counts as running
+never runs, where a `TYPE_CHECKING` the module binds to anything else counts as running.
+a class whose base the checker types as `type[Base]` or `Any` — `class Sub(pick())`, or a
+base held under a name annotated `Any` — is read for the class that base names where it
+names one
+
+three ways of writing those two names are not read. a `TYPE_CHECKING` bound from another
+scope through `global`, and `typing.TYPE_CHECKING = True` written anywhere, leave the test
+reading as `typing`'s own, so an import under it that python does run is left out; and an
+`__all__` written through `globals()` rather than by assignment is read as naming nothing,
+so a star import of that package counts none of the submodules it names. where the import
+left out runs while this module is still being imported, and builds a class over one of
+this module's, that class stands on the interpreted definition, as below:
+
+```python
+# pkg/a.py
+from typing import TYPE_CHECKING
+
+
+class Base: ...
+
+
+def enable() -> None:
+    global TYPE_CHECKING
+    TYPE_CHECKING = True
+
+
+enable()
+if TYPE_CHECKING:
+    import pkg.b  # python imports `pkg.b` here, and builds `Sub` over the interpreted `Base`
+```
 
 a module imported by anything but a statement — `importlib.import_module`, `__import__`,
 `exec` — is not read. where such an import runs while this module is still being imported

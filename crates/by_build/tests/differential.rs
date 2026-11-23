@@ -53481,6 +53481,63 @@ print(isinstance(b.Sub(), a.Root), isinstance(d.Sub(), c.Rebound), isinstance(f.
 }
 
 #[test]
+fn a_class_over_a_base_the_checker_cannot_name_is_built_on_the_emitted_type() {
+    // the checker types `pick()` as `type[Base]` and `B` as `Any`, so neither names a class
+    // in `S`'s or `T`'s order. `pick()` is read for the class it names, and a base typed
+    // `Any` may be any class at all, so both of `a`'s classes are emitted as types python
+    // can derive from
+    let Some(project) = AgreeingProject::new(
+        "derivedunread",
+        &[
+            (
+                "a",
+                "\
+class Base:
+    def __init__(self) -> None:
+        self.x = 1
+
+    def get(self) -> int:
+        return self.x
+
+class Other:
+    def get(self) -> int:
+        return 2
+",
+            ),
+            (
+                "b",
+                "\
+from typing import Any
+from a import Base, Other
+
+def pick() -> type[Base]:
+    return Base
+
+class S(pick()):
+    pass
+
+B: Any = Other
+
+class T(B):
+    pass
+",
+            ),
+        ],
+        &["S", "T"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import a, b
+print(b.S().get(), vars(b.S()), isinstance(b.S(), a.Base), b.T().get(), isinstance(b.T(), a.Other))
+print(type(a.Base.get).__name__ == type(a.Other.get).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "1 {'x': 1} True 2 True\nTrue",
+    );
+}
+
+#[test]
 fn a_python_class_over_a_subscripted_base_leaves_the_base_interpreted() {
     let Some(compiled) = agree_python_built_leaving(
         "basesubscriptpy",

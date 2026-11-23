@@ -13,15 +13,21 @@
 //! stand under: it is asked what a class written in this module over the same base is asked
 //! about it
 //!
-//! what this reads is `import` and `class` statements, so two shapes go unseen. a module
+//! what this reads is `import` and `class` statements, so some shapes go unseen. a module
 //! imported by anything else — `importlib.import_module`, `__import__`, `exec` — reaches
 //! nothing, and where such an import runs while this module is still being imported the
 //! class it builds stands on the interpreted definition: `isinstance` against the emitted
-//! type answers `False` where python answers `True`, with nothing reported. and a class made
-//! by a call — `type("S", (Root,), ns)`, `types.new_class` — is asked nothing: it derives
-//! from whichever type the name holds, which refuses to be a base where nothing else derives
-//! from it, and a name its namespace binds over a field stands ahead of a field this
-//! module's compiled code reaches with no lookup
+//! type answers `False` where python answers `True`, with nothing reported. three ways of
+//! writing the names the import graph reads go unseen the same way: a `TYPE_CHECKING` bound
+//! from another scope through `global`, `typing.TYPE_CHECKING = True` written anywhere,
+//! which both leave a test reading as `typing`'s own, and an `__all__` written through
+//! `globals()`, which reads as naming nothing. and a class made by a call —
+//! `type("S", (Root,), ns)`, `types.new_class` — is asked nothing: it derives from whichever
+//! type the name holds, which refuses to be a base where nothing else derives from it
+//!
+//! a class statement whose base the checker types as `Any`, or as nothing it can name, may be
+//! built over any class of any module, so every class of every other module is emitted as
+//! one python can derive from
 
 use std::collections::{HashMap, HashSet};
 
@@ -33,7 +39,8 @@ use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::{ImportingFile, KnownModule, ModuleName, ResolverEnvironment, SearchPath};
 use ty_python_core::ProgramFile;
-use ty_python_semantic::{Db, ImportAliasResolution, ResolvedDefinition, SemanticModel};
+use ty_python_semantic::types::Type;
+use ty_python_semantic::{Db, HasType, ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
 /// a class of another module of the project that derives from one of this module's,
 /// directly or through other classes
@@ -110,6 +117,28 @@ pub(crate) fn derived_elsewhere(
         .collect()
 }
 
+/// whether a class of another module of the project has a base the checker types as `Any`
+/// or as nothing it can name, so that any class of this module may be one it derives from
+///
+/// ```python
+/// B: Any = Base
+///
+/// class Sub(B): ...  # python builds `Sub` over `Base`
+/// ```
+///
+/// a `class` statement the module body itself runs is built over the interpreted definition
+/// the name holds while the body runs, which python can always derive from. one inside a
+/// function of this module runs once the emitted type stands under the name, and is not
+/// read here: `def make(b: Any) -> type` writing `class Local(b)` and handed `Base` raises
+/// `TypeError` where python builds the class
+pub(crate) fn derived_through_an_unread_base(db: &dyn Db, model: &SemanticModel<'_>) -> bool {
+    let environment = model.program_file().resolver_environment(db);
+    project(db, environment)
+        .unread_bases
+        .iter()
+        .any(|file| *file != model.file())
+}
+
 /// a class of one module of the project deriving from a class of another
 #[derive(Debug, PartialEq, Eq)]
 struct Derived {
@@ -132,6 +161,9 @@ struct Project {
     imports: HashMap<File, Vec<File>>,
     /// every module of the project, with its name
     modules: HashMap<File, ModuleName>,
+    /// the modules writing a class with a base the checker can say nothing about, which may
+    /// be a class of any module where python runs
+    unread_bases: HashSet<File>,
 }
 
 /// every class statement and every import of the first-party modules of the project, taken
@@ -168,10 +200,38 @@ fn project<'db>(db: &'db dyn Db, environment: ResolverEnvironment<'db>) -> Proje
                 continue;
             };
             // every class it inherits from rather than only its bases: a class built over a
-            // subclass of `Root` lays itself out over `Root` as surely as one built on it
-            for base in ty_python_semantic::type_hierarchy_mro(db, &env, ty) {
+            // subclass of `Root` lays itself out over `Root` as surely as one built on it.
+            // the order leaves out a base that is no class, such as one the checker types as
+            // `type[Root]` or `Any`, so each base is also asked what class it names, and
+            // what that class inherits from
+            let written: Vec<_> = class
+                .bases()
+                .iter()
+                .filter_map(|base| base.inferred_type(&model))
+                .collect();
+            if written.iter().any(|base| {
+                base.is_dynamic()
+                    || base
+                        .as_union()
+                        .is_some_and(|union| union.elements(db).iter().any(Type::is_dynamic))
+            }) {
+                project.unread_bases.insert(file);
+            }
+            let inherited = ty_python_semantic::type_hierarchy_mro(db, &env, ty)
+                .into_iter()
+                .chain(ty_python_semantic::type_hierarchy_supertypes(db, &env, ty))
+                .chain(
+                    written
+                        .into_iter()
+                        .flat_map(|base| ty_python_semantic::type_hierarchy_mro(db, &env, base)),
+                );
+            let mut seen = HashSet::new();
+            for base in inherited {
                 let base_file = base.file.file(db);
-                if base_file != file && project.modules.contains_key(&base_file) {
+                if base_file != file
+                    && project.modules.contains_key(&base_file)
+                    && seen.insert((base_file, base.selection_range))
+                {
                     project
                         .subclasses
                         .entry((base_file, base.selection_range))
@@ -192,6 +252,7 @@ fn project<'db>(db: &'db dyn Db, environment: ResolverEnvironment<'db>) -> Proje
     project.subclasses.shrink_to_fit();
     project.imports.shrink_to_fit();
     project.modules.shrink_to_fit();
+    project.unread_bases.shrink_to_fit();
     project
 }
 

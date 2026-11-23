@@ -360,7 +360,9 @@ pub fn build_module<'a>(
     //   declares `global`, which may be bound to something else — `decorated` holds both
     // - a base, and being one: a subclass may override a method, and a direct call on a
     //   receiver typed as the base would not see it. a subclass in another module of the
-    //   project counts, and python cannot build one over a type that is not mutable
+    //   project counts, and python cannot build one over a type that is not mutable. so
+    //   does a class anywhere in the project whose base the checker cannot name, which
+    //   may be any of these
     // - a written `__new__`, which is published by *assigning* it onto the finished
     //   type, the only way to reach the slot fixup a class statement runs and a type
     //   spec does not. an immutable type refuses that assignment
@@ -372,10 +374,12 @@ pub fn build_module<'a>(
         })
         .collect();
     let elsewhere = derived_elsewhere::derived_elsewhere(db, model, suite);
+    let unread_base = derived_elsewhere::derived_through_an_unread_base(db, model);
     let mut mutable: HashSet<&str> = HashSet::new();
     for class in &declared {
         if decorated.contains(class.name.as_str())
             || writes_new(class)
+            || unread_base
             || elsewhere.contains_key(class.name.as_str())
         {
             mutable.insert(class.name.as_str());
