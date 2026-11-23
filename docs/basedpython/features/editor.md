@@ -1961,6 +1961,100 @@ holding one — leaves its route out rather than listing it at a path it may not
 have, and so does a FastAPI router built somewhere other than where it is
 assigned, and a route whose handler, declaration or application cannot be opened
 
+## django structure
+
+`by/djangoStructure` answers an editor's django structure view: each django project of
+the session, with the apps it installs and what django makes of each. it takes `{}` and
+answers `null` when no project has a settings module, and otherwise
+`{"projects": [...]}`, one project for each `manage.py` that points
+`DJANGO_SETTINGS_MODULE` at a settings module, or for the one settings module another
+script names where no `manage.py` does:
+
+```ts
+type Symbol = { name: string; uri: string; range: Range; selectionRange: Range }
+
+type DjangoProject = {
+  settings: Symbol            // the settings module, by its dotted name
+  urlconf?: Symbol            // the module ROOT_URLCONF names
+  manage?: Symbol
+  apps: DjangoApp[]           // INSTALLED_APPS, in their order
+  commands: { name: string; app: string; help?: string; symbol?: Symbol }[]
+  databases: { alias: string; engine: string; name?: string; host?: string; port?: string; user?: string; symbol?: Symbol }[]
+}
+
+type DjangoApp = {
+  label: string               // "polls", "auth"
+  name: string                // "polls", "django.contrib.auth"
+  config?: Symbol
+  module?: Symbol
+  external: boolean
+  models: { symbol: Symbol; abstract: boolean; proxy: boolean; fields: DjangoField[]; admins: Symbol[]; inAdmin: boolean }[]
+  admins: { symbol: Symbol; models: string[]; registered?: boolean; inline: boolean }[]
+  views: { symbol: Symbol; kind: "function" | "class"; routes: string[]; templates: Symbol[] }[]
+  forms: Symbol[]
+  serializers: Symbol[]
+  receivers: { symbol: Symbol; signal: string; sender?: string }[]
+  commands: Symbol[]          // management/commands/<name>.py, by command name
+}
+
+type DjangoField = {
+  symbol: Symbol
+  kind: string                // "CharField", "ForeignKey"
+  type?: string               // "str", "Question"
+  inheritedFrom?: string      // "app_label.Model" of the abstract model it is copied from
+  relation?: { kind: "foreignKey" | "oneToOne" | "manyToMany"; target: string; targetSymbol?: Symbol; relatedName?: string }
+}
+```
+
+every symbol is located as `by/endpoints` locates a handler: `range` the whole
+declaration, `selectionRange` its name, and a module at its start. the apps are
+`INSTALLED_APPS` in order, each resolved as django's `AppConfig.create` resolves its
+entry: a package whose `apps` module holds one `AppConfig` subclass that does not say
+`default = False`, or else one that says `default = True`, or the dotted path of a config
+class; `label` and `name` are the config's. an app outside the project is `external`, and
+lists its models only.
+
+an app's models are those django has registered once it is set up: the model classes
+made by each installed app's `models` module, by each of the project's apps' `admin`
+module where django's admin discovers it, and by the modules of the project, or of the
+importing app, that those import, in the order they run, each read from the module python
+imports rather than a stub beside it; a model is listed under its `Meta.app_label`, or the
+app whose package holds it. its `fields` are those django gives it as its own, in
+the order django keeps them, those copied from an abstract model first with
+`inheritedFrom`; `type` is what reading the field off an instance gives, which only a
+field class that says so declares (django-stubs do, django's own source does not). a
+relation's `target` is the model its `to` argument names, a string such as `"self"` or
+`"app_label.Model"` resolved as django resolves it, and `relatedName` is the accessor
+django adds to the target, the default `<model>_set` included and left out for a hidden
+relation or an abstract model. `admins` and `inAdmin` come from every registration with an
+admin site in the project's modules, `@admin.register(...)` or `site.register(...)`, with
+`site.unregister(...)` undoing one; an installed app's own registrations, such as those of
+`django.contrib.auth.admin`, are not read, so a model of an external app is in the admin only
+where the project registers it. an admin class says `registered: false` only when every
+registration could be read and none registers it.
+
+an app's views are the functions and classes a route of `ROOT_URLCONF`'s url tree reaches,
+read as `by/endpoints` reads it, with every path that reaches each, and the templates it
+renders: a class's `template_name`, and a function's `render(request, "...")`,
+`render_to_string("...")` and `TemplateResponse(request, "...")` in its own body, each found
+as the template loader finds it. forms are the subclasses of django's `BaseForm`,
+serializers those of rest framework's `BaseSerializer`, receivers the functions a
+`@receiver(...)` or a `signal.connect(...)` connects, with the signal by its name when it is
+django's own and its dotted path otherwise, and commands an app's `management/commands`
+modules. the project's `commands` are every command `manage.py` runs, as django's
+`get_commands` finds them, an app earlier in `INSTALLED_APPS` taking a name from a later one,
+and `databases` are `DATABASES` as the settings write them, without a password; a sqlite
+`name` is the file the settings build from `__file__` through `pathlib` or `os.path`.
+
+every part is read through what the code means: a class's role is a base it inherits from,
+a registration, a receiver or a render a call that resolves to django's own function or
+method, and a setting the value the checker says the settings module binds it to, followed
+through `from .base import *` and the names a list is built from. what cannot be told is
+left out rather than guessed: an app whose config cannot be decided, a model whose
+abstractness or app cannot be read, a field django may or may not give a model, a relation
+whose target is not a model or a string naming one, and a setting whose value is not
+written out
+
 ## merges and diffs
 
 an editor's merge and diff tools compare versions of a file no document holds, so
