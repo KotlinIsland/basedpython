@@ -53347,6 +53347,99 @@ print(type(qkg.a.Kept.r).__name__ == ('method_descriptor' if native else 'functi
 }
 
 #[test]
+fn a_type_checking_test_a_module_makes_true_reaches_its_import() {
+    // only `typing`'s own `TYPE_CHECKING` is `False` wherever python runs. a module binding the
+    // name to `True`, rebinding the one it imported, or reading it off a module of its own
+    // imports `b` while it is still being imported, and `Root` is left interpreted
+    let Some(project) = AgreeingProject::new(
+        "derivedtypechecking",
+        &[
+            ("flags", "TYPE_CHECKING = True\n"),
+            (
+                "a",
+                "\
+TYPE_CHECKING = True
+
+class Root:
+    def r(self) -> int:
+        return 1
+
+if TYPE_CHECKING:
+    import b
+",
+            ),
+            (
+                "b",
+                "\
+from a import Root
+
+class Sub(Root):
+    def r(self) -> int:
+        return 3
+",
+            ),
+            (
+                "c",
+                "\
+from typing import TYPE_CHECKING
+TYPE_CHECKING = True
+
+class Rebound:
+    def r(self) -> int:
+        return 1
+
+if TYPE_CHECKING:
+    import d
+",
+            ),
+            (
+                "d",
+                "\
+from c import Rebound
+
+class Sub(Rebound):
+    def r(self) -> int:
+        return 3
+",
+            ),
+            (
+                "e",
+                "\
+import flags
+
+class Flagged:
+    def r(self) -> int:
+        return 1
+
+if flags.TYPE_CHECKING:
+    import f
+",
+            ),
+            (
+                "f",
+                "\
+from e import Flagged
+
+class Sub(Flagged):
+    def r(self) -> int:
+        return 3
+",
+            ),
+        ],
+        &["Root", "Rebound", "Flagged"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import a, b, c, d, e, f
+print(isinstance(b.Sub(), a.Root), isinstance(d.Sub(), c.Rebound), isinstance(f.Sub(), e.Flagged), b.Sub().r())
+",
+        "True True True 3",
+    );
+}
+
+#[test]
 fn a_python_class_over_a_subscripted_base_leaves_the_base_interpreted() {
     let Some(compiled) = agree_python_built_leaving(
         "basesubscriptpy",

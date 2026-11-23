@@ -6,7 +6,8 @@
 //! imported it is the interpreted definition, and a class built on that stands on a type the
 //! emitted one then replaces, so `isinstance` answers `False` where python answers `True`.
 //! the other module runs while this one is still being imported only where this one's
-//! imports reach it, and an import python never runs reaches nothing
+//! imports reach it, and an import under `typing`'s own `TYPE_CHECKING`, which python never
+//! runs, reaches nothing
 //!
 //! the class it builds is laid out over the emitted type, so it has to be one that type can
 //! stand under: it is asked what a class written in this module over the same base is asked
@@ -26,12 +27,13 @@ use std::collections::{HashMap, HashSet};
 
 use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+use ruff_db::source::source_text;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
-use ty_module_resolver::{ImportingFile, ModuleName, ResolverEnvironment, SearchPath};
-use ty_python_core::{ProgramFile, semantic_index};
-use ty_python_semantic::{Db, SemanticModel};
+use ty_module_resolver::{ImportingFile, KnownModule, ModuleName, ResolverEnvironment, SearchPath};
+use ty_python_core::ProgramFile;
+use ty_python_semantic::{Db, ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
 /// a class of another module of the project that derives from one of this module's,
 /// directly or through other classes
@@ -182,8 +184,7 @@ fn project<'db>(db: &'db dyn Db, environment: ResolverEnvironment<'db>) -> Proje
                 }
             }
         }
-        let mut imported =
-            imported_modules(db, environment, &project.modules, program_file, &statements);
+        let mut imported = imported_modules(db, environment, &project.modules, &model, &statements);
         imported.shrink_to_fit();
         project.imports.insert(file, imported);
     }
@@ -208,7 +209,8 @@ fn reached_from(
         None => {
             let mut statements = Statements::default();
             statements.visit_body(suite);
-            imported_modules(db, environment, &project.modules, ours, &statements)
+            let model = SemanticModel::new(db, ours);
+            imported_modules(db, environment, &project.modules, &model, &statements)
         }
     };
     let mut reached: HashSet<File> = HashSet::new();
@@ -228,9 +230,9 @@ fn reached_from(
 /// the submodule `a.b` where there is one. `from a import *` runs each submodule of `a` its
 /// `__all__` names, and none where it has none
 ///
-/// a statement under `if TYPE_CHECKING:`, whose body only the checker reads, imports nothing.
-/// what the checker otherwise takes to be unreachable is not left out: it rules out the `else`
-/// of that same test, which python runs, as surely as code after a `raise`
+/// a statement in the body of an `if` or `elif` whose test is `typing`'s own `TYPE_CHECKING`,
+/// which is `False` wherever python runs, imports nothing. every other test counts as one python
+/// may pass, a name spelled `TYPE_CHECKING` that the module binds to something else among them
 ///
 /// ```python
 /// if TYPE_CHECKING:
@@ -240,9 +242,10 @@ fn imported_modules(
     db: &dyn Db,
     environment: ResolverEnvironment<'_>,
     modules: &HashMap<File, ModuleName>,
-    program_file: ProgramFile<'_>,
+    model: &SemanticModel<'_>,
     statements: &Statements<'_>,
 ) -> Vec<File> {
+    let program_file = model.program_file();
     let file = program_file.file(db);
     let importing = ImportingFile::File(file, environment);
     let resolved = |name: &ModuleName| {
@@ -251,7 +254,7 @@ fn imported_modules(
             .filter(|found| *found != file && modules.contains_key(found))
     };
     let mut imported = Vec::new();
-    for (import, test) in &statements.imports {
+    for (import, guards) in &statements.imports {
         let mut names: Vec<ModuleName> = Vec::new();
         match import {
             Import::Plain(node) => {
@@ -281,7 +284,11 @@ fn imported_modules(
             }
         }
         let found: Vec<File> = names.iter().filter_map(resolved).collect();
-        if found.is_empty() || never_runs(db, program_file, *test, import.range()) {
+        if found.is_empty()
+            || guards
+                .iter()
+                .any(|guard| is_typing_type_checking(db, model, guard))
+        {
             continue;
         }
         for found in found {
@@ -454,15 +461,52 @@ impl<'a> Visitor<'a> for DunderAll {
     }
 }
 
-/// whether the checker takes the statement at `range`, whose innermost enclosing `if` tests
-/// `test`, to stand in a `TYPE_CHECKING` block
+/// whether `test` is `typing`'s `TYPE_CHECKING`, through whatever import or alias, and nothing
+/// else the module binds under the name it is read through
 ///
-/// such a block is the body of an `if` or of one of its clauses, and asking the scope the
-/// test stands in asks every scope around it too
-fn never_runs(db: &dyn Db, file: ProgramFile<'_>, test: Option<&Expr>, range: TextRange) -> bool {
-    let index = semantic_index(db, file);
-    test.and_then(|test| index.try_expression_scope_id(test))
-        .is_some_and(|scope| index.is_in_type_checking_block(scope, range))
+/// the checker reads a body under any test spelled `TYPE_CHECKING` as one python never runs,
+/// and a module can make one true:
+///
+/// ```python
+/// TYPE_CHECKING = True
+/// if TYPE_CHECKING:
+///     import b  # python imports `b`
+/// ```
+///
+/// so every binding of the name in the scope it is read from has to be the one `typing` writes,
+/// whether or not it reaches the test, and an attribute has to be that same member
+fn is_typing_type_checking(db: &dyn Db, model: &SemanticModel<'_>, test: &Expr) -> bool {
+    let definitions = match test {
+        Expr::Name(name) => ty_python_semantic::definitions_for_name(
+            model,
+            name.id.as_str(),
+            name.into(),
+            ImportAliasResolution::ResolveAliases,
+        ),
+        Expr::Attribute(attribute) => {
+            ty_python_semantic::definitions_for_attribute(model, attribute)
+        }
+        _ => return false,
+    };
+    !definitions.is_empty()
+        && definitions.iter().all(|definition| {
+            let ResolvedDefinition::Definition(definition) = definition else {
+                return false;
+            };
+            // `typing_extensions` writes it as a re-export of `typing`'s, which an attribute
+            // read through that module stops at
+            let in_typing = matches!(
+                ty_module_resolver::file_to_module(
+                    db,
+                    definition.program_file(db).resolver_file(db),
+                )
+                .and_then(|module| module.known(db)),
+                Some(KnownModule::Typing | KnownModule::TypingExtensions)
+            );
+            let range =
+                definition.focus_range(db, &parsed_module(db, definition.python_file(db)).load(db));
+            in_typing && &source_text(db, range.file())[range.range()] == "TYPE_CHECKING"
+        })
 }
 
 enum Import<'a> {
@@ -480,24 +524,35 @@ impl Ranged for Import<'_> {
 }
 
 /// the class statements and the import statements of a module, wherever they stand, each
-/// import with the test of the innermost `if` it stands in
+/// import with the test of every `if` or `elif` whose body it stands in
 #[derive(Default)]
 struct Statements<'a> {
     classes: Vec<&'a ast::StmtClassDef>,
-    imports: Vec<(Import<'a>, Option<&'a Expr>)>,
-    test: Option<&'a Expr>,
+    imports: Vec<(Import<'a>, Vec<&'a Expr>)>,
+    guards: Vec<&'a Expr>,
 }
 
 impl<'a> Visitor<'a> for Statements<'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {
             Stmt::ClassDef(class) => self.classes.push(class),
-            Stmt::Import(node) => self.imports.push((Import::Plain(node), self.test)),
-            Stmt::ImportFrom(node) => self.imports.push((Import::From(node), self.test)),
+            Stmt::Import(node) => self
+                .imports
+                .push((Import::Plain(node), self.guards.clone())),
+            Stmt::ImportFrom(node) => self.imports.push((Import::From(node), self.guards.clone())),
             Stmt::If(node) => {
-                let outer = self.test.replace(&node.test);
-                visitor::walk_stmt(self, stmt);
-                self.test = outer;
+                self.guards.push(&node.test);
+                self.visit_body(&node.body);
+                self.guards.pop();
+                for clause in &node.elif_else_clauses {
+                    if let Some(test) = &clause.test {
+                        self.guards.push(test);
+                        self.visit_body(&clause.body);
+                        self.guards.pop();
+                    } else {
+                        self.visit_body(&clause.body);
+                    }
+                }
                 return;
             }
             _ => {}
