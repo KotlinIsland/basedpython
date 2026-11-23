@@ -3835,10 +3835,17 @@ fn instance_layout_symbol(module: &ModuleIr, class: &ClassIr) -> Option<String> 
 /// direct call on a base-typed receiver reads the base's offsets out of a subclass
 /// instance. so the word is reserved for the whole chain wherever any rung of it keeps a
 /// dict, and only the rungs that keep one name the offset to the type
+///
+/// the whole chain is every class whose struct clones this one's and every class whose
+/// struct this one clones: a base reserves the word for a subclass that keeps a dict, and
+/// so does every other class over that base, or a field the base publishes would be read
+/// out of the sibling's instance a word away from where the sibling keeps it
 fn reserves_dict_word(module: &ModuleIr, class: &ClassIr) -> bool {
-    module.classes.iter().any(|other| {
-        instance_dict(module, other)
-            && (other.name == class.name || descends_from(module, other, &class.name))
+    struct_rungs(module, class).any(|rung| {
+        module.classes.iter().any(|other| {
+            instance_dict(module, other)
+                && (other.name == rung.name || descends_from(module, other, &rung.name))
+        })
     })
 }
 
@@ -3848,10 +3855,34 @@ fn reserves_dict_word(module: &ModuleIr, class: &ClassIr) -> bool {
 /// for the reason [`reserves_dict_word`] gives: `__slots__` decides per rung whether a
 /// weak reference can be made, and every rung has to agree on where the fields start
 fn reserves_weak_list_word(module: &ModuleIr, class: &ClassIr) -> bool {
-    module.classes.iter().any(|other| {
-        module.keeps_weak_references(other)
-            && (other.name == class.name || descends_from(module, other, &class.name))
+    struct_rungs(module, class).any(|rung| {
+        module.classes.iter().any(|other| {
+            module.keeps_weak_references(other)
+                && (other.name == rung.name || descends_from(module, other, &rung.name))
+        })
     })
+}
+
+/// `class` and each in-module base whose struct it clones, nearest first
+///
+/// a class keeping its fields in storage past its base's instance has a region of its own
+/// rather than a clone of the base's, so the walk stops there
+fn struct_rungs<'a>(module: &'a ModuleIr, class: &'a ClassIr) -> impl Iterator<Item = &'a ClassIr> {
+    let mut next = Some(class);
+    // bounded by the class count, for the reason [`inherits_layout`] gives
+    std::iter::from_fn(move || {
+        let rung = next?;
+        next = (!external_storage(module, rung))
+            .then(|| {
+                rung.base
+                    .as_ref()
+                    .and_then(ClassBase::in_module)
+                    .and_then(|base| class_named(module, base))
+            })
+            .flatten();
+        Some(rung)
+    })
+    .take(module.classes.len() + 1)
 }
 
 /// whether `class` reaches `ancestor` by following in-module bases

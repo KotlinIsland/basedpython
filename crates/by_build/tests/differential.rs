@@ -15340,6 +15340,60 @@ data class Defaulted:
 ";
 
 #[test]
+fn a_base_s_field_is_read_where_every_class_over_it_keeps_it() {
+    // `Loose` keeps a dict and `Point3` does not, and both clone `Point`'s struct: so the
+    // word `Loose` keeps its dict in is reserved in `Point3` as well, and `Point`'s own
+    // descriptor for `x`, which is what a read of `x` off `Point3` reaches, finds it there
+    agree(
+        "dcsibling",
+        SLOTTED_DATA_CLASSES,
+        &[
+            "m.Point.__dict__['x'].__get__(m.Point3(1, 2, 3))",
+            "[(o.x, o.y) for o in (m.Point(1, 2), m.Point3(1, 2, 3), m.Loose(4, 5), m.Bare(6, 7))]",
+            "(lambda o: (setattr(o, 'x', 8), o.x, o.z, o.__getstate__())[1:])(m.Point3(1, 2, 3))",
+        ],
+    );
+}
+
+#[test]
+fn a_slotted_base_s_field_is_read_where_every_class_over_it_keeps_it() {
+    // `SW` keeps a weak-reference list and `SO` does not, and both clone `S`'s struct: so
+    // the word `SW` keeps the list in is reserved in `SO` as well, and `S`'s own descriptor
+    // for `a`, which is what a read of `a` off `SO` reaches, finds it there rather than `c`
+    agree(
+        "slotsibling",
+        "\
+class S:
+    __slots__ = (\"a\",)
+
+    def __init__(self, a: int):
+        self.a = a
+
+
+class SW(S):
+    __slots__ = (\"__weakref__\", \"b\")
+
+    def __init__(self, a: int, b: int):
+        super().__init__(a)
+        self.b = b
+
+
+class SO(S):
+    __slots__ = (\"c\",)
+
+    def __init__(self, a: int, c: int):
+        super().__init__(a)
+        self.c = c
+",
+        &[
+            "(m.S.__dict__['a'].__get__(m.SO(1, 2)), m.S.__dict__['a'].__get__(m.SW(3, 4)))",
+            "(lambda o: (o.a, o.c))(m.SO(1, 2))",
+            "(lambda o: (__import__('weakref').ref(o)() is o, o.a, o.b))(m.SW(3, 4))",
+        ],
+    );
+}
+
+#[test]
 fn a_data_class_is_slotted_as_its_twin_is() {
     // the exception's type rather than its text: the emitted type's name is qualified by
     // its module, and python words both refusals with it
