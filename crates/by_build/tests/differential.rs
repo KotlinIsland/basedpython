@@ -33235,6 +33235,42 @@ def grown_in_a_loop_target() -> float:
 }
 
 #[test]
+fn a_count_an_appending_loop_keeps_reaches_the_list_a_for_around_it_walks() {
+    // a loop that only appends keeps the list's length in a register and writes it back
+    // where the list is read again. the `for` around it walks the list through a copy of
+    // its own, which goes on reading it after the name is bound to another list
+    let Some(compiled) = agree_leaving(
+        "bufferheldcount",
+        "\
+def rebound_after_growth() -> float:
+    a = [1.0, 2.0]
+    t = 0.0
+    for x in a:
+        t += x
+        i = 0
+        while i < 3:
+            a.append(5.0)
+            i += 1
+        a = [9.0]
+    return t
+",
+        &["m.rebound_after_growth()"],
+        &[],
+    ) else {
+        return;
+    };
+    let module = "by_diff_bufferheldcount";
+    let c = std::fs::read_to_string(compiled.join(format!("{module}.c")))
+        .expect("the emitted C is kept");
+    let body = one_function(&c, &symbol("by", &[module, "rebound_after_growth"], "("));
+    // a held count keeps how many elements fit beside it
+    assert!(
+        body.contains("By_ArrayNew(") && body.contains("_cap = 0;"),
+        "the list is not a buffer whose count the loop holds:\n{body}"
+    );
+}
+
+#[test]
 fn a_list_indexed_by_anything_but_an_int_is_a_real_list() {
     // an unboxed list's own read and write take an `int` index. a slice, read or written,
     // and an index in an unpacking target reach the list as python's `list` does

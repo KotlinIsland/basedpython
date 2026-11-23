@@ -16,7 +16,9 @@
 //! register while the loop runs: loaded once on the way in, advanced by each append, and
 //! written back on every way out that reaches something reading the buffer — an exception
 //! a handler catches included. nothing inside the loop reads the header's length, and no
-//! other name can reach the buffer, so nothing can tell the header was behind
+//! other name can reach the buffer there, so nothing can tell the header was behind. a
+//! register the buffer was copied into before the loop, as the one a `for` around it walks,
+//! is a reader of the buffer after it like its own
 //!
 //! where the elements are and how many fit are held beside the count, for the same reason:
 //! the elements live apart from the header, and each append would otherwise load both back
@@ -140,6 +142,33 @@ fn only_appended(function: &Function, body: &[BlockId], array: RegisterId) -> bo
     })
 }
 
+/// `array` and every register some operation of the function copies the buffer it holds
+/// into, however many copies away
+fn holders(function: &Function, array: RegisterId) -> BTreeSet<RegisterId> {
+    let is_array = |register: RegisterId| {
+        function
+            .register(register)
+            .is_some_and(|decl| matches!(decl.ty, RType::Array(_)))
+    };
+    let mut holders = BTreeSet::from([array]);
+    loop {
+        let before = holders.len();
+        for op in function.blocks.iter().flat_map(|block| &block.ops) {
+            if let Some(dest) = op.dest()
+                && is_array(dest)
+                && op.operands().into_iter().any(
+                    |value| matches!(value, Value::Register(source) if holders.contains(source)),
+                )
+            {
+                holders.insert(dest);
+            }
+        }
+        if holders.len() == before {
+            return holders;
+        }
+    }
+}
+
 fn hold(function: &mut Function, header: BlockId, body: &[BlockId], array: RegisterId) {
     let live = live_in(function, &read_registers);
     let length = RegisterId(function.registers.len());
@@ -182,8 +211,14 @@ fn hold(function: &mut Function, header: BlockId, body: &[BlockId], array: Regis
     }
 
     // on the way out, and on the way to a handler outside the loop, wherever the buffer is
-    // read again
-    let read_at = |target: BlockId| live[target.index()].contains(&array);
+    // read again — through its own register or through any other the function copied it
+    // into, as a `for` around the loop copies the list it walks
+    let holders = holders(function, array);
+    let read_at = |target: BlockId| {
+        holders
+            .iter()
+            .any(|holder| live[target.index()].contains(holder))
+    };
     let mut handlers: BTreeMap<BlockId, BlockId> = BTreeMap::new();
     for id in body {
         let targets = function.blocks[id.index()].terminator.successors();
