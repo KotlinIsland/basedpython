@@ -974,24 +974,29 @@ replacement, for the reason a rebound `len` cannot be handed one, and raises
 `RuntimeError` the same way:
 
 ```python
-def total(xs: list[float]) -> float:
-    out = 0.0
+def count(xs: list[bool]) -> int:
+    out = 0
     i = 0
     while i < len(xs):
-        out = out + xs[i]
+        if xs[i]:
+            out = out + 1
         i = i + 1
     return out
 
 
-def built(n: int) -> float:
-    xs = [i * 0.5 for i in range(n)]
-    return total(xs)
+def built(n: int) -> int:
+    xs = [i % 2 == 0 for i in range(n)]
+    return count(xs)
 
 
 # from another module
-mod.total = lambda xs: len(xs)
+mod.count = lambda xs: len(xs)
 mod.built(3)  # python: 3; compiled: RuntimeError
 ```
+
+a list is handed over as a buffer only to a parameter whose elements are unboxed. in a `.py`
+module built without `strict-float`, `float` admits an `int`, so a `list[float]` parameter
+holds `int | float` and is handed a `list`, and the replacement is called with it
 
 ### a rebound `len` and a list held as a buffer
 
