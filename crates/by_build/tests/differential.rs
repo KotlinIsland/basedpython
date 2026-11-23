@@ -53157,6 +53157,73 @@ print(type(m.Base.get).__name__ == ('method_descriptor' if native else 'function
 }
 
 #[test]
+fn a_class_over_a_name_bound_again_where_python_runs_is_left_to_the_import() {
+    // `a.Base` is a `class` statement to the checker, which never passes `not TYPE_CHECKING`,
+    // and `datetime`'s accelerated `timedelta` where python runs, which a class keeping
+    // storage of its own can be laid out past. so `b.Slow` is compiled, and the import asks
+    // its base what it is. `c.Kept` derives from a name only a `class` statement binds, which
+    // is a heap type wherever python runs, and is left to its interpreted definition, as
+    // `a.Base` is for the name it binds twice
+    let Some(project) = AgreeingProject::new(
+        "derivedrebound",
+        &[
+            (
+                "a",
+                "\
+from typing import TYPE_CHECKING
+
+class Base:
+    pass
+
+if not TYPE_CHECKING:
+    from datetime import timedelta as Base
+
+class Plain:
+    pass
+",
+            ),
+            (
+                "b",
+                "\
+from a import Base
+
+class Slow(Base):
+    def __init__(self) -> None:
+        self.y = 7
+
+    def get(self) -> int:
+        return self.y
+",
+            ),
+            (
+                "c",
+                "\
+from a import Plain
+
+class Kept(Plain):
+    def __init__(self) -> None:
+        self.y = 8
+
+    def get(self) -> int:
+        return self.y
+",
+            ),
+        ],
+        &["Base", "Kept"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import b, c
+print(b.Slow().get(), [k.__name__ for k in b.Slow.__mro__], c.Kept().get())
+print(type(b.Slow.get).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "7 ['Slow', 'timedelta', 'object'] 8\nTrue",
+    );
+}
+
+#[test]
 fn a_slotted_class_whose_type_refuses_at_import_stands_down_alone() {
     // `argparse.Namespace` is read from a stub, so only the import finds it a heap type and
     // leaves `Held` to its interpreted definition. nothing compiled reads `Held`, so the rest

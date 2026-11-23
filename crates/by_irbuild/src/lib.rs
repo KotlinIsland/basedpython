@@ -7306,15 +7306,18 @@ fn spec_built_where_needed(
 }
 
 /// the first of a class's bases, where every one of them is a class a `class` statement in
-/// python source makes
+/// python source makes wherever python runs
 ///
 /// such a class is a heap type whichever definition stands under its name at import: the
 /// interpreted one, or the type the module writing it emits, which is a heap type wherever
 /// a class derives from it. so the base python lays the class out over is one, and it frees
 /// an instance through `Py_TYPE(self)`, which finds the appending class's deallocator and
 /// calls it back. `By_SpecClass` refuses it at import for that reason, and asking here says
-/// so in the build's report. a base read from a stub may be a type python allocates and
-/// frees, and is left to that refusal
+/// so in the build's report, and leaves the rest of the module compiled where a refusal at
+/// import could take it all. a base read from a stub may be a type python allocates and
+/// frees, and so may a name bound anywhere to anything besides the `class` statement — see
+/// [`derived_elsewhere::names_only_its_class_statement`] — and either is left to that
+/// refusal
 fn bases_written_in_source(
     db: &dyn ty_python_semantic::Db,
     env: &ProgramEnvironment<'_>,
@@ -7325,7 +7328,15 @@ fn bases_written_in_source(
     for base in bases {
         let ty = base.inferred_type(model)?;
         let written = ty_python_semantic::type_hierarchy_prepare(db, env, ty)?;
-        if written.file.file(db).is_stub(db) {
+        let file = written.file.file(db);
+        if file.is_stub(db)
+            || !derived_elsewhere::names_only_its_class_statement(
+                db,
+                model,
+                base,
+                (file, written.selection_range),
+            )
+        {
             return None;
         }
     }

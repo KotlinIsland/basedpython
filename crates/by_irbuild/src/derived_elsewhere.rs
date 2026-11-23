@@ -621,3 +621,316 @@ impl<'a> Visitor<'a> for Statements<'a> {
         visitor::walk_stmt(self, stmt);
     }
 }
+
+/// whether `base`, a base the `class` statement of the module `model` reads writes as a name
+/// or a dotted name, is the class the `class` statement named by `written` makes wherever
+/// python runs
+///
+/// the checker answers with the class a name holds where it type checks, and a module can
+/// bind the name to something else where python runs: one taking the accelerated version
+/// of its own class binds it twice, the second time under a test the checker never passes
+///
+/// ```python
+/// class Base: ...
+///
+/// if not TYPE_CHECKING:
+///     from _accelerated import Base  # a static type, where python runs
+/// ```
+///
+/// so every name the base is read through, in this module and in each module it is imported
+/// from, has to be bound by one statement and nothing else, reachable or not: the `class`
+/// statement itself at the end, and a `from` import of it on every step there. a module
+/// imported by its dotted name is read the same way, through the import binding its first
+/// part
+pub(crate) fn names_only_its_class_statement(
+    db: &dyn Db,
+    model: &SemanticModel<'_>,
+    base: &Expr,
+    written: (File, TextRange),
+) -> bool {
+    let mut parts = Vec::new();
+    let mut current = base;
+    loop {
+        match current {
+            Expr::Name(name) => {
+                parts.push(name.id.as_str());
+                break;
+            }
+            Expr::Attribute(attribute) => {
+                parts.push(attribute.attr.as_str());
+                current = &attribute.value;
+            }
+            _ => return false,
+        }
+    }
+    parts.reverse();
+    let Some((last, path)) = parts.split_last() else {
+        return false;
+    };
+    let environment = model.program_file().resolver_environment(db);
+    let mut file = model.file();
+    if let Some((first, rest)) = path.split_first() {
+        let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+        let Some(mut module) = module_bound_to(db, environment, file, parsed.suite(), first) else {
+            return false;
+        };
+        for part in rest {
+            let Some(part) = ModuleName::new(part) else {
+                return false;
+            };
+            module.extend(&part);
+        }
+        let Some(found) = source_file(db, environment, file, &module) else {
+            return false;
+        };
+        file = found;
+    }
+    class_bound_to(db, environment, file, last, written)
+}
+
+/// the python source file `module` resolves to from `file`, where it resolves to one
+fn source_file(
+    db: &dyn Db,
+    environment: ResolverEnvironment<'_>,
+    file: File,
+    module: &ModuleName,
+) -> Option<File> {
+    ty_module_resolver::resolve_module(db, ImportingFile::File(file, environment), module)
+        .and_then(|module| module.file(db))
+        .filter(|found| !found.is_stub(db))
+}
+
+/// whether `name` in the module `file` is bound by one statement, which is the `class`
+/// statement `written` names or a `from` import of a name that is, through other modules
+fn class_bound_to(
+    db: &dyn Db,
+    environment: ResolverEnvironment<'_>,
+    mut file: File,
+    name: &str,
+    written: (File, TextRange),
+) -> bool {
+    let mut name = name.to_string();
+    // bounded the way the base walks are: an import chain that comes back to a name it has
+    // read is a cycle, and python would fail to import it
+    for _ in 0..64 {
+        let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+        let Some(binding) = sole_binding(parsed.suite(), &name) else {
+            return false;
+        };
+        match binding {
+            Binding::Class(range) => return (file, range) == written,
+            Binding::From(node, original) => {
+                let Ok(module) = ModuleName::from_import_statement(
+                    db,
+                    ImportingFile::File(file, environment),
+                    node,
+                ) else {
+                    return false;
+                };
+                let Some(found) = source_file(db, environment, file, &module) else {
+                    return false;
+                };
+                file = found;
+                name = original;
+            }
+            Binding::Module(_) | Binding::Other => return false,
+        }
+    }
+    false
+}
+
+/// the module the name `name` of the module `file` is bound to, where one statement binds it
+/// and that statement imports a module under it
+fn module_bound_to(
+    db: &dyn Db,
+    environment: ResolverEnvironment<'_>,
+    file: File,
+    suite: &[Stmt],
+    name: &str,
+) -> Option<ModuleName> {
+    match sole_binding(suite, name)? {
+        Binding::Module(module) => Some(module),
+        Binding::From(node, original) => {
+            let mut module =
+                ModuleName::from_import_statement(db, ImportingFile::File(file, environment), node)
+                    .ok()?;
+            module.extend(&ModuleName::new(&original)?);
+            source_file(db, environment, file, &module).map(|_| module)
+        }
+        Binding::Class(_) | Binding::Other => None,
+    }
+}
+
+/// what binds a name at module level
+enum Binding<'a> {
+    /// a `class` statement, by the range of its name
+    Class(TextRange),
+    /// `from module import original as name`
+    From(&'a ast::StmtImportFrom, String),
+    /// `import module`, or `import module as name`
+    Module(ModuleName),
+    /// anything else
+    Other,
+}
+
+/// the one statement that binds `name` in the module `suite` is the body of, wherever it
+/// stands and whether or not python reaches it, or `None` where none does, more than one
+/// does, or one could without saying so: a star import, or a `global` in a nested scope
+fn sole_binding<'a>(suite: &'a [Stmt], name: &str) -> Option<Binding<'a>> {
+    let mut bindings = Bindings {
+        name,
+        found: Vec::new(),
+        unread: false,
+        depth: 0,
+    };
+    bindings.visit_body(suite);
+    if bindings.unread || bindings.found.len() != 1 {
+        return None;
+    }
+    bindings.found.pop()
+}
+
+struct Bindings<'a, 'n> {
+    name: &'n str,
+    found: Vec<Binding<'a>>,
+    unread: bool,
+    /// how many function or class scopes deep the walk is, where only a `global` binds
+    depth: usize,
+}
+
+impl<'a> Bindings<'a, '_> {
+    fn target(&mut self, target: &'a Expr) {
+        match target {
+            Expr::Name(name) if name.id.as_str() == self.name => self.found.push(Binding::Other),
+            Expr::Tuple(tuple) => tuple.iter().for_each(|element| self.target(element)),
+            Expr::List(list) => list.iter().for_each(|element| self.target(element)),
+            Expr::Starred(starred) => self.target(&starred.value),
+            _ => {}
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for Bindings<'a, '_> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.depth > 0 {
+            if let Stmt::Global(global) = stmt
+                && global.names.iter().any(|name| name.as_str() == self.name)
+            {
+                self.unread = true;
+            }
+            visitor::walk_stmt(self, stmt);
+            return;
+        }
+        match stmt {
+            Stmt::ClassDef(class) => {
+                if class.name.as_str() == self.name {
+                    self.found.push(Binding::Class(class.name.range()));
+                }
+                for decorator in &class.decorator_list {
+                    self.visit_expr(&decorator.expression);
+                }
+                if let Some(arguments) = &class.arguments {
+                    self.visit_arguments(arguments);
+                }
+                self.depth += 1;
+                self.visit_body(&class.body);
+                self.depth -= 1;
+                return;
+            }
+            Stmt::FunctionDef(function) => {
+                if function.name.as_str() == self.name {
+                    self.found.push(Binding::Other);
+                }
+                self.depth += 1;
+                self.visit_body(&function.body);
+                self.depth -= 1;
+                return;
+            }
+            Stmt::Import(node) => {
+                for alias in &node.names {
+                    let bound = alias.asname.as_ref().map_or_else(
+                        || alias.name.as_str().split('.').next().unwrap_or_default(),
+                        |asname| asname.as_str(),
+                    );
+                    if bound != self.name {
+                        continue;
+                    }
+                    let module = if alias.asname.is_some() {
+                        ModuleName::new(alias.name.as_str())
+                    } else {
+                        ModuleName::new(bound)
+                    };
+                    self.found
+                        .push(module.map_or(Binding::Other, Binding::Module));
+                }
+            }
+            Stmt::ImportFrom(node) => {
+                for alias in &node.names {
+                    if alias.name.as_str() == "*" {
+                        self.unread = true;
+                    } else if alias.asname.as_ref().unwrap_or(&alias.name).as_str() == self.name {
+                        self.found.push(Binding::From(node, alias.name.to_string()));
+                    }
+                }
+            }
+            Stmt::Assign(node) => node.targets.iter().for_each(|target| self.target(target)),
+            Stmt::AnnAssign(node) if node.value.is_some() => self.target(&node.target),
+            Stmt::AugAssign(node) => self.target(&node.target),
+            Stmt::For(node) => self.target(&node.target),
+            Stmt::With(node) => {
+                for item in &node.items {
+                    if let Some(target) = &item.optional_vars {
+                        self.target(target);
+                    }
+                }
+            }
+            Stmt::Delete(node) => node.targets.iter().for_each(|target| self.target(target)),
+            Stmt::TypeAlias(node) => self.target(&node.name),
+            Stmt::Try(node) => {
+                for handler in &node.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    if handler
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| name.as_str() == self.name)
+                    {
+                        self.found.push(Binding::Other);
+                    }
+                }
+            }
+            _ => {}
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.depth > 0 {
+            visitor::walk_expr(self, expr);
+            return;
+        }
+        if let Expr::Named(named) = expr {
+            self.target(&named.target);
+        }
+        if let Expr::Lambda(_) = expr {
+            return;
+        }
+        visitor::walk_expr(self, expr);
+    }
+
+    fn visit_pattern(&mut self, pattern: &'a ast::Pattern) {
+        if self.depth > 0 {
+            visitor::walk_pattern(self, pattern);
+            return;
+        }
+        let captured = match pattern {
+            ast::Pattern::MatchAs(node) => node.name.as_ref(),
+            ast::Pattern::MatchStar(node) => node.name.as_ref(),
+            ast::Pattern::MatchMapping(node) => node.rest.as_ref(),
+            _ => None,
+        };
+        if captured.is_some_and(|name| name.as_str() == self.name) {
+            self.found.push(Binding::Other);
+        }
+        visitor::walk_pattern(self, pattern);
+    }
+}
