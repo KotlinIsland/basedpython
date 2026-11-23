@@ -75,6 +75,7 @@ use ty_python_core::symbol::ScopedSymbolId;
 use ty_python_core::{ProgramFile, attribute_scopes, semantic_index, use_def_map};
 
 mod data_flow;
+mod django_structure;
 mod unreachable_code;
 #[path = "ide_support/unused_bindings.rs"]
 mod unused_binding_support;
@@ -86,6 +87,12 @@ use crate::types::definition_resolution::{
 pub use crate::types::definition_resolution::{ImportAliasResolution, ResolvedDefinition};
 pub use crate::types::overrides::is_constructor_like_method;
 pub use data_flow::{ConditionVerdict, DataFlow, ValueVerdict, data_flow};
+pub use django_structure::{
+    ClassAttributeValue, DjangoMetaString, DjangoModelField, DjangoModelStructure, DjangoRelation,
+    DjangoRelationKind, DjangoRelationTarget, class_attribute_value, django_model_structure,
+    django_module_models, module_global_classes, module_global_definition,
+    module_global_is_unbound,
+};
 pub use unreachable_code::{UnreachableKind, UnreachableRange, unreachable_ranges};
 pub use unused_binding_support::{UnusedBinding, unused_bindings};
 

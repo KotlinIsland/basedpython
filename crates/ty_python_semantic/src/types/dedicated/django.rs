@@ -1826,6 +1826,12 @@ pub(in crate::types) struct DeclaredRelation<'db> {
     /// the reverse accessor django adds to the target and what it reads as.
     /// `None` for a hidden relation, or one whose name can't be read
     accessor: Option<(Name, Accessor<'db>)>,
+    /// the attribute of the field declaring the relation. `None` for a parent
+    /// link django adds itself
+    field: Option<Name>,
+    /// the name of the reverse accessor django adds to the target, whatever it
+    /// reads as. `None` for a hidden relation, or one whose name can't be read
+    accessor_name: Option<Name>,
     /// the name a lookup on the target spans the relation by. `None` when it
     /// can't be read
     query_name: Option<NamePattern>,
@@ -2539,7 +2545,7 @@ fn model_relations<'db>(
         let class_name = source.name(db).to_lowercase();
         let mut default_related = None;
 
-        for (_, field, field_certain) in local_field_entries(db, source) {
+        for (field_name, field, field_certain) in local_field_entries(db, source) {
             let certain = abstractness.is_some() && field_certain;
             if !matches!(field.kind, FieldKind::Django { .. }) {
                 continue;
@@ -2667,7 +2673,7 @@ fn model_relations<'db>(
                 RelatedName::Absent if one_to_one => Some(Name::new(&class_name)),
                 RelatedName::Absent => Some(Name::new(format!("{class_name}_set"))),
             };
-            let accessor = accessor_name.and_then(|name| {
+            let accessor = accessor_name.clone().and_then(|name| {
                 let accessor = if is_m2m {
                     // the reverse of a many-to-many is itself a many-to-many manager
                     Accessor::ManyManager { through: through? }
@@ -2691,6 +2697,8 @@ fn model_relations<'db>(
                 alternative_targets,
                 certain,
                 accessor,
+                field: Some(field_name.clone()),
+                accessor_name,
                 query_name,
                 parent_link,
             });
@@ -2715,7 +2723,9 @@ fn model_relations<'db>(
                 target: Some(link.target),
                 alternative_targets: link.alternatives.clone(),
                 certain: link.certain && abstractness.is_some(),
-                accessor: accessor_name.map(|name| (name, Accessor::Instance)),
+                accessor: accessor_name.clone().map(|name| (name, Accessor::Instance)),
+                field: None,
+                accessor_name,
                 query_name: related_name.query_name(&class_name),
                 parent_link: Some(true),
             });
@@ -5018,6 +5028,268 @@ fn declared_by_django<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>, name
             all_end_of_scope_members(db, candidate.body_scope(db))
                 .any(|member| member.member.name == name)
         })
+}
+
+/// how a relation field relates its model to the one it points at
+#[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(crate) enum StructureRelationKind {
+    ForeignKey,
+    OneToOne,
+    ManyToMany,
+}
+
+/// what a relation field's `to` argument names, as django resolves it
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(crate) enum StructureRelationTarget<'db> {
+    /// a model class
+    Model(StaticClassLiteral<'db>),
+    /// a string django resolves once every model is registered: `"self"`, `"Model"`
+    /// or `"app_label.Model"`
+    Lazy(Box<str>),
+    /// a setting of `django.conf.settings`, which names the model as a string does
+    Setting(Name),
+    /// something else, or an argument that can't be read
+    Unknown,
+}
+
+/// a relation as a structure view shows it
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(crate) struct StructureRelation<'db> {
+    pub(crate) kind: StructureRelationKind,
+    pub(crate) target: StructureRelationTarget<'db>,
+    /// the reverse accessor django adds to the target. `None` for a hidden
+    /// relation, one whose name can't be read, and every relation of a model
+    /// that may be abstract, which django adds none for
+    pub(crate) accessor: Option<Name>,
+}
+
+/// a field django gives a model as its own, as a structure view shows it
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(crate) struct StructureField<'db> {
+    /// the attribute the field is assigned to
+    pub(crate) name: Name,
+    /// the assignment, in the model's body or in the abstract model's it is
+    /// copied from
+    pub(crate) declaration: Definition<'db>,
+    /// the field's class
+    pub(crate) field_class: StaticClassLiteral<'db>,
+    /// what reading the field off an instance gives, where the field class says
+    pub(crate) instance_type: Option<Type<'db>>,
+    /// the abstract model whose body declares the field, when that is not the
+    /// model's own
+    pub(crate) inherited_from: Option<StaticClassLiteral<'db>>,
+    pub(crate) relation: Option<StructureRelation<'db>>,
+}
+
+/// a string option of a model's `Meta`
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(crate) enum StructureMetaString {
+    Unset,
+    Literal(Box<str>),
+    /// set, to something other than a string the checker knows
+    Unreadable,
+}
+
+/// a model as a structure view shows it: what django makes of the class
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(crate) struct ModelStructure<'db> {
+    /// `None` when whether django makes it abstract can't be told
+    pub(crate) abstract_model: Option<bool>,
+    /// `None` when whether it is a proxy can't be told
+    pub(crate) proxy: Option<bool>,
+    pub(crate) app_label: StructureMetaString,
+    /// the fields django certainly gives it as its own, in the order its body
+    /// and those of the abstract models it copies from declare them. a field
+    /// django may or may not give it is left out
+    pub(crate) fields: Box<[StructureField<'db>]>,
+}
+
+/// the models class statements of the module `file` make as python runs it,
+/// each as the creation readings read it: those in a function body are made
+/// only if it is called, and are left out
+pub(crate) fn module_model_classes<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> impl Iterator<Item = StaticClassLiteral<'db>> + 'db {
+    let program = file.program(db);
+    let creation = if program.creation(db).is_some() {
+        program
+    } else {
+        program.with_creation(db, Some(CreationReading::Lazy))
+    };
+    module_models(db, ProgramFile::new(db, file.file(db), creation))
+        .iter()
+        .filter(|model| model.statement.is_some())
+        .map(|model| model.model)
+}
+
+/// `class` as the creation readings read it, where django's additions to a
+/// model are worked out
+pub(crate) fn creation_twin<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+) -> Option<StaticClassLiteral<'db>> {
+    creation_class(db, class)
+}
+
+/// the class `class`'s statement makes as `program` reads it
+pub(crate) fn class_as_read_by<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    program: Program<'db>,
+) -> Option<StaticClassLiteral<'db>> {
+    class_in_program(db, class, program)
+}
+
+/// `model`, a class of the creation readings, as a structure view shows it
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+pub(crate) fn model_structure<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+) -> ModelStructure<'db> {
+    let _reading = ReadingGuard::enter(db, model.program_file(db).program(db));
+    let env = &creation_env(db, model);
+    let abstract_model = model_abstractness(db, model);
+    let app_label = match meta_option(db, model, "app_label") {
+        MetaOption::Unset => StructureMetaString::Unset,
+        MetaOption::Set(value) => value
+            .as_string_literal()
+            .map_or(StructureMetaString::Unreadable, |literal| {
+                StructureMetaString::Literal(literal.value(db).into())
+            }),
+        MetaOption::Unreadable => StructureMetaString::Unreadable,
+    };
+    let relations = if abstract_model == Some(false) {
+        model_relations(db, model)
+    } else {
+        &[][..]
+    };
+    let body = model.body_scope(db);
+    let mut fields: Vec<StructureField<'db>> = local_field_entries(db, model)
+        .filter(|(_, field, certain)| *certain && matches!(field.kind, FieldKind::Django { .. }))
+        .filter_map(|(name, field, _)| {
+            let declaration = field.first_declaration?;
+            let field_class = instance_static_class(db, env, field.declared_ty)?;
+            let inherited_from = if declaration.scope(db) == body {
+                None
+            } else {
+                Some(
+                    model
+                        .iter_mro(db, None)
+                        .filter_map(ClassBase::into_class)
+                        .filter_map(|base| base.class_literal(db).as_static())
+                        .find(|base| base.body_scope(db) == declaration.scope(db))?,
+                )
+            };
+            let kind = if is_many_to_many_instance(db, env, field.declared_ty) {
+                Some(StructureRelationKind::ManyToMany)
+            } else if is_one_to_one(db, env, field) {
+                Some(StructureRelationKind::OneToOne)
+            } else if is_relation_field_instance(db, env, field.declared_ty) {
+                Some(StructureRelationKind::ForeignKey)
+            } else {
+                None
+            };
+            let relation = kind.map(|kind| StructureRelation {
+                kind,
+                target: structure_relation_target(db, env, model, declaration),
+                accessor: relations
+                    .iter()
+                    .find(|relation| relation.field.as_ref() == Some(name))
+                    .and_then(|relation| relation.accessor_name.clone()),
+            });
+            Some(StructureField {
+                name: name.clone(),
+                declaration,
+                field_class,
+                // a type the field class leaves unknown says nothing of the field
+                instance_type: field_get_type(db, env, field.declared_ty)
+                    .filter(|ty| !ty.is_dynamic()),
+                inherited_from,
+                relation,
+            })
+        })
+        .collect();
+    // django orders a model's fields by when each was constructed, and those it copies from an
+    // abstract base were constructed as the base's statement ran, before the model's own
+    fields.sort_by_key(|field| field.inherited_from.is_none());
+    ModelStructure {
+        abstract_model,
+        proxy: is_proxy_model(db, model),
+        app_label,
+        fields: fields.into_boxed_slice(),
+    }
+}
+
+/// what `getattr(class, name)` gives as the class bodies along its mro bind it,
+/// read as [`end_of_body_binding`] reads a body. `Err` where that can't be told:
+/// a base that is no class the checker knows, or a body that may or may not bind
+/// the name
+pub(crate) fn class_attribute<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+) -> Result<Option<Type<'db>>, ()> {
+    let env = &ProgramEnvironment::from_scope(class.body_scope(db));
+    for base in class.iter_mro(db, None) {
+        let base = match base {
+            ClassBase::Class(base) => base.class_literal(db).as_static().ok_or(())?,
+            ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => continue,
+            _ => return Err(()),
+        };
+        match end_of_body_binding(db, env, base, name) {
+            EndOfBodyBinding::Unbound => {}
+            EndOfBodyBinding::Bound(ty) => return Ok(Some(ty)),
+            EndOfBodyBinding::PossiblyUnbound => return Err(()),
+        }
+    }
+    Ok(None)
+}
+
+/// what the `to` argument of the relation field `definition` assigns names, read
+/// as django reads it for `model`
+fn structure_relation_target<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    definition: Definition<'db>,
+) -> StructureRelationTarget<'db> {
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let value = match definition.kind(db) {
+        DefinitionKind::Assignment(assignment) => Some(assignment.value(&module)),
+        DefinitionKind::AnnotatedAssignment(assignment) => assignment.value(&module),
+        _ => None,
+    };
+    let Some(call) = value.and_then(ast::Expr::as_call_expr) else {
+        return StructureRelationTarget::Unknown;
+    };
+    let reading = ArgumentReading::of_model(db, model);
+    let BoundArgument::Given(to) =
+        FieldConstructorArguments::bind(db, definition, call, reading).get("to")
+    else {
+        return StructureRelationTarget::Unknown;
+    };
+    // `settings.AUTH_USER_MODEL`: a setting, whose value the settings module gives
+    if let ast::Expr::Attribute(attribute) = to {
+        let holder = reading.expression_type(db, definition, &attribute.value);
+        if crate::django_settings::is_settings_instance(
+            db,
+            &reading.environment(db, definition),
+            holder,
+        ) {
+            return StructureRelationTarget::Setting(attribute.attr.id.clone());
+        }
+    }
+    let to = reading.expression_type(db, definition, to);
+    if let Some(literal) = to.as_string_literal() {
+        return StructureRelationTarget::Lazy(literal.value(db).into());
+    }
+    model_target_instance(db, env, to)
+        .and_then(|target| as_model(db, env, target))
+        .map_or(
+            StructureRelationTarget::Unknown,
+            StructureRelationTarget::Model,
+        )
 }
 
 #[cfg(test)]
