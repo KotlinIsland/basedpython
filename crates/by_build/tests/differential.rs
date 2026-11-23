@@ -33131,6 +33131,27 @@ def one_list_measured() -> float:
 }
 
 #[test]
+fn an_annotated_list_display_builds_the_buffer_its_name_holds() {
+    // the annotation names the list's type, and the display or comprehension it is given
+    // fills the buffer the name holds just as it does without one
+    agree(
+        "bufferannotated",
+        "\
+def displayed() -> float:
+    a: list[float] = [1.0, 2.5]
+    a.append(4.0)
+    return a[2] + float(len(a))
+
+def comprehended() -> float:
+    a: list[float] = [x * 2.0 for x in range(3)]
+    a.append(1.0)
+    return a[1] + float(len(a))
+",
+        &["m.displayed()", "m.comprehended()"],
+    );
+}
+
+#[test]
 fn a_counter_tagged_inside_a_narrowed_loop_agrees_at_the_edges_of_the_short_range() {
     // inside a loop duplicated behind a narrowed bound, a counter the guard has just kept
     // below the bound, and whose writes keep it from ever falling below the short range,

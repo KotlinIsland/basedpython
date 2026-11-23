@@ -11861,33 +11861,10 @@ impl Lowering<'_, '_> {
                 Ok(())
             }
             Stmt::Assign(node) => {
-                // a `list` display bound to a local whose representation is an
-                // unboxed array builds the buffer directly — the elements never
-                // become `PyObject *` at all
-                if let [Expr::Name(name)] = node.targets.as_slice()
-                    && let Some(Place::Register(dest)) = self.place(name.id.as_str())
-                    && let RType::Array(element) = self.register_type(dest)?
-                    && let Expr::List(display) = node.value.as_ref()
-                    && !display.elts.iter().any(Expr::is_starred_expr)
+                if let [target] = node.targets.as_slice()
+                    && self.build_buffer(target, &node.value)?
                 {
-                    let mut items = Vec::with_capacity(display.elts.len());
-                    for item in &display.elts {
-                        let (value, ty) = self.expression(item)?;
-                        items.push(self.coerce(value, &ty, &element)?);
-                    }
-                    self.builder.push(Op::ArrayNew { dest, items });
                     return Ok(());
-                }
-                if let [Expr::Name(name)] = node.targets.as_slice()
-                    && let Some(Place::Register(dest)) = self.place(name.id.as_str())
-                    && let RType::Array(element) = self.register_type(dest)?
-                    && let Expr::ListComp(comprehension) = node.value.as_ref()
-                {
-                    let (value, ty) = self.comprehension(
-                        &comprehension.generators,
-                        &Comprehension::Array(&comprehension.elt, (*element).clone()),
-                    )?;
-                    return self.write_place(&Place::Register(dest), value, &ty);
                 }
                 // the value is evaluated first, then each target in turn — which is
                 // python's order, and what makes a chained assignment bind them all
@@ -11907,6 +11884,9 @@ impl Lowering<'_, '_> {
                 // the value of `X: TypeAlias = T` is the type `X` names
                 if self.model.is_type_alias_annotation(&node.annotation) {
                     self.type_arguments.insert(value.range());
+                }
+                if self.build_buffer(&node.target, value)? {
+                    return Ok(());
                 }
                 let (value, ty) = self.expression(value)?;
                 self.assign_to(&node.target, value, &ty)
@@ -17357,6 +17337,41 @@ impl Lowering<'_, '_> {
                 "`{}` is not lowered yet",
                 expression_kind(other)
             ))),
+        }
+    }
+
+    /// a `list` display or comprehension bound to a local whose representation is an unboxed
+    /// array builds the buffer directly, and the elements never become `PyObject *` at all.
+    /// answers whether it did
+    fn build_buffer(&mut self, target: &Expr, value: &Expr) -> Lowered<bool> {
+        let Expr::Name(name) = target else {
+            return Ok(false);
+        };
+        let Some(Place::Register(dest)) = self.place(name.id.as_str()) else {
+            return Ok(false);
+        };
+        let RType::Array(element) = self.register_type(dest)? else {
+            return Ok(false);
+        };
+        match value {
+            Expr::List(display) if !display.elts.iter().any(Expr::is_starred_expr) => {
+                let mut items = Vec::with_capacity(display.elts.len());
+                for item in &display.elts {
+                    let (value, ty) = self.expression(item)?;
+                    items.push(self.coerce(value, &ty, &element)?);
+                }
+                self.builder.push(Op::ArrayNew { dest, items });
+                Ok(true)
+            }
+            Expr::ListComp(comprehension) => {
+                let (value, ty) = self.comprehension(
+                    &comprehension.generators,
+                    &Comprehension::Array(&comprehension.elt, (*element).clone()),
+                )?;
+                self.write_place(&Place::Register(dest), value, &ty)?;
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 
