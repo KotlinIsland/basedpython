@@ -1241,7 +1241,7 @@ An empty tuple member or an iterable of unknown length can leave room for the la
 ```py
 def optional(a: int, b: int = 0) -> None: ...
 def _(args: tuple[()] | tuple[int]) -> None:
-    optional(*args, 1)  # no diagnostic
+    optional(*args, 1)  # ok
 
 def _(args: list[int] | tuple[int]) -> None:
     one(*args, 1)  # error: [refutable-unpacking]

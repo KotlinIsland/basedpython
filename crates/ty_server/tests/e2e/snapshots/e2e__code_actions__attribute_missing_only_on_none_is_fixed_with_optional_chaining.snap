@@ -19,9 +19,9 @@ expression: code_actions
           }
         },
         "severity": 1,
-        "code": "unresolved-attribute",
+        "code": "missing-union-attribute",
         "codeDescription": {
-          "href": "https://ty.dev/rules#unresolved-attribute"
+          "href": "https://ty.dev/rules#missing-union-attribute"
         },
         "source": "ty",
         "message": "Attribute `name` is not defined on `None` in union `User | None`\n\nhelp: Use `?.` to read `name` only when the value is not `None`"
@@ -49,7 +49,7 @@ expression: code_actions
     }
   },
   {
-    "title": "Ignore 'unresolved-attribute' for this line",
+    "title": "Ignore 'missing-union-attribute' for this line",
     "kind": "quickfix",
     "diagnostics": [
       {
@@ -64,9 +64,9 @@ expression: code_actions
           }
         },
         "severity": 1,
-        "code": "unresolved-attribute",
+        "code": "missing-union-attribute",
         "codeDescription": {
-          "href": "https://ty.dev/rules#unresolved-attribute"
+          "href": "https://ty.dev/rules#missing-union-attribute"
         },
         "source": "ty",
         "message": "Attribute `name` is not defined on `None` in union `User | None`\n\nhelp: Use `?.` to read `name` only when the value is not `None`"
@@ -87,14 +87,14 @@ expression: code_actions
                 "character": 22
               }
             },
-            "newText": "  # ty: ignore[unresolved-attribute]"
+            "newText": "  # ty: ignore[missing-union-attribute]"
           }
         ]
       }
     }
   },
   {
-    "title": "Ignore 'unresolved-attribute' in this file",
+    "title": "Ignore 'missing-union-attribute' in this file",
     "kind": "quickfix",
     "diagnostics": [
       {
@@ -109,9 +109,9 @@ expression: code_actions
           }
         },
         "severity": 1,
-        "code": "unresolved-attribute",
+        "code": "missing-union-attribute",
         "codeDescription": {
-          "href": "https://ty.dev/rules#unresolved-attribute"
+          "href": "https://ty.dev/rules#missing-union-attribute"
         },
         "source": "ty",
         "message": "Attribute `name` is not defined on `None` in union `User | None`\n\nhelp: Use `?.` to read `name` only when the value is not `None`"
@@ -132,7 +132,7 @@ expression: code_actions
                 "character": 0
               }
             },
-            "newText": "# ty: ignore[unresolved-attribute]\n"
+            "newText": "# ty: ignore[missing-union-attribute]\n"
           }
         ]
       }

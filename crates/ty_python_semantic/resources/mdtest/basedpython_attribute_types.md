@@ -242,7 +242,7 @@ class X[T: A]:
     x: T
 
 class Z:
-    # error: [unresolved-attribute] "Object of type `X[A]` has no attribute `nope`"
+    # error: [missing-attribute] "Object of type `X[A]` has no attribute `nope`"
     q: X[A].nope
 ```
 
@@ -258,10 +258,10 @@ class A1:
     a: int
 
 class B[T: A1]:
-    # error: [unresolved-attribute] "Object of type `TypeVar` has no attribute `a`"
+    # error: [missing-attribute] "Object of type `TypeVar` has no attribute `a`"
     v: Annotated[int, T.a]
 
-# error: [unresolved-attribute] "Object of type `TypeVar` has no attribute `a`"
+# error: [missing-attribute] "Object of type `TypeVar` has no attribute `a`"
 def fn[T: A1](v: Annotated[int, T.a]) -> None: ...
 ```
 
@@ -279,7 +279,7 @@ class A2:
     a: bool
 
 class B[T: (A1, A2)]:
-    # error: [unresolved-attribute] "Object of type `T` has no attribute `a`"
+    # error: [missing-attribute] "Object of type `T` has no attribute `a`"
     x: T.a
 ```
 
@@ -304,7 +304,7 @@ class A1:
     a: int
 
 class B[T: A1]:
-    # error: [unresolved-attribute] "Object of type `T` has no attribute `nope`"
+    # error: [missing-attribute] "Object of type `T` has no attribute `nope`"
     x: T.nope
 ```
 
@@ -312,7 +312,7 @@ class B[T: A1]:
 
 ```by
 class B[T]:
-    # error: [unresolved-attribute] "Object of type `T` has no attribute `a`"
+    # error: [missing-attribute] "Object of type `T` has no attribute `a`"
     x: T.a
 ```
 
@@ -337,6 +337,6 @@ class A1:
     a: int
 
 class B[T: A1]:
-    # error: [unresolved-attribute] "Object of type `TypeVar` has no attribute `a`"
+    # error: [missing-attribute] "Object of type `TypeVar` has no attribute `a`"
     x: T.a
 ```

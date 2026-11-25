@@ -37,9 +37,9 @@ use crate::{AlwaysFixableViolation, Edit, Fix};
 /// - [Python documentation: `subprocess.run`](https://docs.python.org/3/library/subprocess.html#subprocess.run)
 #[derive(ViolationMetadata)]
 #[violation_metadata(stable_since = "v0.0.196", category = Category::Style)]
-pub(crate) struct ReplaceUniversalNewlines;
+pub(crate) struct SubprocessRunWithUniversalNewlines;
 
-impl AlwaysFixableViolation for ReplaceUniversalNewlines {
+impl AlwaysFixableViolation for SubprocessRunWithUniversalNewlines {
     #[derive_message_formats]
     fn message(&self) -> String {
         "`universal_newlines` is deprecated, use `text`".to_string()
@@ -58,8 +58,7 @@ pub(crate) fn replace_universal_newlines(checker: &Checker, call: &ast::ExprCall
 
     if checker
         .semantic()
-        .resolve_qualified_name(&call.func)
-        .is_some_and(|qualified_name| matches!(qualified_name.segments(), ["subprocess", "run"]))
+        .matches_qualified_name(&call.func, &["subprocess", "run"])
     {
         let Some(kwarg) = call.arguments.find_keyword("universal_newlines") else {
             return;
@@ -69,7 +68,8 @@ pub(crate) fn replace_universal_newlines(checker: &Checker, call: &ast::ExprCall
             return;
         };
 
-        let mut diagnostic = checker.report_diagnostic(ReplaceUniversalNewlines, arg.range());
+        let mut diagnostic =
+            checker.report_diagnostic(SubprocessRunWithUniversalNewlines, arg.range());
         diagnostic.add_primary_tag(ruff_db::diagnostic::DiagnosticTag::Deprecated);
 
         if call.arguments.find_keyword("text").is_some() {

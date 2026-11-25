@@ -80,7 +80,7 @@ reveal_type(config.ports[2])  # revealed: Unknown
 ```by
 import "data/config.json" as config
 
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 reveal_type(config.b)  # revealed: Unknown
 ```
 

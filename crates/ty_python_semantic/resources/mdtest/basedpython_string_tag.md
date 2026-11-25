@@ -73,7 +73,7 @@ a tag must resolve to something callable; using a non-callable name is a normal 
 ```by
 not_callable = 1
 
-# error: [call-non-callable]
+# error: [not-callable]
 x = not_callable"oops"
 ```
 
@@ -160,6 +160,6 @@ class Doc:
     pass
 
 def build(doc: Doc) -> None:
-    # error: [unresolved-attribute]
+    # error: [missing-attribute]
     doc.missing"oops"
 ```

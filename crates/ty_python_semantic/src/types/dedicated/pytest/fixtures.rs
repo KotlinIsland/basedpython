@@ -67,7 +67,7 @@ use super::collection::{PytestTestKind, pytest_test_for_binding};
 use super::is_available_definition;
 use super::plugins::{PluginScope, SessionPlugins, installed_plugins, session_plugins};
 use crate::lexical_name_path::lexical_name_path_for_definition;
-use crate::place::definitions::DefinitionResolution;
+use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
 use crate::types::function::{FunctionType, KnownFunction};
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
 use crate::types::signatures::Parameter as SignatureParameter;
@@ -705,6 +705,25 @@ pub fn fixture_exposures_for_definition<'db>(
     let mut exposures = exposures_contributed_by_definition(db, definition, name);
     exposures.retain(|exposure| exposure_may_exist_at_runtime(db, exposure));
     exposures
+}
+
+/// Returns every plugin module registered for the sessions that may run `request_file`: the
+/// installed plugins [`pytest_global_plugin_files`] lists, the plugins named by `-p` in the
+/// configuration, and those the `pytest_plugins` of its conftests, of `request_file` itself and
+/// of every plugin they name register in turn (see the `plugins` module).
+///
+/// A plugin registered this way can live outside the project, and its fixtures can request any
+/// fixture the session provides.
+pub fn pytest_registered_plugin_files<'db>(
+    db: &'db dyn Db,
+    request_file: ProgramFile<'db>,
+) -> Vec<ProgramFile<'db>> {
+    session_plugins(db, request_file)
+        .iter()
+        .flat_map(|session| session.files(db))
+        .collect::<FxIndexSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Returns every installed pytest plugin module in registration order: the core plugins and the
@@ -1816,7 +1835,7 @@ fn source_scopes_for_lexical_path<'db>(
 )]
 #[salsa::tracked(
     returns(deref),
-    cycle_initial=|_, _, _, _| Box::default(),
+    cycle_initial=|_, _, _, _, _| Box::default(),
     heap_size=ruff_memory_usage::heap_size
 )]
 fn fixture_exposures_for_name_in_scope<'db>(
@@ -2051,13 +2070,11 @@ pub(super) fn end_of_scope_definition<'db>(
     file: ProgramFile<'db>,
     name: &str,
 ) -> Option<Definition<'db>> {
-    let scope = global_scope(db, file);
-    let symbol = place_table(db, scope).symbol_id(name)?;
-    let mut definitions = use_def_map(db, scope)
-        .end_of_scope_symbol_bindings(symbol)
-        .filter_map(|binding| binding.binding.definition());
-    let definition = definitions.next()?;
-    definitions.next().is_none().then_some(definition)
+    let resolution = definitions_for_module_global(db, file, name)?;
+    let [definition] = resolution.definitions() else {
+        return None;
+    };
+    Some(*definition)
 }
 
 #[cfg(test)]
@@ -2072,12 +2089,14 @@ mod tests {
     use ruff_db::parsed::parsed_module;
     use ruff_db::system::{DbWithWritableSystem, SystemPathBuf};
     use ruff_python_ast as ast;
+    use ruff_python_trivia::textwrap::dedent;
     use ruff_text_size::Ranged;
     use ty_python_core::definition::Definition;
     use ty_python_core::semantic_index;
 
+    use super::super::plugins::{UnreadablePlugin, session_plugins};
     use super::{
-        FixtureExposure, FixtureNameSource, end_of_scope_definition,
+        FixtureBinding, FixtureExposure, FixtureNameSource, end_of_scope_definition,
         fixture_bindings_for_parameter, fixture_exposures_for_definition,
         pytest_global_plugin_files,
     };
@@ -3562,6 +3581,709 @@ def resource(): ...
     }
 
     #[test]
+    fn resolves_comma_separated_pytest_plugins_string() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/conftest.py",
+                    r#"pytest_plugins = "invalid-name,missing,custom_fixtures""#,
+                ),
+                (
+                    "/src/custom_fixtures.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                ("/src/test_example.py", "def test_use(resource): ..."),
+            ],
+        );
+
+        test.function("test_use")
+            .assert_fixture("resource", "/src/custom_fixtures.py", "resource");
+    }
+
+    #[test]
+    fn resolves_pytest_plugins_imported_as_tuple() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                ("/src/conftest.py", "from registry import pytest_plugins"),
+                (
+                    "/src/registry.py",
+                    r#"pytest_plugins = ("first", "second")"#,
+                ),
+                (
+                    "/src/first.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                (
+                    "/src/second.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                ("/src/test_example.py", "def test_use(resource): ..."),
+            ],
+        );
+
+        test.function("test_use")
+            .assert_fixture("resource", "/src/second.py", "resource");
+    }
+
+    #[test]
+    fn resolves_conditional_pytest_plugins() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/conftest.py",
+                    r#"
+                    def enabled() -> bool: ...
+
+                    if enabled():
+                        pytest_plugins = ["custom_fixtures"]
+                    else:
+                        pytest_plugins = []
+                    "#,
+                ),
+                (
+                    "/src/custom_fixtures.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                ("/src/test_example.py", "def test_use(resource): ..."),
+            ],
+        );
+
+        test.function("test_use")
+            .assert_fixture("resource", "/src/custom_fixtures.py", "resource");
+    }
+
+    #[test]
+    fn ignores_pytest_plugins_bound_only_when_type_checking() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/conftest.py",
+                    r#"
+                    from typing import TYPE_CHECKING
+
+                    if TYPE_CHECKING:
+                        pytest_plugins = ["custom_fixtures"]
+                    "#,
+                ),
+                (
+                    "/src/custom_fixtures.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                ("/src/test_example.py", "def test_use(resource): ..."),
+            ],
+        );
+
+        let test_use = test.function("test_use");
+        let parameter = test_use.parameter_definition("resource");
+        assert!(fixture_bindings_for_parameter(&test.db, parameter).is_empty());
+    }
+
+    #[test]
+    fn resolves_pytest_plugins_from_registering_module_directories() {
+        let test = PytestTestCase::with_files(
+            "/src/tests/unit/test_example.py",
+            &[
+                // `tests` is not a package, so pytest adds it to `sys.path` when importing its
+                // conftest.
+                (
+                    "/src/tests/conftest.py",
+                    r#"pytest_plugins = ["fixtures.resources"]"#,
+                ),
+                (
+                    "/src/tests/fixtures/resources.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                (
+                    "/src/tests/unit/test_example.py",
+                    "def test_use(resource): ...",
+                ),
+            ],
+        );
+
+        test.function("test_use").assert_fixture(
+            "resource",
+            "/src/tests/fixtures/resources.py",
+            "resource",
+        );
+    }
+
+    /// basedpython: `--import-mode=importlib` imports a `conftest.py` without putting its
+    /// directory on `sys.path`, so a plugin beside it is not found by its name
+    #[test]
+    fn importlib_import_mode_leaves_registering_module_directories_off_sys_path() {
+        let test = PytestTestCase::with_files(
+            "/src/tests/unit/test_example.py",
+            &[
+                (
+                    "/src/pytest.ini",
+                    "[pytest]\naddopts = --import-mode=importlib\n",
+                ),
+                (
+                    "/src/tests/conftest.py",
+                    r#"pytest_plugins = ["fixtures.resources"]"#,
+                ),
+                (
+                    "/src/tests/fixtures/resources.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                (
+                    "/src/tests/unit/test_example.py",
+                    "def test_use(resource): ...",
+                ),
+            ],
+        );
+
+        let test_use = test.function("test_use");
+        let parameter = test_use.parameter_definition("resource");
+        assert!(fixture_bindings_for_parameter(&test.db, parameter).is_empty());
+    }
+
+    /// basedpython: a plugin only one binding of a conftest's `pytest_plugins` registers is
+    /// registered by the test module's own `pytest_plugins` where the other binding is the one,
+    /// so which of the session's plugins comes last is not known
+    #[test]
+    fn pytest_plugins_some_bindings_register_leave_later_registrations_undetermined() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/conftest.py",
+                    r#"
+                    def enabled() -> bool: ...
+
+                    if enabled():
+                        pytest_plugins = ["custom_fixtures"]
+                    else:
+                        pytest_plugins = []
+                    "#,
+                ),
+                (
+                    "/src/custom_fixtures.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                (
+                    "/src/test_example.py",
+                    r#"
+                    pytest_plugins = ["custom_fixtures"]
+
+                    def test_use(resource): ...
+                    "#,
+                ),
+            ],
+        );
+
+        test.function("test_use")
+            .assert_fixture("resource", "/src/custom_fixtures.py", "resource");
+        let file = system_path_to_file(&test.db, "/src/test_example.py").expect("test file exists");
+        let file = test.db.program_file(file);
+        assert_eq!(
+            session_plugins(&test.db, file)[0].unreadable(),
+            Some(&UnreadablePlugin::ConditionalPlugin(
+                "custom_fixtures".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn pytest_plugins_register_depth_first() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/conftest.py",
+                    r#"pytest_plugins = ["first", "second"]"#,
+                ),
+                (
+                    "/src/first.py",
+                    r#"
+                    import pytest
+
+                    pytest_plugins = ["nested"]
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                // `first` is already registered, so pytest skips it here.
+                (
+                    "/src/nested.py",
+                    r#"
+                    import pytest
+
+                    pytest_plugins = ["first"]
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                (
+                    "/src/second.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                ("/src/test_example.py", "def test_use(resource): ..."),
+            ],
+        );
+
+        // Pytest registers `nested` while registering `first`, so `second` is registered last and
+        // its fixture takes precedence.
+        test.function("test_use")
+            .assert_fixture("resource", "/src/second.py", "resource");
+    }
+
+    #[test]
+    fn pytest_plugins_register_each_name_once() {
+        let test = PytestTestCase::with_files(
+            "/src/tests/unit/test_example.py",
+            &[
+                ("/src/tests/conftest.py", r#"pytest_plugins = ["helper"]"#),
+                (
+                    "/src/tests/helper.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                (
+                    "/src/tests/unit/helper.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                // The conftest already registered `helper`, so pytest skips this registration.
+                (
+                    "/src/tests/unit/test_example.py",
+                    r#"
+                    pytest_plugins = ["helper"]
+
+                    def test_use(resource): ...
+                    "#,
+                ),
+            ],
+        );
+
+        test.function("test_use")
+            .assert_fixture("resource", "/src/tests/helper.py", "resource");
+    }
+
+    #[test]
+    fn pytest_plugins_follow_conftest_and_test_module_registration_order() {
+        let mut test = PytestTestCase::with_files(
+            "/src/tests/test_example.py",
+            &[
+                ("/src/conftest.py", r#"pytest_plugins = ["first"]"#),
+                ("/src/tests/conftest.py", r#"pytest_plugins = ["second"]"#),
+                (
+                    "/src/first.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                (
+                    "/src/second.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                ("/src/test_plugin.py", r#"pytest_plugins = ["unrelated"]"#),
+                (
+                    "/src/unrelated.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                ("/src/tests/test_example.py", "def test_use(resource): ..."),
+            ],
+        );
+
+        test.function("test_use")
+            .assert_fixture("resource", "/src/second.py", "resource");
+
+        test.write_file(
+            "/src/tests/test_example.py",
+            r#"
+            pytest_plugins = ["unrelated"]
+
+            def test_use(resource): ...
+            "#,
+        );
+        test.function("test_use")
+            .assert_fixture("resource", "/src/unrelated.py", "resource");
+    }
+
+    #[test]
+    fn pytest_plugins_rank_below_local_fixtures_and_above_core_plugins() {
+        let test = PytestTestCase::with_files(
+            "/src/tests/test_example.py",
+            &[
+                (
+                    "/src/conftest.py",
+                    r#"pytest_plugins = ["custom_fixtures"]"#,
+                ),
+                (
+                    "/src/custom_fixtures.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def conftest_override(): ...
+
+                    @pytest.fixture
+                    def module_override(): ...
+
+                    @pytest.fixture
+                    def core_value(): ...
+                    "#,
+                ),
+                (
+                    "/src/tests/conftest.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def conftest_override(): ...
+                    "#,
+                ),
+                (
+                    "/src/tests/test_example.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def module_override(): ...
+
+                    def test_use(conftest_override, module_override, core_value): ...
+                    "#,
+                ),
+            ],
+        );
+
+        let test_use = test.function("test_use");
+        test_use.assert_fixture(
+            "conftest_override",
+            "/src/tests/conftest.py",
+            "conftest_override",
+        );
+        test_use.assert_fixture(
+            "module_override",
+            "/src/tests/test_example.py",
+            "module_override",
+        );
+        // The installed core plugins also define `core_value`.
+        test_use.assert_fixture("core_value", "/src/custom_fixtures.py", "core_value");
+    }
+
+    #[test]
+    fn legacy_tmpdir_plugin_takes_precedence_over_conftest_pytest_plugins() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/conftest.py",
+                    r#"pytest_plugins = ["custom_fixtures"]"#,
+                ),
+                (
+                    "/src/custom_fixtures.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def tmpdir(): ...
+                    "#,
+                ),
+                ("/src/test_example.py", "def test_use(tmpdir): ..."),
+            ],
+        );
+
+        test.function("test_use").assert_fixture(
+            "tmpdir",
+            "/.venv/lib/python3.13/site-packages/_pytest/legacypath.py",
+            "LegacyTmpdirPlugin.tmpdir",
+        );
+    }
+
+    #[test]
+    fn resolves_builtin_pytest_plugin_names_before_project_modules() {
+        let test = PytestTestCase::with_config(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/conftest.py",
+                    r#"pytest_plugins = ["pytester", "custom_fixtures", "baseplugin"]"#,
+                ),
+                (
+                    "/.venv/lib/python3.13/site-packages/_pytest/pytester.py",
+                    r#"
+                    import pytest
+
+                    pytest_plugins = ["pytester_assertions"]
+
+                    @pytest.fixture
+                    def pytester(): ...
+                    "#,
+                ),
+                (
+                    "/.venv/lib/python3.13/site-packages/_pytest/pytester_assertions.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def assertions(): ...
+                    "#,
+                ),
+                (
+                    "/src/pytester.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def pytester(): ...
+                    "#,
+                ),
+                (
+                    "/src/baseplugin.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def core_value(): ...
+                    "#,
+                ),
+                (
+                    "/src/custom_fixtures.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def core_value(): ...
+                    "#,
+                ),
+                (
+                    "/src/test_example.py",
+                    "def test_use(pytester, assertions, core_value): ...",
+                ),
+            ],
+            r#"
+            default_plugins = ("baseplugin",)
+            builtin_plugins = {*default_plugins, "pytester", "pytester_assertions"}
+            "#,
+        );
+
+        let test_use = test.function("test_use");
+        test_use.assert_fixture(
+            "pytester",
+            "/.venv/lib/python3.13/site-packages/_pytest/pytester.py",
+            "pytester",
+        );
+        test_use.assert_fixture(
+            "assertions",
+            "/.venv/lib/python3.13/site-packages/_pytest/pytester_assertions.py",
+            "assertions",
+        );
+        // `baseplugin` names the default plugin that pytest already registered, so the project
+        // module with the same name is not registered.
+        test_use.assert_fixture("core_value", "/src/custom_fixtures.py", "core_value");
+    }
+
+    #[test]
+    fn resolves_builtin_pytest_plugin_names_added_before_pytest_9() {
+        let test = PytestTestCase::with_config(
+            "/src/test_example.py",
+            &[
+                ("/src/conftest.py", r#"pytest_plugins = ["pytester"]"#),
+                (
+                    "/.venv/lib/python3.13/site-packages/_pytest/pytester.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def pytester(): ...
+                    "#,
+                ),
+                (
+                    "/src/pytester.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def pytester(): ...
+                    "#,
+                ),
+                ("/src/test_example.py", "def test_use(pytester): ..."),
+            ],
+            r#"
+            default_plugins = ("baseplugin",)
+            builtin_plugins = set(default_plugins)
+            builtin_plugins.add("pytester")
+            "#,
+        );
+
+        test.function("test_use").assert_fixture(
+            "pytester",
+            "/.venv/lib/python3.13/site-packages/_pytest/pytester.py",
+            "pytester",
+        );
+    }
+
+    #[test]
+    fn resolves_plugin_fixture_dependencies_through_registering_conftest() {
+        let test = PytestTestCase::with_files(
+            "/src/plugins/consumer.py",
+            &[
+                (
+                    "/src/conftest.py",
+                    r#"pytest_plugins = ["plugins.consumer", "plugins.provider"]"#,
+                ),
+                (
+                    "/src/plugins/consumer.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def consumer(resource): ...
+                    "#,
+                ),
+                (
+                    "/src/plugins/provider.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+            ],
+        );
+
+        test.function("consumer").assert_fixture(
+            "resource",
+            "/src/plugins/provider.py",
+            "resource",
+        );
+    }
+
+    #[test]
+    fn creating_pytest_plugin_and_updating_registration_updates_resolution() {
+        let mut test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/conftest.py",
+                    r#"pytest_plugins: list[str] = ["custom_fixtures"]"#,
+                ),
+                ("/src/test_example.py", "def test_use(resource): ..."),
+            ],
+        );
+        assert_snapshot!(test.function("test_use").fixture_resolution("resource"), @"No fixture resolved for parameter `resource`");
+
+        test.write_file(
+            "/src/custom_fixtures.py",
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def resource(): ...
+            "#,
+        );
+        test.function("test_use")
+            .assert_fixture("resource", "/src/custom_fixtures.py", "resource");
+
+        test.write_file("/src/conftest.py", "pytest_plugins = []");
+        assert_snapshot!(test.function("test_use").fixture_resolution("resource"), @"No fixture resolved for parameter `resource`");
+    }
+
+    #[test]
+    fn updating_nested_pytest_plugin_registration_updates_resolution() {
+        let mut test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                ("/src/conftest.py", r#"pytest_plugins = ["first"]"#),
+                (
+                    "/src/first/__init__.py",
+                    r#"pytest_plugins = ["first.second"]"#,
+                ),
+                (
+                    "/src/first/second.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    "#,
+                ),
+                ("/src/test_example.py", "def test_use(resource): ..."),
+            ],
+        );
+        test.function("test_use")
+            .assert_fixture("resource", "/src/first/second.py", "resource");
+
+        test.write_file("/src/first/__init__.py", "pytest_plugins = []");
+        assert_snapshot!(test.function("test_use").fixture_resolution("resource"), @"No fixture resolved for parameter `resource`");
+    }
+
+    #[test]
     fn resolves_installed_core_plugins_in_registration_order() {
         let test = PytestTestCase::new(
             "/src/test_example.py",
@@ -3927,10 +4649,11 @@ resource = None
 
         fn write_file(&mut self, path: &'static str, source: &'static str) {
             self.db
-                .write_file(path, source)
+                .write_file(path, dedent(source))
                 .expect("valid pytest test file update");
         }
 
+        /// Returns the function `name` in the test case's main file.
         fn function<'test>(&'test self, name: &str) -> PytestTestFunction<'test> {
             PytestTestFunction {
                 test: self,
@@ -3973,6 +4696,19 @@ resource = None
     }
 
     impl PytestTestFunction<'_> {
+        #[track_caller]
+        fn assert_fixture(&self, parameter_name: &str, path: &str, name: &str) {
+            let parameter = self.parameter_definition(parameter_name);
+            let fixtures = fixture_bindings_for_parameter(&self.test.db, parameter);
+            assert_eq!(
+                fixtures
+                    .iter()
+                    .map(FixtureBinding::fixture)
+                    .collect::<Vec<_>>(),
+                [self.test.function_definition(path, name)],
+            );
+        }
+
         fn fixture_resolution(&self, parameter_name: &str) -> String {
             let db = &self.test.db;
             let parameter = self.parameter_definition(parameter_name);
@@ -4087,6 +4823,8 @@ resource = None
         files: &[(&'static str, &'static str)],
         src_roots: Vec<SystemPathBuf>,
     ) -> TestDb {
+        // basedpython: every pytest declares `builtin_plugins`, which says whether a plugin name
+        // is imported from `_pytest`, and a plugin name is not resolved without it
         pytest_db_with_config_and_src_roots(
             files,
             src_roots,
@@ -4100,6 +4838,7 @@ default_plugins = (
     "override",
     "_pytest.override",
 )
+builtin_plugins = {*default_plugins}
 "#,
         )
     }
@@ -4116,6 +4855,11 @@ default_plugins = (
         src_roots: Vec<SystemPathBuf>,
         config: &'static str,
     ) -> TestDb {
+        let config = dedent(config);
+        let sources: Vec<_> = files
+            .iter()
+            .map(|(path, source)| (*path, dedent(source)))
+            .collect();
         let mut builder = TestDbBuilder::new()
             .with_src_roots(src_roots)
             .with_third_party_packages()
@@ -4131,7 +4875,7 @@ default_plugins = (
             )
             .with_file(
                 "/.venv/lib/python3.13/site-packages/_pytest/config/__init__.py",
-                config,
+                &config,
             )
             .with_file(
                 "/.venv/lib/python3.13/site-packages/_pytest/mark/__init__.pyi",
@@ -4223,7 +4967,7 @@ from _pytest.fixtures import fixture
 def unused_fixture(): ...
 "#,
             );
-        for (path, source) in files {
+        for (path, source) in &sources {
             builder = builder.with_file(*path, source);
         }
         builder.build().expect("valid pytest test database")

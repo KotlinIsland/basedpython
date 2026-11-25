@@ -35,7 +35,7 @@ b = 2
 
 ```by
 import pkg.a
-import pkg.b  # error: [unresolved-import]
+import pkg.b  # error: [import-not-found]
 ```
 
 ## A package outranks a module of its name
@@ -61,7 +61,7 @@ a = 1
 import pkg
 import pkg.a
 
-pkg.x  # error: [unresolved-attribute]
+pkg.x  # error: [missing-attribute]
 ```
 
 ## `__file__` is a string

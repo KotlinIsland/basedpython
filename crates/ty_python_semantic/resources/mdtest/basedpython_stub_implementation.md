@@ -123,14 +123,14 @@ def g() -> int: ...
 def f(a):
     return a  # snapshot
 
-def g():  # error: [invalid-return-type] "Function always implicitly returns `None`, which is not assignable to return type `int`"
+def g():  # error: [invalid-implicit-return] "Function always implicitly returns `None`, which is not assignable to return type `int`"
     print("no return")
 
 reveal_type(f(1))  # revealed: str
 ```
 
 ```snapshot
-error[invalid-return-type]: Return type does not match returned value
+error[invalid-explicit-return]: Return type does not match returned value
  --> src/mod.py:2:12
   |
 1 | def f(a):
@@ -230,7 +230,7 @@ def wrap(nodes, kind):
     return tuple(nodes)
 
 def broken():
-    return make().missing  # error: [unresolved-attribute]
+    return make().missing  # error: [missing-attribute]
 
 reveal_type(make())  # revealed: Node
 ```
@@ -253,7 +253,7 @@ class Outer:
     class Inner: ...
 
     def inner(self):
-        return 1  # error: [invalid-return-type] "Return type does not match returned value: expected `Inner`, found `Literal[1]`"
+        return 1  # error: [invalid-explicit-return] "Return type does not match returned value: expected `Inner`, found `Literal[1]`"
 ```
 
 ## a stub class with no runtime counterpart is not carried
@@ -304,7 +304,7 @@ class Builder:
 
     def merge(self, other):
         reveal_type(other)  # revealed: Self@merge
-        return Builder()  # error: [invalid-return-type]
+        return Builder()  # error: [invalid-explicit-return]
 
 class Sub(Builder): ...
 
@@ -341,7 +341,7 @@ def first(items):
 
 def same(a, b):
     reveal_type(a)  # revealed: U@same
-    return 1  # error: [invalid-return-type]
+    return 1  # error: [invalid-explicit-return]
 
 reveal_type(first([1, 2]))  # revealed: int
 reveal_type(same("a", "b"))  # revealed: Literal["a", "b"]
@@ -399,7 +399,7 @@ T = TypeVar("T")
 
 class Box(Generic[T]):
     def get(self):
-        return 1  # error: [invalid-return-type]
+        return 1  # error: [invalid-explicit-return]
 
     def put(self, item):
         reveal_type(item)  # revealed: T@Box

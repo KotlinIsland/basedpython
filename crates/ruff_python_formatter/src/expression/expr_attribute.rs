@@ -2,7 +2,7 @@ use ruff_formatter::{FormatRuleWithOptions, write};
 use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::{Expr, ExprAttribute, ExprNumberLiteral, Number};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer, find_only_token_in_range};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::comments::dangling_comments;
 use crate::expression::CallChainLayout;
@@ -37,6 +37,19 @@ impl FormatNodeRule<ExprAttribute> for FormatExprAttribute {
         let dot = if *optional { "?." } else { "." };
 
         let call_chain_layout = self.call_chain_layout.apply_in_node(item, f);
+        let comments = f.context().comments().clone();
+        let dangling = comments.dangling(item);
+
+        // Names and identifiers both preserve their source spelling. A contiguous `a.b`
+        // can therefore share one slice, provided no comments or fluent layout intervene.
+        if value.is_name_expr()
+            && !call_chain_layout.is_fluent()
+            && &f.context().source()[TextRange::new(value.end(), attr.start())] == "."
+            && !comments.has(value.as_ref())
+            && dangling.is_empty()
+        {
+            return source_text_slice(item.range()).fmt(f);
+        }
 
         let format_inner = format_with(|f: &mut PyFormatter| {
             let parenthesize_value =
@@ -75,8 +88,6 @@ impl FormatNodeRule<ExprAttribute> for FormatExprAttribute {
             } else {
                 value.format().with_options(Parentheses::Never).fmt(f)?;
             }
-
-            let comments = f.context().comments().clone();
 
             // Always add a line break if the value is parenthesized and there's an
             // end of line comment on the same line as the closing parenthesis.
@@ -155,7 +166,18 @@ impl FormatNodeRule<ExprAttribute> for FormatExprAttribute {
             // the dot — writing one here as well would produce `pair..0`
             let attr_owns_dot = f.context().source()[attr.range()].starts_with('.');
 
-            let dangling = comments.dangling(item);
+            // `?.` is two bytes, so the slice starts wherever the written dot starts
+            let dot_start = attr.start() - TextSize::of(dot);
+            if dangling.is_empty()
+                && !attr_owns_dot
+                && f.context()
+                    .source()
+                    .get(usize::from(dot_start)..usize::from(attr.start()))
+                    == Some(dot)
+            {
+                return source_text_slice(TextRange::new(dot_start, attr.end())).fmt(f);
+            }
+
             let (before_dot, after_dot) = if dangling.is_empty() || attr_owns_dot {
                 (dangling, &dangling[dangling.len()..])
             } else {

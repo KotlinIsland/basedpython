@@ -44,11 +44,11 @@ class Person:
 
     def f(self):
         reveal_type(self.age)  # revealed: int
-        # error: [unresolved-attribute]
+        # error: [missing-attribute]
         print(self._age)
 
 p = Person()
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 print(p._age)
 ```
 
@@ -107,7 +107,7 @@ second type for the property to read as
 ```by
 class Counter:
     var count = 0
-        # error: [invalid-return-type]
+        # error: [invalid-explicit-return]
         get() = str(field)
         set(value):
             field = value
@@ -440,7 +440,7 @@ reported.
 class B:
     let label: str
         get():
-            # error: [invalid-return-type]
+            # error: [invalid-explicit-return]
             return 1
 ```
 

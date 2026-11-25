@@ -115,7 +115,10 @@ def print_matches(
     print("#[allow(clippy::unnested_or_patterns)]")
     print(f"pub fn {name}(minor_version: u8, module: &str) -> bool {{")
     print("matches!((minor_version, module),")
-    ubiquitous = set.intersection(*modules_by_version.values())
+    measured = list(modules_by_version.values())
+    if not measured:
+        raise SystemExit("no managed python was found to measure")
+    ubiquitous = measured[0].intersection(*measured[1:])
     print("(_, ")
     print(" | ".join(f'"{module}"' for module in sorted(ubiquitous)))
     print(")")

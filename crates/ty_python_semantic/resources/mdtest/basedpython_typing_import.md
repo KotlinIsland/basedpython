@@ -60,7 +60,7 @@ The fallback only covers the curated set of version-gated names, so a name that 
 `typing` nor `typing_extensions` still reports an unresolved import.
 
 ```by
-# error: [unresolved-import]
+# error: [missing-module-member]
 from typing import NotARealTypingMember
 ```
 
@@ -69,6 +69,6 @@ from typing import NotARealTypingMember
 The redirect is scoped to `typing` and `warnings`; other modules resolve normally.
 
 ```by
-# error: [unresolved-import]
+# error: [missing-module-member]
 from os import definitely_not_a_real_os_member
 ```

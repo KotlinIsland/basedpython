@@ -1,6 +1,7 @@
 use std::num::NonZeroUsize;
 
 use crate::session::Session;
+use crossbeam::channel::TrySendError;
 
 mod task;
 mod thread;
@@ -52,33 +53,39 @@ impl Scheduler {
 
     /// Dispatches a `task` by either running it as a blocking function or
     /// executing it on a background thread pool.
-    pub(super) fn dispatch(&mut self, task: task::Task, session: &mut Session, client: Client) {
+    pub(super) fn dispatch(
+        &mut self,
+        task: task::Task,
+        session: &mut Session,
+        client: &Client,
+    ) -> Result<(), TrySendError<()>> {
         match task {
             Task::Sync(SyncTask { func }) => {
-                func(session, &client);
+                func(session, client);
             }
             Task::Background(BackgroundTaskBuilder {
                 schedule,
                 builder: func,
+                ..
             }) => {
-                let static_func = func(session);
-                let task = move || static_func(&client);
-                match schedule {
+                let job = match schedule {
                     BackgroundSchedule::Worker => {
-                        self.background_pool.spawn(ThreadPriority::Worker, task);
+                        self.background_pool.spawn(ThreadPriority::Worker)
                     }
-                    BackgroundSchedule::LatencySensitive => self
-                        .background_pool
-                        .spawn(ThreadPriority::LatencySensitive, task),
+                    BackgroundSchedule::LatencySensitive => {
+                        self.background_pool.spawn(ThreadPriority::LatencySensitive)
+                    }
                     BackgroundSchedule::Fmt => {
-                        self.fmt_pool.spawn(ThreadPriority::LatencySensitive, task);
+                        self.fmt_pool.spawn(ThreadPriority::LatencySensitive)
                     }
-                    BackgroundSchedule::Search => {
-                        self.search_lane.spawn(ThreadPriority::Worker, task);
-                    }
-                }
+                    BackgroundSchedule::Search => self.search_lane.spawn(ThreadPriority::Worker),
+                }?;
+                let task = func(session);
+                let client = client.clone();
+                job.run(move || task(&client))?;
             }
         }
+        Ok(())
     }
 }
 
@@ -90,15 +97,16 @@ mod tests {
     use super::thread::{Pool, ThreadPriority};
     use crate::server::{Action, Event, main_loop_channel};
 
-    /// The main loop hands work to the pool, and it takes what comes back off its own queue —
-    /// and it has to get through the handing out before it reaches the taking back. So a worker
-    /// that cannot put its result down stops there: it never returns for the next job, the pool's
-    /// queue fills up behind it, and the main loop, waiting for room in that queue, never reaches
-    /// the take that would have let the worker go. Nothing in the server moves after that.
+    /// The main loop hands work to the pool, and it takes what comes back off its own queue. A
+    /// worker that cannot put its result down stops there, holding whatever it was handed: the
+    /// snapshot of the database its job was built with included. An edit the main loop applies
+    /// waits for every snapshot to be let go, so the main loop, waiting on the worker, never
+    /// reaches the take that would have let the worker go. Nothing in the server moves after that.
     ///
-    /// Handing out far more work than the pool can hold, before reading anything back, is what a
-    /// burst of editor requests does to it — with a `by check` asking for the project's
-    /// diagnostics in among them.
+    /// So every job the pool was handed has to be able to finish, putting its result down,
+    /// before the main loop reads any of them back. Handing out far more work than the main loop
+    /// reads at once is what a burst of editor requests does — with a `by check` asking for the
+    /// project's diagnostics in among them.
     #[test]
     fn a_worker_that_has_finished_never_waits_on_the_main_loop() {
         const JOBS: usize = 512;
@@ -106,32 +114,35 @@ mod tests {
         const PATIENCE: Duration = Duration::from_secs(30);
 
         let (sender, receiver) = main_loop_channel();
-        let (dispatched, all_dispatched) = crossbeam::channel::bounded(1);
+        let (finished, all_finished) = crossbeam::channel::unbounded();
 
-        let dispatching = std::thread::spawn(move || {
-            let pool = Pool::new(WORKERS);
-            for _ in 0..JOBS {
-                let sender = sender.clone();
-                pool.spawn(ThreadPriority::Worker, move || {
+        let mut pool = Pool::new(WORKERS);
+        for _ in 0..JOBS {
+            let sender = sender.clone();
+            let finished = finished.clone();
+            pool.spawn(ThreadPriority::Worker)
+                .expect("the pool's queue to have room for every job")
+                .run(move || {
                     // ignored rather than unwrapped: a regression leaves this test's own
                     // receiver dropped, and a panic in a pool job aborts the process, which
                     // would take the failure message with it
                     sender.send(Event::Action(Action::RescanProjects)).ok();
-                });
-            }
-            dispatched.send(()).ok();
-        });
+                    finished.send(()).ok();
+                })
+                .expect("the pool's threads to be running");
+        }
 
-        all_dispatched
-            .recv_timeout(PATIENCE)
-            .expect("every job to have been handed to the pool without reading any event back");
+        for _ in 0..JOBS {
+            all_finished
+                .recv_timeout(PATIENCE)
+                .expect("every job to have finished without any event having been read back");
+        }
 
         for _ in 0..JOBS {
             receiver
                 .recv_timeout(PATIENCE)
                 .expect("every job's event to have reached the queue");
         }
-        dispatching.join().expect("the dispatching thread to end");
     }
 
     /// A job on the search lane runs for as long as its search of the workspace takes. Handing
@@ -143,16 +154,22 @@ mod tests {
         const JOBS: usize = 64;
         const PATIENCE: Duration = Duration::from_secs(30);
 
-        let pool = Pool::unbounded(NonZeroUsize::new(1).unwrap(), "test:search");
+        let mut pool = Pool::unbounded(NonZeroUsize::new(1).unwrap(), "test:search");
         let (release, released) = crossbeam::channel::bounded::<()>(0);
-        pool.spawn(ThreadPriority::Worker, move || {
-            released.recv().ok();
-        });
+        pool.spawn(ThreadPriority::Worker)
+            .expect("an unbounded queue to have room")
+            .run(move || {
+                released.recv().ok();
+            })
+            .expect("the lane's thread to be running");
 
         let (dispatched, all_dispatched) = crossbeam::channel::bounded(1);
         let dispatching = std::thread::spawn(move || {
             for _ in 0..JOBS {
-                pool.spawn(ThreadPriority::Worker, || {});
+                pool.spawn(ThreadPriority::Worker)
+                    .expect("an unbounded queue to have room")
+                    .run(|| {})
+                    .expect("the lane's thread to be running");
             }
             dispatched.send(()).ok();
             pool

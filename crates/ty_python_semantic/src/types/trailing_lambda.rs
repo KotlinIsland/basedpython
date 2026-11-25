@@ -181,7 +181,7 @@ pub(crate) fn enclosing_block_callee<'db>(
 /// [extension]: crate::types::extensions::extensions_in_module
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _| None,
+    cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size
 )]
 pub(crate) fn enclosing_block<'db>(

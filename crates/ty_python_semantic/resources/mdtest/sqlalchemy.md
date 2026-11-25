@@ -91,7 +91,7 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str]
 
-reveal_type(User.__init__)  # revealed: (self: User, *, id: int = ..., name: str = ...) -> None
+reveal_type(User.__init__)  # revealed: (self: User, /, *, id: int = ..., name: str = ...) -> None
 reveal_type(User.id)  # revealed: InstrumentedAttribute[int]
 
 user = User(name="Alice")
@@ -126,7 +126,7 @@ class Widget(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
 
-# revealed: (self: Widget, *, created_at: datetime = ..., id: int = ...) -> None
+# revealed: (self: Widget, /, *, created_at: datetime = ..., id: int = ...) -> None
 reveal_type(Widget.__init__)
 ```
 
@@ -209,7 +209,7 @@ class User(Base):
     registry: ClassVar[str]
     not_a_column: int
 
-reveal_type(User.__init__)  # revealed: (self: User, *, id: int = ...) -> None
+reveal_type(User.__init__)  # revealed: (self: User, /, *, id: int = ...) -> None
 ```
 
 ## An unresolved base degrades to the runtime constructor
@@ -258,7 +258,7 @@ class DeclarativeBase:
 ```py
 from sqlalchemy.orm import DeclarativeBase, Mapped
 
-# error: [unresolved-import]
+# error: [import-not-found]
 from does_not_exist import Weird
 
 class Model(DeclarativeBase, Weird):

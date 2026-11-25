@@ -68,6 +68,7 @@ mod type_name;
 mod unwrap;
 mod usage_counts;
 mod usage_kinds;
+mod will_rename;
 mod workspace_symbols;
 
 pub use add_dependency::{AddDependency, DependencyTarget};
@@ -184,6 +185,7 @@ pub use usage_counts::{
     DeclarationKind, DeclarationUsages, Implementor, UsageCountKinds, document_usage_counts,
 };
 pub use usage_kinds::{UsageKind, usage_kinds};
+pub use will_rename::{FileRename, FileRenameEdit, will_rename_files};
 pub use workspace_symbols::{WorkspaceSymbolInfo, workspace_symbols};
 
 use ruff_db::{

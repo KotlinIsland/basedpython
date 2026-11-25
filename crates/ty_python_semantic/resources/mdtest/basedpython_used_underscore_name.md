@@ -428,7 +428,7 @@ def read(c: Client) -> int:
 an unknown base may declare any member at all, so nothing here can be said to be the author's
 
 ```by
-from unresolvable import Mystery  # error: [unresolved-import]
+from unresolvable import Mystery  # error: [import-not-found]
 
 class Mine(Mystery):
     _x: int = 0

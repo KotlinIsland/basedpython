@@ -267,11 +267,11 @@ fn hold(function: &mut Function, header: BlockId, body: &[BlockId], array: Regis
         }],
         Terminator::Goto(header),
     ));
-    for id in 0..existing {
+    for (id, entering) in function.blocks.iter_mut().enumerate().take(existing) {
         if body.contains(&BlockId(id)) {
             continue;
         }
-        map_edges(&mut function.blocks[id], false, |target| {
+        map_edges(entering, false, |target| {
             if target == header { preheader } else { target }
         });
     }

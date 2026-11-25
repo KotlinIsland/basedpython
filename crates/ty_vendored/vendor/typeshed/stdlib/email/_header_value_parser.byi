@@ -116,6 +116,10 @@ class TokenList(list[TokenList | Terminal]):
     let as_ew_allowed: bool
 
     let comments: list[str]
+    if sys.version_info >= (3, 11):
+        # Added in Python 3.11.18, 3.12.16, 3.13.18, 3.14.9 and 3.15.1.
+        def contains_token_type(self, *token_types: str?) -> bool
+
     def fold(self, *, policy: Policy) -> str
     def pprint(self, indent: str = "")
     def ppstr(self, indent: str = "") -> str
@@ -354,6 +358,10 @@ class Terminal(str):
     let all_defects: list[MessageDefect]
     def pop_trailing_ws(self)
     let comments: list[str]
+    if sys.version_info >= (3, 11):
+        # Added in Python 3.11.18, 3.12.16, 3.13.18, 3.14.9 and 3.15.1.
+        def contains_token_type(self, *token_types: str?) -> bool
+
     override def __getnewargs__(self) -> (str, str)
 
 class WhiteSpaceTerminal(Terminal):

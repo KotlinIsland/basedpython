@@ -9,7 +9,7 @@ use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::dedicated::django;
 use crate::types::generics::{GenericContext, Specialization};
 use crate::types::signatures::Parameter;
-use crate::types::typevar::TypeVarNonceGenerator;
+use crate::types::typevar::{TypeVarFreshening, TypeVarNonceGenerator};
 use crate::types::{
     ApplyTypeMappingVisitor, BoundTypeVarInstance, ClassLiteral, DynamicType, Type, TypeContext,
     TypeMapping, UnionType, UnsafeUnionType,
@@ -48,7 +48,7 @@ impl<'db> CallableBinding<'db> {
 /// only checked if the upstream returns an instance of the class being constructed. (A downstream
 /// constructor may itself have a downstream constructor, in the case where metaclass `__call__`,
 /// `__new__`, and `__init__` are all present.)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct ConstructorBinding<'db> {
     /// The `CallableBinding` for this individual constructor method.
     pub(super) entry: CallableBinding<'db>,
@@ -129,7 +129,7 @@ impl<'db> ConstructorBinding<'db> {
         let delta = nonce_generator.next().value();
         let type_mapping = TypeMapping::FreshenBoundTypeVars {
             generic_context,
-            delta,
+            freshening: TypeVarFreshening::Offset(delta),
         };
         let fresh_instance_type =
             instance_type.apply_type_mapping(db, env, &type_mapping, TypeContext::default());
@@ -149,7 +149,7 @@ impl<'db> ConstructorBinding<'db> {
     ) {
         let type_mapping = TypeMapping::FreshenBoundTypeVars {
             generic_context,
-            delta,
+            freshening: TypeVarFreshening::Offset(delta),
         };
 
         // Keep the source-level instance on `ConstructorBinding`; the final return type applies
@@ -186,7 +186,7 @@ impl<'db> ConstructorBinding<'db> {
                 db,
                 &TypeMapping::FreshenBoundTypeVars {
                     generic_context: signature_context,
-                    delta,
+                    freshening: TypeVarFreshening::Offset(delta),
                 },
                 TypeContext::default(),
                 &ApplyTypeMappingVisitor::new(env),
@@ -229,8 +229,7 @@ impl<'db> ConstructorBinding<'db> {
 
     /// Check types for all bindings in this constructor.
     ///
-    /// If `CheckTypesMode::Finalize` is provided, inactive downstream constructors will be
-    /// discarded. Otherwise, all constructor bindings are preserved after the check.
+    /// Provisional checks preserve downstream constructors. Final checks discard inactive ones.
     pub(super) fn check_types(
         &mut self,
         db: &'db dyn Db,
@@ -240,8 +239,14 @@ impl<'db> ConstructorBinding<'db> {
         call_expression_tcx: TypeContext<'db>,
         mode: CheckTypesMode,
     ) {
-        self.entry
-            .check_types(db, env, constraints, argument_types, call_expression_tcx);
+        self.entry.check_types(
+            db,
+            env,
+            constraints,
+            argument_types,
+            call_expression_tcx,
+            mode,
+        );
 
         // Now that we've fully checked our own callable, we can determine whether downstream
         // constructors should be checked or not.
@@ -305,31 +310,6 @@ impl<'db> ConstructorBinding<'db> {
         } else {
             self.downstream_constructor = None;
             false
-        }
-    }
-
-    /// Check types for downstream constructors, if any.
-    pub(super) fn check_downstream_constructor(
-        &mut self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        constraints: &ConstraintSetBuilder<'db>,
-        argument_types: &CallArguments<'_, 'db>,
-        call_expression_tcx: TypeContext<'db>,
-        dataclass_field_specifiers: &[Type<'db>],
-    ) {
-        if let Some(downstream) = self.downstream_constructor_mut() {
-            // We discard the result here, but that's fine; it's `report_diagnostics` and
-            // `as_result` that ultimately matter.
-            let _ = downstream.check_types_impl(
-                db,
-                env,
-                constraints,
-                argument_types,
-                call_expression_tcx,
-                dataclass_field_specifiers,
-                CheckTypesMode::Finalize,
-            );
         }
     }
 
@@ -408,7 +388,7 @@ impl<'db> ConstructorBinding<'db> {
         if !self.solves_class_parameters {
             return instance_type;
         }
-        if let Some(specialization) = self.instance_return_specialization(db, env) {
+        if let Some(specialization) = self.instance_return_specialization(db, env, None) {
             return instance_type.apply_optional_specialization(db, Some(specialization));
         }
         // No overload accepted the arguments and nothing was inferred, so the instance is still
@@ -469,6 +449,7 @@ impl<'db> ConstructorBinding<'db> {
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
+        explicit_return: Option<&Binding<'db>>,
     ) -> Option<Specialization<'db>> {
         if !self.solves_class_parameters {
             return None;
@@ -478,15 +459,13 @@ impl<'db> ConstructorBinding<'db> {
         // non-specialized generic class (`C(...)`), it'll be the identity specialization. If we're
         // constructing an already-specialized generic alias (`C[str](...)`), it'll be the
         // specialization of that alias.
-        let (_, class_specialization) = constructed_instance_type.class_specialization(db, env)?;
-        let static_class_literal = self
-            .constructed_class_literal(db, env)
-            .and_then(ClassLiteral::as_static);
+        let (class_literal, class_specialization) =
+            constructed_instance_type.class_specialization(db, env)?;
         let class_context = class_specialization.generic_context(db);
 
         let mut combined: Option<Vec<Option<Type<'db>>>> = None;
-        let mut combine_binding_types = |binding: &ConstructorBinding<'db>| {
-            let matching = binding.first_matching_overload();
+        let mut combine_binding_types = |binding: &Self, explicit_return: Option<&Binding<'db>>| {
+            let matching = explicit_return.or_else(|| binding.first_matching_overload());
             // no overload accepted the arguments, so nothing was inferred for the type
             // parameters the accepted one would have filled in
             let overload_failed = matching.is_none();
@@ -530,15 +509,27 @@ impl<'db> ConstructorBinding<'db> {
             };
             let project_class_arguments =
                 |ty: Type<'db>, resolved_ty: Type<'db>| -> Option<Vec<Option<Type<'db>>>> {
-                    let class = static_class_literal?;
                     let partial = ty
                         .apply_optional_specialization(db, partial_specialization)
-                        .specialization_of(db, env, class)?;
-                    let resolved = resolved_ty.specialization_of(db, env, class)?;
+                        .specialization_of(db, env, class_literal)?;
+                    let resolved = resolved_ty.specialization_of(db, env, class_literal)?;
                     Some(inferred_types(partial, resolved))
                 };
-            let return_types =
-                project_class_arguments(overload.unspecialized_return_type(db), overload.return_ty);
+            let return_types = if explicit_return.is_some() {
+                // The caller applies these bindings to the return annotation. Infer them in
+                // declaration order so an annotation like `Pair[U, T]` swaps the arguments once.
+                let instance = overload
+                    .constructor_context
+                    .unwrap_or(binding.context())
+                    .instance_type();
+                project_class_arguments(
+                    instance,
+                    instance
+                        .apply_optional_specialization(db, overload.merged_specialization(db, env)),
+                )
+            } else {
+                project_class_arguments(overload.unspecialized_return_type(db), overload.return_ty)
+            };
 
             // TODO All this handling of return-specialization vs self-specialization is a hacky
             // work-around to a situation that can occur with a case like `def __init__(self:
@@ -614,14 +605,14 @@ impl<'db> ConstructorBinding<'db> {
             }
         };
 
-        combine_binding_types(self);
+        combine_binding_types(self, explicit_return);
 
         if let Some(downstream) = self.downstream_constructor() {
             for downstream_binding in downstream
                 .iter_callable_items()
                 .filter_map(CallableItem::as_constructor)
             {
-                combine_binding_types(downstream_binding);
+                combine_binding_types(downstream_binding, None);
             }
         }
 
@@ -744,7 +735,7 @@ impl<'db> ConstructorBinding<'db> {
                 overload
                     .merged_specialization(db, env)
                     .map(|specialization| {
-                        self.unspecialize_class_type_variables(db, env, specialization)
+                        Self::unspecialize_class_type_variables(db, env, overload, specialization)
                     }),
             );
         if self
@@ -756,7 +747,7 @@ impl<'db> ConstructorBinding<'db> {
             return (
                 return_ty.apply_optional_specialization(
                     db,
-                    self.instance_return_specialization(db, env),
+                    self.instance_return_specialization(db, env, Some(overload)),
                 ),
                 true,
             );
@@ -772,40 +763,40 @@ impl<'db> ConstructorBinding<'db> {
     /// inferring a type for a constructed instance, we need to also consider other sources of
     /// specialization, such as downstream constructors, but we lose the class type variables
     /// before the constructor-wide specialization can refine them. To avoid that, this helper
-    /// identity-specializes any type variables belonging to the constructed class, while
-    /// preserving specializations of method-level type parameters.
+    /// maps the call's class type variables back to their declaration occurrences, where the
+    /// constructor-wide specialization can replace them, while preserving specializations of
+    /// method-level type parameters.
     ///
     /// TODO: This could be made simpler if we more clearly marked unsolved typevars in a
     /// specialization; we could probably avoid this entirely and just combine the specializations.
     fn unspecialize_class_type_variables(
-        &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
+        overload: &Binding<'db>,
         specialization: Specialization<'db>,
     ) -> Specialization<'db> {
-        let Some(class_context) = self
-            .constructed_instance_type()
-            .class_specialization(db, env)
-            .map(|(_, specialization)| specialization.generic_context(db))
+        let Some((_, class_specialization)) = overload
+            .constructor_context
+            .and_then(|context| context.instance_type().class_specialization(db, env))
         else {
             return specialization;
         };
 
-        let class_variables: Vec<_> = class_context
-            .variables(db)
-            .map(|typevar| typevar.identity(db))
-            .collect();
         let types: Box<[_]> = specialization
             .types(db)
             .iter()
             .copied()
             .zip(specialization.generic_context(db).variables(db))
             .map(|(mapped_ty, typevar)| {
-                if class_variables.contains(&typevar.identity(db)) {
-                    Type::TypeVar(typevar)
-                } else {
-                    mapped_ty
-                }
+                class_specialization
+                    .types(db)
+                    .iter()
+                    .zip(class_specialization.generic_context(db).variables(db))
+                    .find_map(|(argument, parameter)| {
+                        (argument.as_typevar()?.identity(db) == typevar.identity(db))
+                            .then_some(Type::TypeVar(parameter))
+                    })
+                    .unwrap_or(mapped_ty)
             })
             .collect();
 
@@ -840,7 +831,7 @@ impl<'db> ConstructorBinding<'db> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct ConstructorContext<'db> {
     instance_type: Type<'db>,
     kind: ConstructorCallableKind,
@@ -870,7 +861,7 @@ impl<'db> ConstructorContext<'db> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize)]
 pub(crate) enum ConstructorCallableKind {
     /// A metaclass `__call__` method.
     MetaclassCall,
@@ -997,7 +988,7 @@ impl<'db> Binding<'db> {
     /// instance type.
     ///
     /// Return `None` if this is not a constructor call.
-    pub(crate) fn normalized_constructor_return(&self, db: &'db dyn Db) -> Option<Type<'db>> {
+    fn normalized_constructor_return(&self, db: &'db dyn Db) -> Option<Type<'db>> {
         let constructor_context = self.constructor_context?;
         let instance_type = constructor_context.instance_type();
 

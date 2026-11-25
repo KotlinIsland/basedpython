@@ -16,6 +16,7 @@ use super::{
 };
 use crate::Db;
 use crate::types::ProgramEnvironment;
+use crate::types::generics::AliasPolicy;
 use crate::types::member::class_member;
 
 /// basedpython safe variance: a private member seen through a view of its class that is
@@ -41,7 +42,7 @@ impl<'db> PrivateMemberView<'db> {
         self.substituted
             .iter()
             .fold(self.declared_ty, |ty, typevar| {
-                ty.substitute_one_typevar(db, env, *typevar, Type::any())
+                ty.substitute_one_typevar(db, env, *typevar, Type::any(), AliasPolicy::Expand)
             })
     }
 

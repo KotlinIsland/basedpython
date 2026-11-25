@@ -47,7 +47,7 @@ use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
 use ruff_db::system::{InMemorySystem, MemoryFileSystem, System, SystemPath, SystemPathBuf};
 use ruff_diagnostics::SourceMap;
-use ruff_python_ast::comparable::{ComparableDecorator, ComparableExpr, ComparableStmt};
+use ruff_python_ast::comparable::{ComparableExpr, ComparableStmt};
 use ruff_python_ast::token::{TokenKind, parenthesized_range};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
@@ -436,7 +436,7 @@ impl<'a> Element<'a> {
                     && ComparableExpr::from(&a.value) == ComparableExpr::from(&b.value)
             }
             (Element::Decorator(a), Element::Decorator(b)) => {
-                ComparableDecorator::from(a) == ComparableDecorator::from(b)
+                ComparableExpr::from(a) == ComparableExpr::from(b)
             }
             _ => false,
         }

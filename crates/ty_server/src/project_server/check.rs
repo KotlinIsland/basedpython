@@ -13,7 +13,8 @@ use ruff_db::diagnostic::{
 use ruff_db::files::File;
 use ruff_db::system::SystemPath;
 use ruff_notebook::NotebookIndex;
-use ty_project::{CheckMode, CollectReporter, Db as _, ProjectDatabase};
+use ty_project::baseline::retain_visible_diagnostics;
+use ty_project::{CheckMode, CollectReporter, Db as _, ProjectDatabase, SemanticDb as _};
 
 use super::Outcome;
 use super::protocol;
@@ -82,7 +83,11 @@ fn answer(db: &ProjectDatabase, request: &CheckRequest) -> Response {
         db.check_with_reporter(&mut reporter);
         by_stage::emit::with_helper_name_clashes(db, reporter.into_sorted(db))
     }) {
-        Ok(diagnostics) => diagnostics,
+        // as a cold check prints it: without the lint diagnostics a baseline demoted to hints
+        Ok(mut diagnostics) => {
+            retain_visible_diagnostics(&mut diagnostics);
+            diagnostics
+        }
         Err(cancelled) => {
             tracing::debug!("A command-line check was cancelled: {cancelled:?}");
             return Response::Refused {
@@ -110,7 +115,7 @@ fn answer(db: &ProjectDatabase, request: &CheckRequest) -> Response {
     Response::Check(CheckResponse {
         rendered: terminal
             .output_format
-            .display(&resolver, &config, &diagnostics)
+            .display_with(&resolver, db.lint_registry(), &config, &diagnostics)
             .to_string(),
         diagnostics: diagnostics.len(),
         human_readable: terminal.output_format.is_human_readable(),
@@ -181,6 +186,7 @@ impl FileResolver for RelativeTo<'_> {
 impl From<Severity> for SeverityLevel {
     fn from(severity: Severity) -> Self {
         match severity {
+            Severity::Hint => SeverityLevel::Hint,
             Severity::Info => SeverityLevel::Info,
             Severity::Warning => SeverityLevel::Warning,
             Severity::Error => SeverityLevel::Error,

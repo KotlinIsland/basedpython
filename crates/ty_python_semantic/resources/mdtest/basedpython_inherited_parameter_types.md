@@ -81,7 +81,7 @@ class A:
     def f(self, a: int): ...
 
 class B(A):
-    override def f(self, b):  # error: [invalid-method-override]
+    override def f(self, b):  # error: [lost-keyword-for-regular-parameter]
         reveal_type(b)  # revealed: b
 ```
 
@@ -131,7 +131,7 @@ class C:
     def f(self, *args: int): ...
 
 class D(C):
-    override def f(self, a, *args):  # error: [invalid-method-override]
+    override def f(self, a, *args):  # error: [incompatible-method-override]
         reveal_type(a)  # revealed: a
         reveal_type(args)  # revealed: (*: int)
 ```
@@ -254,7 +254,7 @@ class B:
     def f(self, x: bytes): ...
 
 class C(A, B):
-    def f(self, x):  # error: [invalid-method-override]
+    def f(self, x):  # error: [incompatible-method-override]
         reveal_type(x)  # revealed: x
 ```
 

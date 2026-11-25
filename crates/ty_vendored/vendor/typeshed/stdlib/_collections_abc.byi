@@ -297,6 +297,7 @@ class AbstractSet[out Element](Collection[Element]):
     def __or__[T](self, other: AbstractSet[T], /) -> AbstractSet[Element | T]
     def __sub__(self, other: AbstractSet[dynamic], /) -> AbstractSet[Element]
     def __xor__[T](self, other: AbstractSet[T], /) -> AbstractSet[Element | T]
+    def __rxor__[T](self, other: Iterable[T], /) -> AbstractSet[Element | T]
     override def __eq__(self, other: object, /) -> bool
     def isdisjoint(self, other: Iterable[dynamic], /) -> bool:
         """Return True if two sets have a null intersection."""
@@ -346,13 +347,13 @@ class ItemsView[out Key, out Value](MappingView, AbstractSet[tuple[Key, Value]])
     override def __and__(self, other: Iterable[dynamic], /) -> set[(Key, Value)]
     def __rand__[Element](self, other: Iterable[Element], /) -> set[Element]
     override def __contains__(self, item: Overlapping[tuple[Key, Value]], /) -> bool
-    override def __iter__(self) -> Iterator[(Key, Value)]
+    override def __iter__(self) -> Iterator[tuple[Key, Value]]
     override def __or__[Element](self, other: Iterable[Element], /) -> set[(Key, Value) | Element]
     def __ror__[Element](self, other: Iterable[Element], /) -> set[(Key, Value) | Element]
     override def __sub__(self, other: Iterable[dynamic], /) -> set[(Key, Value)]
     def __rsub__[Element](self, other: Iterable[Element], /) -> set[Element]
     override def __xor__[Element](self, other: Iterable[Element], /) -> set[(Key, Value) | Element]
-    def __rxor__[Element](self, other: Iterable[Element], /) -> set[(Key, Value) | Element]
+    override def __rxor__[Element](self, other: Iterable[Element], /) -> set[(Key, Value) | Element]
 
 class KeysView[out Key](MappingView, AbstractSet[Key]):
     init(self, mapping: Viewable[Key])  # undocumented
@@ -366,7 +367,7 @@ class KeysView[out Key](MappingView, AbstractSet[Key]):
     override def __sub__(self, other: Iterable[dynamic], /) -> set[Key]
     def __rsub__[Element](self, other: Iterable[Element], /) -> set[Element]
     override def __xor__[Element](self, other: Iterable[Element], /) -> set[Key | Element]
-    def __rxor__[Element](self, other: Iterable[Element], /) -> set[Key | Element]
+    override def __rxor__[Element](self, other: Iterable[Element], /) -> set[Key | Element]
 
 class ValuesView[out Value](MappingView, Collection[Value]):
     init(self, mapping: SupportsGetItemViewable[dynamic, Value])  # undocumented
@@ -480,8 +481,8 @@ class MutableMapping[in out Key, in out Value](Mapping[Key, Value]):
             for k, v in F.items(): D[k] = v
         """
     def update(self: SupportsGetItem[str, Value], m: SupportsKeysAndGetItem[str, Value], /, **kwargs: Value) -> None
-    def update(self, m: Iterable[(Key, Value)], /) -> None
-    def update(self: SupportsGetItem[str, Value], m: Iterable[(str, Value)], /, **kwargs: Value) -> None
+    def update(self, m: Iterable[tuple[Key, Value]], /) -> None
+    def update(self: SupportsGetItem[str, Value], m: Iterable[tuple[str, Value]], /, **kwargs: Value) -> None
     def update(self: SupportsGetItem[str, Value], /, **kwargs: Value) -> None
 
 # `collections.abc` calls this class `Set`; `typing` calls it `AbstractSet`, to

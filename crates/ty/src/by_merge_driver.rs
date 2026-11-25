@@ -108,8 +108,9 @@ pub(crate) fn cmd_merge_driver(args: &DriverArgs) -> anyhow::Result<ExitStatus> 
     let path = cwd.join(path);
     let system = OsSystem::new(&cwd);
     let directory = path.parent().unwrap_or(&cwd);
-    let mut metadata = ProjectMetadata::discover(directory, &system)
+    let metadata = ProjectMetadata::discover(directory, &system)
         .with_context(|| format!("could not read the project `{}` is in", args.path.display()))?;
+    let mut metadata = by_stage::project::with_uv_mode(metadata, &system);
     // what surrounds the project, as `by check` and the language server read it, but a merge is
     // not failed over it: the file is read as its project alone would have it instead, as the
     // language server reads a project whose user-level configuration it cannot read

@@ -333,13 +333,7 @@ fn runtime_typevar<'db>(
             {
                 return None;
             }
-            let rebound = BoundTypeVarInstance::new(
-                db,
-                typevar.typevar(db),
-                BindingContext::Definition(function),
-                None,
-                typevar.freshness(db),
-            );
+            let rebound = typevar.with_binding_context(db, BindingContext::Definition(function));
             let mapping = TypeMapping::StubToRuntime(classes);
             let visitor = ApplyTypeMappingVisitor::new(env);
             Some(Type::TypeVar(rebound.map_bound_or_constraints(
@@ -395,7 +389,7 @@ pub(crate) struct StubSignature<'db> {
 /// `None` where the module has no stub, or its stub declares no function of that name there
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|_, _, _| None,
+    cycle_initial=|_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn stub_signatures<'db>(
@@ -507,7 +501,7 @@ pub(crate) fn stub_names_self<'db>(
 /// the runtime module's own assignment of it does not do, so the qualifier is not carried
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|_, _, _| None,
+    cycle_initial=|_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn stub_declared_types<'db>(
@@ -529,7 +523,7 @@ pub(crate) fn stub_declared_types<'db>(
             let Some(declaration) = inferred_declaration(db, definition).declared() else {
                 continue;
             };
-            types.push(declaration.inner_type());
+            types.push(declaration.inner_type_or_unknown());
             qualifiers |= declaration.qualifiers();
         }
         if types.is_empty() {

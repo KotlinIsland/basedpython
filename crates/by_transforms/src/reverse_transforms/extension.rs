@@ -161,7 +161,7 @@ impl<'src> ExtensionReverse<'src> {
                 BackingFn {
                     member,
                     kind,
-                    target: target.clone(),
+                    target,
                 },
             );
             let mut end = index + 1;

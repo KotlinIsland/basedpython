@@ -166,7 +166,7 @@ pub(crate) fn runtime_read_checks<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> 
     }
     let mut diagnostics = TypeCheckDiagnostics::default();
     for context in checker.contexts.into_values() {
-        diagnostics.extend(&context.finish());
+        diagnostics.extend(&context.finish().diagnostics);
     }
     diagnostics.shrink_to_fit();
     RuntimeReadChecks {
@@ -974,7 +974,7 @@ fn constructed_type_arguments<'db>(
 /// already tests
 #[salsa::tracked(
     returns(deref),
-    cycle_initial=|_, _, _| Box::default(),
+    cycle_initial=|_, _, _, _| Box::default(),
     heap_size=ruff_memory_usage::heap_size
 )]
 fn tested_type_params<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Box<[Name]> {
@@ -1234,7 +1234,7 @@ impl<'ast> Visitor<'ast> for TestedCells<'_, '_> {
 /// which a bare `A()` is refused for
 #[salsa::tracked(
     returns(deref),
-    cycle_initial=|_, _, _| Box::default(),
+    cycle_initial=|_, _, _, _| Box::default(),
     heap_size=ruff_memory_usage::heap_size
 )]
 fn classmethod_type_argument_reads<'db>(

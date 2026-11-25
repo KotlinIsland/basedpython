@@ -409,7 +409,7 @@ mod tests {
         vendored://stdlib/email/headerregistry.byi:731:741 BaseHeader :: email.headerregistry
         vendored://stdlib/enum.byi:17910:17917 StrEnum :: enum
         vendored://stdlib/pdb.byi:37900:37905 _rstr :: pdb
-        vendored://stdlib/ty_extensions/__init__.pyi:9810:9819 Character :: ty_extensions
+        vendored://stdlib/ty_extensions/__init__.pyi:11668:11677 Character :: ty_extensions
         vendored://stdlib/xxlimited.byi:98:101 Str :: xxlimited
         ");
     }
@@ -443,7 +443,7 @@ mod tests {
         vendored://stdlib/enum.byi:17910:17917 StrEnum :: enum
         /main.py:77:89 MyEventTypeA :: main
         vendored://stdlib/pdb.byi:37900:37905 _rstr :: pdb
-        vendored://stdlib/ty_extensions/__init__.pyi:9810:9819 Character :: ty_extensions
+        vendored://stdlib/ty_extensions/__init__.pyi:11668:11677 Character :: ty_extensions
         vendored://stdlib/xxlimited.byi:98:101 Str :: xxlimited
         ");
     }

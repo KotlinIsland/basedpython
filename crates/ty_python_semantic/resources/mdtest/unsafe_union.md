@@ -84,7 +84,7 @@ def f(a: UnsafeUnion[int, str]):
 from ty_extensions import UnsafeUnion
 
 def f(a: UnsafeUnion[int, str]):
-    # error: [unresolved-attribute]
+    # error: [missing-attribute]
     reveal_type(a.nonexistent)  # revealed: Unknown
 ```
 

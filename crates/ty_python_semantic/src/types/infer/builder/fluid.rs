@@ -43,6 +43,7 @@ use ty_python_core::Statement;
 use ty_python_core::ast_ids::ExpressionNodeKey;
 use ty_python_core::definition::{Definition, DefinitionNodeKey};
 use ty_python_core::fluid::FluidUseRole;
+use ty_python_core::scope::ScopeKind;
 
 use super::TypeInferenceBuilder;
 use crate::Db;
@@ -52,6 +53,7 @@ use crate::types::binding_type;
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::generics::{GenericContext, SpecializationBuilder};
 use crate::types::infer::{InferenceRegion, infer_expression_types_in, infer_statement_types};
+use crate::types::member::inherited_class_body_declaration;
 use crate::types::{
     KnownFunction, RestrictedType, Specialization, StaticClassLiteral, Type, TypeContext,
     TypeVarVariance,
@@ -260,10 +262,10 @@ impl<'db> FluidFold<'db, '_> {
         let (solution, solution_promoted) = if self.poisoned {
             (None, None)
         } else {
-            (
-                Some(self.build(db, env, false)),
-                Some(self.build(db, env, true)),
-            )
+            let solution = self.build(db, env, false);
+            let solution_promoted = self.build(db, env, true);
+            self.poisoned = solution.is_none() || solution_promoted.is_none();
+            (solution, solution_promoted)
         };
         self.events.push(FluidEvent {
             anchor,
@@ -274,29 +276,58 @@ impl<'db> FluidFold<'db, '_> {
         });
     }
 
-    /// build the cumulative solution, matching the promotion policy of
-    /// [`TypeInferenceBuilder::solve_fluid_specialization`]
+    /// build the cumulative solution, `None` once the constraints have none
     fn build(
         &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         promote: bool,
-    ) -> Type<'db> {
-        let file = self.file;
-        let specialization = self.builder.build_merged_with(|typevar, bounds| {
-            let lower = bounds?.inference_lower(db, env)?;
-            Some(if promote && typevar.widens_literal_solutions(db) {
-                // see the note in `solve_fluid_specialization`
-                lower
-                    .promote_in(db, env, file)
-                    .promote_singletons_recursively(db, env)
-            } else {
-                lower
-            })
-        });
-        self.identity_instance
-            .apply_specialization(db, specialization)
+    ) -> Option<Type<'db>> {
+        build_fluid_solution(
+            db,
+            env,
+            self.file,
+            &mut self.builder,
+            self.identity_instance,
+            promote,
+        )
     }
+}
+
+/// the fluid candidate's type the constraints folded into `builder` solve to, or `None` when they
+/// have no solution
+///
+/// with `promote`, literal types are promoted as collection-literal inference does: in invariant
+/// position, and singleton types to `T | Unknown` (e.g. `[None]` is inferred as
+/// `list[None | Unknown]`). `promote_in` rather than `promote`: the solution *is* a container's
+/// element type, which is what a layout is chosen from, so a module that asked for strict
+/// numerics has to get one here too
+fn build_fluid_solution<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: ruff_db::files::File,
+    builder: &mut SpecializationBuilder<'db, '_>,
+    identity_instance: Type<'db>,
+    promote: bool,
+) -> Option<Type<'db>> {
+    let mut has_solution = true;
+    let specialization = builder.build_merged_with(|typevar, bounds| {
+        let lower = bounds?.inference_lower()?;
+        // a parameter list has no union: evidence for a `ParamSpec` that does not agree on one
+        // parameter list leaves the specialization without a solution
+        if typevar.is_paramspec(db) && lower.as_paramspec_value(db).is_none() {
+            has_solution = false;
+            return None;
+        }
+        Some(if promote && typevar.widens_literal_solutions(db) {
+            lower
+                .promote_in(db, env, file)
+                .promote_singletons_recursively(db, env)
+        } else {
+            lower
+        })
+    });
+    has_solution.then(|| identity_instance.apply_specialization(db, specialization))
 }
 
 impl<'db> TypeInferenceBuilder<'db, '_> {
@@ -341,6 +372,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     /// whether this definition can have a fluid specialization: a single unannotated
     /// assignment whose place has no declared type (a declared place has a declared
     /// specialization, which is never fluid)
+    ///
+    /// a class attribute a base class declares is declared too: `items = []` under an inherited
+    /// `items: list[int]` is a `list[int]`, read through that declaration
     fn is_fluid_candidate(&self, candidate_def: Definition<'db>) -> bool {
         let db = self.db();
 
@@ -352,12 +386,24 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             return false;
         }
 
-        let use_def = self
+        let scope = candidate_def.scope(db);
+        let file_scope = scope.file_scope_id(db);
+        if self
             .index
-            .use_def_map(candidate_def.scope(db).file_scope_id(db));
-        !use_def
+            .use_def_map(file_scope)
             .declarations_at_binding(candidate_def)
             .any(|declaration| declaration.declaration.definition().is_some())
+        {
+            return false;
+        }
+
+        // only a class body inherits declarations, and asking anywhere else would allocate an
+        // inheritance query for every local variable
+        self.index.scope(file_scope).kind() != ScopeKind::Class
+            || candidate_def
+                .place(db)
+                .as_symbol()
+                .is_none_or(|symbol| inherited_class_body_declaration(db, scope, symbol).is_none())
     }
 
     /// basedpython: take the use-site modifier off a fluid candidate's type
@@ -444,7 +490,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         tcx: TypeContext<'db>,
     ) -> Type<'db> {
         let env = self.program_environment();
-        let fluid_def = if tcx.annotation().is_none() && callable_type.is_class_literal() {
+        let fluid_def = if tcx.expected_type().is_none() && callable_type.is_class_literal() {
             self.fluid_candidate_definition(ast::ExprRef::Call(call_expr))
         } else {
             None
@@ -590,7 +636,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                                 if builder.infer(parameter_ty, eventual).is_ok() {
                                     let eventual_specialization =
                                         builder.build_merged_with(|_, bounds| {
-                                            let lower = bounds?.inference_lower(db, env)?;
+                                            let lower = bounds?.inference_lower()?;
                                             Some(lower)
                                         });
                                     overload.return_ty =
@@ -617,12 +663,16 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     ///
     /// this is the fallback for the rare views that [`Self::fluid_view_at`]
     /// cannot resolve from the recorded timeline
+    ///
+    /// with `before_own_statement`, a receiver does not see its own statement's
+    /// events either: that is the view the statement widens
     fn gather_fluid_constraints(
         &self,
         candidate_def: Definition<'db>,
         identity_instance: Type<'db>,
         generic_context: GenericContext<'db>,
         upto: ExpressionNodeKey,
+        before_own_statement: bool,
     ) -> FluidConstraints<'db> {
         let env = self.program_environment();
         let db = self.db();
@@ -650,10 +700,11 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             // argument's prefix would otherwise include the constraint formed from
             // the argument itself.
             if let Some(upto) = upto
-                && !matches!(
-                    upto.role,
-                    FluidUseRole::MethodReceiver | FluidUseRole::SubscriptStore
-                )
+                && (before_own_statement
+                    || !matches!(
+                        upto.role,
+                        FluidUseRole::MethodReceiver | FluidUseRole::SubscriptStore
+                    ))
                 && use_.statement_range == upto.statement_range
                 && use_.role.contributes_constraints()
             {
@@ -730,36 +781,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     // literals. Constraints are tracked per statement; only record
                     // each statement's constraints once.
                     if seen_statements.insert(statement) {
-                        constraints.extend(
-                            use_constraints
-                                .iter()
-                                .copied()
-                                .filter(|constraint| {
-                                    !constraint.has_unspecialized_type_var(db, env)
-                                        && self.fluid_constraint_binds_typevars(
-                                            identity_instance,
-                                            generic_context,
-                                            *constraint,
-                                        )
-                                })
-                                .map(|constraint| {
-                                    // TODO(perf): widening events promote their literal types
-                                    // (`a.append("x")` widens to `str`, not `Literal["x"]`), so
-                                    // the element type stays promoted like the creation type. This
-                                    // also keeps self-feeding loops like
-                                    // `for n in nums: nums.add(n + 1)` convergent. Retaining
-                                    // literals is the intended behavior but is too expensive in the
-                                    // cross-module constraint solver; see the fluid-specialization
-                                    // performance investigation.
-                                    self.solve_fluid_specialization(
-                                        identity_instance,
-                                        generic_context,
-                                        std::iter::once(constraint),
-                                        true,
-                                    )
-                                    .unwrap_or(constraint)
-                                }),
-                        );
+                        constraints.extend(use_constraints.iter().filter_map(|constraint| {
+                            self.resolve_fluid_widening_constraint(
+                                identity_instance,
+                                generic_context,
+                                *constraint,
+                            )
+                        }));
                     }
                 }
             }
@@ -903,26 +931,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     // all-dynamic constraint, which must not promote the creation-time
                     // literals.
                     if seen_statements.insert(statement) {
-                        for constraint in use_constraints.iter().copied() {
-                            if constraint.has_unspecialized_type_var(db, env)
-                                || !self.fluid_constraint_binds_typevars(
-                                    identity_instance,
-                                    generic_context,
-                                    constraint,
-                                )
-                            {
+                        for constraint in use_constraints {
+                            let Some(resolved) = self.resolve_fluid_widening_constraint(
+                                identity_instance,
+                                generic_context,
+                                *constraint,
+                            ) else {
                                 continue;
-                            }
-                            // Widening events promote their literal types; see
-                            // `gather_fluid_constraints` for why.
-                            let resolved = self
-                                .solve_fluid_specialization(
-                                    identity_instance,
-                                    generic_context,
-                                    std::iter::once(constraint),
-                                    true,
-                                )
-                                .unwrap_or(constraint);
+                            };
                             fold.record(
                                 db,
                                 env,
@@ -954,11 +970,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     /// timeline ends at its first locking event, so a use that skips that lock
     /// (an argument-position use in the lock's own statement) may see later
     /// events that were never recorded
+    ///
+    /// `before_own_statement` is as for [`Self::gather_fluid_constraints`]
     fn fluid_view_at(
         &self,
         timeline: &FluidTimeline<'db>,
         candidate_def: Definition<'db>,
         upto: ExpressionNodeKey,
+        before_own_statement: bool,
     ) -> Option<FluidView<'db>> {
         let uses = self.index.fluid_uses(candidate_def);
         let upto = uses.iter().find(|use_| use_.use_expression == upto);
@@ -991,10 +1010,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             // argument's prefix would otherwise include the constraint formed from
             // the argument itself.
             let own_statement_skip = upto.is_some_and(|upto| {
-                !matches!(
-                    upto.role,
-                    FluidUseRole::MethodReceiver | FluidUseRole::SubscriptStore
-                ) && use_.statement_range == upto.statement_range
+                (before_own_statement
+                    || !matches!(
+                        upto.role,
+                        FluidUseRole::MethodReceiver | FluidUseRole::SubscriptStore
+                    ))
+                    && use_.statement_range == upto.statement_range
                     && use_.role.contributes_constraints()
             });
 
@@ -1066,7 +1087,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         }
 
         let specialization = builder.build_merged_with(|_, bounds| {
-            let lower = bounds?.inference_lower(db, env)?;
+            let lower = bounds?.inference_lower()?;
             Some(lower)
         });
 
@@ -1074,6 +1095,37 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .types(db)
             .iter()
             .any(|ty| !ty.is_dynamic() && !ty.is_never())
+    }
+
+    /// the constraint a widening use folds into the candidate's specialization, or `None` when
+    /// it places no requirement on the class typevars: a read-only method call (`a.pop()`)
+    /// records an all-dynamic constraint, which must not promote the creation-time literals
+    ///
+    /// TODO(perf): widening events promote their literal types (`a.append("x")` widens to
+    /// `str`, not `Literal["x"]`), so the element type stays promoted like the creation type.
+    /// this also keeps self-feeding loops like `for n in nums: nums.add(n + 1)` convergent.
+    /// retaining literals is the intended behavior but is too expensive in the cross-module
+    /// constraint solver; see the fluid-specialization performance investigation
+    fn resolve_fluid_widening_constraint(
+        &self,
+        identity_instance: Type<'db>,
+        generic_context: GenericContext<'db>,
+        constraint: Type<'db>,
+    ) -> Option<Type<'db>> {
+        if constraint.has_unspecialized_type_var(self.db(), self.program_environment())
+            || !self.fluid_constraint_binds_typevars(identity_instance, generic_context, constraint)
+        {
+            return None;
+        }
+        Some(
+            self.solve_fluid_specialization(
+                identity_instance,
+                generic_context,
+                std::iter::once(constraint),
+                true,
+            )
+            .unwrap_or(constraint),
+        )
     }
 
     /// solve the candidate's specialization from the given constraint instances.
@@ -1094,26 +1146,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             builder.infer(identity_instance, constraint).ok()?;
         }
 
-        let file = self.file();
-        let specialization = builder.build_merged_with(|typevar, bounds| {
-            let lower = bounds?.inference_lower(db, env)?;
-            Some(if promote && typevar.widens_literal_solutions(db) {
-                // Match the promotion policy of collection-literal inference: promote
-                // literal types in invariant position, and promote singleton types to
-                // `T | Unknown` (e.g. `[None]` is inferred as `list[None | Unknown]`).
-                //
-                // `promote_in` rather than `promote`: this solution *is* a container's
-                // element type, which is what a layout is chosen from, so a module that
-                // asked for strict numerics has to get one here too.
-                lower
-                    .promote_in(db, env, file)
-                    .promote_singletons_recursively(db, env)
-            } else {
-                lower
-            })
-        });
-
-        Some(identity_instance.apply_specialization(db, specialization))
+        build_fluid_solution(
+            db,
+            env,
+            self.file(),
+            &mut builder,
+            identity_instance,
+            promote,
+        )
     }
 
     /// the public ("eventual") type of a fluid candidate: the solution of the
@@ -1254,28 +1294,27 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .then_some(creation)
     }
 
-    /// the flow-sensitive type of a use of a fluid candidate binding: the
-    /// solution of the creation-time constraints plus the constraining events
-    /// that can have executed before this use (including events from the use's
-    /// own statement, so that e.g. the receiver of `a.append("a")` is typed
-    /// with the widened specialization)
-    pub(super) fn fluid_type_at_use(
+    /// what a use of a fluid candidate binding observes before it adopts anything: the
+    /// creation-time constraint and the events that can have executed before the use. with
+    /// `before_own_statement`, the events of the use's own statement are left out even for a
+    /// receiver, which is the view that statement widens
+    ///
+    /// `None` when the use has no fluid view (not a candidate, or a cycle-recovery placeholder
+    /// for the creation type)
+    fn fluid_use_view(
         &self,
         candidate_def: Definition<'db>,
         use_expr: ast::ExprRef<'_>,
-        fallback: Type<'db>,
-        tcx: TypeContext<'db>,
-    ) -> Type<'db> {
+        before_own_statement: bool,
+    ) -> Option<FluidUseView<'db>> {
         let env = self.program_environment();
         let db = self.db();
 
         if !self.is_fluid_candidate(candidate_def) {
-            return fallback;
+            return None;
         }
 
-        let Some(assignment) = candidate_def.kind(db).as_unannotated_assignment() else {
-            return fallback;
-        };
+        let assignment = candidate_def.kind(db).as_unannotated_assignment()?;
         let value = assignment.value(self.module());
 
         // Collection-literal candidates store their creation type and event timeline
@@ -1293,25 +1332,19 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             let inference = self.definition_inference(candidate_def);
             (inference.fluid_creation(), inference.fluid_timeline())
         };
-        let Some(creation) = creation else {
-            return fallback;
-        };
-        let (restriction, creation) = self.split_fluid_restriction(creation);
+        let (restriction, creation) = self.split_fluid_restriction(creation?);
 
-        let Some((class_literal, _)) = self.fluid_class_specialization(creation) else {
-            // The creation type contains a cycle-recovery placeholder; fall back
-            // until the fixpoint converges.
-            return fallback;
-        };
-        let Some(generic_context) = class_literal.generic_context(db) else {
-            return fallback;
-        };
+        // The creation type contains a cycle-recovery placeholder; fall back until the
+        // fixpoint converges.
+        let (class_literal, _) = self.fluid_class_specialization(creation)?;
+        let generic_context = class_literal.generic_context(db)?;
         let identity_instance = Type::instance(db, env, class_literal.identity_specialization(db));
 
         let use_key = ExpressionNodeKey::from(use_expr);
-        let view =
-            timeline.and_then(|timeline| self.fluid_view_at(timeline, candidate_def, use_key));
-        let (mut gathered, mut snapshot) = match view {
+        let view = timeline.and_then(|timeline| {
+            self.fluid_view_at(timeline, candidate_def, use_key, before_own_statement)
+        });
+        let (gathered, snapshot) = match view {
             Some(FluidView { gathered, snapshot }) => (gathered, snapshot),
             // The view extends past the recorded timeline (or the timeline is a
             // cycle-recovery placeholder): resolve it from statement inference.
@@ -1321,6 +1354,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     identity_instance,
                     generic_context,
                     use_key,
+                    before_own_statement,
                 ),
                 None,
             ),
@@ -1330,6 +1364,98 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             None => self.fluid_creation_constraint(identity_instance, generic_context, creation),
         };
 
+        Some(FluidUseView {
+            creation,
+            restriction,
+            identity_instance,
+            generic_context,
+            timeline,
+            gathered,
+            snapshot,
+            creation_constraint,
+        })
+    }
+
+    /// the view a use of a fluid candidate observes if it adopts `adopted` on top of the view
+    /// it has, or `None` when the constraints have no common solution
+    ///
+    /// every use that changes the binding's view (a type-contextual use that adopts its context,
+    /// a method call or subscript store that widens the specialization) is checked against this:
+    /// it adopts the view only if the use is valid under it. otherwise it adopts nothing and is
+    /// checked, and reported, against the view it already had
+    fn fluid_view_adopting(
+        &self,
+        view: &FluidUseView<'db>,
+        adopted: impl IntoIterator<Item = Type<'db>>,
+        promote: bool,
+    ) -> Option<Type<'db>> {
+        self.solve_fluid_specialization(
+            view.identity_instance,
+            view.generic_context,
+            view.creation_constraint
+                .into_iter()
+                .chain(view.gathered.constraints.iter().copied())
+                .chain(adopted),
+            promote,
+        )
+        .map(|solution| self.restore_fluid_restriction(view.restriction, solution))
+    }
+
+    /// the view a widening use (a method call on a fluid receiver, or a subscript store into
+    /// one) adopts with the constraints it forms; the caller records the constraints only if the
+    /// use is valid under [`FluidWidening::Widened`]
+    pub(super) fn fluid_widening_at_use(
+        &self,
+        candidate_def: Definition<'db>,
+        use_expr: ast::ExprRef<'_>,
+        constraints: &[Type<'db>],
+    ) -> FluidWidening<'db> {
+        let Some(view) = self.fluid_use_view(candidate_def, use_expr, true) else {
+            return FluidWidening::Untracked;
+        };
+        // the timeline ends at the first lock, so a use after it adopts nothing
+        if view.gathered.locked {
+            return FluidWidening::Untracked;
+        }
+        let resolved: Vec<_> = constraints
+            .iter()
+            .filter_map(|constraint| {
+                self.resolve_fluid_widening_constraint(
+                    view.identity_instance,
+                    view.generic_context,
+                    *constraint,
+                )
+            })
+            .collect();
+        if resolved.is_empty() {
+            return FluidWidening::Untracked;
+        }
+        match self.fluid_view_adopting(&view, resolved, false) {
+            Some(widened) => FluidWidening::Widened(widened),
+            None => FluidWidening::NoSolution,
+        }
+    }
+
+    /// the flow-sensitive type of a use of a fluid candidate binding: the
+    /// solution of the creation-time constraints plus the constraining events
+    /// that can have executed before this use (including events from the use's
+    /// own statement, so that e.g. the receiver of `a.append("a")` is typed
+    /// with the widened specialization)
+    pub(super) fn fluid_type_at_use(
+        &self,
+        candidate_def: Definition<'db>,
+        use_expr: ast::ExprRef<'_>,
+        fallback: Type<'db>,
+        tcx: TypeContext<'db>,
+    ) -> Type<'db> {
+        let env = self.program_environment();
+        let db = self.db();
+
+        let Some(view) = self.fluid_use_view(candidate_def, use_expr, false) else {
+            return fallback;
+        };
+        let restriction = view.restriction;
+
         // A use with a bidirectional type context that constrains the specialization
         // adopts that context: this use is itself the locking event, and it observes
         // the adopted specialization. A parametric context (e.g. the `list[T]`
@@ -1338,8 +1464,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         // Parametric contexts solve their typevars from the argument, so the use
         // presents the promoted view of the specialization (what the binding would
         // eventually be), without locking it.
-        if !gathered.locked
-            && let Some(annotation) = tcx.annotation()
+        if !view.gathered.locked
+            && let Some(annotation) = tcx.expected_type()
         {
             // An unstructured typevar context (`def id[T](x: T)`, `reveal_type`)
             // places no requirement on the specialization and observes the narrow
@@ -1358,54 +1484,74 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 || (annotation.has_unspecialized_type_var(db, env)
                     && self.fluid_class_specialization(annotation).is_some())
             {
-                if let (Some(timeline), Some(index)) = (timeline, snapshot) {
+                if let (Some(timeline), Some(index)) = (view.timeline, view.snapshot) {
                     return timeline.solution(index, true).map_or(fallback, |solution| {
                         self.restore_fluid_restriction(restriction, solution)
                     });
                 }
                 return self
-                    .solve_fluid_specialization(
-                        identity_instance,
-                        generic_context,
-                        creation_constraint.into_iter().chain(gathered.constraints),
-                        true,
-                    )
-                    .map_or(fallback, |solution| {
-                        self.restore_fluid_restriction(restriction, solution)
-                    });
+                    .fluid_view_adopting(&view, [], true)
+                    .unwrap_or(fallback);
             }
 
-            if self.fluid_constraint_binds_typevars(identity_instance, generic_context, annotation)
+            // the adopted view is the value the declared view shares, so a value that does not
+            // fit the context even then shares nothing: the use is rejected, and the binding keeps
+            // the view it had
+            if self.fluid_constraint_binds_typevars(
+                view.identity_instance,
+                view.generic_context,
+                annotation,
+            ) && let Some(adopted) =
+                self.fluid_view_adopting(&view, [annotation], view.gathered.promote_on_lock)
+                && adopted.is_assignable_to(db, env, annotation)
             {
-                gathered.constraints.push(annotation);
-                gathered.locked = true;
-                snapshot = None;
+                return adopted;
             }
         }
 
-        if gathered.is_creation() {
-            return self.restore_fluid_restriction(restriction, creation);
+        if view.gathered.is_creation() {
+            return self.restore_fluid_restriction(restriction, view.creation);
         }
 
         // Literal types accumulate through widening events and are promoted once
         // the specialization escapes; an adopting lock uses the observer's exact
         // view instead.
-        let promote = gathered.locked && gathered.promote_on_lock;
-        if let (Some(timeline), Some(index)) = (timeline, snapshot) {
+        let promote = view.gathered.locked && view.gathered.promote_on_lock;
+        if let (Some(timeline), Some(index)) = (view.timeline, view.snapshot) {
             return timeline
                 .solution(index, promote)
                 .map_or(fallback, |solution| {
                     self.restore_fluid_restriction(restriction, solution)
                 });
         }
-        self.solve_fluid_specialization(
-            identity_instance,
-            generic_context,
-            creation_constraint.into_iter().chain(gathered.constraints),
-            promote,
-        )
-        .map_or(fallback, |solution| {
-            self.restore_fluid_restriction(restriction, solution)
-        })
+        self.fluid_view_adopting(&view, [], promote)
+            .unwrap_or(fallback)
     }
+}
+
+/// what a use of a fluid candidate observes before adopting anything, see
+/// [`TypeInferenceBuilder::fluid_use_view`]
+struct FluidUseView<'db> {
+    /// the creation-time type, with its use-site modifier split off
+    creation: Type<'db>,
+    restriction: Option<TypeModifier>,
+    identity_instance: Type<'db>,
+    generic_context: GenericContext<'db>,
+    timeline: Option<&'db FluidTimeline<'db>>,
+    gathered: FluidConstraints<'db>,
+    /// the timeline index whose stored solution answers this view, see [`FluidView::snapshot`]
+    snapshot: Option<usize>,
+    creation_constraint: Option<Type<'db>>,
+}
+
+/// the view a widening use of a fluid candidate adopts, see
+/// [`TypeInferenceBuilder::fluid_widening_at_use`]
+pub(super) enum FluidWidening<'db> {
+    /// the use's constraints change nothing a later use observes: the binding is locked
+    /// before the use, it has no fluid view (yet), or the constraints bind none of its typevars
+    Untracked,
+    /// the view the use observes once it adopts its constraints
+    Widened(Type<'db>),
+    /// the constraints have no common solution with the view before the use
+    NoSolution,
 }

@@ -15,6 +15,15 @@
 //!
 //! registering any plugin module also registers the plugins its own `pytest_plugins` names
 //!
+//! pytest imports a plugin by its name, through `sys.path` as it is at that point: importing each
+//! `conftest.py` and the test module puts the directory their packages start in on it, first in
+//! the default `prepend` import mode (`_pytest.pathlib.import_path`), so a plugin can live beside
+//! the `conftest.py` that names it
+//!
+//! a module whose `pytest_plugins` is bound in branches registers the plugins of whichever binding
+//! it ends with. the plugins of every binding form one group, as the entry points do, and a name
+//! only some of them register leaves later registrations of it undetermined
+//!
 //! a `-p no:<name>` stops a plugin from registering under that name. one already registered, as
 //! every core plugin is before `addopts` is read, is unregistered but keeps its fixtures: the
 //! `pytest_plugin_registered` hook that collects them is historic, so the fixture manager, which
@@ -31,23 +40,28 @@
 
 use ruff_db::files::{directory_listing, system_path_to_file};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
-use ruff_db::system::SystemPath;
+use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast as ast;
+use ruff_python_stdlib::identifiers::{is_identifier_continuation, is_identifier_start};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{
-    EntryPoint, KnownModule, ModuleName, entry_point_index, file_to_module,
-    resolve_real_module_confident,
+    EntryPoint, KnownModule, ModuleName, SysPathAdditions, entry_point_index, file_to_module,
+    is_regular_package_at, resolve_real_module_confident,
+    resolve_real_module_with_sys_path_additions,
 };
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::symbol::Symbol;
 use ty_python_core::{Program, ProgramFile, global_scope, place_table};
 
 use super::COLLECTED_EXTENSIONS;
-use super::config::{ConfiguredControls, PluginArgument, pytest_configurations};
+use super::config::{ConfiguredControls, ImportMode, PluginArgument, pytest_configurations};
 use super::fixtures::end_of_scope_definition;
 use crate::Db;
+use crate::place::definitions::definitions_for_module_global;
 use crate::types::infer::original_class_type;
-use crate::types::{ClassBase, ClassLiteral};
+use crate::types::{
+    ClassBase, ClassLiteral, ProgramEnvironment, binding_type, may_exist_at_runtime,
+};
 
 /// the entry-point group pytest loads its plugins from
 const PYTEST_ENTRY_POINT_GROUP: &str = "pytest11";
@@ -111,6 +125,9 @@ pub(super) enum UnreadablePlugin {
     GeneratesArguments(Box<str>),
     /// a `conftest.py` that some runs load, and that names plugins
     ConftestElsewhere(Box<str>),
+    /// a plugin only some bindings of a module's `pytest_plugins` register, which a later module
+    /// names again: where it is not registered yet, it is registered there
+    ConditionalPlugin(Box<str>),
 }
 
 impl std::fmt::Display for UnreadablePlugin {
@@ -130,6 +147,9 @@ impl std::fmt::Display for UnreadablePlugin {
                 )
             }
             Self::ConftestElsewhere(path) => write!(f, "`{path}` is loaded by some runs only"),
+            Self::ConditionalPlugin(name) => {
+                write!(f, "the plugin `{name}` is registered by some bindings only")
+            }
             Self::GeneratesArguments(module) => {
                 write!(
                     f,
@@ -196,6 +216,10 @@ fn session<'db>(
     let disables_autoload = match controls {
         ConfiguredControls::Default => false,
         ConfiguredControls::Read(controls) => {
+            match controls.import_mode {
+                Some(import_mode) => session.import_mode = import_mode,
+                None => session.mark_unreadable(UnreadablePlugin::Configuration),
+            }
             for argument in &controls.arguments {
                 match argument {
                     PluginArgument::Block(name) => session.block_argument(name),
@@ -214,10 +238,12 @@ fn session<'db>(
         session.load_entry_points();
     }
     for conftest in conftests {
+        session.import_path(*conftest);
         session.consider_module(*conftest);
     }
     session.register_legacy_tmpdir_plugin();
     if !conftests.contains(&request_file) {
+        session.import_path(request_file);
         session.consider_module(request_file);
     }
     session.register_legacy_testdir_plugin();
@@ -311,6 +337,8 @@ struct Registration<'db> {
     group: usize,
     /// whether the plugin is still registered. an unregistered one keeps its fixtures
     registered: bool,
+    /// whether only some bindings of a module's `pytest_plugins` register it
+    conditional: bool,
 }
 
 /// a model of `PytestPluginManager` while a session registers its plugins
@@ -319,10 +347,20 @@ struct Session<'db> {
     program: Program<'db>,
     registrations: Vec<Registration<'db>>,
     blocked: FxHashSet<Box<str>>,
-    /// the group every registration joins while the entry points load, whose order is unknown
-    entry_point_group: Option<usize>,
+    /// the group every registration joins while registrations happen in an order that is
+    /// unknown: while the entry points load, or the plugins of a module's `pytest_plugins` bound
+    /// in branches
+    shared_group: Option<usize>,
+    /// whether registrations happen for only some bindings of a module's `pytest_plugins`
+    conditional: bool,
     next_group: usize,
     unreadable: Option<UnreadablePlugin>,
+    import_mode: ImportMode,
+    /// the directories importing a `conftest.py` or the test module has put on `sys.path` ahead
+    /// of the environment's own, the first searched first
+    sys_path_front: Vec<SystemPathBuf>,
+    /// those it has put after them
+    sys_path_back: Vec<SystemPathBuf>,
 }
 
 impl<'db> Session<'db> {
@@ -332,9 +370,13 @@ impl<'db> Session<'db> {
             program,
             registrations: Vec::new(),
             blocked: FxHashSet::default(),
-            entry_point_group: None,
+            shared_group: None,
+            conditional: false,
             next_group: 0,
             unreadable: None,
+            import_mode: ImportMode::Prepend,
+            sys_path_front: Vec::new(),
+            sys_path_back: Vec::new(),
         }
     }
 
@@ -377,7 +419,7 @@ impl<'db> Session<'db> {
     }
 
     fn add_registration(&mut self, name: &str, scope: PluginScope<'db>) {
-        let group = self.entry_point_group.unwrap_or_else(|| {
+        let group = self.shared_group.unwrap_or_else(|| {
             self.next_group += 1;
             self.next_group
         });
@@ -386,7 +428,66 @@ impl<'db> Session<'db> {
             scope,
             group,
             registered: true,
+            conditional: self.conditional,
         });
+    }
+
+    /// `_pytest.pathlib.import_path`, importing a `conftest.py` or the test module: the
+    /// `prepend` and `append` import modes put the directory its packages start in on `sys.path`
+    fn import_path(&mut self, file: ProgramFile<'db>) {
+        let Some(root) = file
+            .file(self.db)
+            .path(self.db)
+            .as_system_path()
+            .and_then(|path| self.package_root(path))
+        else {
+            return;
+        };
+        match self.import_mode {
+            ImportMode::Prepend => {
+                if self.sys_path_front.first() != Some(&root) {
+                    self.sys_path_front.insert(0, root);
+                }
+            }
+            ImportMode::Append => {
+                if !self.sys_path_back.contains(&root) {
+                    self.sys_path_back.push(root);
+                }
+            }
+            ImportMode::Importlib => {}
+        }
+    }
+
+    /// `_pytest.pathlib.resolve_pkg_root_and_module_name`, without namespace packages: the
+    /// directory holding the outermost of the regular packages `path` is in, or its own directory
+    /// when it is in none
+    fn package_root(&self, path: &SystemPath) -> Option<SystemPathBuf> {
+        let environment = self.program.resolver_environment(self.db);
+        let mut root = path.parent()?;
+        while root.file_name().is_some_and(is_identifier_name)
+            && is_regular_package_at(self.db, environment, root)
+        {
+            root = root.parent()?;
+        }
+        Some(root.to_path_buf())
+    }
+
+    /// registers the plugins of every binding of a module's `pytest_plugins`, one of which it
+    /// ends with, together in one group
+    fn consider_alternatives(&mut self, bindings: &[PluginNames]) {
+        let shared_group = self.shared_group;
+        if shared_group.is_none() {
+            self.next_group += 1;
+            self.shared_group = Some(self.next_group);
+        }
+        let conditional = std::mem::replace(&mut self.conditional, true);
+        for names in bindings {
+            for name in names {
+                self.import_plugin(name, true);
+            }
+        }
+        self.conditional = conditional;
+        self.shared_group = shared_group;
     }
 
     /// `PytestPluginManager.consider_module`: imports the plugins `file`'s `pytest_plugins` names
@@ -395,11 +496,13 @@ impl<'db> Session<'db> {
             self.mark_unreadable(UnreadablePlugin::GeneratesArguments(self.describe(file)));
         }
         match module_plugin_names(self.db, file) {
-            Some(names) => {
+            Some([]) => {}
+            Some([names]) => {
                 for name in names {
                     self.import_plugin(name, true);
                 }
             }
+            Some(bindings) => self.consider_alternatives(bindings),
             None => {
                 self.mark_unreadable(UnreadablePlugin::PluginsAttribute(self.describe(file)));
             }
@@ -415,7 +518,20 @@ impl<'db> Session<'db> {
 
     /// `PytestPluginManager.import_plugin`
     fn import_plugin(&mut self, name: &str, consider_entry_points: bool) {
-        if self.blocked.contains(name) || self.is_registered(name) {
+        if self.blocked.contains(name) {
+            return;
+        }
+        let registered = self
+            .registrations
+            .iter()
+            .find(|registration| registration.registered && &*registration.name == name)
+            .map(|registration| {
+                registration.conditional && Some(registration.group) != self.shared_group
+            });
+        if let Some(conditional_elsewhere) = registered {
+            if conditional_elsewhere {
+                self.mark_unreadable(UnreadablePlugin::ConditionalPlugin(name.into()));
+            }
             return;
         }
 
@@ -476,10 +592,17 @@ impl<'db> Session<'db> {
         Some(self.program.program_file(self.db, module.file(self.db)?))
     }
 
+    /// imports `name` through `sys.path` as it stands
     fn resolve_module(&self, name: &str) -> Option<ProgramFile<'db>> {
-        let module = resolve_real_module_confident(
+        let additions = SysPathAdditions::new(
+            self.db,
+            self.sys_path_front.clone().into_boxed_slice(),
+            self.sys_path_back.clone().into_boxed_slice(),
+        );
+        let module = resolve_real_module_with_sys_path_additions(
             self.db,
             self.program.resolver_environment(self.db),
+            additions,
             &ModuleName::new(name)?,
         )?;
         Some(self.program.program_file(self.db, module.file(self.db)?))
@@ -547,7 +670,7 @@ impl<'db> Session<'db> {
     /// pluggy's `load_setuptools_entrypoints("pytest11")`
     fn load_entry_points(&mut self) {
         self.next_group += 1;
-        self.entry_point_group = Some(self.next_group);
+        self.shared_group = Some(self.next_group);
         let entry_points = entry_point_index(self.db, self.program.resolver_environment(self.db))
             .group(PYTEST_ENTRY_POINT_GROUP);
         // an entry point is skipped when a plugin is already registered under its name. two
@@ -562,7 +685,7 @@ impl<'db> Session<'db> {
                 self.load_entry_point(entry_point);
             }
         }
-        self.entry_point_group = None;
+        self.shared_group = None;
     }
 
     fn load_entry_point(&mut self, entry_point: &EntryPoint) {
@@ -660,16 +783,56 @@ pub(super) fn core_plugin_names<'db>(
     Some(names.into_boxed_slice())
 }
 
-/// the names of `_pytest.config.builtin_plugins`, a set display such as
-/// `{*default_plugins, "pytester"}`
+/// the names of `_pytest.config.builtin_plugins`: since pytest 9 a set display such as
+/// `{*default_plugins, "pytester"}`, and before it `set(default_plugins)` followed by a
+/// `builtin_plugins.add("pytester")` for each name it adds
 #[salsa::tracked(returns(as_deref), heap_size=ruff_memory_usage::heap_size)]
 fn builtin_plugin_names<'db>(
     db: &'db dyn Db,
     config_file: ProgramFile<'db>,
 ) -> Option<Box<[Box<str>]>> {
     let module = parsed_module(db, config_file.python_file(db)).load(db);
+    let definition = end_of_scope_definition(db, config_file, "builtin_plugins")?;
     let mut names = Vec::new();
-    static_string_elements(db, config_file, &module, "builtin_plugins", &mut names, 0)?;
+    match assigned_value(db, definition, &module)? {
+        ast::Expr::Call(call)
+            if call
+                .func
+                .as_name_expr()
+                .is_some_and(|name| name.id == "set")
+                && !binds_symbol(db, config_file, "set")
+                && call.arguments.keywords.is_empty() =>
+        {
+            let [elements] = &*call.arguments.args else {
+                return None;
+            };
+            collect_string_elements(db, config_file, &module, elements, &mut names, 0)?;
+        }
+        display => collect_string_elements(db, config_file, &module, display, &mut names, 0)?,
+    }
+    // a statement of the module that changes the set some other way leaves it unknown
+    for statement in module.suite() {
+        let Some(call) = statement
+            .as_expr_stmt()
+            .and_then(|statement| statement.value.as_call_expr())
+        else {
+            continue;
+        };
+        let Some(method) = call.func.as_attribute_expr().filter(|method| {
+            method
+                .value
+                .as_name_expr()
+                .is_some_and(|name| name.id == "builtin_plugins")
+        }) else {
+            continue;
+        };
+        match (method.attr.as_str(), &*call.arguments.args) {
+            ("add", [ast::Expr::StringLiteral(name)]) if call.arguments.keywords.is_empty() => {
+                names.push(Box::from(name.value.to_str()));
+            }
+            _ => return None,
+        }
+    }
     Some(names.into_boxed_slice())
 }
 
@@ -727,13 +890,16 @@ fn collect_string_elements(
     }
 }
 
-/// the plugin names a module's `pytest_plugins` holds: empty when it binds no `pytest_plugins`,
-/// and `None` when it is not a literal string or a display of them
+/// the plugin names one binding of `pytest_plugins` holds
+type PluginNames = Box<[Box<str>]>;
+
+/// the plugin names each binding of a module's `pytest_plugins` that it may end with holds, one
+/// list for each different binding: none when it binds no `pytest_plugins`, and `None` when one of
+/// them is not a static sequence of names
 ///
-/// `_get_plugin_specs_as_list` splits a string at its commas, without stripping the names. a list
-/// anything else in the module refers to may have been changed since, so it is not static
+/// a binding only an `if TYPE_CHECKING:` block makes is none python makes
 #[salsa::tracked(returns(as_deref), heap_size=ruff_memory_usage::heap_size)]
-fn module_plugin_names<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<Box<[Box<str>]>> {
+fn module_plugin_names<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<Box<[PluginNames]>> {
     let scope = global_scope(db, file);
     let table = place_table(db, scope);
     let Some(symbol) = table
@@ -743,26 +909,85 @@ fn module_plugin_names<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<B
     else {
         return Some(Box::default());
     };
-
-    let definition = end_of_scope_definition(db, file, "pytest_plugins")?;
-    let module = parsed_module(db, file.python_file(db)).load(db);
-    let elements = match assigned_value(db, definition, &module)? {
-        ast::Expr::StringLiteral(literal) => {
-            let specs = literal.value.to_str();
-            return Some(if specs.is_empty() {
-                Box::default()
-            } else {
-                specs.split(',').map(Box::from).collect()
-            });
-        }
-        ast::Expr::Tuple(tuple) => &tuple.elts,
-        ast::Expr::List(list) if !symbol.is_used() => &list.elts,
-        _ => return None,
+    let Some(resolution) = definitions_for_module_global(db, file, "pytest_plugins") else {
+        return Some(Box::default());
     };
-    elements
+
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let mut bindings: Vec<PluginNames> = Vec::new();
+    for &definition in resolution.definitions() {
+        if !may_exist_at_runtime(db, definition) {
+            continue;
+        }
+        let names = binding_plugin_names(db, definition, &module, symbol)?;
+        if !bindings.contains(&names) {
+            bindings.push(names);
+        }
+    }
+    Some(bindings.into_boxed_slice())
+}
+
+/// the plugin names one binding of `pytest_plugins` holds, `None` when they are not static
+///
+/// a list anything else in the module refers to may have been changed since, so it is not static.
+/// a value written some other way, such as an imported one, holds what its type says when that is
+/// a literal string or a tuple of them, neither of which anything can change
+fn binding_plugin_names<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    module: &ParsedModuleRef,
+    symbol: &Symbol,
+) -> Option<PluginNames> {
+    let literal_elements = |elements: &[ast::Expr]| -> Option<PluginNames> {
+        elements
+            .iter()
+            .map(|element| Some(Box::from(element.as_string_literal_expr()?.value.to_str())))
+            .collect()
+    };
+    match assigned_value(db, definition, module) {
+        Some(ast::Expr::StringLiteral(literal)) => Some(plugin_specs(literal.value.to_str())),
+        Some(ast::Expr::List(list)) => {
+            if symbol.is_used() {
+                None
+            } else {
+                literal_elements(&list.elts)
+            }
+        }
+        Some(ast::Expr::Tuple(tuple)) => {
+            literal_elements(&tuple.elts).or_else(|| plugin_names_of_type(db, definition))
+        }
+        _ => plugin_names_of_type(db, definition),
+    }
+}
+
+/// the plugin names a binding holds by its type: a literal string, or a tuple of them
+fn plugin_names_of_type<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<PluginNames> {
+    let ty = binding_type(db, definition);
+    if let Some(literal) = ty.as_string_literal() {
+        return Some(plugin_specs(literal.value(db)));
+    }
+    let environment = ProgramEnvironment::from_definition(definition);
+    ty.tuple_instance_spec(db, &environment)?
+        .as_fixed_length()?
+        .all_elements()
         .iter()
-        .map(|element| Some(Box::from(element.as_string_literal_expr()?.value.to_str())))
+        .map(|element| Some(Box::from(element.as_string_literal()?.value(db))))
         .collect()
+}
+
+/// `_get_plugin_specs_as_list`, which splits a string at its commas without stripping the names
+fn plugin_specs(specs: &str) -> PluginNames {
+    if specs.is_empty() {
+        Box::default()
+    } else {
+        specs.split(',').map(Box::from).collect()
+    }
+}
+
+/// python's `str.isidentifier`, which a keyword passes
+fn is_identifier_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    characters.next().is_some_and(is_identifier_start) && characters.all(is_identifier_continuation)
 }
 
 /// whether `file` binds `name` at module level

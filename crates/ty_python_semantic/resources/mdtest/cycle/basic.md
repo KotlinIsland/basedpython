@@ -36,6 +36,30 @@ def f(x: f):
 reveal_type(f)  # revealed: def f(x: Unknown)
 ```
 
+## A `TypeVar` name depends on its own `__name__`
+
+The name passed to `TypeVar` comes from `T.__name__` in another module. Inferring `T.__name__` leads
+back to the name argument, so ty falls back to `str` for the attribute.
+
+`parameter.py`:
+
+```py
+from typing import TypeVar
+from typing_extensions import reveal_type
+from names import name
+
+T = TypeVar(name)  # error: [mismatched-typevar-name]
+reveal_type(T.__name__)  # revealed: str
+```
+
+`names.py`:
+
+```py
+from parameter import T
+
+name = T.__name__
+```
+
 ## Unpacking a recursively growing tuple
 
 This is a regression test for <https://github.com/astral-sh/ty/issues/3838>.
@@ -74,6 +98,30 @@ def alternate(flag: bool):
     while flag:
         value = ("a", "b") if len(value) == 1 else (1,)
     reveal_type(value)  # revealed: tuple[Literal[1]] | tuple[Literal["a"], Literal["b"]]
+```
+
+## Unpacking a value with a growing type argument
+
+Each time through the loop, the first unpacked value has another callable nested in its type.
+Inference falls back to `Unknown` for that value. The initial `Box[int]` also reaches the read after
+the loop.
+
+```toml
+[environment]
+python-version = "3.14"
+```
+
+```py
+from collections.abc import Callable
+
+class Box[T]:
+    next: tuple[Box[Callable[[], T]], bool]
+
+def read(more: bool):
+    value = Box[int]()
+    while more:
+        value, more = value.next
+    reveal_type(value)  # revealed: Box[int] | Unknown
 ```
 
 ## Generic `NamedTuple` with recursive fields
@@ -125,7 +173,7 @@ class B(Protocol):
 x = 5
 
 while isinstance(x, B):
-    x = B()  # error: [call-non-callable]
+    x = B()  # error: [abstract-class-instantiation]
 
 type(x)
 x = 2
@@ -138,7 +186,7 @@ if bool:
     x = 5
 
 while isinstance(x, B):
-    x = B()  # error: [call-non-callable]
+    x = B()  # error: [abstract-class-instantiation]
 
 class A: ...
 ```
@@ -415,8 +463,8 @@ annotations and preserve the class binding, so constructor calls can still be ch
 ```pyi
 from typing_extensions import reveal_type
 
-# error: [invalid-type-form] "Variable of type `Example` is not allowed in a parameter annotation"
-# error: [invalid-type-form] "Variable of type `Example` is not allowed in a return type annotation"
+# error: [invalid-type-form] "Variable `annotation` cannot be used as a type"
+# error: [invalid-type-form] "Variable `annotation` cannot be used as a type"
 def identity(value: annotation) -> annotation: ...
 
 @identity
@@ -472,8 +520,8 @@ on the decorated class.
 from dataclasses import dataclass
 from typing_extensions import reveal_type
 
-# error: [invalid-type-form] "Variable of type `Example` is not allowed in a parameter annotation"
-# error: [invalid-type-form] "Variable of type `Example` is not allowed in a return type annotation"
+# error: [invalid-type-form] "Variable `annotation` cannot be used as a type"
+# error: [invalid-type-form] "Variable `annotation` cannot be used as a type"
 def identity(value: annotation) -> annotation: ...
 
 @dataclass
@@ -504,7 +552,7 @@ except Exception:
 
     result = make
 finally:
-    from unknown_module import member as result  # error: [unresolved-import]
+    from unknown_module import member as result  # error: [import-not-found]
 ```
 
 ## Decorated methods with implicit class attributes
@@ -531,7 +579,7 @@ class B:
 
     @d()
     def m2(self, p):
-        self.__slots__  # error: [unresolved-attribute]
+        self.__slots__  # error: [missing-attribute]
 ```
 
 ## Function annotation and dynamic `NamedTuple` / `NewType`
@@ -570,7 +618,9 @@ cycle-safe traversal.
 class C: ...
 
 def f(): ...
-def g() -> T: ...
+
+# `T` is bound to what `f()` returns, `None`: a value a call computes is not a type alias
+def g() -> T: ...  # error: [invalid-type-form] "Variable `T` cannot be used as a type"
 
 g()
 from typing import NamedTuple, NewType
@@ -1238,7 +1288,7 @@ class Tracer:
         return self.dispatch
 
     def use(self) -> int:
-        return self.dispatch  # error: [invalid-return-type]
+        return self.dispatch  # error: [invalid-explicit-return]
 ```
 
 ## two methods that hand back each other's bound method
@@ -1700,4 +1750,45 @@ from types import new_class
 value = 0
 while value:
     value = new_class("C", (value,))
+```
+
+## Generic call constraining a list initializer
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+An unannotated list receives element types from both its initializer and its later uses. Here the
+return annotation supplies `T` through `keep`, but the list also contains an `int`. Returning it as
+`list[T]` would be unsafe.
+
+```py
+def keep[U](values: list[U]) -> list[U]:
+    return values
+
+def make[T](arg: T) -> list[T]:
+    values = [42]
+    # basedpython: the fluid binding starts from its initializer and widens at later uses, so here
+    # it is `list[int]`; the widening by `keep(values)` is what the return then rejects
+    reveal_type(values)  # revealed: list[int]
+    return keep(values)  # error: [invalid-explicit-return]
+```
+
+## A nested union inside and outside a bound method
+
+Both alternatives for `items` are one-element tuples. While normalizing the outer `copy` method, ty
+can encounter the same method on the inner frozenset. That recursion must not affect the independent
+tuple in the next field.
+
+```py
+from typing import Literal
+
+def check(flag: bool):
+    items = (frozenset({1}).copy,) if flag else (0,)
+    state = None
+    for _ in range(2):
+        state = (frozenset((items,)).copy, items, state)
+        size: Literal[1] = len(state[1])
+        state[1].append(42)  # error: [missing-attribute]
 ```

@@ -69,7 +69,7 @@ extension Show:
     def shout(self) -> str:
         return self.show().upper()
 
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 reveal_type("hi".shout())  # revealed: Unknown
 ```
 

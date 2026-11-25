@@ -47,24 +47,18 @@ impl BackgroundDocumentRequestHandler for DocumentDiagnosticRequestHandler {
             return Ok(report(items, params.previous_result_id.as_deref()));
         }
 
-        let diagnostics = snapshot
-            .document()
-            .to_notebook_or_file(db)
-            .and_then(|file| {
-                compute_diagnostics(
-                    db,
-                    file,
-                    snapshot.encoding(),
-                    snapshot.global_settings(),
-                    snapshot.is_django_template(),
-                    snapshot.transpile_verdicts(),
-                )
-            });
-
-        let Some(diagnostics) = diagnostics else {
+        let Some(file) = snapshot.document().to_notebook_or_file(db) else {
             return Ok(RelatedFullDocumentDiagnosticReport::default().into());
         };
 
+        let diagnostics = compute_diagnostics(
+            db,
+            file,
+            snapshot.encoding(),
+            snapshot.global_settings(),
+            snapshot.is_django_template(),
+            snapshot.transpile_verdicts(),
+        );
         let result_id = diagnostics.result_id(db, snapshot.resolved_client_capabilities());
 
         let report = match result_id {

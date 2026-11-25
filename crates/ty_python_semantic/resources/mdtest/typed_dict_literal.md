@@ -48,7 +48,7 @@ but the ones it names, so a value with another key is rejected.
 
 ```by
 def f(name: str) -> None:
-    a: {"name": str} = {"name": name, "age": 1}  # error: [invalid-key] "Unknown key "age""
+    a: {"name": str} = {"name": name, "age": 1}  # error: [unknown-typed-dict-constructor-key] "Unknown key "age""
 ```
 
 A closed type is not a supertype of a type with more keys, since the extra key would be lost.

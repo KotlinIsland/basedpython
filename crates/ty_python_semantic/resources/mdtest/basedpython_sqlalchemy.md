@@ -34,7 +34,7 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str]
 
-reveal_type(User.__init__)  # revealed: (self: User, *, id: int = ..., name: str = ...) -> None
+reveal_type(User.__init__)  # revealed: (self: User, /, *, id: int = ..., name: str = ...) -> None
 
 engine = create_engine("sqlite://")
 Base.metadata.create_all(engine)

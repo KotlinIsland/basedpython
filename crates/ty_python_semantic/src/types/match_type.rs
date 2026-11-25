@@ -40,7 +40,7 @@ use crate::types::{
     ApplyTypeMappingVisitor, KnownInstanceType, Type, TypeAliasType, TypeContext, TypeMapping,
     bind_typevar, binding_type, definition_expression_type,
 };
-use ty_python_core::definition::Definition;
+use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::{ProgramFile, semantic_index};
 
 /// basedpython: the type an application of `alias` denotes, if `alias` is a match type.
@@ -50,7 +50,7 @@ use ty_python_core::{ProgramFile, semantic_index};
 /// re-folds. Fully known arguments are evaluated on the spot and never become symbolic.
 ///
 /// Returns `None` for an ordinary type alias.
-pub(crate) fn match_type_application<'db>(
+fn match_type_application<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     alias: TypeAliasType<'db>,
@@ -76,6 +76,16 @@ pub(crate) fn match_type_application<'db>(
         &DeferredOperation::MatchType,
         operands.into_boxed_slice(),
     ))
+}
+
+/// basedpython: the type an application of `alias` denotes in a type expression: a match type's
+/// deferred application (see [`match_type_application`]), or the alias itself
+pub(crate) fn type_alias_application<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    alias: TypeAliasType<'db>,
+) -> Type<'db> {
+    match_type_application(db, env, alias).unwrap_or(Type::TypeAlias(alias))
 }
 
 /// How large a match type's subject may get before evaluation gives up.
@@ -131,20 +141,23 @@ pub(crate) fn evaluate_match_type<'db>(
 /// the same key; the cycle's initial value leaves it unresolved rather than diverging.
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _| MatchTypeOutcome::Unresolved,
+    cycle_initial = |_, _, _, _| MatchTypeOutcome::Unresolved,
     heap_size = ruff_memory_usage::heap_size
 )]
 fn evaluate_match_type_cached<'db>(
     db: &'db dyn Db,
     alias: PEP695TypeAliasType<'db>,
 ) -> MatchTypeOutcome<'db> {
-    let env = &ProgramEnvironment::from_scope(alias.rhs_scope(db));
-    let scope = alias.rhs_scope(db);
-    let file = scope.file(db);
-    let module = parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
-    let node = scope.node(db).expect_type_alias().node(&module);
-
     let definition = alias.definition(db);
+    // only a `type` statement declares a match type
+    let DefinitionKind::TypeAlias(type_alias) = definition.kind(db) else {
+        return MatchTypeOutcome::Unresolved;
+    };
+    let env = &ProgramEnvironment::from_definition(definition);
+    let file = definition.file(db);
+    let module = parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
+    let node = type_alias.node(&module);
+
     let subject = alias.apply_own_specialization(
         db,
         subject_type(db, env, definition, &node.value).unwrap_or_else(Type::unknown),

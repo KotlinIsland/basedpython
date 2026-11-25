@@ -45,12 +45,12 @@ def f(
 
 ```by
 def f(pair: tuple[int, str]) -> None:
-    pair.5  # error: [unresolved-attribute] "Object of type `(int, str)` has no attribute `5`"
+    pair.5  # error: [missing-attribute] "Object of type `(int, str)` has no attribute `5`"
 ```
 
 ## non-tuple value — falls through
 
 ```by
 x = 1
-x.0  # error: [unresolved-attribute] "Object of type `1` has no attribute `0`"
+x.0  # error: [missing-attribute] "Object of type `1` has no attribute `0`"
 ```

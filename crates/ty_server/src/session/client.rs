@@ -148,19 +148,21 @@ impl Client {
         }
     }
 
-    /// Attempts to send a notification without waiting for the client channel.
+    /// Attempts to send a notification, dropping it if the stdout channel to the editor
+    /// is full or disconnected.
     ///
-    /// Returns whether the notification was queued.
-    pub(crate) fn try_send_notification<N>(&self, params: N::Params) -> bool
+    /// This channel (`Writer`) has zero capacity, so the thread that writes to stdout
+    /// must be ready to receive the notification immediately.
+    pub(crate) fn try_send_notification<N>(&self, params: N::Params)
     where
         N: lsp_types::Notification,
     {
-        self.client_sender
+        let _ = self
+            .client_sender
             .try_send(lsp_server::Message::Notification(Notification::new(
                 N::METHOD.to_string(),
                 params,
-            )))
-            .is_ok()
+            )));
     }
 
     /// Sends a notification without any parameters to the client.

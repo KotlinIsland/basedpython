@@ -122,20 +122,6 @@ help: Replace `===` with `==`
 39 |     f = 1 === 1 !== 2  # F632
    |
 
-F632 [*] Use `==` to compare constant literals
-  --> F632_basedpython.by:39:9
-   |
-37 | def chained(x: object) -> None:
-38 |     e = x < 1 === 1  # F632
-39 |     f = 1 === 1 !== 2  # F632
-   |         ^^^^^^^^^^^^^
-help: Replace `===` with `==`
-   |
-38 |     e = x < 1 === 1  # F632
-   -     f = 1 === 1 !== 2  # F632
-39 +     f = 1 == 1 !== 2  # F632
-   |
-
 F632 [*] Use `!=` to compare constant literals
   --> F632_basedpython.by:39:9
    |
@@ -148,4 +134,18 @@ help: Replace `!==` with `!=`
 38 |     e = x < 1 === 1  # F632
    -     f = 1 === 1 !== 2  # F632
 39 +     f = 1 === 1 != 2  # F632
+   |
+
+F632 [*] Use `==` to compare constant literals
+  --> F632_basedpython.by:39:9
+   |
+37 | def chained(x: object) -> None:
+38 |     e = x < 1 === 1  # F632
+39 |     f = 1 === 1 !== 2  # F632
+   |         ^^^^^^^^^^^^^
+help: Replace `===` with `==`
+   |
+38 |     e = x < 1 === 1  # F632
+   -     f = 1 === 1 !== 2  # F632
+39 +     f = 1 == 1 !== 2  # F632
    |

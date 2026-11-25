@@ -424,7 +424,7 @@ fn assert_other_refused_for_not_checking(answer: &serde_json::Value) {
             .as_array()
             .is_some_and(|diagnostics| diagnostics.iter().any(|d| d
                 .as_str()
-                .is_some_and(|d| d.contains("invalid-return-type")))),
+                .is_some_and(|d| d.contains("invalid-explicit-return")))),
         "{answer}"
     );
 }

@@ -456,7 +456,7 @@ pub(crate) struct OverloadContextParameters {
 /// Nothing is written for such a parameter, so a call that does not pass it explicitly goes
 /// without an argument — which on its own reads as an ordinary failure to match. What each
 /// overload made of the parameter is kept so the report can say where they part.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, get_size2::GetSize)]
 pub(crate) struct ContextDisagreement {
     pub(crate) parameter: Name,
     /// one entry per overload, in declaration order
@@ -464,7 +464,7 @@ pub(crate) struct ContextDisagreement {
 }
 
 /// what one overload would have done with a `context` parameter
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub(crate) enum ContextChoice {
     /// the overload does not declare the parameter as a keyword-only `context` one at all
     Undeclared,

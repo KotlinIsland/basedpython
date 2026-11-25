@@ -231,7 +231,7 @@ def version(n: int) -> f"v{int}":
     return f"v{n}"
 
 def wrong(s: str) -> f"v{int}":
-    # error: [invalid-return-type] "expected `f"v{int}"`, found `f"v{str}"`"
+    # error: [invalid-explicit-return] "expected `f"v{int}"`, found `f"v{str}"`"
     return f"v{s}"
 ```
 
@@ -283,7 +283,7 @@ def f(a: f"{int!r}") -> None: ...
 
 ```by
 def f(n: int) -> f"v{int}":
-    # error: [invalid-return-type] "expected `f"v{int}"`, found `str`"
+    # error: [invalid-explicit-return] "expected `f"v{int}"`, found `str`"
     return f"v{n:>3}"
 ```
 

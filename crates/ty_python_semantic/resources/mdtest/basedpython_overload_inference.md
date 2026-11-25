@@ -18,7 +18,7 @@ def foo(i: str) -> int
 def foo(i: int) -> str
 def foo(i):
     if 0.1 > 0.3:
-        return None  # error: [invalid-return-type]
+        return None  # error: [invalid-explicit-return]
     return i
 ```
 
@@ -157,9 +157,9 @@ If an overload declares a name as a regular positional parameter but the impl us
 from typing import overload
 
 @overload
-def mismatch(args: int) -> int: ...  # error: [invalid-overload]
+def mismatch(args: int) -> int: ...  # error: [inconsistent-overload-implementation]
 @overload
-def mismatch(args: str) -> str: ...  # error: [invalid-overload]
+def mismatch(args: str) -> str: ...  # error: [inconsistent-overload-implementation]
 def mismatch(*args):
     reveal_type(args)  # revealed: (*: Unknown)
     return 0
@@ -171,9 +171,9 @@ def mismatch(*args):
 from typing import overload
 
 @overload
-def renamed(a: int) -> int: ...  # error: [invalid-overload]
+def renamed(a: int) -> int: ...  # error: [inconsistent-overload-implementation]
 @overload
-def renamed(b: str) -> str: ...  # error: [invalid-overload]
+def renamed(b: str) -> str: ...  # error: [inconsistent-overload-implementation]
 def renamed(z):
     reveal_type(z)  # revealed: z
     return 0
@@ -209,7 +209,7 @@ def strict(x: int) -> int: ...
 def strict(x: str) -> str: ...
 def strict(x):
     if x:
-        return 1.5  # error: [invalid-return-type]
+        return 1.5  # error: [invalid-explicit-return]
     return x
 ```
 
@@ -420,7 +420,7 @@ def odd(x: str) -> str: ...
 def odd(x: bytes) -> bytes: ...
 def odd(x=0):
     reveal_type(x)  # revealed: str | bytes | 0
-    return x  # error: [invalid-return-type]
+    return x  # error: [invalid-explicit-return]
 ```
 
 ## holes: async overload impl returns a coroutine

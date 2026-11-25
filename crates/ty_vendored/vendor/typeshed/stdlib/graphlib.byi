@@ -1,6 +1,6 @@
 import sys
 from _typeshed import SupportsItems
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import Generic, TypeVar
 
 __all__ = ["TopologicalSorter", "CycleError"]
@@ -78,7 +78,7 @@ class TopologicalSorter[in out Element]:
         Raises ValueError if called without calling "prepare" previously.
         """
 
-    def static_order(self) -> Iterable[Element]:
+    def static_order(self) -> Iterator[Element]:
         """Returns an iterable of nodes in a topological order.
 
         The particular order that is returned may depend on the specific

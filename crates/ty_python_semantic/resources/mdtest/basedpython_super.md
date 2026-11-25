@@ -55,7 +55,7 @@ class B:
     b: str = "x"
 
 class C(A, B):
-    def f(self):  # error: [invalid-method-override]
+    def f(self):  # error: [incompatible-method-override]
         reveal_type(super.f())     # revealed: int
         reveal_type(super[A].f())  # revealed: int
         reveal_type(super[B].f())  # revealed: str
@@ -71,7 +71,7 @@ class A:
 
 class B(A):
     def f(self):
-        super.does_not_exist  # error: [unresolved-attribute]
+        super.does_not_exist  # error: [missing-attribute]
 ```
 
 ## `super[T]` looks past a generic base

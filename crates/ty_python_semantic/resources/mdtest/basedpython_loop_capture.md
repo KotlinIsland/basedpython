@@ -125,7 +125,7 @@ for x in [1, 2, 3]:
 When the callee cannot be resolved, its marker cannot be inspected, so the block is not flagged.
 
 ```by
-# error: [unresolved-import]
+# error: [import-not-found]
 from nowhere import run
 
 for x in [1, 2, 3]:

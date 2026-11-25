@@ -195,7 +195,7 @@ if sys.version_info >= (3, 14):
         def __rand__(self, value: AbstractSet[object], /) -> set[Element]
         def __ror__[Other](self, value: AbstractSet[Other], /) -> set[Element | Other]
         def __rsub__(self, value: AbstractSet[Element], /) -> set[Element]
-        def __rxor__[Other](self, value: AbstractSet[Other], /) -> set[Element | Other]
+        override def __rxor__[Other](self, value: AbstractSet[Other], /) -> set[Element | Other]
         def __class_getitem__(cls, item: dynamic, /) -> GenericAlias
 
     class SetProxy[in out Element](_BaseSetProxy[Element])

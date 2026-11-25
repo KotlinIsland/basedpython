@@ -180,6 +180,31 @@ pub(super) struct PluginControls {
     pub(super) arguments: Box<[PluginArgument]>,
     /// whether `--disable-plugin-autoload` stops the `pytest11` entry points from loading
     pub(super) disables_autoload: bool,
+    /// how `--import-mode` has pytest import a `conftest.py` or test module, which decides where
+    /// the plugins they name are found. `None` for a value pytest refuses
+    pub(super) import_mode: Option<ImportMode>,
+}
+
+/// how pytest imports a `conftest.py` or test module (`_pytest.pathlib.ImportMode`)
+#[derive(Debug, Clone, Copy, Eq, PartialEq, get_size2::GetSize)]
+pub(super) enum ImportMode {
+    /// puts the directory the module's packages start in first on `sys.path`
+    Prepend,
+    /// puts that directory last on `sys.path`
+    Append,
+    /// imports the module without changing `sys.path`
+    Importlib,
+}
+
+impl ImportMode {
+    fn from_value(value: &str) -> Option<Self> {
+        match value {
+            "prepend" => Some(Self::Prepend),
+            "append" => Some(Self::Append),
+            "importlib" => Some(Self::Importlib),
+            _ => None,
+        }
+    }
 }
 
 impl PluginControls {
@@ -187,15 +212,28 @@ impl PluginControls {
     fn from_arguments(arguments: &[String]) -> Self {
         let mut plugin_arguments = Vec::new();
         let mut disables_autoload = false;
+        let mut import_mode = Some(ImportMode::Prepend);
         let mut options_ended = false;
 
-        let mut arguments = arguments.iter();
+        let mut arguments = arguments.iter().peekable();
         while let Some(argument) = arguments.next() {
             if !options_ended {
                 match argument.as_str() {
                     "--" => options_ended = true,
                     "--disable-plugin-autoload" => disables_autoload = true,
-                    _ => {}
+                    // pytest's parser takes no abbreviation of an option, refuses one that is
+                    // not given a value (the next argument is not one when it is an option), and
+                    // stops at the first value it refuses
+                    "--import-mode" => {
+                        let value = arguments.next_if(|value| !value.starts_with('-'));
+                        import_mode =
+                            import_mode.and(value.and_then(|value| ImportMode::from_value(value)));
+                    }
+                    argument => {
+                        if let Some(value) = argument.strip_prefix("--import-mode=") {
+                            import_mode = import_mode.and(ImportMode::from_value(value));
+                        }
+                    }
                 }
             }
 
@@ -220,6 +258,7 @@ impl PluginControls {
         Self {
             arguments: plugin_arguments.into_boxed_slice(),
             disables_autoload,
+            import_mode,
         }
     }
 }
@@ -495,7 +534,8 @@ fn shell_split(text: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigFile, PluginArgument, PluginControls, parse_ini, pyproject_toml, shell_split,
+        ConfigFile, ImportMode, PluginArgument, PluginControls, parse_ini, pyproject_toml,
+        shell_split,
     };
 
     fn split(text: &str) -> Option<Vec<String>> {
@@ -548,6 +588,36 @@ mod tests {
         let controls =
             PluginControls::from_arguments(&["--", "--disable-plugin-autoload"].map(str::to_owned));
         assert!(!controls.disables_autoload);
+    }
+
+    #[test]
+    fn reads_the_import_mode() {
+        let import_mode = |arguments: &[&str]| {
+            let arguments: Vec<String> = arguments
+                .iter()
+                .map(|&argument| argument.to_owned())
+                .collect();
+            PluginControls::from_arguments(&arguments).import_mode
+        };
+        assert_eq!(import_mode(&[]), Some(ImportMode::Prepend));
+        assert_eq!(
+            import_mode(&["--import-mode", "importlib"]),
+            Some(ImportMode::Importlib)
+        );
+        assert_eq!(
+            import_mode(&["--import-mode=importlib", "--import-mode=append"]),
+            Some(ImportMode::Append)
+        );
+        assert_eq!(
+            import_mode(&["--", "--import-mode=importlib"]),
+            Some(ImportMode::Prepend)
+        );
+        assert_eq!(import_mode(&["--import-mode=other"]), None);
+        assert_eq!(import_mode(&["--import-mode", "-q"]), None);
+        assert_eq!(
+            import_mode(&["--import-mode=other", "--import-mode=append"]),
+            None
+        );
     }
 
     #[test]

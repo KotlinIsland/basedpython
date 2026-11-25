@@ -99,9 +99,12 @@ reveal_type(nkw(a="x"))  # revealed: 0
 
 ## full form — every shape
 
+the lambda's first parameter is positional-only too: `f(1, name="n", x=10)` passes `x` to
+`**kwargs`, which a lambda that also takes `x` by keyword would reject
+
 ```by
 f: (int, /, name: str, *args: bool, **kwargs: int) -> None = (
-    lambda x, name, *args, **kwargs: None
+    lambda x, /, name, *args, **kwargs: None
 )
 reveal_type(f(1, name="n"))  # revealed: None
 reveal_type(f(1, name="n", extra=10))  # revealed: None

@@ -239,15 +239,12 @@ impl PyProject {
 
     fn deserialize_toml(content: &str) -> Result<Self, PyProjectError> {
         let mut pyproject: Self = toml::from_str(content).map_err(PyProjectError::TomlSyntax)?;
-        // TOML tables are unordered and the `toml` crate sorts keys
-        // lexicographically. Normalize rule order so that the `all` selector
-        // is applied before per-rule selectors.
         if let Some(tool) = &mut pyproject.tool {
             for options in [tool.basedpython.as_mut(), tool.ty.as_mut()]
                 .into_iter()
                 .flatten()
             {
-                options.prioritize_all_selectors();
+                options.order_rule_selectors(ty_python_semantic::default_lint_registry());
             }
         }
         Ok(pyproject)
@@ -403,7 +400,7 @@ impl fmt::Display for ResolveRequiresPythonError {
 
 impl std::error::Error for ResolveRequiresPythonError {}
 
-#[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq, get_size2::GetSize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Tool {
     pub ty: Option<Options>,
@@ -412,7 +409,7 @@ pub struct Tool {
 }
 
 /// The parts of `[tool.uv]` that say what the project depends on.
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Default, get_size2::GetSize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Uv {
     /// uv's own development dependencies, which predate PEP 735 and are still

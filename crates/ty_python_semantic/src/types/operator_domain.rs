@@ -307,7 +307,7 @@ fn rejected_domain<'db>(
 ///
 /// reading the operand parameter's signature can lead back here through a protocol whose own
 /// dunders mention the class, so a cycle starts from no test and iterates to a fixpoint
-#[salsa::tracked(cycle_initial = |_, _, _| false, heap_size = ruff_memory_usage::heap_size)]
+#[salsa::tracked(cycle_initial = |_, _, _, _| false, heap_size = ruff_memory_usage::heap_size)]
 pub(crate) fn tests_its_operand<'db>(
     db: &'db dyn Db,
     implementation: OverloadLiteral<'db>,

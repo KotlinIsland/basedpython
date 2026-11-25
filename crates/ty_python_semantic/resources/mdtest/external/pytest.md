@@ -122,7 +122,7 @@ def test_it(port, handle, db, tmp_path) -> None:
     # the injected type is usable: a real attribute resolves, a bogus one is an error
     reveal_type(tmp_path.name)  # revealed: str
     port.bit_length()
-    port.no_such_method  # error: [unresolved-attribute]
+    port.no_such_method  # error: [missing-attribute]
 ```
 
 ## Parametrized names are arguments, not fixtures

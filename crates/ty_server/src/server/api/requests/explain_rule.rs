@@ -84,22 +84,22 @@ mod tests {
     #[test]
     fn the_params_a_client_sends_parse() {
         let parsed: ExplainRuleParams =
-            serde_json::from_str(r#"{"name":"unresolved-import"}"#).expect("a client sends a name");
-        assert_eq!(parsed.name, "unresolved-import");
+            serde_json::from_str(r#"{"name":"import-not-found"}"#).expect("a client sends a name");
+        assert_eq!(parsed.name, "import-not-found");
     }
 
     #[test]
     fn a_name_resolves_to_its_lint() {
-        let explanation = explanation_of("unresolved-import").expect("this server owns it");
-        assert_eq!(explanation.name, "unresolved-import");
-        assert!(explanation.documentation.starts_with("# unresolved-import"));
+        let explanation = explanation_of("import-not-found").expect("this server owns it");
+        assert_eq!(explanation.name, "import-not-found");
+        assert!(explanation.documentation.starts_with("# import-not-found"));
         assert!(explanation.documentation.contains("Default level:"));
     }
 
     /// Whitespace around a name pasted out of a diagnostic is not a different name.
     #[test]
     fn surrounding_whitespace_is_not_part_of_the_name() {
-        assert!(explanation_of("  unresolved-import ").is_some());
+        assert!(explanation_of("  import-not-found ").is_some());
     }
 
     /// The linter's rules are not this server's to explain, and saying so is not a failure.

@@ -1068,13 +1068,13 @@ def _() -> NoReturn:
 A call that the statement makes on one path only does not end the flow:
 
 ```py
-def _(flag: bool) -> NoReturn:  # error: [invalid-return-type]
+def _(flag: bool) -> NoReturn:  # error: [invalid-implicit-return]
     flag or sys.exit(1)
 
-def _(flag: bool) -> NoReturn:  # error: [invalid-return-type]
+def _(flag: bool) -> NoReturn:  # error: [invalid-implicit-return]
     3 if flag else sys.exit(1)
 
-def _() -> NoReturn:  # error: [invalid-return-type]
+def _() -> NoReturn:  # error: [invalid-implicit-return]
     f = lambda: sys.exit(1)
 ```
 
@@ -1090,7 +1090,7 @@ T = TypeVar("T")
 def first(xs: list[T]) -> T:
     return xs[0]
 
-def _(xs: list[Never]) -> NoReturn:  # error: [invalid-return-type]
+def _(xs: list[Never]) -> NoReturn:  # error: [invalid-implicit-return]
     print(first(xs))
 ```
 
@@ -1362,7 +1362,7 @@ if bool(input()):
     Example().method()  # error: [no-matching-overload]
 
 reveal_type(value)  # revealed: Literal[1, "reachable"]
-value.bit_count()  # error: [unresolved-attribute]
+value.bit_count()  # error: [missing-union-attribute]
 ```
 
 ### Possibly unresolved diagnostics
@@ -1504,7 +1504,7 @@ def _() -> NoReturn:
     f(3)
 
 # This should be an error because of implicitly returning `None`
-# error: [invalid-return-type]
+# error: [invalid-implicit-return]
 def _() -> NoReturn:
     f("")
 ```

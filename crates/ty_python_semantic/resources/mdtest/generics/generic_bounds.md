@@ -22,7 +22,7 @@ The other direction does not hold: `T` is not bounded by `R`.
 
 ```py
 def wrong[T, R: T](t: T, r: R) -> R:
-    return t  # error: [invalid-return-type]
+    return t  # error: [invalid-explicit-return]
 ```
 
 A bound can name a parameter through a generic class, which is PEP 695's own example. The members of

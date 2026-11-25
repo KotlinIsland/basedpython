@@ -54,24 +54,24 @@ class Book(models.Model):
 class Everything(serializers.ModelSerializer[Book]):
     declared = serializers.CharField(source="title")
 
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         # a field, a relation, the pk alias, an attname, a model method, a declared field
         fields = ["title", "author", "pk", "id", "author_id", "get_absolute_url", "declared"]
 
 class AllFields(serializers.ModelSerializer[Book]):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         fields = "__all__"
 
 class Reverse(serializers.ModelSerializer[Author]):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Author
         # the reverse accessor django synthesizes for `Book.author`
         fields = ["id", "name", "book_set"]
 
 class Typo(serializers.ModelSerializer[Book]):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         fields = [
             "title",
@@ -93,12 +93,12 @@ class Book(models.Model):
     published = models.DateField()
 
 class Fine(serializers.ModelSerializer[Book]):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         exclude = ["published"]
 
 class Typo(serializers.ModelSerializer[Book]):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         # error: [invalid-field-lookup] "Model `Book` has no field `publshed` (in `exclude`)"
         exclude = ["publshed"]
@@ -121,21 +121,21 @@ class NotAModel: ...
 EXTRA = ["nope"]
 
 class NoModel(serializers.ModelSerializer[Book]):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         fields = ["nope"]
 
 class WrongModel(serializers.ModelSerializer[Book]):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = NotAModel
         fields = ["nope"]
 
 class Dynamic(serializers.ModelSerializer[Book]):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         fields = ["nope", *EXTRA]
 
 class FromAName(serializers.ModelSerializer[Book]):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         fields = EXTRA
 
@@ -169,10 +169,10 @@ Reading a declared field off the serializer finds only what its bases declare un
 class TitleSerializer(serializers.Serializer[Book]):
     title = serializers.CharField()
 
-# error: [unresolved-attribute] "Class `TitleSerializer` has no attribute `title`"
+# error: [missing-attribute] "Class `TitleSerializer` has no attribute `title`"
 TitleSerializer.title
 
-# error: [unresolved-attribute] "Object of type `TitleSerializer` has no attribute `title`"
+# error: [missing-attribute] "Object of type `TitleSerializer` has no attribute `title`"
 TitleSerializer().title
 ```
 
@@ -200,7 +200,7 @@ class Base(serializers.Serializer[Book]):
     extra: str = ""
 
 class Sub(Base):
-    # error: [invalid-attribute-override] "Invalid override of attribute `extra`: Type `CharField` is not assignable to inherited type `str`"
+    # error: [incompatible-attribute-override] "Invalid override of attribute `extra`: Type `CharField` is not assignable to inherited type `str`"
     extra: serializers.CharField
 ```
 
@@ -220,7 +220,7 @@ class Plain(NotASerializer):
     label = serializers.CharField()
 
 class PlainAnnotated(NotASerializer):
-    # error: [invalid-attribute-override] "Invalid override of attribute `label`: Type `CharField` is not assignable to inherited type `str | None`"
+    # error: [incompatible-attribute-override] "Invalid override of attribute `label`: Type `CharField` is not assignable to inherited type `str | None`"
     label: serializers.CharField = serializers.CharField()
 ```
 
@@ -381,7 +381,7 @@ class Book(models.Model):
     title = models.CharField(max_length=100)
 
 class BookSerializer(serializers.ModelSerializer):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         fields = ["title"]
 
@@ -410,7 +410,7 @@ class Book(models.Model):
     title = models.CharField(max_length=100)
 
 class BookSerializer(serializers.ModelSerializer):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         fields = ["title"]
 
@@ -437,12 +437,12 @@ class Book(models.Model):
     title = models.CharField(max_length=100)
 
 class Resolved(serializers.ModelSerializer):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         fields = ["title"]
 
 class Written(serializers.ModelSerializer[Book]):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         fields = ["title"]
 
@@ -462,7 +462,7 @@ class Book(models.Model):
     title = models.CharField(max_length=100)
 
 class BookSerializer(serializers.ModelSerializer):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         fields = ["title"]
 
@@ -495,7 +495,7 @@ class NoMeta(serializers.ModelSerializer): ...
 class PlainSerializer(serializers.Serializer): ...
 
 class BookSerializer(serializers.ModelSerializer):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         model = Book
         fields = ["title"]
 

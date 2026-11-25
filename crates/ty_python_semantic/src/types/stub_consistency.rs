@@ -571,14 +571,18 @@ fn check_instance_attributes<'db>(context: &InferContext<'db, '_>, class_body: S
                 let DefinitionKind::AnnotatedAssignment(assignment) = definition.kind(db) else {
                     continue;
                 };
-                let Some(runtime) = inferred_declaration(db, definition).declared() else {
+                // a bare qualifier (`x: Final = 1`) declares no type to compare
+                let Some(runtime) = inferred_declaration(db, definition)
+                    .declared()
+                    .and_then(|declared| declared.inner_type())
+                else {
                     continue;
                 };
                 check_declared_type(
                     context,
                     class_body,
                     name,
-                    runtime.inner_type(),
+                    runtime,
                     assignment.annotation(&module).range(),
                 );
             }

@@ -193,11 +193,8 @@ def passthrough[T, R](f: Callable[[T], R]) -> Callable[[T], R]:
 def f(x):
     return x
 
-reveal_type(f)  # revealed: (T@passthrough, /) -> T@passthrough
-# basedpython: `f` is recovered as the identity function, so it is itself generic and
-# `passthrough`'s own type variable is left for the call site to solve — which it cannot
-# error: [invalid-argument-type]
-reveal_type(f(1))  # revealed: T@passthrough
+reveal_type(f)  # revealed: (Unknown, /) -> Unknown
+reveal_type(f(1))  # revealed: Unknown
 ```
 
 And with unions of `Callable` types:
@@ -324,11 +321,11 @@ Binding the receiver does not make incompatible overrides or protocol implementa
 
 ```py
 class ExtraArgument(Base):
-    def method(self, value: int) -> int:  # error: [invalid-method-override]
+    def method(self, value: int) -> int:  # error: [incompatible-method-override]
         return value
 
 class WrongReturn(Base):
-    def method(self) -> str:  # error: [invalid-method-override]
+    def method(self) -> str:  # error: [incompatible-method-override]
         return "wrong result"
 
 wrong_return: P = WrongReturn()  # error: [invalid-assignment]

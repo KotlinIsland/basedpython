@@ -21,25 +21,25 @@ mod tests {
     use crate::test::{test_path, test_snippet};
     use crate::{assert_diagnostics, assert_diagnostics_diff, settings};
 
-    #[test_case(Rule::ConvertNamedTupleFunctionalToClass, Path::new("UP014.py"))]
-    #[test_case(Rule::ConvertTypedDictFunctionalToClass, Path::new("UP013.py"))]
+    #[test_case(Rule::FunctionalNamedTuple, Path::new("UP014.py"))]
+    #[test_case(Rule::FunctionalTypedDict, Path::new("UP013.py"))]
     #[test_case(Rule::DeprecatedCElementTree, Path::new("UP023.py"))]
     #[test_case(Rule::DeprecatedImport, Path::new("UP035.py"))]
     #[test_case(Rule::DeprecatedMockImport, Path::new("UP026.py"))]
     #[test_case(Rule::DeprecatedUnittestAlias, Path::new("UP005.py"))]
     #[test_case(Rule::ExtraneousParentheses, Path::new("UP034.py"))]
-    #[test_case(Rule::FString, Path::new("UP032_0.py"))]
-    #[test_case(Rule::FString, Path::new("UP032_1.py"))]
-    #[test_case(Rule::FString, Path::new("UP032_2.py"))]
-    #[test_case(Rule::FString, Path::new("UP032_3.py"))]
-    #[test_case(Rule::FormatLiterals, Path::new("UP030_0.py"))]
-    #[test_case(Rule::FormatLiterals, Path::new("UP030_1.py"))]
+    #[test_case(Rule::StrFormat, Path::new("UP032_0.py"))]
+    #[test_case(Rule::StrFormat, Path::new("UP032_1.py"))]
+    #[test_case(Rule::StrFormat, Path::new("UP032_2.py"))]
+    #[test_case(Rule::StrFormat, Path::new("UP032_3.py"))]
+    #[test_case(Rule::UnnecessaryPositionalStrFormatIndices, Path::new("UP030_0.py"))]
+    #[test_case(Rule::UnnecessaryPositionalStrFormatIndices, Path::new("UP030_1.py"))]
     #[test_case(Rule::LRUCacheWithMaxsizeNone, Path::new("UP033_0.py"))]
     #[test_case(Rule::LRUCacheWithMaxsizeNone, Path::new("UP033_1.py"))]
     #[test_case(Rule::LRUCacheWithoutParameters, Path::new("UP011.py"))]
-    #[test_case(Rule::NativeLiterals, Path::new("UP018.py"))]
-    #[test_case(Rule::NativeLiterals, Path::new("UP018_CR.py"))]
-    #[test_case(Rule::NativeLiterals, Path::new("UP018_LF.py"))]
+    #[test_case(Rule::UnnecessaryLiteralConstructor, Path::new("UP018.py"))]
+    #[test_case(Rule::UnnecessaryLiteralConstructor, Path::new("UP018_CR.py"))]
+    #[test_case(Rule::UnnecessaryLiteralConstructor, Path::new("UP018_LF.py"))]
     #[test_case(Rule::NonPEP585Annotation, Path::new("UP006_0.py"))]
     #[test_case(Rule::NonPEP585Annotation, Path::new("UP006_1.py"))]
     #[test_case(Rule::NonPEP585Annotation, Path::new("UP006_2.py"))]
@@ -69,11 +69,11 @@ mod tests {
     #[test_case(Rule::QuotedAnnotation, Path::new("UP037_3.py"))]
     #[test_case(Rule::RedundantOpenModes, Path::new("UP015.py"))]
     #[test_case(Rule::RedundantOpenModes, Path::new("UP015_1.py"))]
-    #[test_case(Rule::ReplaceStdoutStderr, Path::new("UP022.py"))]
-    #[test_case(Rule::ReplaceUniversalNewlines, Path::new("UP021.py"))]
+    #[test_case(Rule::SubprocessRunWithPipedStdoutAndStderr, Path::new("UP022.py"))]
+    #[test_case(Rule::SubprocessRunWithUniversalNewlines, Path::new("UP021.py"))]
     #[test_case(Rule::SuperCallWithParameters, Path::new("UP008.py"))]
     #[test_case(Rule::TimeoutErrorAlias, Path::new("UP041.py"))]
-    #[test_case(Rule::ReplaceStrEnum, Path::new("UP042.py"))]
+    #[test_case(Rule::ManualStrEnum, Path::new("UP042.py"))]
     #[test_case(Rule::TypeOfPrimitive, Path::new("UP003.py"))]
     #[test_case(Rule::TypingTextStrAlias, Path::new("UP019.py"))]
     #[test_case(Rule::UTF8EncodingDeclaration, Path::new("UP009_0.py"))]
@@ -480,19 +480,19 @@ mod tests {
         2 + from shlex import quote
           |
 
-        I002 [*] Missing required import: `from collections import Sequence`
-        --> <filename>:1:1
-        help: Insert required import: `from collections import Sequence`
-          |
-        1 + from collections import Sequence
-        2 | from pipes import quote, Template
-          |
-
         I002 [*] Missing required import: `from __future__ import generator_stop`
         --> <filename>:1:1
         help: Insert required import: `from __future__ import generator_stop`
           |
         1 + from __future__ import generator_stop
+        2 | from pipes import quote, Template
+          |
+
+        I002 [*] Missing required import: `from collections import Sequence`
+        --> <filename>:1:1
+        help: Insert required import: `from collections import Sequence`
+          |
+        1 + from collections import Sequence
         2 | from pipes import quote, Template
           |
         ");

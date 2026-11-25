@@ -1781,7 +1781,7 @@ an explicit annotation on the override always wins:
 
 ```py
 class Explicit(Base):
-    def m(self, a: str, b: str = "y") -> bytes:  # error: [invalid-method-override]
+    def m(self, a: str, b: str = "y") -> bytes:  # error: [incompatible-method-override]
         reveal_type(a)  # revealed: str
         return b""
 ```
@@ -1939,7 +1939,7 @@ def f():
     return 1
 
 f().bit_length()  # ok
-f().upper()  # error: [unresolved-attribute]
+f().upper()  # error: [missing-attribute]
 ```
 
 ### an explicit annotation always wins
@@ -2160,7 +2160,8 @@ infer-unannotated-signatures = false
 return-type-inference = "never"
 ```
 
-with the options off, the gradual guarantee holds throughout.
+with the options off, the gradual guarantee holds throughout, except for a bare `ClassVar`, whose
+type ty itself infers from its value.
 
 ```py
 from typing import ClassVar
@@ -2185,7 +2186,7 @@ class Sub(Base):
 class C:
     x: ClassVar = 1
 
-reveal_type(C.x)  # revealed: Unknown | Literal[1]
+reveal_type(C.x)  # revealed: int
 
 def first[T](xs: list[T]) -> T:
     return xs[0]
@@ -2305,11 +2306,11 @@ def f() -> None:
 ### a generator
 
 a generator hands back a generator, so deleting the annotation would change the type. it already
-draws `invalid-return-type`, and calling it redundant on top would advise a change that alters the
-meaning:
+draws `invalid-generator-return-type`, and calling it redundant on top would advise a change that
+alters the meaning:
 
 ```py
-def f() -> None:  # error: [invalid-return-type]
+def f() -> None:  # error: [invalid-generator-return-type]
     yield 1
 ```
 
@@ -2338,9 +2339,9 @@ even though writing it is an overload error on its own:
 from typing import overload
 
 @overload
-def f(a: int) -> int: ...  # error: [invalid-overload]
+def f(a: int) -> int: ...  # error: [inconsistent-overload-implementation]
 @overload
-def f(a: str) -> str: ...  # error: [invalid-overload]
+def f(a: str) -> str: ...  # error: [inconsistent-overload-implementation]
 def f(a: int | str) -> None:
     return None
 ```

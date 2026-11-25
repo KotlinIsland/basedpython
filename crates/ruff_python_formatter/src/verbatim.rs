@@ -5,9 +5,9 @@ use std::slice::Iter;
 use itertools::PeekingNext;
 use ruff_formatter::{FormatError, write};
 use ruff_python_ast::AnyNodeRef;
-use ruff_python_ast::Stmt;
 use ruff_python_ast::token::{Token as AstToken, TokenKind};
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
+use ruff_python_ast::{Expr, ExprContext, Stmt, StmtFunctionDef};
 use ruff_python_trivia::lines_before;
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -905,6 +905,41 @@ where
     VerbatimText {
         verbatim_range: item.range(),
     }
+}
+
+/// Whether the formatter prints `node` exactly as written rather than from its
+/// children.
+///
+/// These are the basedpython constructs with no AST-faithful surface printer:
+/// trailing lambda blocks (`f(2):` + suite), `init(...)` constructor shorthands,
+/// based enums and statement expressions. Their children are never formatted, and
+/// the ones the parser synthesised don't hold the invariants a parsed node does
+pub(crate) fn is_printed_verbatim(node: AnyNodeRef) -> bool {
+    match node {
+        AnyNodeRef::StmtFunctionDef(function) => {
+            function.is_trailing_lambda || is_init_method(function)
+        }
+        AnyNodeRef::StmtClassDef(class) => class.is_based_enum(),
+        AnyNodeRef::ExprStatement(_) => true,
+        _ => false,
+    }
+}
+
+/// True when this function is a basedpython `init(...)` constructor shorthand:
+/// the parser tags it with a synthetic `__init_method__` marker decorator (a
+/// zero-binding `Name` with `ExprContext::Invalid`). The synthesised `__init__`
+/// name, implicit `self` parameter, `-> None` annotation and
+/// `self.<name> = <name>` body statements are all zero-width, so printing from
+/// the AST would emit the surface `init(...)` text alongside a mangled
+/// reconstruction of the synthesised `def`
+fn is_init_method(item: &StmtFunctionDef) -> bool {
+    item.decorator_list.iter().any(|decorator| {
+        matches!(
+            &decorator.expression,
+            Expr::Name(name)
+                if name.id.as_str() == "__init_method__" && name.ctx == ExprContext::Invalid
+        )
+    })
 }
 
 /// Prints `node` over `range` exactly as written and accounts for the comments

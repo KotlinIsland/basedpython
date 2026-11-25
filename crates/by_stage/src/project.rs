@@ -31,7 +31,7 @@ use ty_module_resolver::UNBUILT_DIRECTORIES;
 use ty_project::metadata::options::{EnvironmentOptions, Options, Rules};
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::value::RelativePathBuf;
-use ty_project::{Db, ProjectDatabase, ProjectMetadata, UvWorkspace};
+use ty_project::{Db, ProjectDatabase, ProjectMetadata, UseUv, UvWorkspace};
 use ty_python_semantic::lint::Level;
 
 /// Everything needed to build a project db a second time.
@@ -204,18 +204,32 @@ pub fn read_uv_workspace(
     path: &SystemPath,
     system: &dyn System,
 ) -> anyhow::Result<()> {
-    if metadata.use_uv().workspace_discovery_enabled() {
+    if metadata.uv_workspace_discovery_enabled() {
         let workspace = UvWorkspace::discover(path, system);
         metadata.apply_uv_workspace(system, workspace)?;
     }
     Ok(())
 }
 
-/// the project at `path`, read as `by check` reads it: its own configuration, and what
-/// [`read_surrounding_configuration`] reads around it
+/// `metadata` with the uv integrations `TY_UV` turns on or off, as `by check` reads them: uv's
+/// workspace discovery, and whether a PEP 723 script's environment is synced with uv, which takes
+/// precedence over `project-manager.script`
+#[must_use]
+pub fn with_uv_mode(metadata: ProjectMetadata, system: &dyn System) -> ProjectMetadata {
+    let Some(use_uv) = UseUv::from_system(system) else {
+        return metadata;
+    };
+    let mut metadata = metadata.with_uv_workspace_discovery(use_uv.workspace_discovery_enabled());
+    metadata.apply_override_options(Options::from_uv_mode(Some(RangedValue::cli(use_uv))));
+    metadata
+}
+
+/// the project at `path`, read as `by check` reads it: its own configuration, the uv integrations
+/// [`with_uv_mode`] reads, and what [`read_surrounding_configuration`] reads around it
 pub fn discover_project(path: &SystemPath, system: &dyn System) -> anyhow::Result<ProjectMetadata> {
-    let mut metadata = ProjectMetadata::discover(path, system)
+    let metadata = ProjectMetadata::discover(path, system)
         .with_context(|| format!("failed to discover project at {path}"))?;
+    let mut metadata = with_uv_mode(metadata, system);
     read_surrounding_configuration(&mut metadata, path, system)?;
     Ok(metadata)
 }
@@ -511,7 +525,7 @@ pub fn build_project_db_for(
         })
         .transpose()?;
     if python.is_some() || python_version.is_some() {
-        project_metadata.set_override_options(Options {
+        project_metadata.apply_override_options(Options {
             environment: Some(EnvironmentOptions {
                 python: python.map(RelativePathBuf::cli),
                 python_version: python_version.map(RangedValue::cli),

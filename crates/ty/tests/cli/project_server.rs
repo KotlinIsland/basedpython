@@ -23,11 +23,11 @@ def f() -> str:
     )?;
 
     let with_server = case.command().output()?;
-    assert_cmd_snapshot!(case.command().arg("--no-server"), @r"
+    assert_cmd_snapshot!(case.command().arg("--no-server"), @"
     success: false
     exit_code: 1
     ----- stdout -----
-    error[invalid-return-type]: Return type does not match returned value
+    error[invalid-explicit-return]: Return type does not match returned value
      --> main.py:3:12
       |
     2 | def f() -> str:

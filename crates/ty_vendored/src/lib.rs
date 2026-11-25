@@ -74,7 +74,7 @@ mod tests {
             if !entry.is_file() {
                 continue;
             }
-            let name = entry.name().to_owned();
+            let name = entry.name().unwrap().into_owned();
             let mut contents = Vec::new();
             entry.read_to_end(&mut contents).unwrap();
             hasher.update((name.len() as u64).to_le_bytes());

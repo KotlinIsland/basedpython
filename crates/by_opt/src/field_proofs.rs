@@ -178,7 +178,7 @@ fn prove(function: &mut Function, layouts: &Layouts, runs: &[Vec<bool>]) {
             let block = &function.blocks[index];
             let mut known = start.clone();
             // what held at every point of the block, for a handler it can raise into
-            let mut throughout = start.clone();
+            let mut throughout = start;
             for (at, op) in block.ops.iter().enumerate() {
                 step(&mut known, op, runs[index][at], layouts);
                 throughout.retain(|fact| known.contains(fact));

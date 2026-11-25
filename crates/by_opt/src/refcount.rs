@@ -238,11 +238,8 @@ mod tests {
 
         let mut m = module(builder.finish());
         run(&mut m);
-        for block in 0..4 {
-            let owned = m.functions[0].blocks[block]
-                .owned_at_exit
-                .clone()
-                .expect("the pass ran");
+        for (block, exiting) in m.functions[0].blocks[..4].iter().enumerate() {
+            let owned = exiting.owned_at_exit.clone().expect("the pass ran");
             assert!(owned.contains(&index), "block {block}: {owned:?}");
         }
     }

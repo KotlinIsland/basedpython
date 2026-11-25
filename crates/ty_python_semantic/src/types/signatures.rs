@@ -11,7 +11,7 @@
 //! arguments must match _at least one_ overload.
 
 use crate::ProgramEnvironment;
-use crate::types::any_over_type;
+use std::cell::LazyCell;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::slice::Iter;
@@ -21,12 +21,14 @@ use itertools::{Either, EitherOrBoth, Itertools};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec_inline};
 
-use super::{DynamicType, IntersectionType, Type, TypeVarVariance, UnionType, semantic_index};
+use super::{
+    DynamicType, IntersectionType, Type, TypeVarVariance, UnionType, any_over_type, semantic_index,
+};
 use crate::types::UnpackedKwargs;
-use crate::types::callable::{CallableTypeKind, walk_callable_type};
+use crate::types::callable::walk_callable_type;
 use crate::types::constraints::{
     CandidateSolutions, ConstraintProvenance, ConstraintSet, ConstraintSetBuilder,
-    IteratorConstraintsExtension, OwnedConstraintSet, Solutions,
+    IteratorConstraintsExtension, ReportDiagnostics,
 };
 use crate::types::cyclic::ActiveRecursionDetector;
 use crate::types::function::{
@@ -34,8 +36,8 @@ use crate::types::function::{
     walk_function_type,
 };
 use crate::types::generics::{
-    ApplySpecialization, GenericContext, Specialization, SpecializationBuilder, TypeVarInference,
-    walk_generic_context,
+    AliasPolicy, ApplySpecialization, GenericContext, Specialization, SpecializationBuilder,
+    TypeVarInference, walk_generic_context,
 };
 use crate::types::infer::{
     TypeExpressionFlags, infer_deferred_types, infer_function_default_types, original_class_type,
@@ -47,17 +49,17 @@ use crate::types::relation::{
 };
 use crate::types::repeated_underscore::LoweredParameters;
 use crate::types::tuple::{Tuple, TupleSpec, TupleSpecBuilder, TupleType, VariableSegment};
-use crate::types::typed_dict::extract_unpacked_typed_dict_keys_from_kwargs_annotation;
+use crate::types::typed_dict::unpacked_typed_dict_from_kwargs_annotation;
 use crate::types::typevar::{
-    MAX_TYPEVAR_FRESHNESS_DELTA, TypeVarInstance, TypeVarKind, TypeVarSet,
-    max_typevar_freshness_matching_generic_context,
+    MAX_TYPEVAR_FRESHNESS_DELTA, TypeVarFreshening, TypeVarInstance, TypeVarKind, TypeVarSet,
+    freshening_delta,
 };
 use crate::types::visitor::{TypeCollector, TypeVisitor, walk_type_with_recursion_guard};
 use crate::types::{
     ApplyTypeMappingVisitor, BindingContext, BoundTypeVarIdentity, BoundTypeVarInstance,
     CallableType, ClassLiteral, ErrorContext, ErrorContextTree, FindLegacyTypeVarsVisitor,
-    KnownClass, MaterializationKind, ParamSpecAttrKind, ParameterDescription, SelfBinding,
-    SelfTypeVarOrigin, TypeContext, TypeMapping, TypeVarBoundOrConstraints, TypeVarNonce,
+    KnownClass, MaterializationKind, ParamSpecAttrKind, ParamSpecValue, ParameterDescription,
+    SelfBinding, SelfTypeVarOrigin, TypeContext, TypeMapping, TypeVarBoundOrConstraints,
     TypedDictType, UnionBuilder, VarianceInferable, VarianceTerm, infer_complete_scope_types,
     todo_type,
 };
@@ -68,8 +70,9 @@ use ruff_python_ast::{self as ast, ParameterBorrow, name::Name};
 use ruff_text_size::Ranged;
 use std::borrow::Cow;
 use ty_module_resolver::{SearchPath, file_to_module};
+use ty_python_core::SemanticIndex;
 use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
-use ty_python_core::scope::ScopeId;
+use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
 
 /// Selects which binding context to use for type variables that only appear in a return-position
 /// `Callable`.
@@ -124,24 +127,6 @@ pub(super) fn function_signature_expression_type<'db>(
     }
 }
 
-fn function_signature_type_expression_flags<'db>(
-    db: &'db dyn Db,
-    definition: Definition<'db>,
-    expression: &ast::Expr,
-) -> TypeExpressionFlags {
-    let file = definition.program_file(db);
-    let index = semantic_index(db, file);
-    let file_scope = index.expression_scope_id(expression);
-    let scope = file_scope.to_scope_id(db, file);
-    if scope == definition.scope(db) {
-        // expression is in the function definition scope, but always deferred
-        infer_deferred_types(db, definition).type_expression_flags(expression)
-    } else {
-        // expression is in the PEP-695 type params sub-scope
-        infer_complete_scope_types(db, scope).type_expression_flags(expression)
-    }
-}
-
 /// The signature of a single callable. If the callable is overloaded, there is a separate
 /// [`Signature`] for each overload.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
@@ -152,58 +137,22 @@ pub struct CallableSignature<'db> {
 }
 
 fn merge_receiver_constraints<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
     first: Option<&ReceiverConstraints<'db>>,
     second: Option<&ReceiverConstraints<'db>>,
 ) -> Option<ReceiverConstraints<'db>> {
-    // An always-satisfied assignability constraint can still leave a receiver relation that
-    // needs checking under strict subtyping, such as `Source[Any]` against `Source[int]`.
-    match (
-        first.filter(|constraints| !constraints.is_trivially_always_satisfied()),
-        second.filter(|constraints| !constraints.is_trivially_always_satisfied()),
-    ) {
+    match (first, second) {
         (None, None) => None,
         (Some(constraints), None) | (None, Some(constraints)) => Some((*constraints).clone()),
-        (Some(first), Some(second)) => {
-            let constraints = ConstraintSetBuilder::new();
-            let assignability = constraints.into_owned(|builder| {
-                builder
-                    .load(db, env, &first.assignability)
-                    .and(db, builder, || builder.load(db, env, &second.assignability))
-            });
-            Some(ReceiverConstraints {
-                assignability,
-                relations: first
-                    .relations
-                    .iter()
-                    .chain(&second.relations)
-                    .copied()
-                    .unique()
-                    .collect(),
-            })
-        }
-    }
-}
-
-/// The per-overload information needed to synthesize one reduced signature for
-/// `functools.partial(...)`.
-#[derive(Clone, Debug)]
-pub(crate) struct PartialSignatureApplication<'db> {
-    signature: Signature<'db>,
-    partial_application: PartialApplication<'db>,
-}
-
-impl<'db> PartialSignatureApplication<'db> {
-    /// Creates a new per-overload partial-application summary.
-    pub(crate) fn new(
-        signature: Signature<'db>,
-        partial_application: PartialApplication<'db>,
-    ) -> Self {
-        Self {
-            signature,
-            partial_application,
-        }
+        (Some(first), Some(second)) => Some(ReceiverConstraints {
+            impossible: first.impossible || second.impossible,
+            relations: first
+                .relations
+                .iter()
+                .chain(&second.relations)
+                .copied()
+                .unique()
+                .collect(),
+        }),
     }
 }
 
@@ -286,28 +235,34 @@ impl<'db> CallableSignature<'db> {
         }))
     }
 
-    /// Returns the reduced overloaded signature exposed by a `functools.partial(...)` object.
-    pub(crate) fn partially_apply(
+    pub(super) fn freshen_for_owner_specialization(
+        &self,
         db: &'db dyn Db,
-        overloads: impl IntoIterator<Item = PartialSignatureApplication<'db>>,
-    ) -> Option<Self> {
-        let mut new_overloads = Vec::new();
+        env: &ProgramEnvironment<'db>,
+        specialization: Specialization<'db>,
+    ) -> Self {
+        Self::from_overloads(
+            self.overloads.iter().map(|signature| {
+                signature.freshen_for_owner_specialization(db, env, specialization)
+            }),
+        )
+    }
+
+    /// Keeps the first source declaration for each distinct reduced partial signature.
+    pub(super) fn from_partial_overloads(
+        db: &'db dyn Db,
+        overloads: impl IntoIterator<Item = Signature<'db>>,
+    ) -> Self {
         let mut seen_overloads = FxHashSet::default();
-
-        for overload in overloads {
-            let signature = overload
-                .signature
-                .partially_apply(db, &overload.partial_application);
-            let dedup_key = signature
-                .clone()
-                .with_definition(None)
-                .with_source_overload_index(None);
-            if seen_overloads.insert(dedup_key) {
-                new_overloads.push(signature);
-            }
-        }
-
-        (!new_overloads.is_empty()).then(|| Self::from_overloads(new_overloads))
+        Self::from_overloads(overloads.into_iter().filter(|signature| {
+            seen_overloads.insert(
+                signature
+                    .clone()
+                    .with_definition(None)
+                    .with_source_overload_index(None)
+                    .with_resolved_narrowing_guards(db),
+            )
+        }))
     }
 
     pub(crate) fn cycle_normalized(
@@ -361,13 +316,13 @@ impl<'db> CallableSignature<'db> {
             env: &ProgramEnvironment<'db>,
             self_signature: &Signature<'db>,
             prefix_parameters: &[Parameter<'db>],
-            paramspec_value: Type<'db>,
+            paramspec_value: ParamSpecValue<'db>,
             type_mapping: &TypeMapping<'_, 'db>,
             tcx: TypeContext<'db>,
             visitor: &ApplyTypeMappingVisitor<'_, 'db>,
         ) -> Option<CallableSignature<'db>> {
             match paramspec_value {
-                Type::TypeVar(typevar) if typevar.is_parameter_pack(db) => {
+                ParamSpecValue::ParamSpec(typevar) => {
                     let prefix_parameters = prefix_parameters
                         .iter()
                         .map(|param| {
@@ -394,10 +349,9 @@ impl<'db> CallableSignature<'db> {
                         parameter.source_parameter_index = source.source_parameter_index;
                     }
 
-                    let env = visitor.env;
                     Some(CallableSignature::single(Signature {
                         generic_context: self_signature.generic_context.and_then(|context| {
-                            type_mapping.update_signature_generic_context(db, env, context)
+                            type_mapping.update_signature_generic_context(db, context, visitor)
                         }),
                         definition: self_signature.definition,
                         extras: SignatureExtras::new(
@@ -427,17 +381,15 @@ impl<'db> CallableSignature<'db> {
                         deferred_assertions: self_signature.deferred_assertions,
                     }))
                 }
-                Type::Callable(callable)
-                    if matches!(callable.kind(db), CallableTypeKind::ParamSpecValue) =>
-                {
-                    let env = visitor.env;
+                ParamSpecValue::Callable(callable) => {
                     Some(CallableSignature::from_overloads(
                         callable.signatures(db).iter().map(|signature| Signature {
                             generic_context: GenericContext::merge_optional(
                                 db,
                                 signature.generic_context,
                                 self_signature.generic_context.and_then(|context| {
-                                    type_mapping.update_signature_generic_context(db, env, context)
+                                    type_mapping
+                                        .update_signature_generic_context(db, context, visitor)
                                 }),
                             ),
                             // Keep the enclosing method's definition for binding `Self` and
@@ -454,8 +406,6 @@ impl<'db> CallableSignature<'db> {
                                         visitor,
                                     );
                                     merge_receiver_constraints(
-                                        db,
-                                        env,
                                         signature.receiver_constraints(),
                                         mapped.as_ref(),
                                     )
@@ -489,7 +439,9 @@ impl<'db> CallableSignature<'db> {
                         }),
                     ))
                 }
-                _ => None,
+                // Preserving intersections requires a `Type` result rather than a
+                // `CallableSignature`. `Type::apply_type_mapping_impl` performs that expansion.
+                ParamSpecValue::Intersection(_) => None,
             }
         }
         let env = visitor.env;
@@ -500,7 +452,8 @@ impl<'db> CallableSignature<'db> {
         {
             Self::from_overloads(self.overloads.iter().flat_map(|signature| {
                 if let Some((prefix, paramspec)) = signature.parameters.as_paramspec_with_prefix()
-                    && let Some(value) = specialization.get(db, paramspec)
+                    && let Some(value) = specialization.get_parameter_list(db, paramspec)
+                    && let Some(value) = value.as_paramspec_value(db)
                     && let Some(result) = try_apply_type_mapping_for_paramspec(
                         db,
                         env,
@@ -669,12 +622,34 @@ impl<'db> CallableSignature<'db> {
             .map(|bound_typevar| (bound_typevar, signature))
     }
 
-    pub(crate) fn when_constraint_set_assignable_to<'c>(
+    /// A `false` result guarantees that an eager comparison of these callables would produce
+    /// an empty error context.
+    ///
+    /// The checker suppresses notes while trying individual source overloads. For a target such
+    /// as `Callable[[int | bytes], str]`, the aggregate check can still explain which member of
+    /// the overloads' combined return type is incompatible with `str`.
+    pub(super) fn may_explain_relation_to(&self, db: &'db dyn Db, target: &Self) -> bool {
+        if self.overloads.len() <= 1 {
+            return true;
+        }
+
+        target.iter().any(|signature| {
+            signature.supports_overload_aggregation(db, TypeVarSet::None)
+                && signature
+                    .single_required_positional_parameter_type()
+                    .is_some_and(Type::is_union)
+        }) && self
+            .iter()
+            .all(|signature| signature.supports_overload_aggregation(db, TypeVarSet::None))
+    }
+
+    pub(super) fn when_constraint_set_assignable_from<'c>(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        other: &Self,
+        source: &[Signature<'db>],
         constraints: &'c ConstraintSetBuilder<'db>,
+        inferable: TypeVarSet<'db>,
     ) -> ConstraintSet<'db, 'c> {
         let relation_visitor = HasRelationToVisitor::default(constraints);
         let disjointness_visitor = IsDisjointVisitor::default(constraints);
@@ -683,12 +658,13 @@ impl<'db> CallableSignature<'db> {
         let checker = TypeRelationChecker::constraint_set_assignability(
             env,
             constraints,
+            inferable,
             &relation_visitor,
             &disjointness_visitor,
             &signature_relation_visitor,
             &materialization_visitor,
         );
-        checker.check_callable_signature_pair_inner(db, &self.overloads, &other.overloads)
+        checker.check_callable_signature_pair_inner(db, source, &self.overloads)
     }
 }
 
@@ -721,7 +697,8 @@ impl<'db> VarianceInferable<'db> for &CallableSignature<'db> {
 /// The signature of one of the overloads of a callable.
 #[derive(Clone, Debug, get_size2::GetSize, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct Signature<'db> {
-    /// The generic context for this overload, if it is generic.
+    /// The type variables bound by this signature, if it is generic. Variables captured from an
+    /// enclosing scope are excluded.
     pub(crate) generic_context: Option<GenericContext<'db>>,
 
     /// The original definition associated with this function, if available.
@@ -1131,34 +1108,38 @@ impl<'db> SignatureExtras<'db> {
     }
 }
 
-/// Receiver eligibility must use the same relation as the signature comparison. Keep the
-/// original types because assignability can discard gradual evidence before subtyping sees it.
+/// Receiver comparisons are evaluated in the inference scope of the call or signature relation.
 #[derive(Clone, Debug, get_size2::GetSize, PartialEq, Eq, Hash, salsa::SalsaValue)]
 struct ReceiverConstraints<'db> {
-    assignability: OwnedConstraintSet<'db>,
+    impossible: bool,
     relations: Box<[(Type<'db>, Type<'db>)]>,
 }
 
 impl<'db> ReceiverConstraints<'db> {
     fn new(
-        assignability: OwnedConstraintSet<'db>,
+        impossible: bool,
         relations: impl IntoIterator<Item = (Type<'db>, Type<'db>)>,
-    ) -> Self {
-        Self {
-            assignability,
+    ) -> Option<Self> {
+        let constraints = Self {
+            impossible,
+            // Drop relations that hold even for subtyping. Keep direct type variables because
+            // even an upper bound of `object` or a lower bound of `Never` can inform inference.
             relations: relations
                 .into_iter()
-                .filter(|&(receiver, annotation)| {
-                    // These relations remain true after specialization. An equal pair does not:
-                    // specializing `T <= T` to `Any <= Any` makes strict subtyping fail.
-                    !(receiver == Type::Never || annotation == Type::object())
-                })
+                .filter(|&(receiver, annotation)| !Self::is_trivial(receiver, annotation, |_| true))
                 .collect(),
-        }
+        };
+        (impossible || !constraints.relations.is_empty()).then_some(constraints)
     }
 
-    fn is_trivially_always_satisfied(&self) -> bool {
-        self.assignability.is_trivially_always_satisfied() && self.relations.is_empty()
+    fn is_trivial(
+        receiver: Type<'db>,
+        annotation: Type<'db>,
+        is_inferable: impl Fn(BoundTypeVarInstance<'db>) -> bool,
+    ) -> bool {
+        (receiver == Type::Never || annotation == Type::object())
+            && !matches!(receiver, Type::TypeVar(var) if is_inferable(var))
+            && !matches!(annotation, Type::TypeVar(var) if is_inferable(var))
     }
 
     fn apply_type_mapping(
@@ -1168,27 +1149,14 @@ impl<'db> ReceiverConstraints<'db> {
         type_mapping: &TypeMapping<'_, 'db>,
         tcx: TypeContext<'db>,
         visitor: &ApplyTypeMappingVisitor<'_, 'db>,
-        inferable: TypeVarSet<'db>,
     ) -> Option<Self> {
-        let assignability =
-            Signature::map_constraints(db, env, &self.assignability, type_mapping, tcx, visitor);
-        let assignability = if assignability.query(|_builder, constraints| {
-            constraints.is_always_satisfied(db, visitor.env, inferable)
-        }) {
-            OwnedConstraintSet::always()
-        } else {
-            assignability
-        };
-        let mapped = Self::new(
-            assignability,
-            self.relations.iter().map(|&(receiver, annotation)| {
-                (
-                    receiver.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
-                    annotation.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
-                )
-            }),
-        );
-        (!mapped.is_trivially_always_satisfied()).then_some(mapped)
+        let relations = self.relations.iter().map(|&(receiver, annotation)| {
+            (
+                receiver.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
+                annotation.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
+            )
+        });
+        Self::new(self.impossible, relations)
     }
 
     fn requires_lazy_evaluation(
@@ -1196,24 +1164,49 @@ impl<'db> ReceiverConstraints<'db> {
         db: &'db dyn Db,
         checker: &TypeRelationChecker<'_, '_, 'db>,
     ) -> bool {
-        !self.assignability.is_trivially_always_satisfied()
-            || (checker.relation != TypeRelation::Assignability
-                && self.relations.iter().any(|&(receiver, annotation)| {
-                    [receiver, annotation].into_iter().any(|ty| {
-                        // Aliases can hide type variables; leave their evaluation to the checker.
-                        any_over_type(db, checker.env, ty, false, |ty| {
-                            matches!(ty, Type::TypeVar(_) | Type::TypeAlias(_))
-                        })
-                    })
-                }))
+        self.types().any(|ty| {
+            // Aliases can hide type variables; leave their evaluation to the checker.
+            any_over_type(db, checker.env, ty, false, |ty| {
+                matches!(ty, Type::TypeVar(_) | Type::TypeAlias(_))
+            })
+        })
     }
 
     fn types(&self) -> impl Iterator<Item = Type<'db>> + '_ {
-        self.assignability.types().chain(
-            self.relations
-                .iter()
-                .flat_map(|&(receiver, annotation)| [receiver, annotation]),
-        )
+        self.relations
+            .iter()
+            .flat_map(|&(receiver, annotation)| [receiver, annotation])
+    }
+
+    fn when_assignable<'c>(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        builder: &'c ConstraintSetBuilder<'db>,
+        compare: impl Fn(Type<'db>, Type<'db>) -> ConstraintSet<'db, 'c>,
+    ) -> ConstraintSet<'db, 'c> {
+        if self.impossible {
+            return ConstraintSet::from_bool(builder, false);
+        }
+        self.relations
+            .iter()
+            .when_all(db, builder, |&(receiver, annotation)| {
+                // TODO: Also intersect nested receiver type variables, such as the `T` in
+                // `self: list[T]`, with their valid specializations when constructing or solving
+                // the receiver constraint set.
+                let receiver_typevar = match annotation {
+                    Type::TypeVar(typevar) => Some(typevar),
+                    Type::TypeAlias(_) => annotation.resolve_type_alias(db).as_typevar(),
+                    _ => None,
+                };
+                if receiver_typevar.is_some_and(|typevar| {
+                    Signature::receiver_violates_typevar_domain(db, env, receiver, typevar)
+                }) {
+                    ConstraintSet::from_bool(builder, false)
+                } else {
+                    compare(receiver, annotation)
+                }
+            })
     }
 }
 
@@ -1242,7 +1235,9 @@ pub(crate) struct SignatureRelationKey<'db> {
     source_definition: Definition<'db>,
     target_definition: Definition<'db>,
     relation: TypeRelation,
-    typevar_evaluation: TypeVarEvaluation,
+    // Recursive comparisons may introduce fresh copies of the same signature's type variables.
+    // The active recursion guard must recognize the declaration pair across those scopes.
+    collects_constraints: bool,
 }
 
 impl<'db> SignatureRelationKey<'db> {
@@ -1256,7 +1251,7 @@ impl<'db> SignatureRelationKey<'db> {
             source_definition: source.definition?,
             target_definition: target.definition?,
             relation,
-            typevar_evaluation,
+            collects_constraints: typevar_evaluation.is_lazy(),
         })
     }
 }
@@ -1391,6 +1386,29 @@ impl<'db> Signature<'db> {
         }
     }
 
+    /// Registers a generated method's `Self` and connects class-scoped field annotations to it.
+    pub(super) fn with_inferable_self(
+        mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        self_typevar: BoundTypeVarInstance<'db>,
+    ) -> Self {
+        self.generic_context = Some(GenericContext::from_typevar_instances(
+            db,
+            env,
+            self.generic_context
+                .iter()
+                .flat_map(|context| context.variables(db))
+                .chain(std::iter::once(self_typevar)),
+        ));
+        self.apply_type_mapping_impl(
+            db,
+            &TypeMapping::BindSelf(SelfBinding::new(db, env, Type::TypeVar(self_typevar), None)),
+            TypeContext::default(),
+            &ApplyTypeMappingVisitor::new(env),
+        )
+    }
+
     pub(super) fn into_paramspec_value(mut self) -> Self {
         self.return_ty = Type::unknown();
         self = self.without_body_guards();
@@ -1422,17 +1440,24 @@ impl<'db> Signature<'db> {
             .is_some_and(|extras| extras.is_paramspec_value)
     }
 
-    /// Return a signature for a dynamic callable
-    pub(crate) fn dynamic(signature_type: Type<'db>) -> Self {
-        Signature {
-            generic_context: None,
-            definition: None,
-            extras: None,
-            parameters: Parameters::gradual_form(),
-            return_ty: signature_type,
-            narrowing_guards: Box::default(),
-            deferred_assertions: None,
-        }
+    /// A captured parameter list refers to typevars owned by the surrounding call inference.
+    /// Eager comparisons still use its generic context to simplify bounds for compatibility.
+    fn local_generic_context(&self, evaluation: TypeVarEvaluation) -> Option<GenericContext<'db>> {
+        self.generic_context
+            .filter(|_| !evaluation.is_lazy() || !self.is_paramspec_value())
+    }
+
+    /// A dynamically callable value accepts arbitrary arguments and supplies no expected
+    /// type for their expressions.
+    pub(crate) fn dynamic(return_ty: Type<'db>) -> Self {
+        let parameters = Parameters::new(
+            [
+                Parameter::variadic(Name::new_static("args")),
+                Parameter::keyword_variadic(Name::new_static("kwargs")),
+            ],
+            ParametersKind::Gradual,
+        );
+        Self::new(parameters, return_ty)
     }
 
     /// Return a typed signature from a function definition.
@@ -1447,12 +1472,37 @@ impl<'db> Signature<'db> {
         return_callable_typevar_scope: ReturnCallableTypeVarScope,
         lowered: Option<&LoweredParameters>,
     ) -> Self {
+        let file = definition.program_file(db);
+        let index = semantic_index(db, file);
+        // All annotations in a signature are inferred together, either in the type-parameter
+        // scope or in the function's deferred definition. An unannotated signature needs neither.
+        let inference = LazyCell::new(|| {
+            if function_node.type_params.is_some() {
+                let scope =
+                    index.node_scope(NodeWithScopeRef::FunctionTypeParameters(function_node));
+                Either::Left(infer_complete_scope_types(db, scope.to_scope_id(db, file)))
+            } else {
+                Either::Right(infer_deferred_types(db, definition))
+            }
+        });
+        let annotation = |expression: &ast::Expr| match *inference {
+            Either::Left(types) => (
+                types.expression_type(expression),
+                types.type_expression_flags(expression),
+            ),
+            Either::Right(types) => (
+                types.expression_type(expression),
+                types.type_expression_flags(expression),
+            ),
+        };
         let parameters = Parameters::from_parameters(
             db,
-            definition,
+            &ProgramEnvironment::from_definition(definition),
+            index,
             function_node.parameters.as_ref(),
             has_implicitly_positional_first_parameter,
             lowered,
+            &annotation,
         );
         let return_ty = if function_node.is_asserts_return {
             // basedpython: `-> asserts x` names a place, not a type. such a function
@@ -1461,8 +1511,8 @@ impl<'db> Signature<'db> {
         } else {
             function_node
                 .returns
-                .as_ref()
-                .map(|returns| function_signature_expression_type(db, definition, returns.as_ref()))
+                .as_deref()
+                .map(|returns| annotation(returns).0)
                 .unwrap_or_else(Type::unknown)
         };
         let narrowing_guards =
@@ -1758,7 +1808,7 @@ impl<'db> Signature<'db> {
         let env = visitor.env;
         Self {
             generic_context: self.generic_context.and_then(|context| {
-                type_mapping.update_signature_generic_context(db, env, context)
+                type_mapping.update_signature_generic_context(db, context, visitor)
             }),
             definition: self.definition,
             extras: SignatureExtras::new(
@@ -1790,26 +1840,64 @@ impl<'db> Signature<'db> {
         env: &ProgramEnvironment<'db>,
         delta: u32,
     ) -> Self {
-        let Some(generic_context) = self.generic_context else {
+        let Some(context) = self.generic_context else {
             return self.clone();
         };
+        self.freshen_context(db, env, context, TypeVarFreshening::Offset(delta))
+    }
 
+    fn freshen_context(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        generic_context: GenericContext<'db>,
+        freshening: TypeVarFreshening<'db>,
+    ) -> Self {
         self.apply_type_mapping_impl(
             db,
             &TypeMapping::FreshenBoundTypeVars {
                 generic_context,
-                delta,
+                freshening,
             },
             TypeContext::default(),
             &ApplyTypeMappingVisitor::new(env),
         )
     }
 
-    fn max_typevar_freshness_matching_generic_context(
+    /// Keep incoming class arguments separate from this method's own type parameters.
+    fn freshen_for_owner_specialization(
         &self,
         db: &'db dyn Db,
-        generic_context: GenericContext<'db>,
-    ) -> Option<TypeVarNonce> {
+        env: &ProgramEnvironment<'db>,
+        specialization: Specialization<'db>,
+    ) -> Self {
+        let Some(generic_context) = self.generic_context else {
+            return self.clone();
+        };
+        let arguments = specialization
+            .generic_context(db)
+            .variables(db)
+            .zip(specialization.types(db))
+            .filter_map(|(parameter, &argument)| {
+                (argument
+                    .as_typevar()
+                    .is_none_or(|var| !var.is_same_typevar_as(db, parameter)))
+                .then_some(argument)
+            });
+        if let Some(delta) = freshening_delta(db, arguments, generic_context) {
+            // Accessing `Box[T]` inside `Box.method[T]` must keep the class argument separate
+            // from the projected method's local T. Rename the method's binders before
+            // substituting the class arguments, while those occurrences are distinguishable.
+            self.freshen_bound_typevars(db, env, delta)
+        } else {
+            // Identity substitutions introduce no new occurrences. A different nonce already
+            // distinguishes two occurrences; freshening just because they share a declaration
+            // would introduce unbounded new identities during recursive member projection.
+            self.clone()
+        }
+    }
+
+    fn types_for_freshening(&self, db: &'db dyn Db) -> impl Iterator<Item = Type<'db>> {
         let typevars = self
             .generic_context
             .into_iter()
@@ -1818,12 +1906,10 @@ impl<'db> Signature<'db> {
         let parameters = self.parameters.iter().flat_map(|parameter| {
             std::iter::once(parameter.annotated_type()).chain(parameter.eager_default_type())
         });
-        let types = typevars
+        typevars
             .chain(self.receiver_constraint_types())
             .chain(parameters)
-            .chain(std::iter::once(self.return_ty));
-
-        max_typevar_freshness_matching_generic_context(db, types, generic_context)
+            .chain(std::iter::once(self.return_ty))
     }
 
     pub(crate) fn find_legacy_typevars_impl(
@@ -1856,6 +1942,70 @@ impl<'db> Signature<'db> {
     /// Return the parameters in this signature.
     pub(crate) fn parameters(&self) -> &Parameters<'db> {
         &self.parameters
+    }
+
+    fn single_required_positional_parameter_type(&self) -> Option<Type<'db>> {
+        match self.parameters.as_slice() {
+            [parameter] if parameter.is_positional() && !parameter.has_default() => {
+                Some(parameter.annotated_type())
+            }
+            _ => None,
+        }
+    }
+
+    /// Aggregation checks only parameter and return types. A receiver check must hold
+    /// unconditionally and contribute no inference bounds. A `ParamSpec` value has no
+    /// meaningful return type.
+    fn supports_overload_aggregation(&self, db: &'db dyn Db, inferable: TypeVarSet<'db>) -> bool {
+        !self.is_paramspec_value()
+            && self.receiver_constraints().is_none_or(|constraints| {
+                !constraints.impossible
+                    && constraints.relations.iter().all(|&(receiver, annotation)| {
+                        ReceiverConstraints::is_trivial(receiver, annotation, |var| {
+                            var.is_inferable(db, inferable)
+                                || var.is_inferable(db, self.inferable_typevars(db))
+                        })
+                    })
+            })
+    }
+
+    /// Restrict the base signature to positional calls for parameters whose keyword name
+    /// is lost in every overriding overload. This comparison-only signature may contain
+    /// a positional-only parameter after a positional-or-keyword parameter so that we
+    /// can still check keyword calls for the names that the override retains.
+    pub(super) fn with_relaxed_override_keywords(
+        &self,
+        overriding: &CallableSignature<'db>,
+    ) -> Self {
+        let mut adapted = self.clone();
+        for (index, parameter) in self.parameters.positional().enumerate() {
+            let ParameterKind::PositionalOrKeyword { name, default_type } = parameter.kind() else {
+                continue;
+            };
+            if overriding.iter().all(|signature| {
+                let parameters = signature.parameters();
+                parameters.get_positional(index).is_some_and(|positional| {
+                    // Keep the keyword requirement if it can bind to a named parameter or
+                    // to **kwargs without also needing a positional argument in its slot.
+                    // In that case normal assignability must still check the keyword's type.
+                    parameters.keyword_by_name(name).is_none()
+                        && !(parameters.keyword_variadic().is_some() && positional.has_default())
+                        && positional.keyword_name().is_none_or(|keyword| {
+                            self.parameters.keyword_by_name(keyword).is_none()
+                                && self.parameters.keyword_variadic().is_none()
+                        })
+                })
+            }) {
+                Arc::make_mut(&mut adapted.parameters.data).value[index].kind =
+                    ParameterKind::PositionalOnly {
+                        name: Some(name.clone()),
+                        default_type: *default_type,
+                    };
+                // Recursive comparisons of the declarations must use their original signatures.
+                adapted.definition = None;
+            }
+        }
+        adapted
     }
 
     pub(super) fn with_nominal_protocol_receiver(
@@ -2406,7 +2556,7 @@ impl<'db> Signature<'db> {
 
     /// basedpython: this signature with every guard it carries in [`Self::narrowing_guards`],
     /// for comparing signatures by what they say rather than by whose they are.
-    pub(crate) fn with_resolved_narrowing_guards(mut self, db: &'db dyn Db) -> Self {
+    fn with_resolved_narrowing_guards(mut self, db: &'db dyn Db) -> Self {
         if self.deferred_assertions.is_some() {
             self.narrowing_guards = self
                 .all_narrowing_guards(db)
@@ -2460,6 +2610,8 @@ impl<'db> Signature<'db> {
                 || (parameter.is_variadic() && !parameter.has_starred_annotation()))
                 && !parameter.inferred_annotation
         });
+        // If no parameter can receive the implicit positional argument, keep the signature
+        // for bound-method diagnostics but make it incompatible with callable contracts.
         let impossible_receiver = binding_parameters.is_standard()
             && !removed_receiver
             && !first_parameter.is_some_and(Parameter::is_variadic);
@@ -2473,11 +2625,26 @@ impl<'db> Signature<'db> {
         };
         let mut return_ty = self.return_ty;
         let binding_context = self.definition.map(BindingContext::Definition);
-        let receiver_constraint = if impossible_receiver {
-            // Keep the signature for bound-method diagnostics, but make it incompatible with
-            // callable contracts: no parameter can receive the implicit positional argument.
-            Some(ReceiverConstraints::new(OwnedConstraintSet::default(), []))
-        } else {
+        let self_mapping = |self_type| {
+            // In `P[Self].method`, the owner argument and the method's own `Self` can have
+            // the same declaration. Only the occurrence bound by this signature is the receiver.
+            if let Some(context) = self.generic_context
+                && let Some(typevar) = context.variables(db).find(|typevar| {
+                    Some(typevar.binding_context(db)) == binding_context
+                        && typevar.typevar(db).is_self(db)
+                })
+            {
+                TypeMapping::ApplySpecialization(ApplySpecialization::Single(
+                    typevar,
+                    self_type,
+                    AliasPolicy::Expand,
+                ))
+            } else {
+                TypeMapping::BindSelf(SelfBinding::new(db, env, self_type, binding_context))
+            }
+        };
+        let receiver_constraint = ReceiverConstraints::new(
+            impossible_receiver,
             explicit_receiver.map(|parameter| {
                 let receiver = receiver_type.unwrap_or_else(|| {
                     Type::TypeVar(BoundTypeVarInstance::synthetic_self(
@@ -2488,12 +2655,7 @@ impl<'db> Signature<'db> {
                     ))
                 });
                 let annotation = if let Some(typing_self_type) = typing_self_type {
-                    let mapping = TypeMapping::BindSelf(SelfBinding::new(
-                        db,
-                        env,
-                        typing_self_type,
-                        binding_context,
-                    ));
+                    let mapping = self_mapping(typing_self_type);
                     parameter.annotated_type().apply_type_mapping(
                         db,
                         env,
@@ -2503,37 +2665,15 @@ impl<'db> Signature<'db> {
                 } else {
                     parameter.annotated_type()
                 };
-                // TODO: Also intersect nested receiver type variables, such as the `T` in
-                // `self: list[T]`, with their valid specializations when constructing or solving the
-                // receiver constraint set.
-                let receiver_typevar = match annotation {
-                    Type::TypeVar(typevar) => Some(typevar),
-                    Type::TypeAlias(_) => annotation.resolve_type_alias(db).as_typevar(),
-                    _ => None,
-                };
-                let assignability = if receiver_typevar.is_some_and(|typevar| {
-                    Self::receiver_violates_typevar_domain(db, env, receiver, typevar)
-                }) {
-                    OwnedConstraintSet::default()
-                } else {
-                    receiver
-                        .when_constraint_set_assignable_to_owned(db, env, annotation)
-                        .into_owned()
-                };
-                ReceiverConstraints::new(assignability, [(receiver, annotation)])
-            })
-        };
-        let receiver_constraints = merge_receiver_constraints(
-            db,
-            env,
-            self.receiver_constraints(),
-            receiver_constraint.as_ref(),
+                (receiver, annotation)
+            }),
         );
+        let receiver_constraints =
+            merge_receiver_constraints(self.receiver_constraints(), receiver_constraint.as_ref());
         if let Some(self_type) = typing_self_type
             && self.needs_self_mapping(db, env, parameters.as_slice())
         {
-            let self_mapping =
-                TypeMapping::BindSelf(SelfBinding::new(db, env, self_type, binding_context));
+            let self_mapping = self_mapping(self_type);
             parameters = parameters.apply_type_mapping_impl(
                 db,
                 env,
@@ -2629,21 +2769,22 @@ impl<'db> Signature<'db> {
             return Some(CallableSignature::single(self.clone()));
         };
 
-        let constraints = ConstraintSetBuilder::new();
-        let when = constraints.load(db, env, &receiver_constraints.assignability);
         let inferable = self.inferable_typevars(db);
+        let constraints = ConstraintSetBuilder::new();
+        let when =
+            receiver_constraints.when_assignable(db, env, &constraints, |receiver, annotation| {
+                // A stand-alone receiver check has no active signature comparison to reuse.
+                let when = receiver
+                    .when_constraint_set_assignable_to_owned(db, env, annotation, inferable);
+                constraints.load_with_provenance(db, env, &when, ConstraintProvenance::INFERRED)
+            });
 
-        match when.solutions(db, env, inferable) {
-            Ok(Solutions::Unsatisfiable(_)) => return None,
-            Ok(Solutions::Unconstrained) | Err(_) => {
-                return Some(CallableSignature::single(self.clone()));
-            }
+        match when.solution_count_up_to(db, env, inferable, 2) {
+            Some(0) => return None,
+            Some(1) => {}
             // Each receiver path can leave a different type variable unconstrained. Preserve the
             // original relation instead of combining those independent solutions.
-            Ok(Solutions::Constrained(solutions)) if solutions.as_slice().len() > 1 => {
-                return Some(CallableSignature::single(self.clone()));
-            }
-            Ok(Solutions::Constrained(_)) => {}
+            _ => return Some(CallableSignature::single(self.clone())),
         }
 
         let Some(generic_context) = self.generic_context else {
@@ -2677,7 +2818,7 @@ impl<'db> Signature<'db> {
                         .evaluate(db)
                         .is_covariant())
                 && bounds
-                    .inference_lower(db, env)
+                    .inference_lower()
                     .is_some_and(|lower| !lower.is_never())
                 && let Some(solution) =
                     CandidateSolutions::default_solve(db, env, &constraints, bounds).as_type()
@@ -2862,6 +3003,7 @@ impl<'db> Signature<'db> {
             let substitute = TypeMapping::ApplySpecialization(ApplySpecialization::Single(
                 variable,
                 Type::TypeVar(rewritten),
+                AliasPolicy::Expand,
             ));
             signature = signature.apply_type_mapping_impl(
                 db,
@@ -2879,6 +3021,52 @@ impl<'db> Signature<'db> {
             .is_some_and(|parameter| parameter.is_positional() && parameter.inferred_annotation)
     }
 
+    /// Returns the receiver's `Self` type variable if it is unused in the rest of the signature.
+    fn unused_self_typevar(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<BoundTypeVarInstance<'db>> {
+        let (receiver, parameters) = self.parameters.as_slice().split_first()?;
+        let typevar = match receiver.annotated_type() {
+            Type::TypeVar(typevar) => typevar,
+            Type::SubclassOf(subclass) => subclass.into_type_var()?,
+            _ => return None,
+        };
+        (receiver.is_positional()
+            && typevar.typevar(db).is_self(db)
+            && !self.needs_self_mapping(db, env, parameters))
+        .then_some(typevar)
+    }
+
+    /// Replaces an unused implicit `Self` receiver with its upper bound.
+    pub(super) fn with_unused_self_upper_bound(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<Self> {
+        let context = self.generic_context?;
+        if context.len(db) != 1 || !self.has_implicit_positional_receiver_annotation() {
+            return None;
+        }
+        let self_typevar = self.unused_self_typevar(db, env)?;
+        if !context.contains(db, self_typevar.identity(db)) {
+            return None;
+        }
+
+        let bound = self_typevar.typevar(db).upper_bound(db, env)?;
+        let mut signature = self.clone();
+        let receiver = Arc::make_mut(&mut signature.parameters.data)
+            .value
+            .first_mut()?;
+        receiver.annotated_type = match receiver.annotated_type() {
+            Type::SubclassOf(_) => bound.to_meta_type(db, env),
+            _ => bound,
+        };
+        signature.generic_context = None;
+        Some(signature)
+    }
+
     /// Binds the `Self` receiver if it is unused in the rest of the signature.
     ///
     /// This is purely a performance optimization. Eagerly binding the type of `Self` prevents
@@ -2890,23 +3078,7 @@ impl<'db> Signature<'db> {
         self_type: Type<'db>,
     ) -> Option<Self> {
         let context = self.generic_context?;
-        let (receiver, parameters) = self.parameters.as_slice().split_first()?;
-
-        // Ensure `Self` is not used elsewhere in the signature, in which case eagerly binding it
-        // would be unsound.
-        if !receiver.is_positional() || self.needs_self_mapping(db, env, parameters) {
-            return None;
-        }
-
-        // Extract the `Self` type variable.
-        let self_typevar = match receiver.annotated_type() {
-            Type::TypeVar(typevar) => typevar,
-            Type::SubclassOf(subclass) => subclass.into_type_var()?,
-            _ => return None,
-        };
-        if !self_typevar.typevar(db).is_self(db) {
-            return None;
-        }
+        let self_typevar = self.unused_self_typevar(db, env)?;
 
         // Also ensure that the receiver satisfies the upper bound of `Self`.
         let bound = self_typevar.typevar(db).upper_bound(db, env)?;
@@ -2943,8 +3115,11 @@ impl<'db> Signature<'db> {
             }
         }
 
-        let mapping =
-            TypeMapping::ApplySpecialization(ApplySpecialization::Single(self_typevar, self_type));
+        let mapping = TypeMapping::ApplySpecialization(ApplySpecialization::Single(
+            self_typevar,
+            self_type,
+            AliasPolicy::Expand,
+        ));
         Some(self.apply_type_mapping_impl(
             db,
             &mapping,
@@ -2971,7 +3146,6 @@ impl<'db> Signature<'db> {
             TypeMapping::BindSelf(SelfBinding::new(db, env, self_type, binding_context));
         let receiver_visitor = ApplyTypeMappingVisitor::new(env);
         let self_visitor = ApplyTypeMappingVisitor::new(env);
-        let inferable = self.inferable_typevars(db);
         let receiver_constraints = self
             .map_receiver_constraints(
                 db,
@@ -2987,7 +3161,6 @@ impl<'db> Signature<'db> {
                     &self_mapping,
                     TypeContext::default(),
                     &self_visitor,
-                    inferable,
                 )
             });
         if !self.needs_self_mapping(db, env, self.parameters.as_slice()) {
@@ -3038,11 +3211,35 @@ impl<'db> Signature<'db> {
         let Some(constraints) = self.receiver_constraints() else {
             return checker.always();
         };
-        let assignability = checker.constraints.load_with_provenance(
+        // A receiver can refer to the protocol whose method we are comparing. Keep these checks
+        // in the same relation so the receiver does not restart comparisons of those signatures.
+        let mut assignability_checker = checker.clone();
+        assignability_checker.relation = TypeRelation::Assignability;
+        assignability_checker.typevar_evaluation = TypeVarEvaluation::Lazy;
+        let assignability = constraints.when_assignable(
             db,
             checker.env,
-            &constraints.assignability,
-            checker.provenance,
+            checker.constraints,
+            |receiver, annotation| {
+                // Computing receiver eligibility is silent. Isolate it while collecting
+                // diagnostics so its recursive comparisons cannot change the explanation.
+                if checker.is_context_collection_enabled() {
+                    let when = receiver.when_constraint_set_assignable_to_owned(
+                        db,
+                        checker.env,
+                        annotation,
+                        checker.inferable,
+                    );
+                    checker.constraints.load_with_provenance(
+                        db,
+                        checker.env,
+                        &when,
+                        checker.provenance,
+                    )
+                } else {
+                    assignability_checker.check_type_pair(db, receiver, annotation)
+                }
+            },
         );
         if checker.relation == TypeRelation::Assignability {
             return assignability;
@@ -3064,36 +3261,8 @@ impl<'db> Signature<'db> {
         tcx: TypeContext<'db>,
         visitor: &ApplyTypeMappingVisitor<'_, 'db>,
     ) -> Option<ReceiverConstraints<'db>> {
-        self.receiver_constraints()?.apply_type_mapping(
-            db,
-            env,
-            type_mapping,
-            tcx,
-            visitor,
-            self.inferable_typevars(db),
-        )
-    }
-
-    fn map_constraints(
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        constraints: &OwnedConstraintSet<'db>,
-        type_mapping: &TypeMapping<'_, 'db>,
-        tcx: TypeContext<'db>,
-        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
-    ) -> OwnedConstraintSet<'db> {
-        if !constraints
-            .types()
-            .any(|ty| ty.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor) != ty)
-        {
-            return constraints.clone();
-        }
-
-        let builder = ConstraintSetBuilder::new();
-        builder.into_owned(|builder| {
-            let constraints = builder.load(db, visitor.env, constraints);
-            constraints.apply_type_mapping_impl(db, type_mapping, tcx, visitor)
-        })
+        self.receiver_constraints()?
+            .apply_type_mapping(db, env, type_mapping, tcx, visitor)
     }
 
     pub(super) fn receiver_constraint_types(&self) -> impl Iterator<Item = Type<'db>> + '_ {
@@ -3144,7 +3313,7 @@ impl<'db> Signature<'db> {
     }
 
     /// Reduces a specialized signature using bindings matched against that same signature.
-    fn partially_apply(
+    pub(crate) fn partially_apply(
         &self,
         db: &'db dyn Db,
         partial_application: &PartialApplication<'db>,
@@ -3207,6 +3376,37 @@ impl<'db> Signature<'db> {
         let reordered = remaining.with_transformed_parameters(reordered);
 
         self.clone().with_parameters(reordered)
+    }
+
+    /// Requires the caller to supply an override for a keyword bound by a partial.
+    pub(super) fn requiring_keyword(self, name: &str, expected: Type<'db>) -> Option<Self> {
+        let mut parameters = self.parameters.as_slice().to_vec();
+        let default = parameters
+            .iter_mut()
+            .find_map(|parameter| match &mut parameter.kind {
+                ParameterKind::PositionalOrKeyword {
+                    name: keyword,
+                    default_type,
+                }
+                | ParameterKind::KeywordOnly {
+                    name: keyword,
+                    default_type,
+                } if keyword == name => Some(default_type),
+                _ => None,
+            });
+        if let Some(default) = default {
+            *default = None;
+        } else if let Some((index, kwargs)) = self.parameters.keyword_variadic() {
+            let keyword = Parameter::keyword_only(Name::new(name))
+                .with_annotated_type(expected)
+                .with_definition(kwargs.definition())
+                .with_source_parameter_index(kwargs.source_parameter_index());
+            parameters.insert(index, keyword);
+        } else {
+            return None;
+        }
+        let parameters = self.parameters.with_transformed_parameters(parameters);
+        Some(self.with_parameters(parameters))
     }
 
     /// Returns the specialization used for the callable signature exposed by a partial object.
@@ -3358,6 +3558,7 @@ impl<'db> Signature<'db> {
         let checker = TypeRelationChecker::constraint_set_assignability_with_context(
             env,
             &constraints,
+            TypeVarSet::None,
             &relation_visitor,
             &disjointness_visitor,
             &signature_relation_visitor,
@@ -3409,84 +3610,6 @@ impl<'db> Signature<'db> {
         } else {
             ReturnTypeConsistency::Inconsistent(checker.into_error_context())
         }
-    }
-
-    pub(crate) fn when_constraint_set_assignable_to_signatures<'c>(
-        &self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        other: &CallableSignature<'db>,
-        constraints: &'c ConstraintSetBuilder<'db>,
-    ) -> ConstraintSet<'db, 'c> {
-        // If this signature is a paramspec, bind it to the entire overloaded other callable.
-        if let Some(self_bound_typevar) = self.parameters.as_paramspec()
-            && other.is_single_paramspec().is_none()
-        {
-            let upper = Type::Callable(CallableType::paramspec_value_from_signatures(
-                db,
-                CallableSignature::from_overloads(other.overloads.iter().map(|signature| {
-                    Signature::new_generic(
-                        signature.generic_context,
-                        signature.parameters().clone(),
-                        Type::unknown(),
-                    )
-                })),
-            ));
-            let param_spec_matches = ConstraintSet::constrain_typevar_upper_bound(
-                db,
-                env,
-                constraints,
-                ConstraintProvenance::Evidence,
-                self_bound_typevar,
-                upper,
-            );
-            let return_types_match =
-                other
-                    .overloads
-                    .iter()
-                    .when_any(db, constraints, |other_signature| {
-                        if self.is_paramspec_value() || other_signature.is_paramspec_value() {
-                            ConstraintSet::from_bool(constraints, true)
-                        } else {
-                            self.return_ty.when_constraint_set_assignable_to(
-                                db,
-                                env,
-                                other_signature.return_ty,
-                                constraints,
-                            )
-                        }
-                    });
-            return param_spec_matches.and(db, constraints, || return_types_match);
-        }
-
-        other
-            .overloads
-            .iter()
-            .when_all(db, constraints, |other_signature| {
-                self.when_constraint_set_assignable_to(db, env, other_signature, constraints)
-            })
-    }
-
-    fn when_constraint_set_assignable_to<'c>(
-        &self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        other: &Self,
-        constraints: &'c ConstraintSetBuilder<'db>,
-    ) -> ConstraintSet<'db, 'c> {
-        let relation_visitor = HasRelationToVisitor::default(constraints);
-        let disjointness_visitor = IsDisjointVisitor::default(constraints);
-        let signature_relation_visitor = SignatureRelationVisitor::default();
-        let materialization_visitor = ApplyTypeMappingVisitor::new(env);
-        let checker = TypeRelationChecker::constraint_set_assignability(
-            env,
-            constraints,
-            &relation_visitor,
-            &disjointness_visitor,
-            &signature_relation_visitor,
-            &materialization_visitor,
-        );
-        checker.check_signature_pair(db, self, other)
     }
 
     /// Create a new signature with the given definition.
@@ -3727,36 +3850,15 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         source_signatures: &[Signature<'db>],
         target_signature: &Signature<'db>,
     ) -> Option<ConstraintSet<'db, 'c>> {
-        // Aggregation summarizes visible parameters and return types, but receiver bindings are
-        // additional per-signature obligations and `ParamSpec` values have no meaningful return
-        // type. Leave those signatures to the ordinary relation.
-        if target_signature.receiver_constraints().is_some()
-            || target_signature.is_paramspec_value()
-            || source_signatures.iter().any(|signature| {
-                signature.receiver_constraints().is_some() || signature.is_paramspec_value()
-            })
+        if !target_signature.supports_overload_aggregation(db, self.inferable)
+            || !source_signatures
+                .iter()
+                .all(|signature| signature.supports_overload_aggregation(db, self.inferable))
         {
             return None;
         }
 
-        let single_required_positional_parameter_type = |signature: &Signature<'db>| {
-            if signature.parameters().len() != 1 {
-                return None;
-            }
-            let parameter = signature.parameters().get(0)?;
-
-            match parameter.kind() {
-                ParameterKind::PositionalOnly {
-                    default_type: None, ..
-                }
-                | ParameterKind::PositionalOrKeyword {
-                    default_type: None, ..
-                } => Some(parameter.annotated_type()),
-                _ => None,
-            }
-        };
-
-        let other_parameter_type = single_required_positional_parameter_type(target_signature)?;
+        let other_parameter_type = target_signature.single_required_positional_parameter_type()?;
         // Keep this aggregate path narrowly scoped to unary target callables whose parameter
         // domain is an explicit union.
         //
@@ -3784,7 +3886,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         let mut has_overlapping_domain = false;
 
         for self_signature in source_signatures {
-            let self_parameter_type = single_required_positional_parameter_type(self_signature)?;
+            let self_parameter_type = self_signature.single_required_positional_parameter_type()?;
             if !is_unary_overload_aggregate_candidate_type(self_parameter_type)
                 || !is_unary_overload_aggregate_candidate_type(self_signature.return_ty)
             {
@@ -3829,6 +3931,87 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         self.check_callable_signature_pair_inner(db, &source.overloads, &target.overloads)
     }
 
+    /// If both `P` and `Q` capture the same callback, each can specialize its binders
+    /// independently. Keying a binder by the receiving `ParamSpec` also preserves its
+    /// identity when the solver re-derives the capture after a return type substitution.
+    fn paramspec_capture(
+        &self,
+        db: &'db dyn Db,
+        signatures: &[Signature<'db>],
+        other: &[Signature<'db>],
+    ) -> Option<TypeVarFreshening<'db>> {
+        let [other] = other else { return None };
+        let (prefix, paramspec) = other.parameters.as_paramspec_with_prefix()?;
+        if !paramspec.is_inferable(db, self.inferable) {
+            return None;
+        }
+        if let [signature] = signatures
+            && let Some((own_prefix, _)) = signature.parameters.as_paramspec_with_prefix()
+            && own_prefix.len() <= prefix.len()
+        {
+            return None;
+        }
+        Some(TypeVarFreshening::Capture(paramspec.identity(db)))
+    }
+
+    /// A captured signature retains its binders for the forwarded call. Give them
+    /// fresh identities so a same-source variable in the caller remains fixed.
+    fn freshen_for_paramspec_match(
+        &self,
+        db: &'db dyn Db,
+        overloads: &[Signature<'db>],
+        other: &[Signature<'db>],
+        inferable: &mut TypeVarSet<'db>,
+    ) -> Option<SmallVec<[Signature<'db>; 1]>> {
+        let local_context =
+            |signature: &Signature<'db>| signature.local_generic_context(self.typevar_evaluation);
+        if !overloads.iter().any(|sig| local_context(sig).is_some()) {
+            return None;
+        }
+        let capture = self.paramspec_capture(db, overloads, other);
+        let mut contexts = SmallVec::<[GenericContext<'db>; 1]>::new();
+        let freshen = |signature: &Signature<'db>| {
+            let Some(mut context) = local_context(signature) else {
+                return signature.clone();
+            };
+            if self.typevar_evaluation == TypeVarEvaluation::LazyForSolver {
+                // Substituting P in Callable[P, R] merges P's binders with the signature's
+                // own binders. The fresh binders already in scope belong to the surrounding
+                // inference and keep their identities through subsequent comparisons.
+                let locals = context.variables(db).filter(|binder| {
+                    !binder.is_fresh(db) || !binder.is_inferable(db, self.inferable)
+                });
+                let Some(locals) = GenericContext::try_from_typevar_instances(db, self.env, locals)
+                else {
+                    return signature.clone();
+                };
+                context = locals;
+            }
+            let freshening = capture.or_else(|| {
+                // Check for collisions with earlier overloads before interning the combined scope.
+                let preceding = contexts.iter().flat_map(|context| context.variables(db));
+                let types = signature
+                    .types_for_freshening(db)
+                    .chain(
+                        other
+                            .iter()
+                            .flat_map(|signature| signature.types_for_freshening(db)),
+                    )
+                    .chain(inferable.iter(db).chain(preceding).map(Type::TypeVar));
+                freshening_delta(db, types, context).map(TypeVarFreshening::Offset)
+            });
+            let signature = freshening.map_or_else(
+                || signature.clone(),
+                |freshening| signature.freshen_context(db, self.env, context, freshening),
+            );
+            contexts.extend(signature.generic_context);
+            signature
+        };
+        let signatures = overloads.iter().map(freshen).collect();
+        *inferable = inferable.merge(db, TypeVarSet::from_contexts(db, &contexts));
+        Some(signatures)
+    }
+
     /// Implementation of subtyping and assignability between two, possible overloaded, callable
     /// types.
     fn check_callable_signature_pair_inner(
@@ -3837,44 +4020,104 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         source_overloads: &[Signature<'db>],
         target_overloads: &[Signature<'db>],
     ) -> ConstraintSet<'db, 'c> {
-        if self.typevar_evaluation == TypeVarEvaluation::Lazy {
+        let has_bare_paramspec = || {
+            [source_overloads, target_overloads]
+                .into_iter()
+                .any(|signatures| {
+                    CallableSignature::signatures_is_single_paramspec(signatures).is_some()
+                })
+        };
+        // For a single pair, ordinary signature comparison specializes a callback's own
+        // ParamSpec. A ParamSpec in the caller's scope can capture the opposite signature.
+        // Across overloads, a bare ParamSpec matches the entire set of parameter lists.
+        let match_paramspecs = self.typevar_evaluation.is_lazy()
+            && match (source_overloads, target_overloads) {
+                ([source], [target]) => [source, target].iter().any(|signature| {
+                    signature
+                        .parameters
+                        .as_paramspec_with_prefix()
+                        .is_some_and(|(_, paramspec)| paramspec.is_inferable(db, self.inferable))
+                }),
+                _ => has_bare_paramspec(),
+            };
+        if match_paramspecs && self.inferable != TypeVarSet::All {
+            let mut inferable = self.inferable;
+            let source = self.freshen_for_paramspec_match(
+                db,
+                source_overloads,
+                target_overloads,
+                &mut inferable,
+            );
+            let target = self.freshen_for_paramspec_match(
+                db,
+                target_overloads,
+                source_overloads,
+                &mut inferable,
+            );
+            let when = self
+                .with_inferable_typevars(inferable)
+                .check_callable_overloads(
+                    db,
+                    source.as_deref().unwrap_or(source_overloads),
+                    target.as_deref().unwrap_or(target_overloads),
+                    match_paramspecs,
+                );
+            if has_bare_paramspec() {
+                // A bare P can capture the whole generic signature, including its binders.
+                return when.reduce_uncaptured_typevars(db, self.env, self.inferable, inferable);
+            }
+            // Matching `[T](x: T, y: T) -> T` against `Callable[Concatenate[int, P], R]`
+            // gives `int <= T <= R`. Project out the local T to preserve `int <= R` for the
+            // enclosing call. The parameter list captured by P still binds T for `y`.
+            // TODO(#30566): If the enclosing call forwards arguments through `P`, defer
+            // projection until those arguments have also constrained `T`.
+            let locals = inferable.difference(db, self.inferable);
+            return when.reduce_inferable(db, self.env, self.constraints, locals, inferable);
+        }
+        self.check_callable_overloads(db, source_overloads, target_overloads, match_paramspecs)
+    }
+
+    fn check_callable_overloads(
+        &self,
+        db: &'db dyn Db,
+        source_overloads: &[Signature<'db>],
+        target_overloads: &[Signature<'db>],
+        match_paramspecs: bool,
+    ) -> ConstraintSet<'db, 'c> {
+        if match_paramspecs {
+            if let ([source], [target]) = (source_overloads, target_overloads) {
+                return self.check_signature_pair_inner(db, source, target);
+            }
+
             // TODO: Oof, maybe ParamSpec needs to live at CallableSignature, not Signature?
             let source_is_single_paramspec =
                 CallableSignature::signatures_is_single_paramspec(source_overloads);
             let target_is_single_paramspec =
                 CallableSignature::signatures_is_single_paramspec(target_overloads);
 
+            let capture_parameters = |signature: &Signature<'db>| {
+                Signature::new_generic(
+                    signature.generic_context,
+                    signature.parameters().clone(),
+                    Type::unknown(),
+                )
+                .with_source_overload_index(signature.source_overload_index())
+            };
+
             // TODO: Adding proper support for overloads with ParamSpec will likely require some
             // changes here.
 
-            // Only handle ParamSpec here when we still need the whole overload set. Once we're
-            // down to a single signature on both sides, let
-            // `TypeRelationChecker::check_signature_pair_inner` handle the ParamSpec binding
-            // instead.
+            // Here a ParamSpec binds the whole overload set.
             match (source_is_single_paramspec, target_is_single_paramspec) {
                 (Some((source_tvar, source_signature)), None) if target_overloads.len() > 1 => {
-                    let env = self.env;
                     let upper = Type::Callable(CallableType::paramspec_value_from_signatures(
                         db,
-                        CallableSignature::from_overloads(target_overloads.iter().map(
-                            |signature| {
-                                Signature::new_generic(
-                                    signature.generic_context,
-                                    signature.parameters().clone(),
-                                    Type::unknown(),
-                                )
-                                .with_source_overload_index(signature.source_overload_index())
-                            },
-                        )),
+                        CallableSignature::from_overloads(
+                            target_overloads.iter().map(capture_parameters),
+                        ),
                     ));
-                    let param_spec_matches = ConstraintSet::constrain_typevar_upper_bound(
-                        db,
-                        env,
-                        self.constraints,
-                        self.provenance,
-                        source_tvar,
-                        upper,
-                    );
+                    let param_spec_matches =
+                        self.check_type_pair(db, Type::TypeVar(source_tvar), upper);
                     let return_types_match = || {
                         // TODO: Similar to how we do this for unions, we should collect error
                         // context for all elements and report it if *all* checks fail.
@@ -3916,24 +4159,11 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                                         })
                                         .is_never_satisfied(db, env, self.inferable)
                                 })
-                                .map(|signature| {
-                                    Signature::new_generic(
-                                        signature.generic_context,
-                                        signature.parameters().clone(),
-                                        Type::unknown(),
-                                    )
-                                    .with_source_overload_index(signature.source_overload_index())
-                                }),
+                                .map(capture_parameters),
                         ),
                     ));
-                    let param_spec_matches = ConstraintSet::constrain_typevar_lower_bound(
-                        db,
-                        env,
-                        self.constraints,
-                        self.provenance,
-                        target_tvar,
-                        lower,
-                    );
+                    let param_spec_matches =
+                        self.check_type_pair(db, lower, Type::TypeVar(target_tvar));
                     let return_types_match = || {
                         // TODO: Similar to how we do this for unions, we should collect error
                         // context for all elements and report it if *all* checks fail.
@@ -3961,20 +4191,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         match (source_overloads, target_overloads) {
             ([source_signature], [target_signature]) => {
                 // Base case: both callable types contain a single signature.
-                if self.typevar_evaluation == TypeVarEvaluation::Lazy
-                    && (source_signature
-                        .parameters
-                        .as_paramspec_with_prefix()
-                        .is_some()
-                        || target_signature
-                            .parameters
-                            .as_paramspec_with_prefix()
-                            .is_some())
-                {
-                    self.check_signature_pair_inner(db, source_signature, target_signature)
-                } else {
-                    self.check_signature_pair(db, source_signature, target_signature)
-                }
+                self.check_signature_pair(db, source_signature, target_signature)
             }
 
             // source is possibly overloaded while target is definitely not overloaded.
@@ -4037,9 +4254,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
     ) -> ConstraintSet<'db, 'c> {
         let may_contain_typevars = |signature: &Signature<'db>| {
             signature.generic_context.is_some()
-                || signature
-                    .receiver_constraints()
-                    .is_some_and(|constraints| constraints.assignability.is_nontrivial())
+                || signature.receiver_constraints().is_some()
                 || std::iter::once(signature.return_ty)
                     .chain(signature.parameters.iter().map(Parameter::annotated_type))
                     .any(|ty| {
@@ -4065,16 +4280,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         }
 
         let env = self.env;
-        // In lazy comparisons, a captured parameter list refers to typevars owned by the
-        // surrounding call inference. Preserve constraints on those variables instead of
-        // freshening and quantifying them as callable-local variables. Eager comparisons still
-        // use the stored generic context to simplify bounds for compatibility inference.
-        let signature_context = |signature: &Signature<'db>| {
-            signature.generic_context.filter(|_| {
-                !signature.is_paramspec_value()
-                    || self.typevar_evaluation != TypeVarEvaluation::Lazy
-            })
-        };
+        let signature_context =
+            |signature: &Signature<'db>| signature.local_generic_context(self.typevar_evaluation);
         // If either signature is generic, freshen that signature's typevars before considering
         // them inferable for this relation. The relation only needs to find one specialization of
         // each generic callable that causes the check to succeed, but those callable-local
@@ -4082,9 +4289,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         let freshened_source;
         let source = if signature_context(source) != signature_context(target)
             && let Some(generic_context) = signature_context(source)
-            && let Some(delta) = target
-                .max_typevar_freshness_matching_generic_context(db, generic_context)
-                .map(|freshness| freshness.increment().value())
+            && let Some(delta) =
+                freshening_delta(db, target.types_for_freshening(db), generic_context)
         {
             if delta > MAX_TYPEVAR_FRESHNESS_DELTA {
                 return self.diverged_signature_pair();
@@ -4097,9 +4303,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
 
         let freshened_target;
         let target = if let Some(generic_context) = signature_context(target)
-            && let Some(delta) = source
-                .max_typevar_freshness_matching_generic_context(db, generic_context)
-                .map(|freshness| freshness.increment().value())
+            && let Some(delta) =
+                freshening_delta(db, source.types_for_freshening(db), generic_context)
         {
             if delta > MAX_TYPEVAR_FRESHNESS_DELTA {
                 return self.diverged_signature_pair();
@@ -4128,13 +4333,53 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 .receiver_constraints()
                 .is_some_and(|constraints| constraints.requires_lazy_evaluation(db, &checker))
         }) {
-            checker.typevar_evaluation = TypeVarEvaluation::Lazy;
+            checker.typevar_evaluation = if self.is_eager_assignability()
+                || self.typevar_evaluation == TypeVarEvaluation::LazyWithEagerBounds
+            {
+                TypeVarEvaluation::LazyWithEagerBounds
+            } else {
+                TypeVarEvaluation::Lazy
+            };
         }
+        let check_parameters_and_return = || {
+            let result = checker.check_signature_pair_inner(db, source, target);
+            if matches!(checker.relation, TypeRelation::Redundancy { .. })
+                && source.parameters.is_gradual()
+                && target.parameters.is_gradual()
+            {
+                // Unrestricted tails tell us which calls each union member accepts. Also compare
+                // the fixed parameters alone: a zero-argument function can implement `(...)`
+                // but cannot implement `(str, /, ...)`.
+                let fixed = |signature: &Signature<'db>| {
+                    signature
+                        .clone()
+                        .with_parameters(signature.parameters.without_variadics())
+                };
+                return result.and(db, checker.constraints, || {
+                    checker.check_signature_pair_inner(db, &fixed(source), &fixed(target))
+                });
+            }
+            if matches!(
+                checker.typevar_evaluation,
+                TypeVarEvaluation::Lazy | TypeVarEvaluation::LazyWithEagerBounds
+            ) && target.parameters.is_gradual()
+                && !source.parameters.is_top()
+                && result.is_never_satisfied(db, env, checker.inferable)
+            {
+                // Preserve return-type inference for an incompatible object-variadic callback.
+                // A compatible prefix contributes its own inference bounds in the comparison above.
+                let parameters = source.parameters.expand_starred_variadic_annotations(db);
+                if parameters.has_unrestricted_variadics(db) {
+                    return checker.check_signature_return_pair(db, source, target);
+                }
+            }
+            result
+        };
         let when = checker.with_signature_recursion_guard(source, target, || {
             // A target that permits no calls imposes no receiver requirements. Still compare
             // return types so that their constraints contribute to inference.
             if target.parameters.is_top() {
-                return checker.check_signature_pair_inner(db, source, target);
+                return check_parameters_and_return();
             }
 
             source
@@ -4145,14 +4390,12 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                     // receiver restriction. Parameter and return types still contribute
                     // inference bounds.
                     if source.parameters.is_bottom() {
-                        return checker.check_signature_pair_inner(db, source, target);
+                        return check_parameters_and_return();
                     }
 
                     target
                         .receiver_constraints_when_satisfied(db, &checker)
-                        .and(db, self.constraints, || {
-                            checker.check_signature_pair_inner(db, source, target)
-                        })
+                        .and(db, self.constraints, check_parameters_and_return)
                         .and(db, self.constraints, || {
                             checker.check_initialising_defaults(db, source, target)
                         })
@@ -4163,7 +4406,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         // we produce, we reduce it back down to the inferable set that the caller asked about.
         // If we introduced new inferable typevars, those will be existentially quantified away
         // before returning.
-        when.reduce_inferable(db, env, self.constraints, signature_inferable)
+        when.reduce_inferable(db, env, self.constraints, signature_inferable, inferable)
     }
 
     fn with_signature_recursion_guard(
@@ -4401,6 +4644,33 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         result
     }
 
+    fn check_paramspec_equivalence(
+        &self,
+        db: &'db dyn Db,
+        source: BoundTypeVarInstance<'db>,
+        target: BoundTypeVarInstance<'db>,
+    ) -> ConstraintSet<'db, 'c> {
+        let (subject, bound) = if source.is_inferable(db, self.inferable) {
+            (source, target)
+        } else if target.is_inferable(db, self.inferable) {
+            (target, source)
+        } else {
+            return ConstraintSet::from_bool(
+                self.constraints,
+                source.is_same_typevar_as(db, target),
+            );
+        };
+        ConstraintSet::constrain_typevar_equivalence_bound(
+            db,
+            self.env,
+            self.constraints,
+            self.provenance,
+            self.inferable,
+            subject,
+            Type::TypeVar(bound),
+        )
+    }
+
     fn check_signature_return_pair(
         &self,
         db: &'db dyn Db,
@@ -4436,7 +4706,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
 
         let target = target.return_ty;
         if self.relation.is_assignability()
-            && self.typevar_evaluation == TypeVarEvaluation::Lazy
+            && self.typevar_evaluation.is_lazy()
             && target.resolve_type_alias(db).is_dynamic()
             && let Type::TypeVar(typevar) = source.return_ty.resolve_type_alias(db)
             && source.parameters().iter().any(|parameter| {
@@ -4669,20 +4939,17 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             target_parameters = target_parameters.with_homogeneous_variadic_suffix_in_prefix(db);
         }
 
-        let target_typevartuple = if self.typevar_evaluation == TypeVarEvaluation::Lazy {
-            target_parameters.variadic().and_then(|(index, parameter)| {
-                if parameter.has_starred_annotation()
-                    && let Type::TypeVar(typevartuple) = parameter.annotated_type()
-                    && typevartuple.is_typevartuple(db)
-                {
-                    Some((index, typevartuple))
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
+        let target_typevartuple = target_parameters.variadic().and_then(|(index, parameter)| {
+            if parameter.has_starred_annotation()
+                && let Type::TypeVar(typevartuple) = parameter.annotated_type()
+                && typevartuple.is_typevartuple(db)
+                && self.collects(db, typevartuple)
+            {
+                Some((index, typevartuple))
+            } else {
+                None
+            }
+        });
 
         // Fast path: if the target accepts positional calls that the source cannot accept, reject
         // without checking return types or individual parameter types. The full parameter
@@ -4842,9 +5109,52 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         // Concrete target keywords can collide with a fixed source prefix even when the source
         // has a gradual or ParamSpec tail. Check them before those specialized paths can return.
         let mut keyword_collision_checks = true;
-        if (source_has_unpacked_suffix || target_has_unpacked_suffix)
-            && target_parameters.is_standard()
+        let source_is_gradual = source_parameters.is_gradual();
+        let target_is_gradual = target_parameters.is_gradual();
+        // A bottom-materialized gradual tail accepts arbitrary positional and keyword arguments.
+        // Its fixed parameters can bind the same calls as in the original signature.
+        let match_variadic_prefix = source_is_gradual
+            || target_is_gradual
+            || source_parameters.has_unrestricted_variadics(db);
+        let specialize_target_tail = target_is_gradual && self.relation.is_assignability();
+        // Keep every fixed parameter for both keyword collisions and ordinary matching. A
+        // gradual target can specialize its tail to the source's remaining parameters. Strict
+        // subtyping must also hold when the tail accepts unrestricted arguments.
+        let gradual_target = (target_is_gradual
+            && !(specialize_target_tail && target_parameters.is_fully_gradual()))
+        .then(|| {
+            if specialize_target_tail {
+                target_parameters.without_variadics()
+            } else {
+                target_parameters.with_unrestricted_variadics()
+            }
+        });
+        if (target_parameters.is_standard()
+            && (source_has_unpacked_suffix || target_has_unpacked_suffix || match_variadic_prefix))
+            || gradual_target.is_some()
         {
+            let target_parameters = gradual_target.as_ref().unwrap_or(&target_parameters);
+            let target_variadic = target_parameters.variadic();
+            let keyword_variadic = target_parameters.keyword_variadic();
+            let positional_count = target_parameters.positional().count();
+            let positional_limit = LazyCell::new(|| {
+                let is_never = |parameter: &Parameter<'db>| {
+                    parameter.annotated_type().resolve_type_alias(db).is_never()
+                };
+                if let Some(index) = target_parameters.positional().position(is_never) {
+                    return Some(index);
+                }
+                // A `*args: Never` segment is empty, but its required suffix still binds.
+                if target_variadic.is_some_and(|(_, variadic)| is_never(variadic)) {
+                    return Some(
+                        target_parameters
+                            .iter()
+                            .filter(|p| p.is_positional())
+                            .count(),
+                    );
+                }
+                None
+            });
             // A target call can fill a source parameter positionally and also pass its name as a
             // keyword. A matching target prefix protects that name only when the same call must
             // already have filled the target parameter, including every prefix before a suffix.
@@ -4853,9 +5163,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                     continue;
                 };
 
-                if target_parameters.variadic().is_none()
-                    && source_index >= target_parameters.positional().count()
-                {
+                if target_variadic.is_none() && source_index >= positional_count {
                     continue;
                 }
 
@@ -4867,16 +5175,18 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                     continue;
                 }
 
-                let Some((_, keyword)) =
-                    target_keyword.or_else(|| target_parameters.keyword_variadic())
-                else {
+                let Some((_, keyword)) = target_keyword.or(keyword_variadic) else {
                     continue;
                 };
 
-                // The keyword must be uninhabited to avoid the collision. Keep this as a
-                // constraint so gradual types can materialize to `Never` and inferable type
-                // variables can be constrained to it.
-                let no_collision = self.check_type_pair(db, keyword.annotated_type(), Type::Never);
+                // Beyond an uninhabited positional parameter, the keyword can only bind by name.
+                // Otherwise the keyword must be uninhabited to avoid binding the source twice.
+                let keyword_type = if positional_limit.is_some_and(|limit| source_index >= limit) {
+                    source_parameter.annotated_type()
+                } else {
+                    Type::Never
+                };
+                let no_collision = self.check_type_pair(db, keyword.annotated_type(), keyword_type);
                 if result
                     .intersect(db, self.constraints, no_collision)
                     .is_never_satisfied(db, env, self.inferable)
@@ -4944,7 +5254,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             return result;
         }
 
-        if self.typevar_evaluation == TypeVarEvaluation::Lazy {
+        if self.typevar_evaluation.is_lazy() {
             let source_paramspec = source_parameters.as_paramspec_with_prefix();
             let target_paramspec = target_parameters.as_paramspec_with_prefix();
 
@@ -4956,13 +5266,10 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 // self: `P`
                 // other: `P`
                 (Some(([], source_bound_typevar)), Some(([], target_bound_typevar))) => {
-                    let param_spec_matches = ConstraintSet::constrain_typevar_equivalence_bound(
+                    let param_spec_matches = self.check_paramspec_equivalence(
                         db,
-                        env,
-                        self.constraints,
-                        self.provenance,
                         source_bound_typevar,
-                        Type::TypeVar(target_bound_typevar),
+                        target_bound_typevar,
                     );
                     result.intersect(db, self.constraints, param_spec_matches);
                     return result;
@@ -4986,14 +5293,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             Type::unknown(),
                         )),
                     ));
-                    let param_spec_prefix_matches = ConstraintSet::constrain_typevar_lower_bound(
-                        db,
-                        env,
-                        self.constraints,
-                        self.provenance,
-                        target_bound_typevar,
-                        lower,
-                    );
+                    let param_spec_prefix_matches =
+                        self.check_type_pair(db, lower, Type::TypeVar(target_bound_typevar));
                     result.intersect(db, self.constraints, param_spec_prefix_matches);
                     return result;
                 }
@@ -5016,14 +5317,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             Type::unknown(),
                         )),
                     ));
-                    let param_spec_matches = ConstraintSet::constrain_typevar_upper_bound(
-                        db,
-                        env,
-                        self.constraints,
-                        self.provenance,
-                        source_bound_typevar,
-                        upper,
-                    );
+                    let param_spec_matches =
+                        self.check_type_pair(db, Type::TypeVar(source_bound_typevar), upper);
                     result.intersect(db, self.constraints, param_spec_matches);
                     return result;
                 }
@@ -5146,14 +5441,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             ),
                         ));
                         let param_spec_prefix_matches =
-                            ConstraintSet::constrain_typevar_lower_bound(
-                                db,
-                                env,
-                                self.constraints,
-                                self.provenance,
-                                target_bound_typevar,
-                                lower,
-                            );
+                            self.check_type_pair(db, lower, Type::TypeVar(target_bound_typevar));
                         result.intersect(db, self.constraints, param_spec_prefix_matches);
                     } else if let Some(target_param) = target_params.next() {
                         let upper = Type::Callable(CallableType::paramspec_value_from_signatures(
@@ -5174,24 +5462,14 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             ),
                         ));
                         let param_spec_prefix_matches =
-                            ConstraintSet::constrain_typevar_upper_bound(
-                                db,
-                                env,
-                                self.constraints,
-                                self.provenance,
-                                source_bound_typevar,
-                                upper,
-                            );
+                            self.check_type_pair(db, Type::TypeVar(source_bound_typevar), upper);
                         result.intersect(db, self.constraints, param_spec_prefix_matches);
                     } else {
                         // When the prefixes match exactly, we just relate the remaining tails.
-                        let param_spec_matches = ConstraintSet::constrain_typevar_equivalence_bound(
+                        let param_spec_matches = self.check_paramspec_equivalence(
                             db,
-                            env,
-                            self.constraints,
-                            self.provenance,
                             source_bound_typevar,
-                            Type::TypeVar(target_bound_typevar),
+                            target_bound_typevar,
                         );
                         result.intersect(db, self.constraints, param_spec_matches);
                     }
@@ -5212,14 +5490,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             .with_source_overload_index(source.source_overload_index()),
                         ),
                     ));
-                    let param_spec_matches = ConstraintSet::constrain_typevar_lower_bound(
-                        db,
-                        env,
-                        self.constraints,
-                        self.provenance,
-                        target_bound_typevar,
-                        lower,
-                    );
+                    let param_spec_matches =
+                        self.check_type_pair(db, lower, Type::TypeVar(target_bound_typevar));
                     result.intersect(db, self.constraints, param_spec_matches);
                     return result;
                 }
@@ -5358,14 +5630,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             .with_source_overload_index(source.source_overload_index()),
                         ),
                     ));
-                    let param_spec_prefix_matches = ConstraintSet::constrain_typevar_lower_bound(
-                        db,
-                        env,
-                        self.constraints,
-                        self.provenance,
-                        target_bound_typevar,
-                        lower,
-                    );
+                    let param_spec_prefix_matches =
+                        self.check_type_pair(db, lower, Type::TypeVar(target_bound_typevar));
                     result.intersect(db, self.constraints, param_spec_prefix_matches);
 
                     return result;
@@ -5385,14 +5651,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             .with_source_overload_index(target.source_overload_index()),
                         ),
                     ));
-                    let param_spec_matches = ConstraintSet::constrain_typevar_upper_bound(
-                        db,
-                        env,
-                        self.constraints,
-                        self.provenance,
-                        source_bound_typevar,
-                        upper,
-                    );
+                    let param_spec_matches =
+                        self.check_type_pair(db, Type::TypeVar(source_bound_typevar), upper);
                     result.intersect(db, self.constraints, param_spec_matches);
                     return result;
                 }
@@ -5501,14 +5761,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             .with_source_overload_index(target.source_overload_index()),
                         ),
                     ));
-                    let param_spec_prefix_matches = ConstraintSet::constrain_typevar_upper_bound(
-                        db,
-                        env,
-                        self.constraints,
-                        self.provenance,
-                        source_bound_typevar,
-                        upper,
-                    );
+                    let param_spec_prefix_matches =
+                        self.check_type_pair(db, Type::TypeVar(source_bound_typevar), upper);
                     result.intersect(db, self.constraints, param_spec_prefix_matches);
 
                     return result;
@@ -5523,23 +5777,14 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             return result;
         }
 
-        // A gradual parameter list is a supertype of the "bottom" parameter list (*args: object,
-        // **kwargs: object).
-        if target_parameters.is_gradual()
-            && (matches!(target_parameters.kind(), ParametersKind::Gradual)
-                || self.typevar_evaluation == TypeVarEvaluation::Lazy)
-            && !source_parameters.is_top()
-            && source_parameters
-                .variadic()
-                .is_some_and(|(_, param)| param.annotated_type().is_object())
-            && source_parameters
-                .keyword_variadic()
-                .is_some_and(|(_, param)| param.annotated_type().is_object())
-        {
-            return result;
-        }
-
-        if source_parameters.is_top() && !target_parameters.is_gradual() {
+        if source_parameters.is_top() {
+            if target_is_gradual {
+                return if self.relation == TypeRelation::Assignability {
+                    result
+                } else {
+                    self.never()
+                };
+            }
             if let Some(context) = self.report_context() {
                 context.push(ErrorContext::TopCallableAssignedToNonTop {
                     return_type: source.return_ty,
@@ -5548,219 +5793,31 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             return self.never();
         }
 
-        // If either of the parameter lists is gradual (`...`), then it is assignable to and from
-        // any other parameter list, but not a subtype or supertype of any other parameter list. An
-        // unpacked target TypeVarTuple instead continues to the ordinary parameter comparison so it
-        // can be constrained from the source parameters.
-        if target_typevartuple.is_none()
-            && (source_parameters.is_gradual() || target_parameters.is_gradual())
-        {
-            match (source_parameters.kind(), target_parameters.kind()) {
-                // Both parameter lists are `Concatenate` with gradual forms. All prefix parameters
-                // are going to be positional-only.
-                (
-                    ParametersKind::Concatenate(ConcatenateTail::Gradual),
-                    ParametersKind::Concatenate(ConcatenateTail::Gradual),
-                ) => {
-                    let source_prefix_params =
-                        &source_parameters.as_slice()[..source_parameters.len().saturating_sub(2)];
-                    let target_prefix_params =
-                        &target_parameters.as_slice()[..target_parameters.len().saturating_sub(2)];
-
-                    for (target_index, (source_param, target_param)) in source_prefix_params
-                        .iter()
-                        .zip(target_prefix_params.iter())
-                        .enumerate()
-                    {
-                        if !check_types(
-                            &mut result,
-                            target_param.annotated_type(),
-                            source_param.annotated_type(),
-                            target_param.name(),
-                            target_index,
-                        ) {
-                            return result;
-                        }
-                    }
-                }
-
-                // Self is a `Concatenate` with gradual form while other is a regular non-gradual
-                // callable
-                (
-                    ParametersKind::Concatenate(ConcatenateTail::Gradual),
-                    ParametersKind::Standard,
-                ) => {
-                    let source_prefix_params =
-                        &source_parameters.as_slice()[..source_parameters.len().saturating_sub(2)];
-
-                    for (target_index, param) in source_prefix_params
-                        .iter()
-                        .zip_longest(target_parameters.iter())
-                        .enumerate()
-                    {
-                        match param {
-                            EitherOrBoth::Left(_) => {
-                                // Concatenate (self) has additional positional-only parameters but
-                                // other does not.
-                                return self.never();
-                            }
-                            EitherOrBoth::Right(_) => {
-                                // Once the left (self) iterator is exhausted, all the remaining
-                                // parameters in other will be consumed by the gradual form of
-                                // `Concatenate`.
-                                break;
-                            }
-                            EitherOrBoth::Both(source_param, target_param) => {
-                                if let (
-                                    ParameterKind::PositionalOnly { .. },
-                                    ParameterKind::PositionalOnly {
-                                        default_type: target_default,
-                                        ..
-                                    },
-                                ) = (source_param.kind(), target_param.kind())
-                                {
-                                    // `self`'s default is always going to be `None` because it comes
-                                    // from the `Concatenate` form which cannot have default value.
-                                    if target_default.is_some() {
-                                        return self.never();
-                                    }
-                                    if !check_types(
-                                        &mut result,
-                                        target_param.annotated_type(),
-                                        source_param.annotated_type(),
-                                        target_param.name(),
-                                        target_index,
-                                    ) {
-                                        return result;
-                                    }
-                                } else {
-                                    return self.never();
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Other is a `Concatenate` with gradual form while self is a regular non-gradual
-                // callable
-                (
-                    ParametersKind::Standard,
-                    ParametersKind::Concatenate(ConcatenateTail::Gradual),
-                ) => {
-                    let target_prefix_params =
-                        &target_parameters.as_slice()[..target_parameters.len().saturating_sub(2)];
-
-                    let mut parameters = ParametersZip {
-                        current_source: None,
-                        current_target: None,
-                        source_iter: source_parameters.iter(),
-                        target_iter: target_prefix_params.iter(),
-                    };
-
-                    let mut target_index = 0usize;
-                    while let Some(parameter) = parameters.next() {
-                        match parameter {
-                            EitherOrBoth::Left(_) => {
-                                // Once the right (other) iterator is exhausted, all the remaining
-                                // parameters in self will be consumed by the gradual form of
-                                // `Concatenate`.
-                                break;
-                            }
-                            EitherOrBoth::Right(_) => {
-                                // Concatenate (other) has additional positional-only parameters but
-                                // self does not.
-                                return self.never();
-                            }
-                            EitherOrBoth::Both(source_param, target_param) => {
-                                match source_param.kind() {
-                                    ParameterKind::PositionalOnly {
-                                        default_type: source_default,
-                                        ..
-                                    }
-                                    | ParameterKind::PositionalOrKeyword {
-                                        default_type: source_default,
-                                        ..
-                                    } => {
-                                        if source_default.is_none() && target_param.has_default() {
-                                            return self.never();
-                                        }
-                                        if !check_types(
-                                            &mut result,
-                                            target_param.annotated_type(),
-                                            source_param.annotated_type(),
-                                            target_param.name(),
-                                            target_index,
-                                        ) {
-                                            return result;
-                                        }
-                                    }
-                                    ParameterKind::Variadic { .. } => {
-                                        if !check_types(
-                                            &mut result,
-                                            target_param.annotated_type(),
-                                            source_param.annotated_type(),
-                                            target_param.name(),
-                                            target_index,
-                                        ) {
-                                            return result;
-                                        }
-
-                                        while let Some(target_param) = parameters.peek_target() {
-                                            target_index += 1;
-                                            if !check_types(
-                                                &mut result,
-                                                target_param.annotated_type(),
-                                                source_param.annotated_type(),
-                                                target_param.name(),
-                                                target_index,
-                                            ) {
-                                                return result;
-                                            }
-                                            parameters.next_target();
-                                        }
-                                    }
-                                    _ => {
-                                        // self has other parameter kinds but other only has
-                                        // positional-only parameters, so they cannot be compatible.
-                                        return self.never();
-                                    }
-                                }
-                            }
-                        }
-                        target_index += 1;
-                    }
-
-                    // Once every fixed source parameter matches the target prefix, an
-                    // object-variadic tail accepts every materialization of the gradual remainder.
-                    // Reject additional fixed or keyword-only parameters: they would make the
-                    // source more restrictive than at least one possible target signature.
-                    if let [source_prefix @ .., variadic, keyword_variadic] =
-                        source_parameters.as_slice()
-                        && source_prefix.len() <= target_prefix_params.len()
-                        && variadic.is_variadic()
-                        && variadic.annotated_type().is_object()
-                        && keyword_variadic.is_keyword_variadic()
-                        && keyword_variadic.annotated_type().is_object()
-                    {
-                        return result;
-                    }
-                }
-
-                _ => {}
+        // Keep an unpacked target TypeVarTuple for the parameter loop so it can infer the pack.
+        if target_typevartuple.is_none() {
+            if self.relation.is_assignability()
+                && (source_parameters.is_fully_gradual() || target_parameters.is_fully_gradual())
+            {
+                return result;
             }
-
-            return match self.relation {
-                TypeRelation::Subtyping => self.never(),
-                TypeRelation::Redundancy { .. } => result.intersect(
-                    db,
-                    self.constraints,
-                    ConstraintSet::from_bool(
-                        self.constraints,
-                        source_parameters.is_gradual() && target_parameters.is_gradual(),
-                    ),
-                ),
-                TypeRelation::Assignability => result,
-            };
+            if source_is_gradual && !self.relation.is_assignability() {
+                if target_is_gradual && matches!(self.relation, TypeRelation::Redundancy { .. }) {
+                    source_parameters = source_parameters.with_unrestricted_variadics();
+                } else {
+                    // Some materialization of the source could require an extra argument.
+                    return self.never();
+                }
+            }
+            if let Some(parameters) = gradual_target {
+                target_parameters = parameters;
+                if specialize_target_tail
+                    && let Some((prefix, tail)) = source_parameters.as_paramspec_with_prefix()
+                    && !tail.is_inferable(db, self.inferable)
+                {
+                    // Only the fixed prefix of a caller-owned ParamSpec is guaranteed.
+                    source_parameters = Parameters::standard(prefix.iter().cloned());
+                }
+            }
         }
 
         // Align the fixed target prefix and suffix before entering the parameter loop so that the
@@ -5824,8 +5881,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             target_iter: target_parameters.iter(),
         };
 
-        // Collect all the standard parameters that have only been matched against a variadic
-        // parameter which means that the keyword variant is still unmatched.
+        // Target parameters whose positional form has matched but whose keyword form
+        // binds a different source parameter.
         let mut target_keywords = Vec::new();
         let mut target_index = 0usize;
         let mut reuse_current_source = false;
@@ -5842,9 +5899,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                     // In either case, `source` is a subtype of `target`.
                     return result;
                 }
-                // There are keyword parameters in `target` that were only matched positionally
-                // against a variadic parameter in `source`. We need to verify that they can also
-                // be matched as keyword arguments, which is done after this loop.
+                // Check the remaining keyword forms by name below.
                 break;
             };
 
@@ -5873,7 +5928,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             // For `source <: target` to be valid, if there are no more parameters
                             // in `target`, then the non-variadic parameters in `source` must have a
                             // default value.
-                            if default_type.is_none() {
+                            if default_type.is_none() && !specialize_target_tail {
                                 if let Some(context) = self.report_context() {
                                     let parameter = ParameterDescription::new(
                                         target_index,
@@ -5941,60 +5996,35 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 EitherOrBoth::Both(source_param, target_param) => {
                     match (source_param.kind(), target_param.kind()) {
                         (
-                            ParameterKind::PositionalOnly {
-                                default_type: source_default,
-                                ..
-                            }
-                            | ParameterKind::PositionalOrKeyword {
-                                default_type: source_default,
-                                ..
-                            },
-                            ParameterKind::PositionalOnly {
-                                default_type: target_default,
-                                ..
-                            },
-                        ) => {
-                            if source_default.is_none() && target_default.is_some() {
-                                if let Some(context) = self.report_context() {
-                                    context.push(parameter_must_have_default(
-                                        source_param,
-                                        target_index,
-                                    ));
+                            _,
+                            ParameterKind::PositionalOnly { .. }
+                            | ParameterKind::PositionalOrKeyword { .. },
+                        ) if source_param.is_positional() => {
+                            if let Some(target_name) = target_param.keyword_name()
+                                && source_param.keyword_name() != Some(target_name)
+                            {
+                                if !source_param.has_default() || !match_variadic_prefix {
+                                    if let Some(context) = self.report_context() {
+                                        context.push(match source_param.keyword_name() {
+                                            Some(name) => ErrorContext::ParameterNameMismatch {
+                                                source_name: name.clone(),
+                                                target_name: target_name.clone(),
+                                            },
+                                            None => {
+                                                ErrorContext::ParameterMustAcceptKeywordArguments {
+                                                    source_name: source_param.name().cloned(),
+                                                    target_name: target_name.clone(),
+                                                }
+                                            }
+                                        });
+                                    }
+                                    return self.never();
                                 }
-                                return self.never();
+                                // Positional calls bind this slot. Keyword calls omit it and
+                                // must be accepted by a different slot or by **kwargs.
+                                target_keywords.push(target_param);
                             }
-                            if !check_types(
-                                &mut result,
-                                target_param.annotated_type(),
-                                source_param.annotated_type(),
-                                target_param.name(),
-                                target_index,
-                            ) {
-                                return result;
-                            }
-                        }
-
-                        (
-                            ParameterKind::PositionalOrKeyword {
-                                name: source_name,
-                                default_type: source_default,
-                            },
-                            ParameterKind::PositionalOrKeyword {
-                                name: target_name,
-                                default_type: target_default,
-                            },
-                        ) => {
-                            if source_name != target_name {
-                                if let Some(context) = self.report_context() {
-                                    context.push(ErrorContext::ParameterNameMismatch {
-                                        source_name: source_name.clone(),
-                                        target_name: target_name.clone(),
-                                    });
-                                }
-                                return self.never();
-                            }
-                            // The following checks are the same as positional-only parameters.
-                            if source_default.is_none() && target_default.is_some() {
+                            if !source_param.has_default() && target_param.has_default() {
                                 if let Some(context) = self.report_context() {
                                     context.push(parameter_must_have_default(
                                         source_param,
@@ -6145,6 +6175,45 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                                 continue;
                             }
 
+                            let target_suffix_len = parameters
+                                .target_iter
+                                .as_slice()
+                                .iter()
+                                .take_while(|parameter| parameter.is_positional())
+                                .count();
+                            let mut source_param = source_param;
+                            let mut prefix_len = 0;
+                            while match_variadic_prefix
+                                && !source_has_unpacked_suffix
+                                && source_param.is_positional()
+                                && (prefix_len < target_suffix_len || source_param.has_default())
+                            {
+                                // The suffix sets the minimum number of remaining positional
+                                // arguments. Each source slot can receive a variadic element or
+                                // any suffix element up to the same position.
+                                prefix_len += 1;
+                                let suffix = parameters
+                                    .target_iter
+                                    .clone()
+                                    .take(prefix_len.min(target_suffix_len));
+                                for (offset, argument) in
+                                    std::iter::once(target_param).chain(suffix).enumerate()
+                                {
+                                    if !check_types(
+                                        &mut result,
+                                        argument.annotated_type(),
+                                        source_param.annotated_type(),
+                                        argument.name(),
+                                        target_index + offset,
+                                    ) {
+                                        return result;
+                                    }
+                                }
+                                let Some(next) = parameters.next_source() else {
+                                    return self.never();
+                                };
+                                source_param = next;
+                            }
                             if !source_param.is_variadic() {
                                 if let Some(context) = self.report_context()
                                     && target_parameters.as_paramspec_with_prefix().is_none()
@@ -6176,12 +6245,6 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                                 .iter()
                                 .take_while(|parameter| parameter.is_positional())
                                 .count();
-                            let target_suffix_len = parameters
-                                .target_iter
-                                .as_slice()
-                                .iter()
-                                .take_while(|parameter| parameter.is_positional())
-                                .count();
                             for _ in source_suffix_len..target_suffix_len {
                                 let Some(target_parameter) = parameters.peek_target() else {
                                     break;
@@ -6198,21 +6261,6 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                                 }
                                 parameters.next_target();
                             }
-                        }
-
-                        (
-                            ParameterKind::PositionalOnly { name, .. },
-                            ParameterKind::PositionalOrKeyword {
-                                name: target_name, ..
-                            },
-                        ) => {
-                            if let Some(context) = self.report_context() {
-                                context.push(ErrorContext::ParameterMustAcceptKeywordArguments {
-                                    source_name: name.clone(),
-                                    target_name: target_name.clone(),
-                                });
-                            }
-                            return self.never();
                         }
 
                         (
@@ -6275,7 +6323,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                     // previous loop. They cannot be matched against any parameter in `target` which
                     // only contains keyword-only and keyword-variadic parameters. However, if the
                     // parameter has a default, it's valid because callers don't need to provide it.
-                    if default_type.is_none() {
+                    if default_type.is_none() && !specialize_target_tail {
                         if let Some(context) = self.report_context() {
                             if let Some(source_name) = source_param.name()
                                 && target_parameters
@@ -6309,14 +6357,20 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                     name: target_name,
                     default_type: target_default,
                 } => {
-                    if let Some(source_param) = source_keywords.remove(&**target_name) {
-                        // The suffix forces a target prefix to be positional, so it cannot
-                        // provide a source parameter that must be supplied by keyword.
-                        if target_has_unpacked_suffix
-                            && source_param.is_keyword_only()
-                            && !source_param.has_default()
-                            && !target_param.is_keyword_only()
-                        {
+                    let source_param = source_keywords.remove(&**target_name).or_else(|| {
+                        // For a deferred keyword, its destination may already have been
+                        // compared positionally with a different target parameter.
+                        if target_param.is_positional() {
+                            source_parameters
+                                .keyword_by_name(target_name)
+                                .map(|(_, param)| param)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(source_param) = source_param {
+                        // The positional form of this call fills a different source slot.
+                        if !source_param.has_default() && target_param.is_positional() {
                             if let Some(context) = self.report_context() {
                                 context.push(ErrorContext::ExtraRequiredParameter {
                                     parameter: ParameterDescription::new(
@@ -6440,7 +6494,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             reason = "any required unmatched keyword parameter makes the relation invalid"
         )]
         for (_, source_param) in source_keywords {
-            if !source_param.has_default() {
+            if !source_param.has_default() && !specialize_target_tail {
                 if let Some(context) = self.report_context() {
                     let parameter = ParameterDescription::new(target_index, source_param.name());
                     context.push(ErrorContext::ExtraRequiredParameter { parameter });
@@ -6478,14 +6532,11 @@ pub(crate) enum ParametersKind<'db> {
     #[default]
     Standard,
 
-    /// Represents a gradual parameter list using `...` as the only parameter.
+    /// A parameter list with a gradual variadic pair, optionally alongside fixed parameters.
     ///
-    /// Per [the typing specification], any signature with a variadic and a keyword-variadic
-    /// argument, both annotated (explicitly or implicitly) as `Any` or `Unknown`, is considered
-    /// equivalent to `...`.
-    ///
-    /// The display implementation utilizes this flag to use `...` instead of displaying the
-    /// individual variadic and keyword-variadic parameters.
+    /// Per [the typing specification], the pair `*args: Any, **kwargs: Any` is equivalent to
+    /// `...`. Other parameters retain their names, kinds, types, and defaults. A positional-only
+    /// prefix followed by the pair is represented by `Concatenate(ConcatenateTail::Gradual)`.
     ///
     /// Note: This flag can also result from invalid forms of `Callable` annotations.
     ///
@@ -6544,15 +6595,16 @@ impl<'db> Parameters<'db> {
     /// Create a parameter list with an explicit kind.
     ///
     /// This constructor does not infer the kind from the parameter types or normalize an unpacked
-    /// `TypedDict`. Use [`Self::standard`] for a known-standard list and
+    /// `TypedDict`. Use [`Self::standard`] for a known standard parameter list and
     /// [`Self::from_annotation`] when the kind should be inferred from annotations; preserve the
     /// existing kind when transforming a parameter list.
     fn new(value: impl Into<Box<[Parameter<'db>]>>, kind: ParametersKind<'db>) -> Self {
+        let value = value.into();
+        if value.is_empty() && kind == ParametersKind::Standard {
+            return Self::empty();
+        }
         Self {
-            data: Arc::new(ParametersData {
-                value: value.into(),
-                kind,
-            }),
+            data: Arc::new(ParametersData { value, kind }),
         }
     }
 
@@ -6633,8 +6685,11 @@ impl<'db> Parameters<'db> {
             .expect("keyword variadic parameter always has a name")
             .clone();
 
+        // The schema already has unique keys. Only parameters preceding `**kwargs`
+        // can shadow a field.
+        let preceding = value.len();
         for (name, field) in unpacked_typed_dict.items(db) {
-            if value
+            if value[..preceding]
                 .iter()
                 .any(|existing| existing.callable_by_name(name.as_str()))
             {
@@ -6765,7 +6820,17 @@ impl<'db> Parameters<'db> {
 
     /// Create an empty parameter list.
     pub(crate) fn empty() -> Self {
-        Self::standard([])
+        // Binding a receiver often leaves no parameters. Give each worker its own empty list
+        // so that cloning these signatures does not contend on one shared reference count.
+        thread_local! {
+            static EMPTY: Parameters<'static> = Parameters {
+                data: Arc::new(ParametersData {
+                    value: Box::default(),
+                    kind: ParametersKind::Standard,
+                }),
+            };
+        }
+        EMPTY.with(Clone::clone)
     }
 
     /// Create a standard parameter list without inferring its kind or normalizing annotations.
@@ -6893,13 +6958,45 @@ impl<'db> Parameters<'db> {
         self.with_transformed_parameters(self.iter().skip(1).cloned())
     }
 
-    /// Returns `true` if the parameters represent a gradual form using `...` as the only parameter
-    /// or a `Concatenate` form with `...` as the last argument.
+    /// Returns whether the parameter list contains a gradual variadic pair.
     pub(crate) fn is_gradual(&self) -> bool {
         matches!(
             self.data.kind,
             ParametersKind::Gradual | ParametersKind::Concatenate(ConcatenateTail::Gradual)
         )
+    }
+
+    /// Returns whether the entire parameter list is gradual, with no fixed parameters.
+    pub(super) fn is_fully_gradual(&self) -> bool {
+        self.kind() == ParametersKind::Gradual && self.len() == 2
+    }
+
+    fn without_variadics(&self) -> Self {
+        Self::standard(
+            self.iter()
+                .filter(|param| !param.is_variadic() && !param.is_keyword_variadic())
+                .cloned(),
+        )
+    }
+
+    fn with_unrestricted_variadics(&self) -> Self {
+        Self::standard(self.iter().cloned().map(|param| {
+            if param.is_variadic() || param.is_keyword_variadic() {
+                param.with_annotated_type(Type::object())
+            } else {
+                param
+            }
+        }))
+    }
+
+    fn has_unrestricted_variadics(&self, db: &'db dyn Db) -> bool {
+        let is_object = |(_, parameter): (usize, &Parameter<'db>)| {
+            parameter
+                .annotated_type()
+                .resolve_type_alias(db)
+                .is_object()
+        };
+        self.variadic().is_some_and(is_object) && self.keyword_variadic().is_some_and(is_object)
     }
 
     pub(crate) fn is_top(&self) -> bool {
@@ -7082,10 +7179,12 @@ impl<'db> Parameters<'db> {
 
     fn from_parameters(
         db: &'db dyn Db,
-        definition: Definition<'db>,
+        env: &ProgramEnvironment<'db>,
+        index: &SemanticIndex<'db>,
         parameters: &ast::Parameters,
         has_implicitly_positional_first_parameter: bool,
         lowered: Option<&LoweredParameters>,
+        annotation: &impl Fn(&ast::Expr) -> (Type<'db>, TypeExpressionFlags),
     ) -> Self {
         let ast::Parameters {
             posonlyargs,
@@ -7097,8 +7196,6 @@ impl<'db> Parameters<'db> {
             node_index: _,
         } = parameters;
 
-        let index = semantic_index(db, definition.program_file(db));
-        let env = ProgramEnvironment::from_definition(definition);
         let default_type = |param: &ast::ParameterWithDefault| {
             param.default().map(|_| {
                 ParameterDefault::Deferred(index.expect_single_definition(&param.parameter))
@@ -7108,8 +7205,9 @@ impl<'db> Parameters<'db> {
         let pos_only_param = |param: &ast::ParameterWithDefault| {
             Parameter::from_node_and_kind(
                 db,
-                &env,
-                definition,
+                env,
+                index,
+                annotation,
                 &param.parameter,
                 ParameterKind::PositionalOnly {
                     // basedpython: a destructuring parameter is named by a
@@ -7136,9 +7234,7 @@ impl<'db> Parameters<'db> {
         let args = match &args[..] {
             [only]
                 if only.parameter.range.is_empty()
-                    && semantic_index(db, definition.program_file(db))
-                        .try_definition(&only.parameter)
-                        .is_none() =>
+                    && index.try_definition(&only.parameter).is_none() =>
             {
                 &[]
             }
@@ -7171,8 +7267,9 @@ impl<'db> Parameters<'db> {
             }
             Parameter::from_node_and_kind(
                 db,
-                &env,
-                definition,
+                env,
+                index,
+                annotation,
                 &arg.parameter,
                 ParameterKind::PositionalOrKeyword {
                     name: arg.parameter.name.id.clone(),
@@ -7184,8 +7281,9 @@ impl<'db> Parameters<'db> {
         let variadic = vararg.as_ref().map(|arg| {
             Parameter::from_node_and_kind(
                 db,
-                &env,
-                definition,
+                env,
+                index,
+                annotation,
                 arg,
                 ParameterKind::Variadic {
                     name: arg.name.id.clone(),
@@ -7196,8 +7294,9 @@ impl<'db> Parameters<'db> {
         let keyword_only = kwonlyargs.iter().map(|arg| {
             Parameter::from_node_and_kind(
                 db,
-                &env,
-                definition,
+                env,
+                index,
+                annotation,
                 &arg.parameter,
                 ParameterKind::KeywordOnly {
                     name: arg.parameter.name.id.clone(),
@@ -7209,8 +7308,9 @@ impl<'db> Parameters<'db> {
         let keywords = kwarg.as_ref().map(|arg| {
             Parameter::from_node_and_kind(
                 db,
-                &env,
-                definition,
+                env,
+                index,
+                annotation,
                 arg,
                 ParameterKind::KeywordVariadic {
                     name: arg.name.id.clone(),
@@ -7235,7 +7335,7 @@ impl<'db> Parameters<'db> {
             None => parameters,
         };
 
-        Self::from_annotation(db, &env, parameters)
+        Self::from_annotation(db, env, parameters)
     }
 
     fn apply_type_mapping_impl<'a>(
@@ -7246,38 +7346,21 @@ impl<'db> Parameters<'db> {
         tcx: TypeContext<'db>,
         visitor: &ApplyTypeMappingVisitor<'_, 'db>,
     ) -> Self {
-        if let TypeMapping::Materialize(materialization_kind) = type_mapping
-            && matches!(
-                self.data.kind,
-                ParametersKind::Gradual | ParametersKind::Concatenate(ConcatenateTail::Gradual)
-            )
+        let kind = if let TypeMapping::Materialize(materialization_kind) = type_mapping
+            && self.is_gradual()
         {
             match materialization_kind {
-                MaterializationKind::Bottom => {
-                    // The bottom materialization of the `...` parameters is `(*object, **object)`,
-                    // which accepts any call and is thus a subtype of all other parameters.
-                    return Parameters::bottom();
-                }
-                MaterializationKind::Top => {
-                    return Parameters::top();
-                }
+                // A gradual tail may require additional arguments, so no call is guaranteed.
+                MaterializationKind::Top => return Self::top(),
+                MaterializationKind::Bottom if self.is_fully_gradual() => return Self::bottom(),
+                // Materializing the parameter types below turns the gradual variadics into
+                // `*object, **object` and retains any explicit parameters.
+                MaterializationKind::Bottom => ParametersKind::Standard,
             }
-        }
-
-        // Parameters are in contravariant position, so we need to flip the type mapping.
-        let type_mapping = type_mapping.flip();
-
-        let value: Box<[_]> = self
-            .data
-            .value
-            .iter()
-            .map(|param| param.apply_type_mapping_impl(db, env, &type_mapping, tcx, visitor))
-            .collect();
-
-        let kind = if matches!(type_mapping, TypeMapping::FreshenBoundTypeVars { .. }) {
+        } else if matches!(type_mapping, TypeMapping::FreshenBoundTypeVars { .. }) {
             let freshen = |paramspec| {
                 Type::TypeVar(paramspec)
-                    .apply_type_mapping_impl(db, env, &type_mapping, tcx, visitor)
+                    .apply_type_mapping_impl(db, env, type_mapping, tcx, visitor)
                     .as_typevar()
                     .unwrap_or(paramspec)
             };
@@ -7294,7 +7377,32 @@ impl<'db> Parameters<'db> {
         } else {
             self.data.kind
         };
-        Self::new(value, kind).expand_starred_variadic_annotations(db)
+
+        // Parameters are in contravariant position, so we need to flip the type mapping.
+        let type_mapping = type_mapping.flip();
+        let value: Box<[_]> = self
+            .iter()
+            .map(|param| param.apply_type_mapping_impl(db, env, &type_mapping, tcx, visitor))
+            .collect();
+        let parameters = Self::new(value, kind);
+        if matches!(type_mapping, TypeMapping::FreshenBoundTypeVars { .. })
+            && let Some((_, variadic)) = parameters.variadic()
+            && variadic.has_starred_annotation()
+            && variadic
+                .annotated_type()
+                .exact_tuple_instance_spec(db)
+                .is_some_and(|tuple| tuple.is_variadic())
+        {
+            // Resolving typevar identities does not specialize a pack. Keep its fixed boundaries
+            // in the starred annotation so call binding can infer the residual tuple shape.
+            parameters
+        } else {
+            // TODO: Make expansion an explicit operation for consumers that need it. Type
+            // mappings can otherwise introduce positional suffixes after unsolved variadics,
+            // which call binding does not handle correctly. This also happens when specializing
+            // a class parameter unrelated to a method's pack.
+            parameters.expand_starred_variadic_annotations(db)
+        }
     }
     pub(crate) fn len(&self) -> usize {
         self.data.value.len()
@@ -7533,6 +7641,10 @@ impl<'db> Parameters<'db> {
     /// Preserve the original `*args` definition and source position on every expanded parameter
     /// so diagnostics can identify its declaration after specialization or overload filtering.
     ///
+    /// TODO: This also expands unsolved packs, producing positional suffixes that call binding
+    /// does not support. Type mappings should preserve starred annotations and leave expansion
+    /// to consumers that support the expanded representation, such as signature comparison.
+    ///
     /// ```python
     /// from typing import Unpack
     ///
@@ -7639,12 +7751,11 @@ impl<'db> Parameters<'db> {
                 continue;
             }
 
-            let Type::Callable(callable) = parameter.annotated_type() else {
+            let Some(ParamSpecValue::Callable(callable)) =
+                parameter.annotated_type().as_paramspec_value(db)
+            else {
                 continue;
             };
-            if callable.kind(db) != CallableTypeKind::ParamSpecValue {
-                continue;
-            }
 
             variadic_index = Some(index);
             paramspec_callable = Some(callable);
@@ -7665,11 +7776,8 @@ impl<'db> Parameters<'db> {
             return self.clone();
         }
 
-        let Type::Callable(keyword_callable) = keyword_variadic.annotated_type() else {
-            return self.clone();
-        };
-        if keyword_callable.kind(db) != CallableTypeKind::ParamSpecValue
-            || keyword_callable != paramspec_callable
+        if keyword_variadic.annotated_type().as_paramspec_value(db)
+            != Some(ParamSpecValue::Callable(paramspec_callable))
         {
             return self.clone();
         }
@@ -7710,7 +7818,7 @@ impl<'db> std::ops::Index<usize> for Parameters<'db> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, get_size2::GetSize)]
 pub(crate) struct ParameterDisplayName<N> {
     name: N,
     prefix: ParameterNamePrefix,
@@ -7732,7 +7840,7 @@ impl<N: AsRef<str>> fmt::Display for ParameterDisplayName<N> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, get_size2::GetSize)]
 enum ParameterNamePrefix {
     None,
     Variadic,
@@ -7764,9 +7872,7 @@ pub(crate) struct Parameter<'db> {
 
     /// Does the type of this parameter come from an explicit annotation, or was it inferred from
     /// the context, like `Unknown` for any normal un-annotated parameter, `Self` for the `self`
-    /// parameter of instance method, or `type[Self]` for `cls` parameter of classmethods. This
-    /// field is only used to decide whether to display the annotated type; it has no effect on the
-    /// type semantics of the parameter.
+    /// parameter of instance method, or `type[Self]` for `cls` parameter of classmethods.
     pub(crate) inferred_annotation: bool,
 
     /// Syntax-level annotation kind for cases where the annotation has special parameter semantics.
@@ -8177,33 +8283,25 @@ impl<'db> Parameter<'db> {
     fn from_node_and_kind(
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        function_definition: Definition<'db>,
+        index: &SemanticIndex<'db>,
+        infer_annotation: &impl Fn(&ast::Expr) -> (Type<'db>, TypeExpressionFlags),
         parameter: &ast::Parameter,
         kind: ParameterKind<'db>,
     ) -> Self {
-        let index = semantic_index(db, function_definition.program_file(db));
         let definition = Some(index.expect_single_definition(parameter));
 
         let (annotated_type, inferred_annotation, annotation_flags, has_starred_annotation) =
             if let Some(annotation) = parameter.annotation() {
-                (
-                    function_signature_expression_type(db, function_definition, annotation),
-                    false,
-                    function_signature_type_expression_flags(db, function_definition, annotation),
-                    annotation.is_starred_expr(),
-                )
+                let (ty, flags) = infer_annotation(annotation);
+                (ty, false, flags, annotation.is_starred_expr())
             } else {
                 (Type::unknown(), true, TypeExpressionFlags::empty(), false)
             };
         let has_unpacked_variadic_annotation = matches!(&kind, ParameterKind::Variadic { .. })
             && annotation_flags.contains(TypeExpressionFlags::UNPACK);
         let is_unpacked_typed_dict_kwargs = matches!(&kind, ParameterKind::KeywordVariadic { .. })
-            && (extract_unpacked_typed_dict_keys_from_kwargs_annotation(
-                db,
-                annotated_type,
-                annotation_flags,
-            )
-            .is_some()
+            && (unpacked_typed_dict_from_kwargs_annotation(db, annotated_type, annotation_flags)
+                .is_some()
                 // `**kwargs: Unpack[T]` where `T` is bounded by `TypedDict` is an unpacked
                 // `TypedDict` too; which keys it contributes is only known once `T` is solved
                 || (annotation_flags.contains(TypeExpressionFlags::UNPACK)
@@ -8371,6 +8469,15 @@ impl<'db> Parameter<'db> {
         self
     }
 
+    pub(super) fn argument_context_type(&self) -> Option<Type<'db>> {
+        // The fallback `Unknown` for a missing annotation provides no context for an argument.
+        if self.inferred_annotation && self.annotated_type == Type::unknown() {
+            return None;
+        }
+
+        Some(self.annotated_type)
+    }
+
     /// Returns the source definition represented by this parameter, if any.
     pub(crate) fn definition(&self) -> Option<Definition<'db>> {
         self.definition
@@ -8533,7 +8640,7 @@ impl<'db> ParameterDefault<'db> {
 
 #[salsa::tracked(
     returns(copy),
-    cycle_initial=|_, id, _| Type::divergent(id),
+    cycle_initial=|_, id, _, _| Type::divergent(id),
     cycle_fn=|db, cycle, previous: &Type<'db>, ty: Type<'db>, parameter: Definition<'db>| {
         ty.cycle_normalized(db, &ProgramEnvironment::from_definition(parameter), *previous, cycle)
     },
@@ -8706,7 +8813,7 @@ fn default_initialises<'db>(
     if builder.infer(declared, default).is_err() {
         return false;
     }
-    let Ok(inference) = builder.build_inference_with(|_, _| None) else {
+    let Ok(inference) = builder.build_inference_with(ReportDiagnostics::No, |_, _| None) else {
         return false;
     };
     let specialization = inference.merged_specialization(db);
@@ -8832,7 +8939,7 @@ fn parameter_declared_type<'db>(
 /// call that leaves the argument out, which passes an initialising default in its place, read
 #[salsa::tracked(
     returns(copy),
-    cycle_initial=|_, id, _| DefaultFit::Initialises(Type::divergent(id)),
+    cycle_initial=|_, id, _, _| DefaultFit::Initialises(Type::divergent(id)),
     cycle_fn=|db, cycle, previous: &DefaultFit<'db>, value: DefaultFit<'db>, parameter: Definition<'db>| {
         // a default can name the function it belongs to, `def g[T](x: T = lambda: g())`, and
         // then each round of solving `T` from it nests the previous round's answer
@@ -8876,7 +8983,7 @@ pub(crate) fn default_fit<'db>(db: &'db dyn Db, parameter: Definition<'db>) -> D
 /// call to its function alone
 #[salsa::tracked(
     returns(copy),
-    cycle_initial=|_, id, _| Some(Type::divergent(id)),
+    cycle_initial=|_, id, _, _| Some(Type::divergent(id)),
     cycle_fn=|db, cycle, previous: &Option<Type<'db>>, value: Option<Type<'db>>, parameter: Definition<'db>| {
         match (*previous, value) {
             (Some(previous), Some(value)) => Some(value.cycle_normalized(
@@ -9158,30 +9265,48 @@ mod tests {
 
     #[test]
     fn always_satisfied_receiver_constraints_are_discarded() {
-        let db = setup_db();
-        let db = &db;
-        let env = db.program_environment();
-        let always = ReceiverConstraints::new(OwnedConstraintSet::always(), []);
-        assert!(merge_receiver_constraints(db, &env, Some(&always), None,).is_none());
-        assert!(merge_receiver_constraints(db, &env, None, Some(&always),).is_none());
+        let always = ReceiverConstraints::new(
+            false,
+            [(Type::any(), Type::object()), (Type::Never, Type::any())],
+        );
+        assert!(always.is_none());
+        let impossible = ReceiverConstraints::new(true, []);
+        assert!(impossible.is_some());
+        assert_eq!(
+            merge_receiver_constraints(always.as_ref(), impossible.as_ref()),
+            impossible
+        );
     }
 
     #[test]
     fn gradual_receiver_constraints_are_retained() {
+        let gradual = ReceiverConstraints::new(false, [(Type::any(), Type::any())]);
+        assert!(gradual.is_some());
+        assert_eq!(merge_receiver_constraints(gradual.as_ref(), None), gradual);
+        assert_eq!(
+            merge_receiver_constraints(gradual.as_ref(), gradual.as_ref()),
+            gradual
+        );
+    }
+
+    #[test]
+    fn materialization_can_discharge_receiver_constraints() {
         let db = setup_db();
-        let db = &db;
         let env = db.program_environment();
-        let gradual =
-            ReceiverConstraints::new(OwnedConstraintSet::always(), [(Type::any(), Type::any())]);
-        assert!(!gradual.is_trivially_always_satisfied());
-        assert_eq!(
-            merge_receiver_constraints(db, &env, Some(&gradual), None),
-            Some(gradual.clone())
-        );
-        assert_eq!(
-            merge_receiver_constraints(db, &env, Some(&gradual), Some(&gradual)),
-            Some(gradual)
-        );
+        let gradual = ReceiverConstraints::new(false, [(Type::any(), Type::any())]).unwrap();
+        for kind in [MaterializationKind::Top, MaterializationKind::Bottom] {
+            assert!(
+                gradual
+                    .apply_type_mapping(
+                        &db,
+                        &env,
+                        &TypeMapping::Materialize(kind),
+                        TypeContext::default(),
+                        &ApplyTypeMappingVisitor::new(&env),
+                    )
+                    .is_none()
+            );
+        }
     }
 
     #[test]

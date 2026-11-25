@@ -1420,7 +1420,7 @@ assert not chk[P[bool]](P[object]())
 class P[T]: pass
 
 def a(x: P[object]) -> P[bool]:
-    return x  # error: [invalid-return-type]
+    return x  # error: [invalid-explicit-return]
 ```
 
 ### a pack, `LiteralString` and `Self`

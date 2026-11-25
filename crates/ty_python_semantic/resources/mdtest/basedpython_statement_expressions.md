@@ -378,8 +378,8 @@ def f(c: int):
         case _:
             total: Final[int]  # error: [final-without-value]
             @overload
-            # error: [invalid-overload] "Overloaded function `g` requires at least two overloads"
-            # error: [invalid-overload] "Overloads for function `g` must be followed by a non-`@overload`-decorated implementation function"
+            # error: [single-overload] "Overloaded function `g` requires at least two overloads"
+            # error: [missing-overload-implementation] "Overloads for function `g` must be followed by a non-`@overload`-decorated implementation function"
             def g(x: int) -> int: ...
             1
     reveal_type(a)  # revealed: 1

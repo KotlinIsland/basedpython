@@ -125,36 +125,36 @@ def asksaveasfilename(
     *,
     confirmoverwrite: bool? = True,
     defaultextension: str? = "",
-    filetypes: Iterable[(str, str | list[str] | (*: str))]? = ...,
-    initialdir: StrOrBytesPath? = ...,
-    initialfile: StrOrBytesPath? = ...,
-    parent: Misc? = ...,
-    title: str? = ...,
-    typevariable: StringVar | str | None = ...,
+    filetypes: Iterable[(str, str | list[str] | (*: str))] = (),
+    initialdir: StrOrBytesPath? = None,
+    initialfile: StrOrBytesPath? = None,
+    parent: Misc? = None,
+    title: str? = None,
+    typevariable: StringVar | str | None = None,
 ) -> str:  # can be empty string
     """Ask for a filename to save as"""
 
 def askopenfilename(
     *,
     defaultextension: str? = "",
-    filetypes: Iterable[(str, str | list[str] | (*: str))]? = ...,
-    initialdir: StrOrBytesPath? = ...,
-    initialfile: StrOrBytesPath? = ...,
-    parent: Misc? = ...,
-    title: str? = ...,
-    typevariable: StringVar | str | None = ...,
+    filetypes: Iterable[(str, str | list[str] | (*: str))] = (),
+    initialdir: StrOrBytesPath? = None,
+    initialfile: StrOrBytesPath? = None,
+    parent: Misc? = None,
+    title: str? = None,
+    typevariable: StringVar | str | None = None,
 ) -> str:  # can be empty string
     """Ask for a filename to open"""
 
 def askopenfilenames(
     *,
     defaultextension: str? = "",
-    filetypes: Iterable[(str, str | list[str] | (*: str))]? = ...,
-    initialdir: StrOrBytesPath? = ...,
-    initialfile: StrOrBytesPath? = ...,
-    parent: Misc? = ...,
-    title: str? = ...,
-    typevariable: StringVar | str | None = ...,
+    filetypes: Iterable[(str, str | list[str] | (*: str))] = (),
+    initialdir: StrOrBytesPath? = None,
+    initialfile: StrOrBytesPath? = None,
+    parent: Misc? = None,
+    title: str? = None,
+    typevariable: StringVar | str | None = None,
 ) -> "" | (*: str):
     """Ask for multiple filenames to open
 
@@ -163,7 +163,11 @@ def askopenfilenames(
     """
 
 def askdirectory(
-    *, initialdir: StrOrBytesPath? = ..., mustexist: bool? = False, parent: Misc? = ..., title: str? = ...
+    *,
+    initialdir: StrOrBytesPath? = None,
+    mustexist: bool? = False,
+    parent: Misc? = None,
+    title: str? = None,
 ) -> str:  # can be empty string
     """Ask for a directory, and return the file name"""
 
@@ -173,12 +177,12 @@ def asksaveasfile(
     *,
     confirmoverwrite: bool? = True,
     defaultextension: str? = "",
-    filetypes: Iterable[(str, str | list[str] | (*: str))]? = ...,
-    initialdir: StrOrBytesPath? = ...,
-    initialfile: StrOrBytesPath? = ...,
-    parent: Misc? = ...,
-    title: str? = ...,
-    typevariable: StringVar | str | None = ...,
+    filetypes: Iterable[(str, str | list[str] | (*: str))] = (),
+    initialdir: StrOrBytesPath? = None,
+    initialfile: StrOrBytesPath? = None,
+    parent: Misc? = None,
+    title: str? = None,
+    typevariable: StringVar | str | None = None,
 ) -> IO[Incomplete]?:
     """Ask for a filename to save as, and returned the opened file"""
 
@@ -186,12 +190,12 @@ def askopenfile(
     mode: str = "r",
     *,
     defaultextension: str? = "",
-    filetypes: Iterable[(str, str | list[str] | (*: str))]? = ...,
-    initialdir: StrOrBytesPath? = ...,
-    initialfile: StrOrBytesPath? = ...,
-    parent: Misc? = ...,
-    title: str? = ...,
-    typevariable: StringVar | str | None = ...,
+    filetypes: Iterable[(str, str | list[str] | (*: str))] = (),
+    initialdir: StrOrBytesPath? = None,
+    initialfile: StrOrBytesPath? = None,
+    parent: Misc? = None,
+    title: str? = None,
+    typevariable: StringVar | str | None = None,
 ) -> IO[Incomplete]?:
     """Ask for a filename to open, and returned the opened file"""
 
@@ -199,12 +203,12 @@ def askopenfiles(
     mode: str = "r",
     *,
     defaultextension: str? = "",
-    filetypes: Iterable[(str, str | list[str] | (*: str))]? = ...,
-    initialdir: StrOrBytesPath? = ...,
-    initialfile: StrOrBytesPath? = ...,
-    parent: Misc? = ...,
-    title: str? = ...,
-    typevariable: StringVar | str | None = ...,
+    filetypes: Iterable[(str, str | list[str] | (*: str))] = (),
+    initialdir: StrOrBytesPath? = None,
+    initialfile: StrOrBytesPath? = None,
+    parent: Misc? = None,
+    title: str? = None,
+    typevariable: StringVar | str | None = None,
 ) -> (*: IO[Incomplete]):  # can be empty tuple
     """Ask for multiple filenames and return the open file
     objects

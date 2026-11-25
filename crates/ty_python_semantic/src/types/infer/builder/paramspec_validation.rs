@@ -197,15 +197,6 @@ pub(super) fn validate_paramspec_components<'db>(
                     component(context, kwarg, name, ParamSpecAttrKind::Kwargs),
                     component(context, vararg, name, ParamSpecAttrKind::Args),
                 ));
-            } else {
-                // No *args at all
-                if let Some(builder) = context.report_lint(&INVALID_PARAMSPEC, kwargs_annotation) {
-                    builder.into_diagnostic(format_args!(
-                        "`{}` must be accompanied by `{}`",
-                        component(context, kwarg, name, ParamSpecAttrKind::Kwargs),
-                        component(context, kwarg, name, ParamSpecAttrKind::Args),
-                    ));
-                }
             }
         }
 

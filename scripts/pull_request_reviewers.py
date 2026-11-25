@@ -32,7 +32,7 @@ class Pool:
     reviewers: tuple[str, ...]
 
 
-def api(endpoint: str, *, data: dict[str, Any] | None = None) -> Any:
+def api(endpoint: str, *, data: dict[str, object] | None = None) -> Any:
     request = Request(
         f"{API_ROOT}/{endpoint}",
         data=json.dumps(data).encode() if data is not None else None,
@@ -53,7 +53,10 @@ def changed_files(pull_request: int) -> list[str]:
     page = 1
     while True:
         batch = api(f"pulls/{pull_request}/files?per_page=100&page={page}")
-        files.extend(item["filename"] for item in batch)
+        for item in batch:
+            filename = item["filename"]
+            assert isinstance(filename, str)
+            files.append(filename)
         if len(batch) < 100:
             return files
         page += 1
@@ -108,12 +111,11 @@ def load_state(path: Path) -> State:
 
 
 def eligible_pull(pull: dict[str, Any], pull_request: int, head_sha: str) -> bool:
-    return (
+    return bool(
         pull["number"] == pull_request
         and pull["state"] == "open"
         and not pull["draft"]
         and pull["base"]["repo"]["id"] == REPOSITORY_ID
-        and (pull["head"]["repo"] or {}).get("id") == REPOSITORY_ID
         and pull["head"]["sha"] == head_sha
     )
 
@@ -139,9 +141,7 @@ def assign_reviewer(
     author = pull["user"]["login"].lower()
     matched = matching_pools(pools, changed_files(pull_request))
     while matched:
-        eligible_pools = [pool for pool, _ in matched]
-        weights = [weight for _, weight in matched]
-        pool = rng.choices(eligible_pools, weights=weights)[0]
+        pool, _ = rng.choices(matched, weights=[weight for _, weight in matched])[0]
         stored = state.get(pool.name, {})
         credits = {
             login: min(1.0, stored.get(login, 0.0) + 1 / len(pool.reviewers))

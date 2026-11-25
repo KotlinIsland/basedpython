@@ -109,7 +109,7 @@ flags = [True, False]
 reveal_type(flags.total())  # revealed: int
 
 words = ["a", "b"]
-words.total()  # error: [unresolved-attribute]
+words.total()  # error: [missing-attribute]
 ```
 
 ## computed properties
@@ -173,7 +173,7 @@ extension Gadget:
         return "instance"
 
 def f(t: type[Gadget]):
-    # error: [unresolved-attribute]
+    # error: [missing-attribute]
     t.label()
 ```
 
@@ -242,7 +242,7 @@ extension list:
 
 ```by
 xs = [1, 2, 3]
-xs.second()  # error: [unresolved-attribute]
+xs.second()  # error: [missing-attribute]
 ```
 
 ## an ambiguous member is an error
@@ -347,7 +347,7 @@ extension Crate:
     let size: int
         get() = 1
 
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 reveal_type(Crate.size)  # revealed: Unknown
 ```
 

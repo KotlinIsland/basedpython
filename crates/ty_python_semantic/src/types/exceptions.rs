@@ -62,7 +62,9 @@ use crate::types::diagnostic::{
     INVALID_RAISES_CLAUSE, OVERRIDE_RAISE, UNDECLARED_RAISE, UNHANDLED_EXCEPTION,
 };
 use crate::types::function::{FunctionLiteral, FunctionType, OverloadLiteral};
-use crate::types::generics::{ApplySpecialization, Specialization, enclosing_binding_contexts};
+use crate::types::generics::{
+    AliasPolicy, ApplySpecialization, Specialization, enclosing_binding_contexts,
+};
 use crate::types::runtime_spelling::RuntimeSpelling;
 use crate::types::typevar::{BindingContext, BoundTypeVarInstance, TypeVarBoundOrConstraints};
 use crate::types::visitor::any_over_type;
@@ -259,7 +261,7 @@ fn declares_raises<'db>(db: &'db dyn Db, overload: OverloadLiteral<'db>) -> bool
 /// anything, which is what a dynamic type already means here.
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _| None,
+    cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn declared_exceptions<'db>(
@@ -287,7 +289,7 @@ pub(crate) fn declared_exceptions<'db>(
 /// The exceptions `overload`'s body can raise, ignoring any declared clause.
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _| Type::Never,
+    cycle_initial = |_, _, _, _| Type::Never,
     cycle_fn = |db, cycle: &salsa::Cycle, _previous: &Type<'db>, current: Type<'db>, overload: OverloadLiteral<'db>| {
         if cycle.iteration() <= crate::TAINTED_CYCLES {
             current
@@ -347,7 +349,7 @@ pub(crate) fn inferred_exception_sites<'db>(
 /// [`ExceptionEffects`] for `overload`'s body, read off its own inferred types.
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _| ExceptionEffects::default(),
+    cycle_initial = |_, _, _, _| ExceptionEffects::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn body_exception_effects<'db>(
@@ -566,6 +568,7 @@ fn widen_type_parameters<'db>(
                 &TypeMapping::ApplySpecialization(ApplySpecialization::Single(
                     bound_typevar,
                     replacement(bound_typevar),
+                    AliasPolicy::Expand,
                 )),
                 TypeContext::default(),
             )

@@ -115,7 +115,7 @@ fn is_pytest_fixture<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
 /// signature is still being computed cannot be the fixture another one wants.
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _| FxHashMap::default(),
+    cycle_initial = |_, _, _, _| FxHashMap::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(in crate::types) fn module_fixtures<'db>(
@@ -612,7 +612,7 @@ pub use collection::{
 pub use config::{NearestPytestConfiguration, nearest_pytest_configuration};
 pub use fixtures::{
     FixtureBinding, FixtureExposure, FixtureNameSource, fixture_bindings_for_parameter,
-    fixture_exposures_for_definition, pytest_global_plugin_files,
+    fixture_exposures_for_definition, pytest_global_plugin_files, pytest_registered_plugin_files,
 };
 
 /// Returns whether `definition` remains bound in its defining scope and may exist at runtime.

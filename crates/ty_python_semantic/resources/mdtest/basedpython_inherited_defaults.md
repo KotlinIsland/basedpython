@@ -132,7 +132,7 @@ class A:
     def f(self, a = 1): ...
 
 class B(A):
-    # error: [invalid-method-override] "Definition is incompatible with `A.f`"
+    # error: [incompatible-method-override] "Definition is incompatible with `A.f`"
     override def f(self, b): ...
 
 # error: [missing-argument] "No argument provided for required parameter `b`"
@@ -150,7 +150,7 @@ class A:
     def f(self, a = []): ...
 
 class B(A):
-    # error: [invalid-method-override] "Definition is incompatible with `A.f`"
+    # error: [incompatible-method-override] "Definition is incompatible with `A.f`"
     override def f(self, a): ...
 ```
 
@@ -165,7 +165,7 @@ class A:
     def f(self, a = 1e400): ...
 
 class B(A):
-    # error: [invalid-method-override] "Definition is incompatible with `A.f`"
+    # error: [incompatible-method-override] "Definition is incompatible with `A.f`"
     override def f(self, a): ...
 ```
 
@@ -199,7 +199,7 @@ class A:
     def f(self, a=1): ...
 
 class B(A):
-    # error: [invalid-method-override] "Definition is incompatible with `A.f`"
+    # error: [incompatible-method-override] "Definition is incompatible with `A.f`"
     def f(self, a): ...
 
 # error: [missing-argument] "No argument provided for required parameter `a`"

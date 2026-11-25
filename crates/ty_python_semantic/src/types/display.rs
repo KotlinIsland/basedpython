@@ -3,7 +3,7 @@
 use crate::ProgramEnvironment;
 use crate::types::typevar::TypeVarSet;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::fmt::{self, Display, Formatter, Write};
 use std::rc::Rc;
@@ -53,6 +53,7 @@ use ty_python_core::semantic_index;
 
 /// Bound display expansion even when recursive specialization keeps changing the signature.
 const MAX_SIGNATURE_DISPLAY_DEPTH: usize = 4;
+const MAX_TUPLE_DISPLAY_ELEMENTS: usize = 256;
 
 /// A named item that can be either a class or a type alias.
 ///
@@ -181,6 +182,8 @@ pub struct DisplaySettings<'db> {
     visited_function_types: Rc<FxHashSet<FunctionType<'db>>>,
     /// Callable signatures can refer back to the same lambda through its lazy return type.
     visited_callable_types: Rc<FxHashSet<CallableType<'db>>>,
+    /// Tuple elements left to display in the current outermost tuple.
+    tuple_element_budget: Option<Rc<Cell<usize>>>,
     /// Whether to hide the return type of the outermost signature.
     /// Return types of nested callable types inside parameters are still shown.
     hide_return_type: bool,
@@ -298,6 +301,18 @@ impl<'db> DisplaySettings<'db> {
             visited_function_types: Rc::new(visited),
             ..self.clone()
         })
+    }
+
+    /// Returns settings for displaying this tuple's elements if they fit in the remaining budget.
+    /// Nested tuples share the budget because the same child can appear many times.
+    fn for_tuple_elements(&self, tuple: &TupleSpec<'db>) -> Option<Self> {
+        let mut settings = self.singleline();
+        let budget = settings
+            .tuple_element_budget
+            .get_or_insert_with(|| Rc::new(Cell::new(MAX_TUPLE_DISPLAY_ELEMENTS)));
+        let count = tuple.fixed_elements().len() + usize::from(tuple.is_variadic());
+        budget.set(budget.get().checked_sub(count)?);
+        Some(settings)
     }
 
     #[must_use]
@@ -742,7 +757,7 @@ impl<'db> AmbiguousNameCollector<'_, 'db> {
     fn record_type_variable(&self, db: &'db dyn Db, type_variable: BoundTypeVarInstance<'db>) {
         let identity = type_variable.identity(db);
         let name = identity.identity.name(db).as_str();
-        let scope = identity.binding_context.name(db);
+        let scope = identity.binding_context(db).name(db);
         let mut type_variables = self.type_variables.borrow_mut();
         match type_variables.entry(name) {
             Entry::Vacant(entry) => {
@@ -2869,11 +2884,11 @@ impl<'db> BoundTypeVarIdentity<'db> {
             }
             // `P.args` names the same `P` that a bare `P` does
             let in_scope = settings.type_params_in_scope.get(&match paramspec_attr {
-                Some(_) => self.without_paramspec_attr(db),
+                Some(_) => self.binder(),
                 None => self,
             });
             f.write_str(in_scope.map_or_else(|| self.identity.name(db), ast::name::Name::as_str))?;
-            let binding_context = self.binding_context;
+            let binding_context = self.binding_context(db);
             let scope_is_hidden = (settings.hide_type_variable_scopes
                 || basedpython_display_enabled())
                 && !settings
@@ -2936,6 +2951,10 @@ impl<'db> FmtDetailed<'db> for DisplayTuple<'_, 'db> {
         f.with_type(KnownClass::Tuple.to_class_literal(self.db, env))
             .write_str("tuple")?;
         f.write_char('[')?;
+        let Some(settings) = self.settings.for_tuple_elements(self.tuple) else {
+            f.set_invalid_type_annotation();
+            return f.write_str("...]");
+        };
         match self.tuple {
             TupleSpec::Fixed(tuple) => {
                 let elements = tuple.elements_slice();
@@ -2943,7 +2962,7 @@ impl<'db> FmtDetailed<'db> for DisplayTuple<'_, 'db> {
                     f.write_str("()")?;
                 } else {
                     elements
-                        .display_with(db, self.env, self.settings.singleline())
+                        .display_with(db, self.env, settings)
                         .fmt_detailed(f)?;
                 }
             }
@@ -2951,7 +2970,7 @@ impl<'db> FmtDetailed<'db> for DisplayTuple<'_, 'db> {
                 if !tuple.prefix_elements().is_empty() {
                     tuple
                         .prefix_elements()
-                        .display_with(db, self.env, self.settings.singleline())
+                        .display_with(db, self.env, settings.clone())
                         .fmt_detailed(f)?;
                     f.write_str(", ")?;
                 }
@@ -2959,7 +2978,7 @@ impl<'db> FmtDetailed<'db> for DisplayTuple<'_, 'db> {
                     VariableSegment::TypeVarTuple(typevar) => {
                         f.write_char('*')?;
                         Type::TypeVar(typevar)
-                            .display_with(db, self.env, self.settings.singleline())
+                            .display_with(db, self.env, settings.clone())
                             .fmt_detailed(f)?;
                     }
                     segment @ (VariableSegment::Homogeneous(_) | VariableSegment::Repeated(_)) => {
@@ -2974,7 +2993,7 @@ impl<'db> FmtDetailed<'db> for DisplayTuple<'_, 'db> {
                             f.write_char('[')?;
                         }
                         variable
-                            .display_with(db, self.env, self.settings.singleline())
+                            .display_with(db, self.env, settings.clone())
                             .fmt_detailed(f)?;
                         f.write_str(", ...")?;
                         if !tuple.prefix_elements().is_empty()
@@ -2988,7 +3007,7 @@ impl<'db> FmtDetailed<'db> for DisplayTuple<'_, 'db> {
                     f.write_str(", ")?;
                     tuple
                         .suffix_elements()
-                        .display_with(db, self.env, self.settings.singleline())
+                        .display_with(db, self.env, settings)
                         .fmt_detailed(f)?;
                 }
             }
@@ -4334,8 +4353,7 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
                 // Write parameter with range tracking
                 let param_name = parameter
                     .display_name()
-                    .map(|name| name.to_string())
-                    .unwrap_or_default();
+                    .map_or_default(|name| name.to_string());
                 parameter
                     .display_with(db, display.env, display.settings.singleline())
                     .fmt_detailed(&mut f.with_detail(TypeDetail::Parameter(param_name)))?;
@@ -4743,6 +4761,7 @@ impl<'db> FmtDetailed<'db> for DisplayUnionType<'_, 'db> {
             })
         };
         let mut condensed_types = vec![];
+        let mut seen_literals = FxHashSet::default();
         let mut condensed_element_count = 0usize;
         let mut subclass_of_types = vec![];
         let mut numeric_tower_element_count = 0usize;
@@ -4753,7 +4772,7 @@ impl<'db> FmtDetailed<'db> for DisplayUnionType<'_, 'db> {
             } else if let Some(literals) = self.condensable_literals(element) {
                 condensed_element_count += 1;
                 for literal in literals {
-                    if !condensed_types.contains(&literal) {
+                    if seen_literals.insert(literal) {
                         condensed_types.push(literal);
                     }
                 }
@@ -5467,9 +5486,9 @@ impl<'db> FmtDetailed<'db> for DisplayKnownInstanceRepr<'_, 'db> {
                 let set = constraints.load(db, self.env, interned_set.constraints(db));
                 if interned_set.detailed_display(db) {
                     write!(f, "[{}]", set.display(db, self.env))
-                } else if set.is_always_satisfied(db, self.env, TypeVarSet::None) {
+                } else if set.is_always_satisfied(db, self.env, TypeVarSet::All) {
                     f.write_str("[Literal[True]]")
-                } else if set.is_never_satisfied(db, self.env, TypeVarSet::None) {
+                } else if set.is_never_satisfied(db, self.env, TypeVarSet::All) {
                     f.write_str("[Literal[False]]")
                 } else {
                     f.write_str("[bool]")
@@ -5507,7 +5526,7 @@ impl<'db> FmtDetailed<'db> for DisplayKnownInstanceRepr<'_, 'db> {
                 f.with_type(KnownClass::UnionType.to_class_literal(db, self.env))
                     .write_str("types.UnionType")?;
                 f.write_str(" special-form")?;
-                if let Ok(ty) = union.union_type(db) {
+                if let Ok(ty) = union.union_type(db, self.env) {
                     f.write_str(" '")?;
                     ty.display(db, self.env).fmt_detailed(f)?;
                     f.write_char('\'')?;

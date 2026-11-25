@@ -3,19 +3,23 @@ use std::marker::PhantomData;
 use std::ops::{ControlFlow, Range};
 
 use indexmap::map::Slice;
+use ruff_index::Idx;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::types::constraints::paths::PathAssignments;
+use crate::types::constraints::sequents::SequentMap;
 use crate::types::constraints::support::Support;
 use crate::types::constraints::variables::{
-    AtomicConstraint, Constraint, ConstraintProvenance, UnsatisfiableBound,
+    AtomicConstraint, ConcreteEquivalenceBound, Constraint, ConstraintOperands,
+    ConstraintProvenance, UnsatisfiableBound, UnspecializedTypeVarPolicy,
 };
 use crate::types::constraints::{
-    ALWAYS_FALSE, ALWAYS_TRUE, Assignment, AtomicConstraintId, CandidateSolution,
-    CandidateSolutions, CandidateTypeVarSolution, CandidateTypeVarSolver,
-    ConstraintFailureEvidence, ConstraintSetStorage, InteriorNodeData, Node, NodeId,
-    SolutionLimits, SolutionValidity, SolutionViolation, SolutionViolationKind,
+    ALWAYS_FALSE, ALWAYS_TRUE, Assignment, AtomicConstraintId, BoundedSolutionLimits,
+    CandidateSearch, CandidateSolution, CandidateSolutions, CandidateTypeVarSolution,
+    CandidateTypeVarSolver, ConstraintFailureEvidence, ConstraintSetStorage, EvidenceSource,
+    InteriorNodeData, Node, NodeId, SolutionLimits, SolutionValidity, SolutionViolation,
+    SolutionViolationKind,
 };
 use crate::types::typevar::{TypeVarBoundOrConstraints, TypeVarConstraints, TypeVarSet};
 use crate::types::visitor::any_over_type_expanding_aliases;
@@ -70,20 +74,22 @@ impl<B> Break<B> {
 
 pub(super) struct SolutionWalker<'db, L> {
     source_orders: FxIndexSet<AtomicConstraintId>,
-    /// The relation before non-inferable variables are projected away. Used to recover the
-    /// original upper bounds for diagnostics, since projected paths can contain derived bounds
-    /// that obscure the original evidence.
+    /// The root of the relation. Used to recover the original upper bounds for diagnostics,
+    /// since derived bounds can obscure the original evidence.
     original_node: NodeId,
     inferable: TypeVarSet<'db>,
-    inferable_support: Support,
     limits: L,
+    /// Number of valid candidates still needed, if the caller can stop early.
+    remaining_valid: Option<usize>,
+    /// How many rejected paths can be rechecked within the traversal budget.
+    remaining_failed_paths: Option<usize>,
 
     declared_constraint_solutions: FxHashMap<BoundTypeVarIdentity<'db>, Type<'db>>,
 
     /// Nodes that we have already explored. We can't cache this only on the node ID, since the
     /// constraints that are in scope when we encounter the node can affect how we interpret its
-    /// downstream edges. But we also don't want to consider _all_ of the constraints on the path;
-    /// we only want to consider the ones that are relevant to the node and its descendants.
+    /// downstream edges. Even assignments to variables absent from the remaining subtree
+    /// can determine whether a solution satisfies the variables' declared bounds.
     explored_nodes: FxHashSet<ExploredNodeKey>,
 
     /// Nodes that we have already checked the satisfiability of.
@@ -91,12 +97,12 @@ pub(super) struct SolutionWalker<'db, L> {
 
     /// Candidate solutions for each satisfiable path in the BDD.
     ///
-    /// We will check these solutions against the declared upper bounds (TODO and constraints) of
-    /// all relevant typevars (both inferable and non-inferable). Note that we will still create a
-    /// candidate solution for satisfiable paths that do _not_ satisfy the upper bounds and
-    /// constraints. Those paths will have a [`validity`][CandidateSolution::validity] of
-    /// [`Invalid`][SolutionValidity::Invalid].
+    /// We check each path against the declared bounds and constraints of the typevars in scope.
+    /// A satisfiable path that violates a declaration can still produce a candidate whose
+    /// [`validity`][CandidateSolution::validity] is [`Invalid`][SolutionValidity::Invalid].
     pending: Vec<PendingCandidateSolution<'db>>,
+
+    unspecialized_type_var_policy: UnspecializedTypeVarPolicy,
 
     _phantom: PhantomData<&'db ()>,
 }
@@ -111,54 +117,76 @@ struct PendingCandidateSolution<'db> {
 }
 
 impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
-    pub(super) fn new(
+    pub(super) fn for_node(
         db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
         source_orders: FxIndexSet<AtomicConstraintId>,
         inferable: TypeVarSet<'db>,
         limits: L,
         original_node: NodeId,
-    ) -> Self {
-        let inferable_support = Support::from_typevar_set(db, storage, inferable);
-        Self {
+    ) -> (Self, PathAssignments) {
+        // Sequent discovery must also happen in source order. Sorting the collected paths is
+        // too late: sequent pairs are not commutative, and TDD traversal order can otherwise
+        // discard gradual evidence before solution extraction.
+        let path = original_node.path_assignments(db, env, storage, &source_orders);
+        let captures = inferable.captured_typevars(db, storage, || path.discovered_constraints());
+        let inferable = inferable.merge(db, captures);
+        let walker = Self {
             source_orders,
             original_node,
             inferable,
-            inferable_support,
             limits,
+            remaining_valid: None,
+            remaining_failed_paths: None,
             declared_constraint_solutions: FxHashMap::default(),
             explored_nodes: FxHashSet::default(),
             node_is_satisfiable_on_path_cache: FxHashMap::default(),
             pending: Vec::default(),
+            unspecialized_type_var_policy: UnspecializedTypeVarPolicy::Ignore,
             _phantom: PhantomData,
-        }
+        };
+        (walker, path)
     }
 
-    /// Returns an iterator of the positive and negative constraints on the current path
-    fn constrained_assignments(
-        path: &PathAssignments,
-    ) -> impl Iterator<Item = AtomicConstraintId> + Clone {
-        path.assignments
-            .iter()
-            .filter_map(|(assignment, _)| assignment.as_constrained())
+    pub(super) fn with_search(mut self, search: CandidateSearch) -> Self {
+        self.remaining_valid = match search {
+            CandidateSearch::All(_) => None,
+            CandidateSearch::FirstValid(limit) => Some(limit),
+        };
+        self
     }
 
-    /// Returns an iterator of the constraints on the current path that mention any typevar in the
-    /// given support
-    fn constrained_assignments_mentioning(
-        storage: &ConstraintSetStorage<'db>,
-        path: &PathAssignments,
-        support: &Support,
-    ) -> impl Iterator<Item = (Assignment<AtomicConstraintId>, AtomicConstraintId)> {
-        path.assignments
-            .iter()
-            .filter_map(|(assignment, (source_constraint, _))| {
-                let constraint = assignment.as_constrained()?;
-                let constraint_support = storage.constraint_support(constraint.into_inner());
-                constraint_support
-                    .overlaps_with(support)
-                    .then_some((*assignment, *source_constraint))
-            })
+    pub(super) fn with_unspecialized_type_var_policy(
+        mut self,
+        unspecialized_type_var_policy: UnspecializedTypeVarPolicy,
+    ) -> Self {
+        self.unspecialized_type_var_policy = unspecialized_type_var_policy;
+        self
+    }
+
+    /// With every atom on this path false, the diagram reaches its false terminal.
+    /// Add those assignments to the path and check whether they can hold together.
+    fn has_all_negative_counterexample(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &mut ConstraintSetStorage<'db>,
+        path: &mut PathAssignments,
+        atoms: &[AtomicConstraintId],
+    ) -> bool {
+        atoms.iter().all(|atom| {
+            path.assume(
+                db,
+                env,
+                storage,
+                self.inferable,
+                atom.when_false(),
+                self.unspecialized_type_var_policy,
+            )
+        }) && self
+            .pending_candidate_solution(db, env, storage, path, None)
+            .is_some()
     }
 
     pub(super) fn is_never_satisfied(
@@ -168,8 +196,20 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         storage: &mut ConstraintSetStorage<'db>,
         path: &mut PathAssignments,
         polarity: Polarity,
-        node: NodeId,
     ) -> ControlFlow<L::Break, bool> {
+        let node = self.original_node;
+        // Bounded callers account for each visit in the exact traversal.
+        if polarity == Polarity::Negative
+            && self.limits.traversal_budget().is_none()
+            && let Some(atoms) = node.all_negative_path_to_false(storage)
+        {
+            let snapshot = path.snapshot();
+            if self.has_all_negative_counterexample(db, env, storage, path, &atoms) {
+                return ControlFlow::Continue(false);
+            }
+            // Keep discovered rules for the fallback, as when backtracking to a sibling.
+            path.truncate(&snapshot);
+        }
         self.node_is_satisfiable_on_path(db, env, storage, path, polarity, node, None)
             .map_continue(|satisfiable| !satisfiable)
     }
@@ -187,10 +227,126 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         polarity: Polarity,
         node: NodeId,
     ) -> ControlFlow<L::Break> {
-        let validations = all_typevars
-            .map(|all_typevars| Validations::from_support(db, env, storage, all_typevars));
+        let validations = all_typevars.map(|all_typevars| {
+            Validations::from_support(db, env, storage, self.inferable, all_typevars)
+        });
         let validations = validations.as_ref();
+        self.remaining_failed_paths = None;
+        if polarity == Polarity::Positive
+            && path.assignments.is_empty()
+            && self.explored_nodes.is_empty()
+            && let Some(validations) = validations
+            && let Some((limits, exceeded)) = self.limits.traversal_budget()
+            && let Some((visits, bounds_per_path)) =
+                self.binary_lower_bound_visits(db, env, storage, node, validations, limits)
+        {
+            let Some(extra_visits) = limits.remaining_visits.checked_sub(visits) else {
+                return ControlFlow::Break(exceeded);
+            };
+            self.remaining_failed_paths = Some(extra_visits / bounds_per_path);
+        }
         self.visit_node_inner(db, env, storage, path, polarity, node, validations)
+    }
+
+    /// Count the visits required to validate independent binary choices of lower bounds, e.g.
+    /// `(A ≤ T or B ≤ T) and (C ≤ T or D ≤ T)`. Each rejected path repeats its lower-bound
+    /// scan during failure attribution.
+    fn binary_lower_bound_visits(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &ConstraintSetStorage<'db>,
+        mut node: NodeId,
+        validations: &Validations<'db>,
+        limits: &BoundedSolutionLimits,
+    ) -> Option<(usize, usize)> {
+        if limits.remaining_paths == 0
+            || validations.upper_bounds.len() != 1
+            || !validations.constrained.is_empty()
+        {
+            return None;
+        }
+        let (typevar, upper) = validations.upper_bounds.first()?;
+        let [upper] = upper.constraints.as_deref()? else {
+            return None;
+        };
+        if !typevar.is_inferable(db, self.inferable) {
+            return None;
+        }
+
+        let mut atoms = Vec::new();
+        let mut paths = 1usize;
+        // Checking pairs for sequents costs quadratic work in the number of atoms.
+        let max_atoms = limits.remaining_visits.isqrt();
+        while !node.is_terminal() {
+            if atoms.len() + 2 > max_atoms {
+                return None;
+            }
+            let first = storage.interior_node_data(node);
+            if first.if_false != ALWAYS_FALSE || first.if_uncertain.is_terminal() {
+                return None;
+            }
+            let second = storage.interior_node_data(first.if_uncertain);
+            if second.if_true != first.if_true
+                || second.if_uncertain != ALWAYS_FALSE
+                || second.if_false != ALWAYS_FALSE
+            {
+                return None;
+            }
+            // The single upper bound produces at most one candidate per leaf. The walk must
+            // visit at least this many leaves before it can finish or exceed the path budget.
+            paths = paths.saturating_mul(2).min(limits.remaining_paths);
+            atoms.extend([
+                first.constraint.as_atomic(storage)?,
+                second.constraint.as_atomic(storage)?,
+            ]);
+            node = first.if_true;
+        }
+        if node != ALWAYS_TRUE || atoms.is_empty() {
+            return None;
+        }
+        // The subtree connecting any P leaves has P - 1 forks where both sides are visited.
+        // Each such fork visits both TDD nodes. Each leaf visits its terminal and scans one
+        // lower bound per choice, even when only part of the full tree fits the path budget.
+        let bounds_per_path = atoms.len() / 2;
+        let visits = paths
+            .checked_mul(bounds_per_path + 1)?
+            .checked_add(2 * (paths - 1))?;
+        if visits.saturating_add(paths * bounds_per_path) <= limits.remaining_visits {
+            return None;
+        }
+        if !atoms.iter().all(|&atom| {
+            matches!(storage.atomic_constraint_data(atom), AtomicConstraint::ConcreteLower(lower)
+                if lower.typevar == *typevar
+                    && !any_over_type_expanding_aliases(db, env, lower.bound, Type::is_type_var))
+        }) {
+            return None;
+        }
+
+        // Without any sequent, each choice takes the ordinary edge and the positive constraints
+        // distinguish all visited states. Include the declared bound, which is added at every
+        // terminal, and use the same pair orientation as PathAssignments.
+        atoms.sort_unstable_by_key(|atom| self.source_orders.get_index_of(atom));
+        atoms.push(*upper);
+        for (i, &id) in atoms.iter().enumerate() {
+            let atom = storage.atomic_constraint_data(id);
+            if SequentMap::for_constraint(db, env, atom, self.inferable)
+                .is_some_and(|map| !map.sequents.is_empty())
+                || atoms[i + 1..].iter().any(|&other| {
+                    SequentMap::for_constraint_pair(
+                        db,
+                        env,
+                        atom,
+                        storage.atomic_constraint_data(other),
+                        self.inferable,
+                    )
+                    .is_some_and(|map| !map.sequents.is_empty())
+                })
+            {
+                return None;
+            }
+        }
+        Some((visits, bounds_per_path))
     }
 
     /// Visit a BDD node and all of its descendants, invoking the `process_satisfied` callback for
@@ -206,6 +362,9 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         node: NodeId,
         validations: Option<&Validations<'db>>,
     ) -> ControlFlow<L::Break> {
+        if self.remaining_valid == Some(0) {
+            return ControlFlow::Continue(());
+        }
         self.limits.visit_node()?;
         if let (Polarity::Positive, ALWAYS_FALSE) | (Polarity::Negative, ALWAYS_TRUE) =
             (polarity, node)
@@ -213,10 +372,7 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
             return ControlFlow::Continue(());
         }
 
-        // See if we've already visited this node on an "equivalent" path, where we only
-        // consider the typevars that can affect the solutions we'd find if we were to
-        // continue walking down the node.
-        let key = self.explored_node_key(storage, path, polarity, node, validations);
+        let key = Self::explored_node_key(path, polarity, node);
         let is_new = self.explored_nodes.insert(key);
         if !is_new {
             return ControlFlow::Continue(());
@@ -229,36 +385,6 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
             return self.validate_solutions(db, env, storage, path, validations);
         }
 
-        // Next see if anything in this node can affect the solution we've already
-        // calculated on the current path.
-        let mut visible_typevars = self.inferable_support.clone();
-        visible_typevars.close_over_constraints(
-            storage,
-            Self::constrained_assignments(path).map(AtomicConstraintId::into_inner),
-        );
-        let node_can_affect_result = storage
-            .node_support(node)
-            .is_some_and(|node_support| visible_typevars.overlaps_with(node_support));
-
-        if !node_can_affect_result {
-            // This node cannot affect the solution we've found. Make sure that the node has
-            // _at least one_ satisfiable path, without walking them all. As long as it does,
-            // we can report the solution we have so far as-is.
-            if self.node_is_satisfiable_on_path(
-                db,
-                env,
-                storage,
-                path,
-                polarity,
-                node,
-                validations,
-            )? {
-                return self.validate_solutions(db, env, storage, path, validations);
-            }
-            return ControlFlow::Continue(());
-        }
-
-        // At this point we actually have to walk the outgoing edges of this node.
         self.visit_constraint(
             db,
             env,
@@ -280,6 +406,7 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         path: &mut PathAssignments,
         validations: Option<&Validations<'db>>,
     ) -> ControlFlow<L::Break> {
+        let initially_pending = self.pending.len();
         let satisfied = Cell::new(false);
         self.validate_satisfied_path(
             db,
@@ -295,6 +422,12 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
             },
         )
         .map_break(Break::expect_limits)?;
+
+        // Validation can retract tentative candidates while choosing a declared constraint.
+        // Count the valid candidates it kept before appending any failures for diagnostics.
+        if let Some(remaining) = &mut self.remaining_valid {
+            *remaining = remaining.saturating_sub(self.pending.len() - initially_pending);
+        }
 
         // If this path is not satisfied, we want to identify which particular upper
         // bounds or constraints were violated. To do that, we have to re-check this
@@ -372,7 +505,7 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
             return ControlFlow::Continue(());
         }
 
-        let key = self.explored_node_key(storage, path, polarity, node, validations);
+        let key = Self::explored_node_key(path, polarity, node);
         if let Some(result) = self.node_is_satisfiable_on_path_cache.get(&key) {
             return bool_into_break(*result);
         }
@@ -421,34 +554,20 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
     }
 
     fn explored_node_key(
-        &mut self,
-        storage: &mut ConstraintSetStorage<'db>,
-        path: &mut PathAssignments,
+        path: &PathAssignments,
         polarity: Polarity,
         node: NodeId,
-        validations: Option<&Validations<'db>>,
     ) -> ExploredNodeKey {
-        let mut relevant_typevars = self.inferable_support.clone();
-        // Declared domains can invalidate a path even when their typevars neither
-        // contribute a solution nor occur in the remaining subtree. Such paths must
-        // not share a cache entry with paths that satisfy those domains.
-        if let Some(validations) = validations {
-            relevant_typevars |= &validations.support;
+        // Every atom has an inferable subject, so every assignment can affect the solution.
+        let mut relevant_path = Vec::with_capacity(path.assignments.len());
+        for (assignment, (source, _)) in &path.assignments {
+            if assignment.as_constrained().is_some() {
+                relevant_path.push((*assignment, *source));
+            }
         }
-        let node_support = storage.node_support(node);
-        if let Some(node_support) = node_support {
-            relevant_typevars |= node_support;
-        }
-        relevant_typevars.close_over_constraints(
-            storage,
-            Self::constrained_assignments(path).map(AtomicConstraintId::into_inner),
-        );
-        let mut relevant_path: Box<[_]> =
-            Self::constrained_assignments_mentioning(storage, path, &relevant_typevars).collect();
-        relevant_path.sort_unstable_by_key(|(assignment, _)| {
-            assignment.constraint().into_inner().ordering()
-        });
-        (polarity, node, relevant_path)
+        // Constraint IDs give us a canonical order within this walk.
+        relevant_path.sort_unstable_by_key(|(assignment, _)| assignment.constraint().index());
+        (polarity, node, relevant_path.into_boxed_slice())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -491,6 +610,13 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         constraint: AtomicConstraintId,
         process_node: &ProcessNode<'_, 'db, L, B, ()>,
     ) -> ControlFlow<B> {
+        debug_assert!(
+            storage
+                .atomic_constraint_data(constraint)
+                .subjects()
+                .all(|subject| subject.is_inferable(db, self.inferable)),
+            "solver encountered a constraint on a fixed type variable",
+        );
         // The repetitive nature of the visit_atomic_edge calls is intentional; in the negative
         // polarity case, it's important that we not construct the `if_false` edge sink unless we
         // actually need to visit it.
@@ -567,7 +693,9 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
             db,
             env,
             storage,
+            self.inferable,
             assignment,
+            self.unspecialized_type_var_policy,
             |storage, path, _new_range, found_conflict| {
                 if found_conflict {
                     return ControlFlow::Continue(());
@@ -609,7 +737,9 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
             db,
             env,
             storage,
+            self.inferable,
             constraint.when_true(),
+            self.unspecialized_type_var_policy,
             |storage, path, _new_range, found_conflict| {
                 if !found_conflict {
                     self.visit_constraints_and_then(
@@ -627,6 +757,7 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
     }
 
     fn candidate_evidence(
+        &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
@@ -636,13 +767,20 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         let mut evidence = CandidateTypeVarSolver::default();
         for constraint in constraints {
             let constraint = storage.atomic_constraint_data(constraint);
-            if constraint.provides_bound_for(db, bound_typevar)
-                && constraint.provenance() == ConstraintProvenance::Evidence
+            if constraint
+                .subjects()
+                .any(|subject| subject.is_same_typevar_as(db, bound_typevar))
+                && constraint.provides_candidate_evidence(
+                    db,
+                    env,
+                    constraint.as_concrete().map(|(_, bound)| bound),
+                    UnspecializedTypeVarPolicy::Ignore,
+                )
             {
                 evidence.add_constraint(db, bound_typevar, constraint);
             }
         }
-        evidence.finish(db, env, storage, bound_typevar)
+        evidence.finish(db, env, storage, bound_typevar, self.inferable)
     }
 
     /// Check an inferable variable's lower bound against its declared upper bound without
@@ -669,30 +807,20 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         let Some(bound) = bound_typevar.typevar(db).upper_bound(db, env) else {
             return ControlFlow::Continue(true);
         };
-        // TODO: ParamSpecs can capture generic callables whose type variables need to be solved
-        // together with the forwarded arguments and return type. Until then, this check can reject
-        // valid calls by treating those variables as fixed. Preserve the existing behavior whenever
-        // a ParamSpec is inferable. See https://github.com/astral-sh/ty/issues/4508.
-        if self
-            .inferable
-            .iter(db)
-            .any(|typevar| typevar.is_paramspec(db))
-        {
-            return ControlFlow::Continue(true);
-        }
         let mut lower_bounds = SmallVec::<[(usize, Type<'db>); 4]>::new();
         let mut has_lower_inference = false;
         let mut has_symbolic_lower = false;
         // Inference or mixed lower bounds determine whether a solution is chosen, but validity
         // lower bounds also contribute to that solution.
         for (constraint, source) in path.positive_constraints() {
+            // `binary_lower_bound_visits` counts this visit for every bound on an eligible path.
             self.limits.visit_node().map_break(Break::Limits)?;
             if path.constraint_is_substituted(constraint) {
                 continue;
             }
             let data = storage.atomic_constraint_data(constraint);
             if let Some(lower) = data.lower_bound_for(db, bound_typevar) {
-                has_lower_inference |= data.provenance() != ConstraintProvenance::Validity;
+                has_lower_inference |= data.provenance() != ConstraintProvenance::VALIDITY;
                 has_symbolic_lower |=
                     any_over_type_expanding_aliases(db, env, lower, Type::is_type_var);
                 let source_order = self
@@ -733,15 +861,15 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         if node == ALWAYS_FALSE {
             return ControlFlow::Continue(false);
         }
-        self.source_orders
-            .extend(storage.calculate_source_orders(source_order));
+        let source_orders = storage.calculate_source_orders(source_order);
+        self.source_orders.extend(&source_orders);
         // Test the negation from an empty path: the evidence path may itself constrain a fixed
         // typevar, but the declared bound has to hold for every allowed specialization of it.
         let validations = storage
             .node_support(node)
             .cloned()
-            .map(|support| Validations::from_support(db, env, storage, &support));
-        let mut relation_path = node.path_assignments(db, env, storage, source_order);
+            .map(|support| Validations::from_support(db, env, storage, self.inferable, &support));
+        let mut relation_path = node.path_assignments(db, env, storage, &source_orders);
         let has_counterexample = self
             .node_is_satisfiable_on_path(
                 db,
@@ -774,9 +902,10 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
             ),
             None => (ALWAYS_TRUE, None),
         };
-        let (when_upper, when_upper_source_order) = evidence.upper.iter_evidence().fold(
-            (ALWAYS_TRUE, None),
-            |(when, when_source_order), upper| {
+        let (when_upper, when_upper_source_order) = evidence
+            .upper
+            .iter_evidence_without_validity(EvidenceSource::All)
+            .fold((ALWAYS_TRUE, None), |(when, when_source_order), upper| {
                 let (when_upper, when_upper_source_order) = storage.load(
                     db,
                     env,
@@ -786,8 +915,7 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
                 let when_source_order =
                     storage.ordered_source_order(when_source_order, when_upper_source_order);
                 (when, when_source_order)
-            },
-        );
+            });
         let when = when_lower.and(storage, when_upper);
         let when_source_order =
             storage.ordered_source_order(when_lower_source_order, when_upper_source_order);
@@ -805,7 +933,7 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         evidence: &CandidateTypeVarSolution<'db>,
         constrained: &Constrained<'db>,
     ) -> ControlFlow<L::Break, Option<ConstraintFailureEvidence<'db>>> {
-        if let Some(lower) = evidence.inference_lower(db, env)
+        if let Some(lower) = evidence.inference_lower()
             && constrained.declared_constraints.iter().all(|declared| {
                 let when = lower.when_assignable_to_owned(
                     db,
@@ -854,10 +982,14 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
                 continue;
             };
             let constraint = storage.atomic_constraint_data(constraint_id);
-            if constraint.provenance() != ConstraintProvenance::Evidence {
-                continue;
-            }
-            if let Some(upper) = constraint.upper_bound_for(db, bound_typevar) {
+            if let Some(upper) = constraint.upper_bound_for(db, bound_typevar)
+                && constraint.provides_candidate_evidence(
+                    db,
+                    env,
+                    Some(upper),
+                    UnspecializedTypeVarPolicy::Ignore,
+                )
+            {
                 let order = self
                     .source_orders
                     .get_index_of(&constraint_id)
@@ -899,7 +1031,10 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         }
         // The solver can still establish an upper-bound failure after projection, even when the
         // original relation has alternatives or no longer contains the individual clauses.
-        let inferred_upper: Vec<_> = evidence.upper.iter_evidence().collect();
+        let inferred_upper: Vec<_> = evidence
+            .upper
+            .iter_evidence_without_validity(EvidenceSource::All)
+            .collect();
         ControlFlow::Continue(
             excludes_every_constraint(storage, &inferred_upper)
                 .then_some(ConstraintFailureEvidence::UpperUnknown),
@@ -1036,7 +1171,7 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         // Note that a fixed caller typevar can only be preserved when its constraints are a subset
         // of this typevar's constraints. A bounded typevar may specialize below its bound, so it
         // must be promoted to an individual declared constraint instead.
-        let Some(evidence) = Self::candidate_evidence(
+        let Some(evidence) = self.candidate_evidence(
             db,
             env,
             storage,
@@ -1048,44 +1183,135 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
             // constraints can possibly be satisfied.
             return ControlFlow::Continue(());
         };
-        let has_no_evidence = evidence.evidence_lower.is_none() && !evidence.upper.has_evidence();
-        let is_preservable_typevar = |ty| {
-            let Type::TypeVar(typevar) = ty else {
-                return false;
-            };
-            typevar.is_inferable(db, self.inferable)
-                || typevar
-                    .typevar(db)
-                    .constraints(db, env)
-                    .is_some_and(|actual_constraints| {
-                        actual_constraints.iter().all(|actual| {
-                            constrained_typevar
-                                .declared_constraints
-                                .iter()
-                                .any(|declared| {
-                                    actual.is_equivalent_to(db, env, declared.constrained_ty)
-                                })
-                        })
-                    })
+        // A caller's constrained U can be the solution for T for every choice of U.
+        // For example, U: (int, str) satisfies T: (int, str, bytes), even though neither
+        // T = int nor T = str works for every U.
+        let inferable = self.inferable;
+        let is_witness = |ty: Type<'db>| {
+            ty.as_typevar().is_some_and(|var| {
+                !var.is_inferable(db, inferable)
+                    && var.can_specialize_typevar(db, env, bound_typevar)
+            })
         };
-        let contains_preservable_typevar =
-            |ty| any_over_type(db, env, ty, false, is_preservable_typevar);
-        let has_bare_preservable_typevar_evidence =
-            evidence.evidence_lower.is_some_and(is_preservable_typevar)
-                || evidence
-                    .as_single_upper_bound(db, env)
-                    .is_some_and(is_preservable_typevar);
-        let has_non_concrete_evidence = has_no_evidence
-            || evidence.has_only_non_concrete_evidence == Some(true)
-            || has_bare_preservable_typevar_evidence;
+        let mut witnesses = SmallVec::<[_; 2]>::new();
+        if inferable != TypeVarSet::All {
+            let bounds = path.positive_constraints().filter_map(|(id, _)| {
+                let (subject, ty) = storage.atomic_constraint_data(id).as_concrete()?;
+                subject.is_same_typevar_as(db, bound_typevar).then_some(ty)
+            });
+            // Prefer the combined lower bound when both ends of the range are possible solutions.
+            for ty in evidence.evidence_lower.into_iter().chain(bounds) {
+                if is_witness(ty) && !witnesses.contains(&ty) {
+                    witnesses.push(ty);
+                }
+            }
+        }
+        let try_witness = |this: &mut Self,
+                           storage: &mut ConstraintSetStorage<'db>,
+                           path: &mut PathAssignments,
+                           witness: Type<'db>| {
+            let satisfied = Cell::new(false);
+            let check_candidate: &ProcessSatisfied<'_, 'db, L, Break<L::Break>> =
+                &|this, storage, path| {
+                    if this
+                        .pending_candidate_solution(db, env, storage, path, None)
+                        .is_some()
+                    {
+                        satisfied.set(true);
+                        return process_satisfied(this, storage, path);
+                    }
+                    ControlFlow::Continue(())
+                };
 
-        if has_non_concrete_evidence {
-            let has_preservable_typevar_evidence = evidence
-                .evidence_lower
-                .is_some_and(contains_preservable_typevar)
-                || evidence
-                    .as_single_upper_bound(db, env)
-                    .is_some_and(contains_preservable_typevar);
+            // With a lower bound L, prefer a declared choice C over a fixed U if
+            // L <= C <= U for every specialization. If L is U itself, it is already
+            // the narrowest possible solution.
+            //
+            // TODO: Rank viable fixed typevars and declared choices together in
+            // `preferred_constraint`. Stop at the first valid candidate only when
+            // it is preferred over all remaining candidates.
+            if let Some(lower) = evidence.evidence_lower
+                && lower != witness
+                && let Some(preferred) =
+                    constrained_typevar.preferred_constraint(db, env, true, |idx| {
+                        let declared = &constrained_typevar.declared_constraints[idx];
+                        declared.constraints.is_some()
+                            && lower.is_subtype_of(db, env, declared.constrained_ty)
+                            && declared.constrained_ty.is_subtype_of(db, env, witness)
+                    })
+            {
+                this.validate_single_declared_constraint(
+                    db,
+                    env,
+                    storage,
+                    path,
+                    bound_typevar,
+                    &evidence,
+                    &constrained_typevar.declared_constraints[preferred],
+                    constrained,
+                    check_candidate,
+                )?;
+                if satisfied.get() {
+                    return ControlFlow::Continue(true);
+                }
+            }
+
+            let equality = ConcreteEquivalenceBound::new(
+                ConstraintProvenance::VALIDITY,
+                bound_typevar,
+                witness,
+            );
+            let equality = storage.intern_atomic_constraint(db, env, equality.into());
+            this.visit_constraints_and_then(
+                db,
+                env,
+                storage,
+                path,
+                &[equality],
+                &|this, storage, path| {
+                    this.validate_constrained(db, env, storage, path, constrained, check_candidate)
+                },
+            )?;
+            ControlFlow::Continue(satisfied.into_inner())
+        };
+        for &witness in &witnesses {
+            if try_witness(self, storage, path, witness)? {
+                return ControlFlow::Continue(());
+            }
+        }
+
+        let has_no_evidence = evidence.evidence_lower.is_none()
+            && !evidence
+                .upper
+                .has_evidence_without_validity(EvidenceSource::All);
+        let is_preservable_typevar = |typevar: BoundTypeVarInstance<'db>| {
+            typevar.can_specialize_typevar(db, env, bound_typevar)
+                || (typevar.is_inferable(db, self.inferable)
+                    && bound_typevar.can_specialize_typevar(db, env, typevar))
+        };
+        let mut bounds = evidence
+            .evidence_lower
+            .into_iter()
+            .chain(evidence.as_single_upper_bound(db, env));
+        let mut try_family_solution =
+            has_no_evidence || evidence.has_only_non_concrete_evidence == Some(true);
+        for peer in bounds.clone().filter_map(Type::as_typevar) {
+            if is_preservable_typevar(peer) {
+                try_family_solution = true;
+            } else if peer.is_inferable(db, self.inferable) {
+                // Neither variable can stand for this family. Checking individual alternatives
+                // retains directional assignments such as `bool <= int`.
+                try_family_solution = false;
+                break;
+            }
+        }
+
+        if try_family_solution {
+            let has_preservable_typevar_evidence = bounds.any(|ty| {
+                any_over_type(db, env, ty, false, |ty| {
+                    ty.as_typevar().is_some_and(is_preservable_typevar)
+                })
+            });
 
             let mut potentially_satisfied_constraint_count = 0;
             for declared_constraint in &constrained_typevar.declared_constraints {
@@ -1280,13 +1506,29 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
             constraint_solutions.push(start..end);
         }
 
-        // Fast path: If exactly one constraint was satisfied, we can return its solutions
-        // immediately. If _no_ constraints were satisfied, we can return its _lack_ of solutions
-        // immediately.
         let satisfied_constraint_count = constraint_satisfied
             .iter()
             .filter(|satisfied| **satisfied)
             .count();
+        // For `T <= U | None`, `T = U` may work even if no single declared choice does.
+        // Try these witnesses last so `T <= U | int` can still select a declared `int`.
+        // Keep the union intact when checking each witness against the full path.
+        if satisfied_constraint_count == 0 && inferable != TypeVarSet::All {
+            for witness in evidence
+                .upper
+                .iter_evidence(EvidenceSource::All)
+                .filter_map(|ty| ty.resolve_type_alias(db).as_union())
+                .flat_map(|union| union.elements(db).iter().copied())
+            {
+                if !is_witness(witness) || witnesses.contains(&witness) {
+                    continue;
+                }
+                if try_witness(self, storage, path, witness)? {
+                    return ControlFlow::Continue(());
+                }
+                witnesses.push(witness);
+            }
+        }
         if satisfied_constraint_count <= 1 {
             return ControlFlow::Continue(());
         }
@@ -1420,52 +1662,34 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
 
         for (constraint, _) in typevars {
             let constraint = storage.atomic_constraint_data(constraint);
-            match constraint {
-                AtomicConstraint::ConcreteLower(lower) => {
-                    if lower.typevar.is_inferable(db, self.inferable) {
-                        let solver = mappings.entry(lower.typevar).or_default();
-                        solver.add_constraint(db, lower.typevar, constraint);
-                    }
+            let mut add_bound = |typevar, bound| {
+                if constraint.provides_candidate_bound(
+                    db,
+                    env,
+                    Some(bound),
+                    self.unspecialized_type_var_policy,
+                ) {
+                    mappings
+                        .entry(typevar)
+                        .or_default()
+                        .add_constraint(db, typevar, constraint);
                 }
-                AtomicConstraint::ConcreteUpper(upper) => {
-                    if upper.typevar.is_inferable(db, self.inferable) {
-                        let solver = mappings.entry(upper.typevar).or_default();
-                        solver.add_constraint(db, upper.typevar, constraint);
+            };
+
+            let (left, right) = match constraint.operands() {
+                ConstraintOperands::Concrete(typevar, bound) => {
+                    if typevar.is_inferable(db, self.inferable) {
+                        add_bound(typevar, bound);
                     }
+                    continue;
                 }
-                AtomicConstraint::ConcreteEquivalence(equivalence) => {
-                    if equivalence.typevar.is_inferable(db, self.inferable) {
-                        let solver = mappings.entry(equivalence.typevar).or_default();
-                        solver.add_constraint(db, equivalence.typevar, constraint);
-                    }
-                }
-                AtomicConstraint::TypeVarRange(bound) => {
-                    // A direct relationship between an inferable and non-inferable typevar must
-                    // contribute bounds for both endpoints. Contextual inference relies on the
-                    // reverse, non-inferable binding to preserve relationships to outer typevars.
-                    if bound.left.is_inferable(db, self.inferable)
-                        || bound.right.is_inferable(db, self.inferable)
-                    {
-                        let solver = mappings.entry(bound.left).or_default();
-                        solver.add_constraint(db, bound.left, constraint);
-                        let solver = mappings.entry(bound.right).or_default();
-                        solver.add_constraint(db, bound.right, constraint);
-                    }
-                }
-                AtomicConstraint::TypeVarEquivalence(bound) => {
-                    // A direct relationship between an inferable and non-inferable typevar must
-                    // contribute bounds for both endpoints. Contextual inference relies on the
-                    // reverse, non-inferable binding to preserve relationships to outer typevars.
-                    let (left, right) = bound.in_builder(db, storage);
-                    if left.is_inferable(db, self.inferable)
-                        || right.is_inferable(db, self.inferable)
-                    {
-                        let solver = mappings.entry(left).or_default();
-                        solver.add_constraint(db, left, constraint);
-                        let solver = mappings.entry(right).or_default();
-                        solver.add_constraint(db, right, constraint);
-                    }
-                }
+                ConstraintOperands::TypeVarRange(bound) => (bound.left, bound.right),
+                ConstraintOperands::TypeVarEquivalence(bound) => bound.in_builder(db, storage),
+            };
+
+            if left.is_inferable(db, self.inferable) || right.is_inferable(db, self.inferable) {
+                add_bound(left, Type::TypeVar(right));
+                add_bound(right, Type::TypeVar(left));
             }
         }
 
@@ -1473,7 +1697,8 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         let typevars: Option<Box<[_]>> = mappings
             .into_iter()
             .map(|(bound_typevar, solver)| {
-                let mut solution = solver.finish(db, env, storage, bound_typevar)?;
+                let mut solution =
+                    solver.finish(db, env, storage, bound_typevar, self.inferable)?;
                 let argument = match self
                     .declared_constraint_solutions
                     .get(&bound_typevar.identity(db))
@@ -1484,7 +1709,7 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
                     }
                     None => solution
                         .has_lower_inference()
-                        .then(|| solution.effective_lower(db, env)),
+                        .then(|| solution.effective_lower(db, env, EvidenceSource::All)),
                 };
 
                 if let Some(typevar_violations) = typevar_violations
@@ -1549,6 +1774,14 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         upper_bounds: &Slice<BoundTypeVarInstance<'db>, UpperBound>,
         constrained: &Slice<BoundTypeVarInstance<'db>, Constrained<'db>>,
     ) -> ControlFlow<L::Break> {
+        if let Some(remaining) = &mut self.remaining_failed_paths
+            && let Some((_, exceeded)) = self.limits.traversal_budget()
+        {
+            let Some(next) = remaining.checked_sub(1) else {
+                return ControlFlow::Break(exceeded);
+            };
+            *remaining = next;
+        }
         let mut violations = FxHashMap::default();
 
         for (bound_typevar, upper_bound) in upper_bounds {
@@ -1582,7 +1815,7 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
         let mut inference_constraints: Vec<_> = path.positive_constraints().collect();
         inference_constraints.sort_by_key(|(_, source)| self.source_orders.get_index_of(source));
         for (bound_typevar, constrained_typevar) in constrained {
-            let Some(evidence) = Self::candidate_evidence(
+            let Some(evidence) = self.candidate_evidence(
                 db,
                 env,
                 storage,
@@ -1685,8 +1918,6 @@ impl<'db, L: SolutionLimits> SolutionWalker<'db, L> {
 /// Validations that must be verified for each candidate solution.
 #[derive(Default)]
 struct Validations<'db> {
-    /// Type variables whose assignments can affect declared-domain validation.
-    support: Support,
     upper_bounds: FxIndexMap<BoundTypeVarInstance<'db>, UpperBound>,
     constrained: FxIndexMap<BoundTypeVarInstance<'db>, Constrained<'db>>,
 }
@@ -1712,6 +1943,7 @@ impl<'db> Validations<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
+        inferable: TypeVarSet<'db>,
         all_typevars: &Support,
     ) -> Self {
         let mut result = Self::default();
@@ -1720,10 +1952,14 @@ impl<'db> Validations<'db> {
         while let Some(typevar) = typevar_queue.pop() {
             seen_typevars.insert(typevar);
             let bound_typevar = storage.typevar_data(typevar);
+            if !bound_typevar.is_inferable(db, inferable) {
+                continue;
+            }
             result.add_typevar(
                 db,
                 env,
                 storage,
+                inferable,
                 &mut typevar_queue,
                 &mut seen_typevars,
                 bound_typevar,
@@ -1732,11 +1968,13 @@ impl<'db> Validations<'db> {
         result
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn add_typevar(
         &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
+        inferable: TypeVarSet<'db>,
         typevar_queue: &mut Support,
         seen_typevars: &mut Support,
         bound_typevar: BoundTypeVarInstance<'db>,
@@ -1745,12 +1983,12 @@ impl<'db> Validations<'db> {
         else {
             return;
         };
-        self.support.insert(storage.typevar_id(db, bound_typevar));
         match bound_or_constraints {
             TypeVarBoundOrConstraints::UpperBound(bound) => self.add_upper_bound(
                 db,
                 env,
                 storage,
+                inferable,
                 typevar_queue,
                 seen_typevars,
                 bound_typevar,
@@ -1760,6 +1998,7 @@ impl<'db> Validations<'db> {
                 db,
                 env,
                 storage,
+                inferable,
                 typevar_queue,
                 seen_typevars,
                 bound_typevar,
@@ -1774,7 +2013,6 @@ impl<'db> Validations<'db> {
         storage: &mut ConstraintSetStorage<'db>,
         typevar_queue: &mut Support,
         seen_typevars: &mut Support,
-        support: &mut Support,
         constraints: impl Iterator<Item = Result<AtomicConstraint<'db>, UnsatisfiableBound>>,
     ) -> ValidationConstraints {
         let constraints: ValidationConstraints = constraints
@@ -1789,7 +2027,6 @@ impl<'db> Validations<'db> {
         // set of typevars to check.
         for constraint in constraints.iter().flatten() {
             let constraint_support = storage.constraint_support(constraint.into_inner());
-            *support |= constraint_support;
             let new_typevars = constraint_support - &*seen_typevars;
             *typevar_queue |= &new_typevars;
         }
@@ -1803,6 +2040,7 @@ impl<'db> Validations<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
+        inferable: TypeVarSet<'db>,
         typevar_queue: &mut Support,
         seen_typevars: &mut Support,
         bound_typevar: BoundTypeVarInstance<'db>,
@@ -1812,9 +2050,10 @@ impl<'db> Validations<'db> {
             let constraints = AtomicConstraint::new_upper_bound(
                 db,
                 env,
-                ConstraintProvenance::Validity,
+                ConstraintProvenance::VALIDITY,
                 bound_typevar,
                 bound,
+                inferable,
             );
             let constraints = Self::intern_typevar_constraints(
                 db,
@@ -1822,7 +2061,6 @@ impl<'db> Validations<'db> {
                 storage,
                 typevar_queue,
                 seen_typevars,
-                &mut self.support,
                 constraints,
             );
             UpperBound { constraints }
@@ -1835,6 +2073,7 @@ impl<'db> Validations<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
+        inferable: TypeVarSet<'db>,
         typevar_queue: &mut Support,
         seen_typevars: &mut Support,
         bound_typevar: BoundTypeVarInstance<'db>,
@@ -1848,9 +2087,10 @@ impl<'db> Validations<'db> {
                     let constraints = AtomicConstraint::new_equivalence_bound(
                         db,
                         env,
-                        ConstraintProvenance::Validity,
+                        ConstraintProvenance::VALIDITY,
                         bound_typevar,
                         constrained_ty,
+                        inferable,
                     );
                     let constraints = Self::intern_typevar_constraints(
                         db,
@@ -1858,7 +2098,6 @@ impl<'db> Validations<'db> {
                         storage,
                         typevar_queue,
                         seen_typevars,
-                        &mut self.support,
                         constraints,
                     );
                     DeclaredConstraint {

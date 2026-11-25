@@ -173,8 +173,8 @@ top-level `rules` and `analysis`
 
 ## per-file configuration
 
-a [PEP 723](https://peps.python.org/pep-0723/) script carries its own
-configuration, which applies to that file alone:
+a [PEP 723](https://peps.python.org/pep-0723/) script can carry its own
+configuration, which then applies to that file in place of the project's:
 
 ```by
 # /// script
@@ -185,13 +185,18 @@ configuration, which applies to that file alone:
 print(4 / 0)
 ```
 
-the block is a layer, not a replacement: every rule it does not mention is
-whatever the project says. it beats the project's top-level `rules` and
-`analysis`, and loses to an `[[overrides]]` entry that matches the file and to
-anything given on the command line
+a script with a `[tool.basedpython]` or `[tool.ty]` table ignores the project's
+configuration, its `[[overrides]]` included, so a rule the table does not
+mention is at its default. an empty table is enough to check a script apart from
+its project. the command line and the editor still win over the table, the
+user-level configuration still fills in under it, and an explicit
+`--config-file` replaces it
 
-unlike an override, the block can also choose the preset the script's `rules`
-and `analysis` start from:
+a script with neither table is configured by its project like any other file,
+and an `[[overrides]]` entry that matches it applies
+
+the table can also choose the preset the script's `rules` and `analysis` start
+from:
 
 ```by
 # /// script
@@ -200,8 +205,6 @@ and `analysis` start from:
 # ///
 ```
 
-the script's preset replaces the project's for that script alone. every rule
-and analysis option the block, the project or an override sets explicitly still
-wins over it, as it would over the project's preset. a preset also decides which
-rules exist, so a rule the script's preset leaves out, set anywhere, is reported
+the script's preset replaces the project's for that script alone. a preset also
+decides which rules exist, so a rule the script's preset leaves out is reported
 as an `unknown-rule` and does not apply to the script

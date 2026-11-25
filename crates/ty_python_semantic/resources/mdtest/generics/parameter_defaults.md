@@ -373,7 +373,7 @@ def get(t: object = 1, u: int = 0) -> object:
 reveal_type(get())  # revealed: Literal[1]
 
 @overload
-def mismatched[T](t: T = 1) -> T: ...  # snapshot: invalid-overload
+def mismatched[T](t: T = 1) -> T: ...  # snapshot: inconsistent-overload-implementation
 @overload
 def mismatched(t: int, u: int) -> int: ...
 def mismatched(t: object = "a", u: int = 0) -> object:
@@ -381,10 +381,10 @@ def mismatched(t: object = "a", u: int = 0) -> object:
 ```
 
 ```snapshot
-error[invalid-overload]: Implementation's default for parameter `t` does not fit this overload's default: expected `Literal[1]`, found `Literal["a"]`
+error[inconsistent-overload-implementation]: Implementation's default for parameter `t` does not fit this overload's default: expected `Literal[1]`, found `Literal["a"]`
   --> src/mdtest_snippet.py:13:5
    |
-13 | def mismatched[T](t: T = 1) -> T: ...  # snapshot: invalid-overload
+13 | def mismatched[T](t: T = 1) -> T: ...  # snapshot: inconsistent-overload-implementation
    |     ^^^^^^^^^^    -------- Overload's default declared here
 14 | @overload
 15 | def mismatched(t: int, u: int) -> int: ...
@@ -412,7 +412,7 @@ class Same(A):
 
 class Different(A):
     @override
-    # error: [invalid-method-override]
+    # error: [incompatible-method-override]
     def m[T](self, t: T = "a") -> T:
         return t
 

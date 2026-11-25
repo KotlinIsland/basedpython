@@ -184,6 +184,7 @@ fn write_answer(response: &CheckResponse, printer: Printer) -> std::io::Result<(
 
 fn severity(level: SeverityLevel) -> Severity {
     match level {
+        SeverityLevel::Hint => Severity::Hint,
         SeverityLevel::Info => Severity::Info,
         SeverityLevel::Warning => Severity::Warning,
         SeverityLevel::Error => Severity::Error,

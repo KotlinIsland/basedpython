@@ -78,7 +78,7 @@ pub(crate) fn declared_conformances<'db>(
 /// conforms yet".
 #[salsa::tracked(
     returns(deref),
-    cycle_initial = |_, _, _| Box::default(),
+    cycle_initial = |_, _, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size
 )]
 pub(crate) fn visible_conformances<'db>(
@@ -103,7 +103,7 @@ pub(crate) fn visible_conformances<'db>(
 /// `_by_conform(...)` call is what puts it in the registry. A module that
 /// declares one therefore cannot be imported lazily, or the conformance simply
 /// never exists at runtime
-#[salsa::tracked(cycle_initial = |_, _, _| false)]
+#[salsa::tracked(cycle_initial = |_, _, _, _| false)]
 pub fn declares_conformances(db: &dyn Db, file: File) -> bool {
     if !file.source_type(db).is_basedpython() {
         return false;
@@ -150,6 +150,7 @@ pub(crate) fn eagerly_imported_modules(db: &dyn Db, file: File) -> Vec<String> {
 fn imported_module_names(db: &dyn Db, file: File) -> Vec<ModuleName> {
     ty_python_core::semantic_index(db, db.program_file(file))
         .imported_modules()
+        .iter()
         .cloned()
         .chain(
             super::conversions::from_imported_modules(db, file)

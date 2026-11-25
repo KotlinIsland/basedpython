@@ -131,6 +131,7 @@ pub fn folding_ranges(
         active_block_fold_start_lines: vec![],
         tokens: parsed.tokens(),
         range_filter,
+        single_line_statement: None,
     };
     walk_node(&mut visitor, AnyNodeRef::from(parsed.syntax()));
     debug_assert!(
@@ -170,6 +171,9 @@ struct FoldingRangeVisitor<'a> {
     active_block_fold_start_lines: Vec<ActiveBlockFoldStartLine<'a>>,
     tokens: &'a Tokens,
     range_filter: Option<TextRange>,
+    /// the outermost statement on a single line being visited. nothing inside it spans lines,
+    /// so only its annotations, which fold on a single line too, are looked for
+    single_line_statement: Option<AnyNodeRef<'a>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -342,7 +346,7 @@ impl<'a> FoldingRangeVisitor<'a> {
     }
 
     fn is_multiline(&self, range: TextRange) -> bool {
-        self.source[range].contains('\n') || self.source[range].contains('\r')
+        self.source.contains_line_break(range)
     }
 
     /// Compute folding ranges for consecutive import statements.
@@ -799,6 +803,16 @@ impl<'a> SourceOrderVisitor<'a> for FoldingRangeVisitor<'a> {
             return TraversalSignal::Skip;
         }
 
+        // No child of a single-line statement can span multiple lines. Import
+        // groups are handled by `visit_body` before we visit their statements.
+        if self.single_line_statement.is_some() {
+            return TraversalSignal::Traverse;
+        }
+        if node.is_statement() && !self.is_multiline(node.range()) {
+            self.single_line_statement = Some(node);
+            return TraversalSignal::Traverse;
+        }
+
         match node {
             AnyNodeRef::ModModule(module) => {
                 self.add_docstring_range(&module.body);
@@ -954,6 +968,13 @@ impl<'a> SourceOrderVisitor<'a> for FoldingRangeVisitor<'a> {
     }
 
     fn leave_node(&mut self, node: AnyNodeRef<'a>) {
+        if self
+            .single_line_statement
+            .is_some_and(|statement| statement.ptr_eq(node))
+        {
+            self.single_line_statement = None;
+        }
+
         while self
             .active_block_fold_start_lines
             .last()
@@ -965,7 +986,9 @@ impl<'a> SourceOrderVisitor<'a> for FoldingRangeVisitor<'a> {
 
     fn visit_body(&mut self, body: &'a [Stmt]) {
         // Handle import blocks in any body (module, function, class, etc.).
-        self.add_import_ranges(body);
+        if self.single_line_statement.is_none() {
+            self.add_import_ranges(body);
+        }
         walk_body(self, body);
     }
 

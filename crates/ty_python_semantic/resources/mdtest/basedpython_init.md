@@ -38,5 +38,5 @@ the synthesised `-> None` is enforced on the body too, so returning a value erro
 class C:
     init(self, x: int):
         self.x = x
-        return x  # error: [invalid-return-type]
+        return x  # error: [invalid-explicit-return]
 ```

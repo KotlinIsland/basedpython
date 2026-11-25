@@ -4,6 +4,9 @@
 #     "pyyaml>=6.0.3",
 # ]
 #
+# [tool.ty.project-manager]
+# script = "uv"
+#
 # [tool.ty.analysis]
 # return-type-inference = "always"
 #
@@ -12,7 +15,7 @@
 # blanket-ignore-comment = "warn"
 # missing-type-argument = "warn"
 # possibly-unresolved-reference = "warn"
-# unsound-return-statement = "warn"
+# unsound-return = "warn"
 # unsound-yield = "warn"
 # unsupported-dynamic-base = "warn"
 # division-by-zero = "warn"

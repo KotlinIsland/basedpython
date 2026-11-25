@@ -86,7 +86,7 @@ class Loose:
     x: int = 0
 
     def __eq__(self, other: "Loose") -> bool:
-        # error: [unresolved-attribute]
+        # error: [missing-attribute]
         return self.x == other.x  # error: [unguarded-operand]
 ```
 
@@ -363,14 +363,14 @@ class A:
     def __add__(self, other: int) -> str:
         if not isinstance(other, int):
             return NotImplemented
-        # error: [invalid-return-type]
+        # error: [invalid-explicit-return]
         return self._compare(other)
 
 class B:
     def __add__(self, other: int) -> str:
         if not isinstance(other, int):
             return NotImplemented
-        # error: [invalid-return-type]
+        # error: [invalid-explicit-return]
         return NotImplemented if other > 1 else ""
 ```
 
@@ -385,7 +385,7 @@ from abc import ABC, abstractmethod
 class Base(ABC):
     @abstractmethod
     def __add__(self, other: int) -> int:
-        # error: [invalid-return-type]
+        # error: [invalid-explicit-return]
         return NotImplemented
 ```
 

@@ -67,7 +67,7 @@ When the callee's signature cannot be resolved, its parameter's declaration cann
 the call is not flagged.
 
 ```by
-# error: [unresolved-import]
+# error: [import-not-found]
 from nowhere import sink
 
 def f(local fn: () -> None):

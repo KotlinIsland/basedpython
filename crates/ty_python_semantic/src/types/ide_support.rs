@@ -11,8 +11,8 @@ use crate::place::{
     implicit_builtins_symbol_scope, imported_symbol, place_by_id, place_from_bindings,
 };
 use crate::place_load::{
-    ImplicitPlaceLoad, PlaceLoadMode, PlaceLoadResolutionStep, PlaceLoadSourceKind,
-    resolve_place_load,
+    ImplicitPlaceLoad, PlaceLoadMode, PlaceLoadResolutionProcedure, PlaceLoadResolutionStep,
+    PlaceLoadSourceKind,
 };
 use crate::reachability::is_range_reachable;
 use crate::types::EnumLiteralType;
@@ -175,11 +175,12 @@ fn deferred_name_load<'db>(
 ) -> Option<Type<'db>> {
     let env = ProgramEnvironment::from_file(file);
     let index = semantic_index(db, file);
-    let mut resolution = resolve_place_load(
+    let place_expr = PlaceExpr::from_name(name);
+    let mut resolution = PlaceLoadResolutionProcedure::new(
         db,
         index,
         scope.to_scope_id(db, file),
-        PlaceExpr::from_name(name),
+        &place_expr,
         PlaceLoadMode::StringAnnotation,
     );
     while let Some(PlaceLoadResolutionStep::Source(source)) = resolution.next() {
@@ -1470,6 +1471,9 @@ pub struct CallSignatureDetails<'db> {
 /// A single displayed parameter in a callable signature for IDE support.
 #[derive(Debug, Clone)]
 pub struct CallSignatureParameter<'db> {
+    /// The parameter's source definition, such as the field that supplies a constructor parameter.
+    pub definition: Option<Definition<'db>>,
+
     /// The rendered label of the parameter as shown in the signature.
     pub label: String,
 
@@ -1593,6 +1597,7 @@ fn displayed_parameters_for_signature<'db>(
                 parameter_to_displayed_parameter_mapping[parameter_index] =
                     Some(displayed_parameters.len());
                 displayed_parameters.push(CallSignatureParameter {
+                    definition: parameter.definition(),
                     label,
                     name,
                     ty: apply_specialization(parameter.annotated_type()),
@@ -1627,6 +1632,7 @@ fn displayed_parameters_for_signature<'db>(
 
             (
                 vec![CallSignatureParameter {
+                    definition: None,
                     label,
                     name,
                     ty: Type::TypeVar(typevar),
@@ -1704,7 +1710,7 @@ pub fn call_signature_details<'db>(
             &call_arguments,
             TypeContext::default(),
             &[],
-            CheckTypesMode::Finalize,
+            CheckTypesMode::SignatureDetails,
         );
 
         // Extract signature details from all callable bindings
@@ -2679,11 +2685,12 @@ fn load_may_reach<'db>(
         return false;
     };
     let scope = scope.to_scope_id(db, file);
-    let mut resolution = resolve_place_load(
+    let place_expr = PlaceExpr::from_expr_name(name);
+    let mut resolution = PlaceLoadResolutionProcedure::new(
         db,
         index,
         scope,
-        PlaceExpr::from_expr_name(name),
+        &place_expr,
         PlaceLoadMode::AtExpression(name.into()),
     );
     while let Some(PlaceLoadResolutionStep::Source(source)) = resolution.next() {
@@ -5253,7 +5260,7 @@ pub fn declared_assignment_type<'db>(
     let index = semantic_index(db, model.program_file());
     let definition = index.try_definition(assignment)?;
     match infer_definition_types(db, definition).inferred_declaration(definition) {
-        crate::types::infer::InferredDeclaration::Declared(declared) => Some(declared.inner_type()),
+        crate::types::infer::InferredDeclaration::Declared(declared) => declared.inner_type(),
         crate::types::infer::InferredDeclaration::Rejected => None,
     }
 }

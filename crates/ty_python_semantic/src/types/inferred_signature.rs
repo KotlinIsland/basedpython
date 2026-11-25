@@ -63,7 +63,7 @@ use ty_python_core::ProgramFile;
 /// expressions supply the first.
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, id, _| Type::divergent(id),
+    cycle_initial = |_, id, _, _| Type::divergent(id),
     cycle_fn = |db, cycle, previous: &Type<'db>, value: Type<'db>, overload: OverloadLiteral<'db>| {
         let env = &ProgramEnvironment::from_file(overload.program_file(db));
         divergence_bounded(db, env, value, cycle).cycle_normalized(db, env, *previous, cycle)
@@ -303,7 +303,7 @@ fn parameter_function_definition<'db>(
 /// [PEP 696]: https://peps.python.org/pep-0696/
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _| None,
+    cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn inferred_parameter_default<'db>(
@@ -372,7 +372,7 @@ pub(crate) fn stated_parameter_bound<'db>(
 /// from acquiring errors it never had.
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _| Type::unknown(),
+    cycle_initial = |_, _, _, _| Type::unknown(),
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn inferred_parameter_bound<'db>(
@@ -516,7 +516,7 @@ fn settled_requirements<'db>(
 /// enforces.
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _| ParameterConstraints::default(),
+    cycle_initial = |_, _, _, _| ParameterConstraints::default(),
     cycle_fn = |_, _, previous: &ParameterConstraints<'db>, value: ParameterConstraints<'db>, _| {
         value.keeping_requirements_seen(previous)
     },
@@ -790,10 +790,7 @@ fn asserted_types<'db>(
             continue;
         };
         let predicate = Predicate {
-            node: PredicateNode::Expression {
-                expression,
-                truthiness_from_type: false,
-            },
+            node: PredicateNode::Expression(expression),
             is_positive: true,
         };
         let (Some(constraint), _) = infer_narrowing_constraints(db, env, predicate, place) else {
@@ -846,10 +843,7 @@ fn asserted_parameter_types<'db>(
             continue;
         };
         let predicate = Predicate {
-            node: PredicateNode::Expression {
-                expression,
-                truthiness_from_type: false,
-            },
+            node: PredicateNode::Expression(expression),
             is_positive: true,
         };
         for (place_id, definition) in &parameters {

@@ -95,7 +95,7 @@ pub(crate) fn is_prelude_extension(
 /// lookup made while the set is still being discovered simply does not see one
 #[salsa::tracked(
     returns(deref),
-    cycle_initial = |_, _, _| Box::default(),
+    cycle_initial = |_, _, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size
 )]
 pub(crate) fn extensions_in_module<'db>(
@@ -139,7 +139,7 @@ pub(crate) fn extensions_in_module<'db>(
 /// same way
 #[salsa::tracked(
     returns(deref),
-    cycle_initial = |_, _, _| Box::default(),
+    cycle_initial = |_, _, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size
 )]
 pub(crate) fn applicable_extensions<'db>(
@@ -157,6 +157,7 @@ pub(crate) fn applicable_extensions<'db>(
     // so the `from mod import X` forms are collected from the file's own statements
     let imported = semantic_index(db, program_file)
         .imported_modules()
+        .iter()
         .chain(crate::types::conversions::from_imported_modules(db, file));
     for module_name in imported {
         let Some(module) = resolve_module(
@@ -327,7 +328,7 @@ pub(crate) fn extension_converts_class<'db>(
 /// conformances are visible — which asks what every extension extends. the cycle
 /// starts from "not resolved yet" and iterates, exactly as the queries either
 /// side of it do
-#[salsa::tracked(returns(copy), cycle_initial = |_, _, _| None)]
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| None)]
 pub(crate) fn extended_class<'db>(
     db: &'db dyn Db,
     extension: StaticClassLiteral<'db>,

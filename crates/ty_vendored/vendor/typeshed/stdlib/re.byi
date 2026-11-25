@@ -501,6 +501,7 @@ def escape(pattern: AnyStr) -> AnyStr:
     """
     Escape special characters in a string.
     """
+def escape(pattern: ReadableBuffer) -> bytes
 
 def purge():
     """Clear the regular expression caches"""

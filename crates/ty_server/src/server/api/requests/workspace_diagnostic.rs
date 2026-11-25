@@ -6,9 +6,10 @@ use lsp_server::RequestId;
 use lsp_types::WorkspaceDiagnosticRequest;
 use lsp_types::{
     FullDocumentDiagnosticReport, PreviousResultId, ProgressToken,
-    UnchangedDocumentDiagnosticReport, Uri, WorkspaceDiagnosticParams, WorkspaceDiagnosticReport,
-    WorkspaceDiagnosticReportPartialResult, WorkspaceDocumentDiagnosticReport,
-    WorkspaceFullDocumentDiagnosticReport, WorkspaceUnchangedDocumentDiagnosticReport,
+    UnchangedDocumentDiagnosticReport, Uri, WorkDoneProgressBegin, WorkspaceDiagnosticParams,
+    WorkspaceDiagnosticReport, WorkspaceDiagnosticReportPartialResult,
+    WorkspaceDocumentDiagnosticReport, WorkspaceFullDocumentDiagnosticReport,
+    WorkspaceUnchangedDocumentDiagnosticReport,
 };
 use ruff_db::diagnostic::Diagnostic;
 use ruff_db::files::File;
@@ -98,9 +99,8 @@ use crate::system::file_to_uri;
 /// suspended workspace diagnostic request (if any) after every notification if the notification
 /// changed the [`Session`]'s state.
 ///
-/// Workspace diagnostics also wait while a script's initial environment is unavailable.
-/// Refreshing an available project or script environment does not block diagnostics.
-/// The same long-polling mechanism resumes the request after the host applies the uv results.
+/// A script contributes no diagnostics while its first uv sync is pending. Applying the
+/// result wakes a long-polling request so it can check the script.
 ///
 /// [workspace-diagnostics](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#workspace_diagnostic)
 pub(crate) struct WorkspaceDiagnosticRequestHandler;
@@ -109,19 +109,28 @@ impl RequestHandler for WorkspaceDiagnosticRequestHandler {
     type RequestType = WorkspaceDiagnosticRequest;
 }
 
+impl WorkspaceDiagnosticRequestHandler {
+    fn workspace_diagnostics(
+        snapshot: &SessionSnapshot,
+        client: &Client,
+        params: WorkspaceDiagnosticParams,
+    ) -> WorkspaceDiagnosticReportResult {
+        if !snapshot.global_settings().diagnostic_mode().is_workspace() {
+            tracing::debug!("Workspace diagnostics is disabled; returning empty report");
+            return WorkspaceDiagnosticReportResult::Report(WorkspaceDiagnosticReport::default());
+        }
+
+        run_workspace_check(snapshot, client, params)
+    }
+}
+
 impl BackgroundRequestHandler for WorkspaceDiagnosticRequestHandler {
     fn run(
         snapshot: &SessionSnapshot,
         client: &Client,
         params: WorkspaceDiagnosticParams,
     ) -> Result<WorkspaceDiagnosticReport> {
-        Ok(match check_workspace(snapshot, client, params) {
-            WorkspaceCheck::Checked(report) => report,
-            // an empty report, which `handle_request` holds open
-            WorkspaceCheck::NotReady | WorkspaceCheck::Disabled => {
-                WorkspaceDiagnosticReport::default()
-            }
-        })
+        Ok(Self::workspace_diagnostics(snapshot, client, params).into_report())
     }
 
     fn handle_request(
@@ -130,7 +139,7 @@ impl BackgroundRequestHandler for WorkspaceDiagnosticRequestHandler {
         client: &Client,
         params: WorkspaceDiagnosticParams,
     ) {
-        let result = Self::run(&snapshot, client, params.clone());
+        let result = Self::workspace_diagnostics(&snapshot, client, params.clone());
 
         // Test if this is a no-op result, in which case we should long-poll the request and
         // only respond once some diagnostics have changed to get the latest result ids.
@@ -141,7 +150,9 @@ impl BackgroundRequestHandler for WorkspaceDiagnosticRequestHandler {
         //   case we shouldn't do any long polling because some diagnostics changed).
         // * If this is a full report, then check if all items are unchanged (or empty), the same as for
         //   the non-streaming case.
-        if let Ok(WorkspaceDiagnosticReport { items }) = &result {
+        if let WorkspaceDiagnosticReportResult::Report(WorkspaceDiagnosticReport { items }) =
+            &result
+        {
             let all_unchanged = items.iter().all(|item| {
                 matches!(
                     item,
@@ -170,28 +181,29 @@ impl BackgroundRequestHandler for WorkspaceDiagnosticRequestHandler {
             }
         }
 
-        client.respond(id, result);
+        client.respond(id, Ok(result.into_report()));
     }
 }
 
-/// what checking the workspace for a workspace diagnostics request came to
+/// what checking the workspace for `by/checkWorkspace` came to
 pub(crate) enum WorkspaceCheck {
     /// the workspace was checked, and this is the report
     Checked(WorkspaceDiagnosticReport),
 
     /// the workspace was not checked because a script's initial environment is still being set
-    /// up, and a report now would describe the script against an environment it does not have
-    /// yet. the request waits for it, held open like a long poll
+    /// up, and a script reports nothing until it is, so a report now would leave the script's
+    /// diagnostics out. the request waits for it, held open like a long poll
     NotReady,
 
     /// the workspace was not checked because the diagnostic mode does not report it
     Disabled,
 }
 
-/// checks the workspace for a request with `params`, streaming the reports that changed when the
-/// params carry a partial result token
+/// checks the workspace for `by/checkWorkspace`, which answers once the whole workspace can be
+/// checked
 ///
-/// shared by `workspace/diagnostic` and `by/checkWorkspace`, which differ in when they answer
+/// `workspace/diagnostic` checks it at once instead, a script with no environment yet reporting
+/// nothing, and is asked again when the environment is there
 pub(crate) fn check_workspace(
     snapshot: &SessionSnapshot,
     client: &Client,
@@ -207,12 +219,22 @@ pub(crate) fn check_workspace(
         .iter()
         .any(|db| db.uv_environments().has_pending_initializations())
     {
-        tracing::debug!("Deferring workspace diagnostics until script initialization completes");
+        tracing::debug!("Deferring the workspace check until script initialization completes");
         // Skip the response writer: it would clear diagnostics for previous result IDs
         // that we have not checked yet. Suspension retains the request, not this snapshot.
         return WorkspaceCheck::NotReady;
     }
 
+    WorkspaceCheck::Checked(run_workspace_check(snapshot, client, params).into_report())
+}
+
+/// checks every project of the workspace for a request with `params`, streaming the reports that
+/// changed when the params carry a partial result token
+fn run_workspace_check(
+    snapshot: &SessionSnapshot,
+    client: &Client,
+    params: WorkspaceDiagnosticParams,
+) -> WorkspaceDiagnosticReportResult {
     let writer = ResponseWriter::new(
         params.partial_result_params.partial_result_token,
         params.previous_result_ids,
@@ -227,7 +249,12 @@ pub(crate) fn check_workspace(
     let work_done_progress = LazyWorkDoneProgress::new(
         client,
         params.work_done_progress_params.work_done_token,
-        "Checking",
+        WorkDoneProgressBegin {
+            title: "Checking".into(),
+            cancellable: Some(false),
+            message: None,
+            percentage: Some(0),
+        },
         snapshot.resolved_client_capabilities(),
     );
     let mut reporter = WorkspaceDiagnosticsProgressReporter::new(work_done_progress, writer);
@@ -236,7 +263,7 @@ pub(crate) fn check_workspace(
         db.check_with_reporter(&mut reporter);
     }
 
-    WorkspaceCheck::Checked(reporter.into_final_report())
+    reporter.into_final_report()
 }
 
 impl RetriableRequestHandler for WorkspaceDiagnosticRequestHandler {
@@ -273,7 +300,7 @@ impl<'a> WorkspaceDiagnosticsProgressReporter<'a> {
         }
     }
 
-    fn into_final_report(self) -> WorkspaceDiagnosticReport {
+    fn into_final_report(self) -> WorkspaceDiagnosticReportResult {
         let state = self.state.into_inner().unwrap();
         state.response.into_final_report()
     }
@@ -306,9 +333,8 @@ impl ProgressReporter for WorkspaceDiagnosticsProgressReporter<'_> {
             state.report_progress(&self.work_done);
         }
 
-        // Don't report empty diagnostics. We clear previous diagnostics in `into_response`
-        // which also handles the case where a file no longer has diagnostics because
-        // it's no longer part of the project.
+        // `into_final_report` clears any previous diagnostics for files with empty results
+        // and for files that are no longer part of the project.
         if !diagnostics.is_empty() || !unnecessary_hints.is_empty() {
             state
                 .response
@@ -534,7 +560,7 @@ impl<'a> ResponseWriter<'a> {
     ///
     /// The result can be a partial or full report depending on whether the server's streaming
     /// diagnostics and if it already sent some diagnostics.
-    fn into_final_report(mut self) -> WorkspaceDiagnosticReport {
+    fn into_final_report(mut self) -> WorkspaceDiagnosticReportResult {
         let mut items = Vec::new();
 
         // Handle files that had diagnostics in previous request but no longer have any
@@ -600,15 +626,12 @@ impl ReportingMode {
     fn create_result(
         &mut self,
         items: Vec<WorkspaceDocumentDiagnosticReport>,
-    ) -> WorkspaceDiagnosticReport {
+    ) -> WorkspaceDiagnosticReportResult {
         match self {
-            ReportingMode::Streaming(streaming) => match streaming.create_result(items) {
-                WorkspaceDiagnosticReportResult::Report(report) => report,
-                WorkspaceDiagnosticReportResult::PartialReport(
-                    WorkspaceDiagnosticReportPartialResult { items },
-                ) => WorkspaceDiagnosticReport { items },
-            },
-            ReportingMode::Bulk(..) => WorkspaceDiagnosticReport { items },
+            ReportingMode::Streaming(streaming) => streaming.create_result(items),
+            ReportingMode::Bulk(..) => {
+                WorkspaceDiagnosticReportResult::Report(WorkspaceDiagnosticReport { items })
+            }
         }
     }
 }
@@ -637,6 +660,17 @@ struct Streaming {
 enum WorkspaceDiagnosticReportResult {
     Report(WorkspaceDiagnosticReport),
     PartialReport(WorkspaceDiagnosticReportPartialResult),
+}
+
+impl WorkspaceDiagnosticReportResult {
+    fn into_report(self) -> WorkspaceDiagnosticReport {
+        match self {
+            Self::Report(report) => report,
+            Self::PartialReport(WorkspaceDiagnosticReportPartialResult { items }) => {
+                WorkspaceDiagnosticReport { items }
+            }
+        }
+    }
 }
 
 impl Streaming {

@@ -172,7 +172,7 @@ returning the unwrapped value is an error — the wrapper is what preserves the 
 
 ```by
 def bad[T](t: T) -> T?:
-    return t  # error: [invalid-return-type]
+    return t  # error: [invalid-explicit-return]
 ```
 
 ## a wrapped optional read as a value is the wrapper class
@@ -338,11 +338,11 @@ members and nothing else, so an invented accessor is an error rather than a sile
 def f() -> int??:
     return Some(1)
 
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 reveal_type(f().get())  # revealed: Unknown
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 reveal_type(f().value)  # revealed: Unknown
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 reveal_type(f().unwrap())  # revealed: Unknown
 ```
 

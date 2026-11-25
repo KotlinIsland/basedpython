@@ -232,6 +232,37 @@ Dynamic = type("Dynamic", (Base,), {})  # no diagnostic
 reveal_type(Dynamic)  # revealed: <class 'Dynamic'>
 ```
 
+## an argument whose type variable is not solved yet
+
+```toml
+[environment]
+python-version = "3.13"
+```
+
+a generic call infers its arguments in rounds: the first knows nothing of the type variable, and
+later rounds use what the other arguments solved it to. an empty `list()` in the first round is not
+yet `list[Never]`, since a later round tells it what it holds, so it does not conflict with the
+other arguments:
+
+```py
+def choose[T](x: T, y: T) -> T:
+    return x
+
+def _(ints: list[int]):
+    reveal_type(choose(list(), ints))  # revealed: list[int]
+    reveal_type(choose((1, list()), (2, ints)))  # revealed: tuple[Literal[1], list[int]] | tuple[Literal[2], list[int]]
+```
+
+where no other argument solves the type variable, the empty collection holds nothing:
+
+```py
+def identity[T](x: T) -> T:
+    return x
+
+reveal_type(identity(list()))  # revealed: list[Never]
+reveal_type(choose(list(), list()))  # revealed: list[Never]
+```
+
 ## the call still returns
 
 ```toml

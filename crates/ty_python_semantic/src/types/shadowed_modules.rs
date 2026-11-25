@@ -432,7 +432,7 @@ fn report(
             report.rule
         }));
     }
-    diagnostics.extend(&context.finish());
+    diagnostics.extend(&context.finish().diagnostics);
 }
 
 /// basedpython: each module name `by check` reports in `file` as `shadowed-first-party-module`, or

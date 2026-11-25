@@ -21,7 +21,7 @@ class WithRange[T: str..object]:
 
 class WithoutRange[T: object]:
     def f(self) -> T:
-        # error: [invalid-return-type] "Return type does not match returned value"
+        # error: [invalid-explicit-return] "Return type does not match returned value"
         return "a"
 ```
 

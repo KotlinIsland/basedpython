@@ -122,7 +122,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         );
         let namespace_type = self.infer_expression(
             namespace_arg,
-            TypeContext::declared(Some(expected_namespace)),
+            TypeContext::preference(Some(expected_namespace)),
         );
 
         // TODO: validate other keywords against `__init_subclass__` methods of superclasses

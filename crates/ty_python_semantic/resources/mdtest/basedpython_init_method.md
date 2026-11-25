@@ -62,7 +62,7 @@ class A:
 
 x = A(1, "y")
 # `b` is a parameter, not an attribute
-x.b  # error: [unresolved-attribute]
+x.b  # error: [missing-attribute]
 ```
 
 ## `var` parameter creates an attribute

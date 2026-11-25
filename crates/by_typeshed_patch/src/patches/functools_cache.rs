@@ -16,6 +16,11 @@
 //! (`Fn: (...) -> object`) plus generic-self decomposition is enough. the edits
 //! are literal, unique fragments that vanish after substitution, so the patch is
 //! idempotent and scoped to `functools`
+//!
+//! upstream's second parameter, the contravariant `CacheArgT` every argument must be
+//! assignable to (`Hashable`, or `object` under `maxsize=0`), is dropped: the arguments
+//! are checked against the wrapped callable's own parameters instead, and a parameter
+//! specification's arguments cannot also be bounded by a type
 
 use std::path::Path;
 
@@ -40,30 +45,27 @@ const GET_ANCHOR: &str = "    def cache_info(self) -> _CacheInfo:";
 const REPLACEMENTS: &[(&str, &str)] = &[
     // the wrapper is generic over the whole wrapped callable, not its return type
     (
-        "_lru_cache_wrapper[out Element]",
+        "_lru_cache_wrapper[out Element, in CacheArgT = Hashable]",
         "_lru_cache_wrapper[Fn: (...) -> object]",
     ),
-    ("__wrapped__: (...) -> Element", "__wrapped__: Fn"),
-    // decompose `Fn` back into params + return via a generic `self`
+    // decompose `Fn` back into params + return via a generic `self`. `__wrapped__` is
+    // matched together with `__call__` because `_SingleDispatchMethodCallable` declares
+    // the same `__wrapped__`
     (
-        "def __call__(self, *args: Hashable, **kwargs: Hashable) -> Element:",
-        "def __call__[Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(**Parameters) -> R], *args: Parameters.args, **kwargs: Parameters.kwargs) -> R:",
-    ),
-    (
-        "    def __copy__(self) -> _lru_cache_wrapper[Element]",
-        "    def __copy__(self) -> Self",
-    ),
-    (
-        "    def __deepcopy__(self, memo: dynamic, /) -> _lru_cache_wrapper[Element]",
-        "    def __deepcopy__(self, memo: dynamic, /) -> Self",
+        "    __wrapped__: (...) -> Element\n    def __call__(self, /, *args: CacheArgT, **kwargs: CacheArgT) -> Element:",
+        "    __wrapped__: Fn\n    def __call__[Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(**Parameters) -> R], /, *args: Parameters.args, **kwargs: Parameters.kwargs) -> R:",
     ),
     (
         "def cache[Element](user_function: (...) -> Element, /) -> _lru_cache_wrapper[Element]:",
         "def cache[Fn: (...) -> object](user_function: Fn, /) -> _lru_cache_wrapper[Fn]:",
     ),
     (
-        "def lru_cache[Element](maxsize: int? = 128, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element]:",
-        "def lru_cache[Fn: (...) -> object](maxsize: int? = 128, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]:",
+        "def lru_cache[Element](maxsize: 0 | False, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element, object]",
+        "def lru_cache[Fn: (...) -> object](maxsize: 0 | False, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]",
+    ),
+    (
+        "def lru_cache[Element](maxsize: int? = 128, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element]",
+        "def lru_cache[Fn: (...) -> object](maxsize: int? = 128, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]",
     ),
     (
         "def lru_cache[Element](maxsize: (...) -> Element, typed: bool = False) -> _lru_cache_wrapper[Element]",
@@ -146,31 +148,34 @@ mod tests {
     #[test]
     fn rewrites_wrapper_cache_and_lru_cache() {
         let src = "\
-final class _lru_cache_wrapper[out Element]:
+final class _lru_cache_wrapper[out Element, in CacheArgT = Hashable]:
     __wrapped__: (...) -> Element
-    def __call__(self, *args: Hashable, **kwargs: Hashable) -> Element:
+    def __call__(self, /, *args: CacheArgT, **kwargs: CacheArgT) -> Element:
         \"\"\"Call self as a function.\"\"\"
 
     def cache_info(self) -> _CacheInfo:
         \"\"\"Report cache statistics\"\"\"
 
     def cache_parameters(self) -> _CacheParameters
-    def __copy__(self) -> _lru_cache_wrapper[Element]
-    def __deepcopy__(self, memo: dynamic, /) -> _lru_cache_wrapper[Element]
+    def __copy__(self) -> Self
 
 class cached_property[out Element]:
     def __get__(self, instance: object, owner: type | None = None) -> Element
 
-def lru_cache[Element](maxsize: int? = 128, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element]:
+def lru_cache[Element](maxsize: 0 | False, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element, object]:
     \"\"\"doc\"\"\"
+def lru_cache[Element](maxsize: int? = 128, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element]
 def lru_cache[Element](maxsize: (...) -> Element, typed: bool = False) -> _lru_cache_wrapper[Element]
 def cache[Element](user_function: (...) -> Element, /) -> _lru_cache_wrapper[Element]:
     \"\"\"doc\"\"\"
+
+class _SingleDispatchMethodCallable[in out Element]:
+    __wrapped__: (...) -> Element
 ";
         let expected = "\
 final class _lru_cache_wrapper[Fn: (...) -> object]:
     __wrapped__: Fn
-    def __call__[Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(**Parameters) -> R], *args: Parameters.args, **kwargs: Parameters.kwargs) -> R:
+    def __call__[Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(**Parameters) -> R], /, *args: Parameters.args, **kwargs: Parameters.kwargs) -> R:
         \"\"\"Call self as a function.\"\"\"
 
     def __get__(self, instance: None, owner: type | None = None) -> Self
@@ -181,16 +186,19 @@ final class _lru_cache_wrapper[Fn: (...) -> object]:
 
     def cache_parameters(self) -> _CacheParameters
     def __copy__(self) -> Self
-    def __deepcopy__(self, memo: dynamic, /) -> Self
 
 class cached_property[out Element]:
     def __get__(self, instance: object, owner: type | None = None) -> Element
 
-def lru_cache[Fn: (...) -> object](maxsize: int? = 128, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]:
+def lru_cache[Fn: (...) -> object](maxsize: 0 | False, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]:
     \"\"\"doc\"\"\"
+def lru_cache[Fn: (...) -> object](maxsize: int? = 128, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]
 def lru_cache[Fn: (...) -> object](maxsize: Fn, typed: bool = False) -> _lru_cache_wrapper[Fn]
 def cache[Fn: (...) -> object](user_function: Fn, /) -> _lru_cache_wrapper[Fn]:
     \"\"\"doc\"\"\"
+
+class _SingleDispatchMethodCallable[in out Element]:
+    __wrapped__: (...) -> Element
 ";
         assert_eq!(run(src), expected);
         // idempotent: the fragments are gone after the first pass

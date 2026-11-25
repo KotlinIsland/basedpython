@@ -63,7 +63,14 @@ fn program_file(db: &dyn Db, file: File) -> ProgramFile<'_> {
         return project_program.program_file(db, file);
     };
 
-    if project.is_file_included(db, path).is_included() {
+    // Even if this file is excluded, `program_for_dependency` prefers the project's
+    // search paths over any script's. Skip the glob checks for files under a source root.
+    if project_program
+        .search_paths(db)
+        .first_party_roots()
+        .any(|root| path.starts_with(root))
+        || project.is_file_included(db, path).is_included()
+    {
         return project_program.program_file(db, file);
     }
 
@@ -168,6 +175,12 @@ impl ProjectDatabase {
         project.freeze_open_files(self);
     }
 
+    /// Skips dropping cached Salsa data when the CLI is about to exit. The remaining fields
+    /// drop normally so the uv worker pool receives its shutdown signal.
+    pub fn forget_storage_on_exit(self) {
+        std::mem::forget(self.storage);
+    }
+
     fn new<S, Strategy: MisconfigurationStrategy>(
         project_metadata: ProjectMetadata,
         system: S,
@@ -176,7 +189,6 @@ impl ProjectDatabase {
     where
         S: System + 'static + Send + Sync + RefUnwindSafe,
     {
-        let uv_environments = UvEnvironments::new(project_metadata.use_uv());
         let mut db = Self {
             project: None,
             storage: salsa::Storage::new(if tracing::enabled!(tracing::Level::TRACE) {
@@ -193,7 +205,7 @@ impl ProjectDatabase {
                 None
             }),
             files: Files::default(),
-            uv_environments,
+            uv_environments: UvEnvironments::default(),
             system: Arc::new(system),
             checker: None,
         };
@@ -238,8 +250,8 @@ impl ProjectDatabase {
 
     /// Checks the files in the project and its dependencies as per the project's check mode.
     ///
-    /// Uses current settings and environments without starting or waiting for uv. Callers that
-    /// require synchronized environments must request synchronization and apply its results first.
+    /// Uses current settings and environments without starting or waiting for uv. Returns no
+    /// diagnostics for a script while its initial environment synchronization is pending.
     ///
     /// Use [`set_check_mode`] to update the check mode.
     ///
@@ -262,6 +274,7 @@ impl ProjectDatabase {
     }
 
     /// Checks `file` using its current settings and available environment.
+    /// Reports no diagnostics for a script while its first uv sync is pending.
     ///
     /// Uses the same environment synchronization behavior as [`check`](Self::check).
     #[tracing::instrument(level = "debug", skip(self))]
@@ -889,7 +902,6 @@ pub(crate) mod testing {
 
         fn build(project: ProjectMetadata, record_events: bool) -> Self {
             let events = record_events.then(Events::default);
-            let uv_environments = UvEnvironments::new(project.use_uv());
             let mut db = Self {
                 storage: salsa::Storage::new(events.as_ref().map(|events| {
                     let events = events.clone();
@@ -901,7 +913,7 @@ pub(crate) mod testing {
                 system: TestSystem::default(),
                 vendored: ty_vendored::file_system().clone(),
                 files: Files::default(),
-                uv_environments,
+                uv_environments: UvEnvironments::default(),
                 #[cfg(any(test, feature = "testing"))]
                 events,
                 project: None,
@@ -1172,7 +1184,7 @@ mod tests {
 
     use crate::db::testing::TestDb;
     use crate::watch::ChangeEvent;
-    use crate::{Db, ProjectDatabase, ProjectMetadata, UseUv};
+    use crate::{Db, ProjectDatabase, ProjectMetadata};
 
     #[test]
     fn checks_use_available_script_environment_without_running_uv() -> anyhow::Result<()> {
@@ -1184,13 +1196,17 @@ mod tests {
                 r"
                 # /// script
                 # dependencies = []
+                #
+                # [tool.ty]
+                # project-manager.script = 'uv'
                 # ///
+
                 import nonexistent_script_dependency
                 ",
             )
             .as_ref(),
         )?;
-        let metadata = ProjectMetadata::discover(&root, &system)?.with_use_uv(UseUv::Scripts);
+        let metadata = ProjectMetadata::discover(&root, &system)?;
         let db = ProjectDatabase::fallible(metadata, system)?;
         let file = system_path_to_file(&db, root.join("script.py"))?;
 
@@ -1198,10 +1214,10 @@ mod tests {
         // available configuration; preparing the environment is the host's responsibility.
         let diagnostics = db.check();
         assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].id().as_str(), "unresolved-import");
+        assert_eq!(diagnostics[0].id().as_str(), "import-not-found");
         let diagnostics = db.check_file(file);
         assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].id().as_str(), "unresolved-import");
+        assert_eq!(diagnostics[0].id().as_str(), "import-not-found");
 
         Ok(())
     }

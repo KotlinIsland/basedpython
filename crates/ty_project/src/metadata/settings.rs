@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
 use ruff_db::files::File;
-use ruff_db::system::SystemPath;
+use ruff_db::system::{SystemPath, SystemPathBuf};
 use ty_combine::Combine;
 use ty_python_semantic::lint::RuleSelection;
 use ty_python_semantic::{AnalysisSettings, ExperimentalSettings};
 
 use crate::metadata::options::{
-    InnerOverrideOptions, Options, OutputFormat, ScriptLayer, SettingsDefaults,
+    AnalysisOptionsContext, InnerOverrideOptions, Options, OutputFormat, SettingsDefaults,
 };
-use crate::script::Script;
+use crate::script::inline_script_options;
 
 use crate::glob::{GlobFilterCheckMode, IncludeResult};
 use crate::{Db, glob::IncludeExcludeFilter};
@@ -29,6 +29,7 @@ use crate::{Db, glob::IncludeExcludeFilter};
 /// Settings that are part of [`ty_python_core::program::ProgramSettings`] are not included here.
 #[derive(Clone, Debug, Eq, PartialEq, get_size2::GetSize)]
 pub struct Settings {
+    pub(super) baseline: Option<SystemPathBuf>,
     pub(super) rules: Arc<RuleSelection>,
     pub(super) terminal: TerminalSettings,
     pub(super) src: SrcSettings,
@@ -46,6 +47,10 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn baseline(&self) -> Option<&SystemPath> {
+        self.baseline.as_deref()
+    }
+
     fn rules(&self) -> &RuleSelection {
         &self.rules
     }
@@ -254,32 +259,20 @@ impl Override {
 /// Resolves the settings for a given file.
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
 pub(crate) fn file_settings(db: &dyn Db, file: File) -> FileSettings {
-    // a script resolves its own settings — its inline block layered over the project's — but it
-    // is still a file the project's `[[overrides]]` can name, so the two are read the same way:
-    // the script's settings supply the base and the overrides matching its path apply on top.
-    let script = Script::for_file(db, file);
-    let script_settings = script.map(|script| script.settings(db));
-    let script_layer = script.and_then(|script| script.own_layer(db).clone());
-    let own_settings = || {
-        script_settings.map_or(FileSettings::Global, |settings| {
-            FileSettings::File(Arc::new(OverrideSettings {
-                rules: settings.rules().clone(),
-                analysis: settings.analysis().clone(),
-            }))
-        })
-    };
+    if let Some(options) = inline_script_options(db, file)
+        && crate::is_project_file(db, file)
+    {
+        return FileSettings::File(Arc::new(OverrideSettings::from_script_options(db, options)));
+    }
 
-    // the overrides to match are always the project's. one written inside a script's own inline
-    // block names files the script does not speak for, so it is not honoured — a script
-    // configures itself with its top-level tables.
-    let settings = db.project().settings(db);
+    let project = db.project();
+
+    let settings = project.settings(db);
 
     let path = match file.path(db) {
         ruff_db::files::FilePath::System(path) => path,
         ruff_db::files::FilePath::SystemVirtual(_) | ruff_db::files::FilePath::Vendored(_) => {
-            // a file with no system path matches no `include`/`exclude` glob, but a
-            // script carries its configuration in its own text, so that still applies
-            return own_settings();
+            return FileSettings::Global;
         }
     };
 
@@ -290,17 +283,13 @@ pub(crate) fn file_settings(db: &dyn Db, file: File) -> FileSettings {
 
     let Some(first) = matching_overrides.next() else {
         // If the file matches no override, it uses the global settings.
-        return own_settings();
+        return FileSettings::Global;
     };
 
     let Some(second) = matching_overrides.next() else {
         tracing::debug!("Applying override for file `{path}`: {}", first.files);
         // If the file matches only one override, return that override's settings.
-        // `first.settings` is resolved without the script, so a script has to be replayed.
-        return match script_layer {
-            Some(layer) => merge_overrides(db, vec![Arc::clone(&first.options)], Some(layer)),
-            None => FileSettings::File(Arc::clone(&first.settings)),
-        };
+        return FileSettings::File(Arc::clone(&first.settings));
     };
 
     let mut filters = tracing::enabled!(tracing::Level::DEBUG)
@@ -322,7 +311,7 @@ pub(crate) fn file_settings(db: &dyn Db, file: File) -> FileSettings {
         tracing::debug!("Applying multiple overrides for file `{path}`: {filters}");
     }
 
-    merge_overrides(db, overrides, script_layer)
+    merge_overrides(db, overrides, ())
 }
 
 /// Merges multiple override options, caching the result.
@@ -330,12 +319,13 @@ pub(crate) fn file_settings(db: &dyn Db, file: File) -> FileSettings {
 /// Overrides often apply to multiple files. This query ensures that we avoid
 /// resolving the same override combinations multiple times.
 ///
+/// ## What's up with the `()` argument?
+///
+/// This is to make Salsa happy because it requires that queries with only a single argument
+/// take a salsa-struct as argument, which isn't the case here. The `()` enables salsa's
+/// automatic interning for the arguments.
 #[salsa::tracked(returns(clone), heap_size=ruff_memory_usage::heap_size)]
-fn merge_overrides(
-    db: &dyn Db,
-    overrides: Vec<Arc<InnerOverrideOptions>>,
-    script: Option<Arc<ScriptLayer>>,
-) -> FileSettings {
+fn merge_overrides(db: &dyn Db, overrides: Vec<Arc<InnerOverrideOptions>>, _: ()) -> FileSettings {
     let mut overrides = overrides.into_iter().rev();
     let mut merged = overrides.next().map_or(
         InnerOverrideOptions {
@@ -350,21 +340,12 @@ fn merge_overrides(
     }
 
     let metadata = db.project().metadata(db);
-    let script = script.map(|script| script.to_options());
     let layers = || {
-        metadata.options_in_precedence_order_with_script(
+        metadata.options_in_precedence_order(
             metadata.options(),
-            script.as_ref(),
             metadata.uv_workspace_options.as_deref(),
         )
     };
-
-    // an override varies `rules` and `analysis`, never the preset those start from. a script's
-    // own block is a configuration layer rather than an override, so its preset is the one the
-    // script's rules and analysis start from
-    let preset = layers()
-        .find_map(Options::configured_type_checking_preset)
-        .unwrap_or_default();
 
     // Merge with the project level options by replaying the individual options
     // in the correct precedence order.
@@ -373,27 +354,23 @@ fn merge_overrides(
         merged.analysis.combine_with(options.analysis.clone());
     }
 
-    // the project's own settings stand only for a file no script layer speaks for: a script's
-    // preset alone already makes its settings differ from the project's
-    if merged.rules.is_none() && merged.analysis.is_none() && script.is_none() {
+    if merged.rules.is_none() && merged.analysis.is_none() {
         return FileSettings::Global;
     }
 
     let rules = merged.rules.unwrap_or_default();
     let analysis = merged.analysis.unwrap_or_default();
 
-    // the diagnostics are reported where each layer is resolved on its own: the project's
-    // settings validate its rules and overrides under the project's preset, and a script's
-    // settings validate the same layers, folded with its own block, under the script's preset
-    let compatibility = layers()
-        .find_map(Options::configured_compatibility)
-        .unwrap_or_default();
-    let defaults = SettingsDefaults {
-        preset,
-        compatibility,
-    };
+    // an override varies `rules` and `analysis`, never the preset those start from. the
+    // diagnostics are reported where the project validates its rules and overrides on their own
+    let defaults = SettingsDefaults::from_layers(layers());
     let rules = rules.to_rule_selection(db, defaults, &mut Vec::new());
-    let analysis = analysis.to_settings(db, defaults, &mut Vec::new());
+    let analysis = analysis.to_settings(
+        db,
+        defaults,
+        AnalysisOptionsContext::Override,
+        &mut Vec::new(),
+    );
 
     FileSettings::File(Arc::new(OverrideSettings { rules, analysis }))
 }
@@ -428,4 +405,45 @@ impl FileSettings {
 pub struct OverrideSettings {
     pub(super) rules: RuleSelection,
     pub(super) analysis: AnalysisSettings,
+}
+
+impl OverrideSettings {
+    /// Resolves rules and analysis settings using the script's inline `[tool.basedpython]` and
+    /// `[tool.ty]` tables in place of the project configuration. In descending order of
+    /// precedence, the layers are CLI or LSP options, the inline tables, user configuration, and
+    /// fallback options. The preset the rules and analysis start from comes from the same layers.
+    fn from_script_options(db: &dyn Db, options: &Options) -> Self {
+        let metadata = db.project().metadata(db);
+        let layers = || metadata.options_in_precedence_order(options, None);
+
+        let mut rules = None;
+        let mut analysis = None;
+        for layer in layers() {
+            rules.combine_with(layer.rules.clone());
+            analysis.combine_with(layer.analysis.clone());
+        }
+
+        // Script resolution reports the diagnostics, as `file_settings` can't.
+        let defaults = SettingsDefaults::from_layers(layers());
+        let rules = rules
+            .unwrap_or_default()
+            .to_rule_selection(db, defaults, &mut Vec::new());
+        let mut diagnostics = Vec::new();
+        let analysis = analysis.unwrap_or_default().to_settings(
+            db,
+            defaults,
+            AnalysisOptionsContext::TopLevel,
+            &mut diagnostics,
+        );
+        // Editor features use the preset's analysis settings.
+        let analysis = if diagnostics.is_empty() {
+            analysis
+        } else {
+            AnalysisSettings {
+                compatibility: defaults.compatibility,
+                ..AnalysisSettings::from_preset(defaults.preset)
+            }
+        };
+        Self { rules, analysis }
+    }
 }

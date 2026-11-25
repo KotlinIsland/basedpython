@@ -243,7 +243,7 @@ fn index_markers(
                 continue;
             }
 
-            markers.insert(distribution.clone(), marker);
+            markers.insert(distribution, marker);
             break;
         }
     }

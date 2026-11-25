@@ -238,7 +238,7 @@ g:  # error: [missing-argument]
 ```by
 x = 5
 
-x:  # error: [call-non-callable]
+x:  # error: [not-callable]
     print(it)
 ```
 
@@ -260,7 +260,7 @@ f(1, lambda (n: int) -> None: print(n)):
 The block is appended positionally and `it` is untyped.
 
 ```by
-# error: [unresolved-import]
+# error: [import-not-found]
 from nowhere import f
 
 f(2):
@@ -649,7 +649,7 @@ is banned anyway.
 def each(items: list[int], fn: (int) -> None):
     fn(items[0])
 
-def find(items: list[int]) -> int:  # error: [invalid-return-type]
+def find(items: list[int]) -> int:  # error: [invalid-implicit-return]
     each(items):
         return it  # error: [trailing-lambda-control-flow]
 ```
@@ -829,7 +829,7 @@ def f(a: (int) -> None) -> str:
     return "done"
 
 def build() -> int:
-    # error: [invalid-return-type]
+    # error: [invalid-explicit-return]
     return f:
         print(it)
 ```

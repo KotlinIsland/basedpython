@@ -33,8 +33,9 @@ reveal_type(b(1, name="z"))  # revealed: "asdf"
 
 ```by
 v: (*: int) -> int = lambda *a: sum(a)
-# variadic Protocol return narrows to the inferred lambda body type
-reveal_type(v(1, 2, 3))  # revealed: UnsafeUnion[int, Unknown | 0]
+# variadic Protocol return narrows to the inferred lambda body type. the body is inferred with the
+# declared `int` return as its context, under which both matching `sum` overloads return `int`
+reveal_type(v(1, 2, 3))  # revealed: int
 ```
 
 ## marker callable

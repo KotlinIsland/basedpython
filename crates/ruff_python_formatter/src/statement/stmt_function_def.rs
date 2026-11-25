@@ -7,26 +7,9 @@ use crate::prelude::*;
 use crate::statement::clause::{ClauseHeader, clause};
 use crate::statement::stmt_class_def::FormatDecorators;
 use crate::statement::suite::SuiteKind;
-use crate::verbatim::{verbatim_node_range, write_verbatim_node};
+use crate::verbatim::{is_printed_verbatim, verbatim_node_range, write_verbatim_node};
 use ruff_formatter::write;
-use ruff_python_ast::{Expr, ExprContext, NodeKind, StmtFunctionDef};
-
-/// True when this function is a basedpython `init(...)` constructor shorthand:
-/// the parser tags it with a synthetic `__init_method__` marker decorator (a
-/// zero-binding `Name` with `ExprContext::Invalid`). The synthesised `__init__`
-/// name, implicit `self` parameter, `-> None` annotation and
-/// `self.<name> = <name>` body statements are all zero-width, so printing from
-/// the AST would emit the surface `init(...)` text alongside a mangled
-/// reconstruction of the synthesised `def`. Render it verbatim instead.
-fn is_init_method(item: &StmtFunctionDef) -> bool {
-    item.decorator_list.iter().any(|decorator| {
-        matches!(
-            &decorator.expression,
-            Expr::Name(name)
-                if name.id.as_str() == "__init_method__" && name.ctx == ExprContext::Invalid
-        )
-    })
-}
+use ruff_python_ast::{NodeKind, StmtFunctionDef};
 
 #[derive(Default)]
 pub struct FormatStmtFunctionDef;
@@ -37,7 +20,7 @@ impl FormatNodeRule<StmtFunctionDef> for FormatStmtFunctionDef {
         // constructor shorthands have no AST-faithful surface printer — their
         // identifiers are synthetic and zero-width — so emit them verbatim, like
         // based enums
-        if item.is_trailing_lambda || is_init_method(item) {
+        if is_printed_verbatim(item.into()) {
             let comments = f.context().comments().clone();
             let range = verbatim_node_range(item.into(), &comments);
             return write_verbatim_node(item, range, f);

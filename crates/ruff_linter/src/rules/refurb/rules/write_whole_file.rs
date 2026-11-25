@@ -43,13 +43,13 @@ use crate::{FixAvailability, Locator, Violation};
 /// - [Python documentation: `Path.write_text`](https://docs.python.org/3/library/pathlib.html#pathlib.Path.write_text)
 #[derive(ViolationMetadata)]
 #[violation_metadata(preview_since = "v0.3.6", category = Category::Pedantic)]
-pub(crate) struct WriteWholeFile<'a> {
+pub(crate) struct ManualPathWrite<'a> {
     filename: SourceCodeSnippet,
     suggestion: SourceCodeSnippet,
     argument: OpenArgument<'a>,
 }
 
-impl Violation for WriteWholeFile<'_> {
+impl Violation for ManualPathWrite<'_> {
     const FIX_AVAILABILITY: FixAvailability = FixAvailability::Sometimes;
 
     #[derive_message_formats]
@@ -145,7 +145,7 @@ impl<'a> Visitor<'a> for WriteMatcher<'a, '_> {
                     let suggestion = make_suggestion(&open, content, self.checker.locator());
 
                     let mut diagnostic = self.checker.report_diagnostic(
-                        WriteWholeFile {
+                        ManualPathWrite {
                             filename: SourceCodeSnippet::from_str(filename_display),
                             suggestion: SourceCodeSnippet::from_str(&suggestion),
                             argument: open.argument,
@@ -154,7 +154,7 @@ impl<'a> Visitor<'a> for WriteMatcher<'a, '_> {
                     );
 
                     if let Some(fix) =
-                        generate_fix(self.checker, &open, self.with_stmt, &suggestion)
+                        generate_fix(self.checker, &open, self.with_stmt, expr, &suggestion)
                     {
                         diagnostic.set_fix(fix);
                     }
@@ -205,9 +205,18 @@ fn generate_fix(
     checker: &Checker,
     open: &FileOpen,
     with_stmt: &ast::StmtWith,
+    call_expr: &Expr,
     suggestion: &str,
 ) -> Option<Fix> {
-    if !(with_stmt.items.len() == 1 && matches!(with_stmt.body.as_slice(), [Stmt::Expr(_)])) {
+    if with_stmt.items.len() != 1 {
+        return None;
+    }
+
+    let [Stmt::Expr(ast::StmtExpr { value, .. })] = with_stmt.body.as_slice() else {
+        return None;
+    };
+
+    if value.range() != call_expr.range() {
         return None;
     }
 

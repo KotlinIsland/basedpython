@@ -64,6 +64,7 @@ bitflags! {
         /// binding keyword — `let x = 1`, `var x: int`. This is narrower than
         /// `IS_DECLARED`, which any annotation sets.
         const IS_KEYWORD_DECLARED   = 1 << 9;
+        const HAS_SCOPE_DECLARATION = 1 << 10;
     }
 }
 
@@ -152,6 +153,11 @@ impl Symbol {
         self.flags.contains(SymbolFlags::MARKED_NONLOCAL)
     }
 
+    /// Returns whether a `global` or `nonlocal` statement makes this symbol refer to another scope.
+    pub fn has_scope_declaration(&self) -> bool {
+        self.flags.contains(SymbolFlags::HAS_SCOPE_DECLARATION)
+    }
+
     /// Is the symbol defined in this scope, vs referring to some enclosing scope?
     ///
     /// There are three common cases where a name refers to an enclosing scope:
@@ -198,6 +204,10 @@ impl Symbol {
 
     pub(super) fn mark_nonlocal(&mut self) {
         self.insert_flags(SymbolFlags::MARKED_NONLOCAL);
+    }
+
+    pub(super) fn mark_scope_declaration(&mut self) {
+        self.insert_flags(SymbolFlags::HAS_SCOPE_DECLARATION);
     }
 
     pub(super) fn mark_bound(&mut self) {

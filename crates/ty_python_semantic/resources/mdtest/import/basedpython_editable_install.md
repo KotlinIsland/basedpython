@@ -56,8 +56,8 @@ H: int = 1
 
 ```py
 from lib import VERSION
-import helpers  # error: [unresolved-import]
-import tests.test_lib  # error: [unresolved-import]
+import helpers  # error: [import-not-found]
+import tests.test_lib  # error: [import-not-found]
 
 reveal_type(VERSION)  # revealed: str
 ```
@@ -394,11 +394,11 @@ def install(tree: str) -> None: ...
 `/src/main.py`:
 
 ```py
-import gone  # error: [unresolved-import]
-import unhooked  # error: [unresolved-import]
-import quoted  # error: [unresolved-import]
-import escaped  # error: [unresolved-import]
-import unseen  # error: [unresolved-import]
-import relative  # error: [unresolved-import]
-import behind  # error: [unresolved-import]
+import gone  # error: [import-not-found]
+import unhooked  # error: [import-not-found]
+import quoted  # error: [import-not-found]
+import escaped  # error: [import-not-found]
+import unseen  # error: [import-not-found]
+import relative  # error: [import-not-found]
+import behind  # error: [import-not-found]
 ```

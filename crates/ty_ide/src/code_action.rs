@@ -14,7 +14,7 @@ use ty_project::Db;
 use ty_python_core::ProgramFile;
 use ty_python_semantic::lint::LintId;
 use ty_python_semantic::types::{
-    MISPLACED_DEPENDENCY, MISSING_RUNTIME_MEMBER, UNDECLARED_DEPENDENCY, UNRESOLVED_IMPORT,
+    IMPORT_NOT_FOUND, MISPLACED_DEPENDENCY, MISSING_RUNTIME_MEMBER, UNDECLARED_DEPENDENCY,
     UNRESOLVED_REFERENCE,
 };
 use ty_python_semantic::{suppress_in_file, suppress_single};
@@ -98,7 +98,7 @@ pub fn code_actions(
     // declaring it, which is an edit to a different file than the diagnostic's.
     if lint_id == LintId::of(&UNDECLARED_DEPENDENCY)
         || lint_id == LintId::of(&MISPLACED_DEPENDENCY)
-        || lint_id == LintId::of(&UNRESOLVED_IMPORT)
+        || lint_id == LintId::of(&IMPORT_NOT_FOUND)
     {
         actions.extend(add_dependency::code_actions(
             db,
@@ -444,10 +444,10 @@ mod tests {
         );
 
         let lint = default_lint_registry()
-            .get("ignore-comment-unknown-rule")
+            .get("unknown-rule-in-ignore-comment")
             .unwrap();
         assert_snapshot!(test.code_actions(&lint), @"
-        info[code-action]: Ignore 'ignore-comment-unknown-rule' for this line
+        info[code-action]: Ignore 'unknown-rule-in-ignore-comment' for this line
          --> main.py:3:27
           |
         3 | # ty:ignore[] # ty:ignore[not-a-rule] # ty:ignore[division-by-zero]
@@ -455,17 +455,17 @@ mod tests {
           |
         2 | seen_code = True
           - # ty:ignore[] # ty:ignore[not-a-rule] # ty:ignore[division-by-zero]
-        3 + # ty:ignore[ignore-comment-unknown-rule] # ty:ignore[not-a-rule] # ty:ignore[division-by-zero]
+        3 + # ty:ignore[unknown-rule-in-ignore-comment] # ty:ignore[not-a-rule] # ty:ignore[division-by-zero]
         4 | value = 1 / 0
           |
 
-        info[code-action]: Ignore 'ignore-comment-unknown-rule' in this file
+        info[code-action]: Ignore 'unknown-rule-in-ignore-comment' in this file
          --> main.py:3:27
           |
         3 | # ty:ignore[] # ty:ignore[not-a-rule] # ty:ignore[division-by-zero]
           |                           ^^^^^^^^^^
           |
-        1 + # ty: ignore[ignore-comment-unknown-rule]
+        1 + # ty: ignore[unknown-rule-in-ignore-comment]
         2 |
           |
         ");

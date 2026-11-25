@@ -255,31 +255,26 @@ impl<'src> StringParser<'src> {
         self.source.as_bytes()[self.cursor..].first().copied()
     }
 
-    fn parse_unicode_literal(&mut self, literal_number: usize) -> Result<char, LexicalError> {
-        let mut p: u32 = 0u32;
-        for i in 1..=literal_number {
-            let start = self.position();
-            match self.next_char() {
-                Some(c) => match c.to_digit(16) {
-                    Some(d) => p += d << ((literal_number - i) * 4),
-                    None => {
-                        return Err(LexicalError::new(
-                            LexicalErrorType::UnicodeError,
-                            TextRange::at(start, TextSize::try_from(c.len_utf8()).unwrap()),
-                        ));
-                    }
-                },
-                None => {
-                    return Err(LexicalError::new(
-                        LexicalErrorType::UnicodeError,
-                        TextRange::empty(self.position()),
-                    ));
-                }
-            }
+    fn parse_unicode_literal<const N: usize>(&mut self) -> Result<char, LexicalError> {
+        let mut value = 0;
+        for _ in 0..N {
+            let Some(digit) = self
+                .peek_byte()
+                .and_then(|byte| char::from(byte).to_digit(16))
+            else {
+                let start = self.position();
+                self.next_char();
+                return Err(LexicalError::new(
+                    LexicalErrorType::UnicodeError,
+                    TextRange::new(start, self.position()),
+                ));
+            };
+            self.cursor += 1;
+            value = (value << 4) | digit;
         }
-        match p {
+        match value {
             0xD800..=0xDFFF => Ok(std::char::REPLACEMENT_CHARACTER),
-            _ => std::char::from_u32(p).ok_or(LexicalError::new(
+            _ => std::char::from_u32(value).ok_or(LexicalError::new(
                 LexicalErrorType::UnicodeError,
                 TextRange::empty(self.position()),
             )),
@@ -360,9 +355,9 @@ impl<'src> StringParser<'src> {
             't' => '\t',
             'v' => '\x0b',
             o @ '0'..='7' => self.parse_octet(o as u8),
-            'x' => self.parse_unicode_literal(2)?,
-            'u' if !self.flags.is_byte_string() => self.parse_unicode_literal(4)?,
-            'U' if !self.flags.is_byte_string() => self.parse_unicode_literal(8)?,
+            'x' => self.parse_unicode_literal::<2>()?,
+            'u' if !self.flags.is_byte_string() => self.parse_unicode_literal::<4>()?,
+            'U' if !self.flags.is_byte_string() => self.parse_unicode_literal::<8>()?,
             'N' if !self.flags.is_byte_string() => self.parse_unicode_name()?,
             // Special cases where the escape sequence is not a single character
             '\n' => return Ok(None),
@@ -487,8 +482,13 @@ impl<'src> StringParser<'src> {
             ));
         }
 
-        if self.flags.is_raw_string() {
-            // For raw strings, no escaping is necessary.
+        let bytes = self.source.as_bytes();
+        let mut next_escape = if self.flags.is_raw_string() {
+            None
+        } else {
+            memchr::memchr(b'\\', bytes)
+        };
+        if next_escape.is_none() {
             return Ok(StringType::Bytes(ast::BytesLiteral {
                 value: normalize_newlines(self.source).as_bytes().into(),
                 range: self.range,
@@ -497,45 +497,30 @@ impl<'src> StringParser<'src> {
             }));
         }
 
-        let Some(mut escape) = memchr::memchr(b'\\', self.source.as_bytes()) else {
-            // If the string doesn't contain any escape sequences, return the owned string.
-            return Ok(StringType::Bytes(ast::BytesLiteral {
-                value: normalize_newlines(self.source).as_bytes().into(),
-                range: self.range,
-                flags: self.flags.into(),
-                node_index: AtomicNodeIndex::NONE,
-            }));
-        };
+        let mut value = Vec::with_capacity(bytes.len());
+        while let Some(offset) = next_escape {
+            let escape = self.cursor + offset;
+            value.extend_from_slice(
+                normalize_newlines(&self.source[self.cursor..escape]).as_bytes(),
+            );
+            self.cursor = escape;
 
-        // If the string contains escape sequences, we need to parse them.
-        let mut value = Vec::with_capacity(self.source.len());
-        loop {
-            // Add the characters before the escape sequence to the string.
-            let before_with_slash = self.skip_bytes(escape + 1);
-            let before = &before_with_slash[..before_with_slash.len() - 1];
-            value.extend_from_slice(normalize_newlines(before).as_bytes());
-
-            // Add the escaped character to the string.
-            match self.parse_escaped_char()? {
-                None => {}
-                Some(EscapedChar::Literal(c)) => value.push(c as u8),
-                Some(EscapedChar::Escape(c)) => {
-                    value.push(b'\\');
-                    value.push(c as u8);
+            // Binary data often contains long runs of adjacent escapes. Only
+            // search for the next backslash when there's literal text to copy.
+            while self.peek_byte() == Some(b'\\') {
+                self.cursor += 1;
+                match self.parse_escaped_char()? {
+                    None => {}
+                    Some(EscapedChar::Literal(c)) => value.push(c as u8),
+                    Some(EscapedChar::Escape(c)) => {
+                        value.push(b'\\');
+                        value.push(c as u8);
+                    }
                 }
             }
-
-            let Some(next_escape) = memchr::memchr(b'\\', &self.source.as_bytes()[self.cursor..])
-            else {
-                // Add the rest of the string to the value.
-                let rest = &self.source[self.cursor..];
-                value.extend_from_slice(normalize_newlines(rest).as_bytes());
-                break;
-            };
-
-            // Update the position of the next escape sequence.
-            escape = next_escape;
+            next_escape = memchr::memchr(b'\\', &bytes[self.cursor..]);
         }
+        value.extend_from_slice(normalize_newlines(&self.source[self.cursor..]).as_bytes());
 
         Ok(StringType::Bytes(ast::BytesLiteral {
             value: value.into_boxed_slice(),

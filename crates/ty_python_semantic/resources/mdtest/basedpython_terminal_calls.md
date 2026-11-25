@@ -96,7 +96,7 @@ def f(flag: int):
         x = "test"
     reveal_type(x)  # revealed: Literal["first", "second", "test"]
 
-# error: [invalid-return-type]
+# error: [invalid-implicit-return]
 def g() -> int:
     exit_if(True)
 ```
@@ -536,7 +536,7 @@ def g(flag: bool):
 A call to something that does not resolve at all returns too:
 
 ```py
-from unknown_module import helper  # error: [unresolved-import]
+from unknown_module import helper  # error: [import-not-found]
 
 def calls_unknown():
     helper()
@@ -854,7 +854,7 @@ def dies():
     lib.die()
 
 def stops():
-    lib.stop()  # error: [unresolved-attribute]
+    lib.stop()  # error: [missing-attribute]
 
 def g(flag: int):
     if flag == 1:
@@ -1026,7 +1026,7 @@ def check():
 import pkg
 
 reveal_type(pkg.VALUE)  # revealed: str | None
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 reveal_type(pkg.AFTER)  # revealed: Unknown
 ```
 

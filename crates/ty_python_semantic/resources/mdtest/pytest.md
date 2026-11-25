@@ -1980,7 +1980,7 @@ parametrize any of them.
 
 ```py
 import pytest
-from missing import marks  # error: [unresolved-import]
+from missing import marks  # error: [import-not-found]
 
 pytestmark = marks
 

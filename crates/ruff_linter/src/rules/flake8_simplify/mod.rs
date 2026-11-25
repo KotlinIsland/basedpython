@@ -19,8 +19,11 @@ mod tests {
     // basedpython: a pattern-matching clause is never merged or rewritten
     #[test_case(Rule::CollapsibleIf, Path::new("if_let_basedpython.by"))]
     #[test_case(Rule::NeedlessBool, Path::new("if_let_basedpython.by"))]
-    #[test_case(Rule::IfElseBlockInsteadOfIfExp, Path::new("if_let_basedpython.by"))]
-    #[test_case(Rule::IfWithSameArms, Path::new("if_let_basedpython.by"))]
+    #[test_case(
+        Rule::IfElseAssignmentToSameVariable,
+        Path::new("if_let_basedpython.by")
+    )]
+    #[test_case(Rule::IfWithIdenticalBranches, Path::new("if_let_basedpython.by"))]
     #[test_case(Rule::NeedlessBool, Path::new("SIM103.py"))]
     #[test_case(Rule::SuppressibleException, Path::new("SIM105_0.py"))]
     #[test_case(Rule::SuppressibleException, Path::new("SIM105_1.py"))]
@@ -28,14 +31,14 @@ mod tests {
     #[test_case(Rule::SuppressibleException, Path::new("SIM105_3.py"))]
     #[test_case(Rule::SuppressibleException, Path::new("SIM105_4.py"))]
     #[test_case(Rule::ReturnInTryExceptFinally, Path::new("SIM107.py"))]
-    #[test_case(Rule::IfElseBlockInsteadOfIfExp, Path::new("SIM108.py"))]
+    #[test_case(Rule::IfElseAssignmentToSameVariable, Path::new("SIM108.py"))]
     #[test_case(Rule::CompareWithTuple, Path::new("SIM109.py"))]
     #[test_case(Rule::ReimplementedBuiltin, Path::new("SIM110.py"))]
     #[test_case(Rule::ReimplementedBuiltin, Path::new("SIM111.py"))]
     #[test_case(Rule::UncapitalizedEnvironmentVariables, Path::new("SIM112.py"))]
-    #[test_case(Rule::EnumerateForLoop, Path::new("SIM113.py"))]
-    #[test_case(Rule::IfWithSameArms, Path::new("SIM114.py"))]
-    #[test_case(Rule::OpenFileWithContextHandler, Path::new("SIM115.py"))]
+    #[test_case(Rule::ManualLoopCounter, Path::new("SIM113.py"))]
+    #[test_case(Rule::IfWithIdenticalBranches, Path::new("SIM114.py"))]
+    #[test_case(Rule::OpenFileWithoutContextManager, Path::new("SIM115.py"))]
     #[test_case(Rule::IfElseBlockInsteadOfDictLookup, Path::new("SIM116.py"))]
     #[test_case(Rule::MultipleWithStatements, Path::new("SIM117.py"))]
     #[test_case(Rule::InDictKeys, Path::new("SIM118.py"))]
@@ -44,7 +47,7 @@ mod tests {
     #[test_case(Rule::DoubleNegation, Path::new("SIM208.py"))]
     #[test_case(Rule::IfExprWithTrueFalse, Path::new("SIM210.py"))]
     #[test_case(Rule::IfExprWithFalseTrue, Path::new("SIM211.py"))]
-    #[test_case(Rule::IfExprWithTwistedArms, Path::new("SIM212.py"))]
+    #[test_case(Rule::IfExprWithNegatedElseAsCondition, Path::new("SIM212.py"))]
     #[test_case(Rule::ExprAndNotExpr, Path::new("SIM220.py"))]
     #[test_case(Rule::ExprOrNotExpr, Path::new("SIM221.py"))]
     #[test_case(Rule::ExprOrTrue, Path::new("SIM222.py"))]
@@ -67,7 +70,7 @@ mod tests {
         Ok(())
     }
 
-    #[test_case(Rule::EnumerateForLoop, Path::new("SIM113.py"))]
+    #[test_case(Rule::ManualLoopCounter, Path::new("SIM113.py"))]
     fn preview_rules(rule_code: Rule, path: &Path) -> Result<()> {
         let snapshot = format!("preview__{}_{}", rule_code.name(), path.to_string_lossy());
         let diagnostics = test_path(

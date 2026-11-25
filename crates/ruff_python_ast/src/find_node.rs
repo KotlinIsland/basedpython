@@ -18,6 +18,10 @@ pub fn covering_node(root: AnyNodeRef, range: TextRange) -> CoveringNode {
         ancestors: Vec<AnyNodeRef<'a>>,
     }
 
+    // every statement of a body is entered, rather than binary searched for: basedpython
+    // synthesises statements out of source order, so siblings aren't sorted by offset. a
+    // property accessor block puts its backing field, ranged at the declaration, after the
+    // getter, ranged at the accessor
     impl<'a> SourceOrderVisitor<'a> for Visitor<'a> {
         fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
             // If the node fully contains the range, than it is a possible match but traverse into its children
@@ -132,5 +136,66 @@ impl<'a> CoveringNode<'a> {
 impl fmt::Debug for CoveringNode<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_tuple("CoveringNode").field(&self.node()).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_text_size::TextRange;
+    use thin_vec::thin_vec;
+
+    use super::covering_node;
+    use crate::{AtomicNodeIndex, ModModule, Stmt, StmtPass};
+
+    #[test]
+    fn empty_range_at_shared_boundary_prefers_earlier_statement() {
+        let pass = |range| {
+            Stmt::Pass(StmtPass {
+                node_index: AtomicNodeIndex::NONE,
+                range,
+            })
+        };
+        let boundary = 4.into();
+        let module = ModModule {
+            node_index: AtomicNodeIndex::NONE,
+            range: TextRange::up_to(8.into()),
+            body: thin_vec![
+                pass(TextRange::up_to(boundary)),
+                pass(TextRange::new(boundary, 8.into())),
+            ],
+        };
+
+        let covering = covering_node((&module).into(), TextRange::empty(boundary));
+        assert!(covering.node().ptr_eq((&module.body[0]).into()));
+    }
+
+    /// the shape of `var age: int = 0` followed by a `get()` and a `set(value)` accessor:
+    /// the backing field sits between the two accessors in the class body, but is ranged at
+    /// the declaration above them
+    #[test]
+    fn statements_out_of_source_order_are_searched() {
+        let pass = |start: u32, end: u32| {
+            Stmt::Pass(StmtPass {
+                node_index: AtomicNodeIndex::NONE,
+                range: TextRange::new(start.into(), end.into()),
+            })
+        };
+        let module = ModModule {
+            node_index: AtomicNodeIndex::NONE,
+            range: TextRange::up_to(102.into()),
+            body: thin_vec![pass(43, 56), pass(18, 18), pass(65, 102)],
+        };
+
+        for (index, range) in [
+            TextRange::new(51.into(), 56.into()),
+            TextRange::empty(18.into()),
+            TextRange::new(89.into(), 94.into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let covering = covering_node((&module).into(), range);
+            assert!(covering.node().ptr_eq((&module.body[index]).into()));
+        }
     }
 }

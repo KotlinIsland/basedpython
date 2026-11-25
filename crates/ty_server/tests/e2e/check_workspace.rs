@@ -199,7 +199,7 @@ mod a_script_environment_being_set_up {
     use ty_project::UseUv;
     use ty_server::{ClientOptions, DiagnosticMode};
 
-    use super::{CheckWorkspace, params};
+    use super::{CheckWorkspace, params, result_ids};
     use crate::pull_diagnostics::{
         assert_workspace_diagnostics_suspends_for_long_polling, send_workspace_diagnostic_request,
     };
@@ -323,6 +323,22 @@ exit 1
         }
     }
 
+    /// a `workspace/diagnostic` request held as a long poll. the first one is answered at once,
+    /// the script reporting nothing until its environment is there, so the long poll is the one
+    /// after it, which already has that answer
+    fn long_poll(server: &mut TestServer) -> RequestId {
+        let first = send_workspace_diagnostic_request(server);
+        let first = answer::<WorkspaceDiagnosticRequest>(server, &first);
+        assert!(
+            reports_on(&first, &server.file_uri("src/main.py")),
+            "{first:#?}"
+        );
+        let long_poll =
+            server.send_request::<WorkspaceDiagnosticRequest>(params(result_ids(&first)));
+        assert_workspace_diagnostics_suspends_for_long_polling(server, &long_poll);
+        long_poll
+    }
+
     fn shutdown(server: &mut TestServer) -> RequestId {
         server.send_request::<lsp_types::ShutdownRequest>(())
     }
@@ -350,13 +366,13 @@ exit 1
         Ok(())
     }
 
-    /// a long poll waits for the environment too, and holding the one does not drop the other
+    /// a long poll is answered once the environment is there too, and holding the one does not
+    /// drop the other
     #[test]
     fn a_held_check_and_a_held_long_poll_are_both_answered() -> Result<()> {
         let (mut server, setup) = server()?;
 
-        let long_poll = send_workspace_diagnostic_request(&mut server);
-        assert_workspace_diagnostics_suspends_for_long_polling(&mut server, &long_poll);
+        let long_poll = long_poll(&mut server);
         let check = server.send_request::<CheckWorkspace>(params(Vec::new()));
         assert_held(&mut server, &check);
 
@@ -377,8 +393,7 @@ exit 1
     fn a_check_held_at_shutdown_is_refused() -> Result<()> {
         let (mut server, _setup) = server()?;
 
-        let long_poll = send_workspace_diagnostic_request(&mut server);
-        assert_workspace_diagnostics_suspends_for_long_polling(&mut server, &long_poll);
+        let long_poll = long_poll(&mut server);
         let check = server.send_request::<CheckWorkspace>(params(Vec::new()));
         assert_held(&mut server, &check);
 

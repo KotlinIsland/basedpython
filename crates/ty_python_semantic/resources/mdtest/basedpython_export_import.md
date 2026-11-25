@@ -36,7 +36,7 @@ from typing import Any
 `main.by`:
 
 ```by
-# error: [unresolved-import] "Module `b` has no member `Any`"
+# error: [missing-module-member] "Module `b` has no member `Any`"
 from b import Any
 
 reveal_type(Any)  # revealed: Unknown

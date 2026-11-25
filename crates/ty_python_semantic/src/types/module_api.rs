@@ -121,7 +121,7 @@ struct PackageRule<'db> {
 /// no rules yet.
 #[salsa::tracked(
     returns(deref),
-    cycle_initial = |_, _, _| Box::default(),
+    cycle_initial = |_, _, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size
 )]
 fn package_rules<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[PackageRule<'db>]> {
@@ -192,7 +192,7 @@ fn is_api_file<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> bool {
 /// and the ones its ancestor packages impose on it.
 #[salsa::tracked(
     returns(deref),
-    cycle_initial = |_, _, _| Box::default(),
+    cycle_initial = |_, _, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size
 )]
 fn module_obligations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Obligation<'db>]> {

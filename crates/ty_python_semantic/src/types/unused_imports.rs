@@ -119,7 +119,7 @@ pub(crate) fn report_unused_imports(
         for import in &unused {
             import.report(&infer_context, &context, at_module, &removals);
         }
-        diagnostics.extend(&infer_context.finish());
+        diagnostics.extend(&infer_context.finish().diagnostics);
     }
 }
 

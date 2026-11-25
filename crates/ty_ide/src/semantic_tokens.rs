@@ -1901,6 +1901,10 @@ impl SourceOrderVisitor<'_> for SemanticTokenVisitor<'_> {
         let expecting_docstring = self.expecting_docstring;
         self.expecting_docstring = false;
         match stmt {
+            // These branches bypass `walk_stmt` and its range check. Unlike assignments,
+            // they never make the next statement eligible to be a docstring.
+            ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) | ast::Stmt::ImportFrom(_)
+                if !self.enter_node(stmt.into()).is_traverse() => {}
             ast::Stmt::FunctionDef(func) => {
                 // basedpython: a trailing lambda block's single synthetic
                 // decorator carries the *called* expression — source the reader

@@ -77,7 +77,7 @@ mod tests {
             Rule::MissingCopyrightNotice,
             Rule::DocstringMissingReturns,
             Rule::Assert,
-            Rule::IncorrectBlankLineBeforeClass,
+            Rule::IncorrectBlankLineBeforeClassDocstring,
         ];
         let rules = Rule::iter().filter(|rule| {
             !rule.is_removed()

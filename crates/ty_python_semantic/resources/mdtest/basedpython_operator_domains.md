@@ -1156,7 +1156,7 @@ an `__eq__` that runs with its operand doesn't fall back to identity either
 
 ```py
 class E[T]:
-    def __eq__(self, other: "E[T]") -> bool:  # error: [invalid-method-override]
+    def __eq__(self, other: "E[T]") -> bool:  # error: [incompatible-method-override]
         return True
 
 def g(a: E[int], b: E[str]):
@@ -1318,7 +1318,7 @@ take, so `Point() == 1` may run its body with the `int`
 class Point:
     x: int = 0
 
-    def __eq__(self, other: "Point") -> bool:  # error: [invalid-method-override]
+    def __eq__(self, other: "Point") -> bool:  # error: [incompatible-method-override]
         return self.x == other.x
 ```
 
@@ -1372,7 +1372,7 @@ checked-operator-operands = true
 
 ```py
 class Base:
-    def __eq__(self, other: object) -> int:  # error: [invalid-method-override]
+    def __eq__(self, other: object) -> int:  # error: [incompatible-method-override]
         return 0
 
 class Sub(Base):
@@ -1382,7 +1382,7 @@ class Sub(Base):
         return 0
 
 class Text:
-    def __eq__(self, other: "Text") -> str:  # error: [invalid-method-override]
+    def __eq__(self, other: "Text") -> str:  # error: [incompatible-method-override]
         if not isinstance(other, Text):
             return NotImplemented
         return ""
@@ -1399,7 +1399,7 @@ class Base:
         return True
 
 class Sub(Base):
-    def __lt__(self, other: "Sub") -> bool:  # error: [invalid-method-override]
+    def __lt__(self, other: "Sub") -> bool:  # error: [incompatible-method-override]
         return True
 ```
 
@@ -1411,7 +1411,7 @@ return type
 ```by
 class A:
     def __add__(self, other: int) -> int:
-        # error: [invalid-return-type]
+        # error: [invalid-explicit-return]
         return NotImplemented
 ```
 
@@ -1440,19 +1440,19 @@ class A:
     def __add__(self, other: int) -> int:
         if not isinstance(other, int):
             return NotImplemented  # no diagnostic
-        # snapshot: invalid-return-type
+        # snapshot: invalid-explicit-return
         return NotImplemented
 ```
 
 ```snapshot
-error[invalid-return-type]: Return type does not match returned value
+error[invalid-explicit-return]: Return type does not match returned value
  --> src/mdtest_snippet.py:6:16
   |
 2 |     def __add__(self, other: int) -> int:
   |                                      --- Expected `int` because of return type
 3 |         if not isinstance(other, int):
 4 |             return NotImplemented  # no diagnostic
-5 |         # snapshot: invalid-return-type
+5 |         # snapshot: invalid-explicit-return
 6 |         return NotImplemented
   |                ^^^^^^^^^^^^^^ expected `int`, found `NotImplementedType`
 info: this `return NotImplemented` is reached with `other` inside `int`, so it hands that operand back: declare `NotImplementedType` in the return type
@@ -1484,7 +1484,7 @@ checked-operator-operands = true
 class A:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, A):
-            # snapshot: invalid-return-type
+            # snapshot: invalid-explicit-return
             return NotImplemented
         return True
 
@@ -1496,13 +1496,13 @@ class B:
 ```
 
 ```snapshot
-error[invalid-return-type]: Return type does not match returned value
+error[invalid-explicit-return]: Return type does not match returned value
  --> src/mdtest_snippet.py:5:20
   |
 2 |     def __eq__(self, other: object) -> bool:
   |                                        ---- Expected `bool` because of return type
 3 |         if not isinstance(other, A):
-4 |             # snapshot: invalid-return-type
+4 |             # snapshot: invalid-explicit-return
 5 |             return NotImplemented
   |                    ^^^^^^^^^^^^^^ expected `bool`, found `NotImplementedType`
 info: `other` takes every operand, so this `return NotImplemented` hands back one `__eq__` was given: annotate `other` with what `__eq__` takes, which makes this its test, or declare `NotImplementedType` in the return type
@@ -1520,7 +1520,7 @@ checked-operator-operands = true
 
 ```py
 def f() -> int:
-    # error: [invalid-return-type]
+    # error: [invalid-explicit-return]
     return NotImplemented
 ```
 

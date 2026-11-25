@@ -43,7 +43,7 @@ Shape.Circle("not a float")
 # error: [missing-argument]
 Shape.Circle()
 # a unit variant is a value, so it cannot be called
-# error: [call-non-callable]
+# error: [not-callable]
 Shape.Empty()
 ```
 
@@ -93,7 +93,7 @@ a `match` that omits a variant is not exhaustive — the function can implicitly
 `Shape` as above):
 
 ```by
-# error: [invalid-return-type]
+# error: [invalid-implicit-return]
 def area2(s: Shape) -> float:
     match s:
         case Shape.Circle():
@@ -430,10 +430,10 @@ def name(c: Color) -> str:
 a non-existent member is an error, and an inexhaustive `match` is caught (same `Color` as above):
 
 ```by
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 x = Color.Purple
 
-# error: [invalid-return-type]
+# error: [invalid-implicit-return]
 def partial(c: Color) -> str:
     match c:
         case Color.Red:

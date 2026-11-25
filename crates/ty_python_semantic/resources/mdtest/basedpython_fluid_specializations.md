@@ -226,6 +226,21 @@ def f() -> list[int]:
     return a
 ```
 
+a value the declared type rejects even after adopting it is not shared with that observer, so a
+failed assignment adopts and locks nothing:
+
+```py
+class Box[T]:
+    def __init__(self, value: T) -> None: ...
+
+def g[S](s: S):
+    b = Box(1)
+    y: Box[S] = b  # error: [invalid-assignment] "Object of type `Box[Literal[1]]` is not assignable to `Box[S@g]`"
+    reveal_type(b)  # revealed: Box[Literal[1]]
+    z: Box[int] = b  # ok
+    reveal_type(b)  # revealed: Box[int]
+```
+
 ## widening before a lock is kept
 
 ```py
@@ -370,6 +385,18 @@ so is an annotated binding:
 a: list[int] = [1]
 a.append("x")  # error: [invalid-argument-type]
 reveal_type(a)  # revealed: list[int]
+```
+
+and so is a class attribute that a base class declares, which takes the inherited declaration:
+
+```py
+class Base:
+    items: list[int] = []
+
+class Child(Base):
+    items = []
+    reveal_type(items)  # revealed: list[int]
+    items.append("x")  # error: [invalid-argument-type]
 ```
 
 ## values from other functions are not fluid
@@ -534,6 +561,141 @@ reveal_type(a)  # revealed: list[int]
 
 a.append("x")
 reveal_type(a)  # revealed: list[int | str]
+```
+
+## a `ParamSpec` is one parameter list
+
+a type variable widens to the union of what reaches it, but a parameter list has no union, so a
+`ParamSpec` is not widened where a use would need the union of two parameter lists
+
+```py
+from collections.abc import Callable
+from typing import Final
+
+class Job[**P]:
+    target: Final[Callable[P, None]]
+
+    def __init__(self, target: Callable[P, None]) -> None:
+        self.target = target
+
+def named(x: int) -> None: ...
+
+job = Job(named)
+gradual: Job[...] = job
+reveal_type(job)  # revealed: Job[(x: int)]
+
+other = Job(named)
+# error: [invalid-assignment] "Object of type `Job[(x: int)]` is not assignable to `Job[(str, /)]`"
+positional: Job[[str]] = other
+reveal_type(other)  # revealed: Job[(x: int)]
+```
+
+## a widening use is valid under the view it adopts
+
+a method call or subscript store widens the binding to the view its arguments need, and only when
+the use is valid under that view. a use that no widening makes valid adopts nothing: it is reported
+against the view the binding already has, and that view is unchanged
+
+`Sink` only ever consumes `T`, so a widened `Sink[int]` accepts less than `int`, and no view of it
+accepts a `str`:
+
+```py
+class Sink[T]:
+    def __init__(self, value: T) -> None: ...
+    def put(self, value: T) -> None: ...
+
+s = Sink(1)
+# error: [invalid-argument-type] "Argument to bound method `Sink.put` is incorrect: Expected `int`, found `Literal["x"]`"
+s.put("x")
+reveal_type(s)  # revealed: Sink[int]
+s.put(2)  # ok
+```
+
+the same holds for a subscript store:
+
+```py
+class Store[T]:
+    def __init__(self, value: T) -> None: ...
+    def __setitem__(self, key: int, value: T) -> None: ...
+
+t = Store(1)
+t[0] = "x"  # error: [invalid-assignment]
+reveal_type(t)  # revealed: Store[int]
+```
+
+whether a store widens is decided from the view before the store, not from the view the store
+observes once it has widened. inside a loop, where the store and the binding that feeds it depend on
+each other, the empty dict still widens:
+
+```py
+def collect(names: list[str], rest: list[int]):
+    arguments = {}
+    for name in names:
+        values = [1]
+        values.extend(rest)
+        arguments[name] = tuple(values)  # ok
+    reveal_type(arguments)  # revealed: dict[str, tuple[int, ...]]
+```
+
+`Slot` only consumes callbacks too, so a widened slot accepts fewer of them. the slot that takes
+both `f_int`'s calls and `f_str`'s accepts only a callback that takes both, which `f_str` is not:
+
+```py
+from collections.abc import Callable
+
+class Slot[**P]:
+    def __init__(self, target: Callable[P, None]) -> None: ...
+    def put(self, target: Callable[P, None]) -> None: ...
+
+def f_int(x: int) -> None: ...
+def f_str(s: str, /) -> None: ...
+
+slot = Slot(f_int)
+# error: [invalid-argument-type] "Argument to bound method `Slot.put` is incorrect: Expected `(x: int) -> None`, found `def f_str(s: str, /)`"
+slot.put(f_str)
+reveal_type(slot)  # revealed: Slot[(x: int)]
+```
+
+and the same for a slot of callbacks that take one argument of type `T`:
+
+```py
+class Callbacks[T]:
+    def __init__(self, target: Callable[[T], None]) -> None: ...
+    def put(self, target: Callable[[T], None]) -> None: ...
+
+def g_int(x: int, /) -> None: ...
+def g_str(s: str, /) -> None: ...
+
+callbacks = Callbacks(g_int)
+# error: [invalid-argument-type] "Argument to bound method `Callbacks.put` is incorrect: Expected `(int, /) -> None`, found `def g_str(s: str, /)`"
+callbacks.put(g_str)
+reveal_type(callbacks)  # revealed: Callbacks[int]
+```
+
+a use that a widened parameter list makes valid widens it. a slot made from a callback taking a
+positional `int` widens to one that accepts only callbacks that also take `x` by name, which `f_int`
+does:
+
+```py
+def f_positional(x: int, /) -> None: ...
+
+positional = Slot(f_positional)
+positional.put(f_int)  # ok
+reveal_type(positional)  # revealed: Slot[(x: int)]
+```
+
+a group that merges in a group of an incomparable parameter list widens to the parameter lists of
+both: a callback for the merged group has to take the calls of either list:
+
+```py
+class Group[**P]:
+    def __init__(self, target: Callable[P, None]) -> None: ...
+    def merge(self, other: "Group[P]") -> None: ...
+
+other = Group(f_str)
+merged = Group(f_int)
+merged.merge(other)  # ok
+reveal_type(merged)  # revealed: Group[((x: int)) & ((s: str, /))]
 ```
 
 ## disabling fluid specializations

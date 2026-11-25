@@ -95,11 +95,11 @@ fn unswitch_one(function: &mut Function) -> bool {
     // outside it. every block added here is inside: the narrowings' own `otherwise` edges
     // *are* edges to the header, and so are the back edges of the pieces of the loop as
     // written that a step leaves for
-    for id in 0..before {
+    for (id, entering) in function.blocks.iter_mut().enumerate().take(before) {
         if body.contains(&BlockId(id)) {
             continue;
         }
-        map_edges(&mut function.blocks[id], false, |target| {
+        map_edges(entering, false, |target| {
             if target == header { preheader } else { target }
         });
     }

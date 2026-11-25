@@ -166,7 +166,7 @@ A body written as `: ...` is a body: the function is meant to do nothing, and on
 can be wrong about that. So the two reports never both apply to one `def`:
 
 ```by
-# error: [empty-body]
+# error: [invalid-implicit-return-in-function-with-stub-body]
 def written() -> int: ...
 
 # error: [missing-function-body]

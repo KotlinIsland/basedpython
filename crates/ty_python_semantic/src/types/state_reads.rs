@@ -315,7 +315,7 @@ impl<'db> StateReads<'db> {
 /// [`StateReadEffects`] for `overload`'s body, read off its own inferred types.
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _| StateReadEffects::default(),
+    cycle_initial = |_, _, _, _| StateReadEffects::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn body_state_read_effects<'db>(
@@ -358,7 +358,7 @@ pub(crate) fn body_state_read_effects<'db>(
 /// The observables `overload` reads while composing, its callees followed.
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _| StateReads::default(),
+    cycle_initial = |_, _, _, _| StateReads::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn inferred_state_reads<'db>(

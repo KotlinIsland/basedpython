@@ -10,7 +10,7 @@ use crate::comments::{SourceComment, leading_comments, trailing_comments};
 use crate::prelude::*;
 use crate::statement::clause::{ClauseHeader, clause};
 use crate::statement::suite::SuiteKind;
-use crate::verbatim::{verbatim_node_range, write_verbatim_node};
+use crate::verbatim::{is_printed_verbatim, verbatim_node_range, write_verbatim_node};
 
 #[derive(Default)]
 pub struct FormatStmtClassDef;
@@ -20,7 +20,7 @@ impl FormatNodeRule<StmtClassDef> for FormatStmtClassDef {
         // basedpython `enum` blocks have no AST-faithful surface printer; emit
         // them verbatim so formatting doesn't rewrite `enum Name:` / bare
         // variants into `enum class Name:` / `class Variant`
-        if item.is_based_enum() {
+        if is_printed_verbatim(item.into()) {
             let comments = f.context().comments().clone();
             let range = verbatim_node_range(item.into(), &comments);
             return write_verbatim_node(item, range, f);

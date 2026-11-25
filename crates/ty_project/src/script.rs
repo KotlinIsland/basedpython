@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use pep440_rs::VersionSpecifiers;
 use ruff_db::Db as SourceDb;
 use ruff_db::diagnostic::{
@@ -16,11 +14,10 @@ use ty_python_core::program::{FallibleStrategy, Program, ProgramSettings, UseDef
 use ty_python_semantic::PythonVersionWithSource;
 use ty_python_semantic::dependency::DependencyMetadata;
 
-use crate::metadata::options::{EnvironmentOptions, Options, OptionsContext, ScriptLayer};
+use crate::metadata::options::{AnalysisOptionsContext, Options, OptionsContext, SettingsDefaults};
 use crate::metadata::pyproject::Tool;
-use crate::metadata::settings::Settings;
 use crate::metadata::value::RelativePathBuf;
-use crate::uv::{DependencyMetadataError, UvMetadata, script_environment};
+use crate::uv::{DependencyMetadataError, UvMetadata, add_uv_setting_info, script_environment};
 use crate::{Db, ProjectMetadata};
 
 /// A standalone PEP 723 script and its resolved settings.
@@ -28,10 +25,6 @@ use crate::{Db, ProjectMetadata};
 pub(crate) struct Script<'db> {
     #[returns(copy)]
     pub(crate) file: File,
-
-    #[tracked]
-    #[returns(ref)]
-    pub(crate) settings: Settings,
 
     #[tracked]
     #[returns(copy)]
@@ -55,17 +48,6 @@ pub(crate) struct Script<'db> {
     #[tracked]
     #[returns(deref)]
     pub(crate) settings_diagnostics: Box<[Diagnostic]>,
-
-    /// the preset, rules and analysis the script's own `[tool.ty]` block sets, as a configuration
-    /// layer of its own
-    ///
-    /// `settings` already has the block folded in, but a script the project's `[[overrides]]`
-    /// name is resolved by replaying the configuration layers in precedence order, with the
-    /// overrides on top, and that needs the block apart from the project's layers. `None` when
-    /// the block sets none of the three, or when an explicit `--config` outranks it
-    #[tracked]
-    #[returns(ref)]
-    pub(crate) own_layer: Option<Arc<ScriptLayer>>,
 }
 
 #[salsa::tracked]
@@ -105,50 +87,123 @@ impl get_size2::GetSize for Script<'_> {}
 /// Resolve the `Script` for `file` if it has a PEP 723 metadata block or `None` otherwise.
 #[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
 pub(crate) fn script(db: &dyn Db, file: File) -> Option<Script<'_>> {
-    // Files without script metadata must not depend on the low-durability open-file set.
+    // Ordinary files must not depend on project membership.
     let tag = script_tag(db, file)?;
-
-    // Never treat third-party files as scripts.
     if !crate::is_project_file(db, file) {
         return None;
     }
 
     let mut diagnostics = ScriptConfigurationDiagnostics::default();
-    let metadata = parse_script_metadata(file, tag, &mut diagnostics);
-    let environment = script_environment(db, file);
-    let uv_metadata = environment.and_then(|environment| environment.uv_metadata(db));
+    let fallback_metadata;
+    let metadata = match script_metadata(db, file)? {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            diagnostics.report_invalid(error.clone());
+            // Build a best-effort program for editor features using empty inline metadata.
+            fallback_metadata = ScriptMetadata::default();
+            &fallback_metadata
+        }
+    };
 
-    if let Some(diagnostic) =
-        environment.and_then(|environment| environment.initialization_error(db))
-    {
-        let mut diagnostic = diagnostic.clone();
+    let environment = script_environment(db, file);
+
+    let project_metadata = db.project().metadata(db);
+    let (mut options, root) = if let Some(inline_options) = inline_script_options(db, file) {
+        // A script with its own `[tool.basedpython]` or `[tool.ty]` table uses its inline settings
+        // over the project settings. Merge and validate the settings (`file_settings` can't report
+        // diagnostics).
+        let mut script_options = inline_options.clone();
+        metadata.apply_requires_python(file, &mut script_options, &mut diagnostics);
+        let options = merge_script_options(project_metadata, &script_options);
+
+        diagnostics.extend(
+            inline_options
+                .lint_unmerged(db)
+                .into_iter()
+                .map(|diagnostic| diagnostic.to_diagnostic()),
+        );
+
+        // a rule the script's preset leaves out is reported against the script, whose preset
+        // the project's own validation does not know
+        let defaults = SettingsDefaults::from_layers([&options]);
+        let mut rule_diagnostics = Vec::new();
+        let _ = options.to_rule_selection(db, defaults, &mut rule_diagnostics);
+        diagnostics.extend(
+            rule_diagnostics
+                .into_iter()
+                .map(|diagnostic| diagnostic.to_diagnostic()),
+        );
+
+        // Report diagnostics for other options that need resolving: e.g. invalid globs.
+        if let Some(analysis) = &options.analysis {
+            let mut errors = Vec::new();
+            analysis.to_settings(db, defaults, AnalysisOptionsContext::TopLevel, &mut errors);
+            if let Some(error) = errors.first() {
+                diagnostics.report_invalid(error.to_diagnostic());
+            }
+        }
+
+        // Future: Consider reporting a diagnostic for unused tables, e.g. `tool.src`
+        let root = file
+            .path(db)
+            .as_system_path()
+            .and_then(|path| path.parent())
+            .unwrap_or_else(|| db.system().current_directory());
+
+        (options, root)
+    } else {
+        // A script without its own `[tool.basedpython]` or `[tool.ty]` table. Use the project
+        // settings instead. The settings were already validated by the project.
+        let mut script_options = Options::default();
+        let base_options = if project_metadata.config_file_override().is_some() {
+            project_metadata.options()
+        } else {
+            // Respect a script's `requires-python` option
+            metadata.apply_requires_python(file, &mut script_options, &mut diagnostics);
+            script_options.combine_with(project_metadata.options().clone());
+            if let Some(environment) = &mut script_options.environment {
+                // Each script is a standalone program with its own first-party roots.
+                environment.root = None;
+            }
+            &script_options
+        };
+
+        (
+            merge_script_options(project_metadata, base_options),
+            project_metadata.root(),
+        )
+    };
+    if let Some(error) = environment.and_then(|environment| environment.initialization_error(db)) {
+        let mut diagnostic = error.diagnostic.clone();
+        if error.explain_uv_setting
+            && let Some(setting) = options.script_project_manager()
+        {
+            add_uv_setting_info(
+                db,
+                &mut diagnostic,
+                setting,
+                "project-manager.script",
+                "install this script's dependencies",
+            );
+        }
         let mut annotation = Annotation::primary(Span::from(file).with_range(tag.range()));
         annotation.hide_snippet(true);
         diagnostic.annotate(annotation);
         diagnostics.report_invalid(diagnostic);
     }
 
-    let configuration_root = file
-        .path(db)
-        .as_system_path()
-        .and_then(|path| path.parent())
-        .unwrap_or_else(|| db.system().current_directory());
-    let context = OptionsContext::Script(configuration_root);
-
-    let project_metadata = db.project().metadata(db);
-
-    let (options, own_layer) = resolve_script_options(
-        project_metadata,
-        &metadata,
-        uv_metadata,
-        file,
-        &mut diagnostics,
-    );
-    let settings = resolve_script_settings(db, &options, context, &mut diagnostics);
+    if options.script_uses_uv() == Some(true) {
+        // Isolate the script from the project's Python environment, even before uv provides
+        // the script's own environment.
+        options.environment.get_or_insert_default().python = environment
+            .and_then(|environment| environment.uv_metadata(db))
+            .and_then(UvMetadata::environment)
+            .map(|path| RelativePathBuf::new(path, ValueSource::UvMetadata));
+    }
     let program_settings = resolve_script_program_settings(
         db,
         &options,
-        context,
+        OptionsContext::Script(root),
         project_metadata.name(),
         file,
         &mut diagnostics,
@@ -161,13 +216,47 @@ pub(crate) fn script(db: &dyn Db, file: File) -> Option<Script<'_>> {
     Some(Script::new(
         db,
         file,
-        settings,
         program,
         program_settings.python_version,
         !diagnostics.has_invalid_settings,
         diagnostics.diagnostics.into_boxed_slice(),
-        own_layer,
     ))
+}
+
+/// Whether to prepare and use uv's environment for this PEP 723 script.
+///
+/// `TY_UV` takes precedence over script and project settings so users can set `TY_UV=off`
+/// when they don't trust the configuration. A script with its own `[tool.basedpython]` or
+/// `[tool.ty]` table uses that table for `project-manager.script`. Otherwise, it inherits the
+/// project settings, including user configuration.
+pub(crate) fn use_uv_for_script(db: &dyn Db, file: File) -> bool {
+    let project = db.project().metadata(db);
+    if let Some(enabled) = project.script_uv_override() {
+        return enabled;
+    }
+
+    let options = inline_script_options(db, file).unwrap_or_else(|| project.options());
+    project
+        .options_in_precedence_order(options, None)
+        .find_map(Options::script_uses_uv)
+        .unwrap_or(false)
+}
+
+/// Returns the script's inline `[tool.basedpython]` and `[tool.ty]` options unless
+/// `--config-file` takes precedence.
+///
+/// Callers can read these unmerged options before indexing the project.
+/// User configuration, LSP, CLI etc. have not been applied.
+pub(crate) fn inline_script_options(db: &dyn Db, file: File) -> Option<&Options> {
+    // Check the tag first so ordinary files skip the project lookup and avoid caching
+    // a second `None` in `script_metadata`.
+    script_tag(db, file)?;
+
+    if db.project().metadata(db).config_file_override().is_some() {
+        return None;
+    }
+    let script = script_metadata(db, file)?.as_ref().ok()?;
+    script.options()
 }
 
 /// Returns the PEP 723 script tag embedded in `file`.
@@ -186,14 +275,15 @@ pub fn script_tag(db: &dyn SourceDb, file: File) -> Option<Box<ScriptTag>> {
     }
 
     let source = source_text(db, file);
-    ScriptTag::parse(source.as_bytes()).map(Box::new)
+    ScriptTag::parse(&source).map(Box::new)
 }
 
-fn parse_script_metadata(
-    file: File,
-    tag: &ScriptTag,
-    diagnostics: &mut ScriptConfigurationDiagnostics,
-) -> ScriptMetadata {
+/// Parses a script's inline metadata. Edits that move an option must invalidate its diagnostic
+/// spans even when the option's value compares equal.
+#[salsa::tracked(returns(as_deref), no_eq, heap_size=ruff_memory_usage::heap_size)]
+fn script_metadata(db: &dyn Db, file: File) -> Option<Box<Result<ScriptMetadata, Diagnostic>>> {
+    let tag = script_tag(db, file)?;
+
     let result = {
         let _guard = ValueSourceGuard::with_source_map(
             ValueSource::ScriptMetadata(file),
@@ -210,13 +300,11 @@ fn parse_script_metadata(
                 let end = TextSize::try_from(span.end).ok()?;
                 Some(tag.source_map().map_range(TextRange::new(start, end)))
             });
-
-            diagnostics.report_invalid(invalid_script_metadata_diagnostic(
+            return Some(Box::new(Err(invalid_script_metadata_diagnostic(
                 file,
                 error.message(),
                 range,
-            ));
-            return ScriptMetadata::default();
+            ))));
         }
     };
 
@@ -225,111 +313,29 @@ fn parse_script_metadata(
             .into_iter()
             .flatten()
         {
-            options.prioritize_all_selectors();
+            options.order_rule_selectors(db.lint_registry());
         }
+        metadata.options = tool.basedpython.take().combine(tool.ty.take());
     }
 
-    metadata
+    Some(Box::new(Ok(metadata)))
 }
 
-fn resolve_script_options(
-    project_metadata: &ProjectMetadata,
-    metadata: &ScriptMetadata,
-    uv_metadata: Option<&UvMetadata>,
-    file: File,
-    diagnostics: &mut ScriptConfigurationDiagnostics,
-) -> (Options, Option<Arc<ScriptLayer>>) {
-    // a script's own metadata block is one more configuration layer for that single
-    // file — the highest-precedence one — and not a replacement for the project's
-    // configuration. a script that says nothing about a rule is held to whatever the
-    // project it sits in says about that rule, the same as any other file, so a
-    // project can relax a rule for a vendored script or tighten one without every
-    // site needing its own suppression comment.
-    //
-    // an explicit `--config` is the one thing that outranks the block: it is a
-    // deliberate instruction from the command line about this very run, so the block
-    // is dropped rather than layered.
-    let script_layer = if project_metadata.config_file_override().is_some() {
-        None
-    } else {
-        Some(metadata.to_options(file, diagnostics))
-    };
-
-    let uv_options = uv_metadata.map(|metadata| Options {
-        environment: Some(EnvironmentOptions {
-            python: metadata
-                .environment()
-                .map(|path| RelativePathBuf::new(path, ValueSource::UvMetadata)),
-            ..EnvironmentOptions::default()
-        }),
-        ..Options::default()
-    });
-
-    // the project's *search paths* are the one thing a script does not inherit. a script is
-    // resolved from where it sits, not from the project's source layout, so a `root` or
-    // `extra-paths` written for the project would point somewhere the script cannot reach —
-    // and a relative one is reported against the script as unresolvable. everything else the
-    // project says, rules and overrides included, still holds.
-    let mut project_options = project_metadata.options().clone();
-    if let Some(environment) = project_options.environment.as_mut() {
-        environment.root = None;
-        environment.extra_paths = None;
-    }
-
+fn merge_script_options(project_metadata: &ProjectMetadata, base_options: &Options) -> Options {
     let mut options = Options::default();
     // Merge the options with CLI, LSP, user configuration, and fallback options
-    for layer in project_metadata.options_in_precedence_order_with_script(
-        &project_options,
-        script_layer.as_ref(),
-        uv_options.as_ref(),
-    ) {
+    for layer in project_metadata.options_in_precedence_order(base_options, None) {
         options.combine_with(layer.clone());
     }
 
-    // An explicit Python environment selects uv's interpreter, not the script's site-packages.
-    if let Some(environment) = uv_metadata.and_then(UvMetadata::environment) {
-        options.environment.get_or_insert_default().python =
-            Some(RelativePathBuf::new(environment, ValueSource::UvMetadata));
-    }
-
-    // Unlike Project's, default to `[]` for scripts (unless explicitly specified).
+    // Unlike projects, standalone scripts default to `root = []`.
     options
         .environment
         .get_or_insert_default()
         .root
         .get_or_insert_default();
 
-    // the block only becomes a layer if it actually configures something, so a script that
-    // merely declares dependencies does not displace anything
-    let own_layer = script_layer
-        .as_ref()
-        .and_then(ScriptLayer::from_options)
-        .map(Arc::new);
-
-    (options, own_layer)
-}
-
-fn resolve_script_settings(
-    db: &dyn Db,
-    options: &Options,
-    context: OptionsContext<'_>,
-    diagnostics: &mut ScriptConfigurationDiagnostics,
-) -> Settings {
-    let (settings, settings_diagnostics) = match options.to_settings(db, context, &FallibleStrategy)
-    {
-        Ok(settings) => settings,
-        Err(error) => {
-            diagnostics.report_invalid(error.into_diagnostic().to_diagnostic());
-            let Ok(settings) = options.to_settings(db, context, &UseDefaultStrategy);
-            settings
-        }
-    };
-    diagnostics.extend(
-        settings_diagnostics
-            .into_iter()
-            .map(|diagnostic| diagnostic.to_diagnostic()),
-    );
-    settings
+    options
 }
 
 fn resolve_script_program_settings(
@@ -382,16 +388,34 @@ fn resolve_script_program_settings(
 }
 
 /// PEP 723 metadata, whose Python requirement belongs at the top level rather than in `project`.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, get_size2::GetSize)]
 #[serde(rename_all = "kebab-case")]
 struct ScriptMetadata {
+    // VersionSpecifiers does not expose its heap allocation.
+    #[get_size(ignore)]
     requires_python: Option<RangedValue<VersionSpecifiers>>,
     tool: Option<Tool>,
+
+    /// `[tool.basedpython]` and `[tool.ty]` folded into one, `[tool.basedpython]` winning where
+    /// both set an option. `script_metadata` moves the tables here once their rule selectors are
+    /// ordered
+    #[serde(skip)]
+    options: Option<Options>,
 }
 
 impl ScriptMetadata {
-    fn to_options(&self, file: File, diagnostics: &mut ScriptConfigurationDiagnostics) -> Options {
-        let mut options = self.ty().unwrap_or_default();
+    /// Returns the script's `[tool.basedpython]` and `[tool.ty]` options (if any).
+    fn options(&self) -> Option<&Options> {
+        self.options.as_ref()
+    }
+
+    /// Applies the `requires-python` constraint to `options`.
+    fn apply_requires_python(
+        &self,
+        file: File,
+        options: &mut Options,
+        diagnostics: &mut ScriptConfigurationDiagnostics,
+    ) {
         if let Err(error) = options.apply_requires_python(self.requires_python.as_ref()) {
             let range = self.requires_python.as_ref().and_then(RangedValue::range);
             let mut diagnostic = invalid_script_metadata_diagnostic(file, error.message(), range);
@@ -400,15 +424,6 @@ impl ScriptMetadata {
             }
             diagnostics.report_invalid(diagnostic);
         }
-        options
-    }
-
-    /// The options configured in `[tool.basedpython]` and `[tool.ty]`.
-    ///
-    /// Both sections are honored; where they set the same option, `[tool.basedpython]` wins.
-    fn ty(&self) -> Option<Options> {
-        let tool = self.tool.as_ref()?;
-        tool.basedpython.clone().combine(tool.ty.clone())
     }
 }
 

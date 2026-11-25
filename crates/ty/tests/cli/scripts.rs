@@ -3,11 +3,8 @@ use ty_static::EnvVars;
 
 use crate::CliTest;
 
-/// a script is held to the project's configuration like any other file. its own
-/// block outranks the project's top-level options, and a project override that
-/// names the file outranks the block.
 #[test]
-fn project_settings_and_overrides_apply() -> anyhow::Result<()> {
+fn inline_settings_replace_project_settings_and_overrides() -> anyhow::Result<()> {
     let case = CliTest::with_files([
         (
             "pyproject.toml",
@@ -39,7 +36,7 @@ fn project_settings_and_overrides_apply() -> anyhow::Result<()> {
     success: false
     exit_code: 1
     ----- stdout -----
-    error[unresolved-reference]: Name `missing` used when not defined
+    warning[unresolved-reference]: Name `missing` used when not defined
      --> script.py:7:7
       |
     7 | print(missing)
@@ -53,9 +50,8 @@ fn project_settings_and_overrides_apply() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// an override that names the file outranks the block only for the rules it actually
-/// configures. one that is silent about a rule leaves the script's own answer standing,
-/// rather than discarding the whole block for having been named
+/// a project override that names a script with its own table does not apply to it, so the
+/// script's own answer stands whichever rules the override configures
 #[test]
 fn override_silent_about_a_rule_leaves_the_script_block_standing() -> anyhow::Result<()> {
     let case = CliTest::with_files([
@@ -103,8 +99,7 @@ fn override_silent_about_a_rule_leaves_the_script_block_standing() -> anyhow::Re
     Ok(())
 }
 
-/// with no override naming the file, the script's own block wins over the
-/// project's top-level options.
+/// the script's own table wins over the project's top-level options
 #[test]
 fn inline_settings_override_project_settings() -> anyhow::Result<()> {
     let case = CliTest::with_files([
@@ -146,9 +141,10 @@ fn inline_settings_override_project_settings() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// the project supplies every rule the script's own block does not state.
+/// a script with its own table takes nothing from the project: a rule the table does not
+/// state is at its default, not at the project's level
 #[test]
-fn project_settings_fill_in_what_the_script_does_not_state() -> anyhow::Result<()> {
+fn project_settings_do_not_fill_in_what_the_script_does_not_state() -> anyhow::Result<()> {
     let case = CliTest::with_files([
         (
             "pyproject.toml",
@@ -182,7 +178,13 @@ fn project_settings_fill_in_what_the_script_does_not_state() -> anyhow::Result<(
     7 | print(missing)
       |       ^^^^^^^
 
-    Found 1 diagnostic
+    error[division-by-zero]: Cannot divide object of type `Literal[1]` by zero
+     --> script.py:8:7
+      |
+    8 | print(1 / 0)
+      |       ^^^^^
+
+    Found 2 diagnostics
 
     ----- stderr -----
     ");
@@ -235,10 +237,10 @@ fn script_preset_overrides_the_project_preset() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// a project override that names the script varies the rules on top of the script's preset,
-/// not the project's
+/// a project override that names a script with its own table does not apply to it, so the
+/// script's rules stay at its own preset's defaults
 #[test]
-fn script_preset_holds_under_a_project_override() -> anyhow::Result<()> {
+fn project_override_does_not_apply_over_the_script_preset() -> anyhow::Result<()> {
     let case = CliTest::with_files([
         (
             "pyproject.toml",
@@ -268,16 +270,10 @@ fn script_preset_holds_under_a_project_override() -> anyhow::Result<()> {
     ])?;
 
     assert_cmd_snapshot!(case.command(), @"
-    success: false
-    exit_code: 1
+    success: true
+    exit_code: 0
     ----- stdout -----
-    error[division-by-zero]: Cannot divide object of type `Literal[1]` by zero
-     --> script.py:8:7
-      |
-    8 | print(1 / 0)
-      |       ^^^^^
-
-    Found 1 diagnostic
+    All checks passed!
 
     ----- stderr -----
     ");
@@ -332,7 +328,8 @@ fn script_settings_apply_over_the_script_preset() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// the same, for a script a project override names
+/// the same, for a script a project override names, which the override does not reach:
+/// `division-by-zero` is at the script's preset's level
 #[test]
 fn script_settings_apply_over_the_script_preset_under_a_project_override() -> anyhow::Result<()> {
     let case = CliTest::with_files([
@@ -391,43 +388,34 @@ fn script_settings_apply_over_the_script_preset_under_a_project_override() -> an
     Ok(())
 }
 
-/// a preset decides which rules exist, so a rule a project override sets for the script, and
-/// the script's preset leaves out, is reported as unknown and does not apply to the script
+/// a preset decides which rules exist, so a rule the script sets and the script's preset leaves
+/// out is reported as unknown and does not apply to the script
 #[test]
-fn override_rule_the_script_preset_leaves_out_is_unknown() -> anyhow::Result<()> {
-    let case = CliTest::with_files([
-        (
-            "pyproject.toml",
-            r#"
-            [[tool.ty.overrides]]
-            include = ["script.py"]
+fn rule_the_script_preset_leaves_out_is_unknown() -> anyhow::Result<()> {
+    let case = CliTest::with_file(
+        "script.py",
+        r#"
+        # /// script
+        # [tool.ty]
+        # type-checking-preset = "ty-compatible"
+        #
+        # [tool.ty.rules]
+        # bool-as-int = "error"
+        # ///
 
-            [tool.ty.overrides.rules]
-            bool-as-int = "error"
-            "#,
-        ),
-        (
-            "script.py",
-            r#"
-            # /// script
-            # [tool.ty]
-            # type-checking-preset = "ty-compatible"
-            # ///
-
-            a: int = True
-            "#,
-        ),
-    ])?;
+        a: int = True
+        "#,
+    )?;
 
     assert_cmd_snapshot!(case.command(), @r#"
     success: false
     exit_code: 1
     ----- stdout -----
     warning[unknown-rule]: Rule `bool-as-int` is a basedpython rule, which the `ty-compatible` type checking preset does not include
-     --> pyproject.toml:6:1
+     --> script.py:7:3
       |
-    6 | bool-as-int = "error"
-      | ^^^^^^^^^^^
+    7 | # bool-as-int = "error"
+      |   ^^^^^^^^^^^
 
     Found 1 diagnostic
 
@@ -678,43 +666,32 @@ fn unknown_rule_diagnostics_point_to_script_metadata() -> anyhow::Result<()> {
 }
 
 #[test]
-fn python_version_diagnostics_identify_script_metadata() -> anyhow::Result<()> {
-    let case = CliTest::with_file(
-        "script.py",
-        r#"
+fn shared_config_override_warns_once_across_scripts() -> anyhow::Result<()> {
+    let script = "
         # /// script
-        # requires-python = ">=3.12"
+        # [tool.ty]
         # ///
+    ";
+    let case = CliTest::with_files([
+        (
+            "ty.toml",
+            r#"
+            [[overrides]]
+            [overrides.rules]
+            division-by-zero = "warn"
+            "#,
+        ),
+        ("a.py", script),
+        ("b.py", script),
+    ])?;
 
-        PythonFinalizationError
-        "#,
-    )?;
-
-    assert_cmd_snapshot!(case.command(), @r#"
+    assert_cmd_snapshot!(case.command().args([
+        "--config-file", "ty.toml", "--output-format", "concise", "a.py", "b.py"
+    ]), @"
     success: false
     exit_code: 1
     ----- stdout -----
-    error[unresolved-reference]: Name `PythonFinalizationError` used when not defined
-     --> script.py:6:1
-      |
-    6 | PythonFinalizationError
-      | ^^^^^^^^^^^^^^^^^^^^^^^
-    info: `PythonFinalizationError` was added as a builtin in Python 3.13
-    info: Python 3.12 was assumed when resolving types because it was specified in script metadata
-     --> script.py:3:21
-      |
-    3 | # requires-python = ">=3.12"
-      |                     ^^^^^^^^ Python version configured here
-
-    Found 1 diagnostic
-
-    ----- stderr -----
-    "#);
-    assert_cmd_snapshot!(case.command().arg("--output-format").arg("concise"), @"
-    success: false
-    exit_code: 1
-    ----- stdout -----
-    script.py:6:1: error[unresolved-reference] Name `PythonFinalizationError` used when not defined
+    ty.toml:2:1: warning[unnecessary-overrides-section] Unnecessary `overrides` section: This overrides section applies to all files
     Found 1 diagnostic
 
     ----- stderr -----
@@ -724,36 +701,180 @@ fn python_version_diagnostics_identify_script_metadata() -> anyhow::Result<()> {
 }
 
 #[test]
-fn metadata_without_tool_ty_uses_default_settings() -> anyhow::Result<()> {
+fn renamed_rule_in_script_metadata() -> anyhow::Result<()> {
+    let case = CliTest::with_file(
+        "script.py",
+        r#"
+        # /// script
+        # [tool.ty.rules]
+        # unresolved-import = "ignore"
+        # ///
+
+        import missing
+        "#,
+    )?;
+
+    assert_cmd_snapshot!(case.command(), @r#"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    warning[renamed-rule]: Rule `unresolved-import` has been renamed to `import-not-found`
+     --> script.py:4:3
+      |
+    4 | # unresolved-import = "ignore"
+      |   ^^^^^^^^^^^^^^^^^
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    "#);
+    Ok(())
+}
+
+#[test]
+fn script_inherits_project_python_version() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        ("ty.toml", "environment.python-version = '3.14'"),
+        (
+            "script.py",
+            "
+            # /// script
+            # dependencies = []
+            # ///
+
+            import sys
+            from typing import reveal_type
+
+            reveal_type(sys.version_info[:2])
+            ",
+        ),
+    ])?;
+
+    assert_cmd_snapshot!(case.command().arg("--output-format=concise"), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    script.py:9:13: info[revealed-type] Revealed type: `tuple[Literal[3], Literal[14]]`
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn script_python_requirement_overrides_project_version() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        ("ty.toml", "environment.python-version = '3.14'"),
+        (
+            "script.py",
+            r#"
+            # /// script
+            # requires-python = ">=3.13"
+            # ///
+
+            import sys
+            from typing import reveal_type
+
+            reveal_type(sys.version_info[:2])
+            "#,
+        ),
+    ])?;
+
+    assert_cmd_snapshot!(case.command().arg("--output-format=concise"), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    script.py:9:13: info[revealed-type] Revealed type: `tuple[Literal[3], Literal[13]]`
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn metadata_without_tool_ty_inherits_project_settings_and_overrides() -> anyhow::Result<()> {
     let case = CliTest::with_files([
         (
             "pyproject.toml",
             r#"
             [tool.ty.rules]
-            all = "ignore"
+            unresolved-reference = "ignore"
 
             [tool.ty.analysis]
             respect-type-ignore-comments = false
+
+            [[tool.ty.overrides]]
+            include = ["scripts/*.py"]
+
+            [tool.ty.overrides.rules]
+            invalid-assignment = "warn"
             "#,
         ),
         (
-            "script.py",
+            "scripts/inherit.py",
             r#"
             # /// script
             # dependencies = []
+            # [tool.uv]
             # ///
 
-            value: int = "not an int"
-            suppressed: int = "not an int"  # type: ignore
+            print(missing)
+            value: int = "not an int"  # type: ignore
             "#,
         ),
     ])?;
 
-    assert_cmd_snapshot!(case.command(), @"
-    success: true
-    exit_code: 0
+    assert_cmd_snapshot!(case.command().args(["--output-format", "concise"]), @r#"
+    success: false
+    exit_code: 1
     ----- stdout -----
-    All checks passed!
+    scripts/inherit.py:8:14: warning[invalid-assignment] Object of type `Literal["not an int"]` is not assignable to `int`
+    Found 1 diagnostic
+
+    ----- stderr -----
+    "#);
+
+    Ok(())
+}
+
+#[test]
+fn empty_tool_ty_disables_project_settings_and_overrides() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        (
+            "pyproject.toml",
+            r#"
+            [tool.ty.rules]
+            unresolved-reference = "ignore"
+
+            [[tool.ty.overrides]]
+            include = ["script.py"]
+
+            [tool.ty.overrides.rules]
+            unresolved-reference = "warn"
+            "#,
+        ),
+        (
+            "script.py",
+            "
+            # /// script
+            # [tool.ty]
+            # ///
+
+            print(missing)
+            ",
+        ),
+    ])?;
+
+    assert_cmd_snapshot!(case.command().arg("--output-format=concise"), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:6:7: error[unresolved-reference] Name `missing` used when not defined
+    Found 1 diagnostic
 
     ----- stderr -----
     ");
@@ -1019,6 +1140,11 @@ fn explicit_config_replaces_inline_metadata() -> anyhow::Result<()> {
             unresolved-reference = "warn"
 
             [analysis]
+            respect-type-ignore-comments = false
+
+            [[overrides]]
+            include = ["script.py"]
+            [overrides.analysis]
             respect-type-ignore-comments = true
             "#,
         ),
@@ -1282,7 +1408,7 @@ fn scripts_have_no_implicit_first_party_roots() -> anyhow::Result<()> {
     success: false
     exit_code: 1
     ----- stdout -----
-    error[unresolved-import]: Cannot resolve imported module `layout_dependency`
+    error[import-not-found]: Cannot resolve imported module `layout_dependency`
      --> scripts/script.py:6:6
       |
     6 | from layout_dependency import value as layout_value
@@ -1291,7 +1417,7 @@ fn scripts_have_no_implicit_first_party_roots() -> anyhow::Result<()> {
     info:   1. vendored://stdlib (stdlib typeshed stubs vendored by ty)
     info: make sure your Python environment is properly configured: https://docs.astral.sh/ty/modules/#python-environment
 
-    error[unresolved-import]: Cannot resolve imported module `local_dependency`
+    error[import-not-found]: Cannot resolve imported module `local_dependency`
      --> scripts/script.py:7:6
       |
     7 | from local_dependency import value as local_value
@@ -1300,7 +1426,7 @@ fn scripts_have_no_implicit_first_party_roots() -> anyhow::Result<()> {
     info:   1. vendored://stdlib (stdlib typeshed stubs vendored by ty)
     info: make sure your Python environment is properly configured: https://docs.astral.sh/ty/modules/#python-environment
 
-    error[unresolved-import]: Cannot resolve imported module `shared`
+    error[import-not-found]: Cannot resolve imported module `shared`
      --> scripts/script.py:8:6
       |
     8 | from shared import value
@@ -1350,12 +1476,12 @@ fn configured_source_roots_and_extra_paths_are_relative_to_the_script() -> anyho
 }
 
 #[test]
-fn project_search_paths_do_not_apply_to_scripts() -> anyhow::Result<()> {
+fn scripts_use_their_own_roots() -> anyhow::Result<()> {
     let case = CliTest::with_files([
         (
-            "pyproject.toml",
+            "ty.toml",
             r#"
-            [tool.ty.environment]
+            [environment]
             root = ["./project-source"]
             extra-paths = ["./project-extra"]
             "#,
@@ -1364,7 +1490,10 @@ fn project_search_paths_do_not_apply_to_scripts() -> anyhow::Result<()> {
         ("project-extra/extra_only.py", "value = 1\n"),
         (
             "ordinary.py",
-            "from extra_only import value as extra\nfrom project_only import value as project\n",
+            "
+            from extra_only import value as extra
+            from project_only import value as project
+            ",
         ),
         (
             "scripts/script.py",
@@ -1379,29 +1508,20 @@ fn project_search_paths_do_not_apply_to_scripts() -> anyhow::Result<()> {
         ),
     ])?;
 
-    assert_cmd_snapshot!(case.command(), @"
+    assert_cmd_snapshot!(case.command().args(["--output-format", "concise"]), @"
     success: false
     exit_code: 1
     ----- stdout -----
-    error[unresolved-import]: Cannot resolve imported module `extra_only`
-     --> scripts/script.py:6:6
-      |
-    6 | from extra_only import value as extra
-      |      ^^^^^^^^^^
-    info: Searched in the following paths during module resolution:
-    info:   1. vendored://stdlib (stdlib typeshed stubs vendored by ty)
-    info: make sure your Python environment is properly configured: https://docs.astral.sh/ty/modules/#python-environment
+    scripts/script.py:7:6: error[import-not-found] Cannot resolve imported module `project_only`
+    Found 1 diagnostic
 
-    error[unresolved-import]: Cannot resolve imported module `project_only`
-     --> scripts/script.py:7:6
-      |
-    7 | from project_only import value as project
-      |      ^^^^^^^^^^^^
-    info: Searched in the following paths during module resolution:
-    info:   1. vendored://stdlib (stdlib typeshed stubs vendored by ty)
-    info: make sure your Python environment is properly configured: https://docs.astral.sh/ty/modules/#python-environment
-
-    Found 2 diagnostics
+    ----- stderr -----
+    ");
+    assert_cmd_snapshot!(case.command().args(["--config-file", "ty.toml"]), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    All checks passed!
 
     ----- stderr -----
     ");
@@ -1480,19 +1600,30 @@ fn shared_imports_use_each_scripts_platform() -> anyhow::Result<()> {
 }
 
 #[test]
-fn inherited_file_settings_are_relative_to_the_script() -> anyhow::Result<()> {
+fn user_configuration_paths_are_relative_to_the_active_configuration_root() -> anyhow::Result<()> {
     let case = CliTest::with_files([
         ("user-extra/project_dependency.py", "value = 1\n"),
         ("scripts/user-extra/user_dependency.py", "value = 1\n"),
         ("cli-extra/cli_dependency.py", "value = 1\n"),
         (
-            "scripts/script.py",
+            "scripts/inline.py",
+            r#"
+            # /// script
+            # [tool.ty]
+            # ///
+
+            from user_dependency import value as user_value
+            from cli_dependency import value as cli_value
+            "#,
+        ),
+        (
+            "scripts/inherit.py",
             r#"
             # /// script
             # dependencies = []
             # ///
 
-            from user_dependency import value as user_value
+            from project_dependency import value as project_value
             from cli_dependency import value as cli_value
             "#,
         ),
@@ -1544,7 +1675,7 @@ fn scripts_do_not_use_an_inactive_project_environment() -> anyhow::Result<()> {
     success: false
     exit_code: 1
     ----- stdout -----
-    error[unresolved-import]: Cannot resolve imported module `project_dependency`
+    error[import-not-found]: Cannot resolve imported module `project_dependency`
      --> scripts/script.py:6:6
       |
     6 | from project_dependency import value
@@ -1729,8 +1860,9 @@ fn invalid_python_requirement_reports_configuration_error() -> anyhow::Result<()
     Ok(())
 }
 
+// TODO: Consider warning that the entire `.src` table is unused.
 #[test]
-fn invalid_script_settings_report_configuration_error() -> anyhow::Result<()> {
+fn invalid_inline_src_glob_does_not_prevent_checking_script() -> anyhow::Result<()> {
     let case = CliTest::with_files([
         (
             "pyproject.toml",
@@ -1758,19 +1890,79 @@ fn invalid_script_settings_report_configuration_error() -> anyhow::Result<()> {
     ])?;
 
     assert_cmd_snapshot!(case.command(), @r#"
-    success: false
-    exit_code: 1
+    success: true
+    exit_code: 0
     ----- stdout -----
-    error[invalid-glob]: Invalid pattern
-     --> script.py:4:14
-      |
-    4 | # include = ["src/**test/"]
-      |              ^^^^^^^^^^^^^ Too many stars at position 5
+    info[revealed-type]: Revealed type
+      --> script.py:12:13
+       |
+    12 | reveal_type(sys.platform)
+       |             ^^^^^^^^^^^^ `Literal["win32"]`
 
     Found 1 diagnostic
 
     ----- stderr -----
     "#);
+
+    Ok(())
+}
+
+#[test]
+fn invalid_glob_in_script_analysis_override_is_ignored() -> anyhow::Result<()> {
+    let case = CliTest::with_file(
+        "script.py",
+        r#"
+        # /// script
+        # [[tool.ty.overrides]]
+        # include = ["script.py"]
+        # [tool.ty.overrides.analysis]
+        # allowed-unresolved-imports = ["foo**"]
+        # ///
+
+        from typing_extensions import reveal_type
+
+        reveal_type(1)
+        "#,
+    )?;
+
+    assert_cmd_snapshot!(case.command().arg("--output-format=concise"), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    script.py:11:13: info[revealed-type] Revealed type: `Literal[1]`
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn invalid_glob_in_top_level_script_analysis_is_an_error() -> anyhow::Result<()> {
+    let case = CliTest::with_file(
+        "script.py",
+        r#"
+        # /// script
+        # [tool.ty.analysis]
+        # allowed-unresolved-imports = ["foo**"]
+        # ///
+
+        from typing_extensions import reveal_type
+
+        reveal_type(1)
+        "#,
+    )?;
+
+    assert_cmd_snapshot!(case.command().args(["--exit-zero-on-warning", "--output-format=concise"]), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:4:33: error[invalid-glob] Invalid glob pattern ``**` can only appear as a complete component (e.g., `foo.**` or `**.bar`), not combined with other text like `foo**``
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
 
     Ok(())
 }
@@ -1879,30 +2071,68 @@ fn invalid_script_search_paths_do_not_blame_python_environment() -> anyhow::Resu
 fn unavailable_uv_reports_metadata_error() -> anyhow::Result<()> {
     let case = CliTest::with_file(
         "script.py",
-        "#!/usr/bin/env python3\n\n# /// script\n# dependencies = []\n# ///\nprint(missing)\n",
+        r#"
+        # /// script
+        # dependencies = []
+        # [tool.ty]
+        # project-manager.script = "uv"
+        # ///
+        print(missing)
+        "#,
     )?
     .with_filter(
         "program not found",
         "No such file or directory (os error 2)",
     );
 
-    assert_cmd_snapshot!(
-        case.command()
-            .arg("script.py")
-            .env(EnvVars::TY_UV, "1")
-            .env(EnvVars::UV, "missing-uv-executable"),
-        @"
+    let mut command = case.command();
+    command.arg("script.py").env("PATH", "");
+    assert_cmd_snapshot!(command, @r#"
     success: false
     exit_code: 1
     ----- stdout -----
-    error[uv-metadata]: Failed to invoke `uv workspace metadata`: No such file or directory (os error 2)
-    --> script.py:3:1
+    error[project-manager]: Setting up the Python environment with uv failed: could not find `uv` on `PATH`
+    --> script.py:2:1
+    info: ty uses uv to install this script's dependencies because of your configuration
+     --> script.py:5:28
+      |
+    5 | # project-manager.script = "uv"
+      |                            ^^^^ uv specified here
+    info: To install uv, see https://docs.astral.sh/uv/
 
     Found 1 diagnostic
 
     ----- stderr -----
-    "
-    );
+    "#);
+
+    command.env(EnvVars::UV, "missing-uv-executable");
+    assert_cmd_snapshot!(command, @r#"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    error[project-manager]: Setting up the Python environment with uv failed: failed to run `missing-uv-executable`: No such file or directory (os error 2)
+    --> script.py:2:1
+    info: ty uses uv to install this script's dependencies because of your configuration
+     --> script.py:5:28
+      |
+    5 | # project-manager.script = "uv"
+      |                            ^^^^ uv specified here
+    info: The uv executable was specified by the `UV` environment variable
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    "#);
+
+    assert_cmd_snapshot!(command.arg("--output-format=concise"), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:2:1: error[project-manager] Setting up the Python environment with uv failed: failed to run `missing-uv-executable`: No such file or directory (os error 2)
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
 
     Ok(())
 }
@@ -1944,6 +2174,37 @@ fn disabled_integration_does_not_initialize_scripts() -> anyhow::Result<()> {
     assert_cmd_snapshot!(
         case.command()
             .arg("script.py")
+            .env(EnvVars::UV, "missing-uv-executable"),
+        @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    All checks passed!
+
+    ----- stderr -----
+    "
+    );
+
+    Ok(())
+}
+
+#[test]
+fn ty_uv_off_overrides_script_and_cli_settings() -> anyhow::Result<()> {
+    let case = CliTest::with_file(
+        "script.py",
+        r"
+        # /// script
+        # [tool.ty]
+        # project-manager.script = 'uv'
+        # ///
+        ",
+    )?;
+
+    assert_cmd_snapshot!(
+        case.command()
+            .arg("script.py")
+            .args(["--config", "project-manager.script='uv'"])
+            .env(EnvVars::TY_UV, "off")
             .env(EnvVars::UV, "missing-uv-executable"),
         @"
     success: true
@@ -2511,8 +2772,7 @@ mod uv_metadata {
             # ///
             print(missing)
             ",
-        )?
-        .with_filter(r"exit code: (\d+)", "exit status: $1");
+        )?;
         assert_cmd_snapshot!(
             command_with_script_uv(&case)
                 .arg("script.py")
@@ -2521,12 +2781,13 @@ mod uv_metadata {
         success: false
         exit_code: 1
         ----- stdout -----
-        error[uv-metadata]: `uv workspace metadata` failed with `exit status: 1`
+        error[project-manager]: Setting up the Python environment with uv failed
         --> script.py:2:1
-        info: No solution found when resolving dependencies
+        error: No solution found when resolving dependencies
           cause: Because missing-script-dependency was not found in the cache and you require missing-script-dependency==99.0.0, we can conclude that your requirements are unsatisfiable.
 
         hint: Packages were unavailable because the network was disabled. When the network is disabled, registry packages may only be read from the cache.
+        error: `uv workspace metadata` exited with status 1
 
         Found 1 diagnostic
 

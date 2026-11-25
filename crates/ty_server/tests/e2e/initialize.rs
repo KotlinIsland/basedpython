@@ -697,7 +697,7 @@ fn a_discovered_project_asks_uv_about_its_workspace() -> Result<()> {
             .iter()
             .map(|diagnostic| diagnostic.code.as_ref())
             .collect::<Vec<_>>(),
-        [Some(&Code::String("uv-metadata".to_string()))],
+        [Some(&Code::String("project-manager".to_string()))],
     );
     assert!(ran.exists(), "uv was never asked");
     Ok(())

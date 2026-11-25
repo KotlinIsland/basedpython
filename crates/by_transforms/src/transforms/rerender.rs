@@ -46,6 +46,7 @@
 use std::collections::HashMap;
 
 use ruff_python_ast::name::Name;
+use ruff_python_ast::token::{Token, TokenKind, Tokens};
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::visitor::transformer::{self, Transformer};
 use ruff_python_ast::visitor::{self, Visitor};
@@ -54,9 +55,7 @@ use ruff_python_ast::{
     Keyword, NodeKind, Parameter, Pattern, PatternKeyword, Stmt, StmtExpr, Suite, TypeParam,
 };
 use ruff_python_codegen::{Generator, Indentation, Mode};
-use ruff_python_trivia::{
-    BackwardsTokenizer, CommentRanges, SimpleToken, SimpleTokenKind, SimpleTokenizer,
-};
+use ruff_python_parser::lexer;
 use ruff_source_file::LineEnding;
 use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 
@@ -65,7 +64,8 @@ use super::ast_driver::Fragment;
 /// the re-emission of one statement an AST pass rewrote
 pub(crate) struct Rerendering<'a> {
     source: &'a str,
-    comments: &'a CommentRanges,
+    /// the tokens the source was parsed from
+    tokens: &'a Tokens,
     /// where the edits the other passes made stand
     edited: &'a [TextRange],
     indentation: &'a Indentation,
@@ -108,7 +108,7 @@ fn stmt_kind(stmt: &Stmt) -> NodeKind {
 impl<'a> Rerendering<'a> {
     pub(crate) fn new(
         source: &'a str,
-        comments: &'a CommentRanges,
+        tokens: &'a Tokens,
         edited: &'a [TextRange],
         indentation: &'a Indentation,
     ) -> Self {
@@ -118,7 +118,7 @@ impl<'a> Rerendering<'a> {
         }
         Self {
             source,
-            comments,
+            tokens,
             edited,
             indentation,
             label,
@@ -494,17 +494,23 @@ impl<'a> Rerendering<'a> {
         }
         let gap = TextRange::new(start, end);
         let printed = TextRange::up_to(text.text_len());
-        let same = |ours: &SimpleToken, theirs: &SimpleToken| {
-            ours.kind() == theirs.kind() && text[ours.range()] == self.source[theirs.range()]
+        let same = |ours: &Token, theirs: &Token| {
+            lexical_kind(ours.kind()) == lexical_kind(theirs.kind())
+                && text[ours.range()] == self.source[theirs.range()]
         };
-        let (front, whole) = forward_tokens(&text, printed);
-        let (source_front, source_whole) = forward_tokens(self.source, gap);
+        let printed_tokens = Scan::printed(&text);
+        let source_tokens = Scan::source(self.tokens, gap);
+        let (front, source_front) = (&printed_tokens.front, &source_tokens.front);
         let mut head = front
             .iter()
-            .zip(&source_front)
+            .zip(source_front)
             .take_while(|(ours, theirs)| same(ours, theirs))
             .count();
-        if whole && source_whole && head == front.len() && head == source_front.len() {
+        if printed_tokens.whole
+            && source_tokens.whole
+            && head == front.len()
+            && head == source_front.len()
+        {
             return Segment {
                 head: Some(gap),
                 text: String::new(),
@@ -519,11 +525,10 @@ impl<'a> Rerendering<'a> {
         }
         let head_end = front[..head].last().map_or(printed.start(), Ranged::end);
         let source_head_end = source_front[..head].last().map_or(start, Ranged::end);
-        let back = backward_tokens(&text, printed, &[]);
-        let source_back = backward_tokens(self.source, gap, self.comments);
+        let (back, source_back) = (&printed_tokens.back, &source_tokens.back);
         let mut tail = back
             .iter()
-            .zip(&source_back)
+            .zip(source_back)
             .take_while(|(ours, theirs)| {
                 ours.start() >= head_end && theirs.start() >= source_head_end && same(ours, theirs)
             })
@@ -591,7 +596,11 @@ impl<'a> Rerendering<'a> {
     /// whitespace and comments. a line continuation counts as a token, so what is
     /// looked past is only ever something a line break may be put around
     fn token_bounds(&self, gap: TextRange) -> Option<(TextSize, TextSize)> {
-        let comments = self.comments.comments_in_range(gap);
+        let comments: Vec<TextRange> = overlapping(self.tokens, gap)
+            .iter()
+            .filter(|token| token.kind() == TokenKind::Comment && gap.contains_range(token.range()))
+            .map(Ranged::range)
+            .collect();
         let is_blank = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
         let mut first = gap.start();
         loop {
@@ -1064,27 +1073,96 @@ impl Segment {
     }
 }
 
-/// the tokens of `range` in `text` from its start, up to the first the simple tokenizer
-/// cannot read — a string, a number — and whether there was none
-fn forward_tokens(text: &str, range: TextRange) -> (Vec<SimpleToken>, bool) {
-    readable(SimpleTokenizer::new(text, range))
+/// the tokens of a text between two passthroughs that [`Rerendering::segment`] compares,
+/// with the line structure and the comments left out
+struct Scan {
+    /// from the first, up to the first that cannot be read
+    front: Vec<Token>,
+    /// from the last, last first, up to the last that cannot be read
+    back: Vec<Token>,
+    /// whether every one can be read
+    whole: bool,
 }
 
-/// as [`forward_tokens`], from the end of `range`, last first
-fn backward_tokens(text: &str, range: TextRange, comments: &[TextRange]) -> Vec<SimpleToken> {
-    readable(BackwardsTokenizer::new(text, range, comments)).0
-}
+impl Scan {
+    /// the tokens of `gap` in the source, as the parse read them
+    ///
+    /// a bound of `gap` can fall inside a token, such as the text of an f-string, and a
+    /// token only part of which is in `gap` cannot be read
+    fn source(tokens: &Tokens, gap: TextRange) -> Self {
+        Self::new(overlapping(tokens, gap), gap)
+    }
 
-fn readable(tokens: impl Iterator<Item = SimpleToken>) -> (Vec<SimpleToken>, bool) {
-    let mut read = Vec::new();
-    for token in tokens {
-        match token.kind() {
-            SimpleTokenKind::Other | SimpleTokenKind::Bogus => return (read, false),
-            kind if kind.is_trivia() => {}
-            _ => read.push(token),
+    /// the tokens of `text`, printed python that no parse has read and that need not be
+    /// balanced — `def f(`, `}"` — up to where the lexer cannot read it
+    fn printed(text: &str) -> Self {
+        let mut lexer = lexer::lex(text, ruff_python_parser::Mode::Module);
+        let mut tokens = Vec::new();
+        loop {
+            let kind = lexer.next_token();
+            if kind == TokenKind::EndOfFile {
+                break;
+            }
+            tokens.push(Token::new(
+                kind,
+                lexer.current_range(),
+                lexer.current_flags(),
+            ));
+        }
+        Self::new(&tokens, TextRange::up_to(text.text_len()))
+    }
+
+    fn new(tokens: &[Token], within: TextRange) -> Self {
+        let readable = |token: &&Token| {
+            token.kind() != TokenKind::Unknown && within.contains_range(token.range())
+        };
+        // a token over no text has nothing to compare, the error the lexer reports where
+        // printed text ends inside a bracket it opened among them
+        let significant = || {
+            tokens
+                .iter()
+                .filter(|token| !token.range().is_empty() && !is_layout(token.kind()))
+        };
+        Self {
+            front: significant().take_while(readable).copied().collect(),
+            back: significant().rev().take_while(readable).copied().collect(),
+            whole: significant().all(|token| readable(&token)),
         }
     }
-    (read, true)
+}
+
+/// whether a token of `kind` is the line structure or a comment, which the printer spells
+/// in its own way
+fn is_layout(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Newline
+            | TokenKind::NonLogicalNewline
+            | TokenKind::Indent
+            | TokenKind::Dedent
+            | TokenKind::Comment
+            | TokenKind::EndOfFile
+    )
+}
+
+/// `kind`, as far as the lexer tells it
+///
+/// whether a soft keyword is a keyword or a name is the parser's to say, and it records
+/// one it read as a name as a name. printed text is never parsed, so its `match` is a
+/// keyword either way
+fn lexical_kind(kind: TokenKind) -> TokenKind {
+    if kind.is_soft_keyword() {
+        TokenKind::Identifier
+    } else {
+        kind
+    }
+}
+
+/// the tokens that overlap `range`, including one a bound of it falls inside
+fn overlapping(tokens: &[Token], range: TextRange) -> &[Token] {
+    let start = tokens.partition_point(|token| token.end() <= range.start());
+    let end = tokens.partition_point(|token| token.start() < range.end());
+    tokens.get(start..end).unwrap_or_default()
 }
 
 /// `range` of the source passed through after `fragments`, as one span with a
@@ -1983,7 +2061,7 @@ mod tests {
 
         let source = "class A:\n    def g(self):\n        return 1\n\nif x:\n  y = 1\n";
         let parsed = ruff_python_parser::parse_module(source).unwrap();
-        let comments = ruff_python_trivia::CommentRanges::from(parsed.tokens());
+        let tokens = parsed.tokens().clone();
         let parsed = parsed.into_syntax();
         let original = &parsed.body[1];
         let mut rewritten = original.clone();
@@ -2005,7 +2083,7 @@ mod tests {
         forget_stmt_ranges(&mut added);
         conditional.body.push(added);
         let indentation = Indentation::new("    ".to_string());
-        let edits = Rerendering::new(source, &comments, &[], &indentation).edits(
+        let edits = Rerendering::new(source, &tokens, &[], &indentation).edits(
             original,
             &rewritten,
             original.range(),
@@ -2042,7 +2120,7 @@ mod tests {
 
         let source = "x = f(a + b, c)\n";
         let parsed = ruff_python_parser::parse_module(source).unwrap();
-        let comments = ruff_python_trivia::CommentRanges::from(parsed.tokens());
+        let tokens = parsed.tokens().clone();
         let parsed = parsed.into_syntax();
         let original = &parsed.body[0];
         let mut rewritten = original.clone();
@@ -2061,7 +2139,7 @@ mod tests {
             right: Box::new(c),
         });
         let indentation = Indentation::default();
-        let edits = Rerendering::new(source, &comments, &[], &indentation).edits(
+        let edits = Rerendering::new(source, &tokens, &[], &indentation).edits(
             original,
             &rewritten,
             original.range(),
@@ -2082,5 +2160,63 @@ mod tests {
             })
             .collect();
         assert_eq!(spelled, ["x = (a + b) * c"]);
+    }
+
+    /// a string the printer spells as the source does is compared like any other token,
+    /// so the source is kept through it: the comment ahead of the argument a rewritten
+    /// call prints from the tree stays where it was
+    #[test]
+    fn the_source_is_kept_through_a_string_the_printer_spells_the_same() {
+        use ruff_python_ast::{Expr, ExprCall, ExprContext, ExprName, Stmt};
+        use ruff_python_codegen::Indentation;
+        use ruff_text_size::{Ranged, TextRange};
+
+        use super::{Rerendering, forget_expr_ranges};
+        use crate::transforms::ast_driver::Fragment;
+
+        let source = "x = f(  # before a string\n    \"a\", b)\n";
+        let parsed = ruff_python_parser::parse_module(source).unwrap();
+        let tokens = parsed.tokens().clone();
+        let parsed = parsed.into_syntax();
+        let original = &parsed.body[0];
+        let mut rewritten = original.clone();
+        let Stmt::Assign(assign) = &mut rewritten else {
+            panic!("an assignment")
+        };
+        let Expr::Call(ExprCall {
+            func, arguments, ..
+        }) = assign.value.as_mut()
+        else {
+            panic!("a call")
+        };
+        **func = Expr::Name(ExprName {
+            node_index: ruff_python_ast::AtomicNodeIndex::NONE,
+            range: TextRange::default(),
+            id: "g".into(),
+            ctx: ExprContext::Load,
+        });
+        forget_expr_ranges(&mut arguments.args[0]);
+        let indentation = Indentation::default();
+        let edits = Rerendering::new(source, &tokens, &[], &indentation).edits(
+            original,
+            &rewritten,
+            original.range(),
+        );
+        let spelled: Vec<String> = edits
+            .iter()
+            .map(|(_, fragments)| {
+                fragments
+                    .iter()
+                    .map(|fragment| match fragment {
+                        Fragment::Lit(text) | Fragment::Code(text) => text.clone(),
+                        Fragment::Str(value) => ty_python_semantic::python_str_literal(value),
+                        Fragment::Src(range) => source[*range].to_string(),
+                        Fragment::Operand(operand) => source[operand.span()].to_string(),
+                        Fragment::Quote(quoted) => source[quoted.range()].to_string(),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(spelled, ["g(  # before a string\n    \"a\", b)"]);
     }
 }

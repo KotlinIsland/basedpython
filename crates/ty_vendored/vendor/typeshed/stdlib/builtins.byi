@@ -3061,13 +3061,13 @@ class set[in out Element: Hashable](MutableSet[Element]):
         """Return value-self."""
     def __rsub__[Other](self, value: frozenset[Other], /) -> frozenset[Other]
 
-    override def __xor__[Other, WidenElement = Never](self, value: AbstractSet[Other], /) -> set[Element | Other | WidenElement]:
+    override def __xor__[Other, WidenElement = Never](self, value: set[Other] | frozenset[Other], /) -> set[Element | Other | WidenElement]:
         """Return self^value."""
 
     override def __ixor__(self, value: AbstractSet[Element], /) -> Self:
         """Return self^=value."""
 
-    def __rxor__[Other, WidenElement = Never](self, value: set[Other], /) -> set[Element | Other | WidenElement]:
+    override def __rxor__[Other, WidenElement = Never](self, value: set[Other], /) -> set[Element | Other | WidenElement]:
         """Return value^self."""
     def __rxor__[Other](self, value: frozenset[Other], /) -> frozenset[Element | Other]
 
@@ -3141,10 +3141,10 @@ class frozenset[out Element: Hashable](AbstractSet[Element]):
         """Return value-self."""
     def __rsub__[Other](self, value: frozenset[Other], /) -> frozenset[Other]
 
-    override def __xor__[Other](self, value: AbstractSet[Other], /) -> frozenset[Element | Other]:
+    override def __xor__[Other](self, value: set[Other] | frozenset[Other], /) -> frozenset[Element | Other]:
         """Return self^value."""
 
-    def __rxor__[Other](self, value: set[Other], /) -> set[Element | Other]:
+    override def __rxor__[Other](self, value: set[Other], /) -> set[Element | Other]:
         """Return value^self."""
     def __rxor__[Other](self, value: frozenset[Other], /) -> frozenset[Element | Other]
 

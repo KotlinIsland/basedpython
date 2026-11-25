@@ -18,7 +18,7 @@ use crate::{
         ClassBase, ClassLiteral, ClassType, LintDiagnosticGuard, Parameters, Signature, Type,
         binding_type,
         diagnostic::{AbstractMethodAnnotationPolicy, abstract_method_span},
-        function::{AbstractMethodKind, FunctionDecorators},
+        function::AbstractMethodKind,
         infer::{function_known_decorators, infer_definition_types},
     },
 };
@@ -252,7 +252,7 @@ impl<'db> ClassType<'db> {
     /// The value of the map is a struct containing information about the abstract method.
     // Inferring class members can call constructors that query abstractness again.
     // Start with no abstract methods while resolving these cycles.
-    #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size, cycle_initial=|_, _, _| FxIndexMap::default())]
+    #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size, cycle_initial=|_, _, _, _| FxIndexMap::default())]
     pub(in crate::types) fn abstract_methods(
         self,
         db: &'db dyn Db,
@@ -304,7 +304,8 @@ impl<'db> ClassType<'db> {
             });
 
             for (symbol_id, bindings_iterator) in use_def_map.all_end_of_scope_symbol_bindings() {
-                let name = place_table.symbol(symbol_id).name();
+                let symbol = place_table.symbol(symbol_id);
+                let name = symbol.name();
                 // Avoid inferring signatures for methods that cannot introduce abstractness.
                 // Inspect all reachable definitions: an earlier overload can be abstract even
                 // when the final implementation is concrete.
@@ -313,7 +314,11 @@ impl<'db> ClassType<'db> {
                     && use_def_map
                         .reachable_symbol_bindings(symbol_id)
                         .filter_map(|binding| binding.binding.definition())
-                        .all(|definition| !might_be_explicitly_abstract(db, definition))
+                        .all(|definition| {
+                            // A function definition always declares the symbol. Other bindings
+                            // can alias abstract methods and still need regular inference.
+                            symbol.is_declared() && !might_be_explicitly_abstract(db, definition)
+                        })
                 {
                     continue;
                 }
@@ -418,7 +423,7 @@ fn own_bound_member<'db>(
 /// Keep the definition dependency in this query so unrelated edits to a superclass's module do
 /// not invalidate abstract-method discovery for all of its subclasses. Use cached decorator
 /// metadata to avoid reloading ASTs that were discarded after checking their files.
-#[salsa::tracked(returns(copy), cycle_initial=|_, _, _| true)]
+#[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _| true)]
 fn might_be_explicitly_abstract<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
     let DefinitionKind::Function(function) = definition.kind(db) else {
         return true;
@@ -426,11 +431,7 @@ fn might_be_explicitly_abstract<'db>(db: &'db dyn Db, definition: Definition<'db
     if !function.has_decorators() {
         return false;
     }
-    let decorators = function_known_decorators(db, definition);
-    decorators
-        .known_decorators()
-        .contains(FunctionDecorators::ABSTRACT_METHOD)
-        || decorators.has_unknown_decorators()
+    function_known_decorators(db, definition).may_produce_abstract_method()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]

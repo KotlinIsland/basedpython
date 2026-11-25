@@ -282,6 +282,7 @@ pub struct CheckResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SeverityLevel {
+    Hint,
     Info,
     Warning,
     Error,

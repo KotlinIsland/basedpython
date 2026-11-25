@@ -2345,7 +2345,7 @@ impl Verifier<'_> {
                         }
                         merged
                     }
-                    None => state.clone(),
+                    None => state,
                 };
                 incoming[target.index()] = Some(merged);
                 queue.push_back(target);

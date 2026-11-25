@@ -55,7 +55,7 @@ pub(crate) fn is_deeply_immutable<'db>(
 // out on the identity of "all fields immutable"
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _, _| true,
+    cycle_initial = |_, _, _, _, _| true,
     heap_size = ruff_memory_usage::heap_size
 )]
 fn is_deeply_immutable_impl<'db>(db: &'db dyn Db, ty: Type<'db>, program: Program<'db>) -> bool {

@@ -112,7 +112,7 @@ pub(crate) fn body_recovered_call_returns<'db>(
 /// answers for any call it cannot see through
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _, _| Some(Truthiness::AlwaysTrue),
+    cycle_initial = |_, _, _, _, _| Some(Truthiness::AlwaysTrue),
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn unannotated_call_returns<'db>(
@@ -180,7 +180,7 @@ fn overridden_return_type<'db>(
 /// a cycle through it starts from the open answer, which sends the caller to the types
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _| None,
+    cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn return_type_seen_by_overrides<'db>(
@@ -224,7 +224,7 @@ fn return_type_seen_by_overrides<'db>(
 /// an `asserts` clause names a place rather than a type, and such a function returns `None`
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _| Some(Type::unknown()),
+    cycle_initial = |_, _, _, _| Some(Type::unknown()),
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn written_return_type<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<Type<'db>> {
@@ -260,7 +260,7 @@ fn body_call_returns<'db>(db: &'db dyn Db, body_scope: ScopeId<'db>) -> Truthine
 /// sound
 #[salsa::tracked(
     returns(copy),
-    cycle_initial = |_, _, _| Truthiness::AlwaysFalse,
+    cycle_initial = |_, _, _, _| Truthiness::AlwaysFalse,
     cycle_fn = |_, _, previous: &Truthiness, result: Truthiness, _| previous.or(result),
     heap_size = ruff_memory_usage::heap_size,
 )]
@@ -424,9 +424,13 @@ pub(crate) fn nested_call_returns<'db>(
         Some(Resolved::Method(definition)) => call_truthiness(db, env, definition, true, is_await),
         Some(Resolved::Declared(definition)) => {
             match inferred_declaration(db, definition).declared() {
-                Some(declared) => {
-                    is_non_terminal_call(db, env, declared.inner_type(), is_await, Type::unknown)
-                }
+                Some(declared) => is_non_terminal_call(
+                    db,
+                    env,
+                    declared.inner_type_or_unknown(),
+                    is_await,
+                    Type::unknown,
+                ),
                 None => Truthiness::AlwaysTrue,
             }
         }

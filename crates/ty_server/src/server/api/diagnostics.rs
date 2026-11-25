@@ -274,16 +274,14 @@ pub(super) fn publish_diagnostics(
         });
         return;
     }
-    let Some(diagnostics) = compute_diagnostics(
+    let diagnostics = compute_diagnostics(
         db,
         file,
         session.position_encoding(),
         session.global_settings(),
         document.is_django_template(),
         transpile_verdicts,
-    ) else {
-        return;
-    };
+    );
 
     // Sends a notification to the client with the diagnostics for the document.
     let publish_diagnostics_notification =
@@ -326,30 +324,30 @@ pub(super) fn publish_diagnostics(
 /// followed by a publish. the database is held until the notification is sent, so that one for an
 /// older version can't overtake the next edit's
 pub(in crate::server) fn publish_awaiting_transpile(uri: Uri, version: DocumentVersion) -> Task {
-    Task::background(BackgroundSchedule::Worker, move |session: &Session| {
-        let snapshot = match session.snapshot_document(&uri) {
-            Ok(snapshot)
-                if matches!(
-                    snapshot.document(),
-                    DocumentRequestTarget::Open(document) if document.version() == version
-                ) =>
-            {
-                snapshot
-            }
-            _ => return Box::new(|_| {}),
-        };
-        let db = session
-            .project_db(snapshot.document().notebook_or_file_path())
-            .clone();
+    Task::background(
+        BackgroundSchedule::Worker,
+        None,
+        move |session: &Session| {
+            let snapshot = match session.snapshot_document(&uri) {
+                Ok(snapshot)
+                    if matches!(
+                        snapshot.document(),
+                        DocumentRequestTarget::Open(document) if document.version() == version
+                    ) =>
+                {
+                    snapshot
+                }
+                _ => return Box::new(|_| {}),
+            };
+            let db = session
+                .project_db(snapshot.document().notebook_or_file_path())
+                .clone();
 
-        Box::new(move |client| {
-            let published = ruff_db::panic::catch_unwind(|| {
-                salsa::attach(&db, || {
-                    let diagnostics =
-                        snapshot
-                            .document()
-                            .to_notebook_or_file(&db)
-                            .and_then(|file| {
+            Box::new(move |client| {
+                let published = ruff_db::panic::catch_unwind(|| {
+                    salsa::attach(&db, || {
+                        let diagnostics =
+                            snapshot.document().to_notebook_or_file(&db).map(|file| {
                                 compute_diagnostics(
                                     &db,
                                     file,
@@ -359,28 +357,29 @@ pub(in crate::server) fn publish_awaiting_transpile(uri: Uri, version: DocumentV
                                     snapshot.transpile_verdicts(),
                                 )
                             });
-                    let Some(diagnostics) = diagnostics else {
-                        return;
-                    };
-                    let diagnostics = diagnostics
-                        .to_lsp_diagnostics(&db, snapshot.resolved_client_capabilities())
-                        .into_document_diagnostics(&uri);
-                    client.send_notification::<PublishDiagnosticsNotification>(
-                        PublishDiagnosticsParams {
-                            uri: uri.clone(),
-                            diagnostics,
-                            version: Some(version),
-                        },
-                    );
+                        let Some(diagnostics) = diagnostics else {
+                            return;
+                        };
+                        let diagnostics = diagnostics
+                            .to_lsp_diagnostics(&db, snapshot.resolved_client_capabilities())
+                            .into_document_diagnostics(&uri);
+                        client.send_notification::<PublishDiagnosticsNotification>(
+                            PublishDiagnosticsParams {
+                                uri: uri.clone(),
+                                diagnostics,
+                                version: Some(version),
+                            },
+                        );
+                    });
                 });
-            });
-            if let Err(error) = published
-                && error.payload.downcast_ref::<salsa::Cancelled>().is_none()
-            {
-                tracing::error!("Failed to publish the diagnostics of {uri}: {error}");
-            }
-        })
-    })
+                if let Err(error) = published
+                    && error.payload.downcast_ref::<salsa::Cancelled>().is_none()
+                {
+                    tracing::error!("Failed to publish the diagnostics of {uri}: {error}");
+                }
+            })
+        },
+    )
 }
 
 /// Publishes settings diagnostics for all the project at the given path
@@ -490,26 +489,19 @@ pub(super) fn compute_diagnostics(
     global_settings: &GlobalSettings,
     template: bool,
     transpile_verdicts: &TranspileVerdicts,
-) -> Option<Diagnostics> {
-    // The first uv result supplies the module paths needed for correct diagnostics. Do not analyze
-    // the script until that result is available. Waiting would not help: publishing the environment
-    // advances the database revision and cancels this snapshot, so the request must retry anyway.
-    if db.uv_environments().is_initialization_pending(db, file) {
-        return None;
-    }
-
+) -> Diagnostics {
     // A django template is not python. It is never handed to the type checker or
     // to the hints — either would parse an html file as python — and what it does
     // report is the template language's own.
     if template {
         let mut diagnostics = django_template_diagnostics(db, file);
         diagnostics.retain(|diagnostic| global_settings.should_show_diagnostic(diagnostic));
-        return Some(Diagnostics {
+        return Diagnostics {
             items: diagnostics,
             unnecessary_hints: Vec::new(),
             encoding,
             file_or_notebook: file,
-        });
+        };
     }
 
     // what django's routes and views get wrong is read from the project's url tree
@@ -524,12 +516,12 @@ pub(super) fn compute_diagnostics(
 
     let unnecessary_hints = hints(db, file);
 
-    Some(Diagnostics {
+    Diagnostics {
         items: diagnostics,
         unnecessary_hints,
         encoding,
         file_or_notebook: file,
-    })
+    }
 }
 
 /// basedpython: what stops a `.by` module that checks clean from being transpiled — the
@@ -559,14 +551,18 @@ impl TranspileVerdicts {
     /// the very thing the check reported — a capture pattern that makes the rest unreachable is
     /// `invalid-match-pattern` to the checker and `invalid-syntax` in the python it lowers to —
     /// and `by run` refuses such a module before it transpiles anything. a module that does not
-    /// parse has nothing to transpile at all
+    /// parse has nothing to transpile at all. nor is a module whose semantics are not reported,
+    /// a script whose first environment is still being set up among them
     fn failure(
         &self,
         db: &ProjectDatabase,
         file: File,
         checked: &[ruff_db::diagnostic::Diagnostic],
     ) -> Option<ruff_db::diagnostic::Diagnostic> {
-        if !file.source_type(db).is_basedpython() || checked_has_error(checked) {
+        if !file.source_type(db).is_basedpython()
+            || !ty_project::should_check_semantics(db, file)
+            || checked_has_error(checked)
+        {
             return None;
         }
 
@@ -585,7 +581,7 @@ impl TranspileVerdicts {
     /// whether [`Self::failure`] would have to transpile `file` to answer now
     fn awaits_transpile(&self, db: &ProjectDatabase, file: File) -> bool {
         file.source_type(db).is_basedpython()
-            && !db.uv_environments().is_initialization_pending(db, file)
+            && ty_project::should_check_semantics(db, file)
             && !checked_has_error(&db.check_file(file))
             && self
                 .lock()
@@ -705,6 +701,7 @@ pub(super) fn to_lsp_diagnostic(
     };
 
     let severity = match diagnostic.severity() {
+        Severity::Hint => DiagnosticSeverity::Hint,
         Severity::Info => DiagnosticSeverity::Information,
         Severity::Warning => DiagnosticSeverity::Warning,
         Severity::Error | Severity::Fatal => DiagnosticSeverity::Error,

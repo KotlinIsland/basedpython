@@ -50,7 +50,7 @@ at runtime
 build:
     GIT_SHA: str = "unreleased"
 
-build.GIT_BRANCH  # error: [unresolved-attribute]
+build.GIT_BRANCH  # error: [missing-attribute]
 ```
 
 ## stamps are ordinary values

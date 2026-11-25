@@ -370,7 +370,7 @@ class Sku(models.Model):
 sku = Sku()
 reveal_type(sku.pk)  # revealed: str
 
-# error: [unresolved-attribute] "Object of type `Sku` has no attribute `id`"
+# error: [missing-attribute] "Object of type `Sku` has no attribute `id`"
 sku.id
 ```
 
@@ -454,14 +454,14 @@ class Timestamped(models.Model):
 class Article(Timestamped):
     title = models.CharField()
 
-# revealed: (self: Article, *, label: str | int = ..., title: str | int = ..., pk: int | None = ...) -> None
+# revealed: (self: Article, /, *, label: str | int = ..., title: str | int = ..., pk: int | None = ...) -> None
 reveal_type(Article.__init__)
 
 article = Article(title="t")
 reveal_type(article.id)  # revealed: int
 
 # the abstract model keeps the stubs' gradual fallbacks
-reveal_type(Timestamped.__init__)  # revealed: (self: Timestamped, *, label: str | int = ..., pk: int | None = ...) -> None
+reveal_type(Timestamped.__init__)  # revealed: (self: Timestamped, /, *, label: str | int = ..., pk: int | None = ...) -> None
 reveal_type(Timestamped().pk)  # revealed: Any
 
 # error: [unknown-argument]
@@ -566,10 +566,10 @@ class FromElided(Elided):
 class FromUnpaired(Unpaired):
     pass
 
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 FromDescribed().described_ptr_id
 
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 FromElided().elided_ptr_id
 
 FromUnpaired().unpaired_ptr_id  # no diagnostic
@@ -755,7 +755,7 @@ reveal_type(author.book_set.most_recent())  # revealed: Book
 reveal_type(author.edited)  # revealed: RelatedManager[Book]
 reveal_type(author.profile)  # revealed: Profile
 
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 author.proofreader_set
 ```
 

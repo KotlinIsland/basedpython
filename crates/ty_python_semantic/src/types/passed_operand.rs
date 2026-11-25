@@ -34,13 +34,13 @@ use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
 use ruff_python_ast::helpers::ReturnStatementVisitor;
 use ruff_python_ast::name::Name;
-use ruff_python_ast::visitor::Visitor;
+use ruff_python_ast::statement_visitor::StatementVisitor;
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::definition::Definition;
 use ty_python_core::semantic_index;
 
 use crate::types::context::InferContext;
-use crate::types::diagnostic::{UNGUARDED_OPERAND, report_invalid_return_type};
+use crate::types::diagnostic::{UNGUARDED_OPERAND, report_invalid_explicit_return};
 use crate::types::function::{FunctionDecorators, OverloadLiteral};
 use crate::types::inferred_narrowing::{
     NormalExit, exits_through_finally, holds_the_argument, is_declaration_body, is_empty_body,
@@ -94,7 +94,7 @@ impl<'db> PassedOperand<'db> {
 /// returns still hands back what reaches it
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _| None,
+    cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn passed_operand<'db>(
@@ -207,7 +207,7 @@ impl OperandExits<'_> {
 /// which is where a body that has not been read yet stands
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _| OperandExits::none(),
+    cycle_initial = |_, _, _, _| OperandExits::none(),
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn operand_exits<'db>(
@@ -372,7 +372,7 @@ pub(crate) struct BodyRejection<'db> {
 /// kept apart from [`operand_exits`] so that an edit to the body that moves its `return`
 /// statements, without changing what they hand back, doesn't change what dispatch reads
 #[salsa::tracked(
-    cycle_initial = |_, _, _| None,
+    cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn body_rejection<'db>(
@@ -470,7 +470,7 @@ fn report_undeclared_hand_backs<'db>(
     let name = &operand.name;
     for range in returned_by_value {
         let Some(mut diagnostic) =
-            report_invalid_return_type(context, *range, returns, declared, not_implemented)
+            report_invalid_explicit_return(context, *range, returns, declared, not_implemented)
         else {
             continue;
         };

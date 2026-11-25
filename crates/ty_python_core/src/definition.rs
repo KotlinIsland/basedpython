@@ -618,7 +618,15 @@ pub(crate) enum ParameterDefinitionNodeRef<'ast> {
     Parameter(&'ast ast::ParameterWithDefault, ParameterName),
 }
 
-impl ParameterDefinitionNodeRef<'_> {
+impl<'ast> ParameterDefinitionNodeRef<'ast> {
+    pub(super) fn parameter(self) -> &'ast ast::Parameter {
+        match self {
+            Self::VariadicPositionalParameter(node, _)
+            | Self::VariadicKeywordParameter(node, _) => node,
+            Self::Parameter(node, _) => &node.parameter,
+        }
+    }
+
     fn into_owned(self, parsed: &ParsedModuleRef) -> ParameterDefinitionNodeKind {
         match self {
             Self::VariadicPositionalParameter(parameter, name) => {
@@ -640,11 +648,7 @@ impl ParameterDefinitionNodeRef<'_> {
     }
 
     fn key(self) -> DefinitionNodeKey {
-        match self {
-            Self::VariadicPositionalParameter(node, _) => node.into(),
-            Self::VariadicKeywordParameter(node, _) => node.into(),
-            Self::Parameter(node, _) => (&node.parameter).into(),
-        }
+        self.parameter().into()
     }
 }
 

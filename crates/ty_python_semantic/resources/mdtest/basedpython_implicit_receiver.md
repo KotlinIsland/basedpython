@@ -57,7 +57,7 @@ def apply(bit_length: int.() -> str) -> None:
 ```by
 def apply(fn: int.() -> str) -> None:
     receiver = "abc"
-    receiver.fn  # error: [unresolved-attribute]
+    receiver.fn  # error: [missing-attribute]
 ```
 
 ## a binding shadows a receiver callable
@@ -71,7 +71,7 @@ renderer: int.() -> str
 def use() -> None:
     renderer = "shadowed"
     x = 1
-    x.renderer  # error: [unresolved-attribute]
+    x.renderer  # error: [missing-attribute]
 ```
 
 the name must be *declared* for the same reason — a plain binding carries no receiver callable
@@ -83,7 +83,7 @@ def render(value: int) -> str:
 def use() -> None:
     fn = render
     x = 1
-    x.fn  # error: [unresolved-attribute]
+    x.fn  # error: [missing-attribute]
 ```
 
 ## an imported receiver callable
@@ -121,7 +121,7 @@ def apply(fn: int.() -> str) -> None:
 ```by
 def apply(fn: (int) -> str) -> None:
     receiver = 1
-    receiver.fn  # error: [unresolved-attribute]
+    receiver.fn  # error: [missing-attribute]
 ```
 
 ## trailing lambda blocks

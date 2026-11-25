@@ -14,16 +14,11 @@
 //! the threading utilities in [`crate::server::schedule::thread`].
 
 use super::{Builder, JoinHandle, ThreadPriority};
-use crossbeam::channel::{Receiver, Sender};
+use crate::server::MAX_QUEUED_REQUESTS;
+use crossbeam::channel::{Receiver, SendError, Sender, TrySendError};
 use ruff_db::STACK_SIZE;
+use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
-use std::{
-    num::NonZeroUsize,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
 
 pub(crate) struct Pool {
     // `_handles` is never read: the field is present
@@ -35,7 +30,6 @@ pub(crate) struct Pool {
     // before we join the worker threads!
     job_sender: Sender<Job>,
     _handles: Vec<JoinHandle>,
-    extant_tasks: Arc<AtomicUsize>,
 }
 
 struct Job {
@@ -44,11 +38,28 @@ struct Job {
 }
 
 impl Pool {
-    /// A pool whose queue holds a few jobs, so that handing it more waits for a thread to take
-    /// one.
+    /// Reserves space for one job, returning `Full` before the caller builds the work.
+    pub(crate) fn spawn(
+        &mut self,
+        priority: ThreadPriority,
+    ) -> Result<PendingJob<'_>, TrySendError<()>> {
+        if self.job_sender.is_full() {
+            return Err(TrySendError::Full(()));
+        }
+        Ok(PendingJob {
+            sender: &mut self.job_sender,
+            priority,
+        })
+    }
+
+    /// A pool whose queue holds up to [`MAX_QUEUED_REQUESTS`] jobs, past which it refuses more
+    /// rather than make the caller wait for a thread to take one.
     pub(crate) fn new(threads: NonZeroUsize) -> Pool {
-        let capacity = std::cmp::min(usize::from(threads) * 2, 4);
-        Self::with_queue(threads, "ty:worker", crossbeam::channel::bounded(capacity))
+        Self::with_queue(
+            threads,
+            "ty:worker",
+            crossbeam::channel::bounded(MAX_QUEUED_REQUESTS),
+        )
     }
 
     /// A pool whose queue holds every job it is handed, so that handing it one never waits,
@@ -67,15 +78,12 @@ impl Pool {
 
         let threads = usize::from(threads);
 
-        let extant_tasks = Arc::new(AtomicUsize::new(0));
-
         let mut handles = Vec::with_capacity(threads);
         for i in 0..threads {
             let handle = Builder::new(INITIAL_PRIORITY)
                 .stack_size(STACK_SIZE)
                 .name(format!("{name}:{i}"))
                 .spawn({
-                    let extant_tasks = Arc::clone(&extant_tasks);
                     let job_receiver: Receiver<Job> = job_receiver.clone();
                     move || {
                         let mut current_priority = INITIAL_PRIORITY;
@@ -84,7 +92,6 @@ impl Pool {
                                 job.requested_priority.apply_to_current_thread();
                                 current_priority = job.requested_priority;
                             }
-                            extant_tasks.fetch_add(1, Ordering::SeqCst);
 
                             // SAFETY: it's safe to assume that `job.f` is unwind safe because we always
                             // abort the process if it panics.
@@ -111,8 +118,6 @@ impl Pool {
 
                                 std::process::abort();
                             }
-
-                            extant_tasks.fetch_sub(1, Ordering::SeqCst);
                         }
                     }
                 })
@@ -123,15 +128,25 @@ impl Pool {
 
         Pool {
             _handles: handles,
-            extant_tasks,
             job_sender,
         }
     }
+}
 
-    pub(crate) fn spawn<F>(&self, priority: ThreadPriority, f: F)
+/// Holds a place in the job queue until submitted or dropped. The exclusive borrow
+/// of the pool's only sender ensures no other submission can take that place.
+pub(crate) struct PendingJob<'pool> {
+    sender: &'pool mut Sender<Job>,
+    priority: ThreadPriority,
+}
+
+impl PendingJob<'_> {
+    /// Submits the work to run on a worker thread.
+    pub(crate) fn run<F>(self, f: F) -> Result<(), SendError<()>>
     where
         F: FnOnce() + Send + 'static,
     {
+        let Self { sender, priority } = self;
         let f = Box::new(move || {
             if cfg!(debug_assertions) {
                 priority.assert_is_used_on_current_thread();
@@ -143,11 +158,16 @@ impl Pool {
             requested_priority: priority,
             f,
         };
-        self.job_sender.send(job).unwrap();
-    }
-
-    #[expect(dead_code)]
-    fn len(&self) -> usize {
-        self.extant_tasks.load(Ordering::SeqCst)
+        sender.send(job).map_err(|_| SendError(()))?;
+        let queued = sender.len();
+        if queued != 0 && queued.is_multiple_of(256) {
+            match sender.capacity() {
+                Some(capacity) => tracing::info!(
+                    "{queued} requests are waiting for a worker. The queue can hold up to {capacity}."
+                ),
+                None => tracing::info!("{queued} requests are waiting for a worker."),
+            }
+        }
+        Ok(())
     }
 }

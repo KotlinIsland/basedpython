@@ -1814,9 +1814,9 @@ class NamedTuple((*: dynamic)):
         __orig_bases__: ClassVar[(*: dynamic)]
 
     if sys.version_info >= (3, 15):
-        def __init__(self, typename: str, fields: Iterable[(str, dynamic)], /) -> None
+        def __init__(self, typename: str, fields: Iterable[tuple[str, dynamic]], /) -> None
     else:
-        def __init__(self, typename: str, fields: Iterable[(str, dynamic)], /) -> None
+        def __init__(self, typename: str, fields: Iterable[tuple[str, dynamic]], /) -> None
         @deprecated("Creating a typing.NamedTuple using keyword arguments is deprecated; support removed in Python 3.15")
         def __init__(self, typename: str, fields: None = None, /, **kwargs: dynamic) -> None
 

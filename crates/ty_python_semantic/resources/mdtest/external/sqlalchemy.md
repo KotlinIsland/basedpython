@@ -28,7 +28,7 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column()
 
-reveal_type(User.__init__)  # revealed: (self: User, *, id: int = ..., name: str = ...) -> None
+reveal_type(User.__init__)  # revealed: (self: User, /, *, id: int = ..., name: str = ...) -> None
 
 user = User(name="John Doe")
 reveal_type(user.id)  # revealed: int
@@ -86,7 +86,7 @@ class User(Base):
     name: Mapped[str]
     addresses: Mapped[list[Address]] = relationship(back_populates="user")
 
-# revealed: (self: User, *, id: int = ..., name: str = ..., addresses: list[Address] = ...) -> None
+# revealed: (self: User, /, *, id: int = ..., name: str = ..., addresses: list[Address] = ...) -> None
 reveal_type(User.__init__)
 
 alice = User(name="Alice", addresses=[Address(email="a@example.com")])
@@ -115,7 +115,7 @@ class Widget(TimestampMixin, Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str]
 
-# revealed: (self: Widget, *, created_at: datetime = ..., id: int = ..., name: str = ...) -> None
+# revealed: (self: Widget, /, *, created_at: datetime = ..., id: int = ..., name: str = ...) -> None
 reveal_type(Widget.__init__)
 ```
 
@@ -164,7 +164,7 @@ class User(Base):
 # id is init=False, so it is not a constructor parameter, and name is positional-or-keyword. The
 # parameter type comes from `Mapped.__set__`, which the dataclass descriptor path reads (unlike the
 # plain-declarative path, which uses the `Mapped[T]` argument directly).
-# revealed: (self: User, name: SQLCoreOperations[str] | str) -> None
+# revealed: (self: User, /, name: SQLCoreOperations[str] | str) -> None
 reveal_type(User.__init__)
 User("Alice")
 ```

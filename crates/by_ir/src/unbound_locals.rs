@@ -133,7 +133,7 @@ fn unassigned_reads(function: &Function) -> Vec<usize> {
                     }
                     merged
                 }
-                None => state.clone(),
+                None => state,
             };
             incoming[target.index()] = Some(merged);
             queue.push_back(target);

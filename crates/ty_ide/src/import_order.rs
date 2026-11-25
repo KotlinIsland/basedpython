@@ -315,19 +315,6 @@ fn file_revision(system: &dyn System, path: &Path) -> Option<FileRevision> {
     metadata.file_type().is_file().then(|| metadata.revision())
 }
 
-/// sets the target version the closest `requires-python` implies, which takes precedence over
-/// the user's own configuration, as buff gives it
-struct FallbackTargetVersion(Option<ruff_linter::settings::types::PythonVersion>);
-
-impl ConfigurationTransformer for FallbackTargetVersion {
-    fn transform(&self, mut configuration: Configuration) -> Configuration {
-        if let Some(fallback) = self.0 {
-            configuration.target_version = Some(fallback.into());
-        }
-        configuration
-    }
-}
-
 struct Unchanged;
 
 impl ConfigurationTransformer for Unchanged {
@@ -412,21 +399,24 @@ fn resolve(
             ConfigurationOrigin::Ancestor,
         )
     {
-        return settings.linter;
+        return settings.settings.linter;
     }
     // the user's own configuration resolves its paths against the current directory buff runs
-    // in, which the project root stands in for
+    // in, which the project root stands in for, and takes the target version the closest
+    // `requires-python` there implies over its own
     if let Some(config_directory) = user_config_directory
         && let Some(path) = user_settings_toml_in(files, config_directory.as_std_path())
         && let Ok(settings) = resolve_root_settings_in(
             files,
             project_root,
             &path,
-            &FallbackTargetVersion(find_fallback_target_version_in(files, project_root)),
-            ConfigurationOrigin::UserSettings,
+            &Unchanged,
+            ConfigurationOrigin::UserSettings {
+                fallback_directory: project_root,
+            },
         )
     {
-        return settings.linter;
+        return settings.settings.linter;
     }
     let configuration = Configuration {
         target_version: find_fallback_target_version_in(files, directory).map(Into::into),

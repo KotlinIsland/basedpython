@@ -8,7 +8,7 @@ input_file: crates/ruff_python_parser/resources/inline/ok/lazy_import_semantic_o
 Module(
     ModModule {
         node_index: NodeIndex(None),
-        range: 0..173,
+        range: 0..210,
         body: [
             Import(
                 StmtImport {
@@ -181,6 +181,35 @@ Module(
                             },
                         ),
                     ],
+                },
+            ),
+            ImportFrom(
+                StmtImportFrom {
+                    node_index: NodeIndex(None),
+                    range: 173..209,
+                    module: Some(
+                        Identifier {
+                            id: Name("__future__"),
+                            range: 184..194,
+                            node_index: NodeIndex(None),
+                        },
+                    ),
+                    names: [
+                        Alias {
+                            range: 202..209,
+                            node_index: NodeIndex(None),
+                            name: Identifier {
+                                id: Name("feature"),
+                                range: 202..209,
+                                node_index: NodeIndex(None),
+                            },
+                            asname: None,
+                            is_resource: false,
+                        },
+                    ],
+                    level: 1,
+                    is_lazy: true,
+                    is_export: false,
                 },
             ),
         ],

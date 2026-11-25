@@ -17,7 +17,7 @@ use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::ScopeId;
@@ -30,7 +30,7 @@ use crate::place::{Place, known_module_symbol, place_from_bindings};
 use crate::stub_mapping::runtime_class_body;
 use crate::types::ProgramEnvironment;
 use crate::types::call::{Argument, CallArguments};
-use crate::types::class::{ClassLiteralFlags, CodeGeneratorKind, Field, FieldKind};
+use crate::types::class::{CodeGeneratorKind, Field, FieldKind};
 use crate::types::creation::{
     self, CertainlyRunIndex, RunList, Statement, binding_type_in, class_statement,
     definition_reading,
@@ -1110,10 +1110,7 @@ fn creation_mro<'db>(
     class: StaticClassLiteral<'db>,
 ) -> Option<Box<[StaticClassLiteral<'db>]>> {
     let _reading = ReadingGuard::enter(db, class.program_file(db).program(db));
-    if class
-        .flags(db)
-        .contains(ClassLiteralFlags::HAS_EXPLICIT_METACLASS)
-    {
+    if class.has_explicit_metaclass(db) {
         return None;
     }
     let definition = class.definition(db);
@@ -1477,12 +1474,23 @@ fn field_set_type<'db>(
 }
 
 /// the runtime read type of a model's primary key: the explicit
-/// `primary_key=True` field's read type, or `int` for the auto `id`
+/// `primary_key=True` field's value, or `int` for the auto `id`
 /// (`BigAutoField` per modern defaults)
 fn model_pk_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     fields: &FxIndexMap<Name, Field<'db>>,
+) -> Type<'db> {
+    model_pk_type_visiting(db, env, fields, &mut FxHashSet::default())
+}
+
+/// [`model_pk_type`], for a key that is reached through the relations from the models in
+/// `visiting`
+fn model_pk_type_visiting<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    fields: &FxIndexMap<Name, Field<'db>>,
+    visiting: &mut FxHashSet<StaticClassLiteral<'db>>,
 ) -> Type<'db> {
     for field in fields.values() {
         if matches!(
@@ -1492,7 +1500,11 @@ fn model_pk_type<'db>(
                 ..
             }
         ) {
-            return field_get_type(db, env, field.declared_ty).unwrap_or_else(Type::unknown);
+            // `Model.pk` reads the primary key's attname, which for a to-one relation is the
+            // `<name>_id` column holding the target's key rather than the related object
+            return attname_type_visiting(db, env, field, visiting)
+                .or_else(|| field_get_type(db, env, field.declared_ty))
+                .unwrap_or_else(Type::unknown);
         }
     }
     KnownClass::Int.to_instance(db, env)
@@ -1505,6 +1517,16 @@ fn attname_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     field: &Field<'db>,
+) -> Option<Type<'db>> {
+    attname_type_visiting(db, env, field, &mut FxHashSet::default())
+}
+
+/// [`attname_type`], for a field reached through the relations from the models in `visiting`
+fn attname_type_visiting<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    field: &Field<'db>,
+    visiting: &mut FxHashSet<StaticClassLiteral<'db>>,
 ) -> Option<Type<'db>> {
     let FieldKind::Django { null, to_field, .. } = &field.kind else {
         return None;
@@ -1524,11 +1546,15 @@ fn attname_type<'db>(
         // leaves nothing to type it by
         Some(to_field) => field_ref(db, env, target_class, to_field)
             .map_or_else(Type::unknown, |target_field| target_field.value_type),
-        None => model_pk_type(
+        // primary keys that are relations to one another, which django refuses, leave no key
+        // to type the column by
+        None if visiting.insert(target_class) => model_pk_type_visiting(
             db,
             env,
             target_class.fields(db, None, CodeGeneratorKind::Django),
+            visiting,
         ),
+        None => Type::unknown(),
     };
     Some(if *null {
         UnionType::from_two_elements(db, env, target_value, Type::none(db, env))
@@ -1621,9 +1647,7 @@ fn synthesized_model_method<'db>(
     if class.is_known(db, KnownClass::DjangoModel) || is_abstract_model(db, known.twin) {
         return None;
     }
-    if let Some(field_name) = name
-        .strip_prefix("get_")
-        .and_then(|n| n.strip_suffix("_display"))
+    if let Some(field_name) = name.strip_circumfix("get_", "_display")
         && fields.get(field_name).is_some_and(has_display_method)
     {
         return Some(display_method(db, env, class));

@@ -19,9 +19,9 @@ expression: code_actions
           }
         },
         "severity": 1,
-        "code": "unresolved-import",
+        "code": "import-not-found",
         "codeDescription": {
-          "href": "https://ty.dev/rules#unresolved-import"
+          "href": "https://ty.dev/rules#import-not-found"
         },
         "source": "ty",
         "message": "Cannot resolve imported module `numpy`\n\ninfo: Searched in the following paths during module resolution:\ninfo:   1. <temp_dir>/src (first-party code)\ninfo:   2. vendored://stdlib (stdlib typeshed stubs vendored by ty)\ninfo: make sure your Python environment is properly configured: https://docs.astral.sh/ty/modules/#python-environment"
@@ -40,7 +40,7 @@ expression: code_actions
     }
   },
   {
-    "title": "Ignore 'unresolved-import' for this line",
+    "title": "Ignore 'import-not-found' for this line",
     "kind": "quickfix",
     "diagnostics": [
       {
@@ -55,9 +55,9 @@ expression: code_actions
           }
         },
         "severity": 1,
-        "code": "unresolved-import",
+        "code": "import-not-found",
         "codeDescription": {
-          "href": "https://ty.dev/rules#unresolved-import"
+          "href": "https://ty.dev/rules#import-not-found"
         },
         "source": "ty",
         "message": "Cannot resolve imported module `numpy`\n\ninfo: Searched in the following paths during module resolution:\ninfo:   1. <temp_dir>/src (first-party code)\ninfo:   2. vendored://stdlib (stdlib typeshed stubs vendored by ty)\ninfo: make sure your Python environment is properly configured: https://docs.astral.sh/ty/modules/#python-environment"
@@ -78,14 +78,14 @@ expression: code_actions
                 "character": 12
               }
             },
-            "newText": "  # ty: ignore[unresolved-import]"
+            "newText": "  # ty: ignore[import-not-found]"
           }
         ]
       }
     }
   },
   {
-    "title": "Ignore 'unresolved-import' in this file",
+    "title": "Ignore 'import-not-found' in this file",
     "kind": "quickfix",
     "diagnostics": [
       {
@@ -100,9 +100,9 @@ expression: code_actions
           }
         },
         "severity": 1,
-        "code": "unresolved-import",
+        "code": "import-not-found",
         "codeDescription": {
-          "href": "https://ty.dev/rules#unresolved-import"
+          "href": "https://ty.dev/rules#import-not-found"
         },
         "source": "ty",
         "message": "Cannot resolve imported module `numpy`\n\ninfo: Searched in the following paths during module resolution:\ninfo:   1. <temp_dir>/src (first-party code)\ninfo:   2. vendored://stdlib (stdlib typeshed stubs vendored by ty)\ninfo: make sure your Python environment is properly configured: https://docs.astral.sh/ty/modules/#python-environment"
@@ -123,7 +123,7 @@ expression: code_actions
                 "character": 0
               }
             },
-            "newText": "# ty: ignore[unresolved-import]\n"
+            "newText": "# ty: ignore[import-not-found]\n"
           }
         ]
       }

@@ -2318,7 +2318,7 @@ fn two_directory_packages_of_one_name_are_one_package_whatever_their_order() {
             assert!(
                 !checked.status.success()
                     && stdout.contains(
-                        "error[unresolved-import] Cannot resolve imported module `common.a`"
+                        "error[import-not-found] Cannot resolve imported module `common.a`"
                     )
                     && !stdout.contains("shadowed-first-party-module"),
                 "`by check` reads the package of the stub alone\n{checked:?}"
@@ -16090,8 +16090,8 @@ fn a_source_an_ignore_file_hides_is_shipped_nowhere() {
                  import hidden\nfrom typing import reveal_type\nreveal_type(B)\nreveal_type(S)\n"
             ),
             [
-                "main.py:1:6: error[unresolved-import] Cannot resolve imported module `app.secret`",
-                "main.py:4:8: error[unresolved-import] Cannot resolve imported module `hidden`",
+                "main.py:1:6: error[import-not-found] Cannot resolve imported module `app.secret`",
+                "main.py:4:8: error[import-not-found] Cannot resolve imported module `hidden`",
                 "main.py:6:13: info[revealed-type] Revealed type: `Literal[\"python\"]`",
                 "main.py:7:13: info[revealed-type] Revealed type: `Literal[\"python\"]`",
             ],
@@ -16456,7 +16456,7 @@ print(app.A)";
         );
         assert_eq!(
             install.check("import app\n"),
-            ["main.py:1:8: error[unresolved-import] Cannot resolve imported module `app`"],
+            ["main.py:1:8: error[import-not-found] Cannot resolve imported module `app`"],
             "{name}"
         );
     }
@@ -16570,7 +16570,7 @@ fn an_editable_install_imports_what_a_wheel_installs() {
              import tests.test_app\nfrom untyped import U\n\nreveal_type(main())\nreveal_type(U)\n"
         ),
         [
-            "main.py:5:8: error[unresolved-import] Cannot resolve imported module `tests.test_app`",
+            "main.py:5:8: error[import-not-found] Cannot resolve imported module `tests.test_app`",
             "main.py:8:13: info[revealed-type] Revealed type: `str`",
             "main.py:9:13: info[revealed-type] Revealed type: `int`",
         ]

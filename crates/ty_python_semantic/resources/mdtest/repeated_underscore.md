@@ -797,7 +797,7 @@ class Base:
     def f(self, x: int) -> None: ...
 
 class Override(Base):
-    # error: [invalid-method-override]
+    # error: [incompatible-method-override]
     override def f(self, _: int, _: int) -> None: ...
 ```
 
@@ -824,7 +824,7 @@ class Base:
 
 class Override(Base):
     # error: [invalid-repeated-underscore] "a repeated `_` parameter named `x` shadows a `x` the body reads"
-    # error: [invalid-method-override]
+    # error: [lost-keyword-for-regular-parameter]
     override def f(self, _: int, _: int) -> int:
         return x
 ```

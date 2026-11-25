@@ -1636,9 +1636,13 @@ pub(crate) fn run_against_source<'a>(
     let indentation = ruff_python_codegen::Stylist::from_tokens(parsed.tokens(), source_ref)
         .indentation()
         .clone();
-    // and with the comments between the nodes it passes through, which are found in the
-    // tokens rather than read off the text, where a `#` may be inside a string
+    // comments are found in the tokens rather than read off the text, where a `#` may be
+    // inside a string
     let comments = ruff_python_trivia::CommentRanges::from(parsed.tokens());
+    // the none-coalesce lowering asks whether the operands it visits are parenthesized, and
+    // a rewritten statement keeps the source's tokens between the nodes it passes through,
+    // its comments among them
+    let tokens = parsed.tokens().clone();
     let mut module = parsed.into_syntax();
     // what each statement was before any pass rewrote it, which is what says which
     // of its nodes a pass rewrote
@@ -1946,7 +1950,7 @@ pub(crate) fn run_against_source<'a>(
     let callable_pass =
         callable::CallableSyntaxPass::new(source_ref, written, quotes, config.clone());
     let protocol_type_pass = protocol_type::ProtocolTypePass;
-    let coalesce_text_pass = coalesce::NoneCoalescePass::new(source_ref, &comments);
+    let coalesce_text_pass = coalesce::NoneCoalescePass::new(source_ref, &tokens);
     let force_unwrap_pass = force_unwrap::ForceUnwrapPass::new(source_ref);
     let flexible_keyword_pass = flexible_keyword::FlexibleKeywordPass;
     let some_ctor_pass = some_ctor::SomeCtorPass::new();
@@ -2591,8 +2595,7 @@ pub(crate) fn run_against_source<'a>(
     }
     authorship.finished(Author::driver("t-string field rewrite", None), &mut ctx);
 
-    let rerendering =
-        super::rerender::Rerendering::new(source_ref, &comments, &edited, &indentation);
+    let rerendering = super::rerender::Rerendering::new(source_ref, &tokens, &edited, &indentation);
     let mut rerendered: Vec<(TextRange, Vec<Fragment>)> = Vec::new();
     let mut rerendered_by: Vec<Vec<usize>> = Vec::new();
     for &idx in &ctx.changed {
@@ -2893,7 +2896,7 @@ mod driver_tests {
     /// statement is rewritten by `rewrite` and re-emitted
     fn lost(source: &str, rewrite: impl FnOnce(&mut Stmt), edit: (TextRange, &str)) -> Vec<String> {
         let parsed = ruff_python_parser::parse_module(source).expect("the source parses");
-        let comments = ruff_python_trivia::CommentRanges::from(parsed.tokens());
+        let tokens = parsed.tokens().clone();
         let module = parsed.into_syntax();
         let original = &module.body[0];
         let mut rewritten = original.clone();
@@ -2901,8 +2904,11 @@ mod driver_tests {
         let indentation = Indentation::default();
         let edited = [edit.0];
         let rerendered =
-            super::super::rerender::Rerendering::new(source, &comments, &edited, &indentation)
-                .edits(original, &rewritten, original.range());
+            super::super::rerender::Rerendering::new(source, &tokens, &edited, &indentation).edits(
+                original,
+                &rewritten,
+                original.range(),
+            );
         let mut sub_edits: Vec<(usize, usize, SubPatch)> = rerendered
             .into_iter()
             .map(|(range, frags)| {

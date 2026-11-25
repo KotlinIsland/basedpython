@@ -92,7 +92,7 @@ fn states_guards_in_body<'db>(db: &'db dyn Db, overload: OverloadLiteral<'db>) -
 /// the settled answer would not.
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _| Box::default(),
+    cycle_initial = |_, _, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn inferred_predicate_guards<'db>(
@@ -297,7 +297,7 @@ pub(crate) fn variable_scope_of<'db>(
 /// function asserts nothing", for the reason [`inferred_predicate_guards`] gives.
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _| Box::default(),
+    cycle_initial = |_, _, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn recovered_assertion_guards<'db>(
@@ -600,10 +600,7 @@ fn returned_constraints<'db>(
                 db,
                 env,
                 Predicate {
-                    node: PredicateNode::Expression {
-                        expression,
-                        truthiness_from_type: false,
-                    },
+                    node: PredicateNode::Expression(expression),
                     is_positive: true,
                 },
                 place,

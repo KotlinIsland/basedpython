@@ -27,7 +27,7 @@ use ty_python_core::{
 };
 
 use crate::place::promote_undeclared;
-use crate::types::constraints::ConstraintSetBuilder;
+use crate::types::constraints::{ConstraintSetBuilder, ReportDiagnostics};
 use crate::types::generics::{GenericContext, Specialization, SpecializationBuilder};
 use crate::types::overrides::is_constructor_like_method;
 use crate::types::signatures::{ReturnCallableTypeVarScope, Signature};
@@ -50,7 +50,7 @@ use crate::{Db, ProgramEnvironment};
 /// - each solution is a type the class header could write: nothing gradual, and no type variable
 ///   but the class's own
 /// - every override fits the base at that specialization
-#[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
 pub(crate) fn inferred_base_specialization<'db>(
     db: &'db dyn Db,
     class: StaticClassLiteral<'db>,
@@ -150,7 +150,9 @@ pub(crate) fn inferred_base_specialization<'db>(
             .infer_with_polarity(*declared, *written, *fit)
             .ok()?;
     }
-    let inference = builder.build_inference_with(|_, _| None).ok()?;
+    let inference = builder
+        .build_inference_with(ReportDiagnostics::No, |_, _| None)
+        .ok()?;
     let solved = RefCell::new(Vec::new());
     inference.merged_specialization_with(db, |typevar, inferred| {
         solved.borrow_mut().push((typevar, inferred));
@@ -344,7 +346,9 @@ fn written_attribute_type<'db>(
     match definition.kind(db) {
         DefinitionKind::AnnotatedAssignment(_) => {
             let declared = inferred_declaration(db, definition).declared()?;
-            (!declared.qualifiers().intersects(RENAMED)).then(|| declared.inner_type())
+            (!declared.qualifiers().intersects(RENAMED))
+                .then(|| declared.inner_type())
+                .flatten()
         }
         DefinitionKind::Assignment(_) => {
             Some(promote_undeclared(db, env, binding_type(db, definition)))

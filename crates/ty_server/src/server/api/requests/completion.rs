@@ -132,7 +132,7 @@ pub(super) fn completion_list<'db>(
                         .local_range();
                     Some(TextEdit {
                         range,
-                        new_text: edit.content().map(ToString::to_string).unwrap_or_default(),
+                        new_text: edit.content().map_or_default(ToString::to_string),
                     })
                 };
                 let import_edit = comp.import.as_ref().and_then(to_text_edit);

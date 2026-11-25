@@ -1,7 +1,6 @@
-use ruff_python_ast::parenthesize::parenthesized_range;
+use ruff_python_ast::token::{Tokens, parenthesized_range};
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{AnyNodeRef, Comprehension, Expr, ExprBinOp, Operator, Stmt};
-use ruff_python_trivia::CommentRanges;
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
@@ -19,7 +18,7 @@ use crate::type_info::TypeInfo;
 pub(crate) struct NoneCoalesce<'src, 'ast> {
     source: &'src str,
     types: &'src dyn TypeInfo,
-    comments: &'src CommentRanges,
+    tokens: &'src Tokens,
     regions: &'src WalrusRegions,
     /// the node the next `??` visited is written directly under, when python reads
     /// a conditional expression there as something else, or refuses one: an operand
@@ -46,8 +45,7 @@ impl<'ast> Visitor<'ast> for NoneCoalesce<'_, 'ast> {
                 let (mut template, conditional) = self.lower(coalesce);
                 if let Some(parent) = tight_parent
                     && conditional
-                    && parenthesized_range(expr.into(), parent, self.comments, self.source)
-                        .is_none()
+                    && parenthesized_range(expr.into(), parent, self.tokens).is_none()
                 {
                     template.insert(0, Fragment::Lit("(".to_owned()));
                     template.push(Fragment::Lit(")".to_owned()));
@@ -103,9 +101,7 @@ impl NoneCoalesce<'_, '_> {
     /// which may be all that let it run over several lines
     fn written_beside(&self, coalesce: &ExprBinOp, operand: &Expr) -> Operand {
         let written = Operand::value(operand);
-        if parenthesized_range(operand.into(), coalesce.into(), self.comments, self.source)
-            .is_some()
-        {
+        if parenthesized_range(operand.into(), coalesce.into(), self.tokens).is_some() {
             written.unbracketed()
         } else {
             written
@@ -197,12 +193,12 @@ fn is_non_none_literal(expr: &Expr) -> bool {
 
 pub(crate) struct NoneCoalescePass<'src> {
     source: &'src str,
-    comments: &'src CommentRanges,
+    tokens: &'src Tokens,
 }
 
 impl<'src> NoneCoalescePass<'src> {
-    pub(crate) fn new(source: &'src str, comments: &'src CommentRanges) -> Self {
-        Self { source, comments }
+    pub(crate) fn new(source: &'src str, tokens: &'src Tokens) -> Self {
+        Self { source, tokens }
     }
 }
 
@@ -215,7 +211,7 @@ impl TypeAwarePass for NoneCoalescePass<'_> {
         let mut inner = NoneCoalesce {
             source: self.source,
             types,
-            comments: self.comments,
+            tokens: self.tokens,
             regions: &ctx.walrus_regions,
             tight_parent: None,
             edits: Vec::new(),

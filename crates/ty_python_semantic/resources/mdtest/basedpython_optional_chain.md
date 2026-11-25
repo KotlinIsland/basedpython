@@ -143,9 +143,9 @@ class C:
     inner: Inner | None
 
 def f(c: C | None) -> None:
-    # error: [call-non-callable]
+    # error: [not-callable]
     c?.cb()
-    # error: [unresolved-attribute]
+    # error: [missing-union-attribute]
     c?.inner.code
 ```
 

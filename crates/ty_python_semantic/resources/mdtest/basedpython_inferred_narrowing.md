@@ -257,7 +257,7 @@ class Base:
         return a is int
 
 class Child(Base):
-    # error: [invalid-method-override]
+    # error: [incompatible-method-override]
     def check(self, a: object):
         return bool(a)
 
@@ -383,7 +383,7 @@ class Base:
 
 class Child(Base):
     @override
-    # error: [invalid-method-override]
+    # error: [incompatible-method-override]
     def check(self, a: object, b: object):
         return a is int
 
@@ -837,6 +837,18 @@ def check_nothing(a: int | None):
 def g(x: int | None):
     check_nothing(x)
     reveal_type(x)  # revealed: int & not AlwaysFalsy
+```
+
+## a stub body asserts nothing
+
+A body that is only `...` establishes nothing about its parameters.
+
+```by
+def check(a: int | None): ...
+
+def f(x: int | None):
+    check(x)
+    reveal_type(x)  # revealed: int | None
 ```
 
 ## a coroutine asserts nothing until it is awaited

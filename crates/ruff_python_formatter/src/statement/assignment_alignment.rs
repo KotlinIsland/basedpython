@@ -20,7 +20,7 @@
 //! twice. Nothing at all happens for files that don't align their assignments.
 
 use ruff_formatter::{FormatContext, FormatOptions, LineWidth, format};
-use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, walk_body};
+use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal, walk_body};
 use ruff_python_ast::{AnyNodeRef, Stmt, StmtAnnAssign, StmtAssign, StmtAugAssign};
 use ruff_python_trivia::lines_after;
 use ruff_text_size::{Ranged, TextSize};
@@ -31,6 +31,7 @@ use crate::prelude::*;
 use crate::statement::stmt_ann_assign::FormatStmtAnnAssign;
 use crate::statement::stmt_assign::FormatStmtAssign;
 use crate::statement::stmt_aug_assign::FormatStmtAugAssign;
+use crate::verbatim::is_printed_verbatim;
 
 /// Stands in for the `=` of an assignment while its column is being measured.
 ///
@@ -184,6 +185,16 @@ struct AlignmentVisitor<'a, 'b> {
 }
 
 impl<'a> SourceOrderVisitor<'a> for AlignmentVisitor<'a, '_> {
+    // the assignments inside a node printed verbatim are written as they are, so
+    // there is nothing to line up, and the parser synthesised some of them
+    fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
+        if is_printed_verbatim(node) {
+            TraversalSignal::Skip
+        } else {
+            TraversalSignal::Traverse
+        }
+    }
+
     fn visit_body(&mut self, body: &'a [Stmt]) {
         for run in runs(body, self.context) {
             self.align(run);

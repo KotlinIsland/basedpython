@@ -903,9 +903,9 @@ final class stat_result(structseq[int], tuple[int, int, int, int, int, int, int,
     if sys.version_info >= (3, 12) and sys.platform == "win32":
         @property
         @deprecated("""
-Use st_birthtime instead to retrieve the file creation time. \
-In the future, this property will contain the last metadata change time.
-        """)
+            Use st_birthtime instead to retrieve the file creation time. \
+            In the future, this property will contain the last metadata change time.
+            """)
         def st_ctime(self) -> float:
             """time of last change"""
     else:
@@ -3426,20 +3426,20 @@ if sys.version_info >= (3, 13) and sys.platform == "linux":
         flags
           0 or a bit mask of TFD_TIMER_ABSTIME or TFD_TIMER_CANCEL_ON_SET.
         initial
-          initial expiration timing in seconds.
+          initial expiration timing in nanoseconds.
         interval
-          interval for the timer in seconds.
+          interval for the timer in nanoseconds.
         """
 
     def timerfd_gettime(fd: FileDescriptor, /) -> (float, float):
-        """Return a tuple of a timer file descriptor's (interval, next expiration) in float seconds.
+        """Return a tuple of a timer file descriptor's (next expiration, interval) in float seconds.
 
         fd
           A timer file descriptor.
         """
 
     def timerfd_gettime_ns(fd: FileDescriptor, /) -> (int, int):
-        """Return a tuple of a timer file descriptor's (interval, next expiration) in nanoseconds.
+        """Return a tuple of a timer file descriptor's (next expiration, interval) in nanoseconds.
 
         fd
           A timer file descriptor.

@@ -11,7 +11,10 @@ use crate::{
     types::{
         CallableType, KnownClass, Type,
         context::InferContext,
-        diagnostic::INVALID_OVERLOAD,
+        diagnostic::{
+            INCONSISTENT_OVERLOAD_DECORATOR, INCONSISTENT_OVERLOAD_IMPLEMENTATION,
+            MISPLACED_OVERLOAD_DECORATOR, MISSING_OVERLOAD_IMPLEMENTATION, SINGLE_OVERLOAD,
+        },
         function::{FunctionDecorators, FunctionType, KnownFunction, OverloadLiteral},
         infer::original_class_type,
         signatures::{ParameterConsistency, ReturnTypeConsistency},
@@ -61,11 +64,14 @@ pub(crate) fn check_overloaded_function<'db>(
         return;
     }
 
-    if !function.has_known_decorator(db, FunctionDecorators::OVERLOAD) {
+    let place = definition.place(db);
+    if seen_overloaded_places.contains(&place) {
         return;
     }
 
-    let place = definition.place(db);
+    if !function.has_known_decorator(db, FunctionDecorators::OVERLOAD) {
+        return;
+    }
 
     let scope_id = context.scope().file_scope_id(db);
     let use_def = index.use_def_map(scope_id);
@@ -145,6 +151,9 @@ pub(crate) fn check_called_overloaded_function<'db>(
     }
 
     let place = function.definition(db).place(db);
+    if seen_overloaded_places.contains(&place) {
+        return;
+    }
     let scope_id = context.scope().file_scope_id(db);
 
     if !accounts_for_every_declaration(db, index, scope_id, place, function) {
@@ -223,7 +232,7 @@ fn check_overload_set<'db>(
 
     if let Some(implementation) = implementation
         && binding_decorator_inconsistencies.is_empty()
-        && context.is_lint_enabled(&INVALID_OVERLOAD)
+        && context.is_lint_enabled(&INCONSISTENT_OVERLOAD_IMPLEMENTATION)
     {
         let implementation_callables = function.implementation_callables(db);
         check_non_generic_overload_implementation_consistency(
@@ -238,7 +247,7 @@ fn check_overload_set<'db>(
     // Check that the overloaded function has at least two overloads
     if let [single_overload] = overloads {
         let function_node = single_overload.node(db, context.file(), context.module());
-        if let Some(builder) = context.report_lint(&INVALID_OVERLOAD, &function_node.name) {
+        if let Some(builder) = context.report_lint(&SINGLE_OVERLOAD, &function_node.name) {
             let mut diagnostic = builder.into_diagnostic(format_args!(
                 "Overloaded function `{}` requires at least two overloads",
                 function_node.name
@@ -288,14 +297,16 @@ fn check_overload_set<'db>(
 
         if implementation_required {
             let function_node = overloads[0].node(db, context.file(), context.module());
-            if let Some(builder) = context.report_lint(&INVALID_OVERLOAD, &function_node.name) {
+            if let Some(builder) =
+                context.report_lint(&MISSING_OVERLOAD_IMPLEMENTATION, &function_node.name)
+            {
                 let mut diagnostic = builder.into_diagnostic(format_args!(
                     "Overloads for function `{}` must be followed by a \
                     non-`@overload`-decorated implementation function",
                     function_node.name
                 ));
                 diagnostic.info(format_args!(
-                    "Attempting to call `{}` will raise `TypeError` at runtime",
+                    "Attempting to call `{}` will raise `NotImplementedError` at runtime",
                     function_node.name
                 ));
                 diagnostic.info("Overloaded functions without implementations are only permitted:");
@@ -313,7 +324,9 @@ fn check_overload_set<'db>(
 
     for inconsistency in binding_decorator_inconsistencies {
         let function_node = function.node(db, context.file(), context.module());
-        if let Some(builder) = context.report_lint(&INVALID_OVERLOAD, &function_node.name) {
+        if let Some(builder) =
+            context.report_lint(&INCONSISTENT_OVERLOAD_DECORATOR, &function_node.name)
+        {
             let mut diagnostic = builder.into_diagnostic(format_args!(
                 "Overloaded function `{}` does not use the `@{}` decorator \
                     consistently",
@@ -344,7 +357,8 @@ fn check_overload_set<'db>(
                     continue;
                 }
                 let function_node = overload.node(db, context.file(), context.module());
-                let Some(builder) = context.report_lint(&INVALID_OVERLOAD, &function_node.name)
+                let Some(builder) =
+                    context.report_lint(&MISPLACED_OVERLOAD_DECORATOR, &function_node.name)
                 else {
                     continue;
                 };
@@ -376,7 +390,8 @@ fn check_overload_set<'db>(
                     continue;
                 }
                 let function_node = overload.node(db, context.file(), context.module());
-                let Some(builder) = context.report_lint(&INVALID_OVERLOAD, &function_node.name)
+                let Some(builder) =
+                    context.report_lint(&MISPLACED_OVERLOAD_DECORATOR, &function_node.name)
                 else {
                     continue;
                 };
@@ -427,7 +442,9 @@ fn check_non_generic_overload_implementation_consistency<'db>(
             .any(|callable| callable.signatures(db).overloads.is_empty())
     {
         let function_node = implementation.node(db, context.file(), context.module());
-        if let Some(builder) = context.report_lint(&INVALID_OVERLOAD, &function_node.name) {
+        if let Some(builder) =
+            context.report_lint(&INCONSISTENT_OVERLOAD_IMPLEMENTATION, &function_node.name)
+        {
             builder.into_diagnostic(format_args!(
                 "Overload implementation is not callable after applying decorators"
             ));
@@ -542,7 +559,9 @@ fn check_non_generic_overload_implementation_consistency<'db>(
                 ),
             };
 
-        let Some(builder) = context.report_lint(&INVALID_OVERLOAD, &function_node.name) else {
+        let Some(builder) =
+            context.report_lint(&INCONSISTENT_OVERLOAD_IMPLEMENTATION, &function_node.name)
+        else {
             continue;
         };
         let mut diagnostic = builder.into_diagnostic(format_args!("{message}"));
@@ -613,7 +632,9 @@ fn check_overload_initialising_defaults<'db>(
                 continue;
             }
             let function_node = overload.node(db, context.file(), context.module());
-            let Some(builder) = context.report_lint(&INVALID_OVERLOAD, &function_node.name) else {
+            let Some(builder) =
+                context.report_lint(&INCONSISTENT_OVERLOAD_IMPLEMENTATION, &function_node.name)
+            else {
                 continue;
             };
             let name = parameter

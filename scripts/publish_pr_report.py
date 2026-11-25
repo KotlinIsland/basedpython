@@ -38,7 +38,7 @@ def read_html_files(value: str) -> dict[str, tuple[str, str]]:
     files = json.loads(value)
     if not isinstance(files, dict):
         raise TypeError("HTML files must be a JSON object keyed by filename.")
-    result = {}
+    result: dict[str, tuple[str, str]] = {}
     for filename, metadata in files.items():
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", filename):
             raise ValueError(
@@ -96,7 +96,7 @@ def api(
 
 def matches_comment(comment: dict[str, Any], pull_request: int, marker: str) -> bool:
     author = comment.get("user") or {}
-    return (
+    return bool(
         author.get("id") == BOT_ID
         and author.get("type") == "Bot"
         and comment.get("issue_url") == f"{API_ROOT}/issues/{pull_request}"
@@ -330,9 +330,12 @@ def publish(
     html_base_url: str = "",
     html_files: dict[str, tuple[str, str]] | None = None,
     stored_comment_id: int | None = None,
+    update_existing_only: bool = False,
     dry_run: bool = False,
 ) -> int | None:
-    if not (run := current_run(run_id, run_attempt, workflow_ref, pull_request)):
+    if update_existing_only and stored_comment_id is None:
+        return
+    if (run := current_run(run_id, run_attempt, workflow_ref, pull_request)) is None:
         return
     artifact = find_artifact(run_id, artifact_name)
     if artifact is None:
@@ -372,20 +375,25 @@ def publish(
         return
 
     # Recheck after downloading: the PR may have advanced or the run may have been retried.
-    if not current_run(run_id, run_attempt, workflow_ref, pull_request):
+    if current_run(run_id, run_attempt, workflow_ref, pull_request) is None:
         return
     existing = find_report(pull_request, report, stored_comment_id)
-    if existing and report_run(existing) > (run_id, run_attempt):
+    if existing is not None and report_run(existing) > (run_id, run_attempt):
         print("A newer run already published this report.", file=sys.stderr)
+        assert isinstance(existing["id"], int)
         return existing["id"]
-    if existing:
+    if existing is not None:
         comment_id = existing["id"]
+        assert isinstance(comment_id, int)
         if existing["body"] != body:
             api(f"issues/comments/{comment_id}", method="PATCH", body=body)
+    elif update_existing_only:
+        return None
     else:
-        comment_id = api(f"issues/{pull_request}/comments", method="POST", body=body)[
-            "id"
-        ]
+        created = api(f"issues/{pull_request}/comments", method="POST", body=body)
+        comment_id = created["id"]
+        assert isinstance(comment_id, int)
+
     print(f"Published {report} report: {comment_id}")
     return comment_id
 
@@ -405,6 +413,7 @@ def main() -> None:
     parser.add_argument("--html-base-url", default="")
     parser.add_argument("--html-files", type=read_html_files, default="{}")
     parser.add_argument("--comment-id-file", dest="comment_id", type=read_comment_id)
+    parser.add_argument("--update-existing-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.run_id <= 0 or args.run_attempt <= 0:
@@ -425,9 +434,10 @@ def main() -> None:
         html_base_url=args.html_base_url,
         html_files=args.html_files,
         stored_comment_id=args.comment_id,
+        update_existing_only=args.update_existing_only,
         dry_run=args.dry_run,
     )
-    if comment_id is not None and (output := os.environ.get("GITHUB_OUTPUT")):
+    if comment_id is not None and (output := os.environ.get("GITHUB_OUTPUT", "")):
         with Path(output).open("a") as file:
             file.write(f"comment-id={comment_id:d}\n")
 

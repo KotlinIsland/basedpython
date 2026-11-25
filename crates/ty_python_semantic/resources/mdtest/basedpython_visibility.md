@@ -528,7 +528,7 @@ class A:
         return n
 
 class B(A):
-    # error: [invalid-method-override]
+    # error: [incompatible-method-override]
     protected override def f(self, n: str) -> int:
         return len(n)
 ```

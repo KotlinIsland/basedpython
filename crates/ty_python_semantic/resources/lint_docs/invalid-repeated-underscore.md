@@ -52,7 +52,7 @@ class Base:
 
 class Override(Base):
     # error: [invalid-repeated-underscore]
-    # error: [invalid-method-override]
+    # error: [lost-keyword-for-regular-parameter]
     override def f(self, _: int, _: int) -> int:
         return x
 ```

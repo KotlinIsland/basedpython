@@ -60,7 +60,7 @@ if sys.platform != "win32":
     def get_current_history_length() -> int:
         """Return the current (not the maximum) length of history."""
 
-    def get_history_item(index: int, /) -> str:
+    def get_history_item(index: SupportsIndex, /) -> str?:
         """Return the current contents of history item at one-based index."""
 
     def remove_history_item(pos: int, /):

@@ -285,7 +285,7 @@ def _(book: Book):
     reveal_type(book.pk)  # revealed: str
 
     # This is an error now, `id` is not created when a custom primary key is defined.
-    book.id  # error: [unresolved-attribute]
+    book.id  # error: [missing-attribute]
 ```
 
 Subclassing a model with a custom primary key inherits the primary key behavior and does not
@@ -297,7 +297,7 @@ class Ebook(Book):
 
 def _(ebook: Ebook):
     reveal_type(ebook.isbn)  # revealed: str
-    ebook.id  # error: [unresolved-attribute]
+    ebook.id  # error: [missing-attribute]
 ```
 
 An instance read back from a queryset is no different, and the diagnostic names the model:
@@ -309,7 +309,7 @@ class Sku(models.Model):
 sku = Sku.objects.get(pk="x")
 reveal_type(sku.pk)  # revealed: str
 
-# error: [unresolved-attribute] "Object of type `Sku` has no attribute `id`"
+# error: [missing-attribute] "Object of type `Sku` has no attribute `id`"
 sku.id
 ```
 
@@ -331,6 +331,60 @@ def _(book: Book, ebook: Ebook):
     reveal_type(ebook.id)  # revealed: str
 ```
 
+### ForeignKey and OneToOneField as primary keys
+
+When a `OneToOneField` or `ForeignKey` is the primary key, `pk` has the value type of the related
+model's primary key. In the following example, `Book.id` is a UUID field, so `Ebook.pk` and
+`Review.pk` have type `UUID`, while their `book` attributes have type `Book`.
+
+```py
+from django.db import models
+
+class Book(models.Model):
+    id = models.UUIDField(primary_key=True)
+    isbn = models.CharField(max_length=13, unique=True)
+
+class Ebook(models.Model):
+    book = models.OneToOneField(Book, on_delete=models.CASCADE, primary_key=True)
+
+class Review(models.Model):
+    book = models.ForeignKey(Book, on_delete=models.CASCADE, primary_key=True)
+
+def _(ebook: Ebook, review: Review):
+    reveal_type(ebook.book)  # revealed: Book
+    reveal_type(ebook.book_id)  # revealed: UUID
+    reveal_type(ebook.pk)  # revealed: UUID
+    ebook.id  # error: [missing-attribute]
+
+    reveal_type(review.book)  # revealed: Book
+    reveal_type(review.book_id)  # revealed: UUID
+    reveal_type(review.pk)  # revealed: UUID
+    review.id  # error: [missing-attribute]
+```
+
+With `to_field`, both `pk` and `<field>_id` have the referenced field's value type, even when it
+differs from the related model's primary key. Here, `to_field="isbn"` makes `pk` and `book_id` have
+type `str`, while `Book.pk` still has type `UUID`.
+
+```py
+class EbookByIsbn(models.Model):
+    book = models.OneToOneField(Book, to_field="isbn", on_delete=models.CASCADE, primary_key=True)
+
+class ReviewByIsbn(models.Model):
+    book = models.ForeignKey(Book, to_field="isbn", on_delete=models.CASCADE, primary_key=True)
+
+def _(book: Book, ebook: EbookByIsbn, review: ReviewByIsbn):
+    reveal_type(book.pk)  # revealed: UUID
+
+    reveal_type(ebook.book)  # revealed: Book
+    reveal_type(ebook.book_id)  # revealed: str
+    reveal_type(ebook.pk)  # revealed: str
+
+    reveal_type(review.book)  # revealed: Book
+    reveal_type(review.book_id)  # revealed: str
+    reveal_type(review.pk)  # revealed: str
+```
+
 ## Foreign key IDs
 
 ### Automatic primary key
@@ -346,7 +400,7 @@ class Author(models.Model):
 
 class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
-    editor = models.ForeignKey(Author, on_delete=models.SET_NULL, null=True, related_name="edited_books")
+    editor = models.ForeignKey(to=Author, on_delete=models.SET_NULL, null=True, related_name="edited_books")
 
 def _(book: Book):
     reveal_type(book.author)  # revealed: Author
@@ -354,6 +408,9 @@ def _(book: Book):
 
     reveal_type(book.editor)  # revealed: Author | None
     reveal_type(book.editor_id)  # revealed: int | None
+
+    book.editor = None
+    book.author = None  # error: [invalid-assignment]
 ```
 
 A `ForeignKey` adds a reverse accessor to the related model. By default, its name is the lowercase
@@ -372,7 +429,7 @@ class Review(models.Model):
     reviewer = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="+")
 
 def _(author: Author):
-    author.review_set  # error: [unresolved-attribute]
+    author.review_set  # error: [missing-attribute]
 ```
 
 ### Custom primary key
@@ -434,7 +491,7 @@ class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
     contributors = models.ManyToManyField(Author)
 
-# revealed: (self: Author, *, name: str | int | Combinable = ..., birthday: str | date | Combinable | None = ..., pk: int | None = ...) -> None
+# revealed: (self: Author, /, *, name: str | int | Combinable = ..., birthday: str | date | Combinable | None = ..., pk: int | None = ...) -> None
 reveal_type(Author.__init__)
 
 author = Author(name="x")
@@ -465,7 +522,7 @@ article = Article(view_count=1)
 reveal_type(article.view_count)  # revealed: int
 
 # The original field name is not available as an attribute.
-# TODO: Should be an unresolved-attribute error.
+# TODO: Should be an missing-attribute error.
 article.views
 
 # This is correct:
@@ -502,7 +559,7 @@ reveal_type(author.edited)  # revealed: RelatedManager[Book]
 reveal_type(author.profile)  # revealed: Profile
 
 # `related_name="+"` disables the reverse accessor
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 author.proofreader_set
 ```
 
@@ -545,10 +602,10 @@ reveal_type(author.post_set)  # revealed: RelatedManager[Post]
 reveal_type(author.notes)  # revealed: RelatedManager[Note]
 reveal_type(Place.objects.get(pk=1).restaurant)  # revealed: Restaurant
 
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 author.stamped_set
 
-# error: [unresolved-attribute]
+# error: [missing-attribute]
 author.note_set
 ```
 
@@ -1045,7 +1102,7 @@ class Linkless:
 class Inn(Place, Linkless):
     pass
 
-# error: [unresolved-attribute] "Object of type `Tavern` has no attribute `place_ptr_id`"
+# error: [missing-attribute] "Object of type `Tavern` has no attribute `place_ptr_id`"
 Tavern().place_ptr_id
 
 # error: [unknown-argument] "Argument `place_ptr_id` does not match any known parameter"
@@ -1176,7 +1233,7 @@ Hotel(place_ptr_id=1, brand="x")  # no diagnostic
 Hotel.objects.filter(place_ptr__name="x")  # no diagnostic
 Place.objects.filter(hotel__brand="x", hostel__brand="x")  # no diagnostic
 
-# error: [unresolved-attribute] "Object of type `Hotel` has no attribute `branded_ptr_id`"
+# error: [missing-attribute] "Object of type `Hotel` has no attribute `branded_ptr_id`"
 Hotel.objects.get(pk=1).branded_ptr_id
 
 # error: [invalid-field-lookup] "Model `Place` has no field `branded` (in lookup `branded__id`)"
@@ -1450,7 +1507,7 @@ reveal_type(Undecided().site_ptr_id)  # revealed: int
 reveal_type(Campus().site_ptr_id)  # revealed: int
 Campus().undecided_ptr_id  # no diagnostic
 
-# error: [unresolved-attribute] "Object of type `Campus` has no attribute `siteproxy_ptr_id`"
+# error: [missing-attribute] "Object of type `Campus` has no attribute `siteproxy_ptr_id`"
 Campus().siteproxy_ptr_id
 ```
 
@@ -1585,7 +1642,7 @@ class Member(models.Model):
     club = models.ForeignKey(Club, on_delete=models.CASCADE)
 
     class Meta:
-        # error: [unresolved-attribute] "Class `Club` has no attribute `guest_set`"
+        # error: [missing-attribute] "Class `Club` has no attribute `guest_set`"
         abstract = Club.guest_set is not None
 
 class Guest(models.Model):
@@ -1665,7 +1722,7 @@ class After(models.Model):
 def _():
     Before.Meta  # no diagnostic
 
-    # error: [unresolved-attribute] "Class `After` has no attribute `Meta`"
+    # error: [missing-attribute] "Class `After` has no attribute `Meta`"
     After.Meta
 ```
 
@@ -2329,7 +2386,7 @@ class Kid(models.Model):
         abstract, verbose_name = Club.members is not None, "kid"
 
 def _():
-    # error: [unresolved-attribute] "Object of type `Club` has no attribute `kids`"
+    # error: [missing-attribute] "Object of type `Club` has no attribute `kids`"
     Club().kids
 ```
 
@@ -2462,10 +2519,10 @@ Guest.objects.filter(vist__id=1)
 abstract, so a user model copies their fields, and multi-table inheritance links it to none of them.
 
 ```py
-# revealed: (self: Guest, *, is_superuser: bool | Combinable = ..., password: str | int | Combinable = ..., last_login: str | date | Combinable | None = ..., username: str | int | Combinable = ..., first_name: str | int | Combinable = ..., last_name: str | int | Combinable = ..., email: str | Combinable = ..., is_staff: bool | Combinable = ..., is_active: bool | Combinable = ..., date_joined: str | date | Combinable = ..., pk: int | None = ...) -> None
+# revealed: (self: Guest, /, *, is_superuser: bool | Combinable = ..., password: str | int | Combinable = ..., last_login: str | date | Combinable | None = ..., username: str | int | Combinable = ..., first_name: str | int | Combinable = ..., last_name: str | int | Combinable = ..., email: str | Combinable = ..., is_staff: bool | Combinable = ..., is_active: bool | Combinable = ..., date_joined: str | date | Combinable = ..., pk: int | None = ...) -> None
 reveal_type(Guest.__init__)
 
-# error: [unresolved-attribute] "Object of type `Guest` has no attribute `abstractuser_ptr`"
+# error: [missing-attribute] "Object of type `Guest` has no attribute `abstractuser_ptr`"
 Guest().abstractuser_ptr
 
 # error: [unknown-argument] "Argument `abstractbaseuser_ptr_id` does not match any known parameter"
@@ -2575,7 +2632,7 @@ def _(club: Club):
     # error: [invalid-field-lookup] "Model `Club` has no field `no` (in lookup `no__id`)"
     Club.objects.filter(no__id=1)
 
-    # error: [unresolved-attribute] "Object of type `Club` has no attribute `nope`"
+    # error: [missing-attribute] "Object of type `Club` has no attribute `nope`"
     club.nope
 ```
 
@@ -2648,10 +2705,10 @@ Reading `Meta` off a concrete model finds what its bases leave: an abstract mode
 ```py
 reveal_type(Shelf.Meta.abstract)  # revealed: bool
 
-# error: [unresolved-attribute] "Class `Restaurant` has no attribute `Meta`"
+# error: [missing-attribute] "Class `Restaurant` has no attribute `Meta`"
 Restaurant.Meta
 
-# error: [unresolved-attribute] "Class `Place` has no attribute `Meta`"
+# error: [missing-attribute] "Class `Place` has no attribute `Meta`"
 Place.Meta
 ```
 
@@ -2660,7 +2717,7 @@ its options from, so a `Meta` there is checked as any nested class replacing an 
 
 ```py
 class Archived(Stamped):
-    class Meta:  # error: [invalid-attribute-override]
+    class Meta:  # error: [incompatible-attribute-override]
         abstract = True
 ```
 
@@ -2689,7 +2746,7 @@ class Entry(Root):
     class Meta:
         app_label = "registry"
 
-# error: [unresolved-attribute] "Class `Entry` has no attribute `Meta`"
+# error: [missing-attribute] "Class `Entry` has no attribute `Meta`"
 Entry.Meta
 ```
 
@@ -2705,7 +2762,7 @@ class Shop(models.Model):
         ordering = ["nme"]
         abstract = ordering is None
 
-# error: [unresolved-attribute] "Class `Shop` has no attribute `Meta`"
+# error: [missing-attribute] "Class `Shop` has no attribute `Meta`"
 Shop.Meta
 ```
 
@@ -2905,7 +2962,7 @@ An explicit `name` determines the names of generated methods, overriding the ass
 reveal_type(article.get_access_display())  # revealed: str
 
 # A `get_<field>_display()` method for the original field name is not available.
-article.get_visibility_display()  # error: [unresolved-attribute]
+article.get_visibility_display()  # error: [missing-attribute]
 ```
 
 ### Fields without choices
@@ -2924,10 +2981,10 @@ class Article(models.Model):
 article = Article.objects.get(pk=1)
 reveal_type(article.get_status_display())  # revealed: str
 
-# error: [unresolved-attribute] "Object of type `Article` has no attribute `get_title_display`"
+# error: [missing-attribute] "Object of type `Article` has no attribute `get_title_display`"
 article.get_title_display()
 
-# error: [unresolved-attribute] "Object of type `Article` has no attribute `get_summary_display`"
+# error: [missing-attribute] "Object of type `Article` has no attribute `get_summary_display`"
 article.get_summary_display()
 ```
 
@@ -2950,8 +3007,8 @@ def _(article: Article):
     reveal_type(article.get_previous_by_published())  # revealed: Article
 
     # Date fields with `null=True` do not generate these methods.
-    article.get_next_by_reviewed()  # error: [unresolved-attribute]
-    article.get_previous_by_reviewed()  # error: [unresolved-attribute]
+    article.get_next_by_reviewed()  # error: [missing-attribute]
+    article.get_previous_by_reviewed()  # error: [missing-attribute]
 ```
 
 `DateTimeField` also generates these methods:
@@ -2981,6 +3038,158 @@ def _(article: NewsArticle):
     reveal_type(article.get_previous_by_published())  # revealed: NewsArticle
     reveal_type(Article.get_next_by_published(article))  # revealed: NewsArticle
     reveal_type(Article.get_previous_by_published(article))  # revealed: NewsArticle
+```
+
+## Abstract models
+
+### Basic
+
+An abstract model provides reusable fields without creating its own database table. Its concrete
+subclasses receive an integer primary key unless they declare or inherit an explicit primary key.
+
+```py
+from django.db import models
+
+class AbstractBook(models.Model):
+    title = models.CharField(max_length=200)
+
+    class Meta:
+        abstract = True
+
+class Ebook(AbstractBook):
+    file_size = models.IntegerField()
+
+class Book(AbstractBook):
+    isbn = models.CharField(max_length=13, primary_key=True)
+
+def _(abstract: AbstractBook, ebook: Ebook, book: Book):
+    # Abstract models do not have an automatic primary key.
+    abstract.id  # error: [missing-attribute]
+
+    # Concrete models without an explicit primary key have an automatic integer key.
+    reveal_type(ebook.id)  # revealed: int
+    reveal_type(ebook.pk)  # revealed: int
+    reveal_type(ebook.title)  # revealed: str
+    reveal_type(ebook.file_size)  # revealed: int
+
+    # The explicit ISBN primary key prevents an automatic `id`.
+    book.id  # error: [missing-attribute]
+    reveal_type(book.pk)  # revealed: str
+    reveal_type(book.title)  # revealed: str
+    reveal_type(book.isbn)  # revealed: str
+```
+
+### Annotated abstract setting
+
+A bare annotation for `Meta.abstract` does not make a model abstract.
+
+```py
+from django.db import models
+
+class Book(models.Model):
+    class Meta:
+        abstract: bool
+
+def _(book: Book):
+    reveal_type(book.id)  # revealed: int
+    reveal_type(book.pk)  # revealed: int
+```
+
+When an assignment follows the annotation, its value determines whether the model is abstract.
+
+```py
+class AbstractBook(models.Model):
+    class Meta:
+        abstract: bool
+        abstract = True
+
+def _(abstract: AbstractBook):
+    abstract.id  # error: [missing-attribute]
+```
+
+### Inherited Meta configuration
+
+Django resets an abstract model's `Meta.abstract` to `False`. A child that subclasses this `Meta` is
+concrete unless it explicitly sets `abstract = True` again.
+
+```py
+from django.db import models
+
+class AbstractBook(models.Model):
+    class Meta:
+        abstract = True
+
+class NotAbstract(AbstractBook):
+    class Meta(AbstractBook.Meta):
+        ordering = ["id"]
+
+class Abstract(AbstractBook):
+    class Meta(AbstractBook.Meta):
+        abstract = True
+
+def _(not_abstract: NotAbstract, abstract: Abstract):
+    # concrete models have an automatic primary key
+    not_abstract.id
+
+    # abstract models do not:
+    abstract.id  # error: [missing-attribute]
+```
+
+Configuration inherited from an ordinary class may have been reset: any model may have bound that
+class as its own `Meta`, and if that model was abstract, Django set the class's `abstract` to
+`False`. Whether the model is abstract can't be told, so it keeps the automatic primary key a
+concrete model has.
+
+```py
+class Options:
+    abstract = True
+
+class InheritedAbstract(models.Model):
+    class Meta(Options):
+        pass
+
+def _(abstract: InheritedAbstract):
+    reveal_type(abstract.id)  # revealed: int
+```
+
+### Multiple inheritance
+
+An abstract base without a primary key does not shadow an inherited `id`, regardless of the base
+class order. Regression test for <https://github.com/astral-sh/ty/issues/4822>.
+
+```py
+from uuid import uuid4
+from django.db import models
+
+class AbstractHasTitle(models.Model):
+    title = models.CharField(max_length=200)
+
+    class Meta:
+        abstract = True
+
+class AbstractHasId(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid4)
+
+    class Meta:
+        abstract = True
+
+# each abstract base keeps its own `Meta` as an attribute, and the two are unrelated classes
+# error: [incompatible-attribute-override] "Incompatible inherited attribute `Meta`"
+class Book1(AbstractHasTitle, AbstractHasId):
+    pass
+
+# error: [incompatible-attribute-override] "Incompatible inherited attribute `Meta`"
+class Book2(AbstractHasId, AbstractHasTitle):
+    pass
+
+def _(book1: Book1, book2: Book2):
+    reveal_type(book1.id)  # revealed: UUID
+    reveal_type(book1.pk)  # revealed: UUID
+    reveal_type(book1.title)  # revealed: str
+
+    reveal_type(book2.id)  # revealed: UUID
+    reveal_type(book2.pk)  # revealed: UUID
+    reveal_type(book2.title)  # revealed: str
 ```
 
 ## Many-to-many reverse accessors

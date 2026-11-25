@@ -48,10 +48,11 @@ by check [OPTIONS] [PATH]...
 <h3 class="cli-reference">Options</h3>
 
 <dl class="cli-reference"><dt id="by-check--add-ignore"><a href="#by-check--add-ignore"><code>--add-ignore</code></a></dt><dd><p>Adds <code>ty: ignore</code> comments to suppress all rule diagnostics</p>
+</dd><dt id="by-check--baseline"><a href="#by-check--baseline"><code>--baseline</code></a> <i>path</i></dt><dd><p>Path to a JSON diagnostic baseline (preview)</p>
 </dd><dt id="by-check--color"><a href="#by-check--color"><code>--color</code></a> <i>when</i></dt><dd><p>Control when colored output is used</p>
 <p>Possible values:</p>
 <ul>
-<li><code>auto</code>:  Display colors if the output goes to an interactive terminal</li>
+<li><code>auto</code>:  Use color when writing to a terminal, unless overridden by the environment</li>
 <li><code>always</code>:  Always display colors</li>
 <li><code>never</code>:  Never display colors</li>
 </ul></dd><dt id="by-check--config"><a href="#by-check--config"><code>--config</code></a>, <code>-c</code> <i>config-option</i></dt><dd><p>A TOML <code>&lt;KEY&gt; = &lt;VALUE&gt;</code> pair (such as you might find in a <code>ty.toml</code> configuration file)
@@ -89,6 +90,7 @@ over all configuration files.</p>
 <li><code>gitlab</code>:  Print diagnostics in the JSON format expected by GitLab Code Quality reports</li>
 <li><code>github</code>:  Print diagnostics in the format used by GitHub Actions workflow error annotations</li>
 <li><code>junit</code>:  Print diagnostics as a JUnit-style XML report</li>
+<li><code>sarif</code>:  Print diagnostics as a SARIF report</li>
 </ul></dd><dt id="by-check--project"><a href="#by-check--project"><code>--project</code></a> <i>project</i></dt><dd><p>Run the command within the given project directory.</p>
 <p>All <code>pyproject.toml</code> files will be discovered by walking up the directory tree from the given project directory, as will the project's virtual environment (<code>.venv</code>) unless the <code>venv-path</code> option is set.</p>
 <p>Other command-line arguments (such as relative paths) will be resolved relative to the current working directory.</p>
@@ -125,6 +127,7 @@ over all configuration files.</p>
 <li><code>strict</code>:  Enable every diagnostic, and every analysis option that buys soundness (default)</li>
 <li><code>ty-compatible</code>:  Use ty's own defaults, leaving basedpython's diagnostics and analysis options off</li>
 </ul></dd><dt id="by-check--typeshed"><a href="#by-check--typeshed"><code>--typeshed</code></a>, <code>--custom-typeshed-dir</code> <i>path</i></dt><dd><p>Custom directory to use for stdlib typeshed stubs</p>
+</dd><dt id="by-check--update-baseline"><a href="#by-check--update-baseline"><code>--update-baseline</code></a></dt><dd><p>Create or update the configured diagnostic baseline (preview)</p>
 </dd><dt id="by-check--verbose"><a href="#by-check--verbose"><code>--verbose</code></a>, <code>-v</code></dt><dd><p>Use verbose output (or <code>-vv</code> and <code>-vvv</code> for more verbose output)</p>
 </dd><dt id="by-check--warn"><a href="#by-check--warn"><code>--warn</code></a> <i>rule</i></dt><dd><p>Treat the given rule as having severity 'warn'. Can be specified multiple times. Use 'all' to apply to all rules.</p>
 </dd><dt id="by-check--watch"><a href="#by-check--watch"><code>--watch</code></a>, <code>-W</code></dt><dd><p>Watch files for changes and recheck files related to the changed files</p>
@@ -364,6 +367,7 @@ by build [OPTIONS]
 <li><code>gitlab</code>:  Print diagnostics in the JSON format expected by GitLab Code Quality reports</li>
 <li><code>github</code>:  Print diagnostics in the format used by GitHub Actions workflow error annotations</li>
 <li><code>junit</code>:  Print diagnostics as a JUnit-style XML report</li>
+<li><code>sarif</code>:  Print diagnostics as a SARIF report</li>
 </ul></dd><dt id="by-build--print-manifest"><a href="#by-build--print-manifest"><code>--print-manifest</code></a></dt><dd><p>Report what the build read and produced, as <code>&lt;kind&gt; &lt;value&gt;</code> lines.</p>
 <p><code>input &lt;path&gt;</code> for every file the project is made of — what a source distribution has to carry to rebuild into the same thing — <code>package &lt;name&gt;</code> for every top-level package that came out, and <code>namespace-package &lt;name&gt;</code> for every namespace package the project declares at the top of a packaging root that came out.</p>
 </dd><dt id="by-build--runtime-raises-checks"><a href="#by-build--runtime-raises-checks"><code>--runtime-raises-checks</code></a></dt><dd><p>wrap every function with a <code>raises</code> clause in a runtime guard that fails when it raises something the clause does not include</p>

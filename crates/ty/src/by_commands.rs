@@ -2271,7 +2271,7 @@ pub(crate) fn cmd_transpile(
         let mut project_metadata = project?.metadata().clone();
         // the check runs at the version the output is for, so it reads the syntax that
         // python reads
-        project_metadata.set_override_options(analysed_at(config.min_version)?);
+        project_metadata.apply_override_options(analysed_at(config.min_version)?);
         let rebuilder = Rebuilder::for_sources(
             project_metadata.clone(),
             project_root.to_path_buf(),

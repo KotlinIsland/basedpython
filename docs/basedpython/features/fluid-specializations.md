@@ -66,7 +66,8 @@ makes it flow-sensitive
 
 a binding is a *fluid candidate* when it is a single unannotated name assignment whose value
 is a collection literal or a direct constructor call (not an explicitly specialized one like
-`A[int](...)`), and the inferred value is a generic instance. each use of the binding is then
+`A[int](...)`), and the inferred value is a generic instance. a class attribute a base class
+declares is not unannotated: it takes the inherited declaration. each use of the binding is then
 classified:
 
 - *reads* — subscript loads, truthiness tests, iteration, read-only method calls — use the
@@ -74,10 +75,12 @@ classified:
 - *widening uses* — method calls and subscript stores whose arguments don't fit the current
     specialization — are not errors. the specialization at later uses becomes the union of the
     previous types and the promoted argument types
-    (`a.append("x")` on `list[int]` gives `list[int | str]`)
+    (`a.append("x")` on `list[int]` gives `list[int | str]`). a use that is not valid even under
+    the widened specialization is an error against the current one, and widens nothing
 - *locking uses* — passing the value to a context whose declared type constrains the class
     typevars (a call argument, an annotated assignment, a return) — adopt the declared
-    specialization, and the binding stops being fluid: later incompatible uses are errors again
+    specialization, and the binding stops being fluid: later incompatible uses are errors again.
+    a use whose value doesn't fit the declared type even then is an error, and adopts nothing
 - *escapes* — any use the checker can't analyze (aliasing to another name, storing in a
     container, an un-called bound method, ...) — promote the current specialization and lock it
 

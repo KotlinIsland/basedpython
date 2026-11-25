@@ -247,7 +247,7 @@ def f(a: int | None):
 ## an asserted type must fit the parameter it narrows
 
 ```by
-def check(x: int) -> asserts x is str:  # error: [invalid-type-guard-definition] "Narrowed type `str` is not assignable to the declared parameter type `int`"
+def check(x: int) -> asserts x is str:  # error: [disjoint-type-is-narrowing] "Narrowed type `str` is disjoint from the declared parameter type `int`"
     raise ValueError
 ```
 
@@ -1079,7 +1079,7 @@ class Base:
 
 class Sub(Base):
     @override
-    # error: [invalid-method-override]
+    # error: [incompatible-method-override]
     def check(self, first: object, second: object) -> second is int:
         return isinstance(second, int)
 ```

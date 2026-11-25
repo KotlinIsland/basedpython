@@ -12,7 +12,7 @@ class BaseProcess:
 
     name: str
     daemon: bool
-    """
+    """\n\
     Return whether process is a daemon
     """
 

@@ -529,7 +529,7 @@ impl ForwardedTypeParams {
 
 #[salsa::tracked(
     returns(ref),
-    cycle_initial=|_, _, _| ForwardedTypeParams::default(),
+    cycle_initial=|_, _, _, _| ForwardedTypeParams::default(),
     heap_size=ruff_memory_usage::heap_size
 )]
 pub(crate) fn forwarded_type_params<'db>(

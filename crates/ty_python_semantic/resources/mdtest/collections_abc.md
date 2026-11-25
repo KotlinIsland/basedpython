@@ -42,7 +42,7 @@ import collections.abc
 import shadow
 
 def f() -> collections.abc.Iterator[str]:
-    # error: [invalid-return-type] "Return type does not match returned value: expected `collections.abc.Iterator[str]`, found `shadow.Iterator`"
+    # error: [invalid-explicit-return] "Return type does not match returned value: expected `collections.abc.Iterator[str]`, found `shadow.Iterator`"
     return shadow.shadowed()
 ```
 

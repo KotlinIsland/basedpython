@@ -117,7 +117,7 @@ def f(v: Point | None):
 
 ```by
 def f(v: int | str):
-    if let int(n) := v.bad:  # error: [unresolved-attribute]
+    if let int(n) := v.bad:  # error: [missing-attribute]
         reveal_type(n)  # revealed: Unknown & int
 ```
 

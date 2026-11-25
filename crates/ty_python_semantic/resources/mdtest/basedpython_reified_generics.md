@@ -29,11 +29,11 @@ a type form isn't callable, so an unbounded `T` can't be called, in a function o
 
 ```by
 def f[T]() -> None:
-    T()  # error: [call-non-callable] "Object of type `TypeForm[T]` is not callable"
+    T()  # error: [not-callable] "Object of type `TypeForm[T]` is not callable"
 
 class A[T]:
     def m(self) -> None:
-        T()  # error: [call-non-callable] "Object of type `TypeForm[T]` is not callable"
+        T()  # error: [not-callable] "Object of type `TypeForm[T]` is not callable"
 ```
 
 a default only fills in a type argument that wasn't given, so `f[1]` is still a specialization of
@@ -42,11 +42,11 @@ this `f`, and `object` promises no more than leaving the bound off does
 ```by
 def defaulted[T = int]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def top[T: object]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 ```
 
 ## a type form reads as a class once it is known to be one
@@ -141,7 +141,7 @@ def otherwise[T]() -> None:
         T()  # no diagnostic
     else:
         reveal_type(T)  # revealed: TypeForm[T] & not type
-        T()  # error: [call-non-callable]
+        T()  # error: [not-callable]
 ```
 
 ## a bound doesn't make the value a class
@@ -158,7 +158,7 @@ class B(Base): ...
 
 def g[T: Base]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 ```
 
 so every bound leaves a type form, whatever it names
@@ -180,75 +180,75 @@ type Nothing = None
 
 def named[T: int]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def mapping[T in (int, str)]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def mapping_none[T in (int, None)]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def aliased[T: Alias]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def aliased_none[T: Nothing]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def chained[B: Base, T: B]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def chained_free[U, T: U]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def both[T: Intersection[Base, Other]]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def protocol[T: Proto]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def typed_dict[T: Fields]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def new_type[T: Id]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def dynamic[T: Any]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def pair[T: (int, str)]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def union[T: int | str]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def none[T: None]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def literal[T: Literal[1]]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def callable_bound[T: () -> int]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 
 def class_bound[T: type[int]]() -> None:
     reveal_type(T)  # revealed: TypeForm[T]
-    T()  # error: [call-non-callable]
+    T()  # error: [not-callable]
 ```
 
 a bound that was already reported as unresolved says nothing about the value, so a read of it isn't
@@ -267,12 +267,12 @@ what would otherwise hand the same object to something that calls it
 
 ```by
 def reads[T](x: object) -> None:
-    T.__name__  # error: [unresolved-attribute]
+    T.__name__  # error: [missing-attribute]
     isinstance(x, T)  # error: [invalid-argument-type]
     y: type[T] = T  # error: [invalid-assignment]
 
 def bounded[T: int](x: object) -> None:
-    T.__name__  # error: [unresolved-attribute]
+    T.__name__  # error: [missing-attribute]
     isinstance(x, T)  # error: [invalid-argument-type]
     y: type[T] = T  # error: [invalid-assignment]
 
@@ -290,7 +290,7 @@ def forwarded[T]() -> None:
 
 def stored[T]() -> None:
     held = T
-    held()  # error: [call-non-callable]
+    held()  # error: [not-callable]
 ```
 
 ## what a type form can be used for
@@ -349,30 +349,30 @@ each: `T.__repr__()` misses its instance when `T` is a class, and `None` has no 
 
 ```by
 def reads[T]() -> None:
-    T.__repr__()  # error: [unresolved-attribute]
-    T.__str__()  # error: [unresolved-attribute]
-    T.__hash__()  # error: [unresolved-attribute]
-    T.__eq__(1)  # error: [unresolved-attribute]
-    T.__ne__(1)  # error: [unresolved-attribute]
-    T.__sizeof__()  # error: [unresolved-attribute]
-    T.__module__  # error: [unresolved-attribute]
-    T.__dict__  # error: [unresolved-attribute]
-    # error: [unresolved-attribute] "Object of type `TypeForm[T]` has no attribute `__name__`"
+    T.__repr__()  # error: [missing-attribute]
+    T.__str__()  # error: [missing-attribute]
+    T.__hash__()  # error: [missing-attribute]
+    T.__eq__(1)  # error: [missing-attribute]
+    T.__ne__(1)  # error: [missing-attribute]
+    T.__sizeof__()  # error: [missing-attribute]
+    T.__module__  # error: [missing-attribute]
+    T.__dict__  # error: [missing-attribute]
+    # error: [missing-attribute] "Object of type `TypeForm[T]` has no attribute `__name__`"
     getattr(T, "__name__")
-    T.__doc__ = "x"  # error: [unresolved-attribute]
-    del T.__doc__  # error: [unresolved-attribute]
+    T.__doc__ = "x"  # error: [missing-attribute]
+    del T.__doc__  # error: [missing-attribute]
 
 def stored[T]() -> None:
     held = T
-    held.__repr__()  # error: [unresolved-attribute]
+    held.__repr__()  # error: [missing-attribute]
 
 def elements[*Ts]() -> None:
     for element in Ts:
-        element.__repr__()  # error: [unresolved-attribute]
+        element.__repr__()  # error: [missing-attribute]
 
 def optional[T](flag: bool) -> None:
     held = T if flag else None
-    held.__repr__()  # error: [unresolved-attribute]
+    held.__repr__()  # error: [missing-attribute]
 ```
 
 narrowing to a class gives the attributes of a class
@@ -722,7 +722,7 @@ class Base:
         return x is T
 
 class Sub(Base):
-    # error: [invalid-method-override]
+    # error: [incompatible-method-override]
     def shows[T](self, x: object) -> object:
         return x is T
 
@@ -983,15 +983,15 @@ any type expression too
 ```by
 def run[*Ts]() -> None:
     reveal_type(Ts)  # revealed: (*: TypeForm[object])
-    Ts[0]()  # error: [call-non-callable]
+    Ts[0]()  # error: [not-callable]
 
 def fields[**Kwargs]() -> None:
     reveal_type(Kwargs)  # revealed: dict[str, TypeForm[object]]
-    Kwargs["a"]()  # error: [call-non-callable]
+    Kwargs["a"]()  # error: [not-callable]
 
 def bounded[*Ts: int]() -> None:
     reveal_type(Ts)  # revealed: (*: TypeForm[object])
-    Ts[0]()  # error: [call-non-callable]
+    Ts[0]()  # error: [not-callable]
 ```
 
 ## an element of a variadic or a pack narrows like any type form
@@ -1736,7 +1736,7 @@ class A:
         print(T)
 
 class B(A):
-    # error: [invalid-method-override]
+    # error: [incompatible-method-override]
     def f[A2, B2](self) -> None:
         print(A2, B2)
 
@@ -1769,7 +1769,7 @@ class Base:
         print(T)
 
 class Narrower(Base):
-    # error: [invalid-method-override]
+    # error: [incompatible-method-override]
     def g[X: int](self) -> None:
         print(X)
 ```
@@ -1784,14 +1784,14 @@ class R:
         print(T)
 
 class Erases(R):
-    # error: [invalid-method-override]
+    # error: [incompatible-method-override]
     def f(self) -> None: ...
 
 class Plain:
     def g[T](self, t: T) -> None: ...
 
 class Reifies(Plain):
-    # error: [invalid-method-override]
+    # error: [incompatible-method-override]
     def g[T](self, t: T) -> None:
         print(T)
 
@@ -1888,7 +1888,7 @@ class H:
         return B
 
 class I(H):
-    # error: [invalid-method-override]
+    # error: [incompatible-method-override]
     def f[*, X](self) -> object:
         return X
 ```
@@ -2328,7 +2328,7 @@ class Base:
 
 class Requires(Base):
     @override
-    def method[T](self, t: T) -> object:  # error: [invalid-method-override]
+    def method[T](self, t: T) -> object:  # error: [incompatible-method-override]
         read(t)
         return t
 ```
@@ -2348,7 +2348,7 @@ class Pair:
 
 class Swapped(Pair):
     @override
-    def method[B, A](self, a: A, b: B) -> object:  # error: [invalid-method-override]
+    def method[B, A](self, a: A, b: B) -> object:  # error: [incompatible-method-override]
         return Box3(a)
 
 class Renamed(Pair):

@@ -1,12 +1,12 @@
-use crate::Session;
 use crate::document::DocumentVersion;
 use crate::project_server;
 use crate::server::schedule::{BackgroundSchedule, Scheduler, Task};
-use crate::server::{Server, api};
+use crate::server::{MAX_QUEUED_REQUESTS, Server, api};
 use crate::session::client::{Client, ClientResponseHandler};
-use crate::session::{ClientOptions, SuspendedWorkspaceDiagnosticRequest};
+use crate::session::{ClientOptions, Session, SuspendedWorkspaceDiagnosticRequest};
 use anyhow::anyhow;
-use lsp_server::Message;
+use crossbeam::channel::TrySendError;
+use lsp_server::{ErrorCode, Message, Request, ResponseError};
 use lsp_types::Notification;
 use lsp_types::Uri;
 use ruff_db::system::SystemPathBuf;
@@ -32,11 +32,12 @@ pub(crate) type MainLoopReceiver = crossbeam::channel::Receiver<Event>;
 /// them in: a worker answers a request by queueing the response here, a command-line request
 /// arrives here, and a task the main loop runs on its own thread queues from here too.
 ///
-/// A bounded queue turns that into a cycle. Workers fill it and block; the main loop is by
-/// then waiting to hand its next task to those same workers, whose own queue is full; and the
-/// one thread that would have drained the events is the thread that is waiting. Nothing after
-/// that makes progress — not the editor's requests, not a `by check` asking for the project's
-/// diagnostics, not the shutdown that would have ended it.
+/// A bounded queue turns that into a cycle. Workers fill it and block, each still holding the
+/// snapshot of the database its job was built with; the main loop is by then applying an edit,
+/// which waits for every snapshot to be let go; and the one thread that would have drained the
+/// events is the thread that is waiting. Nothing after that makes progress — not the editor's
+/// requests, not a `by check` asking for the project's diagnostics, not the shutdown that would
+/// have ended it.
 ///
 /// What a bound would have bought is backpressure on work that is already done: an event is a
 /// response to hand back or a note to act on, never a unit of work to schedule. Holding one
@@ -72,7 +73,7 @@ impl Server {
                         continue;
                     };
 
-                    let task = match msg {
+                    match msg {
                         Message::Request(req) => {
                             self.session
                                 .request_queue_mut()
@@ -86,8 +87,8 @@ impl Server {
                                 );
                                 client.respond_err(
                                     req.id,
-                                    lsp_server::ResponseError {
-                                        code: lsp_server::ErrorCode::InvalidRequest as i32,
+                                    ResponseError {
+                                        code: ErrorCode::InvalidRequest as i32,
                                         message: "Shutdown already requested".to_owned(),
                                         data: None,
                                     },
@@ -95,7 +96,13 @@ impl Server {
                                 continue;
                             }
 
-                            api::request(req)
+                            dispatch_request(
+                                &mut scheduler,
+                                req,
+                                &mut self.session,
+                                &client,
+                                RequestAttempt::Initial,
+                            )?;
                         }
                         Message::Notification(notification) => {
                             if notification.method == lsp_types::ExitNotification::METHOD.as_str() {
@@ -109,7 +116,11 @@ impl Server {
                                 return Ok(());
                             }
 
-                            api::notification(notification)
+                            scheduler.dispatch(
+                                api::notification(notification),
+                                &mut self.session,
+                                &client,
+                            )?;
                         }
 
                         // Handle the response from the client to a server request
@@ -129,9 +140,7 @@ impl Server {
                             }
                             continue;
                         }
-                    };
-
-                    scheduler.dispatch(task, &mut self.session, client);
+                    }
                 }
                 Event::Action(action) => match action {
                     Action::SendResponse(response) => {
@@ -162,8 +171,13 @@ impl Server {
                             .incoming()
                             .is_pending(&request.id)
                         {
-                            let task = api::request(request);
-                            scheduler.dispatch(task, &mut self.session, client);
+                            dispatch_request(
+                                &mut scheduler,
+                                request,
+                                &mut self.session,
+                                &client,
+                                RequestAttempt::Retry,
+                            )?;
                         } else {
                             tracing::debug!(
                                 "Request {}/{} was cancelled, not retrying",
@@ -177,7 +191,18 @@ impl Server {
 
                     Action::PublishAwaitingTranspile { uri, version } => {
                         let task = api::publish_awaiting_transpile(uri, version);
-                        scheduler.dispatch(task, &mut self.session, client);
+                        match scheduler.dispatch(task, &mut self.session, &client) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(())) => {
+                                tracing::warn!(
+                                    capacity = MAX_QUEUED_REQUESTS,
+                                    "Worker queue is full, not publishing the diagnostics of a document awaiting its transpile"
+                                );
+                            }
+                            Err(TrySendError::Disconnected(())) => {
+                                anyhow::bail!("Worker pool disconnected")
+                            }
+                        }
                     }
 
                     Action::RescanProjects => {
@@ -213,7 +238,7 @@ impl Server {
                     }
                 },
                 Event::ProjectServer(incoming) => {
-                    self.answer_project_server_request(incoming, &mut scheduler, client);
+                    self.answer_project_server_request(incoming, &mut scheduler, &client)?;
                 }
                 Event::PollUvEnvironments { project_root } => {
                     self.session.poll_uv_sync(&client, &project_root);
@@ -295,8 +320,8 @@ impl Server {
         &mut self,
         mut incoming: Box<project_server::Incoming>,
         scheduler: &mut Scheduler,
-        client: Client,
-    ) {
+        client: &Client,
+    ) -> crate::Result<()> {
         // said here, before the re-read and before the check, because what it tells the caller
         // is that this loop is running: a connection was accepted by a thread that would have
         // accepted it just the same had this loop been wedged, and the caller is sitting on a
@@ -310,53 +335,70 @@ impl Server {
                 &project_server::protocol::Response::Accepted,
             ) {
                 tracing::debug!("Failed to take a command-line request: {error}");
-                return;
+                return Ok(());
             }
         }
 
         if incoming.rescanned {
-            api::changes::apply(&mut self.session, &client, &[ChangeEvent::Rescan]);
+            api::changes::apply(&mut self.session, client, &[ChangeEvent::Rescan]);
         }
 
         let sender = self.main_loop_sender.clone();
-        let task = Task::background(BackgroundSchedule::Worker, move |session: &Session| {
-            // the snapshot is not read after an unwind: `project_server::run` catches the
-            // panic and builds its answer without it
-            let snapshot = AssertUnwindSafe(session.snapshot_session());
+        let task = Task::background(
+            BackgroundSchedule::Worker,
+            None,
+            move |session: &Session| {
+                // the snapshot is not read after an unwind: `project_server::run` catches the
+                // panic and builds its answer without it
+                let snapshot = AssertUnwindSafe(session.snapshot_session());
 
-            Box::new(move |_client: &Client| {
-                let _span = tracing::debug_span!("project server request").entered();
-                let snapshot = snapshot.0;
-                let outcome = project_server::run(&snapshot, &incoming.payload, incoming.rescanned);
+                Box::new(move |_client: &Client| {
+                    let _span = tracing::debug_span!("project server request").entered();
+                    let snapshot = snapshot.0;
+                    let outcome =
+                        project_server::run(&snapshot, &incoming.payload, incoming.rescanned);
 
-                let response = match outcome {
-                    // back to the main loop to be re-read and then answered. the flag is set
-                    // here rather than there so that the pass which set it is the pass that
-                    // agreed the request was worth it
-                    project_server::Outcome::NeedsRescan => {
-                        incoming.rescanned = true;
+                    let response = match outcome {
+                        // back to the main loop to be re-read and then answered. the flag is set
+                        // here rather than there so that the pass which set it is the pass that
+                        // agreed the request was worth it
+                        project_server::Outcome::NeedsRescan => {
+                            incoming.rescanned = true;
+                            requeue(&sender, incoming);
+                            return;
+                        }
+                        project_server::Outcome::Answered(response) => response,
+                    };
+
+                    if project_server::is_retryable(&response) && incoming.attempts < RETRY_LIMIT {
+                        incoming.attempts += 1;
                         requeue(&sender, incoming);
                         return;
                     }
-                    project_server::Outcome::Answered(response) => response,
-                };
 
-                if project_server::is_retryable(&response) && incoming.attempts < RETRY_LIMIT {
-                    incoming.attempts += 1;
-                    requeue(&sender, incoming);
-                    return;
-                }
+                    let token = incoming.token.clone();
+                    if let Err(error) =
+                        project_server::respond(&mut incoming.connection, &token, &response)
+                    {
+                        tracing::debug!("Failed to answer a command-line request: {error}");
+                    }
+                })
+            },
+        );
 
-                let token = incoming.token.clone();
-                if let Err(error) =
-                    project_server::respond(&mut incoming.connection, &token, &response)
-                {
-                    tracing::debug!("Failed to answer a command-line request: {error}");
-                }
-            })
-        });
-
-        scheduler.dispatch(task, &mut self.session, client);
+        match scheduler.dispatch(task, &mut self.session, client) {
+            Ok(()) => Ok(()),
+            // the task owned the request's connection, and dropping it closes the connection,
+            // which the caller takes as its cue to check for itself
+            Err(TrySendError::Full(())) => {
+                tracing::warn!(
+                    capacity = MAX_QUEUED_REQUESTS,
+                    "Worker queue is full, dropping a command-line request"
+                );
+                Ok(())
+            }
+            Err(TrySendError::Disconnected(())) => anyhow::bail!("Worker pool disconnected"),
+        }
     }
 
     fn initialize(&mut self, client: &Client) {
@@ -374,6 +416,69 @@ fn requeue(sender: &MainLoopSender, incoming: Box<project_server::Incoming>) {
     if sender.send(Event::ProjectServer(incoming)).is_err() {
         tracing::debug!("Dropping a command-line request: the main loop is gone");
     }
+}
+
+/// Dispatches a new request or retries one interrupted by Salsa.
+///
+/// Synchronous requests such as `shutdown` run directly on the main loop. Background
+/// requests such as hover need a slot in the worker queue. If the queue is full, the
+/// main loop replies to a new background request with `RequestFailed`. Waiting for a
+/// slot would prevent the main loop from forwarding completed responses and could
+/// cause the editor to time out waiting for `shutdown` during a restart.
+///
+/// An edit can also interrupt a completion that's already running. Normally we retry it.
+/// If shutdown has started, we return `ContentModified` so we don't restart work that
+/// shutdown just cancelled. We also return `ContentModified` if the queue is full.
+/// Posting another retry could keep the main loop busy until a worker frees a slot.
+fn dispatch_request(
+    scheduler: &mut Scheduler,
+    request: Request,
+    session: &mut Session,
+    client: &Client,
+    attempt: RequestAttempt,
+) -> crate::Result<()> {
+    let id = request.id.clone();
+    let task = api::request(request);
+    let retry_error = match (&task, attempt) {
+        (Task::Background(background), RequestAttempt::Retry) => background.cancellation_error,
+        _ => None,
+    };
+    if session.is_shutdown_requested()
+        && let Some(cancelled) = retry_error
+    {
+        client.respond_err(id, cancelled());
+        return Ok(());
+    }
+
+    match scheduler.dispatch(task, session, client) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(())) => {
+            tracing::warn!(
+                %id,
+                method = session.request_queue().incoming().method(&id),
+                ?attempt,
+                capacity = MAX_QUEUED_REQUESTS,
+                "Worker queue is full, cannot schedule request"
+            );
+            let error = match retry_error {
+                Some(cancelled) => cancelled(),
+                None => ResponseError {
+                    code: ErrorCode::RequestFailed as i32,
+                    message: "ty is busy: too many queued requests".to_owned(),
+                    data: None,
+                },
+            };
+            client.respond_err(id, error);
+            Ok(())
+        }
+        Err(TrySendError::Disconnected(())) => anyhow::bail!("Worker pool disconnected"),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RequestAttempt {
+    Initial,
+    Retry,
 }
 
 /// An action that should be performed on the main loop.
@@ -495,5 +600,75 @@ impl UvSyncWakeups {
         debug_assert_eq!(index, connection_index);
         // Ignore disconnect errors, they're handled by the main loop (it will exit).
         Ok(operation.recv(connection).ok().map(Event::Message))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+
+    use crossbeam::channel::unbounded;
+    use lsp_server::{ErrorCode, Request};
+    use lsp_types::{CompletionRequest, Request as _};
+    use ruff_db::system::TestSystem;
+    use serde_json::json;
+
+    use super::{Action, Event, RequestAttempt, dispatch_request};
+    use crate::capabilities::ResolvedClientCapabilities;
+    use crate::server::schedule::Scheduler;
+    use crate::session::client::Client;
+    use crate::session::{ClientName, InitializationOptions, Session};
+    use crate::{ByProgram, PositionEncoding};
+
+    #[test]
+    fn shutdown_finishes_pending_completion_retry() -> anyhow::Result<()> {
+        let mut session = Session::new(
+            ResolvedClientCapabilities::empty(),
+            PositionEncoding::default(),
+            vec![],
+            InitializationOptions::default(),
+            Arc::new(TestSystem::default()),
+            ClientName::Other,
+            true,
+            false,
+            Arc::new(ByProgram::default()),
+        )?;
+        // A retry that reaches the worker would return InvalidParams for this unopened file.
+        let request = Request::new(
+            42.into(),
+            CompletionRequest::METHOD.to_string(),
+            json!({"textDocument": {"uri": "file:///example.py"}, "position": {"line": 0, "character": 0}}),
+        );
+        let id = request.id.clone();
+        session
+            .request_queue_mut()
+            .incoming_mut()
+            .register(id.clone(), request.method.clone());
+        session.set_shutdown_requested(true);
+
+        let (sender, actions) = unbounded();
+        let (writer, _messages) = unbounded();
+        let client = Client::new(sender, writer);
+        let mut scheduler = Scheduler::new(NonZeroUsize::MIN);
+        dispatch_request(
+            &mut scheduler,
+            request,
+            &mut session,
+            &client,
+            RequestAttempt::Retry,
+        )?;
+        drop(scheduler);
+
+        let Event::Action(Action::SendResponse(response)) = actions.try_recv()? else {
+            anyhow::bail!("expected a response to the pending completion request");
+        };
+        assert_eq!(response.id, id);
+        assert_eq!(
+            response.response_result.unwrap_err().code,
+            ErrorCode::ContentModified as i32
+        );
+        assert!(actions.is_empty());
+        Ok(())
     }
 }

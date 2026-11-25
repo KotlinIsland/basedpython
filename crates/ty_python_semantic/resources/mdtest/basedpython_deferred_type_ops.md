@@ -160,15 +160,15 @@ the reduced form would ask only for an `int`, which `i` already is.
 
 ```by
 def wrong[I: int](i: I) -> I + 1:
-    # error: [invalid-return-type] "Return type does not match returned value: expected `I + 1`, found `I`"
+    # error: [invalid-explicit-return] "Return type does not match returned value: expected `I + 1`, found `I`"
     return i
 
 def off_by_one[I: int](i: I) -> I + 1:
-    # error: [invalid-return-type] "Return type does not match returned value: expected `I + 1`, found `I + 2`"
+    # error: [invalid-explicit-return] "Return type does not match returned value: expected `I + 1`, found `I + 2`"
     return i + 2
 
 def unrelated[I: int](i: I, n: int) -> I + 1:
-    # error: [invalid-return-type] "Return type does not match returned value: expected `I + 1`, found `int`"
+    # error: [invalid-explicit-return] "Return type does not match returned value: expected `I + 1`, found `int`"
     return n
 ```
 
@@ -217,7 +217,7 @@ def twice_negated[I: int](i: I) -> I:
     return -(-i)
 
 def off_by_one[I: int](i: I) -> I:
-    # error: [invalid-return-type] "Return type does not match returned value: expected `I`, found `I + 1`"
+    # error: [invalid-explicit-return] "Return type does not match returned value: expected `I`, found `I + 1`"
     return i + 1
 ```
 
@@ -236,7 +236,7 @@ def sum_of[A: int, B: int](a: A, b: B) -> A + B:
     return b + a
 
 def difference[A: int, B: int](a: A, b: B) -> A - B:
-    # error: [invalid-return-type] "Return type does not match returned value: expected `A - B`, found `B - A`"
+    # error: [invalid-explicit-return] "Return type does not match returned value: expected `A - B`, found `B - A`"
     return b - a
 ```
 
@@ -250,7 +250,7 @@ def twice[I: int](i: I) -> I + 2:
     return succ(succ(i))
 
 def thrice[I: int](i: I) -> I + 3:
-    # error: [invalid-return-type] "Return type does not match returned value: expected `I + 3`, found `I + 1 + 1`"
+    # error: [invalid-explicit-return] "Return type does not match returned value: expected `I + 3`, found `I + 1 + 1`"
     return succ(succ(i))
 ```
 
@@ -264,7 +264,7 @@ def negate[I: int](i: I) -> -I:
     return -i
 
 def wrong_sign[I: int](i: I) -> -I:
-    # error: [invalid-return-type] "Return type does not match returned value: expected `-I`, found `I`"
+    # error: [invalid-explicit-return] "Return type does not match returned value: expected `-I`, found `I`"
     return i
 
 def invert[I: int](i: I) -> ~I:
@@ -275,7 +275,7 @@ def invert[I: int](i: I) -> ~I:
 
 ```by
 def spelled_out[I: int](i: I) -> ~I:
-    # error: [invalid-return-type] "Return type does not match returned value: expected `~I`, found `-I - 1`"
+    # error: [invalid-explicit-return] "Return type does not match returned value: expected `~I`, found `-I - 1`"
     return -i - 1
 ```
 
@@ -298,7 +298,7 @@ def annotated_arm[I: int](i: I) -> (I + 0) | None:
     return i
 
 def not_that_value[I: int](i: I) -> (I + 1) | None:
-    # error: [invalid-return-type] "Return type does not match returned value: expected `I + 1 | None`, found `I`"
+    # error: [invalid-explicit-return] "Return type does not match returned value: expected `I + 1 | None`, found `I`"
     return i
 ```
 
@@ -321,7 +321,7 @@ def some_parameter(a: some int) -> a + 1 | a + 2:
     return a + 1 or a + 2
 
 def still_not_that_value[I: int](i: I) -> I + 1:
-    # error: [invalid-return-type]
+    # error: [invalid-explicit-return]
     return i or i + 1
 ```
 
@@ -354,11 +354,11 @@ reveal_type(starts("foobar"))  # revealed: True
 reveal_type(starts("bar"))  # revealed: False
 
 def wrong[S: str](s: S) -> S.startswith("foo"):
-    # error: [invalid-return-type]
+    # error: [invalid-explicit-return]
     return False
 
 def other_prefix[S: str](s: S) -> S.startswith("foo"):
-    # error: [invalid-return-type]
+    # error: [invalid-explicit-return]
     return s.startswith("bar")
 ```
 
@@ -373,7 +373,7 @@ def starts(s: some str) -> s.startswith("foo"):
 reveal_type(starts("foobar"))  # revealed: True
 
 def wrong(s: some str) -> s.startswith("foo"):
-    # error: [invalid-return-type]
+    # error: [invalid-explicit-return]
     return True
 ```
 
@@ -404,7 +404,7 @@ def area[W: int, H: int](w: W, h: H) -> W * H:
     return w * h
 
 def transposed[W: int, H: int](w: W, h: H) -> W * H:
-    # error: [invalid-return-type] "Return type does not match returned value: expected `W * H`, found `H * W`"
+    # error: [invalid-explicit-return] "Return type does not match returned value: expected `W * H`, found `H * W`"
     return h * w
 ```
 

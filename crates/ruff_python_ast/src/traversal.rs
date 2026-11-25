@@ -59,6 +59,9 @@ pub struct EnclosingSuite<'a> {
 
 impl<'a> EnclosingSuite<'a> {
     pub fn new(suite: &'a [Stmt], stmt: AnyNodeRef<'a>) -> Option<Self> {
+        // not a binary search: basedpython synthesises statements out of source order, so
+        // siblings aren't sorted by offset. a property accessor block puts its backing
+        // field, ranged at the declaration, after the getter, ranged at the accessor
         let position = suite
             .iter()
             .position(|sibling| AnyNodeRef::ptr_eq(sibling.into(), stmt))?;
@@ -84,5 +87,46 @@ impl std::ops::Deref for EnclosingSuite<'_> {
 
     fn deref(&self) -> &Self::Target {
         self.suite
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_text_size::TextRange;
+
+    use super::EnclosingSuite;
+    use crate::{AtomicNodeIndex, Stmt, StmtPass};
+
+    #[test]
+    fn statements_with_identical_ranges_are_matched_by_identity() {
+        let stmt = Stmt::Pass(StmtPass {
+            node_index: AtomicNodeIndex::NONE,
+            range: TextRange::empty(4.into()),
+        });
+        let body = [stmt.clone(), stmt];
+
+        for (position, stmt) in body.iter().enumerate() {
+            let suite = EnclosingSuite::new(&body, stmt.into()).unwrap();
+            assert_eq!(suite.position, position);
+        }
+    }
+
+    /// the shape of `var age: int = 0` followed by a `get()` and a `set(value)` accessor:
+    /// the backing field sits between the two accessors in the class body, but is ranged at
+    /// the declaration above them
+    #[test]
+    fn statements_out_of_source_order_are_found() {
+        let pass = |start: u32, end: u32| {
+            Stmt::Pass(StmtPass {
+                node_index: AtomicNodeIndex::NONE,
+                range: TextRange::new(start.into(), end.into()),
+            })
+        };
+        let body = [pass(43, 56), pass(18, 18), pass(65, 102)];
+
+        for (position, stmt) in body.iter().enumerate() {
+            let suite = EnclosingSuite::new(&body, stmt.into()).unwrap();
+            assert_eq!(suite.position, position);
+        }
     }
 }

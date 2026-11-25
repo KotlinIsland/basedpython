@@ -184,7 +184,7 @@ def f(box: Box[int]) -> int:
 A subclass that can be one still does.
 
 ```by
-def g(box: Box[str]) -> int:  # error: [invalid-return-type]
+def g(box: Box[str]) -> int:  # error: [invalid-implicit-return]
     match box:
         case Wrap():
             return 1
@@ -199,7 +199,7 @@ class itself.
 sealed class A
 class B(A)
 
-A()  # error: [call-non-callable]
+A()  # error: [not-callable]
 B()  # no diagnostic
 ```
 
@@ -301,7 +301,7 @@ assert A.__sealed_members__ == (B, Holder.D)
 make()
 assert len(A.__sealed_members__) == 3
 
-def f(a: A) -> int:  # error: [invalid-return-type]
+def f(a: A) -> int:  # error: [invalid-implicit-return]
     match a:
         case B():
             return 1
@@ -400,7 +400,7 @@ class Square(Shape)
 
 reveal_type(Shape.__sealed_members__)  # revealed: (*: type[Circle | Square])
 
-def not_covered(shape: Shape) -> int:  # error: [invalid-return-type]
+def not_covered(shape: Shape) -> int:  # error: [invalid-implicit-return]
     match shape:
         case Square():
             return 1

@@ -490,7 +490,7 @@ reveal_type(plugins.y)  # revealed: Literal[1]
 `extra.py`:
 
 ```py
-import plugins.extra  # error: [unresolved-import]
+import plugins.extra  # error: [import-not-found]
 ```
 
 ## A package and a portion of a namespace package
@@ -517,7 +517,7 @@ x = 1  # no diagnostic
 `lib/main.py`:
 
 ```py
-import plugins.extra  # error: [unresolved-import]
+import plugins.extra  # error: [import-not-found]
 ```
 
 ## A stub and its implementation
@@ -1049,7 +1049,7 @@ y = 1  # no diagnostic
 `main.py`:
 
 ```py
-import tools.extra  # error: [unresolved-import]
+import tools.extra  # error: [import-not-found]
 ```
 
 ## A stub package holding a source module, searched first

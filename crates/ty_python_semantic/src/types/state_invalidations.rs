@@ -595,7 +595,7 @@ fn local_binding<'db>(
 /// block is left out: it reads for a scope of its own.
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _| StateReads::default(),
+    cycle_initial = |_, _, _, _| StateReads::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(crate) fn scope_state_reads<'db>(

@@ -41,7 +41,7 @@ def f[T: TypedDict](x: T) -> T:
 f(1)
 
 # error: [invalid-argument-type] "Argument type `dict[str, str]` does not satisfy upper bound `TypedDict` of type variable `T`"
-# error: [invalid-key]
+# error: [unknown-typed-dict-constructor-key]
 f({"name": "a"})
 ```
 

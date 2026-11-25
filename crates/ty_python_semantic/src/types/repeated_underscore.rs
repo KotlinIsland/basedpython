@@ -33,7 +33,7 @@ use crate::place::{
     ConsideredDefinitions, RequiresExplicitReExport, place_by_id, place_from_bindings,
 };
 use crate::place_load::{
-    PlaceLoadMode, PlaceLoadResolutionStep, PlaceLoadSourceKind, resolve_place_load,
+    PlaceLoadMode, PlaceLoadResolutionProcedure, PlaceLoadResolutionStep, PlaceLoadSourceKind,
 };
 use crate::reachability::ReachabilityConstraintsExtension;
 use crate::types::signatures::Parameter;
@@ -720,11 +720,12 @@ pub(crate) fn repeated_underscore_read<'db>(
         return None;
     }
 
-    let resolution = resolve_place_load(
+    let place_expr = PlaceExpr::from_expr_name(name);
+    let resolution = PlaceLoadResolutionProcedure::new(
         db,
         index,
         scope,
-        PlaceExpr::from_expr_name(name),
+        &place_expr,
         PlaceLoadMode::AtExpression(expr),
     );
     for step in resolution {
