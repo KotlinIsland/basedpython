@@ -234,9 +234,11 @@ pub(in crate::types) fn resolve_fixture<'db>(
     }
 
     if may_be_bound_otherwise
-        || modules
-            .iter()
-            .any(|module| plugins::binds_symbol(db, *module, "pytest_generate_tests"))
+        || modules.iter().any(|module| {
+            generated::module_generated_arguments(db, *module)
+                .as_ref()
+                .is_some_and(|arguments| arguments.may_supply(name))
+        })
         || arguments_may_be_supplied_otherwise(db, env, function)
         // which session a module of fixtures that is neither a test module nor a `conftest.py` is
         // part of depends on what names it as a plugin
@@ -603,6 +605,7 @@ use crate::types::may_exist_at_runtime;
 mod collection;
 mod config;
 mod fixtures;
+mod generated;
 mod plugins;
 
 pub use collection::{

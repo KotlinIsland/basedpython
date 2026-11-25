@@ -262,6 +262,7 @@ pub(super) fn plugin_fixtures<'db>(
             }
         }
         if session.unreadable().is_some()
+            || session.generates(name)
             || session
                 .groups()
                 .flatten()
@@ -2095,6 +2096,7 @@ mod tests {
     use ty_python_core::semantic_index;
 
     use super::super::plugins::{UnreadablePlugin, session_plugins};
+    use super::Name;
     use super::{
         FixtureBinding, FixtureExposure, FixtureNameSource, end_of_scope_definition,
         fixture_bindings_for_parameter, fixture_exposures_for_definition,
@@ -3828,6 +3830,105 @@ def resource(): ...
         );
     }
 
+    /// the session of `/src/test_example.py` in a project whose conftest is `conftest`
+    fn conftest_session(conftest: &'static str) -> PytestTestCase {
+        PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                ("/src/conftest.py", conftest),
+                ("/src/test_example.py", "def test_use(widget, gadget): ..."),
+            ],
+        )
+    }
+
+    /// basedpython: a `pytest_generate_tests` hook supplies the names it parametrizes directly,
+    /// and leaves every other fixture of the session determined
+    #[test]
+    fn generate_tests_hook_supplies_the_names_it_parametrizes() {
+        let test = conftest_session(
+            r#"
+            def pytest_generate_tests(metafunc):
+                if "widget" in metafunc.fixturenames:
+                    metafunc.parametrize("widget, other", [(1, 2)])
+            "#,
+        );
+        assert_eq!(test.session_reads(), (None, vec!["widget"]));
+    }
+
+    /// basedpython: a name parametrized indirectly is still a fixture request
+    #[test]
+    fn generate_tests_hook_parametrizing_indirectly_supplies_nothing() {
+        let test = conftest_session(
+            r#"
+            def pytest_generate_tests(metafunc):
+                metafunc.parametrize(["widget"], [1], indirect=True)
+                metafunc.parametrize(argnames=("gadget",), argvalues=[1])
+            "#,
+        );
+        assert_eq!(test.session_reads(), (None, vec!["gadget"]));
+    }
+
+    /// basedpython: anything that reaches `metafunc` other than its `parametrize` and its
+    /// `fixturenames` may parametrize any name
+    #[test]
+    fn generate_tests_hook_passing_metafunc_on_supplies_any_name() {
+        for conftest in [
+            r#"
+            def helper(metafunc): ...
+
+            def pytest_generate_tests(metafunc):
+                helper(metafunc)
+            "#,
+            r#"
+            def pytest_generate_tests(metafunc):
+                parametrize = metafunc.parametrize
+                parametrize("widget", [1])
+            "#,
+            r#"
+            def pytest_generate_tests(metafunc):
+                metafunc.definition.keywords
+            "#,
+            r#"
+            def pytest_generate_tests(metafunc):
+                locals()["metafunc"].parametrize("gadget", [1])
+            "#,
+            r#"
+            NAMES = "widget"
+
+            def pytest_generate_tests(metafunc):
+                metafunc.parametrize(NAMES, [1])
+            "#,
+            r#"
+            def pytest_generate_tests(metafunc):
+                metafunc.parametrize(*("gadget", [1]))
+            "#,
+            r#"
+            def pytest_generate_tests(*args):
+                args[0].parametrize("gadget", [1])
+            "#,
+            r#"
+            def mark(function):
+                return function
+
+            @mark
+            def pytest_generate_tests(metafunc): ...
+            "#,
+            r#"
+            from elsewhere import pytest_generate_tests
+            "#,
+        ] {
+            let test = conftest_session(conftest);
+            assert_eq!(
+                test.session_reads(),
+                (
+                    Some(UnreadablePlugin::GeneratesArguments("conftest".into())),
+                    Vec::new()
+                ),
+                "{conftest}"
+            );
+        }
+    }
+
     #[test]
     fn pytest_plugins_register_depth_first() {
         let test = PytestTestCase::with_files(
@@ -4659,6 +4760,18 @@ resource = None
                 test: self,
                 name: name.to_owned(),
             }
+        }
+
+        /// why the session of the main file cannot know every fixture, and which of `widget` and
+        /// `gadget` its `pytest_generate_tests` hooks may supply
+        fn session_reads(&self) -> (Option<UnreadablePlugin>, Vec<&'static str>) {
+            let file = system_path_to_file(&self.db, self.path).expect("test file exists");
+            let session = &session_plugins(&self.db, self.db.program_file(file))[0];
+            let generated = ["widget", "gadget"]
+                .into_iter()
+                .filter(|name| session.generates(&Name::new(name)))
+                .collect();
+            (session.unreadable().cloned(), generated)
         }
 
         fn global_plugin_files(&self) -> Vec<String> {

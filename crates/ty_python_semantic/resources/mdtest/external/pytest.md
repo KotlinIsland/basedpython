@@ -145,3 +145,29 @@ def test_it(value) -> None:
     # parameter and opens its own hole rather than taking the fixture's type
     reveal_type(value)  # revealed: value@test_it
 ```
+
+## A `pytest_generate_tests` hook supplies the names it parametrizes
+
+A name a hook parametrizes directly needs no fixture, and every other name still does.
+`pytest.hookimpl` returns the hook itself.
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    if "widget" in metafunc.fixturenames:
+        metafunc.parametrize("widget", ["a"])
+```
+
+`test_generated.py`:
+
+```py
+def test_widget(widget) -> None:  # no diagnostic
+    ...
+
+# error: [unknown-fixture] "No fixture named `gadget` is defined"
+def test_gadget(gadget) -> None: ...
+```

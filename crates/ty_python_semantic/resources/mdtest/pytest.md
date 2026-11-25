@@ -1439,9 +1439,10 @@ def test_it(anything) -> None:  # no diagnostic
     ...
 ```
 
-### `pytest_generate_tests` can supply any argument
+### A `pytest_generate_tests` hook supplies the names it parametrizes
 
-The hook parametrizes a test with names it computes, which need no fixture.
+`metafunc.parametrize` gives a test an argument without a fixture for each name it parametrizes
+directly, so a plugin's hook leaves those names unreported, and only those.
 
 ```toml
 [environment]
@@ -1451,7 +1452,18 @@ python = "/.venv"
 `/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
 
 ```pyi
+from _pytest.config import hookimpl as hookimpl
 from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+class HookimplMarker:
+    def __init__(self, project_name: str) -> None: ...
+    def __call__(self, function: Any = None, *, tryfirst: bool = False) -> Any: ...
 ```
 
 `/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
@@ -1478,6 +1490,10 @@ def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) 
 `/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
 
 ```py
+from pluggy import HookimplMarker
+
+hookimpl = HookimplMarker("pytest")
+
 default_plugins = ()
 builtin_plugins = {*default_plugins, "pytester"}
 ```
@@ -1485,7 +1501,12 @@ builtin_plugins = {*default_plugins, "pytester"}
 `/.venv/<path-to-site-packages>/pytest_generating.py`:
 
 ```py
-def pytest_generate_tests(metafunc): ...
+import pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_generate_tests(metafunc):
+    if "widget" in metafunc.fixturenames:
+        metafunc.parametrize("widget", ["a"])
 ```
 
 `/.venv/<path-to-site-packages>/pytest_generating-1.0.dist-info/entry_points.txt`:
@@ -1498,7 +1519,51 @@ generating = pytest_generating
 `test_it.py`:
 
 ```py
-def test_it(anything) -> None:  # no diagnostic
+def test_widget(widget) -> None:  # no diagnostic
+    ...
+
+# error: [unknown-fixture] "No fixture named `gadget` is defined"
+def test_gadget(gadget) -> None: ...
+```
+
+A name it parametrizes indirectly is still looked up among the fixtures:
+
+`indirect/conftest.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    metafunc.parametrize("gadget", ["a"], indirect=True)
+```
+
+`indirect/test_indirect.py`:
+
+```py
+# error: [unknown-fixture] "No fixture named `gadget` is defined"
+def test_it(gadget) -> None: ...
+```
+
+A hook that passes `metafunc` on may parametrize any name:
+
+`opaque/conftest.py`:
+
+```py
+pytest_plugins = ["pytest_opaque"]
+```
+
+`/.venv/<path-to-site-packages>/pytest_opaque.py`:
+
+```py
+def parametrize(metafunc) -> None:
+    metafunc.parametrize("gadget", ["a"])
+
+def pytest_generate_tests(metafunc):
+    parametrize(metafunc)
+```
+
+`opaque/test_opaque.py`:
+
+```py
+def test_it(gadget) -> None:  # no diagnostic
     ...
 ```
 

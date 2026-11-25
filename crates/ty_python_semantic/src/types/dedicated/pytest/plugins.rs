@@ -35,13 +35,15 @@
 //!
 //! a plugin the checker cannot read — an entry point or plugin name it cannot resolve to a module
 //! or class, a `pytest_plugins` that is not a static list of names, or a `pytest_generate_tests`
-//! hook, which supplies arguments that are no fixture — leaves the session's fixtures
-//! undetermined, and [`SessionPlugins::unreadable`] says which
+//! hook that may parametrize any name (see [`super::generated`]) — leaves the session's fixtures
+//! undetermined, and [`SessionPlugins::unreadable`] says which. a hook that parametrizes only
+//! names it spells leaves only those undetermined
 
 use ruff_db::files::{directory_listing, system_path_to_file};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast as ast;
+use ruff_python_ast::name::Name;
 use ruff_python_stdlib::identifiers::{is_identifier_continuation, is_identifier_start};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{
@@ -56,6 +58,7 @@ use ty_python_core::{Program, ProgramFile, global_scope, place_table};
 use super::COLLECTED_EXTENSIONS;
 use super::config::{ConfiguredControls, ImportMode, PluginArgument, pytest_configurations};
 use super::fixtures::end_of_scope_definition;
+use super::generated::{GeneratedArguments, module_generated_arguments};
 use crate::Db;
 use crate::place::definitions::definitions_for_module_global;
 use crate::types::infer::original_class_type;
@@ -83,9 +86,17 @@ pub(super) struct SessionPlugins<'db> {
     groups: Box<[Box<[PluginScope<'db>]>]>,
     /// the first plugin the session may register that the checker cannot read
     unreadable: Option<UnreadablePlugin>,
+    /// the names the `pytest_generate_tests` hooks of the session's modules may parametrize
+    /// directly, which need no fixture
+    generated: Box<[Name]>,
 }
 
 impl<'db> SessionPlugins<'db> {
+    /// whether a `pytest_generate_tests` hook of the session may supply `name` without a fixture
+    pub(super) fn generates(&self, name: &Name) -> bool {
+        self.generated.contains(name)
+    }
+
     /// the plugins in groups, latest registration first
     pub(super) fn groups(&self) -> impl Iterator<Item = &[PluginScope<'db>]> {
         self.groups.iter().map(AsRef::as_ref)
@@ -121,7 +132,7 @@ pub(super) enum UnreadablePlugin {
     EntryPoint(Box<str>),
     /// a module whose `pytest_plugins` is not a static list of names
     PluginsAttribute(Box<str>),
-    /// a module with a `pytest_generate_tests` hook, which can supply any argument of a test
+    /// a module with a `pytest_generate_tests` hook that may parametrize any name
     GeneratesArguments(Box<str>),
     /// a `conftest.py` that some runs load, and that names plugins
     ConftestElsewhere(Box<str>),
@@ -153,7 +164,7 @@ impl std::fmt::Display for UnreadablePlugin {
             Self::GeneratesArguments(module) => {
                 write!(
                     f,
-                    "`{module}.pytest_generate_tests` can supply any argument"
+                    "`{module}.pytest_generate_tests` may parametrize any name"
                 )
             }
         }
@@ -355,6 +366,7 @@ struct Session<'db> {
     conditional: bool,
     next_group: usize,
     unreadable: Option<UnreadablePlugin>,
+    generated: Vec<Name>,
     import_mode: ImportMode,
     /// the directories importing a `conftest.py` or the test module has put on `sys.path` ahead
     /// of the environment's own, the first searched first
@@ -374,6 +386,7 @@ impl<'db> Session<'db> {
             conditional: false,
             next_group: 0,
             unreadable: None,
+            generated: Vec::new(),
             import_mode: ImportMode::Prepend,
             sys_path_front: Vec::new(),
             sys_path_back: Vec::new(),
@@ -492,8 +505,18 @@ impl<'db> Session<'db> {
 
     /// `PytestPluginManager.consider_module`: imports the plugins `file`'s `pytest_plugins` names
     fn consider_module(&mut self, file: ProgramFile<'db>) {
-        if binds_symbol(self.db, file, "pytest_generate_tests") {
-            self.mark_unreadable(UnreadablePlugin::GeneratesArguments(self.describe(file)));
+        match module_generated_arguments(self.db, file) {
+            None => {}
+            Some(GeneratedArguments::Names(names)) => {
+                for name in names {
+                    if !self.generated.contains(name) {
+                        self.generated.push(name.clone());
+                    }
+                }
+            }
+            Some(GeneratedArguments::Any) => {
+                self.mark_unreadable(UnreadablePlugin::GeneratesArguments(self.describe(file)));
+            }
         }
         match module_plugin_names(self.db, file) {
             Some([]) => {}
@@ -767,6 +790,7 @@ impl<'db> Session<'db> {
         SessionPlugins {
             groups: groups.into_boxed_slice(),
             unreadable: self.unreadable,
+            generated: self.generated.into_boxed_slice(),
         }
     }
 }

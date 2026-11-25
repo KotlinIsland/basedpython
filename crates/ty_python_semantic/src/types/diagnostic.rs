@@ -2265,9 +2265,14 @@ declare_lint! {
     ///
     /// Nothing is reported for an argument that something this check cannot
     /// read may supply: a plugin that does not resolve or computes its
-    /// `pytest_plugins` or its fixtures, a `pytest_generate_tests` hook, an
-    /// import or assignment of that name in the module or a `conftest.py`, or
-    /// a decorator that is not a pytest mark.
+    /// `pytest_plugins` or its fixtures, a `pytest_generate_tests` hook that
+    /// may parametrize that name, an import or assignment of that name in the
+    /// module or a `conftest.py`, or a decorator that is not a pytest mark.
+    ///
+    /// A hook parametrizes only the names its `metafunc.parametrize(...)`
+    /// calls spell, unless it passes `metafunc` on or reads more of it than
+    /// `metafunc.fixturenames`. A name parametrized with `indirect=True` still
+    /// needs a fixture.
     ///
     /// Fixtures a plugin registers while it runs cannot be seen, and neither
     /// can the environment or command line pytest is run with.
