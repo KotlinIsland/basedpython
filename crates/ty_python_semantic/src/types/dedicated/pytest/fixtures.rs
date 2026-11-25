@@ -54,7 +54,7 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use ty_module_resolver::{
     ImportingFile, KnownModule, ModuleName, SearchPath, file_to_module, resolve_module,
-    resolve_module_for_import_from, stub_file_to_real_module,
+    resolve_module_for_import_from, resolve_real_module, stub_file_to_real_module,
 };
 use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
 use ty_python_core::scope::{FileScopeId, ScopeId, ScopeKind};
@@ -411,8 +411,112 @@ fn unread_binding<'db>(db: &'db dyn Db, definition: Definition<'db>) -> UnreadBi
             .map_or(UnreadBinding::NotAFixture, |value| {
                 unread_value(db, definition, value)
             }),
+        DefinitionKind::ImportFrom(_) | DefinitionKind::StarImport(_) => {
+            imported_binding(db, definition, &mut FxHashSet::default())
+        }
         _ => UnreadBinding::OwnName,
     }
+}
+
+/// What a name a `from ... import` binds may expose, read off the module it imports from:
+///
+/// ```py
+/// from helpers import make_value  # a function `helpers` defines: not a fixture
+/// from helpers import submodule  # a module: not a fixture
+/// from helpers import computed  # bound to what a call returns: may be a fixture
+/// ```
+///
+/// A name that may hold a fixture is taken to hold one under that name, as any import's name was
+/// before what it imports was read. `visited` holds the imports followed so far: a name that only a
+/// cycle of imports binds is never bound at runtime.
+fn imported_binding<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    visited: &mut FxHashSet<Definition<'db>>,
+) -> UnreadBinding {
+    if !visited.insert(definition) {
+        return UnreadBinding::NotAFixture;
+    }
+    let parsed = parsed_module(db, definition.python_file(db)).load(db);
+    let (import, imported_name) = match definition.kind(db) {
+        DefinitionKind::ImportFrom(import) => (
+            import.import(&parsed),
+            import.alias(&parsed).name.id.clone(),
+        ),
+        DefinitionKind::StarImport(import) => {
+            let Some(symbol) = definition.place(db).as_symbol() else {
+                return UnreadBinding::OwnName;
+            };
+            (
+                import.import(&parsed),
+                place_table(db, definition.scope(db))
+                    .symbol(symbol)
+                    .name()
+                    .clone(),
+            )
+        }
+        _ => return unread_binding(db, definition),
+    };
+
+    let program_file = definition.program_file(db);
+    let importing_file =
+        ImportingFile::File(program_file.file(db), program_file.resolver_environment(db));
+    let Ok(module_name) = ModuleName::from_import_statement(db, importing_file, import) else {
+        return UnreadBinding::OwnName;
+    };
+    let Some(module) = resolve_real_module(db, importing_file, &module_name) else {
+        // the standard library holds no fixture, though only its stubs are seen
+        return if resolve_module(db, importing_file, &module_name)
+            .and_then(|module| module.search_path(db))
+            .is_some_and(SearchPath::is_standard_library)
+        {
+            UnreadBinding::NotAFixture
+        } else {
+            UnreadBinding::OwnName
+        };
+    };
+    let Some(file) = module.file(db) else {
+        return UnreadBinding::OwnName;
+    };
+    let file = ProgramFile::new(db, file, program_file.program(db));
+
+    // `from module import name` takes the attribute the module binds, and only without one imports
+    // the submodule of that name
+    let scope = global_scope(db, file);
+    let table = place_table(db, scope);
+    if let Some(symbol) = table
+        .symbol_id(&imported_name)
+        .filter(|symbol| table.symbol(*symbol).is_bound())
+    {
+        let resolution = DefinitionResolution::from_bindings(
+            db,
+            use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
+        );
+        let mut binding = UnreadBinding::NotAFixture;
+        for source in resolution.definitions().iter().copied() {
+            if is_type_checking_only(db, source) {
+                continue;
+            }
+            if !exposures_contributed_by_definition(db, source, &imported_name).is_empty() {
+                return UnreadBinding::OwnName;
+            }
+            if !matches!(
+                imported_binding(db, source, visited),
+                UnreadBinding::NotAFixture
+            ) {
+                binding = UnreadBinding::OwnName;
+            }
+        }
+        return binding;
+    }
+    let submodule = ModuleName::new(&imported_name)
+        .and_then(|name| resolve_module(db, importing_file, &module_name.join(&name)));
+    if submodule.is_some() {
+        return UnreadBinding::NotAFixture;
+    }
+    // what a module binds without a statement the model reads, through a module `__getattr__` or
+    // `globals()`, is not known
+    UnreadBinding::OwnName
 }
 
 fn unread_value<'db>(
@@ -605,26 +709,37 @@ pub(super) fn module_may_bind_fixture<'db>(
         let bindings = use_def_map(db, scope).end_of_scope_symbol_bindings(symbol);
         bindings
             .filter_map(|binding| binding.binding.definition())
-            .filter(|definition| {
-                *definition != requester && !is_type_checking_only(db, *definition)
-            })
-            .filter(|definition| {
-                exposures_contributed_by_definition(db, *definition, &symbol_name).is_empty()
-            })
-            .any(|definition| {
-                let module = parsed_module(db, definition.python_file(db)).load(db);
-                match definition.kind(db) {
-                    DefinitionKind::Class(_) | DefinitionKind::Import(_) => false,
-                    DefinitionKind::Function(function) => {
-                        !function.node(&module).decorator_list.is_empty()
-                    }
-                    _ => true,
-                }
-            })
+            .filter(|definition| *definition != requester)
+            .any(|definition| module_binding_may_hold_unread_fixture(db, definition, &symbol_name))
     });
     binds_name || fixtures_declared_in_functions(db, file).may_expose(name) || {
         let module = parsed_module(db, file.python_file(db)).load(db);
         has_unresolved_star_import(db, file, module.suite())
+    }
+}
+
+/// Returns whether `definition`, a binding of `symbol_name` in a module's scope, may hold a fixture
+/// under that name that the model does not read as one it declares or imports.
+fn module_binding_may_hold_unread_fixture<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    symbol_name: &Name,
+) -> bool {
+    // pytest never sees what only a type checker runs
+    if is_type_checking_only(db, definition)
+        || !exposures_contributed_by_definition(db, definition, symbol_name).is_empty()
+    {
+        return false;
+    }
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    match definition.kind(db) {
+        DefinitionKind::Class(_) | DefinitionKind::Import(_) => false,
+        DefinitionKind::Function(function) => !function.node(&module).decorator_list.is_empty(),
+        DefinitionKind::ImportFrom(_) | DefinitionKind::StarImport(_) => !matches!(
+            imported_binding(db, definition, &mut FxHashSet::default()),
+            UnreadBinding::NotAFixture
+        ),
+        _ => true,
     }
 }
 

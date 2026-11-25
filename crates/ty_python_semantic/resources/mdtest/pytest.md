@@ -159,8 +159,8 @@ def test_it(shared: int, overridden: str, local: bytes) -> None:
 
 pytest takes every attribute of a test module or `conftest.py` that holds a fixture, so a fixture it
 imports is one it provides, under the name it is imported as unless its decorator names it. A star
-import leaves out the names that start with an underscore. A name an import binds that is not known
-to be a fixture is left gradual, and unreported.
+import leaves out the names that start with an underscore. A name an import binds that may hold a
+fixture the model does not read is left gradual, and unreported.
 
 ```toml
 [environment]
@@ -260,6 +260,54 @@ def test_it(explicit, alias, named, unknown) -> None:
     reveal_type(unknown)  # revealed: unknown@test_it
 
 def test_original_name(aliased) -> None:  # error: [unknown-fixture] "No fixture named `aliased` is defined"
+    ...
+```
+
+pytest takes only a fixture object for a fixture, so a name imported from where it is bound to
+something that is certainly not one, such as a plain function, a class, a constant or a module, is
+reported. A name bound to what a call returns may still be a fixture:
+
+`values.py`:
+
+```py
+def plain() -> int:
+    return 1
+
+class Plain: ...
+
+CONSTANT = 1
+
+def make() -> object:
+    return object()
+
+computed = make()
+```
+
+`pkg/__init__.py`:
+
+```py
+```
+
+`pkg/sub.py`:
+
+```py
+```
+
+`test_not_fixtures.py`:
+
+```py
+from values import plain, Plain, CONSTANT, computed
+from pkg import sub
+
+def test_function(plain) -> None:  # error: [unknown-fixture] "No fixture named `plain` is defined"
+    ...
+def test_class(Plain) -> None:  # error: [unknown-fixture] "No fixture named `Plain` is defined"
+    ...
+def test_constant(CONSTANT) -> None:  # error: [unknown-fixture] "No fixture named `CONSTANT` is defined"
+    ...
+def test_module(sub) -> None:  # error: [unknown-fixture] "No fixture named `sub` is defined"
+    ...
+def test_computed(computed) -> None:  # ok
     ...
 ```
 

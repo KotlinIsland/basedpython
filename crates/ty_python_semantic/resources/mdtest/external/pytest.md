@@ -467,3 +467,29 @@ def test_it(imported, named) -> None:
     reveal_type(imported)  # revealed: int
     reveal_type(named)  # revealed: bytes
 ```
+
+A name imported from where it is bound to something that is certainly not a fixture is reported, as
+pytest fails it:
+
+`values.py`:
+
+```py
+def plain() -> int:
+    return 1
+
+class Plain: ...
+```
+
+`test_not_fixtures.py`:
+
+```py
+import os
+from values import plain, Plain
+
+def test_function(plain) -> None:  # error: [unknown-fixture] "No fixture named `plain` is defined"
+    ...
+def test_class(Plain) -> None:  # error: [unknown-fixture] "No fixture named `Plain` is defined"
+    ...
+def test_module(os) -> None:  # error: [unknown-fixture] "No fixture named `os` is defined"
+    ...
+```
