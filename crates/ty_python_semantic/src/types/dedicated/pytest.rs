@@ -11,8 +11,8 @@
 //! pytest will bind, so [`injected_parameter_type`] supplies it.
 //!
 //! detection is semantic: a function is a fixture because a decorator
-//! resolves to `_pytest.fixtures.fixture` (`KnownFunction::PytestFixture`),
-//! through any alias or re-export. a plugin's fixtures, pytest's builtin ones
+//! resolves to `_pytest.fixtures.fixture` (`KnownFunction::PytestFixture`) or
+//! pytest-asyncio's `fixture`, which applies it, through any alias or re-export. a plugin's fixtures, pytest's builtin ones
 //! included, are found by [`fixtures`] among the plugins [`plugins`] says the
 //! session registers, and typed from their declarations, so an upgrade of one
 //! updates them for free. see `docs/basedpython/frameworks/pytest.md`
@@ -99,7 +99,8 @@ fn fixture_marker<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> Option<F
 fn is_pytest_fixture<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
     matches!(
         ty,
-        Type::FunctionLiteral(function) if function.known(db) == Some(KnownFunction::PytestFixture)
+        Type::FunctionLiteral(function)
+            if function.known(db).is_some_and(KnownFunction::declares_pytest_fixture)
     )
 }
 
@@ -340,7 +341,7 @@ fn fixture_value_type<'db>(
     let is_generator = index
         .node_scope(NodeWithScopeRef::Function(node))
         .is_generator_function(index);
-    if node.is_async && !awaited_by_asyncio(db, env, request_file) {
+    if node.is_async && !awaited_by_asyncio(db, env, request_file, definition) {
         return None;
     }
     let provided = match (node.is_async, is_generator) {
@@ -382,8 +383,8 @@ fn first_type_argument<'db>(
     })
 }
 
-/// whether pytest-asyncio awaits the asynchronous fixtures a function of `request_file` requests,
-/// in every session that may run it
+/// whether pytest-asyncio awaits the asynchronous fixture `definition` declares when a function of
+/// `request_file` requests it, in every session that may run that function
 ///
 /// a `conftest.py` with its own `pytest_fixture_setup` may set a fixture up in pytest-asyncio's
 /// place, as may a plugin (see [`plugins::SessionPlugins::awaited_fixtures`])
@@ -391,7 +392,11 @@ fn awaited_by_asyncio<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     request_file: ProgramFile<'db>,
+    definition: Definition<'db>,
 ) -> bool {
+    let for_asyncio = fixtures::fixture_declaration(db, definition)
+        .as_ref()
+        .is_some_and(fixtures::FixtureDeclaration::is_for_asyncio);
     let conftests_set_up = std::iter::once(request_file)
         .chain(
             conftest_chain(db, request_file.file(db))
@@ -410,7 +415,8 @@ fn awaited_by_asyncio<'db>(
             .iter()
             .all(|session| match session.awaited_fixtures() {
                 plugins::AwaitedFixtures::All => true,
-                plugins::AwaitedFixtures::Declared | plugins::AwaitedFixtures::Unknown => false,
+                plugins::AwaitedFixtures::Declared => for_asyncio,
+                plugins::AwaitedFixtures::Unknown => false,
             })
 }
 

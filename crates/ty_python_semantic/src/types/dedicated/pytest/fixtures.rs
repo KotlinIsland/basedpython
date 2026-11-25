@@ -483,10 +483,10 @@ fn unread_value<'db>(
 fn makes_no_fixture<'db>(db: &'db dyn Db, definition: Definition<'db>, callee: Type<'db>) -> bool {
     let file = match callee {
         Type::FunctionLiteral(function) => {
-            if matches!(
-                function.known(db),
-                Some(KnownFunction::PytestFixture | KnownFunction::PytestYieldFixture)
-            ) {
+            if function
+                .known(db)
+                .is_some_and(KnownFunction::declares_pytest_fixture)
+            {
                 return false;
             }
             function.program_file(db)
@@ -1227,6 +1227,17 @@ pub(super) struct FixtureDeclaration<'db> {
     definition: Definition<'db>,
     // The way in which the fixture exposes a name.
     name: FixtureName,
+    // Whether pytest-asyncio's `fixture` declares it, which has pytest-asyncio run it in every
+    // mode.
+    for_asyncio: bool,
+}
+
+impl FixtureDeclaration<'_> {
+    /// Returns whether pytest-asyncio's `fixture` declares it, which has pytest-asyncio run it in
+    /// every mode.
+    pub(super) fn is_for_asyncio(&self) -> bool {
+        self.for_asyncio
+    }
 }
 
 /// A fixture made available through one Python binding.
@@ -1695,6 +1706,7 @@ pub(super) fn fixture_declaration<'db>(
             return Some(FixtureDeclaration {
                 definition,
                 name: application.name,
+                for_asyncio: application.for_asyncio,
             });
         }
         _ => return None,
@@ -1732,10 +1744,8 @@ pub(super) fn fixture_declaration<'db>(
     let Type::FunctionLiteral(decorator) = inference.expression_type(callee)? else {
         return None;
     };
-    if !matches!(
-        decorator.known(db),
-        Some(KnownFunction::PytestFixture | KnownFunction::PytestYieldFixture)
-    ) {
+    let known = decorator.known(db)?;
+    if !known.declares_pytest_fixture() {
         return None;
     }
 
@@ -1744,7 +1754,11 @@ pub(super) fn fixture_declaration<'db>(
             inference.expression_type(expression)
         })
     });
-    Some(FixtureDeclaration { definition, name })
+    Some(FixtureDeclaration {
+        definition,
+        name,
+        for_asyncio: known == KnownFunction::PytestAsyncioFixture,
+    })
 }
 
 /// The fixture decorator applied by a call rather than as a decorator.
@@ -1753,6 +1767,8 @@ struct FixtureApplication<'ast> {
     name: FixtureName,
     /// The function the decorator wraps.
     function: &'ast ast::Expr,
+    /// Whether the decorator is pytest-asyncio's.
+    for_asyncio: bool,
 }
 
 /// Recognizes the fixture decorator called on a function in the value of an assignment, as
@@ -1786,46 +1802,45 @@ fn fixture_application<'db, 'ast>(
     if let ast::Expr::Call(marker) = call.func.as_ref()
         && call.arguments.keywords.is_empty()
         && marker.arguments.args.is_empty()
-        && is_imported_fixture_decorator(db, definition, &marker.func)
+        && let Some(decorator) = imported_fixture_decorator(db, definition, &marker.func)
     {
         return Some(FixtureApplication {
             name: literal_fixture_name(&marker.arguments),
             function,
+            for_asyncio: decorator == KnownFunction::PytestAsyncioFixture,
         });
     }
 
     // `fixture(function, ...)`
-    is_imported_fixture_decorator(db, definition, &call.func).then(|| FixtureApplication {
+    let decorator = imported_fixture_decorator(db, definition, &call.func)?;
+    Some(FixtureApplication {
         name: literal_fixture_name(&call.arguments),
         function,
+        for_asyncio: decorator == KnownFunction::PytestAsyncioFixture,
     })
 }
 
-/// Returns whether `expression` is pytest's fixture decorator, written as an imported name or as an
-/// attribute of an imported module.
-fn is_imported_fixture_decorator<'db>(
+/// Returns the fixture decorator `expression` is, written as an imported name or as an attribute of
+/// an imported module: pytest's, or pytest-asyncio's.
+fn imported_fixture_decorator<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
     expression: &ast::Expr,
-) -> bool {
+) -> Option<KnownFunction> {
     let (root, attribute) = match expression {
         ast::Expr::Name(root) => (root, None),
         ast::Expr::Attribute(attribute) => match attribute.value.as_ref() {
             ast::Expr::Name(root) => (root, Some(&attribute.attr.id)),
-            _ => return false,
+            _ => return None,
         },
-        _ => return false,
+        _ => return None,
     };
-    let decorator = imported_value(db, definition, root, attribute);
-    decorator.is_some_and(|decorator| {
-        matches!(
-            decorator,
-            Type::FunctionLiteral(function) if matches!(
-                function.known(db),
-                Some(KnownFunction::PytestFixture | KnownFunction::PytestYieldFixture)
-            )
-        )
-    })
+    let Type::FunctionLiteral(function) = imported_value(db, definition, root, attribute)? else {
+        return None;
+    };
+    function
+        .known(db)
+        .filter(|known| known.declares_pytest_fixture())
 }
 
 /// Returns the value an import binds to `root` in the module of `definition`, or the value of
@@ -1850,10 +1865,13 @@ fn imported_value<'db>(
     let Type::ModuleLiteral(module) = imported else {
         return None;
     };
-    // only pytest's own modules are asked for what they bind: nothing else can be the fixture
-    // decorator or known not to make a fixture
+    // only pytest's and pytest-asyncio's own modules are asked for what they bind: nothing else can
+    // be a fixture decorator or known not to make a fixture
     let module = module.module(db);
-    if !matches!(module.name(db).first_component(), "pytest" | "_pytest") {
+    if !matches!(
+        module.name(db).first_component(),
+        "pytest" | "_pytest" | "pytest_asyncio"
+    ) {
         return Some(imported);
     }
     imported

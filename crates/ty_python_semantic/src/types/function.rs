@@ -3997,6 +3997,9 @@ pub enum KnownFunction {
     /// `_pytest.fixtures.yield_fixture`
     #[strum(serialize = "yield_fixture")]
     PytestYieldFixture,
+    /// `pytest_asyncio.plugin.fixture` — pytest-asyncio's `@pytest_asyncio.fixture`, which declares
+    /// a pytest fixture that pytest-asyncio runs in every mode
+    PytestAsyncioFixture,
 
     /// `basedpython_ui.runtime.composable` — the framework's `@composable`
     /// decorator, which marks a function as a composition scope
@@ -4102,6 +4105,14 @@ impl KnownFunction {
         }
     }
 
+    /// whether a function decorated by this one is a pytest fixture
+    pub(crate) const fn declares_pytest_fixture(self) -> bool {
+        matches!(
+            self,
+            Self::PytestFixture | Self::PytestYieldFixture | Self::PytestAsyncioFixture
+        )
+    }
+
     pub(crate) fn try_from_definition_and_name<'db>(
         db: &'db dyn Db,
         definition: Definition<'db>,
@@ -4117,6 +4128,7 @@ impl KnownFunction {
 
         let candidates: &[Self] = match name {
             "field" => &[Self::Field, Self::AttrsField],
+            "fixture" => &[Self::PytestFixture, Self::PytestAsyncioFixture],
             _ => &[Self::from_str(name).ok()?],
         };
 
@@ -4189,6 +4201,7 @@ impl KnownFunction {
             Self::PytestFixture | Self::PytestYieldFixture => {
                 matches!(module, KnownModule::PytestFixtures)
             }
+            Self::PytestAsyncioFixture => matches!(module, KnownModule::PytestAsyncioPlugin),
             Self::TotalOrdering => module.is_functools(),
             Self::GetattrStatic => module.is_inspect(),
             Self::StaticAssert | Self::IgnorableReturnValue | Self::MustUseReturnValue => {
@@ -4227,6 +4240,7 @@ impl KnownFunction {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Field | Self::AttrsField => "field",
+            Self::PytestFixture | Self::PytestAsyncioFixture => "fixture",
             _ => self.into(),
         }
     }
@@ -4332,6 +4346,7 @@ pub(crate) mod tests {
                 KnownFunction::PytestFixture | KnownFunction::PytestYieldFixture => {
                     KnownModule::PytestFixtures
                 }
+                KnownFunction::PytestAsyncioFixture => KnownModule::PytestAsyncioPlugin,
                 KnownFunction::BasedpythonUiComposable
                 | KnownFunction::BasedpythonUiBuilder
                 | KnownFunction::BasedpythonUiState

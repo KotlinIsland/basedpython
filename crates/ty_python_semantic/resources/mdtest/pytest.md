@@ -1173,6 +1173,199 @@ def test_it(returned, yielded, from_conftest, untyped) -> None:
 def test_annotated(returned: str) -> None: ...
 ```
 
+### In strict mode pytest-asyncio awaits only the fixtures it declares
+
+`pytest_asyncio.fixture` declares a pytest fixture and marks it for pytest-asyncio, which runs a
+fixture so marked in every mode. In strict mode, its default, it runs no other.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/__init__.py`:
+
+```py
+from .plugin import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/plugin.py`:
+
+```py
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+@overload
+def fixture(fixture_function: F, *, scope: str = ..., name: str | None = None) -> F: ...
+@overload
+def fixture(fixture_function: None = None, *, scope: str = ..., name: str | None = None) -> Callable[[F], F]: ...
+def fixture(fixture_function: Any = None, **kwargs: Any) -> Any:
+    return fixture_function
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+asyncio = pytest_asyncio.plugin
+```
+
+`test_strict.py`:
+
+```py
+import pytest
+import pytest_asyncio
+
+@pytest_asyncio.fixture
+async def declared() -> int:
+    return 1
+
+@pytest_asyncio.fixture(name="renamed")
+async def _make_text() -> str:
+    return ""
+
+@pytest.fixture
+async def plain() -> int:
+    return 1
+
+def test_it(declared, renamed, plain) -> None:
+    reveal_type(declared)  # revealed: int
+    reveal_type(renamed)  # revealed: str
+    reveal_type(plain)  # revealed: plain@test_it
+```
+
+### A fixture pytest-asyncio declares is still a fixture without the plugin
+
+`pytest_asyncio.fixture` applies `pytest.fixture`, so the fixture exists even when pytest-asyncio is
+not registered, but nothing awaits it.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/__init__.py`:
+
+```py
+from .plugin import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/plugin.py`:
+
+```py
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+@overload
+def fixture(fixture_function: F, *, scope: str = ..., name: str | None = None) -> F: ...
+@overload
+def fixture(fixture_function: None = None, *, scope: str = ..., name: str | None = None) -> Callable[[F], F]: ...
+def fixture(fixture_function: Any = None, **kwargs: Any) -> Any:
+    return fixture_function
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+asyncio = pytest_asyncio.plugin
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+addopts = "-p no:asyncio"
+```
+
+`test_blocked_declared.py`:
+
+```py
+import pytest_asyncio
+
+@pytest_asyncio.fixture(name="renamed")
+async def _make_text() -> str:
+    return ""
+
+@pytest_asyncio.fixture
+def synchronous() -> int:
+    return 1
+
+def test_it(renamed, synchronous) -> None:
+    reveal_type(renamed)  # revealed: renamed@test_it
+    reveal_type(synchronous)  # revealed: int
+```
+
 ### The mode can come from `addopts`
 
 The `--asyncio-mode` option outranks the `asyncio_mode` one, and `addopts` can give it.
