@@ -60,10 +60,12 @@
 //! - [`interpreter`] — the python `by run` runs a program on, for an editor to start a program on
 //!   the same one
 
+pub mod answer_store;
 pub mod emit;
 pub mod interpreter;
 pub mod launch;
 pub mod layout;
+pub mod lookups;
 pub mod packages;
 pub mod project;
 pub mod record;

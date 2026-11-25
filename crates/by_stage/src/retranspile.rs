@@ -22,22 +22,20 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use by_transforms::config::Config;
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use ruff_db::Db as _;
-use ruff_db::system::FileType;
-use ruff_db::system::{OsSystem, SystemPath, SystemPathBuf};
-use sha2::{Digest, Sha256};
+use ruff_db::system::{OsSystem, System, SystemPath, SystemPathBuf};
 use ty_project::{Db as _, ProjectDatabase};
 use ty_static::EnvVars;
 
 use crate::emit::check_running;
+use crate::lookups;
 use crate::packages::{directory_packages, is_directory_package};
 use crate::project::{PinnedVariables, build_recorded_run_project_db, resolved_directory};
 use crate::record::{BuildRecord, build_identity};
 use crate::restage::{render_diagnostics, transpile_for_running};
 use crate::run_cache::RunDirectory;
 use crate::runtime::RuntimeLayout;
-use crate::sourcemap::{content_digest, pack_columns, pack_line_map};
+use crate::sourcemap::{pack_columns, pack_line_map};
 use crate::staging::{RunStart, lay_out_modules};
 use crate::stamps::{CLOCK_STAMPS, fill_discovered};
 
@@ -365,7 +363,7 @@ struct Check {
     /// the stamps the modules were transpiled with but those read off the clock, which the
     /// project as it was gave: its commit, among them
     stamps: BTreeMap<String, String>,
-    /// every path the db looked up, with what it found there, as [`found_by`] spells it
+    /// every path the db looked up, with what it found there, as [`lookups::found_by`] spells it
     inputs: Vec<(PathBuf, String)>,
     /// the errors that kept the program from running, one line each, none when it checked
     blocking: Vec<String>,
@@ -375,78 +373,9 @@ struct Check {
 
 impl Check {
     /// whether every path the check looked up still holds what it held
-    fn holds(&self) -> bool {
-        self.inputs
-            .par_iter()
-            .all(|(path, found)| found_now(path).as_deref() == Some(found.as_str()))
+    fn holds(&self, system: &dyn System) -> bool {
+        lookups::all_hold(&self.inputs, system)
     }
-}
-
-/// what the db found at the path `file` was looked up by, spelled as [`found_now`] spells what is
-/// there: the digest of a file's text, the names in a directory, or nothing. `None` for a file
-/// whose text was not what the file holds: one an editor holds unsaved, or a notebook
-fn found_by(db: &ProjectDatabase, file: ruff_db::files::File) -> Option<(PathBuf, String)> {
-    let path = file.path(db).as_system_path()?;
-    let found = if let Ok(listing) = ruff_db::files::directory_listing(db, path) {
-        listing_digest(
-            listing
-                .iter()
-                .map(|(name, file_type)| (name.to_owned(), file_type)),
-        )
-    } else if file.exists(db) {
-        let text = ruff_db::source::source_text(db, file);
-        if text.read_error().is_some() || text.is_notebook() {
-            return None;
-        }
-        format!("file {}", content_digest(text.as_str().as_bytes()))
-    } else {
-        "nothing".to_owned()
-    };
-    Some((path.as_std_path().to_path_buf(), found))
-}
-
-/// what is at `path` now, spelled as [`found_by`] spells it, or `None` when it cannot be read
-fn found_now(path: &Path) -> Option<String> {
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => {
-            let mut entries = Vec::new();
-            for entry in std::fs::read_dir(path).ok()? {
-                let entry = entry.ok()?;
-                let file_type = entry.file_type().ok()?;
-                let file_type = if file_type.is_symlink() {
-                    FileType::Symlink
-                } else if file_type.is_dir() {
-                    FileType::Directory
-                } else {
-                    FileType::File
-                };
-                entries.push((entry.file_name().into_string().ok()?, file_type));
-            }
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            Some(listing_digest(entries.into_iter()))
-        }
-        Ok(_) => Some(format!(
-            "file {}",
-            content_digest(&std::fs::read(path).ok()?)
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some("nothing".to_owned()),
-        Err(_) => None,
-    }
-}
-
-/// a directory's entries, as [`found_by`] and [`found_now`] spell them
-fn listing_digest(entries: impl Iterator<Item = (String, FileType)>) -> String {
-    let mut digest = Sha256::new();
-    for (name, file_type) in entries {
-        let kind = match file_type {
-            FileType::File => b'f',
-            FileType::Directory => b'd',
-            FileType::Symlink => b'l',
-        };
-        digest.update(name.as_bytes());
-        digest.update([0, kind, 0]);
-    }
-    format!("directory {:x}", digest.finalize())
 }
 
 /// one file a [`retranspile`] was asked about: answered for what it is, a directory or a file that
@@ -636,7 +565,9 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
     let earlier = run
         .check()
         .and_then(|text| serde_json::from_str::<Check>(&text).ok())
-        .filter(|check| check.sources == source_paths && check.stamps == stamps && check.holds());
+        .filter(|check| {
+            check.sources == source_paths && check.stamps == stamps && check.holds(db.system())
+        });
     let wanted_any = asked.iter().any(|asked| matches!(asked, Asked::Source(..)));
     let fresh = earlier.is_none();
     let mut check = match earlier {
@@ -742,12 +673,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
     }
     if fresh {
         // everything the check and the transpiles looked up, which the db holds by now
-        let inputs: Option<Vec<(PathBuf, String)>> = db
-            .files()
-            .system_files()
-            .into_iter()
-            .map(|file| found_by(&db, file))
-            .collect();
+        let inputs = lookups::looked_up(&*db);
         // a check that read a file as something it does not hold is no answer for later
         let Some(mut inputs) = inputs else {
             return Ok(outcomes);
@@ -757,7 +683,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         for candidate in ty_project::metadata::user_configuration_candidates(db.system()) {
             let path = SystemPath::absolute(candidate, db.system().current_directory())
                 .into_std_path_buf();
-            let Some(found) = found_now(&path) else {
+            let Some(found) = lookups::found_in(db.system(), &path) else {
                 return Ok(outcomes);
             };
             inputs.push((path, found));

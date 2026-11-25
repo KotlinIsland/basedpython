@@ -433,7 +433,7 @@ fn project_directory(cache_root: &Path, project_root: &Path) -> PathBuf {
 /// the name of a project's directory in the cache: its root's directory name, made of characters
 /// any file system takes, and a digest of the root's path, which tells two projects of one name
 /// apart
-fn project_key(project_root: &Path) -> String {
+pub(crate) fn project_key(project_root: &Path) -> String {
     let name: String = project_root
         .file_name()
         .map(|name| name.to_string_lossy())
@@ -489,7 +489,7 @@ fn object_list<'a>(objects: impl IntoIterator<Item = &'a String>) -> String {
         })
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -498,7 +498,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn open_lock(path: &Path) -> anyhow::Result<File> {
+pub(crate) fn open_lock(path: &Path) -> anyhow::Result<File> {
     File::options()
         .read(true)
         .write(true)
@@ -508,7 +508,7 @@ fn open_lock(path: &Path) -> anyhow::Result<File> {
         .with_context(|| format!("could not open {}", path.display()))
 }
 
-fn read_whole(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_whole(path: &Path) -> Option<Vec<u8>> {
     let mut held = Vec::new();
     File::open(path).ok()?.read_to_end(&mut held).ok()?;
     Some(held)
@@ -540,7 +540,7 @@ fn fresh<T>(dir: &Path, make: impl Fn(&Path) -> io::Result<T>) -> anyhow::Result
 
 /// write `bytes` to `path` whole: to a file under `dir`'s `tmp/`, on the disk before it is renamed
 /// to `path`, so a crash leaves the name holding the whole file or what it held before
-fn write_file(dir: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_file(dir: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let (temporary, mut file) = fresh(dir, |path| {
         File::options().write(true).create_new(true).open(path)
     })?;
@@ -618,13 +618,13 @@ fn publish_directory(dir: &Path, run: &Path, contents: &[(PathBuf, String)]) -> 
 
 /// remove `path`, a run directory or a part of a project's cache, by renaming it under `dir`'s
 /// `tmp/` first, so its name never holds part of it
-fn discard(dir: &Path, path: &Path) {
+pub(crate) fn discard(dir: &Path, path: &Path) {
     if let Ok((aside, ())) = fresh(dir, |aside| fs::rename(path, aside)) {
         let _ = fs::remove_dir_all(aside);
     }
 }
 
-fn modified(path: &Path) -> Option<SystemTime> {
+pub(crate) fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path)
         .and_then(|metadata| metadata.modified())
         .ok()
@@ -636,13 +636,13 @@ fn modified(path: &Path) -> Option<SystemTime> {
 /// a process that takes a run directory's lock looks for the run directory once it holds it, and
 /// the run directory goes only while garbage collection holds the lock: so a process either holds
 /// the lock first, and the run directory stays, or finds it gone
-fn lock_exclusively(path: &Path) -> Option<File> {
+pub(crate) fn lock_exclusively(path: &Path) -> Option<File> {
     let file = open_lock(path).ok()?;
     file.try_lock().ok()?;
     Some(file)
 }
 
-fn children(path: &Path) -> Vec<PathBuf> {
+pub(crate) fn children(path: &Path) -> Vec<PathBuf> {
     fs::read_dir(path)
         .map(|entries| {
             entries
@@ -653,7 +653,7 @@ fn children(path: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-fn remove(path: &Path) {
+pub(crate) fn remove(path: &Path) {
     if path.is_dir() && !path.is_symlink() {
         let _ = fs::remove_dir_all(path);
     } else {

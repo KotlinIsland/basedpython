@@ -48,7 +48,7 @@ pub(crate) const BY_BUILD_FILENAME: &str = ty_module_resolver::BUILD_RECORD;
 /// rather than reloading code the running `by` would not have written
 ///
 /// taken the first time it is asked for, and kept for the life of the process
-pub(crate) fn build_identity() -> Result<&'static str, &'static str> {
+pub fn build_identity() -> Result<&'static str, &'static str> {
     static IDENTITY: OnceLock<Result<String, String>> = OnceLock::new();
     IDENTITY
         .get_or_init(|| {
