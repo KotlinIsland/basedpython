@@ -62,6 +62,12 @@ impl Pool {
         )
     }
 
+    /// a pool whose queue holds up to `capacity` jobs
+    #[cfg(test)]
+    pub(crate) fn bounded(threads: NonZeroUsize, capacity: usize) -> Pool {
+        Self::with_queue(threads, "ty:worker", crossbeam::channel::bounded(capacity))
+    }
+
     /// A pool whose queue holds every job it is handed, so that handing it one never waits,
     /// however long the job before it runs. For work that may run for long, and that the main
     /// loop must be able to go on handing out, and cancelling, meanwhile.

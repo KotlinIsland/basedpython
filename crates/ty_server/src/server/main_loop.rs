@@ -189,20 +189,8 @@ impl Server {
 
                     Action::SendRequest(request) => client.send_request_raw(&self.session, request),
 
-                    Action::PublishAwaitingTranspile { uri, version } => {
-                        let task = api::publish_awaiting_transpile(uri, version);
-                        match scheduler.dispatch(task, &mut self.session, &client) {
-                            Ok(()) => {}
-                            Err(TrySendError::Full(())) => {
-                                tracing::warn!(
-                                    capacity = MAX_QUEUED_REQUESTS,
-                                    "Worker queue is full, not publishing the diagnostics of a document awaiting its transpile"
-                                );
-                            }
-                            Err(TrySendError::Disconnected(())) => {
-                                anyhow::bail!("Worker pool disconnected")
-                            }
-                        }
+                    Action::PublishDiagnostics { uri, version } => {
+                        dispatch_publish(&mut scheduler, &mut self.session, &client, uri, version)?;
                     }
 
                     Action::RescanProjects => {
@@ -418,6 +406,31 @@ fn requeue(sender: &MainLoopSender, incoming: Box<project_server::Incoming>) {
     }
 }
 
+/// publishes the diagnostics of the open document `uri` at `version` from a worker, or from the
+/// main loop when the worker queue is full: left unpublished, the document would show the
+/// diagnostics of an older version until its next edit
+fn dispatch_publish(
+    scheduler: &mut Scheduler,
+    session: &mut Session,
+    client: &Client,
+    uri: Uri,
+    version: DocumentVersion,
+) -> crate::Result<()> {
+    let task = api::publish_document_diagnostics(uri.clone(), version);
+    match scheduler.dispatch(task, session, client) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(())) => {
+            tracing::warn!(
+                capacity = MAX_QUEUED_REQUESTS,
+                "Worker queue is full, publishing the diagnostics of {uri} from the main loop"
+            );
+            api::publish_document_diagnostics(uri, version).run_here(session, client);
+            Ok(())
+        }
+        Err(TrySendError::Disconnected(())) => anyhow::bail!("Worker pool disconnected"),
+    }
+}
+
 /// Dispatches a new request or retries one interrupted by Salsa.
 ///
 /// Synchronous requests such as `shutdown` run directly on the main loop. Background
@@ -502,8 +515,8 @@ pub(crate) enum Action {
         revision: u64,
     },
 
-    /// publish the diagnostics of an open document from a worker, because they wait on a transpile
-    PublishAwaitingTranspile {
+    /// publish the diagnostics of an open document from a worker
+    PublishDiagnostics {
         uri: Uri,
         version: DocumentVersion,
     },
@@ -608,18 +621,22 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::sync::Arc;
 
+    use anyhow::Context as _;
     use crossbeam::channel::unbounded;
-    use lsp_server::{ErrorCode, Request};
-    use lsp_types::{CompletionRequest, Request as _};
-    use ruff_db::system::TestSystem;
+    use lsp_server::{ErrorCode, Message, Request};
+    use lsp_types::{
+        CompletionRequest, LanguageKind, Notification as _, PublishDiagnosticsNotification,
+        PublishDiagnosticsParams, Request as _, Uri,
+    };
+    use ruff_db::system::{OsSystem, SystemPath, TestSystem};
     use serde_json::json;
 
-    use super::{Action, Event, RequestAttempt, dispatch_request};
+    use super::{Action, Event, RequestAttempt, dispatch_publish, dispatch_request};
     use crate::capabilities::ResolvedClientCapabilities;
-    use crate::server::schedule::Scheduler;
+    use crate::server::schedule::{BackgroundSchedule, Scheduler, Task};
     use crate::session::client::Client;
-    use crate::session::{ClientName, InitializationOptions, Session};
-    use crate::{ByProgram, PositionEncoding};
+    use crate::session::{ClientName, ClientOptions, InitializationOptions, Session};
+    use crate::{ByProgram, PositionEncoding, TextDocument};
 
     #[test]
     fn shutdown_finishes_pending_completion_retry() -> anyhow::Result<()> {
@@ -669,6 +686,85 @@ mod tests {
             ErrorCode::ContentModified as i32
         );
         assert!(actions.is_empty());
+        Ok(())
+    }
+
+    /// a full worker queue publishes the diagnostics of a document from the main loop, rather
+    /// than leave it showing those of an older version
+    #[test]
+    fn a_full_worker_queue_publishes_from_the_main_loop() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = SystemPath::from_std_path(directory.path()).context("UTF-8 project path")?;
+        let root_uri = Uri::from_file_path(root.as_std_path())
+            .ok()
+            .context("project URI")?;
+        let main = root.join("main.py");
+        let main_uri = Uri::from_file_path(main.as_std_path())
+            .ok()
+            .context("module URI")?;
+        let text = "x: int = \"one\"\n";
+        std::fs::write(main.as_std_path(), text)?;
+
+        let (sender, _actions) = unbounded();
+        let (writer, messages) = unbounded();
+        let client = Client::new(sender, writer);
+        let mut session = Session::new(
+            ResolvedClientCapabilities::empty(),
+            PositionEncoding::default(),
+            vec![root_uri.clone()],
+            InitializationOptions::default(),
+            Arc::new(OsSystem::new(root)),
+            ClientName::Other,
+            true,
+            false,
+            Arc::new(ByProgram::default()),
+        )?;
+        session.initialize_workspace_folders(&client, vec![(root_uri, ClientOptions::default())]);
+        session.open_text_document(
+            &client,
+            TextDocument::new(main_uri.clone(), text.to_string(), 1, &LanguageKind::Python),
+        );
+
+        // the one worker waits for the test, and the queue's one place is taken
+        let mut scheduler = Scheduler::with_worker_queue(NonZeroUsize::MIN, 1);
+        let (started, has_started) = crossbeam::channel::bounded(1);
+        let (release, released) = crossbeam::channel::bounded::<()>(0);
+        let waiting = Task::background(BackgroundSchedule::Worker, None, move |_| {
+            Box::new(move |_| {
+                started.send(()).ok();
+                released.recv().ok();
+            })
+        });
+        scheduler
+            .dispatch(waiting, &mut session, &client)
+            .context("a free worker")?;
+        has_started.recv()?;
+        let queued = Task::background(BackgroundSchedule::Worker, None, |_| Box::new(|_| {}));
+        scheduler
+            .dispatch(queued, &mut session, &client)
+            .context("room in the queue")?;
+
+        dispatch_publish(&mut scheduler, &mut session, &client, main_uri.clone(), 1)?;
+        let published: Vec<PublishDiagnosticsParams> = messages
+            .try_iter()
+            .filter_map(|message| match message {
+                Message::Notification(notification)
+                    if notification.method == PublishDiagnosticsNotification::METHOD.as_str() =>
+                {
+                    serde_json::from_value(notification.params).ok()
+                }
+                _ => None,
+            })
+            .collect();
+        drop(release);
+        drop(scheduler);
+
+        let [published] = published.as_slice() else {
+            anyhow::bail!("expected one publish, got {published:?}");
+        };
+        assert_eq!(published.uri, main_uri);
+        assert_eq!(published.version, Some(1));
+        assert_eq!(published.diagnostics.len(), 1);
         Ok(())
     }
 }

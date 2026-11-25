@@ -21,11 +21,21 @@ use super::walk_directory::WalkDirectoryBuilder;
 ///
 /// ## Warning
 /// Don't use this system for production code. It's intended for testing only.
-#[derive(Debug)]
 pub struct TestSystem {
     inner: Arc<dyn WritableSystem + RefUnwindSafe + Send + Sync>,
     /// Environment changes shared by system lookups and cloned command executors.
     environment: Arc<Mutex<CommandEnv>>,
+    /// runs commands in place of the wrapped system, see [`TestSystem::with_command_executor`]
+    executor: Option<Arc<dyn CommandExecutor + RefUnwindSafe>>,
+}
+
+impl std::fmt::Debug for TestSystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestSystem")
+            .field("inner", &self.inner)
+            .field("environment", &self.environment)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Clone for TestSystem {
@@ -33,6 +43,7 @@ impl Clone for TestSystem {
         Self {
             inner: self.inner.clone(),
             environment: self.environment.clone(),
+            executor: self.executor.clone(),
         }
     }
 }
@@ -42,7 +53,20 @@ impl TestSystem {
         Self {
             inner: Arc::new(inner),
             environment: Arc::new(Mutex::new(CommandEnv::default())),
+            executor: None,
         }
+    }
+
+    /// runs every command with `executor` rather than with the wrapped system, still with this
+    /// system's environment variable overrides applied, so that a test can decide when a command
+    /// answers, or what it answers
+    #[must_use]
+    pub fn with_command_executor(
+        mut self,
+        executor: impl CommandExecutor + RefUnwindSafe + 'static,
+    ) -> Self {
+        self.executor = Some(Arc::new(executor));
+        self
     }
 
     /// Clears the inherited environment and any previously set variables.
@@ -158,7 +182,11 @@ impl System for TestSystem {
 
     fn run_command(&self, mut command: Command) -> Result<Output> {
         let system = self.system();
-        let Some(executor) = system.command_executor() else {
+        let executor: Option<&dyn CommandExecutor> = match &self.executor {
+            Some(executor) => Some(&**executor),
+            None => system.command_executor(),
+        };
+        let Some(executor) = executor else {
             return system.run_command(command);
         };
 
@@ -168,7 +196,9 @@ impl System for TestSystem {
     }
 
     fn command_executor(&self) -> Option<&dyn CommandExecutor> {
-        self.system().command_executor()?;
+        if self.executor.is_none() {
+            self.system().command_executor()?;
+        }
         Some(self)
     }
 

@@ -714,12 +714,6 @@ impl Session {
         &self.project_state(path).db
     }
 
-    /// basedpython: what is known of whether the files of the project `path` belongs to
-    /// transpile; see [`TranspileVerdicts`]
-    pub(crate) fn transpile_verdicts(&self, path: &AnySystemPath) -> &TranspileVerdicts {
-        &self.project_state(path).transpile_verdicts
-    }
-
     /// Returns an iterator, in arbitrary order, over all project databases
     /// in this session.
     pub(crate) fn project_dbs(&self) -> impl Iterator<Item = &ProjectDatabase> {

@@ -233,6 +233,9 @@ pub(crate) fn publish_diagnostics_if_needed(
 
 /// Publishes the diagnostics for the given document snapshot using the [publish diagnostics
 /// notification].
+///
+/// they are worked out on a worker: on the main loop the check would hold up every message behind
+/// it, the next edit included, which could then not cancel it
 pub(super) fn publish_diagnostics(
     document: &OpenDocumentHandle,
     session: &Session,
@@ -242,90 +245,24 @@ pub(super) fn publish_diagnostics(
         return;
     }
 
-    let db = session.project_db(document.notebook_or_file_path());
-
-    if let Some(diagnostics) = api_lock_document_diagnostics(
-        db,
-        document.notebook_or_file_path(),
-        session.position_encoding(),
-    ) {
-        client.send_notification::<PublishDiagnosticsNotification>(PublishDiagnosticsParams {
-            uri: document.uri().clone(),
-            diagnostics,
-            version: Some(document.version()),
-        });
-        return;
-    }
-
-    let Some(file) = document.notebook_or_file(db) else {
-        tracing::info!(
-            "No file found for snapshot for `{}`",
-            document.notebook_or_file_path()
-        );
-        return;
-    };
-    let transpile_verdicts = session.transpile_verdicts(document.notebook_or_file_path());
-    // a transpile takes about as long as the check before it, and this is the thread the next
-    // edit is waiting on, so what needs one is published from a worker
-    if !document.is_django_template() && transpile_verdicts.awaits_transpile(db, file) {
-        client.queue_action(Action::PublishAwaitingTranspile {
-            uri: document.uri().clone(),
-            version: document.version(),
-        });
-        return;
-    }
-    let diagnostics = compute_diagnostics(
-        db,
-        file,
-        session.position_encoding(),
-        session.global_settings(),
-        document.is_django_template(),
-        transpile_verdicts,
-    );
-
-    // Sends a notification to the client with the diagnostics for the document.
-    let publish_diagnostics_notification =
-        |uri: Uri, version: Option<i32>, diagnostics: Vec<Diagnostic>| {
-            client.send_notification::<PublishDiagnosticsNotification>(PublishDiagnosticsParams {
-                uri,
-                diagnostics,
-                version,
-            });
-        };
-
-    match diagnostics.to_lsp_diagnostics(db, session.client_capabilities()) {
-        LspDiagnostics::TextDocument(diagnostics) => {
-            publish_diagnostics_notification(
-                document.uri().clone(),
-                Some(document.version()),
-                diagnostics,
-            );
-        }
-        LspDiagnostics::NotebookDocument(cell_diagnostics) => {
-            #[expect(
-                clippy::iter_over_hash_type,
-                reason = "diagnostic notifications for distinct cell URIs are independent"
-            )]
-            for (cell_uri, diagnostics) in cell_diagnostics {
-                let version = session
-                    .open_document_handle(&cell_uri)
-                    .map(|document| document.version())
-                    .ok();
-                publish_diagnostics_notification(cell_uri, version, diagnostics);
-            }
-        }
-    }
+    client.queue_action(Action::PublishDiagnostics {
+        uri: document.uri().clone(),
+        version: document.version(),
+    });
 }
 
-/// publishes what [`publish_diagnostics`] handed over for the document `uri` at `version`
+/// publishes the diagnostics of the open document `uri` at `version`
 ///
 /// nothing is published for a document that has moved on, since the edit that moved it asked for
-/// its own, nor once a change to the database cancels this, since each change to the database is
-/// followed by a publish. the database is held until the notification is sent, so that one for an
-/// older version can't overtake the next edit's
-pub(in crate::server) fn publish_awaiting_transpile(uri: Uri, version: DocumentVersion) -> Task {
+/// its own. a change to the database cancels this, and it is then asked for again: the change may
+/// have been to another document, which publishes only its own. the database is held until the
+/// notification is sent, so that one for an older version can't overtake the next edit's
+pub(in crate::server) fn publish_document_diagnostics(uri: Uri, version: DocumentVersion) -> Task {
     Task::background(
-        BackgroundSchedule::Worker,
+        // the main loop's own priority, which the check had when it ran there: at a lower one a
+        // loaded machine held the diagnostics back, and the edit that cancels a check waits for
+        // the check to notice
+        BackgroundSchedule::LatencySensitive,
         None,
         move |session: &Session| {
             let snapshot = match session.snapshot_document(&uri) {
@@ -342,40 +279,79 @@ pub(in crate::server) fn publish_awaiting_transpile(uri: Uri, version: DocumentV
             let db = session
                 .project_db(snapshot.document().notebook_or_file_path())
                 .clone();
+            // a cell's diagnostics go out under the cell's own version, which only the session
+            // knows
+            let cell_versions: FxHashMap<Uri, DocumentVersion> = snapshot
+                .document()
+                .to_notebook_or_file(&db)
+                .and_then(|file| db.notebook_document(file))
+                .map(|notebook| {
+                    notebook
+                        .cell_uris()
+                        .filter_map(|cell| {
+                            let version = session.open_document_handle(cell).ok()?.version();
+                            Some((cell.clone(), version))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
 
             Box::new(move |client| {
+                let publish = |uri: Uri, version: Option<DocumentVersion>, diagnostics| {
+                    client.send_notification::<PublishDiagnosticsNotification>(
+                        PublishDiagnosticsParams {
+                            uri,
+                            diagnostics,
+                            version,
+                        },
+                    );
+                };
                 let published = ruff_db::panic::catch_unwind(|| {
                     salsa::attach(&db, || {
-                        let diagnostics =
-                            snapshot.document().to_notebook_or_file(&db).map(|file| {
-                                compute_diagnostics(
-                                    &db,
-                                    file,
-                                    snapshot.encoding(),
-                                    snapshot.global_settings(),
-                                    snapshot.is_django_template(),
-                                    snapshot.transpile_verdicts(),
-                                )
-                            });
-                        let Some(diagnostics) = diagnostics else {
+                        let path = snapshot.document().notebook_or_file_path();
+                        if let Some(diagnostics) =
+                            api_lock_document_diagnostics(&db, path, snapshot.encoding())
+                        {
+                            publish(uri.clone(), Some(version), diagnostics);
+                            return;
+                        }
+                        let Some(file) = snapshot.document().to_notebook_or_file(&db) else {
+                            tracing::info!("No file found for snapshot for `{path}`");
                             return;
                         };
-                        let diagnostics = diagnostics
-                            .to_lsp_diagnostics(&db, snapshot.resolved_client_capabilities())
-                            .into_document_diagnostics(&uri);
-                        client.send_notification::<PublishDiagnosticsNotification>(
-                            PublishDiagnosticsParams {
-                                uri: uri.clone(),
-                                diagnostics,
-                                version: Some(version),
-                            },
+                        let diagnostics = compute_diagnostics(
+                            &db,
+                            file,
+                            snapshot.encoding(),
+                            snapshot.global_settings(),
+                            snapshot.is_django_template(),
+                            snapshot.transpile_verdicts(),
                         );
+                        match diagnostics
+                            .to_lsp_diagnostics(&db, snapshot.resolved_client_capabilities())
+                        {
+                            LspDiagnostics::TextDocument(diagnostics) => {
+                                publish(uri.clone(), Some(version), diagnostics);
+                            }
+                            LspDiagnostics::NotebookDocument(cell_diagnostics) => {
+                                #[expect(
+                                    clippy::iter_over_hash_type,
+                                    reason = "diagnostic notifications for distinct cell URIs are independent"
+                                )]
+                                for (cell, diagnostics) in cell_diagnostics {
+                                    let version = cell_versions.get(&cell).copied();
+                                    publish(cell, version, diagnostics);
+                                }
+                            }
+                        }
                     });
                 });
-                if let Err(error) = published
-                    && error.payload.downcast_ref::<salsa::Cancelled>().is_none()
-                {
-                    tracing::error!("Failed to publish the diagnostics of {uri}: {error}");
+                if let Err(error) = published {
+                    if error.payload.downcast_ref::<salsa::Cancelled>().is_some() {
+                        client.queue_action(Action::PublishDiagnostics { uri, version });
+                    } else {
+                        tracing::error!("Failed to publish the diagnostics of {uri}: {error}");
+                    }
                 }
             })
         },
@@ -576,17 +552,6 @@ impl TranspileVerdicts {
         let failure = transpile_failure(db, file).ok()?;
         self.lock().insert(file, (revision, failure.clone()));
         failure
-    }
-
-    /// whether [`Self::failure`] would have to transpile `file` to answer now
-    fn awaits_transpile(&self, db: &ProjectDatabase, file: File) -> bool {
-        file.source_type(db).is_basedpython()
-            && ty_project::should_check_semantics(db, file)
-            && !checked_has_error(&db.check_file(file))
-            && self
-                .lock()
-                .get(&file)
-                .is_none_or(|(known_at, _)| *known_at != salsa::plumbing::current_revision(db))
     }
 
     fn lock(

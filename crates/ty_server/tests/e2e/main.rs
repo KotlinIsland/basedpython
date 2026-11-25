@@ -127,7 +127,9 @@ use lsp_types::{
 use lsp_types::{FileRename, WillRenameFilesRequest};
 #[cfg(feature = "test-uv")]
 use ruff_db::system::System as _;
-use ruff_db::system::{OsSystem, SystemPath, SystemPathBuf, SystemVirtualPath, TestSystem};
+use ruff_db::system::{
+    Command, CommandExecutor, OsSystem, SystemPath, SystemPathBuf, SystemVirtualPath, TestSystem,
+};
 use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -301,6 +303,7 @@ impl TestServer {
         watch_file_system: bool,
         by: ByProgram,
         current_directory: Option<&SystemPath>,
+        held_commands: Option<crossbeam::channel::Receiver<()>>,
     ) -> Self {
         setup_tracing();
 
@@ -316,7 +319,14 @@ impl TestServer {
         });
 
         // Create test system and set environment variable overrides
-        let test_system = Arc::new(TestSystem::new(os_system));
+        let test_system = TestSystem::new(os_system.clone());
+        let test_system = Arc::new(match held_commands {
+            Some(released) => test_system.with_command_executor(HeldCommands {
+                released,
+                system: os_system,
+            }),
+            None => test_system,
+        });
         test_system.clear_env_vars();
         for (name, value) in env_vars {
             match value {
@@ -1466,6 +1476,7 @@ pub(crate) struct TestServerBuilder {
     watch_file_system: bool,
     by: ByProgram,
     current_directory: Option<SystemPathBuf>,
+    held_commands: Option<crossbeam::channel::Receiver<()>>,
 }
 
 impl TestServerBuilder {
@@ -1503,6 +1514,7 @@ impl TestServerBuilder {
             watch_file_system: false,
             by: ByProgram::default(),
             current_directory: None,
+            held_commands: None,
         })
     }
 
@@ -1538,6 +1550,14 @@ impl TestServerBuilder {
         self.initialization_options.get_or_insert_with(|| json!({}))["experimental"]["useUv"] =
             json!(use_uv);
         self
+    }
+
+    /// hold back every command the server runs, `uv` included, until the returned
+    /// [`CommandRelease`] is dropped, and then run each as it would have run
+    pub(crate) fn hold_commands(mut self) -> (Self, CommandRelease) {
+        let (release, released) = crossbeam::channel::bounded(0);
+        self.held_commands = Some(released);
+        (self, CommandRelease { _release: release })
     }
 
     /// Set an environment variable for the test server's system.
@@ -1977,7 +1997,32 @@ impl TestServerBuilder {
             self.watch_file_system,
             self.by,
             self.current_directory.as_deref(),
+            self.held_commands,
         )
+    }
+}
+
+/// lets the commands [`TestServerBuilder::hold_commands`] held back run, once dropped
+pub(crate) struct CommandRelease {
+    _release: crossbeam::channel::Sender<()>,
+}
+
+/// runs each command on `system` once the [`CommandRelease`] is dropped: nothing is ever sent, so
+/// `recv` waits until the sender is gone
+#[derive(Clone)]
+struct HeldCommands {
+    released: crossbeam::channel::Receiver<()>,
+    system: OsSystem,
+}
+
+impl CommandExecutor for HeldCommands {
+    fn execute(&self, command: Command) -> std::io::Result<std::process::Output> {
+        self.released.recv().ok();
+        self.system.execute(command)
+    }
+
+    fn dyn_clone(&self) -> Box<dyn CommandExecutor> {
+        Box::new(self.clone())
     }
 }
 

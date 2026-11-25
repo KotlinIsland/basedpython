@@ -51,6 +51,16 @@ impl Scheduler {
         }
     }
 
+    /// a scheduler whose worker queue holds `capacity` jobs, so that a test can fill it
+    #[cfg(test)]
+    pub(super) fn with_worker_queue(worker_threads: NonZeroUsize, capacity: usize) -> Self {
+        Self {
+            fmt_pool: thread::Pool::new(NonZeroUsize::MIN),
+            background_pool: thread::Pool::bounded(worker_threads, capacity),
+            search_lane: thread::Pool::unbounded(NonZeroUsize::MIN, "ty:search"),
+        }
+    }
+
     /// Dispatches a `task` by either running it as a blocking function or
     /// executing it on a background thread pool.
     pub(super) fn dispatch(

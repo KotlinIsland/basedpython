@@ -353,13 +353,14 @@ fn a_client_that_does_not_pull_diagnostics_is_published_the_lockfile_diagnostics
     assert_eq!(published.uri, api_lock);
     assert_eq!(published.diagnostics, vec![]);
 
-    // the module is published as it is opened, and as it is edited
+    // the module is published as it is opened, and as it is edited. the edit waits for the first:
+    // one that lands while the opened version is checked cancels that check
     server.open_text_document("project/main.py", "X: int = 1\n", 1);
+    let published = server.await_notification::<PublishDiagnosticsNotification>();
+    assert_ne!(published.uri, api_lock);
     replace(&mut server, "project/main.py", "X: str = \"\"\n", 2);
-    for _ in 0..2 {
-        let published = server.await_notification::<PublishDiagnosticsNotification>();
-        assert_ne!(published.uri, api_lock);
-    }
+    let published = server.await_notification::<PublishDiagnosticsNotification>();
+    assert_ne!(published.uri, api_lock);
     // and then every open document is published again, in no particular order
     let mut republished: Vec<_> = (0..2)
         .map(|_| server.await_notification::<PublishDiagnosticsNotification>())

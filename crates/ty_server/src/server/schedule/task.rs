@@ -108,6 +108,14 @@ impl Task {
         })
     }
 
+    /// runs the task on this thread, where the scheduler would have run a local task
+    pub(in crate::server) fn run_here(self, session: &mut Session, client: &Client) {
+        match self {
+            Task::Sync(SyncTask { func }) => func(session, client),
+            Task::Background(BackgroundTaskBuilder { builder, .. }) => builder(session)(client),
+        }
+    }
+
     /// Creates a local task that does nothing.
     pub(crate) fn nothing() -> Self {
         Self::sync(move |_, _| {})

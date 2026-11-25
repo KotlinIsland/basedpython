@@ -1098,6 +1098,123 @@ def foo(
     Ok(())
 }
 
+/// a module that takes the checker a while: long enough that the server reads the messages sent
+/// after opening it before its check is done
+fn slow_to_check() -> String {
+    let definition = "def fN(a: int, b: str = \"N\") -> list[int | str]:\n    return [a + N, b * a]\n\nyN = fN(len(str(fN(1))))\n\n";
+    (0..1500)
+        .map(|i| definition.replace('N', &i.to_string()))
+        .collect()
+}
+
+enum CommandLineRequest {}
+
+impl lsp_types::Request for CommandLineRequest {
+    type Params = serde_json::Value;
+    type Result = serde_json::Value;
+    const METHOD: lsp_types::LspRequestMethod<'static> =
+        lsp_types::LspRequestMethod::Custom("by/commandLine");
+    const MESSAGE_DIRECTION: lsp_types::MessageDirection =
+        lsp_types::MessageDirection::ClientToServer;
+}
+
+/// the check of an opened document runs beside the main loop, so a request the main loop answers
+/// itself is answered while the check runs, rather than after it
+#[test]
+fn a_document_s_check_does_not_hold_up_other_messages() -> Result<()> {
+    let slow = SystemPath::new("src/slow.py");
+    let text = slow_to_check();
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("src"), None)?
+        .with_file(slow, &text)?
+        .enable_pull_diagnostics(false)
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.open_text_document(slow, &text, 1);
+    server.send_request_await::<CommandLineRequest>(serde_json::Value::Null);
+    assert!(
+        !server
+            .notifications
+            .iter()
+            .any(|notification| notification.method
+                == <PublishDiagnosticsNotification as lsp_types::Notification>::METHOD.as_str()),
+        "the diagnostics were published before the server answered the next request"
+    );
+
+    let diagnostics = server
+        .try_await_notification::<PublishDiagnosticsNotification>(Some(Duration::from_secs(300)))?;
+    assert_eq!(diagnostics.uri, server.file_uri(slow));
+    assert_eq!(diagnostics.version, Some(1));
+    Ok(())
+}
+
+/// an edit that lands while the check of the version before it runs cancels that check: the
+/// diagnostics published are the edited version's alone
+#[test]
+fn an_edit_cancels_the_check_of_the_version_before_it() -> Result<()> {
+    let slow = SystemPath::new("src/slow.py");
+    let text = slow_to_check();
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("src"), None)?
+        .with_file(slow, &text)?
+        .enable_pull_diagnostics(false)
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.open_text_document(slow, &text, 1);
+    server.change_text_document(
+        slow,
+        vec![
+            lsp_types::TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
+                TextDocumentContentChangeWholeDocument {
+                    text: "x: int = \"one\"\n".to_string(),
+                },
+            ),
+        ],
+        2,
+    );
+
+    let diagnostics = server
+        .try_await_notification::<PublishDiagnosticsNotification>(Some(Duration::from_secs(300)))?;
+    assert_eq!(diagnostics.version, Some(2));
+    assert_eq!(diagnostics.diagnostics.len(), 1);
+    Ok(())
+}
+
+/// opening another document while the check of the first runs cancels that check, which is then
+/// worked out again: both documents' diagnostics are published
+#[test]
+fn opening_another_document_does_not_lose_the_diagnostics_of_the_first() -> Result<()> {
+    let slow = SystemPath::new("src/slow.py");
+    let other = SystemPath::new("src/other.py");
+    let text = slow_to_check();
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("src"), None)?
+        .with_file(slow, &text)?
+        .with_file(other, "x: int = \"one\"\n")?
+        .enable_pull_diagnostics(false)
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.open_text_document(slow, &text, 1);
+    server.open_text_document(other, "x: int = \"one\"\n", 1);
+
+    let mut published = BTreeMap::new();
+    for _ in 0..2 {
+        let diagnostics = server.try_await_notification::<PublishDiagnosticsNotification>(Some(
+            Duration::from_secs(60),
+        ))?;
+        published.insert(
+            diagnostics.uri,
+            (diagnostics.version, diagnostics.diagnostics.len()),
+        );
+    }
+    assert_eq!(published.get(&server.file_uri(slow)), Some(&(Some(1), 0)));
+    assert_eq!(published.get(&server.file_uri(other)), Some(&(Some(1), 1)));
+    Ok(())
+}
+
 fn collect_publish_diagnostic_notifications_with_versions(
     server: &mut TestServer,
     count: usize,
@@ -1292,6 +1409,9 @@ package = "invalid"
         Ok(())
     }
 
+    /// the environment is held pending until the test lets uv run: the diagnostics of the opened
+    /// script are worked out beside the main loop, and an environment that arrived before they
+    /// were would cancel them
     #[test]
     fn pushes_empty_diagnostics_while_the_initial_environment_is_pending() -> Result<()> {
         let workspace_root = SystemPath::new("src");
@@ -1309,11 +1429,11 @@ package = "invalid"
             ",
         );
 
-        let mut server = TestServerBuilder::new()?
+        let (builder, uv_release) = TestServerBuilder::new()?.hold_commands();
+        let mut server = builder
             .with_workspace(workspace_root, None)?
             .with_file(script, &source)?
             // Exclude the script from discovery so `didOpen` starts its first sync.
-            // `didOpen` publishes before the main loop can apply the sync result.
             .with_file(
                 "src/ty.toml",
                 r"
@@ -1331,6 +1451,7 @@ package = "invalid"
         let pending = server.await_notification::<PublishDiagnosticsNotification>();
         assert_eq!(pending.uri, server.file_uri(script));
         assert!(pending.diagnostics.is_empty());
+        drop(uv_release);
 
         let synchronized = server.await_notification::<PublishDiagnosticsNotification>();
         assert!(synchronized.diagnostics.iter().any(|diagnostic| {
