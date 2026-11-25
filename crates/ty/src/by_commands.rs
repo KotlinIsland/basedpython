@@ -15,6 +15,7 @@ use ruff_db::files::system_path_to_file;
 use ruff_db::system::{OsSystem, System as _, SystemPath, SystemPathBuf};
 use ruff_ranged_value::RangedValue;
 use ruff_text_size::TextRange;
+use ty_project::baseline::retain_visible_diagnostics;
 use ty_project::metadata::options::{EnvironmentOptions, Options, OutputFormat};
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::{Db, ProjectDatabase, ProjectMetadata};
@@ -1882,7 +1883,7 @@ pub(crate) fn cmd_compile(
     let mut checked_here: Vec<Diagnostic> = Vec::new();
     let mut blocked = false;
     for (_, file) in checked.iter().filter(|(path, _)| !is_by_source(path)) {
-        let found = check_db.check_file(*file);
+        let found = reported_by_check(check_db, *file);
         if found.iter().any(is_unusable_source) {
             blocked = true;
         }
@@ -1893,7 +1894,7 @@ pub(crate) fn cmd_compile(
     // check back from the database rather than repeating it, and reports it itself
     let mut checked_in_tree: Vec<Diagnostic> = Vec::new();
     for (_, file) in handles.iter().filter(|(path, _)| is_by_source(path)) {
-        let found = db.check_file(*file);
+        let found = reported_by_check(&db, *file);
         if found.iter().any(is_unusable_source) {
             blocked = true;
         }
@@ -2287,7 +2288,7 @@ pub(crate) fn cmd_transpile(
         db.project()
             .set_included_paths(&mut db, vec![sys_path.to_path_buf()]);
 
-        let mut diagnostics = db.check_file(file);
+        let mut diagnostics = reported_by_check(&db, file);
         let has_parse_error = diagnostics.iter().any(|d| {
             matches!(d.id(), DiagnosticId::InvalidSyntax) && d.severity() >= Severity::Error
         });
@@ -8830,6 +8831,15 @@ fn transpile_status(emitted: &Emitted) -> ExitStatus {
     } else {
         ExitStatus::Failure
     }
+}
+
+/// what the check of `file` reports, but the diagnostics a baseline suppresses, which `by check`
+/// does not show either. the project's own transpile leaves them out the same way, in
+/// [`by_stage::emit::check_and_transpile`]
+fn reported_by_check(db: &ProjectDatabase, file: ruff_db::files::File) -> Vec<Diagnostic> {
+    let mut diagnostics = db.check_file(file);
+    retain_visible_diagnostics(&mut diagnostics);
+    diagnostics
 }
 
 /// [`render_diagnostics_as`] in the full format, which every command but

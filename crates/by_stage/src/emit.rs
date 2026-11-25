@@ -25,6 +25,7 @@ use ruff_db::files::File;
 use ruff_db::panic::PanicActivity;
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
+use ty_project::baseline::retain_visible_diagnostics;
 use ty_project::metadata::options::{FloatLiteralLowering, Options};
 use ty_project::parallel::ParallelIteratorExt;
 use ty_project::{Db as _, ProjectDatabase};
@@ -273,8 +274,8 @@ pub fn check_and_transpile(
     })
 }
 
-/// every diagnostic the check of `handles` reports, and the files among them that cannot be
-/// transpiled at all
+/// every diagnostic the check of `handles` reports but those a baseline suppresses, which `by
+/// check` does not show either, and the files among them that cannot be transpiled at all
 fn check_all(
     db: &ProjectDatabase,
     handles: &[(PathBuf, ruff_db::files::File)],
@@ -314,10 +315,11 @@ fn check_all(
         .collect();
     let mut all_diagnostics: Vec<Diagnostic> = Vec::new();
     let mut unusable: Vec<ruff_db::files::File> = Vec::new();
-    for ((_, file), diags) in handles.iter().zip(checked) {
+    for ((_, file), mut diags) in handles.iter().zip(checked) {
         if diags.iter().any(is_unusable_source) {
             unusable.push(*file);
         }
+        retain_visible_diagnostics(&mut diags);
         all_diagnostics.extend(diags);
     }
     (all_diagnostics, unusable)

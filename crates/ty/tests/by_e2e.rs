@@ -996,6 +996,65 @@ fn build_and_transpile_refuse_a_misconfigured_project_as_check_does() {
 }
 
 #[test]
+fn run_build_transpile_and_compile_hide_what_a_baseline_suppresses_as_check_does() {
+    let dir = Scratch::new("by_cli_baseline_hides_suppressed_diagnostics");
+    fs::create_dir_all(&*dir).unwrap();
+    fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\n\
+         [tool.ty]\nbaseline = \"baseline.json\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("main.by"), "x: int = \"s\"\nprint(\"ran\", x)\n").unwrap();
+    fs::write(
+        dir.join("calc.py"),
+        "def twice(n: int) -> int:\n    return n * 2\n\n\ny: int = \"s\"\n",
+    )
+    .unwrap();
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+    let updated = by(&["check", "--update-baseline"]);
+    assert!(
+        updated.status.success(),
+        "the baseline takes the diagnostics\n{updated:?}"
+    );
+    let reported = |output: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let checked = by(&["check"]);
+    assert!(
+        checked.status.success() && !reported(&checked).contains("invalid-assignment"),
+        "the check hides what the baseline suppresses\n{checked:?}"
+    );
+    for command in [&["run", "main"][..], &["build"], &["transpile", "main.by"]] {
+        let output = by(command);
+        assert!(
+            output.status.success() && !reported(&output).contains("invalid-assignment"),
+            "`by {}` hides what the baseline suppresses, as `by check` does\n{output:?}",
+            command.join(" ")
+        );
+    }
+    let compiled = by(&["compile", "--emit-c-only", "calc.py"]);
+    if refused_for_python_version(&compiled) {
+        return;
+    }
+    assert!(
+        compiled.status.success() && !reported(&compiled).contains("invalid-assignment"),
+        "`by compile` hides what the baseline suppresses, as `by check` does\n{compiled:?}"
+    );
+}
+
+#[test]
 fn build_reads_a_django_setting_as_check_does() {
     // a setting takes its type from the project's settings module, which `manage.py` names
     // and the checker `by check` registers for django finds. django is written outside the
