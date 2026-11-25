@@ -16,6 +16,31 @@ behavioural rung, so a change the scoper cannot attribute exactly has to say so
 # # the module under test is the sibling script, imported the way pytest imports it
 # [tool.ty.environment]
 # extra-paths = ["."]
+#
+# # an inline `[tool.ty]` replaces the project's configuration, its overrides included,
+# # so the settings `pyproject.toml` gives every other script are repeated here
+# [tool.ty.project-manager]
+# script = "uv"
+#
+# [tool.ty.analysis]
+# return-type-inference = "always"
+#
+# [tool.ty.rules]
+# truthiness-test-of-none-union = "warn"
+# blanket-ignore-comment = "warn"
+# missing-type-argument = "warn"
+# possibly-unresolved-reference = "warn"
+# unsound-return = "warn"
+# unsound-yield = "warn"
+# unsupported-dynamic-base = "warn"
+# division-by-zero = "warn"
+# dynamic-function-decorator-return = "warn"
+# unsound-assignment = "warn"
+# redundant-condition-strict = "warn"
+# disjoint-cast = "warn"
+# missing-direct-dependency = "warn"
+# mismatched-enum-name = "warn"
+# mismatched-namedtuple-name = "warn"
 # ///
 
 from __future__ import annotations
