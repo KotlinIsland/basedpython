@@ -68,6 +68,10 @@ pub(crate) struct Project {
     apps: Vec<App>,
     commands: Vec<Command>,
     databases: Vec<Database>,
+    /// the settings whose value can't be told in full: what is read from one may be missing
+    /// some of it. left out where every setting read could be
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    undecided: Vec<String>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -92,12 +96,17 @@ pub(crate) struct App {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Model {
     symbol: Symbol,
-    #[serde(rename = "abstract")]
-    is_abstract: bool,
-    proxy: bool,
+    /// left out where whether django makes it abstract can't be told
+    #[serde(rename = "abstract", skip_serializing_if = "Option::is_none")]
+    is_abstract: Option<bool>,
+    /// left out where whether it is a proxy can't be told
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<bool>,
     fields: Vec<Field>,
     admins: Vec<Symbol>,
-    in_admin: bool,
+    /// left out where a registration that can't be read may register it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_admin: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -139,7 +148,9 @@ pub(crate) struct View {
     symbol: Symbol,
     kind: String,
     routes: Vec<String>,
-    templates: Vec<Symbol>,
+    /// left out where which templates it renders can't be told
+    #[serde(skip_serializing_if = "Option::is_none")]
+    templates: Option<Vec<Symbol>>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -245,6 +256,7 @@ impl Links<'_> {
                 .into_iter()
                 .map(|database| self.database(database))
                 .collect(),
+            undecided: project.undecided,
         })
     }
 
@@ -331,7 +343,7 @@ impl Links<'_> {
             symbol: self.symbol(view.symbol)?,
             kind: view.kind.as_str().to_string(),
             routes: view.routes,
-            templates: self.symbols(view.templates),
+            templates: view.templates.map(|templates| self.symbols(templates)),
         })
     }
 

@@ -16,19 +16,27 @@ What is compared is what django keeps a registry of once it is set up:
 - the installed apps, by label and name, in order (`apps.get_app_configs()`)
 - the concrete models of each app (`apps.get_models()`); `by` lists abstract models too, flagged,
   and those are left out of the comparison
-- each model's own fields, auto-created ones left out (`_meta.local_fields` and
-  `local_many_to_many`), with the field class, and for a relation its kind, its target's label and
-  its reverse accessor (`remote_field.get_accessor_name()`)
+- the abstract models the registered ones inherit from, and which models are proxies
+- each model's own fields, auto-created ones left out (`_meta.local_fields`,
+  `local_many_to_many` and `private_fields`), with the field class, and for a relation other than a
+  private field its kind, its target's label and its reverse accessor
+  (`remote_field.get_accessor_name()`)
+- the order of each model's fields, as their `creation_counter` orders them, and for a field
+  copied from an abstract model, that model: the base whose field has the same `creation_counter`
 - the admin registry (`admin.site._registry`): each model with the class registering it, or
-  django's default `ModelAdmin`
+  django's default `ModelAdmin`, once the url tree is imported, as a running server has it
 - the management commands, with the label of the app defining each (`get_commands()`)
 - `DATABASES`, as the settings write it
 - the url tree: each route the resolver serves with the view handling it, for views in the
   project's own apps
 - the receivers of django's own model signals, for receivers in the project's own apps
+- the templates each class-based view of the project's own apps renders, where its
+  `get_template_names()` answers without a request
 
 Every section is printed in both directions, "django has, we lack" and "we have, django lacks",
-even when both are empty. The exit status is 1 when any section differs.
+even when both are empty. What `by` leaves undecided is not compared but listed: the settings it
+names in `undecided`, the models whose `inAdmin` or `abstract` it leaves out, and the views whose
+`templates` it leaves out. The exit status is 1 when any section differs.
 """
 
 from __future__ import annotations
@@ -57,6 +65,13 @@ from django.core.management import get_commands
 from django.db.models import signals
 from django.urls import URLPattern, URLResolver, get_resolver
 
+# a running server has imported its url tree, whose modules may register with the admin and
+# connect receivers too: what is compared is what django holds once it has
+try:
+    get_resolver().url_patterns
+except Exception:
+    pass
+
 project_path = os.path.realpath(project)
 venv_paths = [os.path.realpath(path) for path in sys.path if "site-packages" in path]
 
@@ -75,14 +90,57 @@ def own_app(module):
 
 out = {"apps": [[config.label, config.name] for config in apps.get_app_configs()]}
 
+def hidden(rel):
+    # `hidden` is a property from django 6.1, `is_hidden()` before it
+    return rel.hidden if hasattr(rel, "hidden") else rel.is_hidden()
+
+
+def abstract_bases(model):
+    return [
+        base for base in model.__mro__[1:]
+        if isinstance(getattr(base, "_meta", None), type(model._meta)) and base._meta.abstract
+    ]
+
+
+def label_of(model):
+    return f"{model._meta.app_label}.{model.__name__}"
+
+
+abstract = set()
+proxies = set()
 models = []
 for model in apps.get_models():
+    bases = abstract_bases(model)
+    abstract.update(label_of(base) for base in bases)
+    if model._meta.proxy:
+        proxies.add(model._meta.label)
     fields = []
-    for field in model._meta.local_fields + model._meta.local_many_to_many:
-        if field.auto_created:
-            continue
+    private = list(model._meta.private_fields)
+    # a generic relation or foreign key is a private field, declared on the model all the same
+    own = sorted(
+        (
+            field
+            for field in model._meta.local_fields
+            + model._meta.local_many_to_many
+            + private
+            if not field.auto_created
+        ),
+        key=lambda field: field.creation_counter,
+    )
+    for field in own:
         entry = {"name": field.name, "kind": type(field).__name__}
-        if field.is_relation and field.related_model is not None:
+        # each abstract model between the declaring one and this keeps a copy of the field with
+        # its `creation_counter`; the one furthest along the mro declares it
+        declaring = [
+            base for base in bases
+            if any(
+                inherited.name == field.name and inherited.creation_counter == field.creation_counter
+                for inherited in base._meta.local_fields + base._meta.local_many_to_many
+            )
+        ]
+        if declaring:
+            entry["inheritedFrom"] = label_of(declaring[-1])
+        if field.is_relation and field.related_model is not None and field not in private:
             if field.many_to_many:
                 kind = "manyToMany"
             elif field.one_to_one:
@@ -93,11 +151,14 @@ for model in apps.get_models():
             entry["relation"] = {
                 "kind": kind,
                 "target": related._meta.label if not isinstance(related, str) else related,
-                "relatedName": field.remote_field.get_accessor_name(),
+                # a hidden relation has no accessor, whatever `get_accessor_name` answers
+                "relatedName": None if hidden(field.remote_field) else field.remote_field.get_accessor_name(),
             }
         fields.append(entry)
     models.append({"label": model._meta.label, "fields": fields})
 out["models"] = models
+out["abstract"] = sorted(abstract)
+out["proxies"] = sorted(proxies)
 
 registry = {}
 if apps.is_installed("django.contrib.admin"):
@@ -126,6 +187,20 @@ for alias, entry in conf.DATABASES.items():
 out["databases"] = databases
 
 
+def templates_of(callback):
+    view_class = getattr(callback, "view_class", None)
+    if view_class is None or not hasattr(view_class, "get_template_names"):
+        return None
+    try:
+        view = view_class(**getattr(callback, "view_initkwargs", {}))
+        view.request = None
+        view.object = None
+        view.object_list = None
+        return list(view.get_template_names())
+    except Exception:
+        return None
+
+
 def walk(patterns, prefix):
     for pattern in patterns:
         part = str(pattern.pattern)
@@ -136,24 +211,30 @@ def walk(patterns, prefix):
         elif isinstance(pattern, URLPattern):
             callback = pattern.callback
             view = getattr(callback, "view_class", callback)
-            yield view, "/" + prefix + part
+            yield view, "/" + prefix + part, callback
 
 
 def routes():
     found = []
-    for view, path in walk(get_resolver().url_patterns, ""):
+    templates = []
+    for view, path, callback in walk(get_resolver().url_patterns, ""):
         module = getattr(view, "__module__", None)
         if module is None or own_app(module) is None:
             continue
-        found.append([view.__qualname__.rsplit(".", 1)[-1], path])
-    return found
+        name = view.__qualname__.rsplit(".", 1)[-1]
+        found.append([name, path])
+        names = templates_of(callback)
+        if names is not None:
+            templates.append([name, path, names])
+    return found, templates
 
 
 # importing the urlconf runs the project's views modules, which may need a service running
 try:
-    out["routes"] = routes()
+    out["routes"], out["templates"] = routes()
 except Exception as error:
     out["routes"] = {"error": f"{type(error).__name__}: {error}"}
+    out["templates"] = out["routes"]
 
 senders = {id(model): model._meta.label for model in apps.get_models()}
 receivers = []
@@ -321,6 +402,12 @@ def django_side(python: Path, root: Path, settings: str) -> dict[str, Any]:
     return json.loads(completed.stdout.splitlines()[-1])
 
 
+# what by leaves undecided, listed rather than compared
+UNDECIDED: list[str] = []
+# the models whose `inAdmin` by leaves out, which the registry is not compared for
+UNDECIDED_REGISTRY: set[str] = set()
+
+
 def ours(project: dict[str, Any]) -> dict[str, set[tuple[Any, ...]]]:
     apps = project["apps"]
     found: dict[str, set[tuple[Any, ...]]] = {
@@ -335,15 +422,33 @@ def ours(project: dict[str, Any]) -> dict[str, set[tuple[Any, ...]]]:
         "databases": set(),
         "routes": set(),
         "receivers": set(),
+        "abstract": set(),
+        "proxies": set(),
+        "field order": set(),
+        "inherited fields": set(),
+        "templates": set(),
     }
     for app in apps:
         for model in app["models"]:
-            if model["abstract"]:
-                continue
             label = f"{app['label']}.{model['symbol']['name']}"
+            if "abstract" not in model:
+                UNDECIDED.append(f"abstract: {label}")
+                continue
+            if model["abstract"]:
+                found["abstract"].add((label,))
+                continue
             found["models"].add((label,))
+            if model.get("proxy"):
+                found["proxies"].add((label,))
+            found["field order"].add(
+                (label, tuple(field["symbol"]["name"] for field in model["fields"]))
+            )
             for field in model["fields"]:
                 found["fields"].add((label, field["symbol"]["name"], field["kind"]))
+                if "inheritedFrom" in field:
+                    found["inherited fields"].add(
+                        (label, field["symbol"]["name"], field["inheritedFrom"])
+                    )
                 relation = field.get("relation")
                 if relation is not None:
                     found["relations"].add(
@@ -355,12 +460,28 @@ def ours(project: dict[str, Any]) -> dict[str, set[tuple[Any, ...]]]:
                             relation.get("relatedName"),
                         )
                     )
-            if model["inAdmin"]:
+            if "inAdmin" not in model:
+                UNDECIDED.append(f"inAdmin: {label}")
+                UNDECIDED_REGISTRY.add(label)
+            elif model["inAdmin"]:
                 admins = [admin["name"] for admin in model["admins"]]
                 found["admin registry"].add((label, admins[0] if admins else None))
         for view in app["views"]:
             for route in view["routes"]:
                 found["routes"].add((view["symbol"]["name"], route))
+            if view["kind"] != "class":
+                continue
+            if "templates" not in view:
+                UNDECIDED.append(f"templates: {view['symbol']['name']}")
+                continue
+            for route in view["routes"]:
+                found["templates"].add(
+                    (
+                        view["symbol"]["name"],
+                        route,
+                        tuple(t["name"] for t in view["templates"]),
+                    )
+                )
         for receiver in app["receivers"]:
             found["receivers"].add(
                 (receiver["signal"], receiver["symbol"]["name"], receiver.get("sender"))
@@ -382,10 +503,15 @@ def theirs(django: dict[str, Any]) -> dict[str, set[tuple[Any, ...]] | None]:
     models: set[tuple[Any, ...]] = set()
     fields: set[tuple[Any, ...]] = set()
     relations: set[tuple[Any, ...]] = set()
+    order: set[tuple[Any, ...]] = set()
+    inherited: set[tuple[Any, ...]] = set()
     for model in django["models"]:
         models.add((model["label"],))
+        order.add((model["label"], tuple(field["name"] for field in model["fields"])))
         for field in model["fields"]:
             fields.add((model["label"], field["name"], field["kind"]))
+            if "inheritedFrom" in field:
+                inherited.add((model["label"], field["name"], field["inheritedFrom"]))
             relation = field.get("relation")
             if relation is not None:
                 relations.add(
@@ -405,7 +531,9 @@ def theirs(django: dict[str, Any]) -> dict[str, set[tuple[Any, ...]] | None]:
         "fields": fields,
         "relations": relations,
         "admin registry": {
-            (label, admin) for label, admin in django["registry"].items()
+            (label, admin)
+            for label, admin in django["registry"].items()
+            if label not in UNDECIDED_REGISTRY
         },
         "commands": set(django["commands"].items()),
         "databases": {
@@ -418,6 +546,15 @@ def theirs(django: dict[str, Any]) -> dict[str, set[tuple[Any, ...]] | None]:
             else None
         ),
         "receivers": {tuple(receiver) for receiver in django["receivers"]},
+        "abstract": {(label,) for label in django["abstract"]},
+        "proxies": {(label,) for label in django["proxies"]},
+        "field order": order,
+        "inherited fields": inherited,
+        "templates": (
+            {(name, path, tuple(names)) for name, path, names in django["templates"]}
+            if isinstance(django["templates"], list)
+            else None
+        ),
     }
 
 
@@ -467,8 +604,8 @@ def main() -> int:
     print(f"by answered in {elapsed:.2f}s; comparing the project of {settings}")
 
     django_answer = django_side(arguments.python, arguments.project, settings)
-    django = theirs(django_answer)
     by = ours(project)
+    django = theirs(django_answer)
     differs = False
     for section, ours_section in by.items():
         theirs_section = django[section]
@@ -486,6 +623,11 @@ def main() -> int:
         print("we have, django lacks:" + ("" if extra else " (none)"))
         for item in extra:
             print(f"  {item}")
+    print(f"\n== undecided by by: {len(UNDECIDED) + len(project.get('undecided', []))}")
+    for setting in project.get("undecided", []):
+        print(f"  setting: {setting}")
+    for item in UNDECIDED:
+        print(f"  {item}")
     return 1 if differs else 0
 
 

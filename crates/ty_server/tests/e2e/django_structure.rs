@@ -60,18 +60,35 @@ const DJANGO: &[(&str, &str)] = &[
         "from django.contrib.admin.options import ModelAdmin\nfrom django.contrib.admin.sites import site\n",
     ),
     (
+        "django/contrib/admin/apps.py",
+        "from django.apps import AppConfig\n\nclass SimpleAdminConfig(AppConfig):\n    default = False\n    default_site = 'django.contrib.admin.sites.AdminSite'\n    name = 'django.contrib.admin'\n\nclass AdminConfig(SimpleAdminConfig):\n    default = True\n",
+    ),
+    ("django/utils/__init__.py", ""),
+    (
+        "django/utils/functional.py",
+        "class LazyObject:\n    _wrapped = None\n\n    def __getattr__(self, name):\n        return getattr(self._wrapped, name)\n",
+    ),
+    (
         "django/contrib/admin/options.py",
         "class BaseModelAdmin: ...\nclass ModelAdmin(BaseModelAdmin): ...\n",
     ),
+    // `admin.site` as django writes it: a `LazyObject` whose attributes the checker can't follow
     (
         "django/contrib/admin/sites.py",
-        "class AdminSite:\n    def register(self, model_or_iterable, admin_class=None, **options): ...\n\nsite = AdminSite()\n",
+        "from django.utils.functional import LazyObject\n\nclass AdminSite:\n    def register(self, model_or_iterable, admin_class=None, **options): ...\n\nclass DefaultAdminSite(LazyObject):\n    def _setup(self):\n        self._wrapped = AdminSite()\n\nsite = DefaultAdminSite()\n",
     ),
 ];
 
-/// a project of one app, `polls`, with a model pointing at another and an admin registering it,
-/// in a virtual environment with django installed
+/// a project of one app, `polls`, beside django's admin, with a model pointing at another and an
+/// admin registering it, in a virtual environment with django installed
 fn polls() -> Result<TestServer> {
+    polls_with(
+        "from django.contrib import admin\n\nfrom .models import Question\n\nclass QuestionAdmin(admin.ModelAdmin): ...\n\nadmin.site.register(Question, QuestionAdmin)\n",
+    )
+}
+
+/// [`polls`], with `admin` for its admin module
+fn polls_with(admin: &str) -> Result<TestServer> {
     let builder = TestServerBuilder::new()?;
     let home = builder.file_path("base/bin");
     let python = if cfg!(windows) {
@@ -98,17 +115,14 @@ fn polls() -> Result<TestServer> {
         .with_file("project/site_config/__init__.py", "")?
         .with_file(
             "project/site_config/settings.py",
-            "INSTALLED_APPS = ['polls']\n\nDATABASES = {'default': {'ENGINE': 'django.db.backends.postgresql', 'NAME': 'polls', 'PASSWORD': 'not sent'}}\n",
+            "INSTALLED_APPS = ['django.contrib.admin', 'polls']\n\nDATABASES = {'default': {'ENGINE': 'django.db.backends.postgresql', 'NAME': 'polls', 'PASSWORD': 'not sent'}}\n",
         )?
         .with_file("project/polls/__init__.py", "")?
         .with_file(
             "project/polls/models.py",
             "from django.db import models\n\nclass Question(models.Model):\n    text = models.CharField(max_length=200)\n\nclass Choice(models.Model):\n    question = models.ForeignKey(Question, on_delete=models.CASCADE, related_name='choices')\n",
         )?
-        .with_file(
-            "project/polls/admin.py",
-            "from django.contrib import admin\n\nfrom .models import Question\n\nclass QuestionAdmin(admin.ModelAdmin): ...\n\nadmin.site.register(Question, QuestionAdmin)\n",
-        )?;
+        .with_file("project/polls/admin.py", admin)?;
     for (path, contents) in DJANGO {
         builder = builder.with_file(format!("{SITE_PACKAGES}/{path}"), *contents)?;
     }
@@ -152,8 +166,10 @@ fn a_django_project_lists_its_apps_with_their_models_and_admins() -> Result<()> 
         }])
     );
 
-    let polls = &project["apps"][0];
-    assert_eq!(project["apps"].as_array().map(Vec::len), Some(1));
+    let polls = &project["apps"][1];
+    assert_eq!(project["apps"].as_array().map(Vec::len), Some(2));
+    assert_eq!(project["apps"][0]["label"], "admin");
+    assert_eq!(project.get("undecided"), None);
     assert_eq!(polls["label"], "polls");
     assert_eq!(polls["external"], false);
     let models: Vec<String> = polls["models"]
@@ -213,5 +229,21 @@ fn a_project_without_a_settings_module_answers_null() -> Result<()> {
 
     let response = server.send_request_await::<DjangoStructure>(json!({}));
     assert_eq!(response, Value::Null);
+    Ok(())
+}
+
+#[cfg_attr(windows, ignore = "site-packages layout inference is Unix-only")]
+#[test]
+fn whether_a_model_is_in_the_admin_is_left_out_where_a_registration_cannot_be_read() -> Result<()> {
+    let mut server = polls_with(
+        "from django.contrib import admin\n\nfrom . import models\n\nadmin.site.register(models.Question)\nadmin.site.register(*[models.Choice])\n",
+    )?;
+    let response = server.send_request_await::<DjangoStructure>(json!({}));
+
+    let models = &response["projects"][0]["apps"][1]["models"];
+    assert_eq!(models[0]["symbol"]["name"], "Question");
+    assert_eq!(models[0]["inAdmin"], true);
+    assert_eq!(models[1]["symbol"]["name"], "Choice");
+    assert_eq!(models[1].get("inAdmin"), None, "{:#}", models[1]);
     Ok(())
 }

@@ -544,6 +544,9 @@ pub(crate) struct DjangoRoute<'db> {
     pub(crate) handler: ResolvedDefinition<'db>,
     /// the `path(...)` or `re_path(...)` call
     pub(crate) declaration: FileRange,
+    /// the `View.as_view(...)` call that makes a class the view, with the attributes it sets on
+    /// each instance
+    pub(crate) as_view: Option<FileRange>,
 }
 
 /// every route of the url tree django walks from the urlconf module `root`
@@ -678,7 +681,8 @@ impl<'db> DjangoWalk<'db> {
                     if let ast::Expr::Attribute(as_view) = view_call.func.as_ref()
                         && let Some(class) = single_definition(model, &as_view.value)
                     {
-                        self.route(file, call, &parts, &class);
+                        let as_view = FileRange::new(file.file(self.db), view_call.range());
+                        self.route(file, call, &parts, &class, Some(as_view));
                     }
                     return;
                 }
@@ -686,7 +690,7 @@ impl<'db> DjangoWalk<'db> {
             }
         }
         if let Some(handler) = single_definition(model, view) {
-            self.route(file, call, &parts, &handler);
+            self.route(file, call, &parts, &handler, None);
         }
     }
 
@@ -737,6 +741,7 @@ impl<'db> DjangoWalk<'db> {
         call: &ast::ExprCall,
         parts: &[RoutePart],
         handler: &ResolvedDefinition<'db>,
+        as_view: Option<FileRange>,
     ) {
         // django matches a route against the path without its leading slash, and a regular
         // expression's anchors say where the part it matches starts and stops, which joined
@@ -756,6 +761,7 @@ impl<'db> DjangoWalk<'db> {
             path: format!("/{path}"),
             handler: handler.clone(),
             declaration: FileRange::new(file.file(self.db), call.range()),
+            as_view,
         });
     }
 }

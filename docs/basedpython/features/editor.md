@@ -1980,6 +1980,7 @@ type DjangoProject = {
   apps: DjangoApp[]           // INSTALLED_APPS, in their order
   commands: { name: string; app: string; help?: string; symbol?: Symbol }[]
   databases: { alias: string; engine: string; name?: string; host?: string; port?: string; user?: string; symbol?: Symbol }[]
+  undecided?: string[]        // settings whose value can't be told in full: "INSTALLED_APPS"
 }
 
 type DjangoApp = {
@@ -1988,9 +1989,9 @@ type DjangoApp = {
   config?: Symbol
   module?: Symbol
   external: boolean
-  models: { symbol: Symbol; abstract: boolean; proxy: boolean; fields: DjangoField[]; admins: Symbol[]; inAdmin: boolean }[]
+  models: { symbol: Symbol; abstract?: boolean; proxy?: boolean; fields: DjangoField[]; admins: Symbol[]; inAdmin?: boolean }[]
   admins: { symbol: Symbol; models: string[]; registered?: boolean; inline: boolean }[]
-  views: { symbol: Symbol; kind: "function" | "class"; routes: string[]; templates: Symbol[] }[]
+  views: { symbol: Symbol; kind: "function" | "class"; routes: string[]; templates?: Symbol[] }[]
   forms: Symbol[]
   serializers: Symbol[]
   receivers: { symbol: Symbol; signal: string; sender?: string }[]
@@ -2014,46 +2015,69 @@ entry: a package whose `apps` module holds one `AppConfig` subclass that does no
 class; `label` and `name` are the config's. an app outside the project is `external`, and
 lists its models only.
 
-an app's models are those django has registered once it is set up: the model classes
-made by each installed app's `models` module, by each of the project's apps' `admin`
-module where django's admin discovers it, and by the modules of the project, or of the
-importing app, that those import, in the order they run, each read from the module python
-imports rather than a stub beside it; a model is listed under its `Meta.app_label`, or the
-app whose package holds it. its `fields` are those django gives it as its own, in
+what django registers is what running its modules registers, so only the modules django
+imports count, in the order it imports them: the settings module, each installed app's
+module and its `apps` module, each app's `models` module, what each app config's `ready`
+imports, the `admin` module of every installed app where the admin's autodiscovery runs
+(`django.contrib.admin` installed with its default `AdminConfig`, or `admin.autodiscover()`
+called), and last `ROOT_URLCONF`'s url tree, each with whatever it imports, `include("...")`
+and `import_module("...")` among it. of each module, what python runs as it imports it is
+read: its top level and its class bodies, not its function bodies, and code in a branch whose
+test can't be told, a loop or an `except` clause may or may not run. a module of the
+project's, or of an installed app's package, is read, each from the module python imports
+rather than a stub beside it; a library's other modules are taken to register nothing with
+django.
+
+an app's models are the model classes the modules django runs make, in the order they run; a
+model is listed under its `Meta.app_label`, or the app whose package holds it, and a model
+another stands in for, as `auth.User` does where `AUTH_USER_MODEL` names another model
+(its `Meta.swappable`), is not listed. `abstract` and `proxy` are left out where whether
+django makes it so can't be told. its `fields` are those django gives it as its own, in
 the order django keeps them, those copied from an abstract model first with
 `inheritedFrom`; `type` is what reading the field off an instance gives, which only a
 field class that says so declares (django-stubs do, django's own source does not). a
 relation's `target` is the model its `to` argument names, a string such as `"self"` or
 `"app_label.Model"` resolved as django resolves it, and `relatedName` is the accessor
 django adds to the target, the default `<model>_set` included and left out for a hidden
-relation or an abstract model. `admins` and `inAdmin` come from every registration with an
-admin site in the project's modules, `@admin.register(...)` or `site.register(...)`, with
-`site.unregister(...)` undoing one; an installed app's own registrations, such as those of
-`django.contrib.auth.admin`, are not read, so a model of an external app is in the admin only
-where the project registers it. an admin class says `registered: false` only when every
-registration could be read and none registers it.
+relation, a symmetrical many-to-many to its own model, and an abstract model; it is the
+accessor the checker gives the target. `admins` and `inAdmin` are what `admin.site` holds
+once django is set up: each registration that runs, `@admin.register(...)` or
+`site.register(...)`, with `site.unregister(...)` undoing one, a registration with another
+site leaving it alone. `admin.site` is the `LazyObject` django makes it, so without
+django-stubs a call of its `register` is read as the `register` of the site class the
+admin app config's `default_site` names. `inAdmin` is left out where a registration that
+may or may not run, or can't be read, may register the model, and an admin class says
+`registered: false` only when every registration could be read and none registers it.
 
 an app's views are the functions and classes a route of `ROOT_URLCONF`'s url tree reaches,
 read as `by/endpoints` reads it, with every path that reaches each, and the templates it
-renders: a class's `template_name`, and a function's `render(request, "...")`,
-`render_to_string("...")` and `TemplateResponse(request, "...")` in its own body, each found
-as the template loader finds it. forms are the subclasses of django's `BaseForm`,
+renders: for a class, the `template_name` a route's `as_view(template_name=...)` gives it or
+else its own, or where it overrides `get_template_names()`, the strings that returns; for a
+function, its `render(request, "...")`, `render_to_string("...")` and
+`TemplateResponse(request, "...")` in its own body; each found as the template loader finds
+it, and `templates` left out where what a view renders can't be told. forms are the subclasses of django's `BaseForm`,
 serializers those of rest framework's `BaseSerializer`, receivers the functions a
-`@receiver(...)` or a `signal.connect(...)` connects, with the signal by its name when it is
-django's own and its dotted path otherwise, and commands an app's `management/commands`
-modules. the project's `commands` are every command `manage.py` runs, as django's
+`@receiver(...)` or a `signal.connect(...)` that django runs connects, with the signal by its
+name when it is django's own and its dotted path otherwise, and commands an app's
+`management/commands` modules. the project's `commands` are every command `manage.py` runs, as django's
 `get_commands` finds them, an app earlier in `INSTALLED_APPS` taking a name from a later one,
 and `databases` are `DATABASES` as the settings write them, without a password; a sqlite
 `name` is the file the settings build from `__file__` through `pathlib` or `os.path`.
 
 every part is read through what the code means: a class's role is a base it inherits from,
 a registration, a receiver or a render a call that resolves to django's own function or
-method, and a setting the value the checker says the settings module binds it to, followed
-through `from .base import *` and the names a list is built from. what cannot be told is
-left out rather than guessed: an app whose config cannot be decided, a model whose
-abstractness or app cannot be read, a field django may or may not give a model, a relation
-whose target is not a model or a string naming one, and a setting whose value is not
-written out
+method, whatever name it is imported as, and a setting the value running the settings
+module gives it: assignments, `+=`, `list.append`, `extend`, `insert` and `remove`,
+`dict.update`, item assignments, `from .base import *` and the other imports of the
+project's own modules, a branch taken where the checker knows its test, and django's
+default from `django.conf.global_settings` for a setting the module leaves alone. where
+python may or may not run what changes a setting, or a setting's value is handed to code
+that is not read, its value can't be told, and the setting is named in `undecided`: what is
+read from it, such as the apps an `INSTALLED_APPS` holds besides one that can't be read or
+found, may be missing some of it. what cannot be told is left out rather than guessed: an
+app whose config cannot be decided, a model whose abstractness or app cannot be read, a
+field django may or may not give a model, and a relation whose target is not a model or a
+string naming one
 
 ## merges and diffs
 
