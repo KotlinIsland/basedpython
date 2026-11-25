@@ -14244,8 +14244,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 // the constraints on the receiver's generic context formed by the arguments to
                 // this bound method call
                 let constraints: Vec<_> = inferred
-                    .into_bindings()
-                    .iter_flat()
+                    .iter()
+                    .flat_map(|(bindings, _)| bindings.iter_flat())
                     .flat_map(CallableBinding::matching_overloads)
                     .filter_map(|(_, identity_overload)| {
                         identity_overload.partial_specialization(db, env)
@@ -14269,13 +14269,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 ) {
                     FluidWidening::Untracked => true,
                     FluidWidening::NoSolution => false,
-                    FluidWidening::Widened(widened) => self.fluid_receiver_call_is_valid(
-                        attribute,
-                        arguments,
-                        call_arguments,
-                        call_expression_tcx,
-                        widened,
-                    ),
+                    FluidWidening::Widened(widened) => {
+                        inferred.iter().any(|(_, probed_arguments)| {
+                            self.fluid_receiver_call_is_valid(
+                                attribute,
+                                probed_arguments,
+                                call_expression_tcx,
+                                widened,
+                            )
+                        })
+                    }
                 };
                 if adopt {
                     self.collection_use_constraints
@@ -14289,11 +14292,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     /// whether a bound method call checks clean once its receiver is `receiver`: the view a
     /// fluid receiver widens to, which it adopts only if the call is valid under it
+    ///
+    /// the call is checked with the argument types the probe of the receiver's constraints
+    /// inferred, the types the widened view was solved from, rather than by inferring the
+    /// arguments again: an argument that is itself such a call would probe its own receiver once
+    /// more for every enclosing one, which is exponential in the depth of the nesting
     fn fluid_receiver_call_is_valid(
-        &mut self,
+        &self,
         attribute: &ast::ExprAttribute,
-        arguments: &ast::Arguments,
-        call_arguments: &mut CallArguments<'_, 'db>,
+        arguments: &CallArguments<'_, 'db>,
         call_expression_tcx: TypeContext<'db>,
         receiver: Type<'db>,
     ) -> bool {
@@ -14305,18 +14312,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         else {
             return false;
         };
-        let bindings =
-            method
-                .inner_type()
-                .bindings(db, env)
-                .match_parameters(db, env, call_arguments);
-        self.speculate_without_diagnostics()
-            .infer_and_check_argument_types(
-                ArgumentsIter::from_ast(arguments),
-                call_arguments,
-                &mut |builder, (_, expr, tcx)| builder.infer_expression(expr, tcx),
-                bindings,
+        let constraints = ConstraintSetBuilder::new();
+        method
+            .inner_type()
+            .bindings(db, env)
+            .match_parameters(db, env, arguments)
+            .check_types(
+                db,
+                env,
+                &constraints,
+                arguments,
                 call_expression_tcx,
+                &self.dataclass_field_specifiers,
             )
             .is_ok()
     }

@@ -2980,6 +2980,28 @@ fn benchmark_fluid_many_widenings(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[fluid_many_widenings]", &code);
 }
 
+fn benchmark_fluid_nested_widening_calls(criterion: &mut Criterion) {
+    const DEPTH: usize = 16;
+
+    // Each `aN.append(...)` widens a fluid specialization candidate by its argument, and the
+    // argument of all but the innermost is the call on the binding before it:
+    // `a2.append(a1.append(a0.append("s")))`. Whether the call is valid under the specialization
+    // it widens to is decided from the argument types already inferred for it; inferring the
+    // arguments again for that check makes each call infer its argument once more for every
+    // enclosing call, which is exponential in the depth of the nesting.
+    let mut code = String::new();
+    for i in 0..DEPTH {
+        writeln!(&mut code, "a{i} = [1]").ok();
+    }
+    let mut call = "'s'".to_string();
+    for i in 0..DEPTH {
+        call = format!("a{i}.append({call})");
+    }
+    writeln!(&mut code, "{call}").ok();
+
+    benchmark_micro_case(criterion, "ty_micro[fluid_nested_widening_calls]", &code);
+}
+
 struct PreparedProject<'a> {
     project: InstalledProject<'a>,
     fs: MemoryFileSystem,
@@ -3202,6 +3224,7 @@ criterion_group!(
     benchmark_typeis_narrowing,
     benchmark_repeated_statement_calls,
     benchmark_fluid_many_widenings,
+    benchmark_fluid_nested_widening_calls,
     benchmark_diagnostic_range_reachability,
     benchmark_repeated_suppressing_context_managers,
     benchmark_repeated_narrowed_assignments,
