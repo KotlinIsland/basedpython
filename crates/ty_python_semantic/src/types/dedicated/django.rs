@@ -373,14 +373,22 @@ pub(crate) enum StringArgument {
 
 impl StringArgument {
     /// the name django builds from a related-name argument, formatting it with
-    /// the declaring model's lowercased class name. an empty string is falsy,
-    /// so django treats it exactly as a missing one
-    fn related_name(&self, class_name: &str, allow_model_name: bool) -> RelatedName {
+    /// the declaring model's lowercased class name and its app label, where that
+    /// is known. an empty string is falsy, so django treats it exactly as a
+    /// missing one
+    fn related_name(
+        &self,
+        class_name: &str,
+        app_label: Option<&str>,
+        allow_model_name: bool,
+    ) -> RelatedName {
         match self {
             Self::Absent => RelatedName::Absent,
             Self::Literal(value) if value.is_empty() => RelatedName::Absent,
-            Self::Literal(value) => NamePattern::format(value, class_name, allow_model_name)
-                .map_or(RelatedName::Unreadable, RelatedName::Known),
+            Self::Literal(value) => {
+                NamePattern::format(value, class_name, app_label, allow_model_name)
+                    .map_or(RelatedName::Unreadable, RelatedName::Known)
+            }
             Self::Dynamic => RelatedName::Unreadable,
         }
     }
@@ -1791,9 +1799,10 @@ fn date_navigation_method<'db>(
 
 /// a name django builds by `%`-formatting an argument with the declaring
 /// model's names. the fragments are literal text, and between each two of them
-/// stands an `%(app_label)s`: the label comes from the app registry, so it is
-/// the one placeholder that can't be filled statically
-#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize)]
+/// stands an `%(app_label)s` whose label the model's `Meta` doesn't give: it
+/// comes from the app registry then, so it is the one placeholder that can't be
+/// filled statically
+#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 struct NamePattern {
     fragments: Box<[Box<str>]>,
 }
@@ -1810,7 +1819,12 @@ impl NamePattern {
     /// `related_query_name` is formatted without `model_name`, so
     /// `allow_model_name` is false there. `None` for anything else `%` would
     /// do to the template
-    fn format(template: &str, class_name: &str, allow_model_name: bool) -> Option<Self> {
+    fn format(
+        template: &str,
+        class_name: &str,
+        app_label: Option<&str>,
+        allow_model_name: bool,
+    ) -> Option<Self> {
         let mut fragments = Vec::new();
         let mut fragment = String::new();
         let mut rest = template;
@@ -1827,7 +1841,10 @@ impl NamePattern {
             match key {
                 "class" => fragment.push_str(class_name),
                 "model_name" if allow_model_name => fragment.push_str(class_name),
-                "app_label" => fragments.push(std::mem::take(&mut fragment).into_boxed_str()),
+                "app_label" => match app_label {
+                    Some(app_label) => fragment.push_str(app_label),
+                    None => fragments.push(std::mem::take(&mut fragment).into_boxed_str()),
+                },
                 _ => return None,
             }
         }
@@ -1844,6 +1861,14 @@ impl NamePattern {
             [name] => Some(name),
             _ => None,
         }
+    }
+
+    /// the reverse accessor a related name of this pattern names. django's
+    /// `ForeignObjectRel.hidden`: one ending in `+` hides it, and an app label,
+    /// an identifier, can't end in one
+    fn accessor(&self) -> Option<Self> {
+        let last = self.fragments.last()?;
+        (!last.ends_with('+')).then(|| self.clone())
     }
 
     /// whether some app label makes the pattern spell `name`
@@ -1888,7 +1913,7 @@ pub(in crate::types) struct DeclaredRelation<'db> {
     certain: bool,
     /// the reverse accessor django adds to the target and what it reads as.
     /// `None` for a hidden relation, or one whose name can't be read
-    accessor: Option<(Name, Accessor<'db>)>,
+    accessor: Option<(NamePattern, Accessor<'db>)>,
     /// the attribute of the field declaring the relation. `None` for a parent
     /// link django adds itself
     field: Option<Name>,
@@ -2606,6 +2631,8 @@ fn model_relations<'db>(
             return Box::default();
         }
         let class_name = source.name(db).to_lowercase();
+        let app_label = meta_app_label(db, source);
+        let app_label = app_label.as_deref();
         let mut default_related = None;
 
         for (field_name, field, field_certain) in local_field_entries(db, source) {
@@ -2733,10 +2760,10 @@ fn model_relations<'db>(
 
             // the related name in effect: the field's own, or else the model's
             // `Meta.default_related_name`
-            let related_name = match related_name.related_name(&class_name, true) {
+            let related_name = match related_name.related_name(&class_name, app_label, true) {
                 RelatedName::Absent => default_related
                     .get_or_insert_with(|| default_related_name(db, source))
-                    .related_name(&class_name, true),
+                    .related_name(&class_name, app_label, true),
                 given => given,
             };
             // a symmetrical many-to-many to its own model has no reverse side: django's
@@ -2754,17 +2781,17 @@ fn model_relations<'db>(
                 related_name
             };
 
-            // a related name ending in `+` hides the accessor
-            let accessor_name = match &related_name {
-                RelatedName::Known(name) => name
-                    .as_literal()
-                    .filter(|name| !name.ends_with('+'))
-                    .map(Name::new),
+            let accessor_pattern = match &related_name {
+                RelatedName::Known(name) => name.accessor(),
                 RelatedName::Unreadable => None,
-                RelatedName::Absent if one_to_one => Some(Name::new(&class_name)),
-                RelatedName::Absent => Some(Name::new(format!("{class_name}_set"))),
+                RelatedName::Absent if one_to_one => Some(NamePattern::literal(&class_name)),
+                RelatedName::Absent => Some(NamePattern::literal(&format!("{class_name}_set"))),
             };
-            let accessor = accessor_name.clone().and_then(|name| {
+            let accessor_name = accessor_pattern
+                .as_ref()
+                .and_then(NamePattern::as_literal)
+                .map(Name::new);
+            let accessor = accessor_pattern.and_then(|name| {
                 let accessor = if is_m2m {
                     // the reverse of a many-to-many is itself a many-to-many manager
                     Accessor::ManyManager { through: through? }
@@ -2777,7 +2804,7 @@ fn model_relations<'db>(
             });
 
             // django's `related_query_name or related_name or model_name`
-            let query_name = match related_query_name.related_name(&class_name, false) {
+            let query_name = match related_query_name.related_name(&class_name, app_label, false) {
                 RelatedName::Absent => related_name.query_name(&class_name),
                 given => given.query_name(&class_name),
             };
@@ -2800,21 +2827,22 @@ fn model_relations<'db>(
         for link in &local_fields(db, source).links {
             let related_name = default_related
                 .get_or_insert_with(|| default_related_name(db, source))
-                .related_name(&class_name, true);
-            let accessor_name = match &related_name {
-                RelatedName::Known(name) => name
-                    .as_literal()
-                    .filter(|name| !name.ends_with('+'))
-                    .map(Name::new),
+                .related_name(&class_name, app_label, true);
+            let accessor_pattern = match &related_name {
+                RelatedName::Known(name) => name.accessor(),
                 RelatedName::Unreadable => None,
-                RelatedName::Absent => Some(Name::new(&class_name)),
+                RelatedName::Absent => Some(NamePattern::literal(&class_name)),
             };
+            let accessor_name = accessor_pattern
+                .as_ref()
+                .and_then(NamePattern::as_literal)
+                .map(Name::new);
             relations.push(DeclaredRelation {
                 source,
                 target: Some(link.target),
                 alternative_targets: link.alternatives.clone(),
                 certain: link.certain && abstractness.is_some(),
-                accessor: accessor_name.clone().map(|name| (name, Accessor::Instance)),
+                accessor: accessor_pattern.map(|name| (name, Accessor::Instance)),
                 field: None,
                 accessor_name,
                 query_name: related_name.query_name(&class_name),
@@ -2866,14 +2894,22 @@ fn names_model(db: &dyn Db, model: StaticClassLiteral<'_>, to: &str) -> Option<N
             if !names_class(name) {
                 return None;
             }
-            match meta_option(db, model, "app_label") {
-                MetaOption::Set(value) => match value.as_string_literal() {
-                    Some(own) => (own.value(db) == label).then_some(NamesModel::Certainly),
-                    None => Some(NamesModel::Possibly),
-                },
-                MetaOption::Unset | MetaOption::Unreadable => Some(NamesModel::Possibly),
+            match meta_app_label(db, model) {
+                Some(own) => (&*own == label).then_some(NamesModel::Certainly),
+                None => Some(NamesModel::Possibly),
             }
         }
+    }
+}
+
+/// the app label of `model` where its `Meta` gives it as a literal string. otherwise it is
+/// the label of the app containing its module, which the app registry decides
+fn meta_app_label(db: &dyn Db, model: StaticClassLiteral<'_>) -> Option<Box<str>> {
+    match meta_option(db, model, "app_label") {
+        MetaOption::Set(value) => value
+            .as_string_literal()
+            .map(|label| label.value(db).into()),
+        MetaOption::Unset | MetaOption::Unreadable => None,
     }
 }
 
@@ -3162,10 +3198,11 @@ fn reverse_accessors<'db>(
     for certain in [true, false] {
         for relation in relations {
             if relation.certain == certain
-                && let Some((name, accessor)) = reverse_accessor_of(relation, class)
+                && let Some((pattern, accessor)) = reverse_accessor_of(relation, class)
+                && let Some(name) = pattern.as_literal()
             {
                 accessors
-                    .entry(name.clone())
+                    .entry(Name::new(name))
                     .or_insert((relation.source, accessor));
             }
         }
@@ -3184,7 +3221,7 @@ fn has_reverse_accessors<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -
 fn reverse_accessor_of<'a, 'db>(
     relation: &'a DeclaredRelation<'db>,
     class: StaticClassLiteral<'db>,
-) -> Option<(&'a Name, Accessor<'db>)> {
+) -> Option<(&'a NamePattern, Accessor<'db>)> {
     if relation.target.is_none() || !relation.may_point_at(class) {
         return None;
     }
@@ -3276,9 +3313,11 @@ fn accessor_run<'db>(
         && let Some(model) = module_models(db, file).get(position)
     {
         for (index, relation) in model_relations(db, model.model).iter().enumerate() {
-            if let Some((name, _)) = &relation.accessor {
+            if let Some((pattern, _)) = &relation.accessor
+                && let Some(name) = pattern.as_literal()
+            {
                 accessors
-                    .entry(name.clone())
+                    .entry(Name::new(name))
                     .or_default()
                     .push((position, index));
             }
@@ -3308,7 +3347,7 @@ fn reverse_accessor_names_up_to<'db>(
     let names: FxIndexSet<Name> = relations_up_to(db, class, Some(horizon))
         .into_iter()
         .filter_map(|relation| reverse_accessor_of(relation, class))
-        .map(|(name, _)| name.clone())
+        .filter_map(|(pattern, _)| pattern.as_literal().map(Name::new))
         .collect();
     names.into_iter().collect()
 }
@@ -3380,7 +3419,8 @@ fn reverse_accessor_type<'db>(
     known: Known<'db>,
     name: &str,
 ) -> Option<Type<'db>> {
-    let (source, accessor) = reverse_accessor_up_to(db, known.twin, known.horizon, name)?;
+    let (source, accessor) = reverse_accessor_up_to(db, known.twin, known.horizon, name)
+        .or_else(|| labelled_reverse_accessor(db, known.twin, known.horizon, name))?;
     let source = known.class(db, source)?;
     let source_instance = Type::instance(db, env, source.default_specialization(db));
     match accessor {
@@ -3398,6 +3438,28 @@ fn reverse_accessor_type<'db>(
             many_related_manager_instance(db, env, source_instance, through)
         }
     }
+}
+
+/// the reverse accessor named `name` that a relation whose related name holds an
+/// `%(app_label)s` may add to `class`, a class of the creation readings, for the relations
+/// [`relations_up_to`] reads: whether it does depends on the label the app registry gives the
+/// declaring model, so it is given wherever some label makes the related name spell `name`
+fn labelled_reverse_accessor<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    horizon: Option<u32>,
+    name: &str,
+) -> Option<(StaticClassLiteral<'db>, Accessor<'db>)> {
+    if !has_reverse_accessors(db, class) {
+        return None;
+    }
+    relations_up_to(db, class, horizon)
+        .into_iter()
+        .find_map(|relation| {
+            let (pattern, accessor) = reverse_accessor_of(relation, class)?;
+            (pattern.as_literal().is_none() && pattern.matches(name))
+                .then_some((relation.source, accessor))
+        })
 }
 
 /// what a lookup segment that names no field of a model can still name: a

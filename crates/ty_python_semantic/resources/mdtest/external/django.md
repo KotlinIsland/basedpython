@@ -756,6 +756,47 @@ section.tag_children
 section.tree_set
 ```
 
+## Reverse accessors named with the app label
+
+django formats a related name with the declaring model's app label too. A model's `Meta.app_label`
+gives that label; otherwise it is the label of the app containing the model's module, which the app
+registry decides, so an accessor some label makes the related name spell may be there.
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Comment(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="%(app_label)s_%(class)s_set")
+    parent = models.ForeignKey("self", null=True, on_delete=models.CASCADE, related_name="%(app_label)s_replies")
+
+class Pin(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="%(app_label)s_pins")
+    parent = models.ForeignKey("self", null=True, on_delete=models.CASCADE, related_name="%(app_label)s_children")
+
+    class Meta:
+        app_label = "blog"
+
+author = Author.objects.get(pk=1)
+reveal_type(author.blog_comment_set)  # revealed: RelatedManager[Comment]
+reveal_type(author.news_comment_set)  # revealed: RelatedManager[Comment]
+reveal_type(Comment.objects.get(pk=1).blog_replies)  # revealed: RelatedManager[Comment]
+
+# error: [missing-attribute]
+author.comment_set
+
+reveal_type(author.blog_pins)  # revealed: RelatedManager[Pin]
+reveal_type(Pin.objects.get(pk=1).blog_children)  # revealed: RelatedManager[Pin]
+
+# error: [missing-attribute]
+author.news_pins
+
+# error: [missing-attribute]
+Pin.objects.get(pk=1).news_children
+```
+
 ## Lookup, create, and field-name validation
 
 The queryset API accepts `**kwargs` in the stubs; ty validates lookup keys, `create()` keywords, and
@@ -1170,6 +1211,30 @@ Author.objects.filter(blog_comment_set__txet="x")  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Author` has no field `comment_set` (in lookup `comment_set__text`)"
 Author.objects.filter(comment_set__text="x")
+```
+
+A model's `Meta.app_label` gives the label, so a related name with it is read in full.
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Pin(models.Model):
+    text = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="%(app_label)s_pins")
+
+    class Meta:
+        app_label = "blog"
+
+Author.objects.filter(blog_pins__text="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Pin` has no field `txet` (in lookup `blog_pins__txet`)"
+Author.objects.filter(blog_pins__txet="x")
+
+# error: [invalid-field-lookup] "Model `Author` has no field `news_pins` (in lookup `news_pins__text`)"
+Author.objects.filter(news_pins__text="x")
 ```
 
 ### Multi-table inheritance

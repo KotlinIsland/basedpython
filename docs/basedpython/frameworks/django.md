@@ -19,6 +19,7 @@ basedpython supports django models. the type checker understands django's unanno
 - reverse accessors: `author.book_set` resolves to `RelatedManager[Book]`
     - a relation to `"self"` or to the model's own name gives the model its own reverse accessor, so `ForeignKey("self", related_name="children")` gives `node.children`. one declared on an abstract model relates each concrete model inheriting it to itself. a symmetrical many-to-many relation to the model, which `ManyToManyField("self")` is unless `symmetrical=False`, has none
     - an `"app_label.Model"` reference names the model itself when the label is its own. the label is the model's `Meta.app_label`, or else the label of the app holding its module, which only the app registry knows, so without a `Meta.app_label` the accessor may be there
+    - a related name with `%(app_label)s` is formatted with the model's `Meta.app_label`. without one the label is the app registry's, so `related_name="%(app_label)s_comments"` gives every accessor some label spells, `blog_comments` among them, and a lookup segment it could spell is not reported
 - primary keys: `id` is auto-synthesized; `pk` is an alias
 - multi-table inheritance: a model inheriting from a concrete model has the one-to-one link django adds to it, `place_ptr` for a parent `Place`, and its `place_ptr_id` attname, as attributes, constructor keywords and lookup fields
     - a grandchild has its own link to its parent and the links its parent has, so `Pizzeria(Restaurant(Place))` has `restaurant_ptr` and `place_ptr`
