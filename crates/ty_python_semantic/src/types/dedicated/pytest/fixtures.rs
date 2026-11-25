@@ -365,6 +365,15 @@ struct UnreadFixtures {
     patterns: Box<[NamePattern]>,
 }
 
+impl UnreadFixtures {
+    /// Returns whether one of the fixtures may be exposed as `name`.
+    fn may_expose(&self, name: &str) -> bool {
+        self.any_name
+            || self.names.iter().any(|exposed| exposed == name)
+            || self.patterns.iter().any(|pattern| pattern.matches(name))
+    }
+}
+
 /// What a binding that is not a recognized fixture declaration may expose.
 enum UnreadBinding {
     NotAFixture,
@@ -570,9 +579,103 @@ pub(super) fn module_may_bind_fixture<'db>(
                 }
             })
     });
-    binds_name || {
+    binds_name || fixtures_declared_in_functions(db, file).may_expose(name) || {
         let module = parsed_module(db, file.python_file(db)).load(db);
         has_unresolved_star_import(db, file, module.suite())
+    }
+}
+
+/// Finds the fixtures declared in the functions of a module, which a call of those functions may
+/// make attributes of the module without binding any name to them in its scope:
+///
+/// ```py
+/// def _make_runner(scope):
+///     @pytest.fixture(scope=scope, name=f"_{scope}_runner")
+///     def runner(): ...
+///
+///     return runner
+///
+/// for scope in ("function", "session"):
+///     globals()[f"_{scope}_runner"] = _make_runner(scope)
+/// ```
+///
+/// Each may be exposed under the name it is given. One given no name may be exposed under any:
+/// pytest names a fixture by the attribute that holds it unless its decorator names it. Whether
+/// anything ever binds the fixture is not asked.
+#[salsa::tracked(
+    returns(ref),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn fixtures_declared_in_functions<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnreadFixtures {
+    struct Declarations<'db, 'index> {
+        db: &'db dyn Db,
+        index: &'index ty_python_core::SemanticIndex<'db>,
+        in_function: bool,
+        any_name: bool,
+        names: Vec<Name>,
+        patterns: Vec<NamePattern>,
+    }
+
+    impl<'db> Declarations<'db, '_> {
+        fn declares(&mut self, definition: Option<Definition<'db>>) {
+            let Some(declaration) =
+                definition.and_then(|definition| fixture_declaration(self.db, definition).as_ref())
+            else {
+                return;
+            };
+            match &declaration.name {
+                FixtureName::Default | FixtureName::Unknown => self.any_name = true,
+                FixtureName::Explicit { name, .. } => {
+                    if !self.names.contains(name) {
+                        self.names.push(name.clone());
+                    }
+                }
+                FixtureName::Pattern(pattern) => {
+                    if !self.patterns.contains(pattern) {
+                        self.patterns.push(pattern.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    impl<'ast> StatementVisitor<'ast> for Declarations<'_, '_> {
+        fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+            match statement {
+                ast::Stmt::FunctionDef(function) => {
+                    if self.in_function && !function.decorator_list.is_empty() {
+                        self.declares(self.index.try_definition(function));
+                    }
+                    let in_function = std::mem::replace(&mut self.in_function, true);
+                    self.visit_body(&function.body);
+                    self.in_function = in_function;
+                }
+                ast::Stmt::Assign(assignment) if self.in_function => {
+                    for target in &assignment.targets {
+                        if let ast::Expr::Name(target) = target {
+                            self.declares(self.index.try_definition(target));
+                        }
+                    }
+                }
+                statement => walk_stmt(self, statement),
+            }
+        }
+    }
+
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let mut declarations = Declarations {
+        db,
+        index: semantic_index(db, file),
+        in_function: false,
+        any_name: false,
+        names: Vec::new(),
+        patterns: Vec::new(),
+    };
+    declarations.visit_body(module.suite());
+    UnreadFixtures {
+        any_name: declarations.any_name,
+        names: declarations.names.into_boxed_slice(),
+        patterns: declarations.patterns.into_boxed_slice(),
     }
 }
 
@@ -593,6 +696,9 @@ pub(super) fn module_may_bind_fixture<'db>(
 /// @pytest.fixture(name=f"_{scope}_runner")
 /// def runner(): ...  # a fixture of a name that starts with `_` and ends with `_runner`
 /// ```
+///
+/// A module may also hold a fixture declared in one of its functions: see
+/// [`fixtures_declared_in_functions`].
 ///
 /// This is decided by the kind of definition, inferring nothing but decorators and imports: see
 /// [`exposure_may_exist_at_runtime`].
@@ -644,14 +750,27 @@ fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> UnreadFixtures 
         }
     }
 
-    // An unresolved star import may bind any name.
     if let Some(module) = scope
         .node(db)
         .scope_kind()
         .is_module()
         .then(|| parsed_module(db, scope.program_file(db).python_file(db)).load(db))
     {
+        // An unresolved star import may bind any name.
         any_name |= has_unresolved_star_import(db, scope.program_file(db), module.suite());
+
+        let declared = fixtures_declared_in_functions(db, scope.program_file(db));
+        any_name |= declared.any_name;
+        for name in &declared.names {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        for pattern in &declared.patterns {
+            if !patterns.contains(pattern) {
+                patterns.push(pattern.clone());
+            }
+        }
     }
 
     UnreadFixtures {
@@ -2244,9 +2363,9 @@ mod tests {
     use super::super::plugins::{UnreadablePlugin, session_plugins};
     use super::Name;
     use super::{
-        FixtureBinding, FixtureExposure, FixtureNameSource, end_of_scope_definition,
-        fixture_bindings_for_parameter, fixture_exposures_for_definition,
-        pytest_global_plugin_files,
+        FixtureBinding, FixtureExposure, FixtureNameSource, PluginFixtures,
+        end_of_scope_definition, fixture_bindings_for_parameter, fixture_exposures_for_definition,
+        module_may_bind_fixture, plugin_fixtures, pytest_global_plugin_files,
     };
     use crate::Db as _;
     use crate::db::tests::{TestDb, TestDbBuilder};
@@ -4073,6 +4192,157 @@ def resource(): ...
                 "{conftest}"
             );
         }
+    }
+
+    /// how the plugins of `test`'s session resolve `name` for its `test_use`
+    fn plugin_lookup(test: &PytestTestCase, name: &str) -> &'static str {
+        let requester = test.function_definition(test.path, "test_use");
+        match plugin_fixtures(
+            &test.db,
+            requester.program_file(&test.db),
+            &Name::new(name),
+            requester,
+        ) {
+            PluginFixtures::Found(_) => "found",
+            PluginFixtures::Missing => "missing",
+            PluginFixtures::Undetermined => "undetermined",
+        }
+    }
+
+    /// a session whose conftest registers the plugin `factory`, whose source is `plugin`
+    fn factory_plugin_session(plugin: &'static str) -> PytestTestCase {
+        PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                ("/src/conftest.py", r#"pytest_plugins = ["factory"]"#),
+                ("/src/factory.py", plugin),
+                ("/src/test_example.py", "def test_use(): ..."),
+            ],
+        )
+    }
+
+    /// basedpython: a fixture declared in a function of a plugin may be bound to an attribute of
+    /// it, under the name its decorator gives it
+    #[test]
+    fn plugin_fixtures_declared_in_functions_expose_the_names_they_are_given() {
+        let test = factory_plugin_session(
+            r#"
+            import pytest
+
+            def make_literal():
+                @pytest.fixture(name="widget")
+                def literal(): ...
+
+                return literal
+
+            class Factories:
+                def make_patterned(self, scope):
+                    @pytest.fixture(name=f"_{scope}_runner")
+                    def patterned(): ...
+
+                    return patterned
+
+            def make_applied(impl):
+                applied = pytest.fixture(name="applied_widget")(impl)
+                return applied
+
+            globals()["widget"] = make_literal()
+            "#,
+        );
+        assert_eq!(plugin_lookup(&test, "widget"), "undetermined");
+        assert_eq!(plugin_lookup(&test, "_function_runner"), "undetermined");
+        assert_eq!(plugin_lookup(&test, "applied_widget"), "undetermined");
+        assert_eq!(plugin_lookup(&test, "_function_runer"), "missing");
+        assert_eq!(plugin_lookup(&test, "literal"), "missing");
+        assert_eq!(plugin_lookup(&test, "patterned"), "missing");
+        assert_eq!(plugin_lookup(&test, "gadget"), "missing");
+    }
+
+    /// basedpython: pytest names a fixture its decorator gives no name by the attribute holding
+    /// it, so one declared in a function may have any name, and so may one with a computed name
+    #[test]
+    fn plugin_fixtures_declared_in_functions_without_a_literal_name_may_have_any_name() {
+        for plugin in [
+            r#"
+            import pytest
+
+            def make():
+                @pytest.fixture
+                def inner(): ...
+
+                return inner
+            "#,
+            r#"
+            import pytest
+
+            def make(name):
+                @pytest.fixture(name=name)
+                def inner(): ...
+
+                return inner
+            "#,
+        ] {
+            let test = factory_plugin_session(plugin);
+            assert_eq!(plugin_lookup(&test, "gadget"), "undetermined", "{plugin}");
+        }
+    }
+
+    /// basedpython: a conftest or test module may bind a fixture declared in one of its functions
+    /// to an attribute of itself, as a plugin may
+    #[test]
+    fn modules_may_bind_fixtures_declared_in_their_functions() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/conftest.py",
+                    r#"
+                    import pytest
+
+                    def make(scope):
+                        @pytest.fixture(name=f"_{scope}_runner")
+                        def runner(): ...
+
+                        return runner
+
+                    globals()["_function_runner"] = make("function")
+                    "#,
+                ),
+                (
+                    "/src/test_example.py",
+                    r#"
+                    import pytest
+
+                    def make():
+                        @pytest.fixture
+                        def inner(): ...
+
+                        return inner
+
+                    def test_use(): ...
+                    "#,
+                ),
+            ],
+        );
+        let db = &test.db;
+        let requester = test.function_definition(test.path, "test_use");
+        let conftest =
+            db.program_file(system_path_to_file(db, "/src/conftest.py").expect("conftest exists"));
+        let module = requester.program_file(db);
+        assert!(module_may_bind_fixture(
+            db,
+            conftest,
+            "_function_runner",
+            requester
+        ));
+        assert!(!module_may_bind_fixture(
+            db,
+            conftest,
+            "_function_runer",
+            requester
+        ));
+        assert!(!module_may_bind_fixture(db, conftest, "runner", requester));
+        assert!(module_may_bind_fixture(db, module, "gadget", requester));
     }
 
     #[test]

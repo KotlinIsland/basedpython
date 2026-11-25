@@ -43,6 +43,8 @@ pytest reads the parameters of the function a decorator gives back. a decorator 
 
 a `pytest_generate_tests` hook that only calls `metafunc.parametrize` with names it spells, and reads nothing else of `metafunc` than `fixturenames`, leaves just those names unreported, and a name it parametrizes with `indirect=True` still needs a fixture. a fixture whose name is an f-string, such as `name=f"_{scope}_runner"`, leaves unreported only the names its literal text matches
 
+a fixture declared inside a function of a plugin, a test module or a `conftest.py` may be bound to it later, as pytest-asyncio binds its `_{scope}_scoped_runner` fixtures through `globals()`. it leaves unreported the name its decorator gives it, the names its f-string name matches, or, when it's given no name or one that isn't literal text, any name, since pytest then names it by the attribute that holds it
+
 fixtures a plugin creates as it runs, as pytest-factoryboy's `register` does, can't be seen, and neither can a plugin registered with `pluginmanager.register`, so a parameter asking for one may be reported
 
 **workaround:** annotate the parameter explicitly

@@ -172,6 +172,60 @@ def test_widget(widget) -> None:  # no diagnostic
 def test_gadget(gadget) -> None: ...
 ```
 
+## A fixture declared in a function may be bound under its name
+
+A function may make a fixture it declares an attribute of its module, such as through `globals()`. A
+name the decorator gives it is the only one it may be exposed under, and pytest names one given no
+name by the attribute that holds it, which may be any.
+
+`conftest.py`:
+
+```py
+import pytest
+
+def make_runner(scope: str):
+    @pytest.fixture(name=f"_{scope}_scoped_runner")
+    def runner() -> int:
+        return 1
+
+    return runner
+
+for scope in ("function", "session"):
+    globals()[f"_{scope}_scoped_runner"] = make_runner(scope)
+```
+
+`test_declared.py`:
+
+```py
+def test_runner(_session_scoped_runner) -> None:  # no diagnostic
+    ...
+
+# error: [unknown-fixture] "No fixture named `_session_scoped_runer` is defined"
+def test_misspelled(_session_scoped_runer) -> None: ...
+```
+
+`unnamed/conftest.py`:
+
+```py
+import pytest
+
+def make():
+    @pytest.fixture
+    def inner() -> int:
+        return 1
+
+    return inner
+
+globals()["thing"] = make()
+```
+
+`unnamed/test_unnamed.py`:
+
+```py
+def test_it(thing) -> None:  # no diagnostic
+    ...
+```
+
 ## The receiver of a fixture method is not a request
 
 pytest reads a fixture method off an instance of its class, so the receiver is bound and not asked

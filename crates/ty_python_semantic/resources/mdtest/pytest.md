@@ -207,6 +207,60 @@ def test_it(missing) -> None:  # error: [unknown-fixture]
     ...
 ```
 
+A function of the module or of a `conftest.py` may make a fixture it declares an attribute of the
+module, such as through `globals()`, so a name that fixture may be exposed under is left unreported.
+pytest names a fixture its decorator gives no name by the attribute that holds it, so such a fixture
+may have any name:
+
+`factory/conftest.py`:
+
+```py
+import pytest
+
+def make():
+    @pytest.fixture
+    def inner() -> int:
+        return 3
+
+    return inner
+
+globals()["thing"] = make()
+```
+
+`factory/test_factory.py`:
+
+```py
+def test_it(thing) -> None:  # no diagnostic
+    ...
+```
+
+The name its decorator gives it narrows that down to the names it may spell:
+
+`named/conftest.py`:
+
+```py
+import pytest
+
+def make(scope: str):
+    @pytest.fixture(name=f"_{scope}_runner")
+    def runner() -> int:
+        return 3
+
+    return runner
+
+globals()["_function_runner"] = make("function")
+```
+
+`named/test_named.py`:
+
+```py
+def test_it(_function_runner) -> None:  # no diagnostic
+    ...
+
+# error: [unknown-fixture] "No fixture named `_function_runer` is defined"
+def test_misspelled(_function_runer) -> None: ...
+```
+
 ## The receiver of a fixture method is not a request
 
 pytest asks the fixtures for the parameters it can pass by keyword and that have no default. It
@@ -2222,6 +2276,82 @@ resource = make("gadget")
 ```
 
 `made/test_made.py`:
+
+```py
+def test_it(gadget) -> None:  # no diagnostic
+    ...
+```
+
+A fixture declared in a function of a plugin may be made an attribute of it, such as through
+`globals()`, under the name its decorator gives it:
+
+`declared/conftest.py`:
+
+```py
+pytest_plugins = ["pytest_declaring"]
+```
+
+`/.venv/<path-to-site-packages>/pytest_declaring.py`:
+
+```py
+import pytest
+
+def make_literal():
+    @pytest.fixture(name="widget")
+    def literal() -> int:
+        return 1
+
+    return literal
+
+def make_runner(scope: str):
+    @pytest.fixture(name=f"_{scope}_scoped_runner")
+    def runner() -> int:
+        return 1
+
+    return runner
+
+globals()["widget"] = make_literal()
+for scope in ("function", "session"):
+    globals()[f"_{scope}_scoped_runner"] = make_runner(scope)
+```
+
+`declared/test_declared.py`:
+
+```py
+def test_literal(widget) -> None:  # no diagnostic
+    ...
+def test_runner(_session_scoped_runner) -> None:  # no diagnostic
+    ...
+
+# error: [unknown-fixture] "No fixture named `_session_scoped_runer` is defined"
+def test_misspelled(_session_scoped_runer) -> None: ...
+
+# error: [unknown-fixture] "No fixture named `literal` is defined"
+def test_binding(literal) -> None: ...
+```
+
+One its decorator gives no name, or a name that is not literal text, may have any name:
+
+`undeclared/conftest.py`:
+
+```py
+pytest_plugins = ["pytest_undeclaring"]
+```
+
+`/.venv/<path-to-site-packages>/pytest_undeclaring.py`:
+
+```py
+import pytest
+
+def make():
+    @pytest.fixture
+    def inner() -> int:
+        return 1
+
+    return inner
+```
+
+`undeclared/test_undeclared.py`:
 
 ```py
 def test_it(gadget) -> None:  # no diagnostic
