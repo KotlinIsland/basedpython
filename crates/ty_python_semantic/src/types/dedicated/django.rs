@@ -1803,7 +1803,7 @@ fn date_navigation_method<'db>(
 /// comes from the app registry then, so it is the one placeholder that can't be
 /// filled statically
 #[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
-struct NamePattern {
+pub(crate) struct NamePattern {
     fragments: Box<[Box<str>]>,
 }
 
@@ -1853,6 +1853,11 @@ impl NamePattern {
         Some(Self {
             fragments: fragments.into_boxed_slice(),
         })
+    }
+
+    /// the literal text, an app label standing between each two of its pieces
+    pub(crate) fn fragments(&self) -> &[Box<str>] {
+        &self.fragments
     }
 
     /// the name, when it holds no placeholder
@@ -1919,7 +1924,7 @@ pub(in crate::types) struct DeclaredRelation<'db> {
     field: Option<Name>,
     /// the name of the reverse accessor django adds to the target, whatever it
     /// reads as. `None` for a hidden relation, or one whose name can't be read
-    accessor_name: Option<Name>,
+    accessor_name: Option<NamePattern>,
     /// the name a lookup on the target spans the relation by. `None` when it
     /// can't be read
     query_name: Option<NamePattern>,
@@ -2781,17 +2786,13 @@ fn model_relations<'db>(
                 related_name
             };
 
-            let accessor_pattern = match &related_name {
+            let accessor_name = match &related_name {
                 RelatedName::Known(name) => name.accessor(),
                 RelatedName::Unreadable => None,
                 RelatedName::Absent if one_to_one => Some(NamePattern::literal(&class_name)),
                 RelatedName::Absent => Some(NamePattern::literal(&format!("{class_name}_set"))),
             };
-            let accessor_name = accessor_pattern
-                .as_ref()
-                .and_then(NamePattern::as_literal)
-                .map(Name::new);
-            let accessor = accessor_pattern.and_then(|name| {
+            let accessor = accessor_name.clone().and_then(|name| {
                 let accessor = if is_m2m {
                     // the reverse of a many-to-many is itself a many-to-many manager
                     Accessor::ManyManager { through: through? }
@@ -2828,21 +2829,17 @@ fn model_relations<'db>(
             let related_name = default_related
                 .get_or_insert_with(|| default_related_name(db, source))
                 .related_name(&class_name, app_label, true);
-            let accessor_pattern = match &related_name {
+            let accessor_name = match &related_name {
                 RelatedName::Known(name) => name.accessor(),
                 RelatedName::Unreadable => None,
                 RelatedName::Absent => Some(NamePattern::literal(&class_name)),
             };
-            let accessor_name = accessor_pattern
-                .as_ref()
-                .and_then(NamePattern::as_literal)
-                .map(Name::new);
             relations.push(DeclaredRelation {
                 source,
                 target: Some(link.target),
                 alternative_targets: link.alternatives.clone(),
                 certain: link.certain && abstractness.is_some(),
-                accessor: accessor_pattern.map(|name| (name, Accessor::Instance)),
+                accessor: accessor_name.clone().map(|name| (name, Accessor::Instance)),
                 field: None,
                 accessor_name,
                 query_name: related_name.query_name(&class_name),
@@ -5273,7 +5270,7 @@ pub(crate) struct StructureRelation<'db> {
     /// the reverse accessor django adds to the target. `None` for a hidden
     /// relation, one whose name can't be read, and every relation of a model
     /// that may be abstract, which django adds none for
-    pub(crate) accessor: Option<Name>,
+    pub(crate) accessor: Option<NamePattern>,
 }
 
 /// a field django gives a model as its own, as a structure view shows it

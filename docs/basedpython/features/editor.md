@@ -2038,9 +2038,10 @@ the order django keeps them, those copied from an abstract model first with
 field class that says so declares (django-stubs do, django's own source does not). a
 relation's `target` is the model its `to` argument names, a string such as `"self"` or
 `"app_label.Model"` resolved as django resolves it, and `relatedName` is the accessor
-django adds to the target, the default `<model>_set` included and left out for a hidden
-relation, a symmetrical many-to-many to its own model, and an abstract model; it is the
-accessor the checker gives the target. `admins` and `inAdmin` are what `admin.site` holds
+django adds to the target, the default `<model>_set` included, an `%(app_label)s` in the
+related name formatted with the model's app label, and left out for a hidden relation, a
+symmetrical many-to-many to its own model, and an abstract model; it is the accessor the
+checker gives the target. `admins` and `inAdmin` are what `admin.site` holds
 once django is set up: each registration that runs, `@admin.register(...)` or
 `site.register(...)`, with `site.unregister(...)` undoing one, a registration with another
 site leaving it alone. `admin.site` is the `LazyObject` django makes it, so without

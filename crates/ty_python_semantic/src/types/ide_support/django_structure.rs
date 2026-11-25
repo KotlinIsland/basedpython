@@ -54,7 +54,22 @@ pub struct DjangoRelation<'db> {
     pub target: DjangoRelationTarget<'db>,
     /// the reverse accessor django adds to the target. `None` for a hidden relation, one whose
     /// name can't be read, and every relation of a model that may be abstract
-    pub accessor: Option<Name>,
+    pub accessor: Option<DjangoAccessorName>,
+}
+
+/// the name of a reverse accessor, which django formats with the declaring model's app label
+/// where the related name holds an `%(app_label)s` the model's `Meta` doesn't give
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DjangoAccessorName {
+    /// the literal text, the app label standing between each two of its pieces
+    fragments: Box<[Box<str>]>,
+}
+
+impl DjangoAccessorName {
+    /// the name, for a declaring model of the app labelled `app_label`
+    pub fn with_app_label(&self, app_label: &str) -> String {
+        self.fragments.join(app_label)
+    }
 }
 
 /// a field django certainly gives a model as its own
@@ -168,7 +183,12 @@ pub fn django_model_structure<'db>(
                         }
                         StructureRelationTarget::Unknown => DjangoRelationTarget::Unknown,
                     },
-                    accessor: relation.accessor.clone(),
+                    accessor: relation
+                        .accessor
+                        .as_ref()
+                        .map(|accessor| DjangoAccessorName {
+                            fragments: accessor.fragments().into(),
+                        }),
                 }),
             })
             .collect(),

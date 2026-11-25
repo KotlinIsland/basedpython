@@ -1067,7 +1067,10 @@ impl<'db> Structure<'_, 'db> {
             },
             target,
             target_symbol,
-            related_name: relation.accessor.as_ref().map(ToString::to_string),
+            related_name: relation
+                .accessor
+                .as_ref()
+                .map(|accessor| accessor.with_app_label(&model.label)),
         })
     }
 
@@ -3408,6 +3411,58 @@ mod tests {
                 "    field friends @ shop/models.py:5 ManyToManyField manyToMany -> shop.Person @ shop/models.py:4",
                 "    field pals @ shop/models.py:6 ManyToManyField manyToMany -> shop.Person @ shop/models.py:4",
                 "    field followers @ shop/models.py:7 ManyToManyField manyToMany -> shop.Person @ shop/models.py:4 reverse following",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_related_name_with_the_app_label_is_formatted_with_the_registry_s_label() {
+        let test = TemplateTest::with_site_packages(
+            &[
+                MANAGE,
+                ("project/__init__.py", ""),
+                (
+                    "project/settings.py",
+                    "INSTALLED_APPS = ['django.contrib.auth', 'shop.apps.ShopConfig', 'board']",
+                ),
+                ("board/__init__.py", ""),
+                ("shop/__init__.py", ""),
+                (
+                    "shop/apps.py",
+                    "
+                    from django.apps import AppConfig
+
+                    class ShopConfig(AppConfig):
+                        name = 'shop'
+                        label = 'store'
+                    ",
+                ),
+                (
+                    "shop/models.py",
+                    "
+                    from django.db import models
+
+                    class Node(models.Model):
+                        parent = models.ForeignKey('self', on_delete=models.CASCADE, related_name='%(app_label)s_%(class)s_children')
+
+                    class Pin(models.Model):
+                        parent = models.ForeignKey('self', on_delete=models.CASCADE, related_name='%(app_label)s_pins')
+
+                        class Meta:
+                            app_label = 'board'
+                    ",
+                ),
+            ],
+            DJANGO,
+        );
+        assert_eq!(
+            structure(&test)
+                .into_iter()
+                .filter(|line| line.starts_with("    field parent"))
+                .collect::<Vec<_>>(),
+            [
+                "    field parent @ shop/models.py:5 ForeignKey foreignKey -> store.Node @ shop/models.py:4 reverse store_node_children",
+                "    field parent @ shop/models.py:8 ForeignKey foreignKey -> board.Pin @ shop/models.py:7 reverse board_pins",
             ]
         );
     }
