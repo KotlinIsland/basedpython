@@ -262,6 +262,25 @@ a[0] = "x"
 reveal_type(a)  # revealed: list[int | str]
 ```
 
+## a subscript store widens by the value it stores
+
+each target of an unpacking assignment stores its own element of the value, and widens by that
+element alone
+
+```py
+a = [1, 2]
+a[0], a[1] = 3, 4
+reveal_type(a)  # revealed: list[int]
+
+b = {"a": 1}
+b["a"], b["b"] = 2, 3
+reveal_type(b)  # revealed: dict[str, int]
+
+c = [1]
+c[0], c[1] = "a", 2.5
+reveal_type(c)  # revealed: list[int | str | float]
+```
+
 ## augmented subscript stores lock
 
 an augmented subscript store reads the element and writes it back, so it doesn't widen: it locks the

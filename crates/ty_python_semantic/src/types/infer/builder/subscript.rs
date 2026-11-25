@@ -2601,19 +2601,26 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     // Perform inference against the type variables on the receiver's generic context.
                     .with_generic_context(db, collection_generic_context);
 
+                // the arguments `__setitem__` receives are the key and the value this target
+                // stores, which for a target of an unpacking assignment, a `for` loop or a `with`
+                // statement is not `rhs_value` itself but what the store takes from it
                 let call_result = self
                     .speculate_without_diagnostics()
                     .infer_and_check_argument_types(
                         ArgumentsIter::synthesized(&ast_arguments),
                         &mut call_arguments,
-                        &mut |builder, (_, expr, tcx)| {
+                        &mut |builder, (index, _, tcx)| {
                             // TODO: The argument types have already been inferred and stored in `call_arguments`.
                             // However, `object` would have been inferred to a be a collection with `Divergent`
                             // element types, meaning the type context for a given argument, by which the inferred
                             // type is keyed, may not be the same as the type context we get here. It is not immediately
                             // clear how to retrieve those types, and so we just re-infer the argument expressions
                             // for simplicity.
-                            builder.infer_maybe_standalone_expression(expr, tcx)
+                            if index == 0 {
+                                infer_slice_ty(builder, tcx)
+                            } else {
+                                infer_rhs_value(builder, tcx)
+                            }
                         },
                         identity_bindings,
                         TypeContext::default(),
@@ -2654,13 +2661,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                     target,
                                     None,
                                     widened,
-                                    &mut |builder, tcx| {
-                                        builder.infer_maybe_standalone_expression(slice, tcx)
-                                    },
+                                    infer_slice_ty,
                                     rhs_value,
-                                    &mut |builder, tcx| {
-                                        builder.infer_maybe_standalone_expression(rhs_value, tcx)
-                                    },
+                                    infer_rhs_value,
                                     false,
                                 ),
                         };
