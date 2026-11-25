@@ -609,6 +609,153 @@ author.stamped_set
 author.note_set
 ```
 
+## Reverse accessors of relations to the model itself
+
+A relation to `"self"` points at the model declaring it, so that model gets the reverse accessor,
+named as for any other relation.
+
+```py
+from django.db import models
+
+class Node(models.Model):
+    parent = models.ForeignKey("self", null=True, on_delete=models.CASCADE)
+
+class Branch(models.Model):
+    parent = models.ForeignKey("self", null=True, on_delete=models.CASCADE, related_name="children")
+    graft = models.ForeignKey(to="self", null=True, on_delete=models.CASCADE, related_name="grafts")
+    pruned = models.ForeignKey("self", null=True, on_delete=models.CASCADE, related_name="+")
+
+class Twin(models.Model):
+    other = models.OneToOneField("self", null=True, on_delete=models.CASCADE)
+
+class Category(models.Model):
+    parent = models.ForeignKey("self", null=True, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name = "subcategories"
+
+reveal_type(Node.objects.get(pk=1).node_set)  # revealed: RelatedManager[Node]
+
+branch = Branch.objects.get(pk=1)
+reveal_type(branch.children)  # revealed: RelatedManager[Branch]
+reveal_type(branch.grafts)  # revealed: RelatedManager[Branch]
+
+# error: [missing-attribute]
+branch.branch_set
+
+reveal_type(Twin.objects.get(pk=1).twin)  # revealed: Twin
+
+category = Category.objects.get(pk=1)
+reveal_type(category.subcategories)  # revealed: RelatedManager[Category]
+
+# error: [missing-attribute]
+category.category_set
+```
+
+A many-to-many relation to `"self"` is symmetrical unless `symmetrical=False` says otherwise, and a
+symmetrical one has no reverse side: the related name django gives it ends in `+`.
+
+```py
+from django.db import models
+
+class Person(models.Model):
+    friends = models.ManyToManyField("self")
+    followers = models.ManyToManyField("self", symmetrical=False, related_name="following")
+
+class Fan(models.Model):
+    idols = models.ManyToManyField("self", symmetrical=False)
+
+person = Person.objects.get(pk=1)
+reveal_type(person.following)  # revealed: ManyRelatedManager[Person, Unknown]
+
+# error: [missing-attribute]
+person.person_set
+
+reveal_type(Fan.objects.get(pk=1).fan_set)  # revealed: ManyRelatedManager[Fan, Unknown]
+```
+
+The model's own name names it too, in any case, as django's app registry looks a model up by its
+name in lower case. Only `"self"` makes a many-to-many relation symmetrical by default.
+
+```py
+from django.db import models
+
+class Folder(models.Model):
+    parent = models.ForeignKey("folder", null=True, on_delete=models.CASCADE)
+
+class Contact(models.Model):
+    referrals = models.ManyToManyField("Contact")
+
+class Peer(models.Model):
+    peers = models.ManyToManyField("Peer", symmetrical=True)
+
+reveal_type(Folder.objects.get(pk=1).folder_set)  # revealed: RelatedManager[Folder]
+reveal_type(Contact.objects.get(pk=1).contact_set)  # revealed: ManyRelatedManager[Contact, Unknown]
+
+# error: [missing-attribute]
+Peer.objects.get(pk=1).peer_set
+```
+
+An `"app_label.Model"` reference names the model when the label is the model's own: its
+`Meta.app_label`, or else the label of the app containing its module, which the app registry
+decides. Without a `Meta.app_label`, the accessor may be there.
+
+```py
+from django.db import models
+
+class Labelled(models.Model):
+    parent = models.ForeignKey("blog.Labelled", null=True, on_delete=models.CASCADE, related_name="kids")
+
+    class Meta:
+        app_label = "blog"
+
+class Moved(models.Model):
+    parent = models.ForeignKey("shop.Moved", null=True, on_delete=models.CASCADE, related_name="kids")
+
+    class Meta:
+        app_label = "blog"
+
+class Unlabelled(models.Model):
+    parent = models.ForeignKey("blog.Unlabelled", null=True, on_delete=models.CASCADE, related_name="kids")
+
+reveal_type(Labelled.objects.get(pk=1).kids)  # revealed: RelatedManager[Labelled]
+reveal_type(Unlabelled.objects.get(pk=1).kids)  # revealed: RelatedManager[Unlabelled]
+
+# `shop.Moved` is another app's model
+# error: [missing-attribute]
+Moved.objects.get(pk=1).kids
+```
+
+A relation to `"self"` declared on an abstract model is copied to each concrete model inheriting it,
+and points at that model.
+
+```py
+from django.db import models
+
+class Tree(models.Model):
+    parent = models.ForeignKey("self", null=True, on_delete=models.CASCADE, related_name="%(class)s_children")
+    up = models.ForeignKey("self", null=True, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = True
+
+class Section(Tree):
+    pass
+
+class Tag(Tree):
+    pass
+
+section = Section.objects.get(pk=1)
+reveal_type(section.section_children)  # revealed: RelatedManager[Section]
+reveal_type(section.section_set)  # revealed: RelatedManager[Section]
+
+# error: [missing-attribute]
+section.tag_children
+
+# error: [missing-attribute]
+section.tree_set
+```
+
 ## Lookup, create, and field-name validation
 
 The queryset API accepts `**kwargs` in the stubs; ty validates lookup keys, `create()` keywords, and
@@ -911,6 +1058,56 @@ Tag.objects.filter(profile__bio="x")  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Article` has no field `titel` (in lookup `articles__titel`)"
 Tag.objects.filter(articles__titel="x")
+```
+
+### Relations to the model itself
+
+A relation to `"self"` is declared to the model itself, so a lookup on that model spans it. A
+symmetrical many-to-many relation has no query name a lookup can use.
+
+```py
+from django.db import models
+
+class Person(models.Model):
+    name = models.CharField(max_length=100)
+    friends = models.ManyToManyField("self")
+    followers = models.ManyToManyField("self", symmetrical=False, related_name="following")
+    mentor = models.ForeignKey("self", null=True, on_delete=models.CASCADE, related_query_name="mentee")
+
+Person.objects.filter(following__name="x")  # no diagnostic
+Person.objects.filter(mentee__name="x")  # no diagnostic
+Person.objects.filter(friends__name="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Person` has no field `nmae` (in lookup `following__nmae`)"
+Person.objects.filter(following__nmae="x")
+
+# error: [invalid-field-lookup] "Model `Person` has no field `person` (in lookup `person__name`)"
+Person.objects.filter(person__name="x")
+```
+
+A relation to `"self"` an abstract model declares relates each concrete model inheriting it to
+itself.
+
+```py
+from django.db import models
+
+class Tree(models.Model):
+    name = models.CharField(max_length=100)
+    parent = models.ForeignKey("self", null=True, on_delete=models.CASCADE, related_name="%(class)s_children")
+
+    class Meta:
+        abstract = True
+
+class Section(Tree):
+    pass
+
+class Tag(Tree):
+    pass
+
+Section.objects.filter(section_children__name="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Section` has no field `tag_children` (in lookup `tag_children__name`)"
+Section.objects.filter(tag_children__name="x")
 ```
 
 ### `Meta.default_related_name` and `%(class)s`

@@ -1874,7 +1874,8 @@ pub(in crate::types) struct DeclaredRelation<'db> {
     /// the concrete model the relation belongs to
     source: StaticClassLiteral<'db>,
     /// the model the relation points at. `None` when which one can't be told:
-    /// a string reference, or a target that is not a model class
+    /// a string reference to a model other than the declaring one, or a target that
+    /// is not a model class
     target: Option<StaticClassLiteral<'db>>,
     /// the models the relation may point at in place of `target`: for the parent
     /// link to a base whose concrete model can't be told, those the base
@@ -2682,6 +2683,20 @@ fn model_relations<'db>(
             } else {
                 target.and_then(|target| as_model(db, env, target))
             };
+            // a string `to` django resolves against the model the field is contributed to,
+            // the concrete model a field copied from an abstract one is copied to
+            let (target, names_source) = match (target, facts.as_ref()) {
+                (None, Some(facts)) => match facts
+                    .lazy_to
+                    .as_deref()
+                    .and_then(|to| names_model(db, source, to))
+                {
+                    Some(NamesModel::Certainly) => (Some(source), true),
+                    Some(NamesModel::Possibly) => (Some(source), false),
+                    None => (None, true),
+                },
+                (target, _) => (target, true),
+            };
             // django registers a relation, and adds its accessor, on the concrete
             // model of the one it points at: a relation to a proxy model belongs to
             // the model the proxy stands for, and so to each of its proxies. where
@@ -2698,7 +2713,7 @@ fn model_relations<'db>(
                     None => (Some(target), model_ancestors(db, target), false),
                 },
             };
-            let certain = certain && determined;
+            let certain = certain && determined && names_source;
             let one_to_one = is_one_to_one(db, env, field);
 
             // a `GenericRelation` builds its `GenericRel` with `related_query_name or
@@ -2728,7 +2743,7 @@ fn model_relations<'db>(
             // `contribute_to_class` hides it as `<field>_rel_+`, whatever related name it
             // was given, and `get_accessor_name` answers none for it
             let related_name = if is_m2m {
-                match symmetrical_to_itself(db, source, target, facts.as_ref()) {
+                match symmetrical_to_itself(source, target, facts.as_ref()) {
                     Some(true) => {
                         RelatedName::Known(NamePattern::literal(&format!("{field_name}_rel_+")))
                     }
@@ -2810,11 +2825,9 @@ fn model_relations<'db>(
     relations.into_boxed_slice()
 }
 
-/// whether a many-to-many field of `source` is symmetrical and points at `source` itself, as
-/// django tells it: `to` is `"self"` or the model's own name, or a class that is the model.
-/// `None` when that can't be told
+/// whether a many-to-many field of `source` is symmetrical and points at `source` itself, its
+/// target as [`model_relations`] resolves it. `None` when that can't be told
 fn symmetrical_to_itself<'db>(
-    db: &'db dyn Db,
     source: StaticClassLiteral<'db>,
     target: Option<StaticClassLiteral<'db>>,
     facts: Option<&FieldFacts>,
@@ -2826,16 +2839,50 @@ fn symmetrical_to_itself<'db>(
     if !facts.symmetrical? {
         return Some(false);
     }
-    if target == Some(source) {
-        return Some(true);
+    match target {
+        Some(_) => Some(true),
+        // a string that names another model, or a `to` that can't be read
+        None => facts.lazy_to.as_ref().map(|_| false),
     }
-    match facts.lazy_to.as_deref()? {
-        RECURSIVE_RELATIONSHIP => Some(true),
-        // an `app_label.Model` reference is to the model itself when the app label is its
-        // own, which the app registry decides
-        to if to.contains('.') => None,
-        to => Some(to == source.name(db).as_str()),
+}
+
+/// whether the string `to` of a relation field contributed to `model` names `model` itself:
+/// django's `resolve_relation` reads `"self"` as the model, and a name without an app label as
+/// one of the model's own app, and the app registry looks a model up by its label and its name
+/// in lower case. the app label is the model's `Meta.app_label`, or else the label of the app
+/// containing its module, which the app registry decides
+///
+/// `None` when it names another model, or nothing django accepts
+fn names_model(db: &dyn Db, model: StaticClassLiteral<'_>, to: &str) -> Option<NamesModel> {
+    if to == RECURSIVE_RELATIONSHIP {
+        return Some(NamesModel::Certainly);
     }
+    let names_class = |name: &str| name.to_lowercase() == model.name(db).to_lowercase();
+    match to.split_once('.') {
+        None => names_class(to).then_some(NamesModel::Certainly),
+        // django refuses a reference with more than one dot
+        Some((_, name)) if name.contains('.') => None,
+        Some((label, name)) => {
+            if !names_class(name) {
+                return None;
+            }
+            match meta_option(db, model, "app_label") {
+                MetaOption::Set(value) => match value.as_string_literal() {
+                    Some(own) => (own.value(db) == label).then_some(NamesModel::Certainly),
+                    None => Some(NamesModel::Possibly),
+                },
+                MetaOption::Unset | MetaOption::Unreadable => Some(NamesModel::Possibly),
+            }
+        }
+    }
+}
+
+/// how surely a string reference names a model
+#[derive(Clone, Copy)]
+enum NamesModel {
+    Certainly,
+    /// it names the model if the app label it gives is the model's own
+    Possibly,
 }
 
 /// the models other than `Model` that `model` inherits from, as far as its mro
