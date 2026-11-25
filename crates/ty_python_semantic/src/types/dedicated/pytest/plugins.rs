@@ -45,6 +45,12 @@
 //! hook. [`SessionPlugins::awaited_fixtures`] says which those are: they depend on its mode (see
 //! [`AsyncioMode`]), and are known only while no other plugin implements that hook, since one may
 //! set a fixture up in its place
+//!
+//! anyio's plugin, `anyio.pytest_plugin`, is the exception. its hook takes over a coroutine or
+//! asynchronous generator fixture when the test's fixture closure holds `anyio_backend`, and passes
+//! what it awaits from the fixture, as pytest-asyncio would; otherwise it leaves the fixture alone.
+//! whichever of the two hooks runs first, the test receives the awaited value, so anyio neither
+//! stops pytest-asyncio's fixtures from being known nor changes what they provide
 
 use ruff_db::files::{directory_listing, system_path_to_file};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
@@ -113,8 +119,8 @@ pub(super) enum AwaitedFixtures {
     /// those `pytest_asyncio.fixture` declares
     Declared,
     /// none is known to be: pytest-asyncio may not be registered, its mode is not known, or a
-    /// plugin the checker cannot read or another plugin's `pytest_fixture_setup` may set a fixture
-    /// up in its place
+    /// plugin the checker cannot read or another plugin's `pytest_fixture_setup`, other than
+    /// anyio's, may set a fixture up in its place
     #[default]
     Unknown,
 }
@@ -866,6 +872,7 @@ impl<'db> Session<'db> {
             return AwaitedFixtures::Unknown;
         }
         let asyncio = self.known_module_file(KnownModule::PytestAsyncioPlugin);
+        let anyio = self.known_module_file(KnownModule::AnyioPytestPlugin);
         let mut asyncio_registered = false;
         for registration in &self.registrations {
             if !registration.registered || registration.provenance == Provenance::Core {
@@ -874,7 +881,9 @@ impl<'db> Session<'db> {
             if Some(registration.scope) == asyncio.map(PluginScope::Module) {
                 asyncio_registered |= !registration.conditional
                     && registration.provenance != Provenance::SharedEntryPointName;
-            } else if implements_hook(self.db, registration.scope, FIXTURE_SETUP_HOOK) {
+            } else if Some(registration.scope) != anyio.map(PluginScope::Module)
+                && implements_hook(self.db, registration.scope, FIXTURE_SETUP_HOOK)
+            {
                 return AwaitedFixtures::Unknown;
             }
         }

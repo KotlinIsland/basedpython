@@ -6,12 +6,13 @@ python-version = "3.13"
 python-platform = "linux"
 
 [project]
-dependencies = ["pytest==9.0.1", "pytest-asyncio==1.5.0"]
+dependencies = ["pytest==9.0.1", "pytest-asyncio==1.5.0", "anyio==4.16.0"]
 ```
 
-These tests see the installed packages without their distribution metadata, so pytest-asyncio's
-`pytest11` entry point is not found. Each configuration loads the plugin by name instead, with
-`--disable-plugin-autoload` so that an installation with the entry point does not load it twice.
+These tests see the installed packages without their distribution metadata, so the `pytest11` entry
+points of pytest-asyncio and anyio are not found. Each configuration loads the plugins it uses by
+name instead, with `--disable-plugin-autoload` so that an installation with the entry points does
+not load them twice.
 
 ## Auto mode awaits every asynchronous fixture
 
@@ -73,6 +74,75 @@ def test_it(declared, renamed, plain) -> None:
     reveal_type(declared)  # revealed: int
     reveal_type(renamed)  # revealed: str
     reveal_type(plain)  # revealed: plain@test_it
+```
+
+## anyio's plugin passes what pytest-asyncio awaits
+
+anyio sets up an asynchronous fixture itself when the test's fixtures include `anyio_backend`, and
+passes what it awaits from it, so the fixture provides the same value with anyio loaded.
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+addopts = "--disable-plugin-autoload -p pytest_asyncio.plugin -p anyio.pytest_plugin"
+```
+
+`test_anyio.py`:
+
+```py
+import pytest
+from typing import AsyncIterator
+
+@pytest.fixture
+async def returned() -> int:
+    return 1
+
+@pytest.fixture
+async def yielded() -> AsyncIterator[str]:
+    yield ""
+
+def test_it(returned, yielded) -> None:
+    reveal_type(returned)  # revealed: int
+    reveal_type(yielded)  # revealed: str
+
+def test_with_backend(returned, yielded, anyio_backend) -> None:
+    reveal_type(returned)  # revealed: int
+    reveal_type(yielded)  # revealed: str
+```
+
+## Another `pytest_fixture_setup` beside anyio's may set an asynchronous fixture up
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+addopts = "--disable-plugin-autoload -p pytest_asyncio.plugin -p anyio.pytest_plugin"
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.hookimpl(wrapper=True)
+def pytest_fixture_setup(fixturedef, request):
+    return (yield)
+```
+
+`test_other_hook.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+async def returned() -> int:
+    return 1
+
+def test_it(returned) -> None:
+    reveal_type(returned)  # revealed: returned@test_it
 ```
 
 ## Without pytest-asyncio loaded nothing is awaited

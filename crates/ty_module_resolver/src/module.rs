@@ -357,6 +357,8 @@ pub enum KnownModule {
     PytestMarkStructures,
     #[strum(serialize = "pytest_asyncio.plugin")]
     PytestAsyncioPlugin,
+    #[strum(serialize = "anyio.pytest_plugin")]
+    AnyioPytestPlugin,
     #[strum(serialize = "sqlalchemy.orm.base")]
     SqlalchemyOrmBase,
     #[strum(serialize = "sqlalchemy.orm.decl_api")]
@@ -433,6 +435,7 @@ impl KnownModule {
             Self::PytestFixtures => "_pytest.fixtures",
             Self::PytestMarkStructures => "_pytest.mark.structures",
             Self::PytestAsyncioPlugin => "pytest_asyncio.plugin",
+            Self::AnyioPytestPlugin => "anyio.pytest_plugin",
             Self::SqlalchemyOrmBase => "sqlalchemy.orm.base",
             Self::SqlalchemyOrmDeclApi => "sqlalchemy.orm.decl_api",
             Self::BasedpythonUi => "basedpython_ui",
@@ -501,6 +504,7 @@ impl KnownModule {
             | Self::PytestFixtures
             | Self::PytestMarkStructures
             | Self::PytestAsyncioPlugin
+            | Self::AnyioPytestPlugin
             | Self::SqlalchemyOrmBase
             | Self::SqlalchemyOrmDeclApi
             | Self::BasedpythonUi

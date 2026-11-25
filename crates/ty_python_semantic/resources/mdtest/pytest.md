@@ -2160,6 +2160,213 @@ def test_it(returned, synchronous) -> None:
     reveal_type(synchronous)  # revealed: int
 ```
 
+### anyio's `pytest_fixture_setup` passes what it awaits
+
+anyio's plugin implements `pytest_fixture_setup` too. It takes over an asynchronous fixture of a
+test whose fixtures include `anyio_backend`, and passes what it awaits from the fixture, as
+pytest-asyncio does, so the fixture provides the same value whichever of the two sets it up.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/plugin.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+asyncio = pytest_asyncio.plugin
+```
+
+`/.venv/<path-to-site-packages>/anyio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
+
+```py
+def pytest_fixture_setup(fixturedef, request):
+    return (yield)
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+```
+
+`/.venv/<path-to-site-packages>/anyio-4.16.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+anyio = anyio.pytest_plugin
+```
+
+`test_anyio.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+async def returned() -> int:
+    return 1
+
+def test_it(returned) -> None:
+    reveal_type(returned)  # revealed: int
+```
+
+### Another plugin under anyio's name may set an asynchronous fixture up in its place
+
+anyio's plugin is recognised by the module pytest loads, not by the name of its entry point.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/plugin.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+asyncio = pytest_asyncio.plugin
+```
+
+`/.venv/<path-to-site-packages>/anyio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
+
+```py
+def pytest_fixture_setup(fixturedef, request):
+    return (yield)
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+```
+
+`/.venv/<path-to-site-packages>/hooks/__init__.py`:
+
+```py
+def pytest_fixture_setup(fixturedef, request):
+    return None
+```
+
+`/.venv/<path-to-site-packages>/hooks-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+anyio = hooks
+```
+
+`test_renamed.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+async def returned() -> int:
+    return 1
+
+def test_it(returned) -> None:
+    reveal_type(returned)  # revealed: returned@test_it
+```
+
 ## Parametrized names are arguments, not fixtures
 
 `@pytest.mark.parametrize` supplies a name from its value rows rather than from the fixture
