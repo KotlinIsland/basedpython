@@ -356,3 +356,85 @@ class TestParametrized:
     def test_it(self, value, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
         ...
 ```
+
+## An asynchronous fixture without a plugin to run it
+
+pytest fails a test that requests a coroutine function or an asynchronous generator function as a
+fixture unless a plugin runs it, so with none installed the parameter stays gradual.
+
+`test_async.py`:
+
+```py
+import pytest
+from typing import AsyncIterator
+
+@pytest.fixture
+async def returned() -> int:
+    return 1
+
+@pytest.fixture
+async def yielded() -> AsyncIterator[int]:
+    yield 1
+
+def test_it(returned, yielded) -> None:
+    reveal_type(returned)  # revealed: returned@test_it
+    reveal_type(yielded)  # revealed: yielded@test_it
+```
+
+## An indirectly parametrized name takes its fixture's type
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def number(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+```
+
+`test_indirect.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("number", [1], indirect=True)
+def test_all(number) -> None:
+    reveal_type(number)  # revealed: str
+
+@pytest.mark.parametrize("number, other", [(1, 2)], indirect=["number"])
+def test_some(number, other) -> None:
+    reveal_type(number)  # revealed: str
+    reveal_type(other)  # revealed: other@test_some
+
+@pytest.mark.parametrize("missing", [1], indirect=True)
+def test_missing(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+## A fixture a module imports
+
+`helpers.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def imported() -> int:
+    return 1
+
+@pytest.fixture(name="named")
+def _make_named() -> bytes:
+    return b""
+```
+
+`test_imported.py`:
+
+```py
+from helpers import *
+from helpers import _make_named
+
+def test_it(imported, named) -> None:
+    reveal_type(imported)  # revealed: int
+    reveal_type(named)  # revealed: bytes
+```
