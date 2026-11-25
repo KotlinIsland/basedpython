@@ -2082,6 +2082,22 @@ string naming one
 an edit that lands while the structure is worked out has it worked out again on the edited
 project, as a check of the workspace is, rather than answered with `content modified`
 
+the first structure a server is asked for is worked out in a copy of the project read afresh,
+open documents as the editor holds them, which works it out several times faster and is dropped
+once it has answered. the server's own database starts working the structure out at the same
+moment, in the background, and every later request is answered by it, sharing what it has worked
+out so far, so that an answer after an edit reuses what the edit left standing
+
+a structure worked out from what is saved is kept for a later server, which gives it, until its
+own database has worked the structure out, rather than work it out again while every file, directory and missing module it was worked out from is as it
+was, and `by`, the project's settings and the environment are the ones it was worked out with:
+an edited module, a package installed, removed or edited, or a module created where it would
+shadow one django imports each make it no answer. it is kept in the user cache directory `by`
+shares with ty (`$XDG_CACHE_HOME/ty`, else `~/.cache/ty`, or `%LOCALAPPDATA%\ty\cache` on
+windows), in `basedpython-answers`, never in the project: the 16 most recently used answers of
+each project, and none of a project no server has kept or given one for in 30 days. delete
+`basedpython-answers` to empty it
+
 ## merges and diffs
 
 an editor's merge and diff tools compare versions of a file no document holds, so

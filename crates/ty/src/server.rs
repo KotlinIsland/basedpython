@@ -2,10 +2,11 @@ use std::fs;
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use ruff_command_line::TerminalColor;
-use ruff_db::system::OsSystem;
+use ruff_db::system::{OsSystem, System as _, SystemPathBuf};
 use ty_project::ProjectMetadata;
 use ty_site_packages::PythonEnvironment;
 
@@ -26,8 +27,19 @@ pub(crate) fn run(args: &ServerCommand) -> Result<ExitStatus> {
         command_line: crate::command_line::command_line(),
         // the `by` this process is, which the server runs `by run` with
         executable: std::env::current_exe().ok(),
+        answer_directory: answer_directory(),
     })?;
     Ok(ExitStatus::Success)
+}
+
+/// the user cache directory `by` shares with ty, where the server keeps answers for a later one:
+/// none where it is not absolute, which would put them wherever the server was started
+fn answer_directory() -> Option<PathBuf> {
+    let cwd = current_directory().ok()?;
+    OsSystem::new(&cwd)
+        .cache_dir()
+        .filter(|directory| directory.is_absolute())
+        .map(SystemPathBuf::into_std_path_buf)
 }
 
 fn find_executable() -> Result<ExitStatus> {

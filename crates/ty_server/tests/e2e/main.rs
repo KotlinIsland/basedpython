@@ -91,6 +91,7 @@ mod workspace_folders;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroUsize;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -257,8 +258,9 @@ pub(crate) struct TestServer {
 
     /// Test context that provides the project root directory that holds all test files.
     ///
-    /// This directory is automatically cleaned up when the [`TestServer`] is dropped.
-    test_context: TestContext,
+    /// This directory is automatically cleaned up when the [`TestServer`] is dropped, unless a
+    /// server started after it on the same files holds it too.
+    test_context: Rc<TestContext>,
 
     /// Incrementing counter to automatically generate request IDs
     request_counter: i32,
@@ -295,7 +297,7 @@ impl TestServer {
     )]
     fn new(
         workspaces: Vec<(WorkspaceFolder, Option<ClientOptions>)>,
-        test_context: TestContext,
+        test_context: Rc<TestContext>,
         capabilities: ClientCapabilities,
         initialization_options: Option<Value>,
         env_vars: Vec<(String, Option<String>)>,
@@ -304,6 +306,7 @@ impl TestServer {
         by: ByProgram,
         current_directory: Option<&SystemPath>,
         held_commands: Option<crossbeam::channel::Receiver<()>>,
+        worker_threads: NonZeroUsize,
     ) -> Self {
         setup_tracing();
 
@@ -339,9 +342,6 @@ impl TestServer {
 
         // Start the server in a separate thread
         let server_thread = std::thread::spawn(move || {
-            // TODO: This should probably be configurable to test concurrency issues
-            let worker_threads = NonZeroUsize::new(1).unwrap();
-
             match Server::new(
                 worker_threads,
                 server_connection,
@@ -1393,6 +1393,14 @@ impl fmt::Debug for TestServer {
     }
 }
 
+impl TestServer {
+    /// a builder for another server on this server's files, for what one server leaves the next:
+    /// drop this server before building it
+    pub(crate) fn later_server(&self) -> TestServerBuilder {
+        TestServerBuilder::on(Rc::clone(&self.test_context))
+    }
+}
+
 impl Drop for TestServer {
     fn drop(&mut self) {
         // If initialization panicked, there is no running session to shut down. Trying to send
@@ -1467,7 +1475,7 @@ impl Drop for TestServer {
 
 /// Builder for creating test servers with specific configurations
 pub(crate) struct TestServerBuilder {
-    test_context: TestContext,
+    test_context: Rc<TestContext>,
     workspaces: Vec<(WorkspaceFolder, Option<ClientOptions>)>,
     initialization_options: Option<Value>,
     client_capabilities: ClientCapabilities,
@@ -1477,11 +1485,18 @@ pub(crate) struct TestServerBuilder {
     by: ByProgram,
     current_directory: Option<SystemPathBuf>,
     held_commands: Option<crossbeam::channel::Receiver<()>>,
+    /// the server's worker threads: one, unless a test of work running side by side asks for more
+    worker_threads: NonZeroUsize,
 }
 
 impl TestServerBuilder {
     /// Create a new builder
     pub(crate) fn new() -> Result<Self> {
+        Ok(Self::on(Rc::new(TestContext::new()?)))
+    }
+
+    /// a builder for a server on the files `test_context` holds
+    fn on(test_context: Rc<TestContext>) -> Self {
         // Default client capabilities for the test server:
         //
         // These are common capabilities that all clients support:
@@ -1504,9 +1519,9 @@ impl TestServerBuilder {
             ..Default::default()
         };
 
-        Ok(Self {
+        Self {
             workspaces: Vec::new(),
-            test_context: TestContext::new()?,
+            test_context,
             initialization_options: None,
             client_capabilities,
             env_vars: Vec::new(),
@@ -1515,7 +1530,8 @@ impl TestServerBuilder {
             by: ByProgram::default(),
             current_directory: None,
             held_commands: None,
-        })
+            worker_threads: NonZeroUsize::MIN,
+        }
     }
 
     /// Set the initial client options for the test server.
@@ -1976,6 +1992,19 @@ impl TestServerBuilder {
         self
     }
 
+    /// run the server's background work on `threads` worker threads
+    pub(crate) fn with_worker_threads(mut self, threads: NonZeroUsize) -> Self {
+        self.worker_threads = threads;
+        self
+    }
+
+    /// keep the answers a later server gives in `directory`, below the test's directory, as a
+    /// server keeps them in the user cache directory
+    pub(crate) fn with_answer_directory(mut self, directory: &SystemPath) -> Self {
+        self.by.answer_directory = Some(self.file_path(directory).into_std_path_buf());
+        self
+    }
+
     /// Start the server in `directory`, relative to the test's directory, rather than in the
     /// test's directory itself: the directory a server started without workspace folders takes
     /// as its workspace
@@ -1998,6 +2027,7 @@ impl TestServerBuilder {
             self.by,
             self.current_directory.as_deref(),
             self.held_commands,
+            self.worker_threads,
         )
     }
 }

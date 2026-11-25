@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// Stores and tracks all open documents in a session, along with their associated settings.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Index {
     /// Maps all document file paths to the associated document controller
     documents: FxHashMap<DocumentKey, Document>,
@@ -237,7 +237,7 @@ impl Index {
 }
 
 /// A mutable handler to an underlying document.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum Document {
     Text(Arc<TextDocument>),
     Notebook(Arc<NotebookDocument>),

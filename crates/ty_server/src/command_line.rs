@@ -18,6 +18,9 @@ pub struct ByProgram {
     /// the `by` executable, which the server runs a project's program through as `by run`.
     /// `None` when what started the server is no `by` it could run, as a test's server is
     pub executable: Option<PathBuf>,
+    /// the user cache directory the server keeps answers in for a later server, `None` to keep
+    /// none, as a test's server keeps none. see `by_stage::answer_store`
+    pub answer_directory: Option<PathBuf>,
 }
 
 /// a command: `by` itself, or one of its subcommands at any depth

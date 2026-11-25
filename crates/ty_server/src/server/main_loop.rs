@@ -193,6 +193,23 @@ impl Server {
                         dispatch_publish(&mut scheduler, &mut self.session, &client, uri, version)?;
                     }
 
+                    // a shutdown cancels the working out, which would ask for it again
+                    Action::WarmDjangoStructure if self.session.is_shutdown_requested() => {}
+
+                    Action::WarmDjangoStructure => {
+                        match scheduler.dispatch(
+                            api::warm_django_structure(),
+                            &mut self.session,
+                            &client,
+                        ) {
+                            // the next structure request asks again
+                            Ok(()) | Err(TrySendError::Full(())) => {}
+                            Err(TrySendError::Disconnected(())) => {
+                                anyhow::bail!("Worker pool disconnected")
+                            }
+                        }
+                    }
+
                     Action::RescanProjects => {
                         api::changes::apply(
                             &mut self.session,
@@ -520,6 +537,10 @@ pub(crate) enum Action {
         uri: Uri,
         version: DocumentVersion,
     },
+
+    /// work the django structure out in each database that has not, see
+    /// `requests::django_structure::warm`
+    WarmDjangoStructure,
 
     /// Re-read the file system, after the server itself changed something in it.
     RescanProjects,

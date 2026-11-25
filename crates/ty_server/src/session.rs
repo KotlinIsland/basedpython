@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::panic::RefUnwindSafe;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, anyhow};
 use lsp_server::{Message, RequestId};
@@ -177,6 +179,75 @@ enum OwnWatcher {
     Running(Box<ProjectWatcher>),
 }
 
+/// basedpython: whether a project's database has worked out the project's django structure, which
+/// it starts on in the background when the structure is first asked for, and whether a request
+/// has worked it out in a frozen copy of the database, which only the first does, as it takes a
+/// fraction of the time. see `DjangoStructureHandler`
+#[derive(Debug, Default)]
+pub(crate) struct DjangoStructureWarmth {
+    warm: AtomicBool,
+    /// whether a worker is working it out in the database now
+    warming: AtomicBool,
+    /// whether a request has worked it out in a frozen copy of the database, which only the
+    /// first does
+    frozen: AtomicBool,
+}
+
+impl DjangoStructureWarmth {
+    pub(crate) fn is_warm(&self) -> bool {
+        self.warm.load(Ordering::Acquire)
+    }
+
+    /// the database has worked the structure out
+    pub(crate) fn mark_warm(&self) {
+        self.warm.store(true, Ordering::Release);
+    }
+
+    /// claims the frozen copy for the calling request: `None` where an earlier request has it.
+    /// a request that does not answer from the copy lets go of the claim, so the request asked
+    /// again after an edit cancelled it is still the first
+    pub(crate) fn claim_frozen_copy(&self) -> Option<FrozenCopyClaim<'_>> {
+        (!self.frozen.swap(true, Ordering::AcqRel)).then_some(FrozenCopyClaim {
+            warmth: self,
+            kept: false,
+        })
+    }
+
+    /// claims the working out for the calling worker: `false` where another has it
+    pub(crate) fn start_warming(&self) -> bool {
+        !self.warming.swap(true, Ordering::AcqRel)
+    }
+
+    /// lets go of the working out, `warm` where it finished
+    pub(crate) fn stop_warming(&self, warm: bool) {
+        if warm {
+            self.warm.store(true, Ordering::Release);
+        }
+        self.warming.store(false, Ordering::Release);
+    }
+}
+
+/// a request's claim on the frozen copy, see [`DjangoStructureWarmth::claim_frozen_copy`]
+pub(crate) struct FrozenCopyClaim<'a> {
+    warmth: &'a DjangoStructureWarmth,
+    kept: bool,
+}
+
+impl FrozenCopyClaim<'_> {
+    /// the request answered from the copy: no later request makes one
+    pub(crate) fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for FrozenCopyClaim<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.warmth.frozen.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// LSP State for a Project
 pub(crate) struct ProjectState {
     /// Files that we have outstanding otherwise-untracked pushed diagnostics for.
@@ -197,6 +268,10 @@ pub(crate) struct ProjectState {
     /// basedpython: whether each `.by` file the project's diagnostics were asked for transpiles,
     /// as of a revision of `db`. it lives and dies with `db`, whose revisions it is keyed by
     pub(crate) transpile_verdicts: Arc<TranspileVerdicts>,
+
+    /// basedpython: whether `db` has worked out the project's django structure. it lives and
+    /// dies with `db`
+    pub(crate) django_structure: Arc<DjangoStructureWarmth>,
 
     // Note: This field should be last to ensure the `db` gets dropped last.
     // The db drop order matters because we call `Arc::into_inner` on some Arc's
@@ -1212,6 +1287,7 @@ impl Session {
                 db,
                 untracked_files_with_pushed_diagnostics: untracked,
                 transpile_verdicts: Arc::default(),
+                django_structure: Arc::default(),
             },
         );
 
@@ -1683,6 +1759,12 @@ impl Session {
     pub(crate) fn snapshot_session(&self) -> SessionSnapshot {
         SessionSnapshot {
             workspace_roots: self.projects.keys().cloned().collect(),
+            django_structure: self
+                .projects
+                .values()
+                .map(|project| project.django_structure.clone())
+                .collect(),
+            answer_directory: self.by.answer_directory.clone(),
             projects: self
                 .projects
                 .values()
@@ -2180,6 +2262,12 @@ pub(crate) struct SessionSnapshot {
     /// The workspace root each of [`Self::projects`] is registered under, in the same order.
     workspace_roots: Vec<SystemPathBuf>,
 
+    /// whether each of [`Self::projects`] has worked out its django structure, in the same order
+    django_structure: Vec<Arc<DjangoStructureWarmth>>,
+
+    /// see [`ByProgram::answer_directory`]
+    answer_directory: Option<PathBuf>,
+
     /// IMPORTANT: It's important that the databases come last, or at least,
     /// after any `Arc` that we try to extract or mutate in-place using `Arc::into_inner`
     /// and that relies on Salsa's cancellation to guarantee that there's now only a
@@ -2195,6 +2283,32 @@ pub(crate) struct SessionSnapshot {
 impl SessionSnapshot {
     pub(crate) fn projects(&self) -> &[ProjectDatabase] {
         &self.projects
+    }
+
+    /// each project, with whether it has worked out its django structure
+    pub(crate) fn projects_with_django_structure(
+        &self,
+    ) -> impl Iterator<Item = (&ProjectDatabase, &DjangoStructureWarmth)> {
+        self.projects
+            .iter()
+            .zip(self.django_structure.iter().map(Arc::as_ref))
+    }
+
+    /// where answers are kept for a later server, `None` to keep none
+    pub(crate) fn answer_directory(&self) -> Option<&Path> {
+        self.answer_directory.as_deref()
+    }
+
+    /// the file system underneath the editor's buffers
+    pub(crate) fn native_system(&self) -> &dyn System {
+        &*self.native_system
+    }
+
+    /// [`Self::native_system`], to read once the snapshot is let go of
+    pub(crate) fn native_system_handle(
+        &self,
+    ) -> Arc<dyn System + 'static + Send + Sync + RefUnwindSafe> {
+        self.native_system.clone()
     }
 
     /// whether the client trusts the files in the workspace, which an untrusted workspace's
@@ -3107,7 +3221,7 @@ mod tests {
     use ty_project::{ProjectDatabase, ProjectMetadata};
     use ty_python_core::program::UseDefaultStrategy;
 
-    use super::{DiagnosticRefresh, DocumentRequestTarget, Index};
+    use super::{DiagnosticRefresh, DjangoStructureWarmth, DocumentRequestTarget, Index};
     use crate::system::{AnySystemPath, LSPSystem, WorkspaceTrust};
 
     /// a run of changes, each sooner after the last than the delay, asks once, after the last
@@ -3201,5 +3315,29 @@ mod tests {
             "external commands are disabled in an untrusted workspace",
         );
         Ok(())
+    }
+
+    /// only the first request works the django structure out in a frozen copy: one that has
+    /// claimed it and answered from it keeps it from every later request, and one that let go
+    /// of it, cancelled by an edit, leaves it to the request asked again
+    #[test]
+    fn only_the_first_structure_request_claims_the_frozen_copy() {
+        let warmth = DjangoStructureWarmth::default();
+        let first = warmth
+            .claim_frozen_copy()
+            .expect("the first request claims the copy");
+        assert!(
+            warmth.claim_frozen_copy().is_none(),
+            "a request beside the first"
+        );
+        drop(first);
+        let again = warmth
+            .claim_frozen_copy()
+            .expect("the first request, asked again after an edit cancelled it");
+        again.keep();
+        assert!(
+            warmth.claim_frozen_copy().is_none(),
+            "a request after the first"
+        );
     }
 }

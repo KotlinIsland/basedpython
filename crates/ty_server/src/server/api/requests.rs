@@ -117,6 +117,7 @@ pub(super) use data_flow::DataFlowRequestHandler;
 pub(super) use declaration::DeclarationRequestHandler;
 pub(super) use diagnostic::DocumentDiagnosticRequestHandler;
 pub(super) use django_structure::DjangoStructureHandler;
+pub(in crate::server) use django_structure::warm_django_structure;
 pub(super) use doc_highlights::DocumentHighlightRequestHandler;
 pub(super) use docstring_stub::DocstringStubRequestHandler;
 pub(super) use document_counterparts::DocumentCounterpartsRequestHandler;

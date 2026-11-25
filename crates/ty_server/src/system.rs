@@ -101,6 +101,18 @@ impl LSPSystem {
         }
     }
 
+    /// a system reading what this one reads now, the open documents as they are now included,
+    /// whatever edits this one's documents receive later: for a database that answers one
+    /// question about the session as it was asked. it shares none of the session's index, so
+    /// the session can take the index back for an edit while it lives
+    pub(crate) fn detached(&self) -> Option<LSPSystem> {
+        Some(LSPSystem {
+            index: Some(Arc::new(Index::clone(self.index.as_deref()?))),
+            native_system: self.native_system.clone(),
+            workspace_trust: self.workspace_trust,
+        })
+    }
+
     /// Takes the index out of the system.
     pub(crate) fn take_index(&mut self) -> Option<Arc<Index>> {
         self.index.take()
