@@ -1396,7 +1396,8 @@ jobs:
     needs: fuzz-ty
     if: >-
       !cancelled() && needs.fuzz-ty.outputs.status != '' &&
-      (needs.fuzz-ty.result == 'success' || needs.fuzz-ty.outputs.failures != '')
+      (needs.fuzz-ty.result == 'success' || needs.fuzz-ty.outputs.failures != '') &&
+      github.repository == 'astral-sh/ruff'
     uses: astral-sh/ruff/.github/workflows/publish-pull-request-report.yml@main # zizmor: ignore[unpinned-uses]
     secrets:
       KV_API_URL: ${{ secrets.KV_API_URL }}
