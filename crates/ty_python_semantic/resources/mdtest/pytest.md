@@ -1662,6 +1662,40 @@ def test_it(gadget) -> None:  # no diagnostic
     ...
 ```
 
+A name an f-string spells may only be one its literal text matches:
+
+`patterned/conftest.py`:
+
+```py
+pytest_plugins = ["pytest_patterned"]
+```
+
+`/.venv/<path-to-site-packages>/pytest_patterned.py`:
+
+```py
+import pytest
+
+def scope() -> str:
+    return "function"
+
+@pytest.fixture(name=f"_{scope()}_scoped_runner")
+def runner() -> int:
+    return 1
+```
+
+`patterned/test_patterned.py`:
+
+```py
+def test_it(_function_scoped_runner) -> None:  # no diagnostic
+    ...
+
+# error: [unknown-fixture] "No fixture named `_function_scoped_runer` is defined"
+def test_misspelled(_function_scoped_runer) -> None: ...
+
+# error: [unknown-fixture] "No fixture named `runner` is defined"
+def test_binding(runner) -> None: ...
+```
+
 `made/conftest.py`:
 
 ```py

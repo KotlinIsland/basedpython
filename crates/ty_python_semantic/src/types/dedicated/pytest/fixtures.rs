@@ -281,9 +281,10 @@ fn binds_unread_fixture<'db>(
     name: &Name,
     search_scope: FixtureSearchScope<'db>,
 ) -> bool {
-    search_scope
-        .scopes(db)
-        .any(|scope| unread_fixtures(db, scope).names.contains(name))
+    search_scope.scopes(db).any(|scope| {
+        let unread = unread_fixtures(db, scope);
+        unread.names.contains(name) || unread.patterns.iter().any(|pattern| pattern.matches(name))
+    })
 }
 
 /// Returns whether a plugin may provide a fixture of any name, so that one no plugin is found to
@@ -312,6 +313,8 @@ struct UnreadFixtures {
     any_name: bool,
     /// The bindings that may hold a fixture under their own name.
     names: Box<[Name]>,
+    /// The patterns of the fixtures whose names are only known to match one.
+    patterns: Box<[NamePattern]>,
 }
 
 /// What a binding that is not a recognized fixture declaration may expose.
@@ -538,6 +541,9 @@ pub(super) fn module_may_bind_fixture<'db>(
 ///
 /// @pytest.fixture(name=compute_name())
 /// def implementation(): ...  # a fixture of some name
+///
+/// @pytest.fixture(name=f"_{scope}_runner")
+/// def runner(): ...  # a fixture of a name that starts with `_` and ends with `_runner`
 /// ```
 ///
 /// This is decided by the kind of definition, inferring nothing but decorators and imports: see
@@ -550,17 +556,27 @@ fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> UnreadFixtures 
     let table = place_table(db, scope);
     let mut any_name = false;
     let mut names = Vec::new();
+    let mut patterns = Vec::new();
 
     for (symbol_id, bindings) in use_def_map(db, scope).all_end_of_scope_symbol_bindings() {
         let name = table.symbol(symbol_id).name();
         let resolution = DefinitionResolution::from_bindings(db, bindings);
         for definition in resolution.definitions().iter().copied() {
-            if fixture_declaration(db, definition)
+            match fixture_declaration(db, definition)
                 .as_ref()
-                .is_some_and(|declaration| matches!(declaration.name, FixtureName::Unknown))
+                .map(|declaration| &declaration.name)
             {
-                any_name = true;
-                continue;
+                Some(FixtureName::Unknown) => {
+                    any_name = true;
+                    continue;
+                }
+                Some(FixtureName::Pattern(pattern)) => {
+                    if !patterns.contains(pattern) {
+                        patterns.push(pattern.clone());
+                    }
+                    continue;
+                }
+                _ => {}
             }
             if !exposures_contributed_by_definition(db, definition, name).is_empty() {
                 continue;
@@ -593,6 +609,7 @@ fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> UnreadFixtures 
     UnreadFixtures {
         any_name,
         names: names.into_boxed_slice(),
+        patterns: patterns.into_boxed_slice(),
     }
 }
 
@@ -1087,7 +1104,7 @@ impl<'db> FixtureExposure<'db> {
         let name = match &declaration.name {
             FixtureName::Default => symbol_name.clone(),
             FixtureName::Explicit { name, .. } => name.clone(),
-            FixtureName::Unknown => return None,
+            FixtureName::Unknown | FixtureName::Pattern(_) => return None,
         };
         Some(Self {
             name,
@@ -1128,7 +1145,7 @@ impl<'db> FixtureExposure<'db> {
                 fixture: self.fixture,
                 declaration: range.map(|range| FileRange::new(self.fixture.file(db), range)),
             },
-            FixtureName::Default | FixtureName::Unknown => {
+            FixtureName::Default | FixtureName::Unknown | FixtureName::Pattern(_) => {
                 FixtureNameSource::Binding(self.local_binding)
             }
         }
@@ -1169,9 +1186,85 @@ enum FixtureName {
         name: Name,
         range: Option<TextRange>,
     },
+    /// A public name that ty knows only to match a pattern, such as the one of
+    /// `name=f"_{scope}_scoped_runner"`.
+    Pattern(NamePattern),
     /// Represents a public name that ty cannot determine statically, such as a
     /// dynamically-typed expression or a non-literal `str`.
     Unknown,
+}
+
+/// The names an f-string with literal text may evaluate to: its pieces of literal text in order,
+/// with any text at all between each two of them.
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
+pub(super) struct NamePattern {
+    /// At least two pieces, one more than the replacement fields that separate them.
+    pieces: Box<[Box<str>]>,
+}
+
+impl NamePattern {
+    pub(super) fn matches(&self, name: &str) -> bool {
+        let Some((first, rest)) = self.pieces.split_first() else {
+            return false;
+        };
+        let Some((last, middle)) = rest.split_last() else {
+            return false;
+        };
+        let Some(mut name) = name
+            .strip_prefix(&**first)
+            .and_then(|name| name.strip_suffix(&**last))
+        else {
+            return false;
+        };
+        for piece in middle {
+            let Some(start) = name.find(&**piece) else {
+                return false;
+            };
+            name = &name[start + piece.len()..];
+        }
+        true
+    }
+}
+
+/// Classifies a fixture name an f-string spells.
+///
+/// A replacement field may produce any text, even none, so an f-string with no literal text may
+/// be empty, which gives the fixture the name of its binding, or anything else.
+fn f_string_fixture_name(f_string: &ast::ExprFString) -> FixtureName {
+    let mut pieces = Vec::new();
+    let mut piece = String::new();
+    for part in &f_string.value {
+        match part {
+            ast::FStringPartRef::Literal(literal) => piece.push_str(&literal.value),
+            ast::FStringPartRef::FString(f_string) => {
+                for element in &f_string.elements {
+                    match element {
+                        ast::InterpolatedStringElement::Literal(literal) => {
+                            piece.push_str(&literal.value);
+                        }
+                        ast::InterpolatedStringElement::Interpolation(_) => {
+                            pieces.push(std::mem::take(&mut piece));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pieces.push(piece);
+    match pieces.as_slice() {
+        [name] if name.is_empty() => FixtureName::Default,
+        [name] => FixtureName::Explicit {
+            name: Name::new(name),
+            range: None,
+        },
+        pieces if pieces.iter().all(String::is_empty) => FixtureName::Unknown,
+        pieces => FixtureName::Pattern(NamePattern {
+            pieces: pieces
+                .iter()
+                .map(|piece| Box::from(piece.as_str()))
+                .collect(),
+        }),
+    }
 }
 
 /// Returns whether `scope` and each enclosing class remain available from their parent scopes.
@@ -1610,6 +1703,7 @@ fn literal_fixture_name(arguments: &ast::Arguments) -> FixtureName {
             name: Name::new(literal.value.to_str()),
             range: fixture_name_literal_range(&keyword.value, literal.value.to_str()),
         },
+        ast::Expr::FString(f_string) => f_string_fixture_name(f_string),
         _ => FixtureName::Unknown,
     }
 }
@@ -1907,14 +2001,18 @@ fn fixture_name_from_arguments<'db>(
         return FixtureName::Default;
     };
 
+    let from_syntax = || match &name_keyword.value {
+        ast::Expr::FString(f_string) => f_string_fixture_name(f_string),
+        _ => FixtureName::Unknown,
+    };
     let Some(name_type) = expression_type(&name_keyword.value) else {
-        return FixtureName::Unknown;
+        return from_syntax();
     };
     if name_type.is_none(db) {
         return FixtureName::Default;
     }
     let Some(name) = name_type.as_string_literal().map(|string| string.value(db)) else {
-        return FixtureName::Unknown;
+        return from_syntax();
     };
     if name.is_empty() {
         return FixtureName::Default;
@@ -4704,6 +4802,48 @@ resource = None
         let fixture = test.function_definition("/src/test_example.py", "resource");
 
         assert!(fixture_exposures_for_definition(&test.db, fixture).is_empty());
+    }
+
+    /// basedpython: an f-string names the fixtures its pieces of literal text spell in order,
+    /// whatever each replacement field produces
+    #[test]
+    fn f_string_fixture_name_is_a_pattern() {
+        let name = |source: &str| {
+            let parsed = ruff_python_parser::parse_expression(source).expect("valid expression");
+            let ast::Expr::FString(f_string) = parsed.expr() else {
+                panic!("`{source}` is not an f-string");
+            };
+            super::f_string_fixture_name(f_string)
+        };
+        let matches = |source: &str, candidate: &str| match name(source) {
+            super::FixtureName::Pattern(pattern) => pattern.matches(candidate),
+            name => panic!("`{source}` is {name:?}"),
+        };
+
+        assert!(matches(
+            r#"f"_{scope}_scoped_runner""#,
+            "_function_scoped_runner"
+        ));
+        assert!(matches(r#"f"_{scope}_scoped_runner""#, "__scoped_runner"));
+        assert!(!matches(
+            r#"f"_{scope}_scoped_runner""#,
+            "_function_scoped_runer"
+        ));
+        assert!(!matches(r#"f"_{scope}_scoped_runner""#, "_scoped_runner"));
+        assert!(matches(r#"f"a{b}c" f"{d}e""#, "acee"));
+        assert!(!matches(r#"f"a{b}c" f"{d}e""#, "aec"));
+        assert!(matches(r#"f"{x=}" "_runner""#, "x=1_runner"));
+        assert!(!matches(r#"f"ab{x}ba""#, "aba"));
+
+        assert_eq!(name(r#"f"{a}{b}""#), super::FixtureName::Unknown);
+        assert_eq!(name(r#"f"""#), super::FixtureName::Default);
+        assert_eq!(
+            name(r#"f"resource" "s""#),
+            super::FixtureName::Explicit {
+                name: ast::name::Name::new("resources"),
+                range: None
+            }
+        );
     }
 
     struct PytestTestCase {
