@@ -81,6 +81,7 @@ pub use types::runtime_spelling::{RuntimeSpelling, SpellingHelper};
 pub use types::shadowed_modules::suppressed_reports;
 pub use types::static_resource::{ResourceError, render_as, resolve_static_resource};
 pub use types::template::{finite_string_set, is_symbolic_type_operation};
+pub use types::type_fn::type_function_runs;
 pub use types::unused_imports::UnreadImport;
 pub use types::visibility::private_symbols;
 pub use types::{
@@ -91,6 +92,17 @@ pub use types::{
     nearest_pytest_configuration, pytest_global_plugin_files, pytest_registered_plugin_files,
     pytest_tests_in_file, unread_import_removals, unread_imports,
 };
+
+/// the environment variable that turns fluid specializations off
+pub(crate) const DISABLE_FLUID_SPECIALIZATIONS: &str = "TY_DISABLE_FLUID_SPECIALIZATIONS";
+
+/// every environment variable analysis reads, each of which can change what it infers. a result
+/// of analysis kept beyond the process that made it is kept with their values
+pub const ANALYSIS_ENVIRONMENT_VARIABLES: [&str; 3] = [
+    ty_static::EnvVars::TY_CONSTRAINT_SET_ORDER,
+    types::type_fn::NO_TYPE_FUNCTIONS,
+    DISABLE_FLUID_SPECIALIZATIONS,
+];
 
 pub mod api_lockfile;
 mod assumed;

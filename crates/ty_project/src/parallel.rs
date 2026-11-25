@@ -229,7 +229,7 @@ impl CancellationScope {
     }
 
     /// The scope the calling thread is in.
-    fn current() -> Option<Self> {
+    pub fn current() -> Option<Self> {
         CURRENT_SCOPE.with(|current| current.borrow().clone())
     }
 }

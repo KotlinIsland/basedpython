@@ -31,6 +31,7 @@
 
 use std::fmt::Write;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -125,6 +126,19 @@ pub(crate) fn evaluate_type_fn<'db>(
     }
 }
 
+/// how many type functions this process has run python for
+static RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// how many type functions this process has run python for. what a type function evaluates to is
+/// what a `python3` found when it ran answered, which no file says: a result kept beyond the
+/// process that made it is kept only where no type function ran while it was made
+pub fn type_function_runs() -> u64 {
+    RUNS.load(Ordering::SeqCst)
+}
+
+/// the environment variable that disables type functions, see [`execution_is_permitted`]
+pub(crate) const NO_TYPE_FUNCTIONS: &str = "BY_NO_TYPE_FUNCTIONS";
+
 /// Whether a type function defined in `file` may be executed.
 ///
 /// Executing a type function runs arbitrary code with the checker's authority, so
@@ -137,7 +151,7 @@ pub(crate) fn evaluate_type_fn<'db>(
 /// code (CI on a pull request, a web playground) where even first-party code
 /// should not run.
 fn execution_is_permitted(db: &dyn Db, file: File) -> Result<(), String> {
-    if std::env::var_os("BY_NO_TYPE_FUNCTIONS").is_some() {
+    if std::env::var_os(NO_TYPE_FUNCTIONS).is_some() {
         return Err(
             "type functions are disabled (`BY_NO_TYPE_FUNCTIONS` is set), so this \
              application uses the declared return type"
@@ -611,6 +625,7 @@ impl Drop for Slot {
 
 fn run_python(script: &str) -> Result<String, String> {
     let _slot = Slot::acquire();
+    RUNS.fetch_add(1, Ordering::SeqCst);
     let mut child = Command::new("python3")
         .arg("-c")
         .arg(script)

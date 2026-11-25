@@ -1293,7 +1293,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// performance investigation.
     fn fluid_specializations_enabled(&self) -> bool {
         static DISABLED_BY_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("TY_DISABLE_FLUID_SPECIALIZATIONS").is_some()
+            std::env::var_os(crate::DISABLE_FLUID_SPECIALIZATIONS).is_some()
         });
         !*DISABLED_BY_ENV && !self.settings().disable_fluid_specializations
     }

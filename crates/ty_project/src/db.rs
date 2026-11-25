@@ -169,6 +169,65 @@ impl ProjectDatabase {
         self.files.freeze();
     }
 
+    /// a database reading what this one reads now, through `system`, with every input frozen:
+    /// for a computation that is answered once and never follows an edit, which a frozen
+    /// database works out several times faster than one that records what each query read
+    ///
+    /// it holds this database's project as it is now: its metadata, settings and program
+    /// settings, as resolved, and the paths and mode it checks. it indexes the project's files
+    /// and reads every file anew through `system`, which must read what this database's system
+    /// reads
+    ///
+    /// `None` where it can't hold what this one holds: where uv gave a script's environment a
+    /// result, which only the database it was given to holds
+    pub fn frozen_copy<S>(&self, system: S) -> Option<ProjectDatabase>
+    where
+        S: System + 'static + Send + Sync + RefUnwindSafe,
+    {
+        if self.uv_environments.any_synchronized(self) {
+            return None;
+        }
+        let project = self.project();
+        let mut db = Self {
+            project: None,
+            storage: salsa::Storage::new(None),
+            files: Files::default(),
+            uv_environments: UvEnvironments::default(),
+            system: Arc::new(system),
+            checker: self.checker.clone(),
+        };
+        let metadata = project.metadata(self).clone();
+        metadata.try_add_project_root(&db);
+        let copy = Project::from_metadata(
+            &db,
+            metadata,
+            project.settings(self).clone(),
+            project.program_settings(self).clone(),
+            project.settings_diagnostics(self).to_vec(),
+        );
+        db.project = Some(copy);
+        copy.copy_check_inputs(&mut db, project.check_inputs(self));
+        ruff_db::disable_lru(&mut db);
+        db.freeze_open_files();
+        db.freeze();
+        Some(db)
+    }
+
+    /// what a [`Self::frozen_copy`] made now holds besides what it reads through its system,
+    /// spelled alike by any process of the same build for copies that hold the same: the
+    /// project's metadata, which its settings are resolved from, its program settings as
+    /// resolved, and the paths and mode it checks
+    pub fn frozen_copy_inputs(&self) -> String {
+        let project = self.project();
+        format!(
+            "metadata {:?}\nprogram {:?}\ncheck {:?}\nchecker {}\n",
+            project.metadata(self),
+            project.program_settings(self),
+            project.check_inputs(self),
+            self.checker.is_some(),
+        )
+    }
+
     /// Permanently marks the project as never having open files.
     pub fn freeze_open_files(&mut self) {
         let project = self.project();

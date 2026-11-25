@@ -150,6 +150,15 @@ pub struct Project {
     force_exclude_flag: bool,
 }
 
+/// the inputs of a [`Project`] besides its settings that decide which of its files are checked
+#[derive(Debug)]
+struct CheckInputs {
+    included_paths: Vec<SystemPathBuf>,
+    check_mode: CheckMode,
+    verbose: bool,
+    force_exclude: bool,
+}
+
 /// A checker for the part of a project the type checker does not read.
 ///
 /// The type checker reads Python. A project can hold files of another language
@@ -297,6 +306,24 @@ impl Project {
         .open_fileset_durability(Durability::LOW)
         .file_set_durability(Durability::LOW)
         .new(db)
+    }
+
+    /// what decides which of the project's files are checked, and how, see
+    /// [`ProjectDatabase::frozen_copy`]
+    fn check_inputs(self, db: &dyn Db) -> CheckInputs {
+        CheckInputs {
+            included_paths: self.included_paths_list(db).to_vec(),
+            check_mode: self.check_mode(db),
+            verbose: self.verbose_flag(db),
+            force_exclude: self.force_exclude_flag(db),
+        }
+    }
+
+    fn copy_check_inputs(self, db: &mut dyn Db, inputs: CheckInputs) {
+        self.set_included_paths_list(db).to(inputs.included_paths);
+        self.set_check_mode(db).to(inputs.check_mode);
+        self.set_verbose_flag(db).to(inputs.verbose);
+        self.set_force_exclude_flag(db).to(inputs.force_exclude);
     }
 
     /// Permanently freezes the most heavily read immutable project and program inputs.

@@ -511,6 +511,21 @@ impl UvEnvironments {
         }
     }
 
+    /// whether uv has given any script's environment a result: metadata, or an error. a database
+    /// made afresh from the project's settings holds no such result
+    pub(crate) fn any_synchronized(&self, db: &dyn Db) -> bool {
+        self.inner
+            .scripts
+            .iter()
+            .any(|entry| match &*entry.value().lock() {
+                ScriptEnvironmentState::Vacant => false,
+                ScriptEnvironmentState::Current { environment }
+                | ScriptEnvironmentState::Synchronizing { environment, .. } => {
+                    environment.synchronized_cache_key(db).is_some()
+                }
+            })
+    }
+
     fn existing_entry(&self, file: File) -> Option<Arc<ScriptEnvironmentEntry>> {
         let entry = self.inner.scripts.get(&file)?;
         Some(Arc::clone(entry.value()))
