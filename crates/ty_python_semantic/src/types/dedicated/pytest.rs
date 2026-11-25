@@ -198,13 +198,13 @@ pub(in crate::types) fn resolve_fixture<'db>(
     function: FunctionType<'db>,
     name: &str,
 ) -> FixtureResolution<'db> {
+    let file = env.program_file_of(db, function.file(db));
     match fixtures::class_fixtures(db, function.definition(db), &Name::new(name)) {
         fixtures::ClassFixtures::Found(definitions) => {
             let provided: Option<Vec<_>> = definitions
                 .iter()
                 .map(|definition| {
-                    fixtures::fixture_function(db, *definition)
-                        .and_then(|fixture| fixture_provided_type(db, env, fixture))
+                    fixture_value_type(db, env, file, *definition, FixtureSource::Project)
                 })
                 .collect();
             return FixtureResolution::Resolved(ResolvedFixture {
@@ -216,7 +216,6 @@ pub(in crate::types) fn resolve_fixture<'db>(
         fixtures::ClassFixtures::Missing => {}
     }
 
-    let file = env.program_file_of(db, function.file(db));
     let modules: Vec<_> = std::iter::once(file)
         .chain(
             conftest_chain(db, function.file(db))
@@ -233,7 +232,16 @@ pub(in crate::types) fn resolve_fixture<'db>(
             return if may_be_bound_otherwise {
                 FixtureResolution::Undetermined
             } else {
-                FixtureResolution::Resolved(resolved_from_function(db, env, *fixture))
+                FixtureResolution::Resolved(ResolvedFixture {
+                    provided_type: fixture_value_type(
+                        db,
+                        env,
+                        file,
+                        fixture.definition(db),
+                        FixtureSource::Project,
+                    ),
+                    definition: Some(fixture.definition(db)),
+                })
             };
         }
         may_be_bound_otherwise |=
@@ -281,7 +289,9 @@ pub(in crate::types) fn resolve_fixture<'db>(
             // parameter receives the value of any one of them
             let provided: Option<Vec<_>> = definitions
                 .iter()
-                .map(|definition| plugin_fixture_type(db, env, *definition))
+                .map(|definition| {
+                    fixture_value_type(db, env, file, *definition, FixtureSource::Plugin)
+                })
                 .collect();
             FixtureResolution::Resolved(ResolvedFixture {
                 provided_type: provided.map(|provided| UnionType::from_elements(db, env, provided)),
@@ -293,36 +303,115 @@ pub(in crate::types) fn resolve_fixture<'db>(
     }
 }
 
-/// the type a plugin's fixture declares that it provides, or `None` when it declares none
+/// where a fixture is declared, which decides what its type is read from
+#[derive(Clone, Copy)]
+enum FixtureSource {
+    /// the project's own code, whose fixture bodies are read for a type they do not annotate
+    Project,
+    /// a plugin, which is third-party code, so nothing is recovered from a fixture's body
+    Plugin,
+}
+
+/// the type a parameter bound to the fixture `definition` declares receives, or `None` when it
+/// cannot be derived: an unannotated or otherwise gradual return, a decorator between the fixture
+/// and its function, or an asynchronous fixture no plugin is known to await. `request_file` holds
+/// the function requesting it, whose session decides that
 ///
-/// a plugin is third-party code, so nothing is recovered from its fixture's body
-fn plugin_fixture_type<'db>(
+/// pytest calls the fixture's function and passes on what it returns, or for a generator function,
+/// what it first yields. pytest itself refuses a coroutine function or an asynchronous generator
+/// function, so one provides what pytest-asyncio awaits from it, when that plugin runs it
+fn fixture_value_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
+    request_file: ProgramFile<'db>,
     definition: Definition<'db>,
+    source: FixtureSource,
 ) -> Option<Type<'db>> {
     let function = fixtures::fixture_function(db, definition)?;
     let module = parsed_module(db, function.python_file(db)).load(db);
     let node = function.node(db, function.file(db), &module);
-    node.returns.as_ref()?;
-    let provided = function.signature(db).iter().last()?.return_ty;
-    if provided.is_dynamic() {
+    if matches!(source, FixtureSource::Plugin) && node.returns.is_none() {
         return None;
     }
+    // an `async def` that does not yield returns a coroutine of what its annotation says
+    let returned = function.signature(db).iter().last()?.return_ty;
 
-    let definition = function.definition(db);
-    let index = semantic_index(db, definition.program_file(db));
-    if index
+    let index = semantic_index(db, function.definition(db).program_file(db));
+    let is_generator = index
         .node_scope(NodeWithScopeRef::Function(node))
-        .is_generator_function(index)
-    {
-        Some(unwrap_generator(db, env, provided))
-    } else if node.is_async {
-        // what awaits it, a plugin for asynchronous fixtures, decides what it provides
-        None
-    } else {
-        Some(provided)
+        .is_generator_function(index);
+    if node.is_async && !awaited_by_asyncio(db, env, request_file) {
+        return None;
     }
+    let provided = match (node.is_async, is_generator) {
+        (false, false) => Some(returned),
+        (false, true) => first_type_argument(
+            db,
+            env,
+            returned,
+            &[
+                KnownClass::Generator,
+                KnownClass::Iterator,
+                KnownClass::Iterable,
+            ],
+        ),
+        (true, false) => returned
+            .known_specialization(db, env, KnownClass::CoroutineType)
+            .and_then(|coroutine| coroutine.types(db).get(2).copied()),
+        (true, true) => first_type_argument(
+            db,
+            env,
+            returned,
+            &[KnownClass::AsyncGenerator, KnownClass::AsyncIterator],
+        ),
+    }?;
+    (!provided.is_dynamic()).then_some(provided)
+}
+
+/// the first type argument of `ty` as an instance of one of `classes`: what a generator annotated
+/// with it yields
+fn first_type_argument<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+    classes: &[KnownClass],
+) -> Option<Type<'db>> {
+    classes.iter().find_map(|class| {
+        ty.known_specialization(db, env, *class)
+            .and_then(|specialization| specialization.types(db).first().copied())
+    })
+}
+
+/// whether pytest-asyncio awaits the asynchronous fixtures a function of `request_file` requests,
+/// in every session that may run it
+///
+/// a `conftest.py` with its own `pytest_fixture_setup` may set a fixture up in pytest-asyncio's
+/// place, as may a plugin (see [`plugins::SessionPlugins::awaited_fixtures`])
+fn awaited_by_asyncio<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    request_file: ProgramFile<'db>,
+) -> bool {
+    let conftests_set_up = std::iter::once(request_file)
+        .chain(
+            conftest_chain(db, request_file.file(db))
+                .iter()
+                .map(|conftest| env.program_file_of(db, *conftest)),
+        )
+        .any(|module| {
+            plugins::implements_hook(
+                db,
+                plugins::PluginScope::Module(module),
+                plugins::FIXTURE_SETUP_HOOK,
+            )
+        });
+    !conftests_set_up
+        && plugins::session_plugins(db, request_file)
+            .iter()
+            .all(|session| match session.awaited_fixtures() {
+                plugins::AwaitedFixtures::All => true,
+                plugins::AwaitedFixtures::Declared | plugins::AwaitedFixtures::Unknown => false,
+            })
 }
 
 /// whether something other than a fixture may supply an argument of `function`: a `parametrize`
@@ -453,58 +542,6 @@ fn may_mark_parametrize<'db>(
                 )
         })
     })
-}
-
-fn resolved_from_function<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    function: FunctionType<'db>,
-) -> ResolvedFixture<'db> {
-    ResolvedFixture {
-        provided_type: fixture_provided_type(db, env, function),
-        definition: Some(function.definition(db)),
-    }
-}
-
-/// the type a parameter bound to `function` receives, or `None` when it
-/// cannot be derived (an unannotated or otherwise gradual return).
-///
-/// a yield fixture annotates its return as `Iterator[T]` / `Generator[T,
-/// ...]` (or the async variants); the provided value is the yielded `T`, so
-/// the generator wrapper is unwrapped. a plain `-> T` fixture provides `T`.
-fn fixture_provided_type<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    function: FunctionType<'db>,
-) -> Option<Type<'db>> {
-    let signature = function.signature(db);
-    let return_type = signature.iter().last()?.return_ty;
-    if return_type.is_dynamic() {
-        return None;
-    }
-    Some(unwrap_generator(db, env, return_type))
-}
-
-/// the yielded element of a generator/iterator type, or `ty` unchanged.
-fn unwrap_generator<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    ty: Type<'db>,
-) -> Type<'db> {
-    for known in [
-        KnownClass::Generator,
-        KnownClass::AsyncGenerator,
-        KnownClass::Iterator,
-        KnownClass::AsyncIterator,
-        KnownClass::Iterable,
-    ] {
-        if let Some(specialization) = ty.known_specialization(db, env, known) {
-            if let Some(element) = specialization.types(db).first() {
-                return *element;
-            }
-        }
-    }
-    ty
 }
 
 /// `true` if `ty` is an instance of pytest's `MarkGenerator` — the type of

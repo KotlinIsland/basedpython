@@ -40,6 +40,11 @@
 //! names it spells leaves only those undetermined. a hook's reads of `metafunc.definition` and
 //! `metafunc.config` are assumed to parametrize nothing, as the test items and configuration every
 //! other hook receives are
+//!
+//! pytest-asyncio sets up the asynchronous fixtures it runs through its `pytest_fixture_setup`
+//! hook. [`SessionPlugins::awaited_fixtures`] says which those are: they depend on its mode (see
+//! [`AsyncioMode`]), and are known only while no other plugin implements that hook, since one may
+//! set a fixture up in its place
 
 use ruff_db::files::{directory_listing, system_path_to_file};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
@@ -58,8 +63,11 @@ use ty_python_core::symbol::Symbol;
 use ty_python_core::{Program, ProgramFile, global_scope, place_table};
 
 use super::COLLECTED_EXTENSIONS;
-use super::config::{ConfiguredControls, ImportMode, PluginArgument, pytest_configurations};
-use super::fixtures::end_of_scope_definition;
+use super::config::{
+    AsyncioMode, ConfiguredControls, ImportMode, PluginArgument, PytestConfiguration,
+    pytest_configurations,
+};
+use super::fixtures::{end_of_scope_definition, has_unresolved_star_import};
 use super::generated::{GeneratedArguments, module_generated_arguments};
 use crate::Db;
 use crate::place::definitions::definitions_for_module_global;
@@ -91,6 +99,21 @@ pub(super) struct SessionPlugins<'db> {
     /// the names the `pytest_generate_tests` hooks of the session's modules may parametrize
     /// directly, which need no fixture
     generated: Box<[Name]>,
+    awaited_fixtures: AwaitedFixtures,
+}
+
+/// which asynchronous fixtures pytest-asyncio is known to run in a session, which it awaits
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, get_size2::GetSize)]
+pub(super) enum AwaitedFixtures {
+    /// every fixture whose function is a coroutine function or an asynchronous generator function
+    All,
+    /// those `pytest_asyncio.fixture` declares
+    Declared,
+    /// none is known to be: pytest-asyncio may not be registered, its mode is not known, or a
+    /// plugin the checker cannot read or another plugin's `pytest_fixture_setup` may set a fixture
+    /// up in its place
+    #[default]
+    Unknown,
 }
 
 impl<'db> SessionPlugins<'db> {
@@ -109,12 +132,28 @@ impl<'db> SessionPlugins<'db> {
         self.unreadable.as_ref()
     }
 
+    /// which asynchronous fixtures pytest-asyncio is known to run and await, as far as the session's
+    /// plugins say. a `conftest.py` may implement `pytest_fixture_setup` too
+    pub(super) fn awaited_fixtures(&self) -> AwaitedFixtures {
+        self.awaited_fixtures
+    }
+
     /// the module of every registered plugin
     pub(super) fn files(&self, db: &'db dyn Db) -> impl Iterator<Item = ProgramFile<'db>> {
-        self.groups.iter().flatten().map(move |scope| match scope {
-            PluginScope::Module(file) => *file,
+        self.groups
+            .iter()
+            .flatten()
+            .map(move |scope| scope.file(db))
+    }
+}
+
+impl<'db> PluginScope<'db> {
+    /// the module the plugin is, or defines it
+    fn file(self, db: &'db dyn Db) -> ProgramFile<'db> {
+        match self {
+            PluginScope::Module(file) => file,
             PluginScope::Class(class) => class.program_file(db),
-        })
+        }
     }
 }
 
@@ -190,7 +229,12 @@ pub(super) fn session_plugins<'db>(
         .as_system_path()
         .and_then(SystemPath::parent)
     else {
-        return Box::new([session(db, request_file, &ConfiguredControls::Default, &[])]);
+        return Box::new([session(
+            db,
+            request_file,
+            &PytestConfiguration::default(),
+            &[],
+        )]);
     };
 
     let project_root = request_file
@@ -204,7 +248,7 @@ pub(super) fn session_plugins<'db>(
         .map(|configuration| {
             let stop = configuration.directory.as_deref();
             let conftests = initial_conftests(db, request_file.program(db), directory, stop);
-            let mut session = session(db, request_file, &configuration.controls, &conftests);
+            let mut session = session(db, request_file, configuration, &conftests);
             if session.unreadable.is_none()
                 && let Some(conftest) =
                     initial_conftest_elsewhere(db, request_file, directory, stop)
@@ -220,13 +264,13 @@ pub(super) fn session_plugins<'db>(
 fn session<'db>(
     db: &'db dyn Db,
     request_file: ProgramFile<'db>,
-    controls: &ConfiguredControls<'db>,
+    configuration: &PytestConfiguration<'db>,
     conftests: &[ProgramFile<'db>],
 ) -> SessionPlugins<'db> {
     let mut session = Session::new(db, request_file.program(db));
     session.register_core_plugins();
 
-    let disables_autoload = match controls {
+    let disables_autoload = match &configuration.controls {
         ConfiguredControls::Default => false,
         ConfiguredControls::Read(controls) => {
             match controls.import_mode {
@@ -261,7 +305,7 @@ fn session<'db>(
     }
     session.register_legacy_testdir_plugin();
 
-    session.finish()
+    session.finish(configuration.asyncio_mode)
 }
 
 /// every plugin module installed in `program`'s environment: the core plugins and the
@@ -276,7 +320,8 @@ pub(super) fn installed_plugins<'db>(
     session.load_entry_points();
     session.register_legacy_tmpdir_plugin();
     session.register_legacy_testdir_plugin();
-    session.finish()
+    // only the plugins are asked of it, not what they do
+    session.finish(AsyncioMode::Unknown)
 }
 
 /// the `conftest.py` files from `stop` down to `directory`, outermost first: pytest loads the
@@ -352,6 +397,9 @@ struct Registration<'db> {
     registered: bool,
     /// whether only some bindings of a module's `pytest_plugins` register it
     conditional: bool,
+    /// whether it is the plugin of an entry point whose name another one shares, of which only
+    /// the first found loads
+    shared_name: bool,
 }
 
 /// a model of `PytestPluginManager` while a session registers its plugins
@@ -366,6 +414,8 @@ struct Session<'db> {
     shared_group: Option<usize>,
     /// whether registrations happen for only some bindings of a module's `pytest_plugins`
     conditional: bool,
+    /// whether registrations happen for an entry point whose name another one shares
+    shared_name: bool,
     next_group: usize,
     unreadable: Option<UnreadablePlugin>,
     generated: Vec<Name>,
@@ -386,6 +436,7 @@ impl<'db> Session<'db> {
             blocked: FxHashSet::default(),
             shared_group: None,
             conditional: false,
+            shared_name: false,
             next_group: 0,
             unreadable: None,
             generated: Vec::new(),
@@ -414,19 +465,8 @@ impl<'db> Session<'db> {
         match scope {
             // `PytestPluginManager.register` considers a module's own `pytest_plugins`
             PluginScope::Module(file) => self.consider_module(file),
-            PluginScope::Class(class) => {
-                let generates = class.iter_mro(self.db).any(|base| match base {
-                    ClassBase::Dynamic(_) => true,
-                    base => base
-                        .into_class()
-                        .and_then(|base| base.static_class_literal(self.db))
-                        .is_some_and(|(base, _)| {
-                            place_table(self.db, base.body_scope(self.db))
-                                .symbol_by_name("pytest_generate_tests")
-                                .is_some_and(Symbol::is_bound)
-                        }),
-                });
-                if generates {
+            PluginScope::Class(_) => {
+                if implements_hook(self.db, scope, "pytest_generate_tests") {
                     self.mark_unreadable(UnreadablePlugin::GeneratesArguments(name.into()));
                 }
             }
@@ -444,6 +484,7 @@ impl<'db> Session<'db> {
             group,
             registered: true,
             conditional: self.conditional,
+            shared_name: self.shared_name,
         });
     }
 
@@ -707,7 +748,13 @@ impl<'db> Session<'db> {
                 !self.blocked.contains(&*entry_point.name) && !self.is_registered(&entry_point.name)
             });
             if loads {
+                self.shared_name = entry_points
+                    .iter()
+                    .filter(|other| other.name == entry_point.name)
+                    .nth(1)
+                    .is_some();
                 self.load_entry_point(entry_point);
+                self.shared_name = false;
             }
         }
         self.shared_group = None;
@@ -772,7 +819,43 @@ impl<'db> Session<'db> {
         }
     }
 
-    fn finish(self) -> SessionPlugins<'db> {
+    /// which asynchronous fixtures pytest-asyncio runs under `mode`, given the plugins registered
+    fn awaited_fixtures(&self, mode: AsyncioMode) -> AwaitedFixtures {
+        if self.unreadable.is_some() {
+            return AwaitedFixtures::Unknown;
+        }
+        let mut asyncio_registered = false;
+        for registration in &self.registrations {
+            if !registration.registered {
+                continue;
+            }
+            let module = file_to_module(
+                self.db,
+                registration.scope.file(self.db).resolver_file(self.db),
+            );
+            if module.and_then(|module| module.known(self.db))
+                == Some(KnownModule::PytestAsyncioPlugin)
+            {
+                asyncio_registered |= !registration.conditional && !registration.shared_name;
+            } else if module
+                .is_none_or(|module| module.name(self.db).first_component() != "_pytest")
+                && implements_hook(self.db, registration.scope, FIXTURE_SETUP_HOOK)
+            {
+                return AwaitedFixtures::Unknown;
+            }
+        }
+        if !asyncio_registered {
+            return AwaitedFixtures::Unknown;
+        }
+        match mode {
+            AsyncioMode::Auto => AwaitedFixtures::All,
+            AsyncioMode::Strict => AwaitedFixtures::Declared,
+            AsyncioMode::Unknown => AwaitedFixtures::Unknown,
+        }
+    }
+
+    fn finish(self, asyncio_mode: AsyncioMode) -> SessionPlugins<'db> {
+        let awaited_fixtures = self.awaited_fixtures(asyncio_mode);
         // the groups go latest first, while the plugins within one keep the index's order
         let groups: Vec<Box<[PluginScope<'db>]>> = self
             .registrations
@@ -793,7 +876,40 @@ impl<'db> Session<'db> {
             groups: groups.into_boxed_slice(),
             unreadable: self.unreadable,
             generated: self.generated.into_boxed_slice(),
+            awaited_fixtures,
         }
+    }
+}
+
+/// the hook through which a plugin may set a fixture up in pytest's place
+pub(super) const FIXTURE_SETUP_HOOK: &str = "pytest_fixture_setup";
+
+/// whether the plugin `scope` may implement the hook `name`: it binds that name, or binds names the
+/// checker cannot see
+///
+/// a hook implemented under another name through `hookimpl(specname=...)` is not seen
+pub(super) fn implements_hook<'db>(db: &'db dyn Db, scope: PluginScope<'db>, name: &str) -> bool {
+    match scope {
+        PluginScope::Module(file) => {
+            place_table(db, global_scope(db, file))
+                .symbol_by_name(name)
+                .is_some_and(Symbol::is_bound)
+                || {
+                    let module = parsed_module(db, file.python_file(db)).load(db);
+                    has_unresolved_star_import(db, file, module.suite())
+                }
+        }
+        PluginScope::Class(class) => class.iter_mro(db).any(|base| match base {
+            ClassBase::Dynamic(_) => true,
+            base => base
+                .into_class()
+                .and_then(|base| base.static_class_literal(db))
+                .is_some_and(|(base, _)| {
+                    place_table(db, base.body_scope(db))
+                        .symbol_by_name(name)
+                        .is_some_and(Symbol::is_bound)
+                }),
+        }),
     }
 }
 

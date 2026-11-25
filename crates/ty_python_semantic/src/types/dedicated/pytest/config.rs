@@ -1,9 +1,11 @@
-//! the parts of a project's pytest configuration that decide which plugins a session registers
+//! the parts of a project's pytest configuration that decide which plugins a session registers,
+//! and what they do
 //!
 //! pytest reads its options from the first configuration file it finds walking up from the
-//! paths it is given (`_pytest.config.findpaths.locate_config`). only `addopts` matters here:
-//! `-p no:<name>` blocks a plugin, `-p <name>` loads one, and `--disable-plugin-autoload` stops
-//! the `pytest11` entry points from loading
+//! paths it is given (`_pytest.config.findpaths.locate_config`). in `addopts`, `-p no:<name>`
+//! blocks a plugin, `-p <name>` loads one, and `--disable-plugin-autoload` stops the `pytest11`
+//! entry points from loading. pytest-asyncio's `asyncio_mode` says which asynchronous fixtures it
+//! runs (see [`AsyncioMode`])
 //!
 //! the search starts from a test module's own directory, which is where pytest starts it when
 //! the module is named on the command line. a run of a parent directory can find a different
@@ -35,6 +37,18 @@ pub(super) struct PytestConfiguration<'db> {
     /// configuration. pytest loads no `conftest.py` above it
     pub(super) directory: Option<SystemPathBuf>,
     pub(super) controls: ConfiguredControls<'db>,
+    pub(super) asyncio_mode: AsyncioMode,
+}
+
+impl PytestConfiguration<'_> {
+    /// the configuration of a session no configuration file configures
+    pub(super) fn default() -> Self {
+        Self {
+            directory: None,
+            controls: ConfiguredControls::Default,
+            asyncio_mode: AsyncioMode::Strict,
+        }
+    }
 }
 
 /// how a session's configuration controls plugin loading
@@ -65,18 +79,26 @@ pub(super) fn pytest_configurations<'db>(
             let Ok(file) = system_path_to_file(db, base.join(name)) else {
                 continue;
             };
-            let (controls, native_toml) = match pytest_config_file(db, file) {
+            let (controls, asyncio_mode, native_toml) = match pytest_config_file(db, file) {
                 ConfigFile::NoPytestConfiguration => continue,
                 ConfigFile::Readable {
                     controls,
+                    asyncio_mode,
                     native_toml,
                     ..
-                } => (ConfiguredControls::Read(controls), *native_toml),
-                ConfigFile::Unreadable => (ConfiguredControls::Unreadable, false),
+                } => (
+                    ConfiguredControls::Read(controls),
+                    *asyncio_mode,
+                    *native_toml,
+                ),
+                ConfigFile::Unreadable => {
+                    (ConfiguredControls::Unreadable, AsyncioMode::Unknown, false)
+                }
             };
             configurations.push(PytestConfiguration {
                 directory: Some(base.to_path_buf()),
                 controls,
+                asyncio_mode,
             });
             // a pytest older than 9.0 looks past native toml configuration
             if !native_toml {
@@ -95,22 +117,19 @@ pub(super) fn pytest_configurations<'db>(
             project_root.is_some_and(|root| outermost != root && outermost.starts_with(root))
         });
     if depends_on_version || is_below_root {
-        configurations.push(PytestConfiguration {
-            directory: None,
-            controls: ConfiguredControls::Default,
-        });
+        configurations.push(PytestConfiguration::default());
     }
     if configurations.is_empty() {
-        configurations.push(PytestConfiguration {
-            directory: None,
-            controls: ConfiguredControls::Default,
-        });
+        configurations.push(PytestConfiguration::default());
     }
     configurations
 }
 
 /// the option of pytest's configuration that pytest-django sets django up by
 const DJANGO_SETTINGS_OPTION: &str = "DJANGO_SETTINGS_MODULE";
+
+/// the option of pytest's configuration that pytest-asyncio reads its mode from
+const ASYNCIO_MODE_OPTION: &str = "asyncio_mode";
 
 /// the configuration a run of a test module alone uses
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +173,7 @@ enum ConfigFile {
     NoPytestConfiguration,
     Readable {
         controls: PluginControls,
+        asyncio_mode: AsyncioMode,
         /// whether the configuration is native toml, which pytest reads since 9.0
         native_toml: bool,
         /// whether it holds [`DJANGO_SETTINGS_OPTION`]
@@ -164,13 +184,147 @@ enum ConfigFile {
 }
 
 impl ConfigFile {
-    fn readable(addopts: &[String], native_toml: bool, names_django_settings: bool) -> Self {
+    /// `asyncio_mode` is the value the file gives the option of that name, `None` when it gives
+    /// none
+    fn readable(
+        addopts: &[String],
+        asyncio_mode: Option<AsyncioMode>,
+        native_toml: bool,
+        names_django_settings: bool,
+    ) -> Self {
         Self::Readable {
             controls: PluginControls::from_arguments(addopts),
+            asyncio_mode: AsyncioMode::configured(addopts, asyncio_mode),
             native_toml,
             names_django_settings,
         }
     }
+}
+
+/// which asynchronous fixtures pytest-asyncio runs, as `pytest_asyncio.plugin._get_asyncio_mode`
+/// reads it: the `--asyncio-mode` option, else the `asyncio_mode` option of the configuration, else
+/// `strict`
+///
+/// only the configuration file is read: an `--asyncio-mode` on the command line is the
+/// invocation's choice, as a `-p` there is
+#[derive(Debug, Clone, Copy, Eq, PartialEq, get_size2::GetSize)]
+pub(super) enum AsyncioMode {
+    /// it runs only the fixtures `pytest_asyncio.fixture` declares
+    Strict,
+    /// it runs every fixture whose function is a coroutine function or an asynchronous generator
+    /// function
+    Auto,
+    /// the mode depends on pytest's version, cannot be read, or is one pytest-asyncio refuses
+    Unknown,
+}
+
+impl AsyncioMode {
+    fn from_value(value: &str) -> Self {
+        match value {
+            "strict" => Self::Strict,
+            "auto" => Self::Auto,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// reads `addopts` for the mode, `written` being the value the configuration file gives the
+    /// `asyncio_mode` option
+    ///
+    /// pytest 9.2 applies an `-o asyncio_mode=...` in `addopts` to the configuration's options,
+    /// while earlier versions apply only the command line's. a mode that differs between the two
+    /// depends on pytest's version, which the configuration does not record
+    fn configured(addopts: &[String], written: Option<Self>) -> Self {
+        let mut option = None;
+        let mut overridden = None;
+
+        let mut arguments = addopts.iter();
+        while let Some(argument) = arguments.next() {
+            // the value of an option that takes one, given in the argument itself or as the next
+            // argument, which cannot start with `-`. without one pytest refuses the arguments
+            let mut value_of = |attached: Option<&str>| {
+                attached.map(str::to_owned).or_else(|| {
+                    arguments
+                        .next()
+                        .filter(|value| !value.starts_with('-'))
+                        .cloned()
+                })
+            };
+            let (is_override, value) = if argument == "--" {
+                break;
+            } else if argument == "--asyncio-mode" {
+                (false, value_of(None))
+            } else if let Some(value) = argument.strip_prefix("--asyncio-mode=") {
+                (false, Some(value.to_owned()))
+            } else if argument == "--override-ini" {
+                (true, value_of(None))
+            } else if let Some(value) = argument.strip_prefix("--override-ini=") {
+                (true, Some(value.to_owned()))
+            } else if let Some(flags) = argument.strip_prefix('-')
+                && !flags.starts_with('-')
+            {
+                match short_override(flags) {
+                    ShortOverride::None => continue,
+                    ShortOverride::Value(attached) => (true, value_of(attached)),
+                    ShortOverride::Unknown => return Self::Unknown,
+                }
+            } else {
+                continue;
+            };
+
+            let Some(value) = value else {
+                return Self::Unknown;
+            };
+            if is_override {
+                // pytest refuses an override that is not `option=value`
+                let Some((key, value)) = value.split_once('=') else {
+                    return Self::Unknown;
+                };
+                if key == "asyncio_mode" {
+                    overridden = Some(Self::from_value(value));
+                }
+            } else {
+                option = Some(Self::from_value(&value));
+            }
+        }
+
+        if let Some(option) = option {
+            return option;
+        }
+        let without_override = written.unwrap_or(Self::Strict);
+        match overridden {
+            Some(overridden) if overridden != without_override => Self::Unknown,
+            _ => without_override,
+        }
+    }
+}
+
+/// what one argument of short options, without its `-`, says about `-o`
+enum ShortOverride<'a> {
+    /// it holds no `-o`
+    None,
+    /// it ends in an `-o` with this value attached, or without one, which the next argument gives
+    Value(Option<&'a str>),
+    /// whether it holds one depends on the options a plugin adds
+    Unknown,
+}
+
+/// reads an argument of short options as `argparse` does: options that take no value run together
+/// until one that takes a value, which takes the rest of the argument
+fn short_override(flags: &str) -> ShortOverride<'_> {
+    for (index, flag) in flags.char_indices() {
+        let rest = &flags[index + flag.len_utf8()..];
+        match flag {
+            'o' => return ShortOverride::Value(Some(rest).filter(|rest| !rest.is_empty())),
+            // pytest's own options that take no value
+            'h' | 'l' | 'q' | 's' | 'v' | 'V' | 'x' => {}
+            // pytest's own options that take a value
+            'c' | 'k' | 'm' | 'p' | 'r' | 'W' => return ShortOverride::None,
+            // an option a plugin adds, which may take no value
+            _ if rest.contains('o') => return ShortOverride::Unknown,
+            _ => return ShortOverride::None,
+        }
+    }
+    ShortOverride::None
 }
 
 /// how a session's `addopts` controls plugin loading
@@ -289,7 +443,7 @@ fn pytest_config_file(db: &dyn Db, file: File) -> ConfigFile {
         "pytest.toml" | ".pytest.toml" => pytest_toml(&text),
         // these files are pytest's configuration even when they hold none
         "pytest.ini" | ".pytest.ini" => match ini_section(&text, "pytest") {
-            ConfigFile::NoPytestConfiguration => ConfigFile::readable(&[], false, false),
+            ConfigFile::NoPytestConfiguration => ConfigFile::readable(&[], None, false, false),
             config => config,
         },
         "pyproject.toml" => pyproject_toml(&text),
@@ -315,11 +469,14 @@ fn ini_section(text: &str, section: &str) -> ConfigFile {
         return ConfigFile::NoPytestConfiguration;
     };
     let names_django_settings = section.contains_key(DJANGO_SETTINGS_OPTION);
+    let asyncio_mode = section
+        .get(ASYNCIO_MODE_OPTION)
+        .map(|mode| AsyncioMode::from_value(mode));
     let Some(addopts) = section.get("addopts") else {
-        return ConfigFile::readable(&[], false, names_django_settings);
+        return ConfigFile::readable(&[], asyncio_mode, false, names_django_settings);
     };
     shell_split(addopts).map_or(ConfigFile::Unreadable, |addopts| {
-        ConfigFile::readable(&addopts, false, names_django_settings)
+        ConfigFile::readable(&addopts, asyncio_mode, false, names_django_settings)
     })
 }
 
@@ -333,7 +490,7 @@ fn pytest_toml(text: &str) -> ConfigFile {
         Some(_) => ConfigFile::Unreadable,
         // pytest refuses options written outside any table
         None if document.values().any(|value| !value.is_table()) => ConfigFile::Unreadable,
-        None => ConfigFile::readable(&[], true, false),
+        None => ConfigFile::readable(&[], None, true, false),
     }
 }
 
@@ -363,6 +520,7 @@ fn pyproject_toml(text: &str) -> ConfigFile {
             addopts.map_or(ConfigFile::Unreadable, |addopts| {
                 ConfigFile::readable(
                     &addopts,
+                    toml_asyncio_mode(options),
                     false,
                     options.contains_key(DJANGO_SETTINGS_OPTION),
                 )
@@ -382,7 +540,21 @@ fn native_toml_options(options: &toml::Table) -> ConfigFile {
         Some(_) => None,
     };
     addopts.map_or(ConfigFile::Unreadable, |addopts| {
-        ConfigFile::readable(&addopts, true, options.contains_key(DJANGO_SETTINGS_OPTION))
+        ConfigFile::readable(
+            &addopts,
+            toml_asyncio_mode(options),
+            true,
+            options.contains_key(DJANGO_SETTINGS_OPTION),
+        )
+    })
+}
+
+/// the `asyncio_mode` a toml table of options gives, which pytest-asyncio refuses unless it is a
+/// string
+fn toml_asyncio_mode(options: &toml::Table) -> Option<AsyncioMode> {
+    options.get(ASYNCIO_MODE_OPTION).map(|mode| {
+        mode.as_str()
+            .map_or(AsyncioMode::Unknown, AsyncioMode::from_value)
     })
 }
 
@@ -534,8 +706,8 @@ fn shell_split(text: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigFile, ImportMode, PluginArgument, PluginControls, parse_ini, pyproject_toml,
-        shell_split,
+        AsyncioMode, ConfigFile, ImportMode, PluginArgument, PluginControls, ini_section,
+        parse_ini, pyproject_toml, pytest_toml, shell_split,
     };
 
     fn split(text: &str) -> Option<Vec<String>> {
@@ -644,6 +816,7 @@ mod tests {
         let blocks_django = |native_toml| {
             ConfigFile::readable(
                 &["-p".to_owned(), "no:django".to_owned()],
+                None,
                 native_toml,
                 false,
             )
@@ -673,5 +846,118 @@ mod tests {
             pyproject_toml("[project]\nname = \"a\"\n"),
             ConfigFile::NoPytestConfiguration
         );
+    }
+
+    fn asyncio_mode(config: &ConfigFile) -> AsyncioMode {
+        match config {
+            ConfigFile::Readable { asyncio_mode, .. } => *asyncio_mode,
+            _ => panic!("the configuration is readable"),
+        }
+    }
+
+    #[test]
+    fn reads_the_asyncio_mode_option() {
+        let ini = |text: &str| asyncio_mode(&ini_section(text, "pytest"));
+        assert_eq!(ini("[pytest]\n"), AsyncioMode::Strict);
+        assert_eq!(ini("[pytest]\nasyncio_mode = auto\n"), AsyncioMode::Auto);
+        assert_eq!(
+            ini("[pytest]\nasyncio_mode = strict\n"),
+            AsyncioMode::Strict
+        );
+        // iniconfig keeps an inline comment, which makes the value one pytest-asyncio refuses
+        assert_eq!(
+            ini("[pytest]\nasyncio_mode = auto # comment\n"),
+            AsyncioMode::Unknown
+        );
+        assert_eq!(ini("[pytest]\nasyncio_mode = Auto\n"), AsyncioMode::Unknown);
+
+        let pyproject = |text: &str| asyncio_mode(&pyproject_toml(text));
+        assert_eq!(
+            pyproject("[tool.pytest.ini_options]\nasyncio_mode = \"auto\"\n"),
+            AsyncioMode::Auto
+        );
+        assert_eq!(
+            pyproject("[tool.pytest.ini_options]\nasyncio_mode = true\n"),
+            AsyncioMode::Unknown
+        );
+        assert_eq!(
+            pyproject("[tool.pytest]\nasyncio_mode = \"auto\"\n"),
+            AsyncioMode::Auto
+        );
+        assert_eq!(
+            asyncio_mode(&pytest_toml("[pytest]\nasyncio_mode = 1\n")),
+            AsyncioMode::Unknown
+        );
+    }
+
+    #[test]
+    fn reads_the_asyncio_mode_from_addopts() {
+        let mode = |addopts: &[&str], written: Option<AsyncioMode>| {
+            let addopts: Vec<String> = addopts
+                .iter()
+                .map(|&argument| argument.to_owned())
+                .collect();
+            AsyncioMode::configured(&addopts, written)
+        };
+        let auto = Some(AsyncioMode::Auto);
+        let strict = Some(AsyncioMode::Strict);
+
+        assert_eq!(mode(&["--asyncio-mode=auto"], None), AsyncioMode::Auto);
+        assert_eq!(mode(&["--asyncio-mode", "auto"], strict), AsyncioMode::Auto);
+        assert_eq!(
+            mode(&["--asyncio-mode=auto", "--asyncio-mode=strict"], auto),
+            AsyncioMode::Strict
+        );
+        assert_eq!(mode(&["--asyncio-mode", "-q"], None), AsyncioMode::Unknown);
+        assert_eq!(mode(&["--asyncio-mode"], None), AsyncioMode::Unknown);
+        assert_eq!(mode(&["--asyncio-mode=other"], None), AsyncioMode::Unknown);
+        assert_eq!(
+            mode(&["--", "--asyncio-mode=auto"], None),
+            AsyncioMode::Strict
+        );
+        // the option outranks an override
+        assert_eq!(
+            mode(&["-o", "asyncio_mode=strict", "--asyncio-mode=auto"], None),
+            AsyncioMode::Auto
+        );
+
+        // an override that agrees with the configuration's own value holds in every version
+        assert_eq!(mode(&["-o", "asyncio_mode=auto"], auto), AsyncioMode::Auto);
+        assert_eq!(mode(&["-oasyncio_mode=strict"], None), AsyncioMode::Strict);
+        // one that changes it depends on pytest's version
+        assert_eq!(
+            mode(&["-o", "asyncio_mode=auto"], None),
+            AsyncioMode::Unknown
+        );
+        assert_eq!(
+            mode(&["--override-ini=asyncio_mode=strict"], auto),
+            AsyncioMode::Unknown
+        );
+        assert_eq!(
+            mode(&["--override-ini", "asyncio_mode=auto"], strict),
+            AsyncioMode::Unknown
+        );
+        assert_eq!(mode(&["-o", "other=1"], auto), AsyncioMode::Auto);
+        // pytest refuses an override that is not `option=value`
+        assert_eq!(mode(&["-o", "asyncio_mode"], auto), AsyncioMode::Unknown);
+
+        // short options run together
+        assert_eq!(
+            mode(&["-qo", "asyncio_mode=auto"], None),
+            AsyncioMode::Unknown
+        );
+        assert_eq!(mode(&["-vvoasyncio_mode=auto"], auto), AsyncioMode::Auto);
+        assert_eq!(
+            mode(&["-Werror", "-ra", "-pno:foo"], auto),
+            AsyncioMode::Auto
+        );
+        assert_eq!(mode(&["-Wignore"], auto), AsyncioMode::Auto);
+        // an option a plugin adds may take no value, so what follows it may be an `-o`
+        assert_eq!(
+            mode(&["-zoasyncio_mode=strict"], auto),
+            AsyncioMode::Unknown
+        );
+        assert_eq!(mode(&["-nauto"], strict), AsyncioMode::Unknown);
+        assert_eq!(mode(&["-n", "auto"], auto), AsyncioMode::Auto);
     }
 }

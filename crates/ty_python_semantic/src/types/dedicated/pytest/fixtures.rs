@@ -520,7 +520,11 @@ fn makes_no_fixture<'db>(db: &'db dyn Db, definition: Definition<'db>, callee: T
 }
 
 /// Returns whether a star import among module-level statements does not resolve.
-fn has_unresolved_star_import(db: &dyn Db, file: ProgramFile<'_>, body: &[ast::Stmt]) -> bool {
+pub(super) fn has_unresolved_star_import(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    body: &[ast::Stmt],
+) -> bool {
     struct StarImports<'a> {
         unresolved: bool,
         resolves: &'a dyn Fn(&ast::StmtImportFrom) -> bool,
