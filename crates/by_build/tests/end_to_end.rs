@@ -947,8 +947,8 @@ fn require_native_still_bites_on_a_caller_supplied_lowering() {
 
 #[test]
 fn an_unchanged_module_is_not_recompiled() {
-    // the C compiler is the slowest step, and the emitted C is a faithful function
-    // of the optimized BIR — so identical C means there is nothing to do
+    // the C compiler is the slowest step, so an extension compiled from the same C,
+    // header, compiler and command is kept
     let Some((_, toolchain)) = environment() else {
         return;
     };
@@ -1004,8 +1004,8 @@ fn an_unchanged_module_is_not_recompiled() {
 
 #[test]
 fn a_stale_extension_is_rebuilt_even_when_the_c_is_unchanged() {
-    // the mtime check, not just the content check: a deleted or half-written
-    // artifact has to come back
+    // the record of what the extension was compiled from is not enough to keep it: a
+    // deleted extension has to come back
     let Some((_, toolchain)) = environment() else {
         return;
     };
@@ -1031,6 +1031,162 @@ fn a_stale_extension_is_rebuilt_even_when_the_c_is_unchanged() {
     )
     .expect("the toolchain already worked");
     assert!(extension_of(&again.artifact).exists());
+}
+
+/// two modules built into one tree, as `by compile` builds a project's
+struct TwoModules {
+    dir: Scratch,
+    names: [&'static str; 2],
+}
+
+impl TwoModules {
+    const SOURCES: [&'static str; 2] = [
+        "def double(a: int) -> int:\n    return a * 2\n",
+        "def triple(a: int) -> int:\n    return a * 3\n",
+    ];
+
+    /// both modules built once, or `None` when this machine cannot build them
+    fn built(tag: &str, toolchain: &Toolchain) -> Option<Self> {
+        let modules = Self {
+            dir: Scratch::new(format!("by_e2e_{tag}")),
+            names: ["by_e2e_two_first", "by_e2e_two_second"],
+        };
+        if let Err(error) = modules.build(Self::SOURCES, toolchain) {
+            eprintln!("skipping: no working C toolchain ({error})");
+            return None;
+        }
+        Some(modules)
+    }
+
+    /// build both modules from `sources`, in order
+    fn build(&self, sources: [&str; 2], toolchain: &Toolchain) -> anyhow::Result<()> {
+        for (name, source) in self.names.iter().zip(sources) {
+            build_source(source, *name, toolchain, &self.dir, &Options::default())?;
+        }
+        Ok(())
+    }
+
+    /// where each module's extension is
+    fn extensions(&self, toolchain: &Toolchain) -> [PathBuf; 2] {
+        self.names
+            .map(|name| self.dir.join(format!("{name}{}", toolchain.ext_suffix)))
+    }
+
+    /// mark each extension as written at the epoch, which no compile writes at, so that
+    /// [`Self::recompiled`] can tell a compile apart from none on a file system whose clock
+    /// is too coarse to tell two builds apart
+    fn mark(&self, toolchain: &Toolchain) {
+        for extension in self.extensions(toolchain) {
+            std::fs::File::options()
+                .write(true)
+                .open(&extension)
+                .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
+                .expect("the extension is marked");
+        }
+    }
+
+    /// whether each extension was written since it was marked
+    fn recompiled(&self, toolchain: &Toolchain) -> [bool; 2] {
+        self.extensions(toolchain).map(|extension| {
+            std::fs::metadata(extension)
+                .and_then(|meta| meta.modified())
+                .expect("the extension exists")
+                != std::time::UNIX_EPOCH
+        })
+    }
+}
+
+/// an extension is a function of the compiler's command as well as of the C it compiles
+#[test]
+fn a_changed_compile_command_recompiles_every_module() {
+    let Some((_, toolchain)) = environment() else {
+        return;
+    };
+    let Some(modules) = TwoModules::built("rebuild_command", &toolchain) else {
+        return;
+    };
+    modules.mark(&toolchain);
+
+    let mut flagged = toolchain.clone();
+    flagged
+        .compile_flags
+        .push("-DBY_E2E_ANOTHER_COMMAND=1".to_owned());
+    modules
+        .build(TwoModules::SOURCES, &flagged)
+        .expect("the toolchain already worked");
+
+    assert_eq!(modules.recompiled(&toolchain), [true, true]);
+}
+
+/// an extension that is no longer the one its record describes, here cut short as a copy
+/// interrupted part way would leave it, is compiled again
+#[test]
+fn an_extension_its_build_did_not_write_is_recompiled() {
+    let Some((python, toolchain)) = environment() else {
+        return;
+    };
+    let Some(modules) = TwoModules::built("rebuild_replaced", &toolchain) else {
+        return;
+    };
+    let extension = modules
+        .dir
+        .join(format!("{}{}", modules.names[1], toolchain.ext_suffix));
+    let written = std::fs::read(&extension).expect("the extension is read");
+    std::fs::write(&extension, &written[..written.len() / 2]).expect("the extension is cut");
+
+    modules
+        .build(TwoModules::SOURCES, &toolchain)
+        .expect("the toolchain already worked");
+    assert_eq!(
+        eval(
+            &python,
+            &modules.dir,
+            "by_e2e_two_second",
+            "by_e2e_two_second.triple(4)"
+        ),
+        "12"
+    );
+}
+
+/// a tree built before extensions had records holds extensions and no records, and nothing
+/// says what those extensions were compiled from, so each is compiled again
+#[test]
+fn an_extension_without_a_record_is_recompiled() {
+    let Some((_, toolchain)) = environment() else {
+        return;
+    };
+    let Some(modules) = TwoModules::built("rebuild_unrecorded", &toolchain) else {
+        return;
+    };
+    for extension in modules.extensions(&toolchain) {
+        let mut record = extension.into_os_string();
+        record.push(".built-from");
+        std::fs::remove_file(record).expect("the record is removed");
+    }
+    modules.mark(&toolchain);
+
+    modules
+        .build(TwoModules::SOURCES, &toolchain)
+        .expect("the toolchain already worked");
+    assert_eq!(modules.recompiled(&toolchain), [true, true]);
+}
+
+/// the C compiler is skipped for every module whose extension was compiled from what it
+/// would be compiled from now
+#[test]
+fn an_unchanged_tree_compiles_nothing() {
+    let Some((_, toolchain)) = environment() else {
+        return;
+    };
+    let Some(modules) = TwoModules::built("rebuild_unchanged", &toolchain) else {
+        return;
+    };
+    modules.mark(&toolchain);
+
+    modules
+        .build(TwoModules::SOURCES, &toolchain)
+        .expect("the toolchain already worked");
+    assert_eq!(modules.recompiled(&toolchain), [false, false]);
 }
 
 /// a class on a base from outside the module, holding storage of its own

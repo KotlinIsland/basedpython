@@ -12,6 +12,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use by_ir::function::ModuleIr;
 use by_ir::verify::verify_module;
+use sha2::{Digest, Sha256};
 
 pub use toolchain::Toolchain;
 
@@ -36,6 +37,10 @@ pub struct Artifact {
     pub extension: Option<PathBuf>,
     /// the `--annotate` report, when one was asked for
     pub annotation: Option<PathBuf>,
+    /// what the extension was compiled from, kept beside it so that a later build can tell
+    /// whether the extension is the one it would compile, or `None` when only the C was
+    /// emitted
+    pub record: Option<PathBuf>,
 }
 
 /// lower `.by` source and compile it to a native extension in `out_dir`
@@ -130,6 +135,7 @@ fn emit_verified(module: &ModuleIr, out_dir: &Path, options: &Options) -> Result
             header,
             extension: None,
             annotation: write_annotation(module, out_dir, options)?,
+            record: None,
         },
         declined: left_interpreted(module),
     })
@@ -515,26 +521,12 @@ impl Prepared {
     /// header, the C, the compiler's command, in which the paths a build writes stand for
     /// themselves relative to its output tree, and the compiler that command runs
     pub fn identity(&self, toolchain: &Toolchain) -> Vec<u8> {
-        let command = compile_command(
-            toolchain,
-            &self.module.name.relative_path(".c"),
-            &toolchain.extension_path(&self.module.name),
-            Path::new("."),
-        );
-        let mut identity = Vec::new();
-        for part in [by_rt::BY_H, &self.c, &toolchain.compiler]
-            .into_iter()
-            .chain(command.iter().map(String::as_str))
-        {
-            identity.extend_from_slice(&(part.len() as u64).to_le_bytes());
-            identity.extend_from_slice(part.as_bytes());
-        }
-        identity
+        identity(&self.module.name, &self.c, by_rt::BY_H, toolchain)
     }
 
     /// compile it to a native extension in `out_dir`, as [`build_module`] compiles a module
     pub fn build(&self, toolchain: &Toolchain, out_dir: &Path) -> Result<Artifact> {
-        compile_emitted(&self.module.name, &self.c, toolchain, out_dir)
+        compile_emitted(&self.module.name, &self.c, by_rt::BY_H, toolchain, out_dir)
     }
 }
 
@@ -564,16 +556,39 @@ pub fn build_module(module: &ModuleIr, toolchain: &Toolchain, out_dir: &Path) ->
     compile_emitted(
         &module.name,
         &by_codegen_c::emit_module(module),
+        by_rt::BY_H,
         toolchain,
         out_dir,
     )
 }
 
-/// write `c`, the C of the module `name`, into `out_dir` and compile it to the module's
-/// extension there, unless the extension there was compiled from exactly this
+/// what [`Prepared::identity`] holds, for the module `name` compiled from `c` against the
+/// runtime header `header`
+fn identity(name: &by_ir::ModuleName, c: &str, header: &str, toolchain: &Toolchain) -> Vec<u8> {
+    let command = compile_command(
+        toolchain,
+        &name.relative_path(".c"),
+        &toolchain.extension_path(name),
+        Path::new("."),
+    );
+    let mut identity = Vec::new();
+    for part in [header, c, &toolchain.compiler]
+        .into_iter()
+        .chain(command.iter().map(String::as_str))
+    {
+        identity.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        identity.extend_from_slice(part.as_bytes());
+    }
+    identity
+}
+
+/// write `c`, the C of the module `name`, and the runtime header `header` it includes into
+/// `out_dir`, and compile it to the module's extension there, unless the extension there was
+/// compiled from exactly this
 fn compile_emitted(
     name: &by_ir::ModuleName,
     c: &str,
+    header: &str,
     toolchain: &Toolchain,
     out_dir: &Path,
 ) -> Result<Artifact> {
@@ -583,50 +598,110 @@ fn compile_emitted(
     // the header stays at the root of the output tree, and the root is what is put
     // on the include path — so one copy serves every artefact however deep its
     // package goes
-    let header = out_dir.join(by_rt::BY_H_NAME);
-    let header_changed = write_if_changed(&header, by_rt::BY_H.as_bytes())?;
+    let header_path = out_dir.join(by_rt::BY_H_NAME);
+    write_if_changed(&header_path, header.as_bytes())?;
 
     let source = out_dir.join(name.relative_path(".c"));
     create_parent(&source)?;
-    let source_changed = write_if_changed(&source, c.as_bytes())?;
+    write_if_changed(&source, c.as_bytes())?;
 
     let extension = out_dir.join(toolchain.extension_path(name));
+    let record = record_path(&extension);
     // the C compiler is by far the slowest step, and the emitted C is a faithful
-    // function of the optimized BIR — so identical C means an identical compile.
-    // keying on the C rather than on the `.by` is what makes a comment-only edit,
-    // or a renamed local, free
-    if header_changed || source_changed || !is_newer(&extension, &source) {
-        compile(toolchain, &source, &extension, out_dir)?;
+    // function of the optimized BIR — so an extension compiled from the same C, header,
+    // compiler and command is the one a compile would write
+    let identity = identity(name, c, header, toolchain);
+    if !compiled_from(&extension, &record, &identity) {
+        let compiled = compile_privately(name, c, header, toolchain, out_dir, &extension)?;
+        fs::write(&record, record_of(&identity, &compiled))
+            .with_context(|| format!("could not write {}", record.display()))?;
     }
 
     Ok(Artifact {
         source,
-        header,
+        header: header_path,
         extension: Some(extension),
         annotation: None,
+        record: Some(record),
     })
+}
+
+/// compile `c` against `header` to `extension`, from copies of them that no other build writes,
+/// and return the extension's bytes
+///
+/// the `by.h` and C in the output tree are shared by every interpreter's build of a module, so a
+/// build for another interpreter can rewrite them between this build writing them and its
+/// compiler reading them. compiled from copies of its own, the extension is the one `c` and
+/// `header` make, which is what its record will say, and it is renamed into place whole
+fn compile_privately(
+    name: &by_ir::ModuleName,
+    c: &str,
+    header: &str,
+    toolchain: &Toolchain,
+    out_dir: &Path,
+    extension: &Path,
+) -> Result<Vec<u8>> {
+    // inside the output tree, so the extension is renamed into place rather than copied
+    let scratch = tempfile::Builder::new()
+        .prefix(".by-compile-")
+        .tempdir_in(out_dir)
+        .with_context(|| format!("could not create a directory in {}", out_dir.display()))?;
+    let header_path = scratch.path().join(by_rt::BY_H_NAME);
+    fs::write(&header_path, header)
+        .with_context(|| format!("could not write {}", header_path.display()))?;
+    let source = scratch.path().join(name.relative_path(".c"));
+    create_parent(&source)?;
+    fs::write(&source, c).with_context(|| format!("could not write {}", source.display()))?;
+    let compiled = scratch.path().join(toolchain.extension_path(name));
+    compile(toolchain, &source, &compiled, scratch.path())?;
+    let bytes =
+        fs::read(&compiled).with_context(|| format!("could not read {}", compiled.display()))?;
+    fs::rename(&compiled, extension)
+        .with_context(|| format!("could not write {}", extension.display()))?;
+    Ok(bytes)
+}
+
+/// where the record of what `extension` was compiled from is kept: beside it, so that each
+/// interpreter's extension of one module has its own
+fn record_path(extension: &Path) -> PathBuf {
+    let mut record = extension.as_os_str().to_owned();
+    record.push(".built-from");
+    PathBuf::from(record)
+}
+
+/// the record of an extension holding `extension` compiled from what `identity` holds
+///
+/// it names the extension's bytes as well as what they were compiled from, so that an
+/// extension something else wrote there since — an earlier `by` that kept no record, or a
+/// copy cut short — is not taken for the one the record describes. a record is never left
+/// wrong by a compile that fails or is cut short, only out of date: it still names the
+/// extension it was written for, which is either still there or no longer matches
+fn record_of(identity: &[u8], extension: &[u8]) -> String {
+    format!(
+        "{:x}\n{:x}\n",
+        Sha256::digest(identity),
+        Sha256::digest(extension)
+    )
+}
+
+/// whether `record` says the extension at `extension` was compiled from what `identity`
+/// holds, and that extension is still there
+fn compiled_from(extension: &Path, record: &Path, identity: &[u8]) -> bool {
+    let Ok(held) = fs::read(record) else {
+        return false;
+    };
+    fs::read(extension).is_ok_and(|compiled| held == record_of(identity, &compiled).as_bytes())
 }
 
 /// write `contents` only if the file does not already hold exactly that
 ///
-/// leaving an unchanged file alone is the whole point: its mtime stays put, so the
-/// artifact built from it still looks up to date
-fn write_if_changed(path: &Path, contents: &[u8]) -> Result<bool> {
+/// an unchanged file keeps its modification time, which is what anything watching the
+/// tree goes by
+fn write_if_changed(path: &Path, contents: &[u8]) -> Result<()> {
     if fs::read(path).is_ok_and(|existing| existing == contents) {
-        return Ok(false);
+        return Ok(());
     }
-    fs::write(path, contents).with_context(|| format!("could not write {}", path.display()))?;
-    Ok(true)
-}
-
-/// whether `artifact` exists and is at least as new as `source`
-fn is_newer(artifact: &Path, source: &Path) -> bool {
-    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
-    match (modified(artifact), modified(source)) {
-        (Some(artifact), Some(source)) => artifact >= source,
-        // no artifact, or a filesystem that will not say — build it
-        _ => false,
-    }
+    fs::write(path, contents).with_context(|| format!("could not write {}", path.display()))
 }
 
 /// the compiler invocation, split out so the argument list is testable without
@@ -792,6 +867,149 @@ mod tests {
             ..toolchain()
         };
         assert_ne!(prepared.identity(&before), prepared.identity(&upgraded));
+    }
+
+    /// the C of a module `name` whose `answer()` returns `expression`, which may use what
+    /// `by.h` defines
+    fn answering(name: &by_ir::ModuleName, expression: &str) -> String {
+        format!(
+            "#include \"by.h\"\n\
+             static PyObject *answer(PyObject *self, PyObject *unused) {{\n\
+             (void)self; (void)unused; return PyLong_FromLong({expression});\n}}\n\
+             static PyMethodDef methods[] = {{{{\"answer\", answer, METH_NOARGS, NULL}}, \
+             {{NULL, NULL, 0, NULL}}}};\n\
+             static struct PyModuleDef def = {{PyModuleDef_HEAD_INIT, \"{name}\", NULL, -1, \
+             methods, NULL, NULL, NULL, NULL}};\n\
+             PyMODINIT_FUNC PyInit_{name}(void) {{ return PyModule_Create(&def); }}\n",
+            name = name.dotted()
+        )
+    }
+
+    /// what `answer()` of each of the modules `names` returns, imported from `dir`
+    fn answers(python: &str, dir: &Path, names: &[by_ir::ModuleName]) -> Result<String> {
+        let output = Command::new(python)
+            .arg("-c")
+            .arg(
+                "import importlib, sys; sys.path.insert(0, sys.argv[1]); \
+                 print(*(importlib.import_module(name).answer() for name in sys.argv[2:]))",
+            )
+            .arg(dir)
+            .args(names.iter().map(by_ir::ModuleName::dotted))
+            .output()?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// the header is one file for the whole tree, so a build that finds it changed recompiles
+    /// every module, not only the first to write it: an extension compiled against another
+    /// header disagrees with it about every struct and inline function they share
+    #[test]
+    #[expect(
+        clippy::print_stderr,
+        reason = "a skip notice belongs on the test harness's stderr"
+    )]
+    fn every_module_compiled_against_another_header_is_recompiled() {
+        let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+        let toolchain = match Toolchain::probe(&python) {
+            Ok(toolchain) => toolchain,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["header_first", "header_second"].map(by_ir::ModuleName::new);
+        let build = |header: &str| -> Result<String> {
+            for name in &names {
+                compile_emitted(
+                    name,
+                    &answering(name, "BY_TEST_ANSWER"),
+                    header,
+                    &toolchain,
+                    dir.path(),
+                )?;
+            }
+            answers(&python, dir.path(), &names)
+        };
+
+        match build("#include <Python.h>\n#define BY_TEST_ANSWER 1\n") {
+            Ok(answered) => assert_eq!(answered, "1 1"),
+            Err(error) => {
+                eprintln!("skipping: no working C toolchain ({error})");
+                return;
+            }
+        }
+        assert_eq!(
+            build("#include <Python.h>\n#define BY_TEST_ANSWER 2\n").unwrap(),
+            "2 2"
+        );
+    }
+
+    /// every interpreter's build of a module writes the same `by.h` and C into the tree, so a
+    /// build for another interpreter can rewrite them after this one wrote them and before its
+    /// compiler reads them. the extension is still compiled from what this build was handed,
+    /// which is what its record says it was compiled from
+    ///
+    /// the other build is stood in for by a compiler command that rewrites both files in the
+    /// tree before it runs the compiler
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::print_stderr,
+        reason = "a skip notice belongs on the test harness's stderr"
+    )]
+    fn an_extension_is_compiled_from_what_its_build_wrote_however_the_tree_changes() {
+        let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+        let toolchain = match Toolchain::probe(&python) {
+            Ok(toolchain) => toolchain,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let name = by_ir::ModuleName::new("rewritten_meanwhile");
+        let names = [name.clone()];
+        let c = answering(&name, "BY_TEST_ANSWER");
+        let header = "#include <Python.h>\n#define BY_TEST_ANSWER 1\n";
+        if let Err(error) =
+            compile_emitted(&name, &c, header, &toolchain, &dir.path().join("plain"))
+        {
+            eprintln!("skipping: no working C toolchain ({error})");
+            return;
+        }
+
+        let other_c = dir.path().join("other.c");
+        let other_header = dir.path().join("other.h");
+        fs::write(&other_c, answering(&name, "BY_TEST_ANSWER + 10")).unwrap();
+        fs::write(
+            &other_header,
+            "#include <Python.h>\n#define BY_TEST_ANSWER 2\n",
+        )
+        .unwrap();
+        let tree = dir.path().join("tree");
+        let mut rewriting = toolchain.clone();
+        rewriting.cc = [
+            "sh",
+            "-c",
+            r#"cp "$1" "$2" && cp "$3" "$4" && shift 4 && exec "$@""#,
+            "sh",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(
+            [
+                other_c,
+                tree.join(name.relative_path(".c")),
+                other_header,
+                tree.join(by_rt::BY_H_NAME),
+            ]
+            .map(|path| path.display().to_string()),
+        )
+        .chain(toolchain.cc.iter().cloned())
+        .collect();
+
+        compile_emitted(&name, &c, header, &rewriting, &tree).unwrap();
+        assert_eq!(answers(&python, &tree, &names).unwrap(), "1");
     }
 
     /// `frozendict` is a builtin from 3.15, past ty's newest python, so the conversion its

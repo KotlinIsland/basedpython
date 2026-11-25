@@ -44,6 +44,7 @@ build/
 ├── hot.by
 ├── hot.c
 ├── hot.cpython-313-darwin.so
+├── hot.cpython-313-darwin.so.built-from
 ├── hot.py
 ├── main.by
 ├── main.py
@@ -58,6 +59,11 @@ started as `by build`'s is, through `build/_by_launch.py`, which gives it the mo
 
 `build/` is a mirror of the last run: what that run did not write is taken back, so an extension
 never outlives the module it was built from
+
+beside each extension, `.built-from` records what it was compiled from: its C, the runtime header
+`by.h`, and the compiler and its command. a later run compiles the module again only when one of
+those differs, so a module nothing changed costs no compile, while a new `by`, compiler or flag
+rebuilds every extension it changes
 
 ## choosing what to compile
 

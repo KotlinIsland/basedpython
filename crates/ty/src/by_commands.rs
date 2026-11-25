@@ -2147,6 +2147,7 @@ pub(crate) fn cmd_compile(
             for produced in [&built.artifact.source, &built.artifact.header]
                 .into_iter()
                 .chain(built.artifact.extension.as_ref())
+                .chain(built.artifact.record.as_ref())
                 .chain(built.artifact.annotation.as_ref())
             {
                 if let Ok(relative) = produced.strip_prefix(&out_dir)
