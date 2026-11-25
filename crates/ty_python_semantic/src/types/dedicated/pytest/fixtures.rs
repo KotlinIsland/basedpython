@@ -330,7 +330,10 @@ fn binds_unread_fixture<'db>(
 
 /// Returns whether a plugin may provide a fixture of any name, so that one no plugin is found to
 /// provide may still exist.
-fn may_provide_any_fixture<'db>(db: &'db dyn Db, search_scope: FixtureSearchScope<'db>) -> bool {
+pub(super) fn may_provide_any_fixture<'db>(
+    db: &'db dyn Db,
+    search_scope: FixtureSearchScope<'db>,
+) -> bool {
     if let FixtureSearchScope::Class(class) = search_scope
         // The attributes of a base that is not statically known could be anything.
         && class.iter_mro(db).any(|base| {
@@ -349,13 +352,13 @@ fn may_provide_any_fixture<'db>(db: &'db dyn Db, search_scope: FixtureSearchScop
 
 /// The fixtures a scope may expose through bindings that are not recognized as declarations.
 #[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
-struct UnreadFixtures {
+pub(super) struct UnreadFixtures {
     /// Whether a fixture's public name is unknown, so that it may be any name.
-    any_name: bool,
+    pub(super) any_name: bool,
     /// The bindings that may hold a fixture under their own name.
-    names: Box<[Name]>,
+    pub(super) names: Box<[Name]>,
     /// The patterns of the fixtures whose names are only known to match one.
-    patterns: Box<[NamePattern]>,
+    pub(super) patterns: Box<[NamePattern]>,
 }
 
 impl UnreadFixtures {
@@ -720,7 +723,7 @@ pub(super) fn module_may_bind_fixture<'db>(
 
 /// Returns whether `definition`, a binding of `symbol_name` in a module's scope, may hold a fixture
 /// under that name that the model does not read as one it declares or imports.
-fn module_binding_may_hold_unread_fixture<'db>(
+pub(super) fn module_binding_may_hold_unread_fixture<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
     symbol_name: &Name,
@@ -764,7 +767,10 @@ fn module_binding_may_hold_unread_fixture<'db>(
     returns(ref),
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn fixtures_declared_in_functions<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnreadFixtures {
+pub(super) fn fixtures_declared_in_functions<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> UnreadFixtures {
     struct Declarations<'db, 'index> {
         db: &'db dyn Db,
         index: &'index ty_python_core::SemanticIndex<'db>,
@@ -864,7 +870,7 @@ fn fixtures_declared_in_functions<'db>(db: &'db dyn Db, file: ProgramFile<'db>) 
     returns(ref),
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> UnreadFixtures {
+pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> UnreadFixtures {
     let table = place_table(db, scope);
     let mut any_name = false;
     let mut names = Vec::new();
@@ -1100,6 +1106,15 @@ pub(super) struct FixtureDeclaration<'db> {
 }
 
 impl FixtureDeclaration<'_> {
+    /// Returns whether the fixture is certainly named `name` when bound as `binding_name`.
+    pub(super) fn is_named(&self, binding_name: &Name, name: &Name) -> bool {
+        match &self.name {
+            FixtureName::Default => binding_name == name,
+            FixtureName::Explicit { name: explicit, .. } => explicit == name,
+            FixtureName::Pattern(_) | FixtureName::Unknown => false,
+        }
+    }
+
     /// Returns whether pytest-asyncio's `fixture` declares it, which has pytest-asyncio run it in
     /// every mode.
     pub(super) fn is_for_asyncio(&self) -> bool {
@@ -1220,9 +1235,9 @@ pub enum FixtureNameSource<'db> {
 /// Bound names in class scopes are retained even without fixture exposures because they can
 /// shadow fixtures inherited from another class in the searched class's MRO.
 #[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
-struct FixtureNameCandidate<'db> {
+pub(super) struct FixtureNameCandidate<'db> {
     name: Name,
-    exposures: Box<[FixtureExposure<'db>]>,
+    pub(super) exposures: Box<[FixtureExposure<'db>]>,
 }
 
 /// How a fixture decorator determines the fixture's public name.
@@ -1339,7 +1354,7 @@ fn is_available_fixture_search_scope<'db>(
 
 /// A class hierarchy or scope searched when resolving a fixture request.
 #[derive(Clone, Copy)]
-enum FixtureSearchScope<'db> {
+pub(super) enum FixtureSearchScope<'db> {
     /// Searches a class and its statically known ancestors.
     Class(ClassLiteral<'db>),
     /// Searches a single scope.
@@ -1357,7 +1372,7 @@ impl<'db> PluginScope<'db> {
 
 impl<'db> FixtureSearchScope<'db> {
     /// Returns the scopes searched, in order.
-    fn scopes(self, db: &'db dyn Db) -> impl Iterator<Item = ScopeId<'db>> {
+    pub(super) fn scopes(self, db: &'db dyn Db) -> impl Iterator<Item = ScopeId<'db>> {
         match self {
             FixtureSearchScope::Class(class) => Either::Left(
                 class
@@ -1380,7 +1395,7 @@ impl<'db> FixtureSearchScope<'db> {
     returns(deref),
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn fixture_name_candidates<'db>(
+pub(super) fn fixture_name_candidates<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
 ) -> Box<[FixtureNameCandidate<'db>]> {

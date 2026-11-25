@@ -254,6 +254,15 @@ pub(in crate::types) fn lookup_fixture<'db>(
             fixtures,
             source: FixtureSource::Plugin,
         },
+        // a fixture's requests resolve against the test that asks for it, which may give it what
+        // the fixture's own module and conftests do not
+        fixtures::PluginFixtures::Missing
+            if function_framework_role(db, function)
+                == Some(FunctionFrameworkRole::PytestFixture)
+                && requesters::requesters_may_supply(db, env, function, name) =>
+        {
+            FixtureLookup::Undetermined
+        }
         fixtures::PluginFixtures::Missing => FixtureLookup::Missing,
         fixtures::PluginFixtures::Undetermined => FixtureLookup::Undetermined,
     }
@@ -492,50 +501,69 @@ fn is_unreadable_parametrize(
         && parametrize_marker(db, env, definition, decorator).is_none()
 }
 
-/// whether the `pytestmark` a module or class body binds may hold a `parametrize` mark: one
-/// holding anything but other marks may
+/// whether the `pytestmark` a module or class body binds may hold a `parametrize` mark
 fn may_mark_parametrize<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     scope: ScopeId<'db>,
 ) -> bool {
+    pytestmark_direct_names(db, env, scope).is_none_or(|names| !names.is_empty())
+}
+
+/// the names the `parametrize` marks of the `pytestmark` a module or class body binds pass
+/// directly, `None` when they cannot be read: a `pytestmark` holding anything but marks, or a
+/// `parametrize` mark whose names are not literal
+fn pytestmark_direct_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    scope: ScopeId<'db>,
+) -> Option<Vec<Name>> {
     let table = place_table(db, scope);
     let Some(symbol) = table
         .symbol_id("pytestmark")
         .filter(|symbol| table.symbol(*symbol).is_bound())
     else {
-        return false;
+        return Some(Vec::new());
     };
     let resolution = DefinitionResolution::from_bindings(
         db,
         use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
     );
     let [marks] = resolution.definitions() else {
-        return true;
+        return None;
     };
     let module = parsed_module(db, marks.python_file(db)).load(db);
-    let Some(value) = plugins::assigned_value(db, *marks, &module) else {
-        return true;
-    };
+    let value = plugins::assigned_value(db, *marks, &module)?;
     let elements = match value {
         ast::Expr::List(list) => list.elts.as_slice(),
         ast::Expr::Tuple(tuple) => tuple.elts.as_slice(),
         mark => std::slice::from_ref(mark),
     };
-    !elements.iter().all(|mark| {
+    let mut names = Vec::new();
+    for mark in elements {
+        if let ast::Expr::Call(call) = mark
+            && let Some(marker) = parametrize_call(db, env, *marks, call)
+        {
+            names.extend(marker.direct_names());
+            continue;
+        }
         let mark = match mark {
             ast::Expr::Call(call) => call.func.as_ref(),
             mark => mark,
         };
-        mark.as_attribute_expr().is_some_and(|mark| {
+        let is_other_mark = mark.as_attribute_expr().is_some_and(|mark| {
             mark.attr.as_str() != "parametrize"
                 && is_mark_generator(
                     db,
                     env,
                     definition_expression_type(db, *marks, mark.value.as_ref()),
                 )
-        })
-    })
+        });
+        if !is_other_mark {
+            return None;
+        }
+    }
+    Some(names)
 }
 
 /// `true` if `ty` is an instance of pytest's `MarkGenerator` — the type of
@@ -654,6 +682,17 @@ pub(in crate::types) fn parametrize_marker<'ast>(
     let ast::Expr::Call(call) = &decorator.expression else {
         return None;
     };
+    parametrize_call(db, env, definition, call)
+}
+
+/// the `pytest.mark.parametrize(...)` mark `call` makes in the scope of `definition`, as
+/// [`parametrize_marker`] reads one
+fn parametrize_call<'ast>(
+    db: &dyn Db,
+    env: &ProgramEnvironment<'_>,
+    definition: Definition<'_>,
+    call: &'ast ast::ExprCall,
+) -> Option<ParametrizeMarker<'ast>> {
     let ast::Expr::Attribute(attribute) = call.func.as_ref() else {
         return None;
     };
@@ -845,6 +884,7 @@ mod config;
 mod fixtures;
 mod generated;
 mod plugins;
+mod requesters;
 
 pub(in crate::types) use arguments::requested_fixture_names;
 pub use collection::{

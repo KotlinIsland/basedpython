@@ -493,3 +493,36 @@ def test_class(Plain) -> None:  # error: [unknown-fixture] "No fixture named `Pl
 def test_module(os) -> None:  # error: [unknown-fixture] "No fixture named `os` is defined"
     ...
 ```
+
+## A fixture's requests resolve against the test that asks for it
+
+A `conftest.py` fixture may request a fixture only a test module below it declares, as pytest looks
+a fixture's requests up from the test that asks for it. A name no module below it could give is
+reported.
+
+`tests/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def needs_local(local_only: int) -> int:  # ok
+    return local_only
+
+@pytest.fixture
+def needs_nothing(defined_nowhere: int) -> int:  # error: [unknown-fixture] "No fixture named `defined_nowhere` is defined"
+    return defined_nowhere
+```
+
+`tests/test_local.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def local_only() -> int:
+    return 1
+
+def test_it(needs_local) -> None:
+    reveal_type(needs_local)  # revealed: int
+```

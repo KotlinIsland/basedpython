@@ -435,6 +435,236 @@ def test_it(_function_runner) -> None:  # no diagnostic
 def test_misspelled(_function_runer) -> None: ...
 ```
 
+## A fixture's requests resolve against the test that asks for it
+
+pytest looks a fixture's own requests up from the test that asks for the fixture, so a `conftest.py`
+fixture may request a fixture that only a test module below it declares, or a name a test below it
+parametrizes. Such a request is reported only when no module whose tests may ask for the fixture
+could give it the name.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, TypeVar, overload
+
+Markable = TypeVar("Markable")
+
+class MarkDecorator:
+    @overload
+    def __call__(self, arg: Markable) -> Markable: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+A `conftest.py` fixture serves every test module below its directory:
+
+`tests/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def needs_local(local_only) -> int:  # ok
+    return 1
+
+@pytest.fixture
+def needs_parametrized(parametrized) -> int:  # ok
+    return 1
+
+@pytest.fixture
+def needs_nothing(defined_nowhere) -> int:  # error: [unknown-fixture] "No fixture named `defined_nowhere` is defined"
+    return 1
+```
+
+`tests/test_below.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def local_only() -> int:
+    return 1
+
+def pytest_generate_tests(metafunc):
+    if "parametrized" in metafunc.fixturenames:
+        metafunc.parametrize("parametrized", [1])
+```
+
+A test module elsewhere does not see the fixture, so what it declares does not help, unless it holds
+the fixture too:
+
+`tests/sub/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def needs_sibling(sibling_only) -> int:  # error: [unknown-fixture] "No fixture named `sibling_only` is defined"
+    return 1
+
+@pytest.fixture
+def needs_importer(importer_only) -> int:  # ok
+    return 1
+```
+
+`other/test_sibling.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def sibling_only() -> int:
+    return 1
+```
+
+`other/test_importer.py`:
+
+```py
+import pytest
+
+from tests.sub.conftest import needs_importer
+
+@pytest.fixture
+def importer_only() -> int:
+    return 1
+```
+
+A test module's fixture serves the tests of that module, and a class's fixture the tests of the
+classes that inherit it, wherever they are:
+
+`test_module.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def needs_class(from_class) -> int:  # ok
+    return 1
+
+@pytest.fixture
+def needs_missing(missing_everywhere) -> int:  # error: [unknown-fixture] "No fixture named `missing_everywhere` is defined"
+    return 1
+
+class TestClass:
+    @pytest.fixture
+    def from_class(self) -> int:
+        return 1
+
+class Base:
+    @pytest.fixture
+    def needs_subclass(self, from_subclass) -> int:  # ok
+        return 1
+
+    @pytest.fixture
+    def needs_unrelated(self, from_unrelated) -> int:  # error: [unknown-fixture] "No fixture named `from_unrelated` is defined"
+        return 1
+
+class TestUnrelated:
+    @pytest.fixture
+    def from_unrelated(self) -> int:
+        return 1
+```
+
+`other/test_subclass.py`:
+
+```py
+import pytest
+
+from test_module import Base
+
+class TestSub(Base):
+    @pytest.fixture
+    def from_subclass(self) -> int:
+        return 1
+```
+
+A `pytestmark` gives the tests it marks the names its `parametrize` marks spell, and no others:
+
+`test_marked.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def needs_marked(marked) -> int:  # ok
+    return 1
+
+@pytest.fixture
+def needs_typo(markd) -> int:  # error: [unknown-fixture] "No fixture named `markd` is defined"
+    return 1
+
+class TestMarked:
+    pytestmark = [pytest.mark.parametrize("marked", [1])]
+```
+
+Whatever gives a test the fixture's own name shadows the fixture, so it never answers the fixture's
+request for that name:
+
+`test_own_name.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def own(own) -> int:  # error: [unknown-fixture] "No fixture named `own` is defined"
+    return 1
+
+class TestShadow:
+    @pytest.fixture
+    def own(self) -> int:
+        return 1
+```
+
 ## The receiver of a fixture method is not a request
 
 pytest asks the fixtures for the parameters it can pass by keyword and that have no default. It
