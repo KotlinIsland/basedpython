@@ -648,7 +648,9 @@ pub(super) fn module_may_bind_fixture<'db>(
         let bindings = use_def_map(db, scope).end_of_scope_symbol_bindings(symbol);
         bindings
             .filter_map(|binding| binding.binding.definition())
-            .filter(|definition| *definition != requester)
+            .filter(|definition| {
+                *definition != requester && !is_type_checking_only(db, *definition)
+            })
             .filter(|definition| {
                 exposures_contributed_by_definition(db, *definition, &symbol_name).is_empty()
             })
@@ -800,6 +802,10 @@ fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> UnreadFixtures 
         let name = table.symbol(symbol_id).name();
         let resolution = DefinitionResolution::from_bindings(db, bindings);
         for definition in resolution.definitions().iter().copied() {
+            // pytest never sees what only a type checker runs
+            if is_type_checking_only(db, definition) {
+                continue;
+            }
             match fixture_declaration(db, definition)
                 .as_ref()
                 .map(|declaration| &declaration.name)

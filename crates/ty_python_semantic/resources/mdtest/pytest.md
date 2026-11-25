@@ -315,6 +315,24 @@ def test_it(missing) -> None:  # error: [unknown-fixture]
     ...
 ```
 
+pytest never runs what only a type checker runs, so a fixture declared under `TYPE_CHECKING` is not
+one it finds:
+
+`test_type_checking.py`:
+
+```py
+from typing import TYPE_CHECKING
+import pytest
+
+if TYPE_CHECKING:
+    @pytest.fixture
+    def typing_only() -> int:
+        return 1
+
+def test_it(typing_only) -> None:  # error: [unknown-fixture] "No fixture named `typing_only` is defined"
+    ...
+```
+
 A function of the module or of a `conftest.py` may make a fixture it declares an attribute of the
 module, such as through `globals()`, so a name that fixture may be exposed under is left unreported.
 pytest names a fixture its decorator gives no name by the attribute that holds it, so such a fixture
