@@ -171,3 +171,29 @@ def test_widget(widget) -> None:  # no diagnostic
 # error: [unknown-fixture] "No fixture named `gadget` is defined"
 def test_gadget(gadget) -> None: ...
 ```
+
+## The receiver of a fixture method is not a request
+
+pytest reads a fixture method off an instance of its class, so the receiver is bound and not asked
+for; a `staticmethod` has none. A function at module level is never bound.
+
+`test_receivers.py`:
+
+```py
+import pytest
+
+class TestFixtures:
+    @pytest.fixture
+    def bound(self, tmp_path) -> str:  # ok
+        reveal_type(tmp_path)  # revealed: Path
+        return ""
+
+    @pytest.fixture
+    @staticmethod
+    def unbound(tmp_path, missing) -> str:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        return ""
+
+@pytest.fixture
+def module_level(self) -> str:  # error: [unknown-fixture] "No fixture named `self` is defined"
+    return ""
+```

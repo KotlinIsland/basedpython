@@ -7,6 +7,7 @@ basedpython understands pytest's fixture system. fixture parameters are typed fr
 ### fixtures and dependency injection
 
 - fixture parameters resolve correctly by name
+- only the parameters pytest asks the fixtures for are resolved: those it can pass by keyword that have no default. the receiver of a fixture method isn't one, unless a `staticmethod` holds it
 - an unannotated parameter takes the fixture's type, so the body sees `int` rather than `Unknown` for a fixture returning `int` — no annotation needed just to get checking
 - fixture type mismatches are caught: if a test requests `db: Database` but the fixture provides `Connection`, you'll get a type error
 - builtin fixtures: `tmp_path`, `monkeypatch`, `capsys`, `cache`, and every other fixture pytest's own plugins provide have their declared types

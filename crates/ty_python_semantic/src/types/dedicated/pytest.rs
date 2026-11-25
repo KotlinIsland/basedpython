@@ -297,9 +297,8 @@ fn plugin_fixture_type<'db>(
     }
 }
 
-/// whether something other than a fixture may supply an argument of `function`: a decorator that
-/// is neither the fixture decorator nor a mark, which may call it with arguments of its own, or a
-/// `parametrize` mark whose names cannot be read
+/// whether something other than a fixture may supply an argument of `function`: a `parametrize`
+/// mark whose names cannot be read
 fn arguments_may_be_supplied_otherwise<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -310,22 +309,18 @@ fn arguments_may_be_supplied_otherwise<'db>(
     let node = function.node(db, function.file(db), &module);
     let types = infer_definition_types(db, definition);
 
-    let is_understood = |decorator: &ast::Decorator| {
-        let callee = match &decorator.expression {
-            ast::Expr::Call(call) => call.func.as_ref(),
-            expression => expression,
-        };
-        if is_pytest_fixture(db, types.expression_type(callee)) {
-            return true;
-        }
-        let ast::Expr::Attribute(mark) = callee else {
+    let is_unreadable_parametrize = |decorator: &ast::Decorator| {
+        let ast::Expr::Call(call) = &decorator.expression else {
             return false;
         };
-        is_mark_generator(db, env, types.expression_type(mark.value.as_ref()))
-            && (mark.attr.as_str() != "parametrize"
-                || parametrize_marker(db, env, function, decorator).is_some())
+        let ast::Expr::Attribute(mark) = call.func.as_ref() else {
+            return false;
+        };
+        mark.attr.as_str() == "parametrize"
+            && is_mark_generator(db, env, types.expression_type(mark.value.as_ref()))
+            && parametrize_marker(db, env, function, decorator).is_none()
     };
-    if !node.decorator_list.iter().all(is_understood) {
+    if node.decorator_list.iter().any(is_unreadable_parametrize) {
         return true;
     }
 
@@ -497,8 +492,9 @@ pub(in crate::types) fn parametrized_names(
 /// pytest binds such a parameter by name from the fixture registry, so the
 /// body sees the fixture's provided type rather than an implicit `Unknown`.
 /// `None` — leaving the parameter gradual — when `function` is not a pytest
-/// function, when the name is supplied by `parametrize` instead, or when no
-/// fixture resolves or the resolved one's type cannot be derived.
+/// function, when pytest does not ask a fixture for the parameter, when the name
+/// is supplied by `parametrize` instead, or when no fixture resolves or the
+/// resolved one's type cannot be derived.
 pub(in crate::types) fn injected_parameter_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -508,7 +504,11 @@ pub(in crate::types) fn injected_parameter_type<'db>(
     if !function_framework_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest) {
         return None;
     }
-    if parametrized_names(db, function).contains(name) {
+    if !requested_fixture_names(db, function)
+        .iter()
+        .any(|requested| requested == name)
+        || parametrized_names(db, function).contains(name)
+    {
         return None;
     }
     match resolve_fixture(db, env, function, name) {
@@ -602,12 +602,14 @@ use ty_python_core::use_def_map;
 use crate::place::definitions::DefinitionResolution;
 use crate::types::may_exist_at_runtime;
 
+mod arguments;
 mod collection;
 mod config;
 mod fixtures;
 mod generated;
 mod plugins;
 
+pub(in crate::types) use arguments::requested_fixture_names;
 pub use collection::{
     CollectedTest, CollectedTestClass, PytestTest, collected_pytest_tests,
     collected_unittest_tests, pytest_tests_in_file,

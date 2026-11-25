@@ -207,6 +207,94 @@ def test_it(missing) -> None:  # error: [unknown-fixture]
     ...
 ```
 
+## The receiver of a fixture method is not a request
+
+pytest asks the fixtures for the parameters it can pass by keyword and that have no default. It
+reads a fixture method off an instance of its class, bound, so the receiver is not one of them; a
+`staticmethod` has none, and a `staticmethod` above the fixture decorator gives back the fixture
+unbound. A positional-only parameter is never asked for. A function at module level is never bound,
+so its `self` is an ordinary request.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_receivers.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+class TestFixtures:
+    @pytest.fixture
+    def bound(self, number) -> str:  # ok
+        reveal_type(number)  # revealed: int
+        return ""
+
+    @pytest.fixture
+    @classmethod
+    def on_class(cls, number) -> str:  # ok
+        return ""
+
+    @pytest.fixture
+    @staticmethod
+    def unbound(number, missing) -> str:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        return ""
+
+    @staticmethod
+    @pytest.fixture
+    def unbound_fixture(self) -> str:  # error: [unknown-fixture] "No fixture named `self` is defined"
+        return ""
+
+@pytest.fixture
+def module_level(self) -> str:  # error: [unknown-fixture] "No fixture named `self` is defined"
+    return ""
+
+def test_module_level(self) -> None:  # error: [unknown-fixture] "No fixture named `self` is defined"
+    ...
+def test_positional_only(missing, /) -> None:  # ok
+    ...
+```
+
 ## Unannotated parameters take the fixture's type
 
 An unannotated parameter is bound by pytest to the fixture of the same name, so the body sees that

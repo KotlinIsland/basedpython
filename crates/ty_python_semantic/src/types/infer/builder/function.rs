@@ -975,6 +975,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // parametrized names are supplied as arguments, not by fixtures, so
         // they are excluded from the fixture resolution below
         let parametrized = pytest::parametrized_names(db, function);
+        let requested = pytest::requested_fixture_names(db, function);
 
         let callable = function.signature(db);
         let Some(signature) = callable.iter().last() else {
@@ -987,7 +988,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             let Some(name) = parameter.name() else {
                 continue;
             };
-            if parametrized.contains(name) {
+            if !requested.contains(name) || parametrized.contains(name) {
                 continue;
             }
             let Some(range) = parameter
