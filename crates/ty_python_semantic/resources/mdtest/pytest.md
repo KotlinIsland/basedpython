@@ -1092,6 +1092,15 @@ def test_it(yielded, returned, decorated) -> None:
     reveal_type(yielded)  # revealed: int
     reveal_type(returned)  # revealed: Iterator[int]
     reveal_type(decorated)  # revealed: decorated@test_it
+
+class TestMethods:
+    @pytest.fixture
+    @contextmanager
+    def decorated_method(self) -> Generator[int]:
+        yield 1
+
+    def test_it(self, decorated_method) -> None:
+        reveal_type(decorated_method)  # revealed: decorated_method@test_it
 ```
 
 ## Asynchronous fixtures

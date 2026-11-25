@@ -1821,11 +1821,7 @@ pub(super) fn fixture_declaration<'db>(
     let function = function_ref.node(&module);
     let first_decorator = &function.decorator_list.first()?.expression;
     let inference = function_known_decorators(db, definition);
-    let expression = if definition.scope(db).node(db).scope_kind() == ScopeKind::Class
-        && matches!(
-            inference.expression_type(first_decorator),
-            Some(Type::ClassLiteral(class)) if class.is_known(db, KnownClass::Staticmethod)
-        ) {
+    let expression = if is_static_method_of_class(db, definition, function) {
         // Pytest discovers fixtures on plugin classes through class attribute access. For
         // example:
         //
@@ -2004,8 +2000,8 @@ fn literal_fixture_name(arguments: &ast::Arguments) -> FixtureName {
 }
 
 /// Returns the function a fixture declaration wraps, when nothing else stands between the fixture
-/// and it: a function decorated by nothing but the fixture decorator, or the function an assignment
-/// applies the fixture decorator to.
+/// and it: a function decorated by nothing but the fixture decorator, and in a class perhaps a
+/// `staticmethod` above it, or the function an assignment applies the fixture decorator to.
 ///
 /// A decorator below the fixture's changes what the fixture calls, so the function's own
 /// annotations no longer say what the fixture provides.
@@ -2016,25 +2012,42 @@ pub(super) fn fixture_function<'db>(
 ) -> Option<FunctionType<'db>> {
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let (function, decorators) = match definition.kind(db) {
-        DefinitionKind::Function(_) => {
-            let in_class = definition.scope(db).node(db).scope_kind() == ScopeKind::Class;
-            (definition, if in_class { 1..=2 } else { 1..=1 })
+        // a `staticmethod` above the fixture's decorator gives back what it holds
+        DefinitionKind::Function(function) => {
+            let static_method = is_static_method_of_class(db, definition, function.node(&module));
+            (definition, if static_method { 2 } else { 1 })
         }
         DefinitionKind::Assignment(assignment) => {
             let application = fixture_application(db, definition, assignment.value(&module))?;
             let name = application.function.as_name_expr()?;
             let function = end_of_scope_definition(db, definition.program_file(db), &name.id)?;
-            (function, 0..=0)
+            (function, 0)
         }
         _ => return None,
     };
     let DefinitionKind::Function(function_ref) = function.kind(db) else {
         return None;
     };
-    if !decorators.contains(&function_ref.node(&module).decorator_list.len()) {
+    if function_ref.node(&module).decorator_list.len() != decorators {
         return None;
     }
     infer_definition_types(db, function).function_type(function)
+}
+
+/// Returns whether the function `definition` defines is a method of a class whose outermost
+/// decorator is `staticmethod`.
+fn is_static_method_of_class<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    function: &ast::StmtFunctionDef,
+) -> bool {
+    definition.scope(db).node(db).scope_kind() == ScopeKind::Class
+        && function.decorator_list.first().is_some_and(|decorator| {
+            matches!(
+                function_known_decorators(db, definition).expression_type(&decorator.expression),
+                Some(Type::ClassLiteral(class)) if class.is_known(db, KnownClass::Staticmethod)
+            )
+        })
 }
 
 /// Returns whether `definition` is in an `if TYPE_CHECKING` block.
