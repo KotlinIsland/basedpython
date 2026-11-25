@@ -2079,6 +2079,9 @@ app whose config cannot be decided, a model whose abstractness or app cannot be 
 field django may or may not give a model, and a relation whose target is not a model or a
 string naming one
 
+an edit that lands while the structure is worked out has it worked out again on the edited
+project, as a check of the workspace is, rather than answered with `content modified`
+
 ## merges and diffs
 
 an editor's merge and diff tools compare versions of a file no document holds, so

@@ -213,7 +213,12 @@ impl BackgroundRequestHandler for DjangoStructureHandler {
     }
 }
 
-impl RetriableRequestHandler for DjangoStructureHandler {}
+impl RetriableRequestHandler for DjangoStructureHandler {
+    // an edit that lands while the structure is worked out cancels it; the client asked for the
+    // answer, so it is worked out again on the edited project, reusing what the edit left
+    // standing, rather than answered with `content modified`
+    const RETRY_ON_CANCELLATION: bool = true;
+}
 
 /// turns the structure's declarations into locations a client opens
 struct Links<'a> {

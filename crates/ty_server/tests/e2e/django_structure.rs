@@ -2,7 +2,10 @@
 //! view
 
 use anyhow::Result;
-use lsp_types::{LspRequestMethod, MessageDirection, Request};
+use lsp_types::{
+    LspRequestMethod, MessageDirection, Request, TextDocumentContentChangeEvent,
+    TextDocumentContentChangeWholeDocument,
+};
 use ruff_db::system::SystemPath;
 use serde_json::{Value, json};
 
@@ -245,5 +248,35 @@ fn whether_a_model_is_in_the_admin_is_left_out_where_a_registration_cannot_be_re
     assert_eq!(models[0]["inAdmin"], true);
     assert_eq!(models[1]["symbol"]["name"], "Choice");
     assert_eq!(models[1].get("inAdmin"), None, "{:#}", models[1]);
+    Ok(())
+}
+
+/// an edit that lands while the structure is worked out does not answer `content modified`:
+/// the structure is worked out again on the edited project
+#[cfg_attr(windows, ignore = "site-packages layout inference is Unix-only")]
+#[test]
+fn an_edit_while_the_structure_is_worked_out_is_answered_with_a_structure() -> Result<()> {
+    let mut server = polls()?;
+    let settings = "project/site_config/settings.py";
+    let text = "INSTALLED_APPS = ['django.contrib.admin', 'polls']\n";
+    server.open_text_document(settings, text, 1);
+    let id = server.send_request::<DjangoStructure>(json!({}));
+    for version in 2..6 {
+        server.change_text_document(
+            settings,
+            vec![
+                TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
+                    TextDocumentContentChangeWholeDocument {
+                        text: format!("{text}\nDEBUG = {}\n", version % 2 == 0),
+                    },
+                ),
+            ],
+            version,
+        );
+    }
+    let response = server
+        .try_await_response::<DjangoStructure>(&id, None)
+        .map_err(|error| anyhow::anyhow!("the structure was refused: {error}"))?;
+    assert_eq!(response["projects"][0]["apps"][1]["label"], "polls");
     Ok(())
 }
