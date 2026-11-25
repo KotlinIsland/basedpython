@@ -116,78 +116,127 @@ pub(in crate::types) enum FixtureResolution<'db> {
     Missing,
 }
 
-/// resolve the fixture named `name` that `function` requests, in pytest's shadowing order:
-/// the classes a method is defined in (innermost first, each through its hierarchy), the file's
-/// own fixtures, then the `conftest.py` chain (nearest first), then the plugins registered for the
-/// session (see `plugins`). the first hit wins
+/// resolve the fixture named `name` that `function` requests, and the type it provides (see
+/// [`lookup_fixture`])
 pub(in crate::types) fn resolve_fixture<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     function: FunctionType<'db>,
-    name: &str,
+    name: &Name,
 ) -> FixtureResolution<'db> {
+    match lookup_fixture(db, env, function, name) {
+        FixtureLookup::Found { fixtures, source } => {
+            let file = env.program_file_of(db, function.file(db));
+            let provided: Option<Vec<_>> = fixtures
+                .keys()
+                .map(|definition| fixture_value_type(db, env, file, *definition, source))
+                .collect();
+            FixtureResolution::Resolved(ResolvedFixture {
+                provided_type: provided.map(|provided| UnionType::from_elements(db, env, provided)),
+                definition: fixtures.keys().next().copied(),
+            })
+        }
+        // `request` is injected by pytest itself rather than defined as a fixture function; its
+        // type is `FixtureRequest`
+        FixtureLookup::Request => {
+            let request =
+                known_module_symbol(db, env, KnownModule::PytestFixtures, "FixtureRequest")
+                    .place
+                    .ignore_possibly_undefined()
+                    .and_then(|request| request.to_instance_approximation(db, env));
+            FixtureResolution::Resolved(ResolvedFixture {
+                provided_type: request,
+                definition: None,
+            })
+        }
+        FixtureLookup::Undetermined => FixtureResolution::Undetermined,
+        FixtureLookup::Missing => FixtureResolution::Missing,
+    }
+}
+
+/// whether pytest fills the parameter `name` of `function`, a test or a fixture, from a fixture:
+/// it asks the fixtures for it (see [`requested_fixture_names`]) and no `parametrize` mark passes
+/// it directly (see [`parametrized_names`])
+pub(in crate::types) fn is_fixture_request<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: &Name,
+) -> bool {
+    requested_fixture_names(db, function).contains(name)
+        && !parametrized_names(db, function).contains(name)
+}
+
+/// the fixtures a fixture request resolves to
+pub(in crate::types) enum FixtureLookup<'db> {
+    /// the fixtures found, which are equally viable, each with the exposures it is found through
+    Found {
+        fixtures: fixtures::FoundFixtures<'db>,
+        source: FixtureSource,
+    },
+    /// pytest's own `request`, which no fixture declares
+    Request,
+    /// what pytest passes may not come from a fixture the checker can read
+    Undetermined,
+    /// no fixture is named so, and nothing else passes the argument
+    Missing,
+}
+
+/// look up the fixture named `name` that `function` requests, in pytest's shadowing order: the
+/// classes a method is defined in (innermost first, each through its hierarchy), the file's own
+/// fixtures, then the `conftest.py` files that apply to it (nearest first), then the plugins
+/// registered for the session (see `plugins`). the first hit wins
+///
+/// an argument that something other than a fixture may pass, such as a hook's direct
+/// parametrization, shadows every fixture of its name: pytest gives such a name a fixture
+/// definition of its own, which it finds before any other
+///
+/// both the checker and navigation ask this, so that a parameter is typed by the fixture navigation
+/// lands on
+pub(in crate::types) fn lookup_fixture<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    function: FunctionType<'db>,
+    name: &Name,
+) -> FixtureLookup<'db> {
     let file = env.program_file_of(db, function.file(db));
     let conftests = searched_conftests(db, env, file);
-    // pytest gives a name parametrized directly a fixture of its own, which it finds before any
-    // other
-    if may_be_supplied_otherwise(db, env, function, file, &conftests, &Name::new(name)) {
-        return FixtureResolution::Undetermined;
+    if may_be_supplied_otherwise(db, env, function, file, &conftests, name) {
+        return FixtureLookup::Undetermined;
     }
-    match fixtures::class_fixtures(db, function.definition(db), &Name::new(name)) {
-        fixtures::ScopeFixtures::Found(definitions) => {
-            let provided: Option<Vec<_>> = definitions
-                .iter()
-                .map(|definition| {
-                    fixture_value_type(db, env, file, *definition, FixtureSource::Project)
-                })
-                .collect();
-            return FixtureResolution::Resolved(ResolvedFixture {
-                provided_type: provided.map(|provided| UnionType::from_elements(db, env, provided)),
-                definition: definitions.first().copied(),
-            });
+
+    match fixtures::class_fixtures(db, function.definition(db), name) {
+        fixtures::ScopeFixtures::Found(fixtures) => {
+            return FixtureLookup::Found {
+                fixtures,
+                source: FixtureSource::Project,
+            };
         }
-        fixtures::ScopeFixtures::Undetermined => return FixtureResolution::Undetermined,
+        fixtures::ScopeFixtures::Undetermined => return FixtureLookup::Undetermined,
         fixtures::ScopeFixtures::Missing => {}
     }
 
-    let modules: Vec<_> = std::iter::once((file, true)).chain(conftests).collect();
     let mut may_be_bound_otherwise = false;
-    for (module, loaded_by_every_session) in &modules {
+    let modules = std::iter::once((file, true)).chain(conftests.iter().copied());
+    for (module, loaded_by_every_session) in modules {
         // an override asks for the fixture it overrides, which `module_fixtures` never answers
         // with the requester itself
-        match fixtures::module_fixtures(db, *module, &Name::new(name), function.definition(db)) {
-            fixtures::ScopeFixtures::Found(definitions) => {
+        match fixtures::module_fixtures(db, module, name, function.definition(db)) {
+            fixtures::ScopeFixtures::Found(fixtures) => {
                 if may_be_bound_otherwise || !loaded_by_every_session {
-                    return FixtureResolution::Undetermined;
+                    return FixtureLookup::Undetermined;
                 }
-                let provided: Option<Vec<_>> = definitions
-                    .iter()
-                    .map(|definition| {
-                        fixture_value_type(db, env, file, *definition, FixtureSource::Project)
-                    })
-                    .collect();
-                return FixtureResolution::Resolved(ResolvedFixture {
-                    provided_type: provided
-                        .map(|provided| UnionType::from_elements(db, env, provided)),
-                    definition: definitions.first().copied(),
-                });
+                return FixtureLookup::Found {
+                    fixtures,
+                    source: FixtureSource::Project,
+                };
             }
             fixtures::ScopeFixtures::Undetermined => may_be_bound_otherwise = true,
             fixtures::ScopeFixtures::Missing => {}
         }
     }
 
-    // `request` is injected by pytest itself rather than defined as a
-    // fixture function; its type is `FixtureRequest`
     if name == "request" {
-        let request = known_module_symbol(db, env, KnownModule::PytestFixtures, "FixtureRequest")
-            .place
-            .ignore_possibly_undefined()
-            .and_then(|request| request.to_instance_approximation(db, env));
-        return FixtureResolution::Resolved(ResolvedFixture {
-            provided_type: request,
-            definition: None,
-        });
+        return FixtureLookup::Request;
     }
 
     if may_be_bound_otherwise
@@ -195,26 +244,18 @@ pub(in crate::types) fn resolve_fixture<'db>(
         // part of depends on what names it as a plugin
         || !is_test_file(db, function.file(db))
     {
-        return FixtureResolution::Undetermined;
+        return FixtureLookup::Undetermined;
     }
 
-    match fixtures::plugin_fixtures(db, file, &Name::new(name), function.definition(db)) {
-        fixtures::PluginFixtures::Found(definitions) => {
-            // the plugins providing these were registered in an order nothing records, so the
-            // parameter receives the value of any one of them
-            let provided: Option<Vec<_>> = definitions
-                .iter()
-                .map(|definition| {
-                    fixture_value_type(db, env, file, *definition, FixtureSource::Plugin)
-                })
-                .collect();
-            FixtureResolution::Resolved(ResolvedFixture {
-                provided_type: provided.map(|provided| UnionType::from_elements(db, env, provided)),
-                definition: definitions.first().copied(),
-            })
-        }
-        fixtures::PluginFixtures::Missing => FixtureResolution::Missing,
-        fixtures::PluginFixtures::Undetermined => FixtureResolution::Undetermined,
+    match fixtures::plugin_fixtures(db, file, name, function.definition(db)) {
+        // the plugins providing these were registered in an order nothing records, so the
+        // parameter receives the value of any one of them
+        fixtures::PluginFixtures::Found(fixtures) => FixtureLookup::Found {
+            fixtures,
+            source: FixtureSource::Plugin,
+        },
+        fixtures::PluginFixtures::Missing => FixtureLookup::Missing,
+        fixtures::PluginFixtures::Undetermined => FixtureLookup::Undetermined,
     }
 }
 
@@ -253,7 +294,7 @@ fn may_be_supplied_otherwise<'db>(
 
 /// where a fixture is declared, which decides what its type is read from
 #[derive(Clone, Copy)]
-enum FixtureSource {
+pub(in crate::types) enum FixtureSource {
     /// the project's own code, whose fixture bodies are read for a type they do not annotate
     Project,
     /// a plugin, which is third-party code, so nothing is recovered from a fixture's body
@@ -713,14 +754,11 @@ pub(in crate::types) fn injected_parameter_type<'db>(
     if !function_framework_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest) {
         return None;
     }
-    if !requested_fixture_names(db, function)
-        .iter()
-        .any(|requested| requested == name)
-        || parametrized_names(db, function).contains(name)
-    {
+    let name = Name::new(name);
+    if !is_fixture_request(db, function, &name) {
         return None;
     }
-    match resolve_fixture(db, env, function, name) {
+    match resolve_fixture(db, env, function, &name) {
         FixtureResolution::Resolved(fixture) => fixture.provided_type,
         FixtureResolution::Undetermined | FixtureResolution::Missing => None,
     }

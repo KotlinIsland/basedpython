@@ -12,7 +12,8 @@
 //!   `yield_fixture` decorator.
 //! - A [`FixtureExposure`] is the name under which that declaration is available during fixture
 //!   lookup. The decorator's `name` argument can make this differ from the Python binding name.
-//! - A [`FixtureRequest`] is an eligible parameter in a collected test or another fixture function.
+//! - A fixture request is a parameter that pytest fills from a fixture, in a collected test or in
+//!   another fixture function (see [`super::requested_fixture_names`]).
 //! - A [`FixtureBinding`] links a request to the selected declaration and the exposures through
 //!   which it was found.
 //!
@@ -46,8 +47,7 @@ use std::cmp::Ordering;
 
 use itertools::Either;
 use ruff_db::files::FileRange;
-use ruff_db::files::system_path_to_file;
-use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+use ruff_db::parsed::parsed_module;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::{self as ast, name::Name};
 use ruff_text_size::{Ranged, TextRange};
@@ -56,24 +56,20 @@ use ty_module_resolver::{
     ImportingFile, KnownModule, ModuleName, SearchPath, file_to_module, resolve_module,
     resolve_module_for_import_from, stub_file_to_real_module,
 };
-use ty_python_core::ast_node_ref::AstNodeRef;
 use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
 use ty_python_core::scope::{FileScopeId, ScopeId, ScopeKind};
 use ty_python_core::{
     Program, ProgramFile, global_scope, place_table, semantic_index, use_def_map,
 };
 
-use super::collection::{PytestTestKind, pytest_test_for_binding};
 use super::is_available_definition;
-use super::plugins::{PluginScope, SessionPlugins, installed_plugins, session_plugins};
+use super::plugins::{PluginScope, installed_plugins, session_plugins};
 use crate::lexical_name_path::lexical_name_path_for_definition;
 use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
 use crate::types::function::{FunctionType, KnownFunction};
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
-use crate::types::signatures::Parameter as SignatureParameter;
 use crate::types::{
-    ClassBase, ClassLiteral, KnownClass, ProgramEnvironment, Type, definition_expression_type,
-    extract_fixed_length_iterable_element_types, may_exist_at_runtime,
+    ClassBase, ClassLiteral, KnownClass, ProgramEnvironment, Type, may_exist_at_runtime,
 };
 use crate::{Db, FxIndexMap, FxIndexSet};
 
@@ -95,15 +91,12 @@ use crate::{Db, FxIndexMap, FxIndexSet};
 /// def consumer(dependency): ...  # B
 /// ```
 ///
-/// We search the parameter's class hierarchy, module, enclosing conftest
-/// hierarchy, and then the plugins registered for the session: pytest's core
-/// plugins, the `pytest11` entry points of installed distributions, and the
-/// plugins named by `-p` in the configuration or by `pytest_plugins` (see
-/// [`super::plugins`]).
+/// Whether the parameter is a request at all, and what it resolves to, is decided by the same
+/// model the checker types and reports requests by (see [`super::lookup_fixture`]), so navigation
+/// lands on a fixture exactly where the checker takes the parameter's type from one.
 ///
-/// The resolution implemented here matches what pytest will actually resolve at
-/// runtime for context A, but not necessarily for context B. To see why,
-/// consider this example:
+/// The resolution matches what pytest resolves at runtime for context A, but not necessarily for
+/// context B. To see why, consider this example:
 ///
 /// ```py
 /// import pytest
@@ -139,92 +132,57 @@ pub fn fixture_bindings_for_parameter<'db>(
     db: &'db dyn Db,
     parameter: Definition<'db>,
 ) -> Box<[FixtureBinding<'db>]> {
-    let Some(request) = fixture_request_for_parameter(db, parameter) else {
+    let DefinitionKind::Parameter(ParameterDefinitionNodeKind::Parameter(_, _)) =
+        parameter.kind(db)
+    else {
         return Box::default();
     };
-
-    // pytest creates the special `request` fixture on demand, so there is no decorated fixture
-    // declaration to return as a `FixtureBinding`.
-    // https://docs.pytest.org/en/stable/reference/reference.html#request
-    if request.name == "request" {
+    let Some(name) = parameter
+        .place(db)
+        .as_symbol()
+        .map(|symbol| place_table(db, parameter.scope(db)).symbol(symbol).name())
+    else {
+        return Box::default();
+    };
+    let index = semantic_index(db, parameter.program_file(db));
+    let Some(function_ref) = index.scope(parameter.file_scope(db)).node().as_function() else {
+        return Box::default();
+    };
+    let function_definition = index.expect_single_definition(function_ref);
+    let Some(function) =
+        infer_definition_types(db, function_definition).function_type(function_definition)
+    else {
+        return Box::default();
+    };
+    if !super::is_fixture_request(db, function, name) {
         return Box::default();
     }
 
-    // First, resolve bindings from the containing class scope, if any.
-    let containing_scope = request.function_definition.scope(db);
-    let class_scope = containing_scope
-        .node(db)
-        .as_class()
-        .map(|_| containing_scope.file_scope_id(db));
-    if let Some(class_scope) = class_scope {
-        let file = parameter.program_file(db);
-        let index = semantic_index(db, file);
-        for class_ref in std::iter::successors(Some(class_scope), |scope| {
-            non_type_parameter_parent(index, *scope)
-        })
-        .map_while(|scope| index.scope(scope).node().as_class())
-        {
-            let class_definition = index.expect_single_definition(class_ref);
-            let Some(class) = original_class_type(db, class_definition) else {
-                return Box::default();
-            };
-            let bindings = bindings_in_search_scope(db, &request, FixtureSearchScope::Class(class));
-            if !bindings.is_empty() {
-                return bindings;
-            }
-        }
+    let env = ProgramEnvironment::from_definition(parameter);
+    match super::lookup_fixture(db, &env, function, name) {
+        super::FixtureLookup::Found { fixtures, .. } => fixtures
+            .into_iter()
+            .map(|(fixture, exposures)| FixtureBinding {
+                request: parameter,
+                fixture,
+                exposures: exposures.into_boxed_slice(),
+            })
+            .collect(),
+        // pytest makes `request` itself rather than taking it from a fixture's declaration
+        super::FixtureLookup::Request
+        | super::FixtureLookup::Undetermined
+        | super::FixtureLookup::Missing => Box::default(),
     }
-
-    // Second, resolve bindings from the module scope.
-    let request_file = parameter.program_file(db);
-    let bindings = bindings_in_search_scope(
-        db,
-        &request,
-        FixtureSearchScope::Scope(global_scope(db, request_file)),
-    );
-    if !bindings.is_empty() {
-        return bindings;
-    }
-
-    // Third, resolve bindings from the conftest hierarchy.
-    for conftest in conftest_files(db, request_file) {
-        let bindings = bindings_in_search_scope(
-            db,
-            &request,
-            FixtureSearchScope::Scope(global_scope(db, conftest)),
-        );
-        if !bindings.is_empty() {
-            return bindings;
-        }
-    }
-
-    // Finally, search the session's plugins, latest registration first.
-    for group in session_plugins(db, request_file)
-        .first()
-        .into_iter()
-        .flat_map(SessionPlugins::groups)
-    {
-        let fixtures =
-            fixtures_in_plugin_group(db, &request.name, request.function_definition, group);
-        if !fixtures.is_empty() {
-            return fixtures
-                .into_iter()
-                .map(|(fixture, exposures)| FixtureBinding {
-                    request: request.parameter_definition,
-                    fixture,
-                    exposures: exposures.into_boxed_slice(),
-                })
-                .collect();
-        }
-    }
-
-    Box::default()
 }
+
+/// The fixtures a request resolves to, which are equally viable, each with the exposures through
+/// which it is found.
+pub(super) type FoundFixtures<'db> = FxIndexMap<Definition<'db>, Vec<FixtureExposure<'db>>>;
 
 /// The fixtures that the plugins of `request_file`'s session provide under `name`.
 pub(super) enum PluginFixtures<'db> {
-    /// The fixtures of the latest-registered plugins that provide one, which are equally viable.
-    Found(Vec<Definition<'db>>),
+    /// The fixtures of the latest-registered plugins that provide one.
+    Found(FoundFixtures<'db>),
     /// No plugin provides one, in any session that may run the file.
     Missing,
     /// The session that names the file itself provides none, but one the checker cannot read
@@ -254,7 +212,7 @@ pub(super) fn plugin_fixtures<'db>(
             let fixtures = fixtures_in_plugin_group(db, name, requester, group);
             if !fixtures.is_empty() {
                 return if index == 0 {
-                    PluginFixtures::Found(fixtures.into_keys().collect())
+                    PluginFixtures::Found(fixtures)
                 } else {
                     // a session under a configuration further out provides it
                     PluginFixtures::Undetermined
@@ -276,9 +234,8 @@ pub(super) fn plugin_fixtures<'db>(
 
 /// The fixtures a module, or the classes a method is defined in, provide under a name.
 pub(super) enum ScopeFixtures<'db> {
-    /// The fixtures found, which are equally viable: for classes, those of the innermost class
-    /// whose hierarchy provides one.
-    Found(Vec<Definition<'db>>),
+    /// The fixtures found: for classes, those of the innermost class whose hierarchy provides one.
+    Found(FoundFixtures<'db>),
     /// None does, and none binds the name to anything that may be a fixture.
     Missing,
     /// One may provide a fixture the model does not read.
@@ -317,7 +274,7 @@ pub(super) fn class_fixtures<'db>(
         }
         let fixtures = fixtures_in_search_scope(db, name, requester, search_scope);
         if !fixtures.is_empty() {
-            return ScopeFixtures::Found(fixtures.into_keys().collect());
+            return ScopeFixtures::Found(fixtures);
         }
     }
     ScopeFixtures::Missing
@@ -354,7 +311,7 @@ pub(super) fn module_fixtures<'db>(
     if fixtures.is_empty() {
         ScopeFixtures::Missing
     } else {
-        ScopeFixtures::Found(fixtures.into_keys().collect())
+        ScopeFixtures::Found(fixtures)
     }
 }
 
@@ -877,9 +834,8 @@ fn fixtures_in_plugin_group<'db>(
     name: &Name,
     requester: Definition<'db>,
     group: &[PluginScope<'db>],
-) -> FxIndexMap<Definition<'db>, Vec<FixtureExposure<'db>>> {
-    let mut fixtures: FxIndexMap<Definition<'db>, Vec<FixtureExposure<'db>>> =
-        FxIndexMap::default();
+) -> FoundFixtures<'db> {
+    let mut fixtures = FoundFixtures::default();
     for plugin in group {
         let search_scope = plugin.search_scope(db);
         for (fixture, exposures) in fixtures_in_search_scope(db, name, requester, search_scope) {
@@ -1014,296 +970,6 @@ pub fn pytest_global_plugin_files<'db>(
         .collect::<FxIndexSet<_>>()
         .into_iter()
         .collect()
-}
-
-/// An eligible fixture parameter and the context needed to resolve its request.
-#[derive(Debug)]
-struct FixtureRequest<'db> {
-    parameter_definition: Definition<'db>,
-    function_definition: Definition<'db>,
-    name: Name,
-}
-
-/// Function-level information shared by all possible fixture requests in a signature.
-struct FixtureRequestContext<'db, 'ast> {
-    function_definition: Definition<'db>,
-    function_type: FunctionType<'db>,
-    function: &'ast ast::StmtFunctionDef,
-    module: &'ast ParsedModuleRef,
-    index: &'db ty_python_core::SemanticIndex<'db>,
-    class_scope: Option<FileScopeId>,
-    is_fixture_dependency: bool,
-    mock_patch_count: usize,
-}
-
-impl<'db, 'ast> FixtureRequestContext<'db, 'ast> {
-    /// Constructs a new context representing a function that can receive fixtures
-    /// through one or more parameters.
-    fn new(
-        db: &'db dyn Db,
-        function_ref: &'db AstNodeRef<ast::StmtFunctionDef>,
-        class_scope: Option<FileScopeId>,
-        module: &'ast ParsedModuleRef,
-        index: &'db ty_python_core::SemanticIndex<'db>,
-    ) -> Option<Self> {
-        let function_definition = index.expect_single_definition(function_ref);
-        let function = function_ref.node(module);
-
-        // Parameters on fixture declarations request their values from other fixtures:
-        //
-        // ```py
-        // @pytest.fixture
-        // def database(): ...
-        //
-        // @pytest.fixture
-        // def service(database): ...  # `database` is a fixture request.
-        // ```
-        let is_fixture_dependency = !function.decorator_list.is_empty()
-            && fixture_declaration(db, function_definition).is_some();
-
-        // Pytest collects `unittest.TestCase` methods but does not inject fixtures into them.
-        // https://docs.pytest.org/en/9.0.x/how-to/unittest.html#pytest-features-in-unittest-testcase-subclasses
-        if !is_fixture_dependency
-            && pytest_test_for_binding(db, function_definition)
-                .is_none_or(|test| test.kind() != PytestTestKind::Pytest)
-        {
-            return None;
-        }
-
-        let function_type =
-            infer_definition_types(db, function_definition).function_type(function_definition)?;
-
-        Some(Self {
-            function_definition,
-            function_type,
-            function,
-            module,
-            index,
-            class_scope,
-            is_fixture_dependency,
-            mock_patch_count: mock_patch_count(db, function_definition, function),
-        })
-    }
-
-    /// Classifies the nearest non-type-parameter parent of a fixture-request function.
-    fn parent_scope(
-        index: &ty_python_core::SemanticIndex<'db>,
-        function_scope: FileScopeId,
-    ) -> Option<FixtureRequestParentScope> {
-        let parent_scope = non_type_parameter_parent(index, function_scope)?;
-        match index.scope(parent_scope).kind() {
-            ScopeKind::Module => Some(FixtureRequestParentScope::Module),
-            ScopeKind::Class => Some(FixtureRequestParentScope::Class(parent_scope)),
-            _ => None,
-        }
-    }
-
-    /// Returns the fixture request represented by `definition`, if it is eligible for injection.
-    fn fixture_request_for_parameter(
-        &self,
-        db: &'db dyn Db,
-        definition: Definition<'db>,
-    ) -> Option<FixtureRequest<'db>> {
-        let signature_parameters = self
-            .function_type
-            .last_definition_signature(db)
-            .parameters();
-        let parameter = signature_parameters
-            .iter()
-            .find(|parameter| parameter.definition() == Some(definition))?;
-        let parameter_name = parameter.keyword_name()?;
-
-        // Match pytest's logic for only injecting fixtures for required
-        // parameters and by keyword:
-        // https://docs.pytest.org/en/9.0.x/how-to/fixtures.html#requesting-fixtures
-        // https://github.com/pytest-dev/pytest/blob/9.0.1/src/_pytest/compat.py#L145-L153
-        if parameter.has_default() {
-            return None;
-        }
-
-        if self.function_type.has_implicit_receiver(db)
-            && signature_parameters
-                .get_positional(0)
-                .is_some_and(|parameter| parameter.definition() == Some(definition))
-        {
-            return None;
-        }
-
-        if self.is_mock_patch_parameter(db, definition) {
-            return None;
-        }
-
-        if !self.is_fixture_dependency && self.directly_parametrized(db, parameter_name.as_str()) {
-            return None;
-        }
-
-        Some(FixtureRequest {
-            parameter_definition: definition,
-            function_definition: self.function_definition,
-            name: parameter_name.clone(),
-        })
-    }
-
-    /// Returns whether `parameter` is supplied by `unittest.mock.patch`.
-    fn is_mock_patch_parameter(
-        &self,
-        db: &'db dyn Db,
-        parameter_definition: Definition<'db>,
-    ) -> bool {
-        if self.mock_patch_count == 0 {
-            return false;
-        }
-
-        let signature = self.function_type.last_definition_signature(db);
-        let parameters = signature.parameters();
-        let is_source_keyword_parameter = |parameter: &SignatureParameter<'db>| {
-            parameter.keyword_name().is_some()
-                // ty applies PEP 484's legacy positional-only convention to leading `__name`
-                // parameters, but Python and pytest still inspect them as positional-or-keyword.
-                || (self.function.parameters.posonlyargs.is_empty()
-                    && parameter.is_positional_only())
-        };
-        let skips_receiver = self.function_type.has_implicit_receiver(db)
-            && parameters
-                .get_positional(0)
-                .is_some_and(is_source_keyword_parameter);
-
-        parameters
-            .iter()
-            .filter(|parameter| is_source_keyword_parameter(parameter) && !parameter.has_default())
-            .skip(usize::from(skips_receiver))
-            .take(self.mock_patch_count)
-            .any(|candidate| candidate.definition() == Some(parameter_definition))
-    }
-
-    /// Returns whether static parametrization on the function or an enclosing class prevents this
-    /// fixture request.
-    fn directly_parametrized(&self, db: &'db dyn Db, parameter_name: &str) -> bool {
-        if !self.function.decorator_list.is_empty() {
-            let decorators = function_known_decorators(db, self.function_definition);
-            if self.function.decorator_list.iter().any(|decorator| {
-                mark_excludes_fixture(
-                    db,
-                    self.function_definition,
-                    &decorator.expression,
-                    parameter_name,
-                    |expression| decorators.expression_type(expression),
-                )
-            }) {
-                return true;
-            }
-        }
-
-        std::iter::successors(self.class_scope, |class_scope| {
-            let parent = non_type_parameter_parent(self.index, *class_scope)?;
-            (self.index.scope(parent).kind() == ScopeKind::Class).then_some(parent)
-        })
-        .any(|class_scope| {
-            let class_ref = self.index.scope(class_scope).node().expect_class();
-            let definition = self.index.expect_single_definition(class_ref);
-            class_ref
-                .node(self.module)
-                .decorator_list
-                .iter()
-                .any(|decorator| {
-                    mark_excludes_fixture(
-                        db,
-                        definition,
-                        &decorator.expression,
-                        parameter_name,
-                        |expression| Some(definition_expression_type(db, definition, expression)),
-                    )
-                })
-        })
-    }
-}
-
-enum FixtureRequestParentScope {
-    Module,
-    Class(FileScopeId),
-}
-
-impl FixtureRequestParentScope {
-    fn class_scope(self) -> Option<FileScopeId> {
-        match self {
-            Self::Module => None,
-            Self::Class(scope) => Some(scope),
-        }
-    }
-}
-
-/// Returns the fixture request represented by `definition`, if it is eligible for injection.
-fn fixture_request_for_parameter<'db>(
-    db: &'db dyn Db,
-    definition: Definition<'db>,
-) -> Option<FixtureRequest<'db>> {
-    let DefinitionKind::Parameter(ParameterDefinitionNodeKind::Parameter(_, _)) =
-        definition.kind(db)
-    else {
-        return None;
-    };
-
-    let file = definition.program_file(db);
-    let index = semantic_index(db, file);
-    let function_scope = definition.scope(db).file_scope_id(db);
-    let function_ref = index.scope(function_scope).node().as_function()?;
-    let class_scope = FixtureRequestContext::parent_scope(index, function_scope)?.class_scope();
-    let module = parsed_module(db, file.python_file(db)).load(db);
-    let context = FixtureRequestContext::new(db, function_ref, class_scope, &module, index)?;
-
-    context.fixture_request_for_parameter(db, definition)
-}
-
-/// Returns the number of parameters supplied by `unittest.mock.patch`.
-fn mock_patch_count<'db>(
-    db: &'db dyn Db,
-    function_definition: Definition<'db>,
-    function: &ast::StmtFunctionDef,
-) -> usize {
-    if function.decorator_list.is_empty() {
-        return 0;
-    }
-
-    let decorators = function_known_decorators(db, function_definition);
-    function
-        .decorator_list
-        .iter()
-        .filter(|decorator| {
-            let Some(call) = decorator.expression.as_call_expr() else {
-                return false;
-            };
-            let new_position = if is_known_class_instance(
-                db,
-                function_definition,
-                decorators.expression_type(&call.func),
-                "_patcher",
-                &[KnownModule::UnittestMock],
-            ) {
-                1
-            } else if let Some(attribute) = call.func.as_attribute_expr()
-                && attribute.attr.as_str() == "object"
-                && is_known_class_instance(
-                    db,
-                    function_definition,
-                    decorators.expression_type(&attribute.value),
-                    "_patcher",
-                    &[KnownModule::UnittestMock],
-                )
-            {
-                2
-            } else {
-                return false;
-            };
-
-            call.arguments
-                .find_argument_value("new", new_position)
-                .is_none_or(|new| {
-                    // Typeshed exposes `DEFAULT` as `Any`, so any dynamic value may enable
-                    // positional injection.
-                    matches!(decorators.expression_type(new), Some(Type::Dynamic(_)))
-                })
-        })
-        .count()
 }
 
 /// A decorated fixture function.
@@ -1657,22 +1323,6 @@ fn class_attribute_exists_at_runtime<'db>(
         .any(|definition| may_exist_at_runtime(db, *definition))
 }
 
-/// Resolves a request against the fixture exposures in `search_scope`.
-fn bindings_in_search_scope<'db>(
-    db: &'db dyn Db,
-    request: &FixtureRequest<'db>,
-    search_scope: FixtureSearchScope<'db>,
-) -> Box<[FixtureBinding<'db>]> {
-    fixtures_in_search_scope(db, &request.name, request.function_definition, search_scope)
-        .into_iter()
-        .map(|(fixture, exposures)| FixtureBinding {
-            request: request.parameter_definition,
-            fixture,
-            exposures: exposures.into_boxed_slice(),
-        })
-        .collect()
-}
-
 /// Finds the fixtures exposed as `name` in `search_scope`, with the exposures through which each
 /// is found. `requester` is the function asking for the fixture, which never fulfils its own
 /// request.
@@ -1681,7 +1331,7 @@ fn fixtures_in_search_scope<'db>(
     name: &Name,
     requester: Definition<'db>,
     search_scope: FixtureSearchScope<'db>,
-) -> FxIndexMap<Definition<'db>, Vec<FixtureExposure<'db>>> {
+) -> FoundFixtures<'db> {
     match search_scope {
         FixtureSearchScope::Scope(scope) if scope.node(db).scope_kind().is_module() => {
             select_fixtures(
@@ -1709,11 +1359,10 @@ fn select_fixtures<'a, 'db: 'a>(
     requester: Definition<'db>,
     scopes: impl Iterator<Item = &'a [FixtureNameCandidate<'db>]>,
     may_exist_at_runtime: impl Fn(&FixtureExposure<'db>) -> bool,
-) -> FxIndexMap<Definition<'db>, Vec<FixtureExposure<'db>>> {
+) -> FoundFixtures<'db> {
     let mut seen_names = FxHashSet::default();
     let mut winning_name: Option<&Name> = None;
-    let mut fixtures: FxIndexMap<Definition<'db>, Vec<FixtureExposure<'db>>> =
-        FxIndexMap::default();
+    let mut fixtures = FoundFixtures::default();
 
     for candidates in scopes {
         for name_candidate in candidates {
@@ -1759,45 +1408,6 @@ fn select_fixtures<'a, 'db: 'a>(
     }
 
     fixtures
-}
-
-/// Returns applicable `conftest.py` files from nearest to outermost.
-fn conftest_files<'db>(db: &'db dyn Db, request_file: ProgramFile<'db>) -> Vec<ProgramFile<'db>> {
-    let Some(path) = request_file.file(db).path(db).as_system_path() else {
-        return Vec::new();
-    };
-
-    let program = request_file.program(db);
-    let Some(root) = program
-        .search_paths(db)
-        .first_party_roots()
-        .filter(|root| path.starts_with(*root))
-        .min_by_key(|root| root.components().count())
-    else {
-        return Vec::new();
-    };
-    let Some(request_directory) = path.parent() else {
-        return Vec::new();
-    };
-
-    let start_directory = if path.file_name() == Some("conftest.py") {
-        // The caller already searched the request file as a module search scope.
-        // Start in its parent when it is itself a conftest to avoid searching
-        // the same search scope twice.
-        request_directory.parent()
-    } else {
-        Some(request_directory)
-    };
-    let Some(start_directory) = start_directory else {
-        return Vec::new();
-    };
-
-    start_directory
-        .ancestors()
-        .take_while(|directory| directory.starts_with(root))
-        .filter_map(|directory| system_path_to_file(db, directory.join("conftest.py")).ok())
-        .map(|file| ProgramFile::new(db, file, program))
-        .collect()
 }
 
 /// Returns a fixture declaration for a function with a canonical pytest fixture decorator, or for
@@ -2360,45 +1970,6 @@ fn non_type_parameter_parent(
     }
 }
 
-/// Returns whether a static mark supplies this parameter directly or cannot be interpreted.
-fn mark_excludes_fixture<'db>(
-    db: &'db dyn Db,
-    definition: Definition<'db>,
-    expression: &ast::Expr,
-    parameter_name: &str,
-    expression_type: impl Fn(&ast::Expr) -> Option<Type<'db>>,
-) -> bool {
-    let Some(call) = expression.as_call_expr() else {
-        return false;
-    };
-    if !expression_type(&call.func)
-        .is_some_and(|ty| ty.is_instance_of(db, KnownClass::PytestParametrizeMarkDecorator))
-    {
-        return false;
-    }
-
-    let Some(names) = call
-        .arguments
-        .find_argument_value("argnames", 0)
-        .and_then(|argnames| {
-            statically_known_parametrize_names(db, definition, argnames, &expression_type)
-        })
-    else {
-        return true;
-    };
-    if !names.contains(&parameter_name) {
-        return false;
-    }
-
-    is_indirect(
-        db,
-        definition,
-        &call.arguments,
-        parameter_name,
-        &expression_type,
-    ) != Some(true)
-}
-
 /// Returns whether a type is an instance of `class_name` from one of `modules`.
 pub(super) fn is_known_class_instance(
     db: &dyn Db,
@@ -2423,58 +1994,6 @@ pub(super) fn is_known_class_instance(
         && file_to_module(db, class.program_file(db).resolver_file(db))
             .and_then(|module| module.known(db))
             .is_some_and(|module| modules.contains(&module))
-}
-
-/// Returns how `parameter_name` is configured by the `indirect` argument.
-///
-/// `Some(true)` means the parameter is definitely indirect, `Some(false)` means it is definitely
-/// direct, and `None` preserves uncertainty when the argument cannot be interpreted statically.
-fn is_indirect<'db>(
-    db: &'db dyn Db,
-    definition: Definition<'db>,
-    arguments: &ast::Arguments,
-    parameter_name: &str,
-    expression_type: &impl Fn(&ast::Expr) -> Option<Type<'db>>,
-) -> Option<bool> {
-    let Some(expression) = arguments.find_argument_value("indirect", 2) else {
-        return Some(false);
-    };
-    let ty = expression_type(expression)?;
-    if ty == Type::bool_literal(true) {
-        return Some(true);
-    }
-    if ty == Type::bool_literal(false) {
-        return Some(false);
-    }
-    statically_known_parametrize_names(db, definition, expression, expression_type)
-        .map(|names| names.contains(&parameter_name))
-}
-
-/// Returns statically known pytest parametrization names from a string or fixed-length iterable.
-fn statically_known_parametrize_names<'db>(
-    db: &'db dyn Db,
-    definition: Definition<'db>,
-    expression: &ast::Expr,
-    expression_type: &impl Fn(&ast::Expr) -> Option<Type<'db>>,
-) -> Option<Vec<&'db str>> {
-    let ty = expression_type(expression)?;
-    if let Some(string) = ty.as_string_literal() {
-        return Some(
-            string
-                .value(db)
-                .split(|character: char| character == ',' || character.is_whitespace())
-                .filter(|name| !name.is_empty())
-                .collect(),
-        );
-    }
-
-    let environment = ProgramEnvironment::from_file(definition.program_file(db));
-    extract_fixed_length_iterable_element_types(db, &environment, expression, |element| {
-        expression_type(element).unwrap_or_else(Type::unknown)
-    })?
-    .iter()
-    .map(|element| element.as_string_literal().map(|string| string.value(db)))
-    .collect()
 }
 
 /// Returns the sole definition bound to a module symbol at the end of its scope.
@@ -2557,18 +2076,7 @@ def test_module_staticmethod(module_staticmethod): ...
         let test_use = test.function("test_use");
         let test_wrapped = test.function("test_wrapped");
 
-        assert_snapshot!(service.fixture_resolution("database"), @"
-        info[pytest-fixture]: Resolve fixture for parameter
-          --> src/test_example.py:10:13
-           |
-        10 | def service(database): ...
-           |             ^^^^^^^^ fixture requested here
-        info: Found 1 fixture
-         --> src/test_example.py:6:5
-          |
-        6 | def database(): ...
-          |     --------
-        ");
+        assert_snapshot!(service.fixture_resolution("database"), @"No fixture resolved for parameter `database`");
 
         assert_snapshot!(test_use.fixture_resolution("database"), @"
         info[pytest-fixture]: Resolve fixture for parameter
@@ -3874,7 +3382,18 @@ def test_use(
           |     --------
         ");
 
-        assert_snapshot!(test_use.fixture_resolution("outside_root"), @"No fixture resolved for parameter `outside_root`");
+        assert_snapshot!(test_use.fixture_resolution("outside_root"), @"
+        info[pytest-fixture]: Resolve fixture for parameter
+         --> src/tests/test_example.py:5:5
+          |
+        5 |     outside_root,
+          |     ^^^^^^^^^^^^ fixture requested here
+        info: Found 1 fixture
+         --> conftest.py:5:5
+          |
+        5 | def outside_root(): ...
+          |     ------------
+        ");
 
         assert_snapshot!(test_use.fixture_resolution("sibling_fixture"), @"No fixture resolved for parameter `sibling_fixture`");
     }
@@ -3958,6 +3477,94 @@ def consumer(resource): ...
         5 | def resource(): ...
           |     --------
         ");
+    }
+
+    #[test]
+    fn resolves_conftest_by_fixtures() {
+        let test = PytestTestCase::with_files(
+            "/src/tests/test_example.py",
+            &[
+                (
+                    "/src/tests/conftest.by",
+                    r#"
+import pytest
+
+@pytest.fixture
+def from_by(): ...
+"#,
+                ),
+                ("/src/tests/test_example.py", "def test_use(from_by): ..."),
+            ],
+        );
+
+        test.function("test_use")
+            .assert_fixture("from_by", "/src/tests/conftest.by", "from_by");
+    }
+
+    #[test]
+    fn loads_no_conftest_above_the_configuration_directory() {
+        let test = PytestTestCase::with_files(
+            "/src/tests/test_example.py",
+            &[
+                (
+                    "/conftest.py",
+                    r#"
+import pytest
+
+@pytest.fixture
+def above(): ...
+"#,
+                ),
+                (
+                    "/src/conftest.py",
+                    r#"
+import pytest
+
+@pytest.fixture
+def inside(): ...
+"#,
+                ),
+                ("/src/pytest.ini", "[pytest]\n"),
+                (
+                    "/src/tests/test_example.py",
+                    "def test_use(above, inside): ...",
+                ),
+            ],
+        );
+
+        let test_use = test.function("test_use");
+        assert_snapshot!(
+            test_use.fixture_resolution("above"),
+            @"No fixture resolved for parameter `above`"
+        );
+        test_use.assert_fixture("inside", "/src/conftest.py", "inside");
+    }
+
+    #[test]
+    fn a_hook_parametrization_shadows_the_fixtures_of_its_name() {
+        let test = PytestTestCase::with_files(
+            "/src/tests/test_example.py",
+            &[
+                (
+                    "/src/tests/conftest.py",
+                    r#"
+import pytest
+
+@pytest.fixture
+def value(): ...
+
+def pytest_generate_tests(metafunc):
+    metafunc.parametrize("value", [1])
+"#,
+                ),
+                ("/src/tests/test_example.py", "def test_use(value): ..."),
+            ],
+        );
+
+        assert_snapshot!(
+            test.function("test_use").fixture_resolution("value"),
+            @"No fixture resolved for parameter `value`"
+        );
     }
 
     #[test]
@@ -4872,8 +4479,11 @@ def resource(): ...
         );
     }
 
+    /// a plugin's fixture is set up for any test of any session that registers the plugin, so what
+    /// its request resolves to beyond the plugin's own module depends on the test, which the
+    /// plugin cannot know
     #[test]
-    fn resolves_plugin_fixture_dependencies_through_registering_conftest() {
+    fn leaves_plugin_fixture_dependencies_on_other_plugins_unresolved() {
         let test = PytestTestCase::with_files(
             "/src/plugins/consumer.py",
             &[
@@ -4902,10 +4512,9 @@ def resource(): ...
             ],
         );
 
-        test.function("consumer").assert_fixture(
-            "resource",
-            "/src/plugins/provider.py",
-            "resource",
+        assert_snapshot!(
+            test.function("consumer").fixture_resolution("resource"),
+            @"No fixture resolved for parameter `resource`"
         );
     }
 

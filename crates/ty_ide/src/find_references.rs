@@ -3379,6 +3379,55 @@ class C:
     }
 
     #[test]
+    fn references_pytest_fixture_of_conftest_by() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "conftest.by",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def from_by<CURSOR>() -> int:
+                    return 1
+                "#,
+            )
+            .source(
+                "test_example.py",
+                r#"
+                def test_use(from_by): ...
+                "#,
+            )
+            .source(
+                "test_by.by",
+                r#"
+                def test_use(from_by): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.references(), @"
+        info[references]: Found 3 references
+         --> src/conftest.by:5:5
+          |
+        5 | def from_by() -> int:
+          |     -------
+          |
+         ::: src/test_by.by:2:14
+          |
+        2 | def test_use(from_by): ...
+          |              -------
+          |
+         ::: src/test_example.py:2:14
+          |
+        2 | def test_use(from_by): ...
+          |              -------
+        ");
+    }
+
+    /// a fixture of a plugin serves every session that registers the plugin, so a request of its
+    /// resolves only to what the plugin itself declares: here the plugin's request of `resource` is
+    /// not a reference to the fixture another plugin declares
+    #[test]
     fn references_pytest_fixture_requested_by_registered_plugin() {
         let mut builder = pytest_cursor_test_builder();
         let test = builder
@@ -3417,13 +3466,8 @@ class C:
             .build();
 
         assert_snapshot!(test.references(), @"
-        info[references]: Found 3 references
-         --> site-packages/consumer.py:7:14
-          |
-        7 | def consumer(resource): ...
-          |              --------
-          |
-         ::: site-packages/provider.py:5:5
+        info[references]: Found 2 references
+         --> site-packages/provider.py:5:5
           |
         5 | def resource(): ...
           |     --------

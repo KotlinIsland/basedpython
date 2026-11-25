@@ -174,12 +174,172 @@ def f(items):
                 "#,
             )
             .site_packages(
+                "_pytest/mark/__init__.pyi",
+                r#"
+                "#,
+            )
+            .site_packages(
+                "_pytest/mark/structures.pyi",
+                r#"
+                from typing import Any, TypeVar, overload
+
+                Markable = TypeVar("Markable")
+
+                class MarkDecorator:
+                    @overload
+                    def __call__(self, arg: Markable) -> Markable: ...
+                    @overload
+                    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+                class MarkGenerator:
+                    def __getattr__(self, name: str) -> MarkDecorator: ...
+                "#,
+            )
+            .site_packages(
                 "pytest/__init__.pyi",
                 r#"
                 from _pytest.fixtures import fixture as fixture
+                from _pytest.mark.structures import MarkGenerator
+
+                mark: MarkGenerator
                 "#,
             );
         builder
+    }
+
+    #[test]
+    fn goto_definition_uses_pytest_fixture_of_conftest_by() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "conftest.by",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def from_by() -> int:
+                    return 1
+                "#,
+            )
+            .source(
+                "test_example.py",
+                r#"
+                def test_use(from_by<CURSOR>): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:2:14
+          |
+        2 | def test_use(from_by): ...
+          |              ^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/conftest.by:5:5
+          |
+        5 | def from_by() -> int:
+          |     -------
+        ");
+    }
+
+    /// pytest drops the first name a test method's signature gives, even when it is not the
+    /// receiver, so it never asks a fixture for it
+    #[test]
+    fn goto_definition_skips_parameter_pytest_does_not_request() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def value(): ...
+
+                class TestExample:
+                    def test_variadic(*args, value<CURSOR>): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:8:30
+          |
+        8 |     def test_variadic(*args, value): ...
+          |                              ^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/test_example.py:8:30
+          |
+        8 |     def test_variadic(*args, value): ...
+          |                              -----
+        ");
+    }
+
+    /// pytest iterates a string `indirect` by its characters
+    #[test]
+    fn goto_definition_uses_fixture_of_name_a_string_passes_indirectly() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def v(request): ...
+
+                @pytest.mark.parametrize("v", [1], indirect="v")
+                def test_use(v<CURSOR>): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:8:14
+          |
+        8 | def test_use(v): ...
+          |              ^ Clicking here
+        info: Found 1 definition
+         --> src/test_example.py:5:5
+          |
+        5 | def v(request): ...
+          |     -
+        ");
+    }
+
+    /// a name a `pytest_generate_tests` hook parametrizes directly gets a fixture of its own, which
+    /// shadows the module's
+    #[test]
+    fn goto_definition_skips_fixture_a_hook_parametrization_shadows() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def value(): ...
+
+                def pytest_generate_tests(metafunc):
+                    metafunc.parametrize("value", [1])
+
+                def test_use(value<CURSOR>): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+          --> src/test_example.py:10:14
+           |
+        10 | def test_use(value): ...
+           |              ^^^^^ Clicking here
+        info: Found 1 definition
+          --> src/test_example.py:10:14
+           |
+        10 | def test_use(value): ...
+           |              -----
+        ");
     }
 
     #[test]

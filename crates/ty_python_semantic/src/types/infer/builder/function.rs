@@ -972,11 +972,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         self.check_parametrize(function_node, function);
 
-        // parametrized names are supplied as arguments, not by fixtures, so
-        // they are excluded from the fixture resolution below
-        let parametrized = pytest::parametrized_names(db, function);
-        let requested = pytest::requested_fixture_names(db, function);
-
         let callable = function.signature(db);
         let Some(signature) = callable.iter().last() else {
             return;
@@ -988,7 +983,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             let Some(name) = parameter.name() else {
                 continue;
             };
-            if !requested.contains(name) || parametrized.contains(name) {
+            if !pytest::is_fixture_request(db, function, name) {
                 continue;
             }
             let Some(range) = parameter
@@ -998,7 +993,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 continue;
             };
 
-            match pytest::resolve_fixture(db, env, function, name.as_str()) {
+            match pytest::resolve_fixture(db, env, function, name) {
                 pytest::FixtureResolution::Resolved(fixture) => {
                     // only an explicitly annotated parameter can disagree with
                     // its fixture; an unannotated one adopts the fixture's type,
