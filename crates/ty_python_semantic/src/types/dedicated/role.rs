@@ -98,7 +98,14 @@ impl FunctionFrameworkRole {
 /// `None` for an ordinary function. a function that is both a fixture and
 /// named like a test classifies as a fixture: the decorator is explicit,
 /// the name convention is incidental
-#[salsa::tracked(returns(copy), heap_size = ruff_memory_usage::heap_size)]
+///
+/// whether a function is a test is asked while its body is inferred, and is read in part off the
+/// function's inferred type, so the two may meet in a cycle; it starts from no role
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size
+)]
 pub fn function_framework_role<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
@@ -389,6 +396,36 @@ mod tests {
         Ok(function_framework_role(&db, function))
     }
 
+    /// the role of the last method of the last class in `/src/test_it.py`
+    fn pytest_method_role(source: &str) -> anyhow::Result<Option<FunctionFrameworkRole>> {
+        use crate::types::infer_definition_types;
+        use ty_python_core::semantic_index;
+
+        let db = TestDbBuilder::new()
+            .with_file("/src/test_it.py", source)
+            .build()?;
+        let file = system_path_to_file(&db, "/src/test_it.py")?;
+        let module = parsed_module(&db, db.program_file(file).python_file(&db)).load(&db);
+        let index = semantic_index(&db, db.program_file(file));
+        let class = module
+            .suite()
+            .iter()
+            .rev()
+            .find_map(|stmt| stmt.as_class_def_stmt())
+            .expect("source should define a class");
+        let method = class
+            .body
+            .iter()
+            .rev()
+            .find_map(|stmt| stmt.as_function_def_stmt())
+            .expect("class should define a method");
+        let definition = index.expect_single_definition(method);
+        let function = infer_definition_types(&db, definition)
+            .function_type(definition)
+            .expect("method definition should infer a function type");
+        Ok(function_framework_role(&db, function))
+    }
+
     #[test]
     fn pytest_bare_fixture() -> anyhow::Result<()> {
         let role = pytest_function_role(
@@ -422,6 +459,36 @@ mod tests {
             "/src/test_it.py",
         )?;
         assert_eq!(role, Some(FunctionFrameworkRole::PytestTest));
+        Ok(())
+    }
+
+    #[test]
+    fn pytest_method_of_a_test_class() -> anyhow::Result<()> {
+        let role = pytest_method_role(
+            "class TestGroup:\n    def test_answer(self) -> None:\n        pass\n",
+        )?;
+        assert_eq!(role, Some(FunctionFrameworkRole::PytestTest));
+        Ok(())
+    }
+
+    #[test]
+    fn pytest_method_of_a_class_pytest_does_not_collect_has_no_role() -> anyhow::Result<()> {
+        let role =
+            pytest_method_role("class Group:\n    def test_answer(self) -> None:\n        pass\n")?;
+        assert_eq!(role, None);
+        let role = pytest_method_role(
+            "class TestGroup:\n    def __init__(self) -> None:\n        pass\n    def test_answer(self) -> None:\n        pass\n",
+        )?;
+        assert_eq!(role, None);
+        Ok(())
+    }
+
+    #[test]
+    fn pytest_method_of_a_unittest_case_has_no_role() -> anyhow::Result<()> {
+        let role = pytest_method_role(
+            "import unittest\nclass TestGroup(unittest.TestCase):\n    def test_answer(self) -> None:\n        pass\n",
+        )?;
+        assert_eq!(role, None);
         Ok(())
     }
 

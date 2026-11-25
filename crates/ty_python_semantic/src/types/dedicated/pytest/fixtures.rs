@@ -274,6 +274,54 @@ pub(super) fn plugin_fixtures<'db>(
     PluginFixtures::Missing
 }
 
+/// The fixtures the classes a method is defined in provide under a name.
+pub(super) enum ClassFixtures<'db> {
+    /// The fixtures of the innermost class whose hierarchy provides one, which are equally viable.
+    Found(Vec<Definition<'db>>),
+    /// None does, and none binds the name to anything that may be a fixture.
+    Missing,
+    /// A class may provide one the model does not read.
+    Undetermined,
+}
+
+/// The classes `definition` is defined in, innermost first: those whose bodies hold it directly or
+/// through other class bodies.
+pub(super) fn enclosing_classes<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> impl Iterator<Item = Definition<'db>> {
+    let index = semantic_index(db, definition.program_file(db));
+    std::iter::successors(Some(definition.file_scope(db)), move |scope| {
+        non_type_parameter_parent(index, *scope)
+    })
+    .map_while(move |scope| index.scope(scope).node().as_class())
+    .map(move |class| index.expect_single_definition(class))
+}
+
+/// Resolves `name` among the classes `requester`, a method, is defined in, as pytest does for a
+/// test collected from them: through the hierarchy of each, innermost class first.
+pub(super) fn class_fixtures<'db>(
+    db: &'db dyn Db,
+    requester: Definition<'db>,
+    name: &Name,
+) -> ClassFixtures<'db> {
+    for class in enclosing_classes(db, requester) {
+        let Some(class) = original_class_type(db, class) else {
+            return ClassFixtures::Undetermined;
+        };
+        let search_scope = FixtureSearchScope::Class(class);
+        if binds_unread_fixture(db, name, search_scope) || may_provide_any_fixture(db, search_scope)
+        {
+            return ClassFixtures::Undetermined;
+        }
+        let fixtures = fixtures_in_search_scope(db, name, requester, search_scope);
+        if !fixtures.is_empty() {
+            return ClassFixtures::Found(fixtures.into_keys().collect());
+        }
+    }
+    ClassFixtures::Missing
+}
+
 /// Returns whether a plugin binds `name` to something that may be a fixture but is not recognized as
 /// a declaration of one.
 fn binds_unread_fixture<'db>(

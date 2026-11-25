@@ -219,3 +219,39 @@ def passthrough(function):
 def test_passthrough(tmp_path, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
     reveal_type(tmp_path)  # revealed: Path
 ```
+
+## Test methods of a test class
+
+pytest collects the `test*` methods of a `Test*` class, and resolves their requests through the
+class before the module. A `parametrize` mark on the class supplies its names to every method.
+
+`test_methods.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+class TestGroup:
+    @pytest.fixture
+    def text(self) -> str:
+        return ""
+
+    def test_method(self, number, text, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        reveal_type(number)  # revealed: int
+        reveal_type(text)  # revealed: str
+
+    def test_core(self, tmp_path) -> None:
+        reveal_type(tmp_path)  # revealed: Path
+
+    @staticmethod
+    def test_static(tmp_path) -> None:
+        reveal_type(tmp_path)  # revealed: Path
+
+@pytest.mark.parametrize("value", [1])
+class TestParametrized:
+    def test_it(self, value, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+```

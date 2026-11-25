@@ -501,6 +501,223 @@ def test_identity_over_patch(getcwd, missing) -> None:  # ok
     ...
 ```
 
+## Test methods of a test class
+
+pytest collects the `test*` methods of a `Test*` class that has no `__init__` or `__new__` of its
+own. It asks the fixtures for their parameters as for a function's, less the first one it takes,
+which is the receiver of a method or the `cls` of a `classmethod`; a `staticmethod` has none. A
+request resolves through the class, its bases, and the classes it is nested in, before the module.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_methods.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+class TestGroup:
+    @pytest.fixture
+    def text(self) -> str:
+        return ""
+
+    def test_method(self, number, text, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        reveal_type(number)  # revealed: int
+        reveal_type(text)  # revealed: str
+
+    @staticmethod
+    def test_static(number, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        reveal_type(number)  # revealed: int
+
+    @classmethod
+    def test_class(cls, number) -> None:  # ok
+        reveal_type(number)  # revealed: int
+
+class TestDerived(TestGroup):
+    def test_inherited(self, text) -> None:
+        reveal_type(text)  # revealed: str
+
+class TestOuter:
+    @pytest.fixture
+    def outer(self) -> bytes:
+        return b""
+
+    class TestInner:
+        def test_inner(self, outer) -> None:
+            reveal_type(outer)  # revealed: bytes
+```
+
+The first name pytest takes from a method is dropped even when it is not the receiver.
+
+`test_variadic.py`:
+
+```py
+class TestVariadic:
+    def test_variadic(*args, receiver, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+```
+
+A method of a class pytest does not collect is not a test.
+
+`test_not_collected.py`:
+
+```py
+class Helper:
+    def test_helper(self, missing) -> None:  # ok
+        ...
+
+class TestWithInit:
+    def __init__(self) -> None: ...
+    def test_not_collected(self, missing) -> None:  # ok
+        ...
+```
+
+## A test class's marks and hook may supply arguments
+
+A `parametrize` mark on a test class, or on one of its bases, supplies its names to every test
+method, and a class's `pytestmark` or `pytest_generate_tests` method may supply any. A class
+decorator other than a mark may wrap the methods, as a class-level `mock.patch` does.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, TypeVar, overload
+
+Markable = TypeVar("Markable")
+
+class MarkDecorator:
+    @overload
+    def __call__(self, arg: Markable) -> Markable: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_class_marks.py`:
+
+```py
+import pytest
+from unittest.mock import patch
+
+@pytest.mark.parametrize("value", [1])
+class TestParametrized:
+    def test_it(self, value, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+
+class TestDerived(TestParametrized):
+    def test_derived(self, value) -> None:  # ok
+        ...
+
+class TestMarked:
+    pytestmark = [pytest.mark.parametrize("value", [1])]
+
+    def test_it(self, value) -> None:  # ok
+        ...
+
+class TestGenerated:
+    def pytest_generate_tests(self, metafunc):
+        metafunc.parametrize("value", [1])
+
+    def test_it(self, value) -> None:  # ok
+        ...
+    def test_other(self, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+
+@patch("os.getcwd")
+class TestPatched:
+    def test_it(self, getcwd) -> None:  # ok
+        ...
+```
+
 ## Unannotated parameters take the fixture's type
 
 An unannotated parameter is bound by pytest to the fixture of the same name, so the body sees that

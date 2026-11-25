@@ -589,4 +589,28 @@ mod tests {
             Vec::<String>::new()
         );
     }
+
+    #[test]
+    fn a_test_method_drops_the_first_name_it_takes() {
+        let source = r#"
+            class TestIt:
+                def test_method(self, a): ...
+
+                @staticmethod
+                def test_static(a, b): ...
+
+                @classmethod
+                def test_class(cls, a): ...
+
+                def test_positional_only(self, /, a): ...
+
+                def test_variadic(*args, a, b): ...
+        "#;
+        assert_eq!(requested(source, "TestIt.test_method"), ["a"]);
+        assert_eq!(requested(source, "TestIt.test_static"), ["a", "b"]);
+        assert_eq!(requested(source, "TestIt.test_class"), ["a"]);
+        assert_eq!(requested(source, "TestIt.test_positional_only"), ["a"]);
+        // the first name `getfuncargnames` takes is `a`, not a receiver
+        assert_eq!(requested(source, "TestIt.test_variadic"), ["b"]);
+    }
 }

@@ -1064,7 +1064,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .unwrap_or_default();
 
         for decorator in &function_node.decorator_list {
-            let Some(marker) = pytest::parametrize_marker(db, env, function, decorator) else {
+            let Some(marker) =
+                pytest::parametrize_marker(db, env, function.definition(db), decorator)
+            else {
                 continue;
             };
 

@@ -15,6 +15,7 @@ basedpython understands pytest's fixture system. fixture parameters are typed fr
 - plugin fixtures: the fixtures of installed plugins, such as pytest-django's `client` and `db` or pytest-mock's `mocker`, resolve, take the return types they declare and go to their definitions. one that declares none stays untyped. a plugin a `conftest.py` names in `pytest_plugins` counts too, and one disabled by `-p no:<name>` or `--disable-plugin-autoload` in the configuration's `addopts` doesn't
 - yield fixtures: `Iterator[T]` and `Generator[T, ...]` unwrap to `T`
 - async fixtures: `AsyncIterator[T]` unwraps to `T`
+- test classes: the test methods of a collected `Test*` class are typed and checked like test functions. their requests resolve through the class, its bases and the classes it's nested in before the module, and a class's `parametrize` mark supplies its names to every method. a class decorated with anything but a mark, or whose `pytestmark` or `pytest_generate_tests` may parametrize anything, leaves the names it may supply unreported
 - fixture shadowing: fixtures in the current module take precedence over conftest, and both over plugins. a name a module or conftest imports or assigns is not looked up in plugins
 - fixture name overrides: `@pytest.fixture(name="custom_name")`
 
@@ -131,6 +132,7 @@ basedpython recognizes the default pytest conventions:
 
 - test files: `test_*.py` or `*_test.py`
 - test functions: `test_*` at module scope
+- test classes: `Test*` classes without an `__init__` or `__new__` of their own, and their `test_*` methods
 
 custom collection configs in `pytest.ini` or `pyproject.toml` aren't read yet, so stick to the defaults for full checking.
 

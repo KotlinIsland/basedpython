@@ -19,11 +19,13 @@ use ty_module_resolver::file_to_module;
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
 
+use ty_python_core::{place_table, use_def_map};
+
 use super::parametrize_names;
 use crate::Db;
-use crate::place::definitions::definitions_for_module_global;
+use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
 use crate::types::infer::function_known_decorators;
-use crate::types::{ProgramEnvironment, Type, may_exist_at_runtime};
+use crate::types::{ClassBase, ClassLiteral, ProgramEnvironment, Type, may_exist_at_runtime};
 
 /// the name pytest and pluggy call the hook by
 const HOOK: &str = "pytest_generate_tests";
@@ -81,6 +83,57 @@ pub(super) fn module_generated_arguments<'db>(
         }
     }
     Some(GeneratedArguments::Names(names.into_boxed_slice()))
+}
+
+/// the arguments the `pytest_generate_tests` method of `class` may supply to the tests collected
+/// from it, or `None` when it has none
+///
+/// pytest calls it on an instance of the class, so it is the first one the class's hierarchy binds,
+/// and a base that is not statically known may bind it
+pub(super) fn class_generated_arguments<'db>(
+    db: &'db dyn Db,
+    class: ClassLiteral<'db>,
+) -> Option<GeneratedArguments> {
+    for base in class.iter_mro(db) {
+        let base = match base {
+            ClassBase::Class(base) if base.is_object(db) => continue,
+            ClassBase::Class(base) => base,
+            ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => continue,
+            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => {
+                return Some(GeneratedArguments::Any);
+            }
+        };
+        let Some((base, _)) = base.static_class_literal(db) else {
+            return Some(GeneratedArguments::Any);
+        };
+        let body = base.body_scope(db);
+        let table = place_table(db, body);
+        let Some(symbol) = table
+            .symbol_id(HOOK)
+            .filter(|symbol| table.symbol(*symbol).is_bound())
+        else {
+            continue;
+        };
+        let resolution = DefinitionResolution::from_bindings(
+            db,
+            use_def_map(db, body).end_of_scope_symbol_bindings(symbol),
+        );
+        let mut names: Vec<Name> = Vec::new();
+        for &definition in resolution.definitions() {
+            match hook_arguments(db, definition) {
+                GeneratedArguments::Names(supplied) => {
+                    for name in supplied {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                }
+                GeneratedArguments::Any => return Some(GeneratedArguments::Any),
+            }
+        }
+        return Some(GeneratedArguments::Names(names.into_boxed_slice()));
+    }
+    None
 }
 
 /// the arguments one binding of the hook may supply

@@ -23,15 +23,16 @@ use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{KnownModule, file_to_module};
-use ty_python_core::definition::Definition;
-use ty_python_core::scope::NodeWithScopeRef;
-use ty_python_core::{ProgramFile, semantic_index};
+use ty_python_core::definition::{Definition, DefinitionKind};
+use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
+use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index};
 
 use crate::Db;
 use crate::place::known_module_symbol;
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
+use crate::types::infer::original_class_type;
 use crate::types::{
-    FunctionType, KnownClass, KnownFunction, Type, definition_expression_type,
+    ClassBase, FunctionType, KnownClass, KnownFunction, Type, definition_expression_type,
     infer_definition_types,
 };
 use crate::types::{ProgramEnvironment, UnionType};
@@ -188,14 +189,33 @@ pub(in crate::types) enum FixtureResolution<'db> {
 }
 
 /// resolve the fixture named `name` that `function` requests, in pytest's shadowing order:
-/// the file's own fixtures, then the `conftest.py` chain (nearest first), then the plugins
-/// registered for the session (see `plugins`). the first hit wins
+/// the classes a method is defined in (innermost first, each through its hierarchy), the file's
+/// own fixtures, then the `conftest.py` chain (nearest first), then the plugins registered for the
+/// session (see `plugins`). the first hit wins
 pub(in crate::types) fn resolve_fixture<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     function: FunctionType<'db>,
     name: &str,
 ) -> FixtureResolution<'db> {
+    match fixtures::class_fixtures(db, function.definition(db), &Name::new(name)) {
+        fixtures::ClassFixtures::Found(definitions) => {
+            let provided: Option<Vec<_>> = definitions
+                .iter()
+                .map(|definition| {
+                    fixtures::fixture_function(db, *definition)
+                        .and_then(|fixture| fixture_provided_type(db, env, fixture))
+                })
+                .collect();
+            return FixtureResolution::Resolved(ResolvedFixture {
+                provided_type: provided.map(|provided| UnionType::from_elements(db, env, provided)),
+                definition: definitions.first().copied(),
+            });
+        }
+        fixtures::ClassFixtures::Undetermined => return FixtureResolution::Undetermined,
+        fixtures::ClassFixtures::Missing => {}
+    }
+
     let file = env.program_file_of(db, function.file(db));
     let modules: Vec<_> = std::iter::once(file)
         .chain(
@@ -239,6 +259,14 @@ pub(in crate::types) fn resolve_fixture<'db>(
                 .as_ref()
                 .is_some_and(|arguments| arguments.may_supply(name))
         })
+        || fixtures::enclosing_classes(db, function.definition(db))
+            .next()
+            .is_some_and(|class| {
+                original_class_type(db, class).is_none_or(|class| {
+                    generated::class_generated_arguments(db, class)
+                        .is_some_and(|arguments| arguments.may_supply(name))
+                })
+            })
         || arguments_may_be_supplied_otherwise(db, env, function)
         // which session a module of fixtures that is neither a test module nor a `conftest.py` is
         // part of depends on what names it as a plugin
@@ -298,7 +326,9 @@ fn plugin_fixture_type<'db>(
 }
 
 /// whether something other than a fixture may supply an argument of `function`: a `parametrize`
-/// mark whose names cannot be read
+/// mark whose names cannot be read, a `pytestmark` that may parametrize, or a class it is defined
+/// in decorated by something other than a mark, which may wrap its methods as a class-level
+/// `mock.patch` does
 fn arguments_may_be_supplied_otherwise<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -307,50 +337,120 @@ fn arguments_may_be_supplied_otherwise<'db>(
     let definition = function.definition(db);
     let module = parsed_module(db, function.python_file(db)).load(db);
     let node = function.node(db, function.file(db), &module);
-    let types = infer_definition_types(db, definition);
-
-    let is_unreadable_parametrize = |decorator: &ast::Decorator| {
-        let ast::Expr::Call(call) = &decorator.expression else {
-            return false;
-        };
-        let ast::Expr::Attribute(mark) = call.func.as_ref() else {
-            return false;
-        };
-        mark.attr.as_str() == "parametrize"
-            && is_mark_generator(db, env, types.expression_type(mark.value.as_ref()))
-            && parametrize_marker(db, env, function, decorator).is_none()
-    };
-    if node.decorator_list.iter().any(is_unreadable_parametrize) {
+    if node
+        .decorator_list
+        .iter()
+        .any(|decorator| is_unreadable_parametrize(db, env, definition, decorator))
+    {
         return true;
     }
 
-    let file = definition.program_file(db);
-    if !plugins::binds_symbol(db, file, "pytestmark") {
-        return false;
+    let Some(classes) = marking_classes(db, definition) else {
+        return true;
+    };
+    for class in classes {
+        let DefinitionKind::Class(class_ref) = class.kind(db) else {
+            return true;
+        };
+        let module = parsed_module(db, class.python_file(db)).load(db);
+        let class_node = class_ref.node(&module);
+        if class_node.decorator_list.iter().any(|decorator| {
+            !is_mark(db, env, class, decorator)
+                || is_unreadable_parametrize(db, env, class, decorator)
+        }) {
+            return true;
+        }
+        let body = semantic_index(db, class.program_file(db))
+            .node_scope(NodeWithScopeRef::Class(class_node))
+            .to_scope_id(db, class.program_file(db));
+        if may_mark_parametrize(db, env, body) {
+            return true;
+        }
     }
-    !fixtures::end_of_scope_definition(db, file, "pytestmark").is_some_and(|marks| {
-        let module = parsed_module(db, marks.python_file(db)).load(db);
-        let Some(value) = plugins::assigned_value(db, marks, &module) else {
-            return false;
+
+    may_mark_parametrize(db, env, global_scope(db, definition.program_file(db)))
+}
+
+/// whether `decorator` of the function or class `definition` defines is a pytest mark
+fn is_mark(
+    db: &dyn Db,
+    env: &ProgramEnvironment<'_>,
+    definition: Definition<'_>,
+    decorator: &ast::Decorator,
+) -> bool {
+    let callee = match &decorator.expression {
+        ast::Expr::Call(call) => call.func.as_ref(),
+        expression => expression,
+    };
+    callee.as_attribute_expr().is_some_and(|mark| {
+        is_mark_generator(
+            db,
+            env,
+            definition_expression_type(db, definition, mark.value.as_ref()),
+        )
+    })
+}
+
+/// whether `decorator` of the function or class `definition` defines is a `parametrize` mark whose
+/// names cannot be read
+fn is_unreadable_parametrize(
+    db: &dyn Db,
+    env: &ProgramEnvironment<'_>,
+    definition: Definition<'_>,
+    decorator: &ast::Decorator,
+) -> bool {
+    let ast::Expr::Call(call) = &decorator.expression else {
+        return false;
+    };
+    call.func
+        .as_attribute_expr()
+        .is_some_and(|mark| mark.attr.as_str() == "parametrize")
+        && is_mark(db, env, definition, decorator)
+        && parametrize_marker(db, env, definition, decorator).is_none()
+}
+
+/// whether the `pytestmark` a module or class body binds may hold a `parametrize` mark: one
+/// holding anything but other marks may
+fn may_mark_parametrize<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    scope: ScopeId<'db>,
+) -> bool {
+    let table = place_table(db, scope);
+    let Some(symbol) = table
+        .symbol_id("pytestmark")
+        .filter(|symbol| table.symbol(*symbol).is_bound())
+    else {
+        return false;
+    };
+    let resolution = DefinitionResolution::from_bindings(
+        db,
+        use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
+    );
+    let [marks] = resolution.definitions() else {
+        return true;
+    };
+    let module = parsed_module(db, marks.python_file(db)).load(db);
+    let Some(value) = plugins::assigned_value(db, *marks, &module) else {
+        return true;
+    };
+    let elements = match value {
+        ast::Expr::List(list) => list.elts.as_slice(),
+        ast::Expr::Tuple(tuple) => tuple.elts.as_slice(),
+        mark => std::slice::from_ref(mark),
+    };
+    !elements.iter().all(|mark| {
+        let mark = match mark {
+            ast::Expr::Call(call) => call.func.as_ref(),
+            mark => mark,
         };
-        let elements = match value {
-            ast::Expr::List(list) => list.elts.as_slice(),
-            ast::Expr::Tuple(tuple) => tuple.elts.as_slice(),
-            mark => std::slice::from_ref(mark),
-        };
-        elements.iter().all(|mark| {
-            let mark = match mark {
-                ast::Expr::Call(call) => call.func.as_ref(),
-                mark => mark,
-            };
-            mark.as_attribute_expr().is_some_and(|mark| {
-                mark.attr.as_str() != "parametrize"
-                    && is_mark_generator(
-                        db,
-                        env,
-                        definition_expression_type(db, marks, mark.value.as_ref()),
-                    )
-            })
+        mark.as_attribute_expr().is_some_and(|mark| {
+            mark.attr.as_str() != "parametrize"
+                && is_mark_generator(
+                    db,
+                    env,
+                    definition_expression_type(db, *marks, mark.value.as_ref()),
+                )
         })
     })
 }
@@ -433,13 +533,13 @@ pub(in crate::types) struct ParametrizeMarker<'ast> {
     pub(in crate::types) argvalues: Option<&'ast ast::Expr>,
 }
 
-/// the `@pytest.mark.parametrize` marker `decorator` applies to `function`.
-/// `None` when `decorator` is any other decorator, or when its argnames are
+/// the `@pytest.mark.parametrize` marker `decorator` applies to the function or class
+/// `definition` defines. `None` when `decorator` is any other decorator, or when its argnames are
 /// not static literals (dynamic → not checkable).
 pub(in crate::types) fn parametrize_marker<'ast>(
     db: &dyn Db,
     env: &ProgramEnvironment<'_>,
-    function: FunctionType<'_>,
+    definition: Definition<'_>,
     decorator: &'ast ast::Decorator,
 ) -> Option<ParametrizeMarker<'ast>> {
     let ast::Expr::Call(call) = &decorator.expression else {
@@ -451,8 +551,11 @@ pub(in crate::types) fn parametrize_marker<'ast>(
     if attribute.attr.as_str() != "parametrize" {
         return None;
     }
-    let types = infer_definition_types(db, function.definition(db));
-    if !is_mark_generator(db, env, types.expression_type(attribute.value.as_ref())) {
+    if !is_mark_generator(
+        db,
+        env,
+        definition_expression_type(db, definition, attribute.value.as_ref()),
+    ) {
         return None;
     }
     let argnames = call.arguments.find_argument_value("argnames", 0)?;
@@ -463,7 +566,8 @@ pub(in crate::types) fn parametrize_marker<'ast>(
     })
 }
 
-/// the parameter names `@pytest.mark.parametrize` supplies to `function`.
+/// the parameter names `@pytest.mark.parametrize` supplies to `function`, marking it or a class
+/// it is defined in.
 ///
 /// pytest passes these as ordinary arguments from the marker's value rows, so
 /// they are not fixture requests: they neither resolve against the registry
@@ -476,15 +580,50 @@ pub(in crate::types) fn parametrized_names(
     let env = &ProgramEnvironment::from_file(function.program_file(db));
     let file = function.file(db);
     let module = parsed_module(db, function.python_file(db)).load(db);
+    let definition = function.definition(db);
     let mut names: FxHashSet<Name> = function
         .node(db, file, &module)
         .decorator_list
         .iter()
-        .filter_map(|decorator| parametrize_marker(db, env, function, decorator))
+        .filter_map(|decorator| parametrize_marker(db, env, definition, decorator))
         .flat_map(|marker| marker.names)
         .collect();
+    for class in marking_classes(db, definition).into_iter().flatten() {
+        let DefinitionKind::Class(class_ref) = class.kind(db) else {
+            continue;
+        };
+        let module = parsed_module(db, class.python_file(db)).load(db);
+        names.extend(
+            class_ref
+                .node(&module)
+                .decorator_list
+                .iter()
+                .filter_map(|decorator| parametrize_marker(db, env, class, decorator))
+                .flat_map(|marker| marker.names),
+        );
+    }
     names.shrink_to_fit();
     names
+}
+
+/// the classes whose marks a test method collected from them carries: each class it is defined
+/// in, with that class's bases. `None` when a base is not statically known
+fn marking_classes<'db>(db: &'db dyn Db, method: Definition<'db>) -> Option<Vec<Definition<'db>>> {
+    let mut classes = Vec::new();
+    for class in fixtures::enclosing_classes(db, method) {
+        for base in original_class_type(db, class)?.iter_mro(db) {
+            match base {
+                ClassBase::Class(base) if base.is_object(db) => {}
+                ClassBase::Class(base) => {
+                    let (base, _) = base.static_class_literal(db)?;
+                    classes.push(base.definition(db));
+                }
+                ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => {}
+                ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => return None,
+            }
+        }
+    }
+    Some(classes)
 }
 
 /// the type an unannotated parameter named `name` of `function` receives.
@@ -576,25 +715,15 @@ fn is_test_file(db: &dyn Db, file: File) -> bool {
     stem == "conftest" || stem.starts_with("test_") || stem.ends_with("_test")
 }
 
-/// `true` if `function` is a pytest test: a module-level `test*`-named
-/// function in a collected test file. `conftest.py` holds fixtures, not
-/// tests, so its functions are never tests; and pytest only collects tests
-/// at module scope, so a nested helper or a method named `test_*` (class
-/// based tests are out of scope for v1) does not count.
+/// `true` if `function` is a test pytest collects and fills from the fixtures: a `test*`-named
+/// function at module level or in a collected test class of a collected test file, which is not a
+/// method of a `unittest.TestCase`
 pub(in crate::types) fn is_test_function<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
 ) -> bool {
-    let file = function.file(db);
-    if !is_test_file(db, file) {
-        return false;
-    }
-    let FilePath::System(path) = file.path(db) else {
-        return false;
-    };
-    path.file_name() != Some("conftest.py")
-        && function.name(db).starts_with("test")
-        && function.definition(db).file_scope(db).is_global()
+    collection::pytest_test_for_binding(db, function.definition(db))
+        .is_some_and(|test| test.kind() == collection::PytestTestKind::Pytest)
 }
 
 use ty_python_core::use_def_map;
