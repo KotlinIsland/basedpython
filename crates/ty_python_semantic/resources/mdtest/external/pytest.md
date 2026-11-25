@@ -407,6 +407,16 @@ def test_some(number, other) -> None:
     reveal_type(number)  # revealed: str
     reveal_type(other)  # revealed: other@test_some
 
+@pytest.fixture
+def n(request: pytest.FixtureRequest) -> bytes:
+    return b""
+
+# pytest iterates a string `indirect` by its characters
+@pytest.mark.parametrize("n, other", [(1, 2)], indirect="n")
+def test_string(n, other) -> None:
+    reveal_type(n)  # revealed: bytes
+    reveal_type(other)  # revealed: other@test_string
+
 @pytest.mark.parametrize("missing", [1], indirect=True)
 def test_missing(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
     ...

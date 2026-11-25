@@ -540,6 +540,14 @@ impl Indirect {
                     Self::All
                 } else if ty == Type::bool_literal(false) {
                     Self::None
+                } else if let Some(string) = ty.as_string_literal() {
+                    Self::Names(
+                        string
+                            .value(db)
+                            .chars()
+                            .map(|character| Name::new(character.encode_utf8(&mut [0; 4])))
+                            .collect(),
+                    )
                 } else {
                     Self::Unknown
                 };

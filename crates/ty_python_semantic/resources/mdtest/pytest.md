@@ -1963,8 +1963,9 @@ def test_mixed(other, value) -> None:
 
 A name `parametrize` passes indirectly goes to the fixture of that name as `request.param`, and the
 test receives what that fixture provides. `indirect=True` passes every name so, and a list or tuple
-passes the names it holds. A name passed indirectly needs a fixture, and one whose `indirect` is not
-known is left gradual.
+passes the names it holds. pytest iterates a string too, so a string passes each of its characters
+as a name. A name passed indirectly needs a fixture, and one whose `indirect` is not known is left
+gradual.
 
 ```toml
 [environment]
@@ -2033,6 +2034,10 @@ import pytest
 @pytest.fixture
 def number(request) -> str:
     return str(request.param)
+
+@pytest.fixture
+def n(request) -> bytes:
+    return b""
 ```
 
 `test_indirect.py`:
@@ -2051,6 +2056,11 @@ def test_all(number) -> None:
 def test_some(number, other) -> None:
     reveal_type(number)  # revealed: str
     reveal_type(other)  # revealed: other@test_some
+
+@pytest.mark.parametrize("n, number", [(1, 2)], indirect="n")  # error: [dynamic-function-decorator-return]
+def test_string(n, number) -> None:
+    reveal_type(n)  # revealed: bytes
+    reveal_type(number)  # revealed: number@test_string
 
 @pytest.mark.parametrize("number", [1], indirect=False)  # error: [dynamic-function-decorator-return]
 def test_none(number) -> None:
