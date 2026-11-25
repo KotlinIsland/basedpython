@@ -16,16 +16,24 @@
 //! fixture table (`_fixtureinfo.name2fixturedefs`) and the configuration can register a plugin
 //! (`pluginmanager.register`). but every other hook that receives an item or the configuration has
 //! the same powers, and the model reads none of them as supplying fixtures
+//!
+//! `metafunc.fixturenames` is the list of names pytest checks a `parametrize` mark against, and a
+//! hook runs before pytest applies the marks, so a name a hook adds to it may be parametrized. a hook
+//! adds what it passes to the list's `append`, `insert` or `extend`. a name it spells, or the
+//! `__name__` of a function its module declares, is read; anything else, and any other way the list
+//! is reached than testing a name's membership or iterating it, may add any name
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
-use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::visitor::{Visitor, walk_comprehension, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast};
 use ty_module_resolver::file_to_module;
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
 
-use ty_python_core::{place_table, use_def_map};
+use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
+use ty_python_core::symbol::Symbol;
+use ty_python_core::{place_table, semantic_index, use_def_map};
 
 use super::parametrize_names;
 use crate::Db;
@@ -42,6 +50,68 @@ const METAFUNC: &str = "metafunc";
 /// the attributes of `metafunc` a hook may read, and pass on, without supplying a name (see the
 /// module docs)
 const SUPPLYING_NOTHING: [&str; 3] = ["fixturenames", "definition", "config"];
+
+/// the names a `pytest_generate_tests` hook may add to `metafunc.fixturenames`
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) enum AddedFixtureNames {
+    /// only these
+    Names(Box<[Name]>),
+    /// any name
+    Any,
+}
+
+/// what the bindings of one `pytest_generate_tests` hook may do
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct HookEffects {
+    /// the names they may supply arguments for
+    pub(super) arguments: GeneratedArguments,
+    /// the names they may add to `metafunc.fixturenames`
+    pub(super) added: AddedFixtureNames,
+}
+
+impl HookEffects {
+    fn none() -> Self {
+        Self {
+            arguments: GeneratedArguments::Names(Box::default()),
+            added: AddedFixtureNames::Names(Box::default()),
+        }
+    }
+
+    fn any() -> Self {
+        Self {
+            arguments: GeneratedArguments::Any,
+            added: AddedFixtureNames::Any,
+        }
+    }
+
+    /// what either these or `other` may do
+    fn union(self, other: Self) -> Self {
+        Self {
+            arguments: match (self.arguments, other.arguments) {
+                (GeneratedArguments::Names(first), GeneratedArguments::Names(second)) => {
+                    GeneratedArguments::Names(merge(first, second))
+                }
+                _ => GeneratedArguments::Any,
+            },
+            added: match (self.added, other.added) {
+                (AddedFixtureNames::Names(first), AddedFixtureNames::Names(second)) => {
+                    AddedFixtureNames::Names(merge(first, second))
+                }
+                _ => AddedFixtureNames::Any,
+            },
+        }
+    }
+}
+
+fn merge(first: Box<[Name]>, second: Box<[Name]>) -> Box<[Name]> {
+    let mut names = first.into_vec();
+    for name in second {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.into_boxed_slice()
+}
 
 /// the names a `pytest_generate_tests` hook may give a test an argument for without a fixture
 #[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
@@ -70,51 +140,63 @@ pub(super) fn module_generated_arguments<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Option<GeneratedArguments> {
+    module_hook_effects(db, file)
+        .as_ref()
+        .map(|effects| effects.arguments.clone())
+}
+
+/// what the `pytest_generate_tests` hook `file` binds at module level may do, or `None` when it
+/// binds none
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+pub(super) fn module_hook_effects<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Option<HookEffects> {
     if !super::plugins::binds_symbol(db, file, HOOK) {
         return None;
     }
     let Some(resolution) = definitions_for_module_global(db, file, HOOK) else {
-        return Some(GeneratedArguments::Any);
+        return Some(HookEffects::any());
     };
-    let mut names: Vec<Name> = Vec::new();
+    let mut effects = HookEffects::none();
     for &definition in resolution.definitions() {
         if !may_exist_at_runtime(db, definition) {
             continue;
         }
-        match hook_arguments(db, definition) {
-            GeneratedArguments::Names(supplied) => {
-                for name in supplied {
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
-            }
-            GeneratedArguments::Any => return Some(GeneratedArguments::Any),
-        }
+        effects = effects.union(hook_effects(db, definition));
     }
-    Some(GeneratedArguments::Names(names.into_boxed_slice()))
+    Some(effects)
 }
 
 /// the arguments the `pytest_generate_tests` method of `class` may supply to the tests collected
 /// from it, or `None` when it has none
-///
-/// pytest calls it on an instance of the class, so it is the first one the class's hierarchy binds,
-/// and a base that is not statically known may bind it
 pub(super) fn class_generated_arguments<'db>(
     db: &'db dyn Db,
     class: ClassLiteral<'db>,
 ) -> Option<GeneratedArguments> {
+    class_hook_effects(db, class).map(|effects| effects.arguments)
+}
+
+/// what the `pytest_generate_tests` method of `class` may do to the tests collected from it, or
+/// `None` when it has none
+///
+/// pytest calls it on an instance of the class, so it is the first one the class's hierarchy binds,
+/// and a base that is not statically known may bind it
+pub(super) fn class_hook_effects<'db>(
+    db: &'db dyn Db,
+    class: ClassLiteral<'db>,
+) -> Option<HookEffects> {
     for base in class.iter_mro(db) {
         let base = match base {
             ClassBase::Class(base) if base.is_object(db) => continue,
             ClassBase::Class(base) => base,
             ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => continue,
             ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => {
-                return Some(GeneratedArguments::Any);
+                return Some(HookEffects::any());
             }
         };
         let Some((base, _)) = base.static_class_literal(db) else {
-            return Some(GeneratedArguments::Any);
+            return Some(HookEffects::any());
         };
         let body = base.body_scope(db);
         let table = place_table(db, body);
@@ -128,28 +210,19 @@ pub(super) fn class_generated_arguments<'db>(
             db,
             use_def_map(db, body).end_of_scope_symbol_bindings(symbol),
         );
-        let mut names: Vec<Name> = Vec::new();
+        let mut effects = HookEffects::none();
         for &definition in resolution.definitions() {
-            match hook_arguments(db, definition) {
-                GeneratedArguments::Names(supplied) => {
-                    for name in supplied {
-                        if !names.contains(&name) {
-                            names.push(name);
-                        }
-                    }
-                }
-                GeneratedArguments::Any => return Some(GeneratedArguments::Any),
-            }
+            effects = effects.union(hook_effects(db, definition));
         }
-        return Some(GeneratedArguments::Names(names.into_boxed_slice()));
+        return Some(effects);
     }
     None
 }
 
-/// the arguments one binding of the hook may supply
-fn hook_arguments<'db>(db: &'db dyn Db, definition: Definition<'db>) -> GeneratedArguments {
+/// what one binding of the hook may do
+fn hook_effects<'db>(db: &'db dyn Db, definition: Definition<'db>) -> HookEffects {
     let DefinitionKind::Function(function) = definition.kind(db) else {
-        return GeneratedArguments::Any;
+        return HookEffects::any();
     };
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let function = function.node(&module);
@@ -184,41 +257,174 @@ fn hook_arguments<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Generate
                 .is_some_and(|module| module.name(db).first_component() == "pluggy")
     };
     if !function.decorator_list.iter().all(marks_hook) {
-        return GeneratedArguments::Any;
+        return HookEffects::any();
     }
 
     // pluggy passes `metafunc` to the parameter of that name; a variadic one may take it too
     let parameters = &function.parameters;
     if parameters.vararg.is_some() || parameters.kwarg.is_some() {
-        return GeneratedArguments::Any;
+        return HookEffects::any();
     }
     let Some(metafunc) = parameters
         .iter_non_variadic_params()
         .find(|parameter| parameter.parameter.name.as_str() == METAFUNC)
     else {
-        return GeneratedArguments::Names(Box::default());
+        return HookEffects::none();
     };
     // a `context` parameter is passed to the calls that ask for one without being named, and a
     // destructuring one reads attributes of what it receives
     if metafunc.parameter.is_context || metafunc.parameter.pattern.is_some() {
-        return GeneratedArguments::Any;
+        return HookEffects::any();
     }
 
     let mut visitor = HookBody::default();
     visitor.visit_body(&function.body);
-    if visitor.any {
+    let arguments = if visitor.any {
         GeneratedArguments::Any
     } else {
         GeneratedArguments::Names(visitor.names.into_boxed_slice())
+    };
+    let added = if visitor.adds_any {
+        AddedFixtureNames::Any
+    } else {
+        let mut names = visitor.added;
+        for function_name in &visitor.added_function_names {
+            // a name the hook binds itself reaches something else than the module's function
+            let hook_binds_it = place_table(db, definition_body_scope(db, definition))
+                .symbol_by_name(function_name)
+                .is_some_and(Symbol::is_bound);
+            let Some(name) = (!hook_binds_it)
+                .then(|| function_name_attribute(db, definition.program_file(db), function_name))
+                .flatten()
+            else {
+                return HookEffects {
+                    arguments,
+                    added: AddedFixtureNames::Any,
+                };
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        AddedFixtureNames::Names(names.into_boxed_slice())
+    };
+    HookEffects { arguments, added }
+}
+
+/// the body scope of the function `definition` defines
+fn definition_body_scope<'db>(db: &'db dyn Db, definition: Definition<'db>) -> ScopeId<'db> {
+    let file = definition.program_file(db);
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let DefinitionKind::Function(function) = definition.kind(db) else {
+        return definition.scope(db);
+    };
+    semantic_index(db, file)
+        .node_scope(NodeWithScopeRef::Function(function.node(&module)))
+        .to_scope_id(db, file)
+}
+
+/// the `__name__` of the function the module `file` binds to `name`, as pytest's fixture decorator
+/// leaves it: the name of the `def`, when `name` is bound once, to a function decorated by nothing
+/// or by the fixture decorator alone, and nothing in the module may change its `__name__`
+///
+/// pytest's fixture decorator gives back the function itself before pytest 8.4, and since then an
+/// object `functools.update_wrapper` gives the function's `__name__`
+fn function_name_attribute<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    name: &Name,
+) -> Option<Name> {
+    let resolution = definitions_for_module_global(db, file, name)?;
+    let [definition] = resolution.definitions() else {
+        return None;
+    };
+    let DefinitionKind::Function(function) = definition.kind(db) else {
+        return None;
+    };
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let node = function.node(&module);
+    match node.decorator_list.as_slice() {
+        [] => {}
+        [_] if super::fixtures::fixture_declaration(db, *definition).is_some() => {}
+        _ => return None,
+    }
+    let mut uses = FunctionUses {
+        db,
+        file,
+        name,
+        changes_name: false,
+    };
+    uses.visit_body(module.suite());
+    (!uses.changes_name).then(|| node.name.id.clone())
+}
+
+/// whether code may change the `__name__` of the function a module binds to `name`: anything but
+/// reading that attribute or calling the function, where `name` is not bound to something else
+struct FunctionUses<'db, 'a> {
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    name: &'a Name,
+    changes_name: bool,
+}
+
+impl<'ast> Visitor<'ast> for FunctionUses<'_, '_> {
+    fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+        if let ast::Stmt::FunctionDef(function) = statement {
+            for decorator in &function.decorator_list {
+                self.visit_decorator(decorator);
+            }
+            self.visit_parameters(&function.parameters);
+            // a function that binds the name itself reaches something else by it
+            let body = semantic_index(self.db, self.file)
+                .node_scope(NodeWithScopeRef::Function(function))
+                .to_scope_id(self.db, self.file);
+            let table = place_table(self.db, body);
+            let binds_it = table
+                .symbol_by_name(self.name)
+                .is_some_and(|symbol| symbol.is_bound() && !symbol.is_global());
+            if !binds_it {
+                self.visit_body(&function.body);
+            }
+            return;
+        }
+        walk_stmt(self, statement);
+    }
+
+    fn visit_expr(&mut self, expression: &'ast ast::Expr) {
+        match expression {
+            ast::Expr::Attribute(attribute)
+                if attribute.attr.as_str() == "__name__"
+                    && attribute.ctx.is_load()
+                    && attribute
+                        .value
+                        .as_name_expr()
+                        .is_some_and(|value| value.id == *self.name) => {}
+            ast::Expr::Call(call)
+                if call
+                    .func
+                    .as_name_expr()
+                    .is_some_and(|callee| callee.id == *self.name) =>
+            {
+                self.visit_arguments(&call.arguments);
+            }
+            ast::Expr::Name(name) if name.id == *self.name => self.changes_name = true,
+            expression => walk_expr(self, expression),
+        }
     }
 }
 
-/// collects the names a hook's body parametrizes directly, and whether `metafunc` may reach
-/// anything else
+/// collects the names a hook's body parametrizes directly and the names it adds to
+/// `metafunc.fixturenames`, and whether `metafunc` may reach anything else
 #[derive(Default)]
 struct HookBody {
     names: Vec<Name>,
     any: bool,
+    /// the names spelled in what it adds to `metafunc.fixturenames`
+    added: Vec<Name>,
+    /// the functions whose `__name__` it adds to `metafunc.fixturenames`
+    added_function_names: Vec<Name>,
+    /// whether it may add any name to `metafunc.fixturenames`
+    adds_any: bool,
 }
 
 impl HookBody {
@@ -267,9 +473,112 @@ fn is_metafunc(expression: &ast::Expr) -> bool {
         .is_some_and(|name| name.id == METAFUNC)
 }
 
+/// whether `expression` is `metafunc.fixturenames`
+fn is_fixturenames(expression: &ast::Expr) -> bool {
+    expression.as_attribute_expr().is_some_and(|attribute| {
+        attribute.attr.as_str() == "fixturenames" && is_metafunc(&attribute.value)
+    })
+}
+
+impl HookBody {
+    /// a call of a method of `metafunc.fixturenames`
+    fn fixturenames_method(&mut self, method: &str, arguments: &ast::Arguments) {
+        if arguments.args.iter().any(ast::Expr::is_starred_expr) || !arguments.keywords.is_empty() {
+            self.adds_any = true;
+            return;
+        }
+        match (method, &*arguments.args) {
+            ("append", [added]) | ("insert", [_, added]) => self.add(added),
+            (
+                "extend",
+                [
+                    ast::Expr::List(ast::ExprList { elts, .. })
+                    | ast::Expr::Tuple(ast::ExprTuple { elts, .. }),
+                ],
+            ) => {
+                for added in elts {
+                    self.add(added);
+                }
+            }
+            // these read the list or take names out of it
+            ("index" | "count" | "remove" | "pop" | "clear" | "sort" | "reverse" | "copy", _) => {}
+            _ => self.adds_any = true,
+        }
+    }
+
+    /// one name added to `metafunc.fixturenames`
+    fn add(&mut self, added: &ast::Expr) {
+        match added {
+            ast::Expr::StringLiteral(literal) => {
+                let name = Name::new(literal.value.to_str());
+                if !self.added.contains(&name) {
+                    self.added.push(name);
+                }
+            }
+            ast::Expr::Attribute(attribute)
+                if attribute.attr.as_str() == "__name__"
+                    && let ast::Expr::Name(function) = attribute.value.as_ref() =>
+            {
+                if !self.added_function_names.contains(&function.id) {
+                    self.added_function_names.push(function.id.clone());
+                }
+            }
+            _ => self.adds_any = true,
+        }
+    }
+}
+
 impl<'ast> Visitor<'ast> for HookBody {
+    fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+        match statement {
+            // iterating the list reads its names
+            ast::Stmt::For(for_statement) if is_fixturenames(&for_statement.iter) => {
+                self.visit_expr(&for_statement.target);
+                self.visit_body(&for_statement.body);
+                self.visit_body(&for_statement.orelse);
+            }
+            statement => walk_stmt(self, statement),
+        }
+    }
+
+    fn visit_comprehension(&mut self, comprehension: &'ast ast::Comprehension) {
+        if is_fixturenames(&comprehension.iter) {
+            self.visit_expr(&comprehension.target);
+            for condition in &comprehension.ifs {
+                self.visit_expr(condition);
+            }
+        } else {
+            walk_comprehension(self, comprehension);
+        }
+    }
+
     fn visit_expr(&mut self, expression: &'ast ast::Expr) {
         match expression {
+            ast::Expr::Call(call)
+                if let ast::Expr::Attribute(method) = call.func.as_ref()
+                    && is_fixturenames(&method.value) =>
+            {
+                self.fixturenames_method(method.attr.as_str(), &call.arguments);
+                self.visit_arguments(&call.arguments);
+            }
+            // testing whether a name is in the list reads it
+            ast::Expr::Compare(compare)
+                if compare
+                    .ops
+                    .iter()
+                    .all(|op| matches!(op, ast::CmpOp::In | ast::CmpOp::NotIn)) =>
+            {
+                for (index, operand) in compare.operands.iter().enumerate() {
+                    if index == 0 || !is_fixturenames(operand) {
+                        self.visit_expr(operand);
+                    }
+                }
+            }
+            ast::Expr::Attribute(attribute)
+                if attribute.attr.as_str() == "fixturenames" && is_metafunc(&attribute.value) =>
+            {
+                self.adds_any = true;
+            }
             ast::Expr::Call(call)
                 if let ast::Expr::Attribute(method) = call.func.as_ref()
                     && method.attr.as_str() == "parametrize"

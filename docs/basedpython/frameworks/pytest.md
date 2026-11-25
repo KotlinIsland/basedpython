@@ -27,6 +27,7 @@ basedpython understands pytest's fixture system. fixture parameters are typed fr
 ### test parametrization
 
 - `@pytest.mark.parametrize` checks arity and can validate literal parameter values
+- a name a `parametrize` mark passes must be one the test uses, as pytest checks it: one it asks the fixtures for, one its `usefixtures` marks or an autouse fixture serving it gives, one a `pytest_generate_tests` hook adds to `metafunc.fixturenames`, or one that the fixtures of any of these ask for in turn. a name it doesn't use is reported only when every name it may use is read. a binding that may hold an autouse fixture the checker doesn't read, a `pytest_pycollect_makeitem` hook of a plugin or `conftest.py` other than pytest's and anyio's, a hook that adds a name it doesn't spell, or a decorator other than a mark, `staticmethod`, `classmethod` or `mock.patch` leaves it unreported. pytest's own plugin modules hold bindings of the first kind, such as type aliases, so with pytest installed this check doesn't report a name
 - a name parametrized with `indirect=True`, or listed in `indirect=[...]`, goes to the fixture of that name as `request.param`, so the test receives that fixture's value and the parameter takes its type. pytest iterates a string `indirect` too, so `indirect="ab"` passes `a` and `b`. a name with no such fixture is reported. an `indirect` that isn't a literal `bool`, string, or list or tuple of names leaves the parameter untyped
 - basedpython enum variants work as parametrize values
 

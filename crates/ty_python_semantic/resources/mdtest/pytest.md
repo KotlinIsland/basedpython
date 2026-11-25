@@ -2637,6 +2637,677 @@ def test_missing(missing) -> None:  # error: [unknown-fixture] "No fixture named
     ...
 ```
 
+## A parametrized name is one the test uses
+
+pytest checks each name a `parametrize` mark passes against the names the test uses: those it asks
+the fixtures for, those its `usefixtures` marks and the autouse fixtures that serve it give, and
+those each of their fixtures asks for in turn. A name none of them uses fails the test's collection.
+
+### Names the test asks for
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`test_own.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("a", [1])
+def test_asks(a) -> None: ...
+@pytest.mark.parametrize("nowhere", [1])  # error: [invalid-parametrize] "`test_unused` uses no argument `nowhere` to parametrize"
+def test_unused() -> None: ...
+@pytest.mark.parametrize("missing", [1], indirect=True)  # error: [invalid-parametrize] "uses no fixture `missing`"
+def test_indirect() -> None: ...
+
+# error: [invalid-parametrize] "`test_default` already takes an argument `default` with a default value"
+@pytest.mark.parametrize("default", [1])
+def test_default(default=0) -> None: ...
+```
+
+pytest asks the fixtures for no positional-only parameter, and for no receiver:
+
+`test_receivers.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("only", [1])  # error: [invalid-parametrize] "uses no argument `only`"
+def test_positional_only(only, /) -> None: ...
+
+class TestMethod:
+    @pytest.mark.parametrize("self", [1])  # error: [invalid-parametrize] "`test_receiver` uses no argument `self` to parametrize"
+    def test_receiver(self) -> None: ...
+```
+
+### Names the fixtures the test uses ask for
+
+pytest looks each name up from the test, and a fixture that asks for its own name asks for the
+fixture it overrides. It does not look up a name a `parametrize` mark passes directly, so what a
+fixture of that name asks for is not used.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def uses_dependency(dependency) -> None: ...
+@pytest.fixture
+def overridden(base_dependency) -> None: ...
+```
+
+`test_closure.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("dependency", [1])
+def test_dependency(uses_dependency) -> None: ...
+@pytest.fixture
+def overridden(overridden) -> None: ...
+@pytest.mark.parametrize("base_dependency", [1])
+def test_override(overridden) -> None: ...
+@pytest.fixture
+def shadowed(shadowed_dependency) -> None: ...
+@pytest.mark.parametrize("shadowed", [1])
+@pytest.mark.parametrize("shadowed_dependency", [2])  # error: [invalid-parametrize] "uses no argument `shadowed_dependency`"
+def test_shadowed(shadowed) -> None: ...
+```
+
+### Names autouse fixtures and `usefixtures` marks give
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture(autouse=True)
+def automatic(automatic_dependency) -> None: ...
+@pytest.fixture
+def used(used_dependency) -> None: ...
+```
+
+`test_autouse.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("automatic_dependency", [1])
+def test_autouse() -> None: ...
+
+class TestClass:
+    @pytest.fixture(autouse=True)
+    def per_class(self, class_dependency) -> None: ...
+    @pytest.mark.parametrize("class_dependency", [1])
+    def test_autouse_method(self) -> None: ...
+
+@pytest.mark.parametrize("class_dependency", [1])  # error: [invalid-parametrize] "uses no argument `class_dependency`"
+def test_outside_the_class() -> None: ...
+@pytest.mark.usefixtures("used")
+@pytest.mark.parametrize("used_dependency", [1])
+def test_used() -> None: ...
+```
+
+`test_pytestmark.py`:
+
+```py
+import pytest
+
+pytestmark = pytest.mark.usefixtures("used")
+
+@pytest.mark.parametrize("used_dependency", [1])
+def test_used_by_the_module() -> None: ...
+```
+
+### Names a `pytest_generate_tests` hook adds
+
+A hook runs before pytest applies the marks, so a name it adds to `metafunc.fixturenames` may be
+parametrized, while what its fixture asks for is not added.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def _factory(factory_dependency) -> None: ...
+def pytest_generate_tests(metafunc):
+    if "listed" not in metafunc.fixturenames:
+        metafunc.fixturenames.append("appended")
+    metafunc.fixturenames.append(_factory.__name__)
+```
+
+`test_hook.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("appended", [1])
+def test_appended() -> None: ...
+@pytest.mark.parametrize("_factory", [1])
+def test_appended_by_name() -> None: ...
+@pytest.mark.parametrize("factory_dependency", [1])  # error: [invalid-parametrize] "uses no argument `factory_dependency`"
+def test_not_appended() -> None: ...
+```
+
+### Names that cannot be bounded are not reported
+
+A name stays unreported when the test may use names the checker does not read: through a binding
+that may hold an autouse fixture, a hook that adds a name it does not spell, a
+`pytest_pycollect_makeitem` hook, or a decorator that may give the test marks.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`unread/conftest.py`:
+
+```py
+from helpers import make_fixture  # error: [import-not-found]
+
+automatic = make_fixture()
+```
+
+`unread/test_unread.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("anything", [1])
+def test_unread() -> None: ...
+```
+
+`hooked/conftest.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    metafunc.fixturenames.append(compute())
+
+def compute() -> str:
+    return "computed"
+```
+
+`hooked/test_hooked.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("computed", [1])
+def test_hooked() -> None: ...
+```
+
+`collecting/conftest.py`:
+
+```py
+def pytest_pycollect_makeitem(collector, name, obj):
+    return None
+```
+
+`collecting/test_collecting.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("given", [1])
+def test_collecting() -> None: ...
+```
+
+`test_decorated.py`:
+
+```py
+import pytest
+from typing import Callable, TypeVar
+
+F = TypeVar("F", bound=Callable[..., object])
+
+def marking(function: F) -> F:
+    return pytest.mark.usefixtures("marked")(function)
+
+@pytest.mark.parametrize("marked", [1])
+@marking
+def test_decorated() -> None: ...
+```
+
+### Names a plugin's `pytest_pycollect_makeitem` hook gives
+
+A plugin's `pytest_pycollect_makeitem` hook runs before pytest makes the test's item, and may give
+the test marks. anyio's gives a coroutine test a `usefixtures("anyio_backend")` mark, in its auto
+mode or when the test has an `anyio` mark, while any other plugin's hook may give a test any name.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/anyio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
+
+```py
+def pytest_pycollect_makeitem(collector, name, obj):
+    return None
+```
+
+`/.venv/<path-to-site-packages>/anyio-4.16.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+anyio = anyio.pytest_plugin
+```
+
+`test_anyio.py`:
+
+```py
+import pytest
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_coroutine() -> None: ...
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])  # error: [invalid-parametrize] "uses no argument `anyio_backend`"
+def test_function() -> None: ...
+```
+
 ## Fixtures from installed plugins
 
 A distribution provides a pytest plugin through an entry point in the `pytest11` group of its

@@ -658,6 +658,15 @@ impl Indirect {
             Self::Names(names) => !names.contains(name),
         }
     }
+
+    /// whether the mark certainly passes `name` to the test itself
+    fn passes_directly(&self, name: &Name) -> bool {
+        match self {
+            Self::None => true,
+            Self::All | Self::Unknown => false,
+            Self::Names(names) => !names.contains(name),
+        }
+    }
 }
 
 impl ParametrizeMarker<'_> {
@@ -668,6 +677,36 @@ impl ParametrizeMarker<'_> {
             .into_iter()
             .filter(move |name| indirect.may_pass_directly(name))
     }
+
+    /// the names the marker certainly passes to the test itself
+    fn certainly_direct_names(self) -> impl Iterator<Item = Name> {
+        let indirect = self.indirect;
+        self.names
+            .into_iter()
+            .filter(move |name| indirect.passes_directly(name))
+    }
+
+    /// whether the marker passes `name` to the fixture of that name: `None` when that is not known
+    pub(in crate::types) fn passes_indirectly(&self, name: &Name) -> Option<bool> {
+        match &self.indirect {
+            Indirect::None => Some(false),
+            Indirect::All => Some(true),
+            Indirect::Names(names) => Some(names.contains(name)),
+            Indirect::Unknown => None,
+        }
+    }
+}
+
+/// whether pytest may check a `parametrize` mark of `function`, a test, that names `name` against a
+/// fixture closure holding `name`: the names it asks the fixtures for, and those the fixtures it uses
+/// ask for in turn (see [`closure`])
+pub(in crate::types) fn may_use_fixture_name<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: &Name,
+) -> bool {
+    arguments::fixture_argument_names(db, function).is_none_or(|names| names.contains(name))
+        || closure::fixture_closure(db, function).is_none_or(|closure| closure.contains(name))
 }
 
 /// the `@pytest.mark.parametrize` marker `decorator` applies to the function or class
@@ -879,6 +918,7 @@ use crate::place::definitions::DefinitionResolution;
 use crate::types::may_exist_at_runtime;
 
 mod arguments;
+mod closure;
 mod collection;
 mod config;
 mod fixtures;

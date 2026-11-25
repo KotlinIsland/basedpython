@@ -1785,7 +1785,7 @@
         },
         "invalid-parametrize": {
           "title": "detects a pytest parametrize name or arity mismatch",
-          "description": "## What it does\nChecks `@pytest.mark.parametrize` argument names against the decorated\nfunction's parameters, and each parameter set's arity against the\nnumber of names.\n\n## Why is this bad?\npytest raises a collection error when a parametrized name is not a\nfunction parameter, or when a value row's length does not match the\nnumber of names. These fail only when the test is collected.\n\n## Example\n\n```py\nimport pytest\n\n@pytest.mark.parametrize(\"a, b\", [(1, 2), (3,)])  # error: row has 1 value, expected 2\ndef test_add(a: int, b: int) -> None:\n    ...\n```",
+          "description": "## What it does\nChecks `@pytest.mark.parametrize` argument names against the names the\ndecorated test uses, and each parameter set's arity against the number\nof names.\n\nA test uses the names it asks the fixtures for, those its `usefixtures`\nmarks and the autouse fixtures that serve it give, those a\n`pytest_generate_tests` hook adds to `metafunc.fixturenames`, and those\nthe fixtures of any of these ask for in turn. A name is reported only\nwhen every name the test may use can be read.\n\n## Why is this bad?\npytest raises a collection error when a parametrized name is not one\nthe test uses, or when a value row's length does not match the number\nof names. These fail only when the test is collected.\n\n## Example\n\n```py\nimport pytest\n\n@pytest.mark.parametrize(\"a, b\", [(1, 2), (3,)])  # error: row has 1 value, expected 2\ndef test_add(a: int, b: int) -> None:\n    ...\n```",
           "default": "error",
           "oneOf": [
             {

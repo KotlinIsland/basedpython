@@ -70,8 +70,12 @@ def test_bad(db: int) -> None:  # error: [invalid-fixture-type]
 
 ## parametrize names and arity
 
-`@pytest.mark.parametrize` names are checked against the function's parameters, and each value row's
-length against the number of names.
+Each value row's length is checked against the number of names.
+
+A name is checked against the names the test uses, which take in those of every autouse fixture that
+serves it. pytest's own plugin modules hold bindings the checker does not read, such as type
+aliases, any of which could be an autouse fixture, so with pytest installed a name the test does not
+use stays unreported.
 
 `test_param.py`:
 
@@ -80,7 +84,7 @@ import pytest
 
 @pytest.mark.parametrize("a, b", [(1, 2), (3,)])  # error: [invalid-parametrize]
 def test_add(a: int, b: int) -> None: ...
-@pytest.mark.parametrize("a, missing", [(1, 2)])  # error: [invalid-parametrize]
+@pytest.mark.parametrize("a, missing", [(1, 2)])
 def test_missing(a: int) -> None: ...
 ```
 

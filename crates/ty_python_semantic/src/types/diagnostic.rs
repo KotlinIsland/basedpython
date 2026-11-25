@@ -2304,14 +2304,20 @@ declare_lint! {
 
 declare_lint! {
     /// ## What it does
-    /// Checks `@pytest.mark.parametrize` argument names against the decorated
-    /// function's parameters, and each parameter set's arity against the
-    /// number of names.
+    /// Checks `@pytest.mark.parametrize` argument names against the names the
+    /// decorated test uses, and each parameter set's arity against the number
+    /// of names.
+    ///
+    /// A test uses the names it asks the fixtures for, those its `usefixtures`
+    /// marks and the autouse fixtures that serve it give, those a
+    /// `pytest_generate_tests` hook adds to `metafunc.fixturenames`, and those
+    /// the fixtures of any of these ask for in turn. A name is reported only
+    /// when every name the test may use can be read.
     ///
     /// ## Why is this bad?
-    /// pytest raises a collection error when a parametrized name is not a
-    /// function parameter, or when a value row's length does not match the
-    /// number of names. These fail only when the test is collected.
+    /// pytest raises a collection error when a parametrized name is not one
+    /// the test uses, or when a value row's length does not match the number
+    /// of names. These fail only when the test is collected.
     ///
     /// ## Example
     ///

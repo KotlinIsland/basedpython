@@ -350,6 +350,54 @@ pub(super) fn may_provide_any_fixture<'db>(
         .any(|scope| unread_fixtures(db, scope).any_name)
 }
 
+/// The names of the autouse fixtures `search_scope` holds, or `None` when it may hold one the model
+/// does not read: a binding that may hold a fixture it does not recognise, a fixture whose
+/// `autouse` is not a literal `bool`, or, for a class, a base that is not statically known.
+///
+/// A name a scope later in the search shadows is still taken, so these are the names pytest may
+/// find autouse fixtures by.
+pub(super) fn autouse_fixtures<'db>(
+    db: &'db dyn Db,
+    search_scope: FixtureSearchScope<'db>,
+) -> Option<Vec<Name>> {
+    if let FixtureSearchScope::Class(class) = search_scope
+        && class.iter_mro(db).any(|base| {
+            matches!(base, ClassBase::Dynamic(_))
+                || base
+                    .into_class()
+                    .is_some_and(|base| base.static_class_literal(db).is_none())
+        })
+    {
+        return None;
+    }
+    let mut names = Vec::new();
+    for scope in search_scope.scopes(db) {
+        if unread_fixtures(db, scope).may_be_autouse {
+            return None;
+        }
+        for candidate in fixture_name_candidates(db, scope) {
+            for exposure in &candidate.exposures {
+                if !exposure_may_exist_at_runtime(db, exposure) {
+                    continue;
+                }
+                match fixture_declaration(db, exposure.fixture)
+                    .as_ref()
+                    .map(FixtureDeclaration::autouse)
+                {
+                    Some(Autouse::No) => {}
+                    Some(Autouse::Yes) => {
+                        if !names.contains(&exposure.name) {
+                            names.push(exposure.name.clone());
+                        }
+                    }
+                    Some(Autouse::Unknown) | None => return None,
+                }
+            }
+        }
+    }
+    Some(names)
+}
+
 /// The fixtures a scope may expose through bindings that are not recognized as declarations.
 #[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct UnreadFixtures {
@@ -359,6 +407,9 @@ pub(super) struct UnreadFixtures {
     pub(super) names: Box<[Name]>,
     /// The patterns of the fixtures whose names are only known to match one.
     pub(super) patterns: Box<[NamePattern]>,
+    /// Whether one of the fixtures may be autouse: one the model does not read, or one declared
+    /// with an `autouse` other than a literal `False`.
+    pub(super) may_be_autouse: bool,
 }
 
 impl UnreadFixtures {
@@ -778,6 +829,7 @@ pub(super) fn fixtures_declared_in_functions<'db>(
         any_name: bool,
         names: Vec<Name>,
         patterns: Vec<NamePattern>,
+        may_be_autouse: bool,
     }
 
     impl<'db> Declarations<'db, '_> {
@@ -787,6 +839,7 @@ pub(super) fn fixtures_declared_in_functions<'db>(
             else {
                 return;
             };
+            self.may_be_autouse |= declaration.autouse != Autouse::No;
             match &declaration.name {
                 FixtureName::Default | FixtureName::Unknown => self.any_name = true,
                 FixtureName::Explicit { name, .. } => {
@@ -834,12 +887,14 @@ pub(super) fn fixtures_declared_in_functions<'db>(
         any_name: false,
         names: Vec::new(),
         patterns: Vec::new(),
+        may_be_autouse: false,
     };
     declarations.visit_body(module.suite());
     UnreadFixtures {
         any_name: declarations.any_name,
         names: declarations.names.into_boxed_slice(),
         patterns: declarations.patterns.into_boxed_slice(),
+        may_be_autouse: declarations.may_be_autouse,
     }
 }
 
@@ -875,6 +930,7 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
     let mut any_name = false;
     let mut names = Vec::new();
     let mut patterns = Vec::new();
+    let mut may_be_autouse = false;
 
     for (symbol_id, bindings) in use_def_map(db, scope).all_end_of_scope_symbol_bindings() {
         let name = table.symbol(symbol_id).name();
@@ -884,18 +940,20 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
             if is_type_checking_only(db, definition) {
                 continue;
             }
-            match fixture_declaration(db, definition)
-                .as_ref()
-                .map(|declaration| &declaration.name)
-            {
+            let declaration = fixture_declaration(db, definition).as_ref();
+            match declaration.map(|declaration| &declaration.name) {
                 Some(FixtureName::Unknown) => {
                     any_name = true;
+                    may_be_autouse |=
+                        declaration.is_some_and(|declaration| declaration.autouse != Autouse::No);
                     continue;
                 }
                 Some(FixtureName::Pattern(pattern)) => {
                     if !patterns.contains(pattern) {
                         patterns.push(pattern.clone());
                     }
+                    may_be_autouse |=
+                        declaration.is_some_and(|declaration| declaration.autouse != Autouse::No);
                     continue;
                 }
                 _ => {}
@@ -905,8 +963,16 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
             }
             match unread_binding(db, definition) {
                 UnreadBinding::NotAFixture => {}
-                UnreadBinding::OwnName => names.push(name.clone()),
+                UnreadBinding::OwnName => {
+                    tracing::debug!(
+                        "`{name}` in `{}` may be a pytest fixture of its name",
+                        definition.file(db).path(db)
+                    );
+                    names.push(name.clone());
+                    may_be_autouse = true;
+                }
                 UnreadBinding::AnyName => {
+                    may_be_autouse = true;
                     tracing::debug!(
                         "`{name}` in `{}` may be a pytest fixture of any name",
                         definition.file(db).path(db)
@@ -925,10 +991,14 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
         .then(|| parsed_module(db, scope.program_file(db).python_file(db)).load(db))
     {
         // An unresolved star import may bind any name.
-        any_name |= has_unresolved_star_import(db, scope.program_file(db), module.suite());
+        if has_unresolved_star_import(db, scope.program_file(db), module.suite()) {
+            any_name = true;
+            may_be_autouse = true;
+        }
 
         let declared = fixtures_declared_in_functions(db, scope.program_file(db));
         any_name |= declared.any_name;
+        may_be_autouse |= declared.may_be_autouse;
         for name in &declared.names {
             if !names.contains(name) {
                 names.push(name.clone());
@@ -945,6 +1015,7 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
         any_name,
         names: names.into_boxed_slice(),
         patterns: patterns.into_boxed_slice(),
+        may_be_autouse,
     }
 }
 
@@ -1103,6 +1174,18 @@ pub(super) struct FixtureDeclaration<'db> {
     // Whether pytest-asyncio's `fixture` declares it, which has pytest-asyncio run it in every
     // mode.
     for_asyncio: bool,
+    // Whether pytest asks for it on behalf of every test it serves.
+    autouse: Autouse,
+}
+
+/// Whether a fixture's decorator makes it autouse, so that every test the fixture serves asks for
+/// it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize)]
+pub(super) enum Autouse {
+    No,
+    Yes,
+    /// Its `autouse` argument is not a literal `bool`, or may be passed through a `**` mapping.
+    Unknown,
 }
 
 impl FixtureDeclaration<'_> {
@@ -1119,6 +1202,11 @@ impl FixtureDeclaration<'_> {
     /// every mode.
     pub(super) fn is_for_asyncio(&self) -> bool {
         self.for_asyncio
+    }
+
+    /// Returns whether every test the fixture serves asks for it.
+    pub(super) fn autouse(&self) -> Autouse {
+        self.autouse
     }
 }
 
@@ -1353,7 +1441,7 @@ fn is_available_fixture_search_scope<'db>(
 }
 
 /// A class hierarchy or scope searched when resolving a fixture request.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FixtureSearchScope<'db> {
     /// Searches a class and its statically known ancestors.
     Class(ClassLiteral<'db>),
@@ -1362,7 +1450,7 @@ pub(super) enum FixtureSearchScope<'db> {
 }
 
 impl<'db> PluginScope<'db> {
-    fn search_scope(self, db: &'db dyn Db) -> FixtureSearchScope<'db> {
+    pub(super) fn search_scope(self, db: &'db dyn Db) -> FixtureSearchScope<'db> {
         match self {
             PluginScope::Module(file) => FixtureSearchScope::Scope(global_scope(db, file)),
             PluginScope::Class(class) => FixtureSearchScope::Class(class),
@@ -1559,6 +1647,7 @@ pub(super) fn fixture_declaration<'db>(
                 definition,
                 name: application.name,
                 for_asyncio: application.for_asyncio,
+                autouse: application.autouse,
             });
         }
         _ => return None,
@@ -1597,15 +1686,19 @@ pub(super) fn fixture_declaration<'db>(
         return None;
     }
 
+    let expression_type = |expression: &ast::Expr| inference.expression_type(expression);
     let name = arguments.map_or(FixtureName::Default, |arguments| {
-        fixture_name_from_arguments(db, arguments, &|expression| {
-            inference.expression_type(expression)
-        })
+        fixture_name_from_arguments(db, arguments, &expression_type)
+    });
+    // a decorator called with no function takes every argument by keyword
+    let autouse = arguments.map_or(Autouse::No, |arguments| {
+        fixture_autouse(arguments, 0, &expression_type)
     });
     Some(FixtureDeclaration {
         definition,
         name,
         for_asyncio: known == KnownFunction::PytestAsyncioFixture,
+        autouse,
     })
 }
 
@@ -1617,6 +1710,7 @@ struct FixtureApplication<'ast> {
     function: &'ast ast::Expr,
     /// Whether the decorator is pytest-asyncio's.
     for_asyncio: bool,
+    autouse: Autouse,
 }
 
 /// Recognizes the fixture decorator called on a function in the value of an assignment, as
@@ -1656,6 +1750,7 @@ fn fixture_application<'db, 'ast>(
             name: literal_fixture_name(&marker.arguments),
             function,
             for_asyncio: decorator == KnownFunction::PytestAsyncioFixture,
+            autouse: fixture_autouse(&marker.arguments, 0, &|_| None),
         });
     }
 
@@ -1665,6 +1760,7 @@ fn fixture_application<'db, 'ast>(
         name: literal_fixture_name(&call.arguments),
         function,
         for_asyncio: decorator == KnownFunction::PytestAsyncioFixture,
+        autouse: fixture_autouse(&call.arguments, 1, &|_| None),
     })
 }
 
@@ -2045,6 +2141,37 @@ fn fixture_exposures_from_import<'db>(
         .collect()
 }
 
+/// Classifies the `autouse` argument of a call of a fixture decorator that passes `function_arguments`
+/// positional arguments, the function to declare a fixture of or none. Every other argument is
+/// keyword-only, and `**` may pass `autouse` too.
+fn fixture_autouse<'db>(
+    arguments: &ast::Arguments,
+    function_arguments: usize,
+    expression_type: &impl Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> Autouse {
+    if arguments.args.len() > function_arguments
+        || arguments.args.iter().any(ast::Expr::is_starred_expr)
+        || arguments
+            .keywords
+            .iter()
+            .any(|keyword| keyword.arg.is_none())
+    {
+        return Autouse::Unknown;
+    }
+    let Some(keyword) = arguments.find_keyword("autouse") else {
+        return Autouse::No;
+    };
+    let value = match &keyword.value {
+        ast::Expr::BooleanLiteral(literal) => Some(literal.value),
+        value => expression_type(value).and_then(Type::as_bool_literal),
+    };
+    match value {
+        Some(true) => Autouse::Yes,
+        Some(false) => Autouse::No,
+        None => Autouse::Unknown,
+    }
+}
+
 /// Classifies the `name` argument to a fixture decorator.
 fn fixture_name_from_arguments<'db>(
     db: &'db dyn Db,
@@ -2156,6 +2283,7 @@ mod tests {
     use ty_python_core::definition::Definition;
     use ty_python_core::semantic_index;
 
+    use super::super::closure::fixture_closure;
     use super::super::plugins::{AwaitedFixtures, UnreadablePlugin, session_plugins};
     use super::Name;
     use super::{
@@ -2165,6 +2293,7 @@ mod tests {
     };
     use crate::Db as _;
     use crate::db::tests::{TestDb, TestDbBuilder};
+    use crate::types::infer_definition_types;
 
     #[test]
     fn resolves_same_file_fixture_declarations_and_dependencies() {
@@ -5150,6 +5279,115 @@ resource = None
         }
     }
 
+    /// the names pytest may check a `parametrize` mark of `name`, a test of `test`'s main file,
+    /// against, sorted, or `None` when they cannot be bounded
+    fn fixture_closure_of(test: &PytestTestCase, name: &str) -> Option<Vec<String>> {
+        let definition = test.function_definition(test.path, name);
+        let function = infer_definition_types(&test.db, definition).function_type(definition)?;
+        let mut names: Vec<String> = fixture_closure(&test.db, function)?
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        names.sort();
+        Some(names)
+    }
+
+    /// basedpython: pytest checks a test's `parametrize` marks against the names it asks the
+    /// fixtures for, those its autouse fixtures and `usefixtures` marks give, those a hook adds,
+    /// and those the fixtures of all these ask for in turn
+    #[test]
+    fn fixture_closure_takes_in_what_the_fixtures_of_a_test_ask_for() {
+        // pytest's own plugins are left out, whose stubs here import the fixture decorator in a way
+        // the model does not read
+        let test = PytestTestCase::with_config(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/conftest.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def needs_a(a): ...
+
+                    @pytest.fixture(autouse=True)
+                    def automatic(automatic_dependency): ...
+
+                    def pytest_generate_tests(metafunc):
+                        metafunc.fixturenames.append("appended")
+                    "#,
+                ),
+                (
+                    "/src/test_example.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def local(local_dependency): ...
+
+                    @pytest.mark.usefixtures("used")
+                    def test_use(local, needs_a): ...
+                    "#,
+                ),
+            ],
+            "default_plugins = ()\nbuiltin_plugins = {*default_plugins}\n",
+        );
+        assert_eq!(
+            fixture_closure_of(&test, "test_use"),
+            Some(
+                [
+                    "a",
+                    "appended",
+                    "automatic",
+                    "automatic_dependency",
+                    "local",
+                    "local_dependency",
+                    "needs_a",
+                    "used",
+                ]
+                .map(String::from)
+                .to_vec()
+            )
+        );
+    }
+
+    /// basedpython: a binding that may hold an autouse fixture, or a hook that adds a name it does
+    /// not spell, leaves the names a test uses unbounded
+    #[test]
+    fn fixture_closure_is_unknown_when_something_unread_may_add_to_it() {
+        for conftest in [
+            r#"
+            from helpers import make_fixture
+
+            automatic = make_fixture()
+            "#,
+            r#"
+            def pytest_generate_tests(metafunc):
+                metafunc.fixturenames.append(compute())
+            "#,
+            r#"
+            def pytest_generate_tests(metafunc):
+                names = metafunc.fixturenames
+                names.append("appended")
+            "#,
+            r#"
+            import pytest
+
+            @pytest.fixture(autouse=AUTOUSE)
+            def automatic(): ...
+            "#,
+        ] {
+            let test = PytestTestCase::with_files(
+                "/src/test_example.py",
+                &[
+                    ("/src/conftest.py", conftest),
+                    ("/src/test_example.py", "def test_use(): ..."),
+                ],
+            );
+            assert_eq!(fixture_closure_of(&test, "test_use"), None, "{conftest}");
+        }
+    }
+
     struct PytestTestCase {
         db: TestDb,
         path: &'static str,
@@ -5448,6 +5686,7 @@ class _ParametrizeMarkDecorator(MarkDecorator): ...
 
 class MarkGenerator:
     parametrize: _ParametrizeMarkDecorator
+    usefixtures: MarkDecorator
 "#,
             )
             .with_file(

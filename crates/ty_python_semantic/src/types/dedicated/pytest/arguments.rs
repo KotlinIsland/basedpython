@@ -30,19 +30,27 @@ use crate::types::{FunctionType, KnownClass, ProgramEnvironment, Type};
 /// fixture, in the order of its parameters
 ///
 /// a parameter left out is either not filled from a fixture, or not known to be. none is known
-/// where a decorator may change the signature pytest reads
-#[salsa::tracked(
-    returns(deref),
-    cycle_initial = |_, _, _, _| Box::default(),
-    heap_size = ruff_memory_usage::heap_size,
-)]
+/// where a decorator may change the signature pytest reads (see [`fixture_argument_names`])
 pub(in crate::types) fn requested_fixture_names<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
-) -> Box<[Name]> {
-    let Some(role) = function_framework_role(db, function) else {
-        return Box::default();
-    };
+) -> &'db [Name] {
+    fixture_argument_names(db, function).unwrap_or_default()
+}
+
+/// the names pytest asks the fixtures for when it calls `function`, a test or a fixture, in the
+/// order of its parameters, or `None` when they are not known: where a decorator may change the
+/// signature pytest reads, or `function` is not one pytest calls
+#[salsa::tracked(
+    returns(as_deref),
+    cycle_initial = |_, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(super) fn fixture_argument_names<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+) -> Option<Box<[Name]>> {
+    let role = function_framework_role(db, function)?;
     let definition = function.definition(db);
     let module = parsed_module(db, function.python_file(db)).load(db);
     let node = function.node(db, function.file(db), &module);
@@ -61,14 +69,12 @@ pub(in crate::types) fn requested_fixture_names<'db>(
             .node()
             .as_class()
             .map(|class| index.expect_single_definition(class)),
-        _ => return Box::default(),
+        _ => return None,
     };
 
     let (wrapping, receiver) = match role {
         FunctionFrameworkRole::PytestTest => {
-            let Some(wrapping) = decorators.wrapping(&node.decorator_list) else {
-                return Box::default();
-            };
+            let wrapping = decorators.wrapping(&node.decorator_list)?;
             // pytest takes the function out of a `staticmethod` or `classmethod` it finds in the
             // class's `__dict__`, and hands `getfuncargnames` the class of a method unless what it
             // found there was a `staticmethod`
@@ -81,7 +87,7 @@ pub(in crate::types) fn requested_fixture_names<'db>(
             (wrapping, receiver)
         }
         FunctionFrameworkRole::PytestFixture => {
-            let Some(position) = node.decorator_list.iter().position(|decorator| {
+            let position = node.decorator_list.iter().position(|decorator| {
                 let callee = match &decorator.expression {
                     ast::Expr::Call(call) => call.func.as_ref(),
                     expression => expression,
@@ -90,27 +96,21 @@ pub(in crate::types) fn requested_fixture_names<'db>(
                     .types
                     .expression_type(callee)
                     .is_some_and(|callee| is_pytest_fixture(db, callee))
-            }) else {
-                return Box::default();
-            };
+            })?;
             let (above, below) = node.decorator_list.split_at(position);
-            let Some(wrapping) = decorators.wrapping(&below[1..]) else {
-                return Box::default();
-            };
+            let wrapping = decorators.wrapping(&below[1..])?;
             // pytest reads the fixture off its module, or off an instance of its class, and calls
             // the function the fixture decorator was applied to, bound to that instance. a
             // `staticmethod` above the fixture decorator gives back the fixture unbound
-            let Some(unbound_above) = decorators.above_fixture(above) else {
-                return Box::default();
-            };
+            let unbound_above = decorators.above_fixture(above)?;
             let receiver = match (enclosing_class, wrapping.descriptor) {
                 // a module's attribute is never bound, and pytest does not take a `staticmethod`
                 // in a module for the fixture it holds
                 (None, None) if !unbound_above => Receiver::None,
-                (None, _) => return Box::default(),
+                (None, _) => return None,
                 (Some(_), _) if unbound_above => {
                     if wrapping.descriptor.is_some() {
-                        return Box::default();
+                        return None;
                     }
                     Receiver::None
                 }
@@ -123,10 +123,71 @@ pub(in crate::types) fn requested_fixture_names<'db>(
             };
             (wrapping, receiver)
         }
-        FunctionFrameworkRole::Composable => return Box::default(),
+        FunctionFrameworkRole::Composable => return None,
     };
 
-    let parameters = &node.parameters;
+    names_pytest_reads(&node.parameters, receiver, wrapping.patched)
+}
+
+/// the names pytest asks the fixtures for when it calls `function`, a function of a module that an
+/// assignment applies the fixture decorator to, as pytest-mock declares `mocker`:
+///
+/// ```py
+/// def _mocker(pytestconfig): ...
+///
+/// mocker = pytest.fixture()(_mocker)
+/// ```
+///
+/// `None` when `function` is decorated or not a module's, which leaves what pytest reads unknown
+pub(super) fn applied_fixture_argument_names<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+) -> Option<Box<[Name]>> {
+    let definition = function.definition(db);
+    if !definition.file_scope(db).is_global() {
+        return None;
+    }
+    let module = parsed_module(db, function.python_file(db)).load(db);
+    let node = function.node(db, function.file(db), &module);
+    if !node.decorator_list.is_empty() {
+        return None;
+    }
+    names_pytest_reads(&node.parameters, Receiver::None, 0)
+}
+
+/// whether a decorator of `function`, a test, may give it marks beyond the ones it is written
+/// with: any decorator but a mark, a `staticmethod`, a `classmethod` or a `unittest.mock` patch,
+/// none of which gives the function a mark
+pub(super) fn decorators_may_mark<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> bool {
+    let definition = function.definition(db);
+    let module = parsed_module(db, function.python_file(db)).load(db);
+    let node = function.node(db, function.file(db), &module);
+    let decorators = Decorators {
+        db,
+        env: &ProgramEnvironment::from_file(function.program_file(db)),
+        function,
+        types: function_known_decorators(db, definition),
+    };
+    node.decorator_list.iter().any(|decorator| {
+        let is_descriptor = matches!(
+            decorators.decorator_type(decorator),
+            Some(Type::ClassLiteral(class))
+                if class.is_known(db, KnownClass::Staticmethod)
+                    || class.is_known(db, KnownClass::Classmethod)
+        );
+        !decorators.is_mark(decorator)
+            && !is_descriptor
+            && matches!(decorators.mock_patch(decorator), MockPatch::NotAPatch)
+    })
+}
+
+/// the names `getfuncargnames` reads off `parameters`: those that can be passed by keyword and
+/// have no default, less the receiver and the first `patched`, which `mock.patch` decorators fill
+fn names_pytest_reads(
+    parameters: &ast::Parameters,
+    receiver: Receiver,
+    patched: usize,
+) -> Option<Box<[Name]>> {
     // a `.by` module's destructuring or `context` parameter is lowered to a parameter of the
     // transpiler's choosing
     if parameters
@@ -134,7 +195,7 @@ pub(in crate::types) fn requested_fixture_names<'db>(
         .map(ast::AnyParameterRef::as_parameter)
         .any(|parameter| parameter.pattern.is_some() || parameter.is_context)
     {
-        return Box::default();
+        return None;
     }
 
     let mut names: Vec<&ast::ParameterWithDefault> = parameters
@@ -157,17 +218,19 @@ pub(in crate::types) fn requested_fixture_names<'db>(
                 } else if parameters.vararg.is_none() {
                     // `inspect.signature` refuses a method with no positional parameter, and pytest
                     // fails to collect it
-                    return Box::default();
+                    return None;
                 }
             }
         }
     }
-    let supplied = wrapping.patched.min(names.len());
-    names
-        .into_iter()
-        .skip(supplied)
-        .map(|parameter| parameter.parameter.name.id.clone())
-        .collect()
+    let supplied = patched.min(names.len());
+    Some(
+        names
+            .into_iter()
+            .skip(supplied)
+            .map(|parameter| parameter.parameter.name.id.clone())
+            .collect(),
+    )
 }
 
 /// what `getfuncargnames` takes for the receiver of a method

@@ -90,7 +90,6 @@ use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::helpers::{MemberVisibility, ReturnGuardForm, is_stub_body, return_guards};
 use ruff_python_ast::{self as ast, find_node::covering_node};
 use ruff_text_size::Ranged;
-use rustc_hash::FxHashSet;
 
 fn parameters_have_defaults(parameters: &ast::Parameters) -> bool {
     parameters
@@ -1040,23 +1039,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     }
 
     /// Check every `@pytest.mark.parametrize` marker on `function_node`: each
-    /// name against the function's parameters, and each value row's length
-    /// against the number of names.
+    /// name against the names pytest computes for the test, and each value
+    /// row's length against the number of names.
     fn check_parametrize(&self, function_node: &ast::StmtFunctionDef, function: FunctionType<'db>) {
         let env = self.program_environment();
         let db = self.db();
-        let callable = function.signature(db);
-        let parameter_names: FxHashSet<&ast::name::Name> = callable
-            .iter()
-            .last()
-            .map(|signature| {
-                signature
-                    .parameters()
-                    .iter()
-                    .filter_map(|parameter| parameter.name())
-                    .collect()
-            })
-            .unwrap_or_default();
 
         for decorator in &function_node.decorator_list {
             let Some(marker) =
@@ -1066,14 +1053,38 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             };
 
             for name in &marker.names {
-                if !parameter_names.contains(name)
-                    && let Some(builder) = self
-                        .context
-                        .report_lint(&INVALID_PARAMETRIZE, marker.argnames)
-                {
+                if pytest::may_use_fixture_name(db, function, name) {
+                    continue;
+                }
+                let Some(builder) = self
+                    .context
+                    .report_lint(&INVALID_PARAMETRIZE, marker.argnames)
+                else {
+                    continue;
+                };
+                // pytest's message for a name the test does not use says what the mark passes
+                // it to, and names a parameter the test takes with a default
+                let has_default = function_node
+                    .parameters
+                    .args
+                    .iter()
+                    .chain(&function_node.parameters.kwonlyargs)
+                    .any(|parameter| {
+                        parameter.default.is_some() && parameter.name().as_str() == name
+                    });
+                let function_name = &function_node.name;
+                if has_default {
                     builder.into_diagnostic(format_args!(
-                        "`{}` has no parameter `{name}` to parametrize",
-                        function_node.name,
+                        "`{function_name}` already takes an argument `{name}` with a default value",
+                    ));
+                } else {
+                    let used = match marker.passes_indirectly(name) {
+                        Some(true) => "fixture",
+                        Some(false) => "argument",
+                        None => "argument or fixture",
+                    };
+                    builder.into_diagnostic(format_args!(
+                        "`{function_name}` uses no {used} `{name}` to parametrize",
                     ));
                 }
             }

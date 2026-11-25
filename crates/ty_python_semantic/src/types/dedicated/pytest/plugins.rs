@@ -106,9 +106,24 @@ pub(super) struct SessionPlugins<'db> {
     /// directly, which need no fixture
     generated: Box<[Name]>,
     awaited_fixtures: AwaitedFixtures,
+    item_hooks: ItemHooks,
     /// the `conftest.py` files the session loads from the request file's directory up, nearest
     /// first
     conftests: Box<[ProgramFile<'db>]>,
+}
+
+/// what the `pytest_pycollect_makeitem` hooks of a session's plugins may do to the fixtures a test
+/// uses, before pytest computes them
+///
+/// pytest's own hook makes the test's item. a hook of another plugin runs first, and may give the
+/// function marks or make the item itself. anyio's has a coroutine test use `anyio_backend`, through
+/// a `usefixtures` mark, in its auto mode or when the test has an `anyio` mark
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, get_size2::GetSize)]
+pub(super) struct ItemHooks {
+    /// anyio's plugin is registered
+    pub(super) anyio: bool,
+    /// a plugin other than pytest's own and anyio's implements the hook
+    pub(super) other: bool,
 }
 
 /// which asynchronous fixtures pytest-asyncio is known to run in a session, which it awaits
@@ -145,6 +160,12 @@ impl<'db> SessionPlugins<'db> {
     /// plugins say. a `conftest.py` may implement `pytest_fixture_setup` too
     pub(super) fn awaited_fixtures(&self) -> AwaitedFixtures {
         self.awaited_fixtures
+    }
+
+    /// what the `pytest_pycollect_makeitem` hooks of the session's plugins may do to the fixtures a
+    /// test uses. a `conftest.py` may implement the hook too
+    pub(super) fn item_hooks(&self) -> ItemHooks {
+        self.item_hooks
     }
 
     /// the `conftest.py` files the session loads from the request file's directory up, nearest
@@ -897,8 +918,27 @@ impl<'db> Session<'db> {
         }
     }
 
+    /// what the `pytest_pycollect_makeitem` hooks of the plugins registered may do to the fixtures
+    /// a test uses
+    fn item_hooks(&self) -> ItemHooks {
+        let anyio = self.known_module_file(KnownModule::AnyioPytestPlugin);
+        let mut hooks = ItemHooks::default();
+        for registration in &self.registrations {
+            if !registration.registered || registration.provenance == Provenance::Core {
+                continue;
+            }
+            if Some(registration.scope) == anyio.map(PluginScope::Module) {
+                hooks.anyio = true;
+            } else if implements_hook(self.db, registration.scope, ITEM_HOOK) {
+                hooks.other = true;
+            }
+        }
+        hooks
+    }
+
     fn finish(self, asyncio_mode: AsyncioMode) -> SessionPlugins<'db> {
         let awaited_fixtures = self.awaited_fixtures(asyncio_mode);
+        let item_hooks = self.item_hooks();
         // the groups go latest first, while the plugins within one keep the index's order
         let groups: Vec<Box<[PluginScope<'db>]>> = self
             .registrations
@@ -920,6 +960,7 @@ impl<'db> Session<'db> {
             unreadable: self.unreadable,
             generated: self.generated.into_boxed_slice(),
             awaited_fixtures,
+            item_hooks,
             conftests: Box::default(),
         }
     }
@@ -927,6 +968,9 @@ impl<'db> Session<'db> {
 
 /// the hook through which a plugin may set a fixture up in pytest's place
 pub(super) const FIXTURE_SETUP_HOOK: &str = "pytest_fixture_setup";
+
+/// the hook through which a plugin may make a test's item, or mark its function first
+pub(super) const ITEM_HOOK: &str = "pytest_pycollect_makeitem";
 
 /// whether the plugin `scope` may implement the hook `name`: it binds that name, or binds names the
 /// checker cannot see
