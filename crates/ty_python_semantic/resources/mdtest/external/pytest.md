@@ -172,6 +172,53 @@ def test_widget(widget) -> None:  # no diagnostic
 def test_gadget(gadget) -> None: ...
 ```
 
+Reading the test's item and the configuration off `metafunc`, even to pass them on, is taken to
+supply no name, as the item and the configuration every other hook receives are:
+
+`items/conftest.py`:
+
+```py
+import pytest
+
+def selected(config: pytest.Config, definition: pytest.Item) -> bool:
+    return definition.get_closest_marker("slow") is None and config.getoption("verbose") >= 0
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    if selected(metafunc.config, metafunc.definition):
+        metafunc.parametrize("sprocket", ["a"])
+```
+
+`items/test_items.py`:
+
+```py
+def test_sprocket(sprocket) -> None:  # no diagnostic
+    ...
+
+# error: [unknown-fixture] "No fixture named `gadget` is defined"
+def test_gadget(gadget) -> None: ...
+```
+
+Passing `metafunc` itself on may parametrize any name:
+
+`opaque/conftest.py`:
+
+```py
+import pytest
+
+def parametrize(metafunc: pytest.Metafunc) -> None:
+    metafunc.parametrize("gadget", ["a"])
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    parametrize(metafunc)
+```
+
+`opaque/test_opaque.py`:
+
+```py
+def test_gadget(gadget) -> None:  # no diagnostic
+    ...
+```
+
 ## A fixture declared in a function may be bound under its name
 
 A function may make a fixture it declares an attribute of its module, such as through `globals()`. A

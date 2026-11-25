@@ -10,6 +10,12 @@
 //! which supplies nothing. any other use of `metafunc` (passing it on, aliasing it, storing it or
 //! reading another attribute of it) and any use of `locals`, `vars`, `eval` or `exec`, which reach
 //! it without naming it, may parametrize through it, and leaves the hook able to supply any name
+//!
+//! reading `metafunc.definition` or `metafunc.config`, and passing what they hold on, is taken to
+//! supply nothing either. this is an assumption: through private api the test's item can add to its
+//! fixture table (`_fixtureinfo.name2fixturedefs`) and the configuration can register a plugin
+//! (`pluginmanager.register`). but every other hook that receives an item or the configuration has
+//! the same powers, and the model reads none of them as supplying fixtures
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
@@ -32,6 +38,10 @@ const HOOK: &str = "pytest_generate_tests";
 
 /// the argument pluggy passes the hook, by the name of its parameter
 const METAFUNC: &str = "metafunc";
+
+/// the attributes of `metafunc` a hook may read, and pass on, without supplying a name (see the
+/// module docs)
+const SUPPLYING_NOTHING: [&str; 3] = ["fixturenames", "definition", "config"];
 
 /// the names a `pytest_generate_tests` hook may give a test an argument for without a fixture
 #[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
@@ -269,7 +279,7 @@ impl<'ast> Visitor<'ast> for HookBody {
                 self.visit_arguments(&call.arguments);
             }
             ast::Expr::Attribute(attribute)
-                if attribute.attr.as_str() == "fixturenames"
+                if SUPPLYING_NOTHING.contains(&attribute.attr.as_str())
                     && attribute.ctx.is_load()
                     && is_metafunc(&attribute.value) => {}
             ast::Expr::Name(name)

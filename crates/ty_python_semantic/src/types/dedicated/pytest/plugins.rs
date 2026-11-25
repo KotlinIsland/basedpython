@@ -37,7 +37,9 @@
 //! or class, a `pytest_plugins` that is not a static list of names, or a `pytest_generate_tests`
 //! hook that may parametrize any name (see [`super::generated`]) — leaves the session's fixtures
 //! undetermined, and [`SessionPlugins::unreadable`] says which. a hook that parametrizes only
-//! names it spells leaves only those undetermined
+//! names it spells leaves only those undetermined. a hook's reads of `metafunc.definition` and
+//! `metafunc.config` are assumed to parametrize nothing, as the test items and configuration every
+//! other hook receives are
 
 use ruff_db::files::{directory_listing, system_path_to_file};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};

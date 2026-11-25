@@ -35,13 +35,13 @@ basedpython understands pytest's fixture system. fixture parameters are typed fr
 
 ### plugins that cannot be read
 
-any fixture may come from a plugin that can't be read: one whose entry point names a compiled module, one named by a `pytest_plugins` that is computed or changed, one that makes a fixture by other means than pytest's decorator, or one whose `pytest_generate_tests` hook hands `metafunc` to other code, as pytest-asyncio's does. a parameter no other fixture satisfies is then neither reported as unknown nor typed. the same goes for a plugin blocked in native toml configuration, which only pytest 9 and later reads
+any fixture may come from a plugin that can't be read: one whose entry point names a compiled module, one named by a `pytest_plugins` that is computed or changed, one that makes a fixture by other means than pytest's decorator, or one whose `pytest_generate_tests` hook hands `metafunc` itself to other code. a parameter no other fixture satisfies is then neither reported as unknown nor typed. the same goes for a plugin blocked in native toml configuration, which only pytest 9 and later reads
 
 ### decorators that may change the signature
 
 pytest reads the parameters of the function a decorator gives back. a decorator whose type says it gives back the function it's applied to, such as `def passthrough(f): return f` or one typed `(F) -> F`, leaves them as they are, and so do marks and `mock.patch`. under any other decorator, such as hypothesis' `given` or one built on `functools.wraps`, no parameter of the test is resolved, reported or typed. neither is one under a decorator applied above a patch, which gives back a function of its own
 
-a `pytest_generate_tests` hook that only calls `metafunc.parametrize` with names it spells, and reads nothing else of `metafunc` than `fixturenames`, leaves just those names unreported, and a name it parametrizes with `indirect=True` still needs a fixture. a fixture whose name is an f-string, such as `name=f"_{scope}_runner"`, leaves unreported only the names its literal text matches
+a `pytest_generate_tests` hook that only calls `metafunc.parametrize` with names it spells, and reads nothing else of `metafunc` than `fixturenames`, `definition` and `config`, leaves just those names unreported, and a name it parametrizes with `indirect=True` still needs a fixture. reading `metafunc.definition` or `metafunc.config`, even to pass them on, is assumed to parametrize nothing: through private api the test item and the configuration can add fixtures, but so can the ones every other hook receives, and those aren't taken to add any either. a fixture whose name is an f-string, such as `name=f"_{scope}_runner"`, leaves unreported only the names its literal text matches
 
 a fixture declared inside a function of a plugin, a test module or a `conftest.py` may be bound to it later, as pytest-asyncio binds its `_{scope}_scoped_runner` fixtures through `globals()`. it leaves unreported the name its decorator gives it, the names its f-string name matches, or, when it's given no name or one that isn't literal text, any name, since pytest then names it by the attribute that holds it
 

@@ -2272,9 +2272,14 @@ declare_lint! {
     /// name, or a decorator that is not a pytest mark.
     ///
     /// A hook parametrizes only the names its `metafunc.parametrize(...)`
-    /// calls spell, unless it passes `metafunc` on or reads more of it than
-    /// `metafunc.fixturenames`. A name parametrized with `indirect=True` still
-    /// needs a fixture.
+    /// calls spell, unless it passes `metafunc` itself on or reads attributes
+    /// of it other than `fixturenames`, `definition` and `config`. A name
+    /// parametrized with `indirect=True` still needs a fixture.
+    ///
+    /// Reading `metafunc.definition` or `metafunc.config`, even to pass them
+    /// on, is assumed to parametrize nothing. Through private API the test
+    /// item and the configuration can add fixtures, but so can the ones every
+    /// other hook receives, and those are not taken to add any either.
     ///
     /// A fixture declared inside a function may be bound under the name its
     /// decorator gives it, under a name its f-string name matches, or under

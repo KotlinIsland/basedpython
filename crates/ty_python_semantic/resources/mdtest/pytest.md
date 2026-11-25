@@ -2132,6 +2132,31 @@ def test_it(gadget) -> None:  # no diagnostic
     ...
 ```
 
+A hook may read the test's item and the configuration off `metafunc`, and pass them on. Through
+private api either can add fixtures, but so can the item and the configuration every other hook
+receives, and neither is taken to add any:
+
+`items/conftest.py`:
+
+```py
+def selected(config, definition) -> bool:
+    return True
+
+def pytest_generate_tests(metafunc):
+    if metafunc.definition.nodeid and selected(metafunc.config, metafunc.definition):
+        metafunc.parametrize("sprocket", ["a"])
+```
+
+`items/test_items.py`:
+
+```py
+def test_sprocket(sprocket) -> None:  # no diagnostic
+    ...
+
+# error: [unknown-fixture] "No fixture named `gadget` is defined"
+def test_gadget(gadget) -> None: ...
+```
+
 ### A plugin's binding that may hold a fixture leaves its name unreported
 
 pytest takes any attribute holding a fixture object as a fixture, however it was made.

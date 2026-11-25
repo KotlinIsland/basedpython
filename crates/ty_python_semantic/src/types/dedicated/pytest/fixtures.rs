@@ -4151,7 +4151,11 @@ def resource(): ...
             "#,
             r#"
             def pytest_generate_tests(metafunc):
-                metafunc.definition.keywords
+                metafunc.function.__name__
+            "#,
+            r#"
+            def pytest_generate_tests(metafunc):
+                metafunc.definition = None
             "#,
             r#"
             def pytest_generate_tests(metafunc):
@@ -4192,6 +4196,23 @@ def resource(): ...
                 "{conftest}"
             );
         }
+    }
+
+    /// basedpython: the test item and configuration a hook reads off `metafunc` are taken to
+    /// supply nothing, even passed on, as the ones every other hook receives are
+    #[test]
+    fn generate_tests_hook_reading_definition_and_config_supplies_only_what_it_parametrizes() {
+        let test = conftest_session(
+            r#"
+            def collect(config, definition): ...
+
+            def pytest_generate_tests(metafunc):
+                collect(metafunc.config, metafunc.definition)
+                if metafunc.definition.nodeid and metafunc.config.getini("names"):
+                    metafunc.parametrize("widget", [1])
+            "#,
+        );
+        assert_eq!(test.session_reads(), (None, vec!["widget"]));
     }
 
     /// how the plugins of `test`'s session resolve `name` for its `test_use`
