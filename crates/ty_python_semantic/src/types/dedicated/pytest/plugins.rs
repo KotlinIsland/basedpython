@@ -397,9 +397,18 @@ struct Registration<'db> {
     registered: bool,
     /// whether only some bindings of a module's `pytest_plugins` register it
     conditional: bool,
-    /// whether it is the plugin of an entry point whose name another one shares, of which only
-    /// the first found loads
-    shared_name: bool,
+    provenance: Provenance,
+}
+
+/// where a registration comes from, as far as it decides what the plugin may do
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Provenance {
+    /// pytest's own plugins
+    Core,
+    /// the entry point of a name another one shares, of which only the first found loads, or a
+    /// plugin such an entry point names
+    SharedEntryPointName,
+    Other,
 }
 
 /// a model of `PytestPluginManager` while a session registers its plugins
@@ -414,8 +423,8 @@ struct Session<'db> {
     shared_group: Option<usize>,
     /// whether registrations happen for only some bindings of a module's `pytest_plugins`
     conditional: bool,
-    /// whether registrations happen for an entry point whose name another one shares
-    shared_name: bool,
+    /// where the registrations happening come from
+    registering: Provenance,
     next_group: usize,
     unreadable: Option<UnreadablePlugin>,
     generated: Vec<Name>,
@@ -436,7 +445,7 @@ impl<'db> Session<'db> {
             blocked: FxHashSet::default(),
             shared_group: None,
             conditional: false,
-            shared_name: false,
+            registering: Provenance::Other,
             next_group: 0,
             unreadable: None,
             generated: Vec::new(),
@@ -484,7 +493,7 @@ impl<'db> Session<'db> {
             group,
             registered: true,
             conditional: self.conditional,
-            shared_name: self.shared_name,
+            provenance: self.registering,
         });
     }
 
@@ -626,6 +635,12 @@ impl<'db> Session<'db> {
             name.to_owned()
         };
         match self.resolve_module(&import_name) {
+            Some(file) if builtin => {
+                let registering = std::mem::replace(&mut self.registering, Provenance::Core);
+                self.add_registration(name, PluginScope::Module(file));
+                self.registering = registering;
+                self.consider_module(file);
+            }
             Some(file) => self.register(name, PluginScope::Module(file)),
             None => self.mark_unreadable(UnreadablePlugin::Name(name.into())),
         }
@@ -647,12 +662,17 @@ impl<'db> Session<'db> {
     }
 
     fn pytest_config_file(&self) -> Option<ProgramFile<'db>> {
+        self.known_module_file(KnownModule::PytestConfig)
+    }
+
+    /// the file of the installed module `known`
+    fn known_module_file(&self, known: KnownModule) -> Option<ProgramFile<'db>> {
         let module = resolve_real_module_confident(
             self.db,
             self.program.resolver_environment(self.db),
-            &KnownModule::PytestConfig.name(),
+            &known.name(),
         )?;
-        if !module.is_known(self.db, KnownModule::PytestConfig) {
+        if !module.is_known(self.db, known) {
             return None;
         }
         Some(self.program.program_file(self.db, module.file(self.db)?))
@@ -695,7 +715,11 @@ impl<'db> Session<'db> {
             };
             match self.resolve_module(&import_name) {
                 // pytest's own `pytest_generate_tests` supplies what `parametrize` marks name
-                Some(file) => self.add_registration(name, PluginScope::Module(file)),
+                Some(file) => {
+                    self.registering = Provenance::Core;
+                    self.add_registration(name, PluginScope::Module(file));
+                    self.registering = Provenance::Other;
+                }
                 None => self.mark_unreadable(UnreadablePlugin::CorePlugin(name.clone())),
             }
         }
@@ -748,13 +772,16 @@ impl<'db> Session<'db> {
                 !self.blocked.contains(&*entry_point.name) && !self.is_registered(&entry_point.name)
             });
             if loads {
-                self.shared_name = entry_points
+                if entry_points
                     .iter()
                     .filter(|other| other.name == entry_point.name)
                     .nth(1)
-                    .is_some();
+                    .is_some()
+                {
+                    self.registering = Provenance::SharedEntryPointName;
+                }
                 self.load_entry_point(entry_point);
-                self.shared_name = false;
+                self.registering = Provenance::Other;
             }
         }
         self.shared_group = None;
@@ -814,7 +841,11 @@ impl<'db> Session<'db> {
         match end_of_scope_definition(self.db, file, class)
             .and_then(|definition| original_class_type(self.db, definition))
         {
-            Some(class) => self.add_registration(name, PluginScope::Class(class)),
+            Some(class) => {
+                self.registering = Provenance::Core;
+                self.add_registration(name, PluginScope::Class(class));
+                self.registering = Provenance::Other;
+            }
             None => self.mark_unreadable(UnreadablePlugin::CorePlugin(name.into())),
         }
     }
@@ -824,23 +855,16 @@ impl<'db> Session<'db> {
         if self.unreadable.is_some() {
             return AwaitedFixtures::Unknown;
         }
+        let asyncio = self.known_module_file(KnownModule::PytestAsyncioPlugin);
         let mut asyncio_registered = false;
         for registration in &self.registrations {
-            if !registration.registered {
+            if !registration.registered || registration.provenance == Provenance::Core {
                 continue;
             }
-            let module = file_to_module(
-                self.db,
-                registration.scope.file(self.db).resolver_file(self.db),
-            );
-            if module.and_then(|module| module.known(self.db))
-                == Some(KnownModule::PytestAsyncioPlugin)
-            {
-                asyncio_registered |= !registration.conditional && !registration.shared_name;
-            } else if module
-                .is_none_or(|module| module.name(self.db).first_component() != "_pytest")
-                && implements_hook(self.db, registration.scope, FIXTURE_SETUP_HOOK)
-            {
+            if Some(registration.scope) == asyncio.map(PluginScope::Module) {
+                asyncio_registered |= !registration.conditional
+                    && registration.provenance != Provenance::SharedEntryPointName;
+            } else if implements_hook(self.db, registration.scope, FIXTURE_SETUP_HOOK) {
                 return AwaitedFixtures::Unknown;
             }
         }
