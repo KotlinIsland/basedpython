@@ -1824,6 +1824,115 @@ def test_mixed(other, value) -> None:
     reveal_type(value)  # revealed: int
 ```
 
+## An indirectly parametrized name takes its fixture's type
+
+A name `parametrize` passes indirectly goes to the fixture of that name as `request.param`, and the
+test receives what that fixture provides. `indirect=True` passes every name so, and a list or tuple
+passes the names it holds. A name passed indirectly needs a fixture, and one whose `indirect` is not
+known is left gradual.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any
+
+class MarkDecorator:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def number(request) -> str:
+    return str(request.param)
+```
+
+`test_indirect.py`:
+
+```py
+import pytest
+
+def indirect() -> bool:
+    return True
+
+@pytest.mark.parametrize("number", [1], indirect=True)  # error: [dynamic-function-decorator-return]
+def test_all(number) -> None:
+    reveal_type(number)  # revealed: str
+
+@pytest.mark.parametrize("number, other", [(1, 2)], indirect=["number"])  # error: [dynamic-function-decorator-return]
+def test_some(number, other) -> None:
+    reveal_type(number)  # revealed: str
+    reveal_type(other)  # revealed: other@test_some
+
+@pytest.mark.parametrize("number", [1], indirect=False)  # error: [dynamic-function-decorator-return]
+def test_none(number) -> None:
+    reveal_type(number)  # revealed: number@test_none
+
+@pytest.mark.parametrize("number", [1], indirect=indirect())  # error: [dynamic-function-decorator-return]
+def test_unknown(number) -> None:
+    reveal_type(number)  # revealed: number@test_unknown
+
+@pytest.mark.parametrize("number", [1], indirect=True)  # error: [dynamic-function-decorator-return]
+# error: [invalid-fixture-type] "Fixture `number` provides `str`, but the parameter is annotated `int`"
+def test_annotated(number: int) -> None: ...
+@pytest.mark.parametrize("missing", [1], indirect=True)  # error: [dynamic-function-decorator-return]
+def test_missing(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
 ## Fixtures from installed plugins
 
 A distribution provides a pytest plugin through an entry point in the `pytest11` group of its

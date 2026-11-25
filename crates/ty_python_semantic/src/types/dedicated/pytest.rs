@@ -574,6 +574,76 @@ pub(in crate::types) struct ParametrizeMarker<'ast> {
     pub(in crate::types) names: Vec<Name>,
     /// the `argvalues` expression, when one is supplied
     pub(in crate::types) argvalues: Option<&'ast ast::Expr>,
+    /// which of the names it passes to the fixtures of those names
+    indirect: Indirect,
+}
+
+/// which names a `parametrize` mark passes to the fixture of each name, as `request.param`, rather
+/// than to the test, which then receives what that fixture provides
+/// (`_pytest.fixtures._resolve_args_directness`)
+enum Indirect {
+    /// none: `indirect=False`, or no `indirect`
+    None,
+    /// every one: `indirect=True`
+    All,
+    /// those a list or tuple of names gives
+    Names(Vec<Name>),
+    /// which is not known
+    Unknown,
+}
+
+impl Indirect {
+    /// reads the `indirect` argument of the `parametrize` call `call`, made in the scope of
+    /// `definition`
+    fn of(db: &dyn Db, definition: Definition<'_>, call: &ast::ExprCall) -> Self {
+        let Some(indirect) = call.arguments.find_argument_value("indirect", 2) else {
+            return Self::None;
+        };
+        let elements = match indirect {
+            ast::Expr::List(list) => &list.elts,
+            ast::Expr::Tuple(tuple) => &tuple.elts,
+            indirect => {
+                // pytest takes a `bool` for all or none, and iterates any other sequence for
+                // names, a string by its characters
+                let ty = definition_expression_type(db, definition, indirect);
+                return if ty == Type::bool_literal(true) {
+                    Self::All
+                } else if ty == Type::bool_literal(false) {
+                    Self::None
+                } else {
+                    Self::Unknown
+                };
+            }
+        };
+        elements
+            .iter()
+            .map(|element| {
+                element
+                    .as_string_literal_expr()
+                    .map(|literal| Name::new(literal.value.to_str()))
+            })
+            .collect::<Option<_>>()
+            .map_or(Self::Unknown, Self::Names)
+    }
+
+    /// whether the mark may pass `name` to the test itself
+    fn may_pass_directly(&self, name: &Name) -> bool {
+        match self {
+            Self::None | Self::Unknown => true,
+            Self::All => false,
+            Self::Names(names) => !names.contains(name),
+        }
+    }
+}
+
+impl ParametrizeMarker<'_> {
+    /// the names the marker may pass to the test itself
+    fn direct_names(self) -> impl Iterator<Item = Name> {
+        let indirect = self.indirect;
+        self.names
+            .into_iter()
+            .filter(move |name| indirect.may_pass_directly(name))
+    }
 }
 
 /// the `@pytest.mark.parametrize` marker `decorator` applies to the function or class
@@ -606,15 +676,17 @@ pub(in crate::types) fn parametrize_marker<'ast>(
         names: parametrize_names(argnames)?,
         argnames,
         argvalues: call.arguments.find_argument_value("argvalues", 1),
+        indirect: Indirect::of(db, definition, call),
     })
 }
 
-/// the parameter names `@pytest.mark.parametrize` supplies to `function`, marking it or a class
-/// it is defined in.
+/// the parameter names `@pytest.mark.parametrize` may supply to `function` directly, marking it or
+/// a class it is defined in.
 ///
 /// pytest passes these as ordinary arguments from the marker's value rows, so
 /// they are not fixture requests: they neither resolve against the registry
-/// nor take a fixture's type.
+/// nor take a fixture's type. a name the marker passes indirectly is not one: the test receives
+/// what the fixture of that name provides
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
 pub(in crate::types) fn parametrized_names(
     db: &dyn Db,
@@ -629,7 +701,7 @@ pub(in crate::types) fn parametrized_names(
         .decorator_list
         .iter()
         .filter_map(|decorator| parametrize_marker(db, env, definition, decorator))
-        .flat_map(|marker| marker.names)
+        .flat_map(ParametrizeMarker::direct_names)
         .collect();
     for class in marking_classes(db, definition).into_iter().flatten() {
         let DefinitionKind::Class(class_ref) = class.kind(db) else {
@@ -642,7 +714,7 @@ pub(in crate::types) fn parametrized_names(
                 .decorator_list
                 .iter()
                 .filter_map(|decorator| parametrize_marker(db, env, class, decorator))
-                .flat_map(|marker| marker.names),
+                .flat_map(ParametrizeMarker::direct_names),
         );
     }
     names.shrink_to_fit();
