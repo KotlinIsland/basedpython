@@ -295,6 +295,212 @@ def test_positional_only(missing, /) -> None:  # ok
     ...
 ```
 
+## The mocks `mock.patch` passes are not requests
+
+A `unittest.mock` patch decorator whose `new` is left out passes the test the mock it makes, ahead
+of the arguments pytest passes, and pytest leaves that many parameters out of its requests. The
+other parameters are resolved as usual.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_patched.py`:
+
+```py
+import os
+import pytest
+from unittest.mock import patch
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+@patch("os.getcwd")
+def test_patched(getcwd, number, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    reveal_type(number)  # revealed: int
+
+@patch.object(os, "getcwd")
+@patch("os.listdir")
+def test_stacked(listdir, getcwd, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+A patch given a `new` passes nothing. The stubs leave the `mock.DEFAULT` sentinel dynamic, so a
+`new` that may be the sentinel leaves the count unknown, and every parameter unreported.
+
+`test_given_new.py`:
+
+```py
+from unittest import mock
+from unittest.mock import patch
+
+@patch("os.getcwd", "/")
+def test_replaced(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+@patch("os.getcwd", new=mock.DEFAULT)
+def test_default(getcwd) -> None:  # ok
+    ...
+```
+
+`patch.dict` passes nothing, and `patch.multiple` passes the mocks it makes by keyword, so pytest
+still asks a fixture for their names.
+
+`test_dict_and_multiple.py`:
+
+```py
+from unittest import mock
+from unittest.mock import patch
+
+@patch.dict("os.environ", {})
+@patch("os.getcwd")
+def test_dict(getcwd, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+@patch.multiple("os", getcwd=mock.DEFAULT)
+def test_multiple(getcwd) -> None:  # error: [unknown-fixture] "No fixture named `getcwd` is defined"
+    ...
+```
+
+## A decorator that may change the signature leaves every parameter unreported
+
+pytest reads the signature of the function a decorator gives back. A decorator whose type says it
+gives back the very function it is applied to leaves that signature as it is, so the parameters are
+resolved as usual; any other may give back a function with other parameters, as hypothesis' `given`
+does, and then no parameter is resolved.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_decorated.py`:
+
+```py
+import pytest
+from typing import Callable, TypeVar
+from unittest.mock import patch
+
+F = TypeVar("F")
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+def passthrough(function):
+    return function
+
+def identity(function: F) -> F:
+    return function
+
+def replace(function: Callable[..., object]) -> Callable[..., object]:
+    return function
+
+@passthrough
+def test_passthrough(number, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    reveal_type(number)  # revealed: int
+
+@identity
+def test_identity(number, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    reveal_type(number)  # revealed: int
+
+@replace
+def test_replaced(number, missing) -> None:  # ok
+    reveal_type(number)  # revealed: number@test_replaced
+```
+
+A patch gives back another function, so a decorator above one is not known to give back the function
+it wraps.
+
+`test_decorator_order.py`:
+
+```py
+from typing import TypeVar
+from unittest.mock import patch
+
+F = TypeVar("F")
+
+def identity(function: F) -> F:
+    return function
+
+@patch("os.getcwd")
+@identity
+def test_patch_over_identity(getcwd, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+@identity
+@patch("os.getcwd")
+def test_identity_over_patch(getcwd, missing) -> None:  # ok
+    ...
+```
+
 ## Unannotated parameters take the fixture's type
 
 An unannotated parameter is bound by pytest to the fixture of the same name, so the body sees that
@@ -2147,8 +2353,7 @@ def test_it(widget: str) -> None:  # no diagnostic
     ...
 ```
 
-A decorator that is not a mark may call the test with arguments of its own, as `mock.patch` and
-hypothesis' `given` do.
+A `mock.patch` decorator passes the test the mock it makes, ahead of the arguments pytest passes.
 
 `test_decorated.py`:
 

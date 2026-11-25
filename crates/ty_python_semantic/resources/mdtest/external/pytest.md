@@ -197,3 +197,25 @@ class TestFixtures:
 def module_level(self) -> str:  # error: [unknown-fixture] "No fixture named `self` is defined"
     return ""
 ```
+
+## The mocks `mock.patch` passes are not requests
+
+pytest leaves the parameters a patch fills with its mocks out of its requests, and resolves the
+rest, under any decorator that gives back the function it is applied to.
+
+`test_patched.py`:
+
+```py
+from unittest.mock import patch
+
+@patch("os.getcwd")
+def test_patched(getcwd, tmp_path, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    reveal_type(tmp_path)  # revealed: Path
+
+def passthrough(function):
+    return function
+
+@passthrough
+def test_passthrough(tmp_path, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    reveal_type(tmp_path)  # revealed: Path
+```

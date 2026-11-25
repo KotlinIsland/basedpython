@@ -2,9 +2,12 @@
 //!
 //! pytest asks the fixtures for the names `getfuncargnames` (`_pytest/compat.py`) reads off
 //! `inspect.signature` of the function it holds: the parameters that can be passed by keyword and
-//! have no default, less the receiver of a method. a decorator stands between the `def` and the
-//! function pytest holds, so the parameters are read off the `def` only where every decorator is
-//! known to leave pytest a signature with the same parameters
+//! have no default, less the receiver of a method and the first few a `mock.patch` decorator fills
+//! with the mocks it makes. a decorator stands between the `def` and the function pytest holds, so
+//! the parameters are read off the `def` only where every decorator is known to leave pytest a
+//! signature with the same parameters: a mark or a patch, which wrap the function in one whose
+//! signature `inspect.signature` follows back to it, or a decorator whose type says it gives back
+//! the very function it is applied to
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
@@ -12,8 +15,13 @@ use ruff_python_ast::{self as ast};
 use ty_python_core::scope::ScopeKind;
 use ty_python_core::semantic_index;
 
+use ty_module_resolver::KnownModule;
+
+use super::fixtures::is_known_class_instance;
 use super::{is_mark_generator, is_pytest_fixture};
 use crate::Db;
+use crate::place::known_module_symbol;
+use crate::types::call::CallArguments;
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
 use crate::types::infer::{FunctionDecoratorInference, function_known_decorators};
 use crate::types::{FunctionType, KnownClass, ProgramEnvironment, Type};
@@ -41,6 +49,7 @@ pub(in crate::types) fn requested_fixture_names<'db>(
     let decorators = Decorators {
         db,
         env: &ProgramEnvironment::from_file(function.program_file(db)),
+        function,
         types: function_known_decorators(db, definition),
     };
 
@@ -190,6 +199,7 @@ struct Wrapping {
 struct Decorators<'a, 'db> {
     db: &'db dyn Db,
     env: &'a ProgramEnvironment<'db>,
+    function: FunctionType<'db>,
     types: &'db FunctionDecoratorInference<'db>,
 }
 
@@ -201,6 +211,8 @@ impl<'db> Decorators<'_, 'db> {
             descriptor: None,
             patched: 0,
         };
+        // whether the decorators so far give back the `def` itself
+        let mut is_def = true;
         for decorator in decorators.iter().rev() {
             if self.is_mark(decorator) {
                 // a mark stores itself on the function and gives it back
@@ -220,8 +232,13 @@ impl<'db> Decorators<'_, 'db> {
                 {
                     wrapping.descriptor = Some(Descriptor::Class);
                 }
-                _ => return None,
+                _ => match self.mock_patch(decorator) {
+                    Some(supplied) => wrapping.patched += supplied?,
+                    None if is_def && self.gives_back_its_argument(decorator) => continue,
+                    None => return None,
+                },
             }
+            is_def = false;
         }
         Some(wrapping)
     }
@@ -244,6 +261,87 @@ impl<'db> Decorators<'_, 'db> {
             }
         }
         Some(unbound)
+    }
+
+    /// how many mocks `decorator`, a `unittest.mock` patch, passes the function it wraps ahead of
+    /// pytest's arguments, or `Some(None)` when that cannot be read. `None` for any other decorator
+    ///
+    /// a patch passes one when its `new` is the `mock.DEFAULT` sentinel, as it is when left out,
+    /// and pytest counts those it passes so (`num_mock_patch_args`). `patch.multiple` passes what
+    /// it makes by keyword and `patch.dict` passes nothing; both wrap the function all the same
+    fn mock_patch(&self, decorator: &ast::Decorator) -> Option<Option<usize>> {
+        let ast::Expr::Call(call) = &decorator.expression else {
+            return None;
+        };
+        let definition = self.function.definition(self.db);
+        let is_patcher = |expression: &ast::Expr| {
+            is_known_class_instance(
+                self.db,
+                definition,
+                self.types.expression_type(expression),
+                "_patcher",
+                &[KnownModule::UnittestMock],
+            )
+        };
+        let new_position = if is_patcher(&call.func) {
+            1
+        } else if let ast::Expr::Attribute(method) = call.func.as_ref()
+            && is_patcher(&method.value)
+        {
+            match method.attr.as_str() {
+                "object" => 2,
+                "multiple" | "dict" => return Some(Some(0)),
+                _ => return None,
+            }
+        } else {
+            return None;
+        };
+
+        if call.arguments.args.iter().any(ast::Expr::is_starred_expr)
+            || call
+                .arguments
+                .keywords
+                .iter()
+                .any(|keyword| keyword.arg.is_none())
+        {
+            return Some(None);
+        }
+        let Some(new) = call.arguments.find_argument_value("new", new_position) else {
+            return Some(Some(1));
+        };
+        // the stubs leave `DEFAULT` dynamic, so only a `new` that cannot be the sentinel is known
+        // not to be it
+        let sentinel = known_module_symbol(
+            self.db,
+            self.env,
+            KnownModule::UnittestMock,
+            "_SentinelObject",
+        )
+        .place
+        .ignore_possibly_undefined()
+        .and_then(|sentinel| sentinel.to_instance_approximation(self.db, self.env));
+        let is_not_sentinel = sentinel
+            .zip(self.types.expression_type(new))
+            .is_some_and(|(sentinel, new)| new.is_disjoint_from(self.db, self.env, sentinel));
+        Some(is_not_sentinel.then_some(0))
+    }
+
+    /// whether `decorator`, applied to the `def`, gives back that very function: its type says the
+    /// call returns the type of the function, which nothing but the function inhabits
+    fn gives_back_its_argument(&self, decorator: &ast::Decorator) -> bool {
+        let Some(decorator) = self.decorator_type(decorator) else {
+            return false;
+        };
+        let argument = Type::FunctionLiteral(self.function);
+        decorator
+            .try_call(self.db, self.env, &CallArguments::positional([argument]))
+            .is_ok_and(|bindings| {
+                matches!(
+                    bindings.return_type(self.db, self.env),
+                    Type::FunctionLiteral(returned)
+                        if returned.definition(self.db) == self.function.definition(self.db)
+                )
+            })
     }
 
     fn decorator_type(&self, decorator: &ast::Decorator) -> Option<Type<'db>> {
@@ -393,6 +491,86 @@ mod tests {
         // `inspect.signature` refuses it, and pytest fails to collect the class
         assert_eq!(
             requested(source, "TestIt.receiver_only_by_keyword"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn leaves_out_the_mocks_a_patch_passes() {
+        let source = r#"
+            import os
+            from unittest import mock
+            from unittest.mock import patch
+
+            @patch("os.getcwd")
+            def test_one(getcwd, a): ...
+
+            @patch.object(os, "getcwd")
+            @patch("os.listdir", autospec=True)
+            def test_two(listdir, getcwd, a): ...
+
+            @patch("os.getcwd", "/")
+            @patch.object(os, "listdir", new=None)
+            def test_given_new(a): ...
+
+            @patch.dict("os.environ", {})
+            @patch.multiple("os", getcwd=mock.DEFAULT)
+            def test_keyword(getcwd, a): ...
+
+            @patch("os.getcwd", new=mock.DEFAULT)
+            def test_maybe_sentinel(getcwd, a): ...
+
+            @patch(*["os.getcwd"])
+            def test_unread(getcwd, a): ...
+        "#;
+        assert_eq!(requested(source, "test_one"), ["a"]);
+        assert_eq!(requested(source, "test_two"), ["a"]);
+        assert_eq!(requested(source, "test_given_new"), ["a"]);
+        assert_eq!(requested(source, "test_keyword"), ["getcwd", "a"]);
+        assert_eq!(
+            requested(source, "test_maybe_sentinel"),
+            Vec::<String>::new()
+        );
+        assert_eq!(requested(source, "test_unread"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn reads_through_a_decorator_that_gives_back_the_function() {
+        let source = r#"
+            from typing import Callable, TypeVar
+            from unittest.mock import patch
+
+            F = TypeVar("F")
+
+            def passthrough(function):
+                return function
+
+            def identity(function: F) -> F:
+                return function
+
+            def replace(function: Callable[..., object]) -> Callable[..., object]:
+                return function
+
+            @passthrough
+            @identity
+            def test_given_back(a): ...
+
+            @replace
+            def test_replaced(a): ...
+
+            @patch("os.getcwd")
+            @identity
+            def test_patch_over_identity(getcwd, a): ...
+
+            @identity
+            @patch("os.getcwd")
+            def test_identity_over_patch(getcwd, a): ...
+        "#;
+        assert_eq!(requested(source, "test_given_back"), ["a"]);
+        assert_eq!(requested(source, "test_replaced"), Vec::<String>::new());
+        assert_eq!(requested(source, "test_patch_over_identity"), ["a"]);
+        assert_eq!(
+            requested(source, "test_identity_over_patch"),
             Vec::<String>::new()
         );
     }

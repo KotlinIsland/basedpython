@@ -2086,7 +2086,7 @@ fn mark_excludes_fixture<'db>(
 }
 
 /// Returns whether a type is an instance of `class_name` from one of `modules`.
-fn is_known_class_instance(
+pub(super) fn is_known_class_instance(
     db: &dyn Db,
     definition: Definition<'_>,
     ty: Option<Type<'_>>,
