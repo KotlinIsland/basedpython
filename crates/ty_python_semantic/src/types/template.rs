@@ -355,6 +355,27 @@ impl<'db> TemplateLiteralType<'db> {
         contains_from(&pattern, &candidate, 0, 0, &mut failed)
     }
 
+    /// whether no string is produced by both patterns.
+    ///
+    /// like [`Self::contains`] this is a sufficient test: two patterns are disjoint
+    /// when their fixed ends cannot agree, and any pair subtler than that is
+    /// reported as overlapping, since claiming disjointness wrongly loses arms from
+    /// a union and rules out overloads a call can match
+    pub(crate) fn is_disjoint_from(self, db: &'db dyn Db, other: Self) -> bool {
+        let ends_conflict = |left: Option<&str>, right: Option<&str>, prefix: bool| {
+            let (Some(left), Some(right)) = (left, right) else {
+                return false;
+            };
+            if prefix {
+                !left.starts_with(right) && !right.starts_with(left)
+            } else {
+                !left.ends_with(right) && !right.ends_with(left)
+            }
+        };
+        ends_conflict(self.fixed_prefix(db), other.fixed_prefix(db), true)
+            || ends_conflict(self.fixed_suffix(db), other.fixed_suffix(db), false)
+    }
+
     /// the fixed text this pattern must start with, if it starts with any
     pub(crate) fn fixed_prefix(self, db: &'db dyn Db) -> Option<&'db str> {
         match self.parts(db).first() {

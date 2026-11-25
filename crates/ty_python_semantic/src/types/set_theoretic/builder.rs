@@ -1347,7 +1347,12 @@ impl<'db> UnionBuilder<'db> {
     /// Dynamic types remain alongside non-`object` nominal instances: assignability to `Any`
     /// does not make a union element redundant. `object` is excluded because it subsumes every
     /// other type.
-    fn is_incomparable_for_union(db: &'db dyn Db, left: Type<'db>, right: Type<'db>) -> bool {
+    fn is_incomparable_for_union(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        left: Type<'db>,
+        right: Type<'db>,
+    ) -> bool {
         match (left, right) {
             // Unmaterialized markers survive redundancy checks and are their own
             // negations. Materialized markers can act like `object` or `Never`.
@@ -1362,7 +1367,7 @@ impl<'db> UnionBuilder<'db> {
                 if let Some(left) = left.gradual_literal(db)
                     && let Some(right) = right.gradual_literal(db) =>
             {
-                left.is_disjoint_from(db, right)
+                left.is_disjoint_from(db, env, right)
             }
             (Type::Intersection(left), Type::Intersection(right)) => {
                 let class_guard = |ty: IntersectionType<'db>| {
@@ -1506,7 +1511,7 @@ impl<'db> UnionBuilder<'db> {
                 return;
             }
 
-            if Self::is_incomparable_for_union(db, ty, element_type) {
+            if Self::is_incomparable_for_union(db, &self.env, ty, element_type) {
                 continue;
             }
 
@@ -1592,7 +1597,7 @@ impl<'db> UnionBuilder<'db> {
                     && let Some(right) = element_type.exact_tuple_instance_spec(db)
                     && let Some(right) = right.as_fixed_length()
                     && let Some(Type::LiteralValue(other)) = right.elements_slice().first()
-                    && tag.is_disjoint_from(db, *other)
+                    && tag.is_disjoint_from(db, &self.env, *other)
                 {
                     continue;
                 }

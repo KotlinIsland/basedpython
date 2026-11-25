@@ -253,10 +253,26 @@ impl<'db> LiteralValueType<'db> {
     }
 
     /// Returns whether these literal types are known to have no value in common.
-    pub(super) fn is_disjoint_from(self, db: &'db dyn Db, other: Self) -> bool {
+    pub(super) fn is_disjoint_from(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        other: Self,
+    ) -> bool {
         match (self.kind(), other.kind()) {
             (LiteralValueTypeKind::String(_), LiteralValueTypeKind::LiteralString)
             | (LiteralValueTypeKind::LiteralString, LiteralValueTypeKind::String(_)) => false,
+            // basedpython: a template holds every string its pattern produces, so it shares a
+            // value with a string literal it matches, and with `LiteralString` whatever it holds
+            (LiteralValueTypeKind::String(value), LiteralValueTypeKind::Template(template))
+            | (LiteralValueTypeKind::Template(template), LiteralValueTypeKind::String(value)) => {
+                !template.matches_str(db, env, value.value(db))
+            }
+            (LiteralValueTypeKind::Template(_), LiteralValueTypeKind::LiteralString)
+            | (LiteralValueTypeKind::LiteralString, LiteralValueTypeKind::Template(_)) => false,
+            (LiteralValueTypeKind::Template(left), LiteralValueTypeKind::Template(right)) => {
+                left.is_disjoint_from(db, right)
+            }
             (LiteralValueTypeKind::Enum(left), LiteralValueTypeKind::Enum(right))
                 if left.enum_class_literal(db) == right.enum_class_literal(db)
                     && !left.enum_class_literal(db).aliases_are_known(db) =>

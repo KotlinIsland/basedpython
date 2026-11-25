@@ -8897,7 +8897,8 @@ pub(super) fn typed_dict_subscript_key_lint<'db>(
 
     let is_non_literal_string = |ty: Type<'db>| {
         if let Some(literal) = ty.as_literal_value() {
-            literal.is_literal_string()
+            // basedpython: a template, like `LiteralString`, is a string whose value is not known
+            !literal.kind().holds_one_value()
         } else {
             ty.is_subtype_of(db, env, KnownClass::Str.to_instance(db, env))
         }

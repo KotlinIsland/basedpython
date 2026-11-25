@@ -202,6 +202,66 @@ def f(a: f"x{int}") -> None:
         reveal_type(a)  # revealed: Never
 ```
 
+## an overload taking a pattern is chosen for a string the pattern produces
+
+a pattern holds many strings, so a literal argument rules out an overload only where the pattern
+cannot produce it
+
+```by
+from typing import overload
+
+@overload
+def f(x: f"v{int}") -> int: ...
+@overload
+def f(x: str) -> str: ...
+def f(x):
+    return x
+
+reveal_type(f("v1"))  # revealed: int
+reveal_type(f("w1"))  # revealed: str
+
+@overload
+def g(x: f"{int}") -> int: ...
+@overload
+def g(x: str) -> str: ...
+def g(x):
+    return x
+
+reveal_type(g("12"))  # revealed: int
+reveal_type(g("x"))  # revealed: str
+
+@overload
+def k(x: f"v{str}") -> int: ...
+@overload
+def k(x: str) -> str: ...
+def k(x):
+    return x
+
+def h(narrower: f"v{int}", other: f"w{int}") -> None:
+    reveal_type(k(narrower))  # revealed: int
+    reveal_type(k(other))  # revealed: str
+```
+
+## a tuple tagged with a string the pattern produces is redundant beside the pattern's
+
+```by
+def f(a: tuple["v1", int] | tuple[f"v{int}", int]) -> None:
+    reveal_type(a)  # revealed: (f"v{int}", int)
+```
+
+## a pattern is a `TypedDict` key whose value is not known
+
+```by
+from typing import TypedDict
+
+class Movie(TypedDict):
+    v1: int
+
+def f(movie: Movie, key: f"v{int}") -> None:
+    # error: [non-literal-typed-dict-key]
+    movie[key]
+```
+
 ## a hole may be a type parameter
 
 ```by

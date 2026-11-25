@@ -4892,56 +4892,8 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
                 })
             }
 
-            // basedpython: a string literal is disjoint from a template it does
-            // not inhabit
-            (Type::LiteralValue(left), Type::LiteralValue(right))
-                if let Some((value, template)) = left
-                    .as_string()
-                    .zip(right.as_template())
-                    .or_else(|| right.as_string().zip(left.as_template())) =>
-            {
-                ConstraintSet::from_bool(
-                    self.constraints,
-                    !template.matches_str(db, env, value.value(db)),
-                )
-            }
-
-            // basedpython: two templates are disjoint when their fixed ends
-            // cannot agree. anything subtler than that is reported as
-            // overlapping — a template pair that shares no string but shares an
-            // end is rare, and claiming disjointness wrongly loses arms from a
-            // union
-            (Type::LiteralValue(left), Type::LiteralValue(right))
-                if let (Some(left), Some(right)) = (left.as_template(), right.as_template()) =>
-            {
-                let ends_conflict = |left: Option<&str>, right: Option<&str>, prefix: bool| {
-                    let (Some(left), Some(right)) = (left, right) else {
-                        return false;
-                    };
-                    if prefix {
-                        !left.starts_with(right) && !right.starts_with(left)
-                    } else {
-                        !left.ends_with(right) && !right.ends_with(left)
-                    }
-                };
-                ConstraintSet::from_bool(
-                    self.constraints,
-                    ends_conflict(left.fixed_prefix(db), right.fixed_prefix(db), true)
-                        || ends_conflict(left.fixed_suffix(db), right.fixed_suffix(db), false),
-                )
-            }
-
-            // basedpython: a template and `LiteralString` share every literal
-            // string the pattern produces
-            (Type::LiteralValue(left), Type::LiteralValue(right))
-                if (left.as_template().is_some() && right.is_literal_string())
-                    || (right.as_template().is_some() && left.is_literal_string()) =>
-            {
-                self.never()
-            }
-
             (Type::LiteralValue(left), Type::LiteralValue(right)) => {
-                ConstraintSet::from_bool(self.constraints, left.is_disjoint_from(db, right))
+                ConstraintSet::from_bool(self.constraints, left.is_disjoint_from(db, env, right))
             }
 
             (Type::PropertyInstance(left), Type::PropertyInstance(right)) => {

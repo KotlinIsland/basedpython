@@ -4657,6 +4657,7 @@ impl<'db> CallableBinding<'db> {
         if mode == CheckTypesMode::Finalize && !should_retry_after_provisional_arity {
             self.check_overloads_deferring_literal_mismatches(
                 db,
+                env,
                 call_arguments.as_ref(),
                 check_types,
             );
@@ -4904,13 +4905,14 @@ impl<'db> CallableBinding<'db> {
     fn check_overloads_deferring_literal_mismatches(
         &mut self,
         db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
         arguments: &CallArguments<'_, 'db>,
         check_types: impl Fn(&mut Binding<'db>),
     ) {
         let mut literal_mismatches = SmallVec::<[_; 4]>::new();
         let mut found_match = false;
         for (_, overload) in self.matching_overloads_mut() {
-            if overload.has_disjoint_literal_argument(db, arguments) {
+            if overload.has_disjoint_literal_argument(db, env, arguments) {
                 literal_mismatches.push(overload);
             } else {
                 check_types(overload);
@@ -11327,6 +11329,7 @@ impl<'db> Binding<'db> {
     fn has_disjoint_literal_argument(
         &self,
         db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
         arguments: &CallArguments<'_, 'db>,
     ) -> bool {
         if self.is_partial_application
@@ -11365,7 +11368,7 @@ impl<'db> Binding<'db> {
                 argument
                     .matched_type(declared, matched.argument_type)
                     .and_then(Type::as_literal_value)
-                    .is_some_and(|actual| actual.is_disjoint_from(db, expected))
+                    .is_some_and(|actual| actual.is_disjoint_from(db, env, expected))
             })
     }
 
