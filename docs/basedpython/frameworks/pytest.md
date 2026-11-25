@@ -13,15 +13,18 @@ basedpython understands pytest's fixture system. fixture parameters are typed fr
 - fixture type mismatches are caught: if a test requests `db: Database` but the fixture provides `Connection`, you'll get a type error
 - builtin fixtures: `tmp_path`, `monkeypatch`, `capsys`, `cache`, and every other fixture pytest's own plugins provide have their declared types
 - plugin fixtures: the fixtures of installed plugins, such as pytest-django's `client` and `db` or pytest-mock's `mocker`, resolve, take the return types they declare and go to their definitions. one that declares none stays untyped. a plugin a `conftest.py` names in `pytest_plugins` counts too, and one disabled by `-p no:<name>` or `--disable-plugin-autoload` in the configuration's `addopts` doesn't
-- yield fixtures: `Iterator[T]` and `Generator[T, ...]` unwrap to `T`
-- async fixtures: `AsyncIterator[T]` unwraps to `T`
+- yield fixtures: a fixture that yields provides what it yields, so `Iterator[T]` and `Generator[T, ...]` unwrap to `T`. one that returns an iterator without yielding provides the iterator, and one with a decorator below `@pytest.fixture` stays untyped, since that decorator decides what it returns
+- async fixtures: pytest itself fails a test that requests an `async def` fixture, so one provides what pytest-asyncio awaits from it, a coroutine's return or an async generator's first yield, when pytest-asyncio is known to run it. that's every async fixture in auto mode (`asyncio_mode = "auto"` in the configuration, or `--asyncio-mode=auto` in its `addopts`), and in any mode the ones `@pytest_asyncio.fixture` declares. otherwise, or when a `conftest.py` or another plugin implements `pytest_fixture_setup` and may set the fixture up in pytest-asyncio's place, the parameter stays untyped
+- `@pytest_asyncio.fixture` declares a fixture as `@pytest.fixture` does, `name=` included, whether or not pytest-asyncio is registered
+- imported fixtures: a fixture a test module or `conftest.py` imports, by name or with a star import, is one it provides, under the name it's imported as unless its decorator names it. a star import leaves out the names that start with an underscore, as python does. an imported name that isn't known to be a fixture is neither typed nor reported
 - test classes: the test methods of a collected `Test*` class are typed and checked like test functions. their requests resolve through the class, its bases and the classes it's nested in before the module, and a class's `parametrize` mark supplies its names to every method. a class decorated with anything but a mark, or whose `pytestmark` or `pytest_generate_tests` may parametrize anything, leaves the names it may supply unreported
-- fixture shadowing: fixtures in the current module take precedence over conftest, and both over plugins. a name a module or conftest imports or assigns is not looked up in plugins
+- fixture shadowing: fixtures in the current module take precedence over conftest, and both over plugins. a name a module or conftest assigns, or imports from something that isn't a fixture, is not looked up in plugins
 - fixture name overrides: `@pytest.fixture(name="custom_name")`
 
 ### test parametrization
 
 - `@pytest.mark.parametrize` checks arity and can validate literal parameter values
+- a name parametrized with `indirect=True`, or listed in `indirect=[...]`, goes to the fixture of that name as `request.param`, so the test receives that fixture's value and the parameter takes its type. a name with no such fixture is reported. an `indirect` that isn't a literal `bool` or a list or tuple of names leaves the parameter untyped
 - basedpython enum variants work as parametrize values
 
 ### transpilation compatibility
@@ -51,7 +54,9 @@ fixtures a plugin creates as it runs, as pytest-factoryboy's `register` does, ca
 
 ### plugins chosen when pytest is run
 
-the plugins a project's files choose are read from them, but `-p` on the command line and the `PYTEST_PLUGINS`, `PYTEST_ADDOPTS` and `PYTEST_DISABLE_PLUGIN_AUTOLOAD` environment variables belong to one run, so they aren't taken into account. the configuration is the one pytest finds for a test module named on the command line
+the plugins a project's files choose are read from them, but `-p` on the command line and the `PYTEST_PLUGINS`, `PYTEST_ADDOPTS` and `PYTEST_DISABLE_PLUGIN_AUTOLOAD` environment variables belong to one run, so they aren't taken into account. the same goes for `--asyncio-mode` on the command line. the configuration is the one pytest finds for a test module named on the command line
+
+pytest 9.2 applies an `-o asyncio_mode=...` in `addopts` to the configuration and earlier versions don't, so a mode such an override changes isn't known, and neither is the mode of native toml configuration, which only pytest 9 and later reads. async fixtures then stay untyped
 
 ### dynamic parametrize arguments
 
