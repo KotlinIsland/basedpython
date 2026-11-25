@@ -274,13 +274,14 @@ pub(super) fn plugin_fixtures<'db>(
     PluginFixtures::Missing
 }
 
-/// The fixtures the classes a method is defined in provide under a name.
-pub(super) enum ClassFixtures<'db> {
-    /// The fixtures of the innermost class whose hierarchy provides one, which are equally viable.
+/// The fixtures a module, or the classes a method is defined in, provide under a name.
+pub(super) enum ScopeFixtures<'db> {
+    /// The fixtures found, which are equally viable: for classes, those of the innermost class
+    /// whose hierarchy provides one.
     Found(Vec<Definition<'db>>),
     /// None does, and none binds the name to anything that may be a fixture.
     Missing,
-    /// A class may provide one the model does not read.
+    /// One may provide a fixture the model does not read.
     Undetermined,
 }
 
@@ -304,22 +305,57 @@ pub(super) fn class_fixtures<'db>(
     db: &'db dyn Db,
     requester: Definition<'db>,
     name: &Name,
-) -> ClassFixtures<'db> {
+) -> ScopeFixtures<'db> {
     for class in enclosing_classes(db, requester) {
         let Some(class) = original_class_type(db, class) else {
-            return ClassFixtures::Undetermined;
+            return ScopeFixtures::Undetermined;
         };
         let search_scope = FixtureSearchScope::Class(class);
         if binds_unread_fixture(db, name, search_scope) || may_provide_any_fixture(db, search_scope)
         {
-            return ClassFixtures::Undetermined;
+            return ScopeFixtures::Undetermined;
         }
         let fixtures = fixtures_in_search_scope(db, name, requester, search_scope);
         if !fixtures.is_empty() {
-            return ClassFixtures::Found(fixtures.into_keys().collect());
+            return ScopeFixtures::Found(fixtures.into_keys().collect());
         }
     }
-    ClassFixtures::Missing
+    ScopeFixtures::Missing
+}
+
+/// Resolves `name` among the fixtures a module, a test module or a `conftest.py`, provides: those
+/// it declares and those it imports, each under the name pytest finds it by.
+///
+/// Pytest takes every attribute of the module that holds a fixture, however it came to hold it, and
+/// names the fixture by that attribute unless its decorator names it:
+///
+/// ```py
+/// from helpers import resource  # a fixture named `resource`
+/// from helpers import resource as other  # a fixture named `other`
+/// from helpers import *  # every public fixture of `helpers`, by its name there
+/// ```
+///
+/// `requester` is the function asking for the fixture, which never fulfils its own request.
+pub(super) fn module_fixtures<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    name: &Name,
+    requester: Definition<'db>,
+) -> ScopeFixtures<'db> {
+    if module_may_bind_fixture(db, file, name.as_str(), requester) {
+        return ScopeFixtures::Undetermined;
+    }
+    let fixtures = fixtures_in_search_scope(
+        db,
+        name,
+        requester,
+        FixtureSearchScope::Scope(global_scope(db, file)),
+    );
+    if fixtures.is_empty() {
+        ScopeFixtures::Missing
+    } else {
+        ScopeFixtures::Found(fixtures.into_keys().collect())
+    }
 }
 
 /// Returns whether a plugin binds `name` to something that may be a fixture but is not recognized as
@@ -556,15 +592,56 @@ pub(super) fn has_unresolved_star_import(
     visitor.unresolved
 }
 
+/// The bindings of a module's scope that expose a fixture as `name`, with only the exposures that
+/// may exist at runtime.
+///
+/// Answering infers each such fixture, and under inferred signatures a fixture's body asks which
+/// fixture its parameters resolve to, so fixtures of one module that request each other meet in a
+/// cycle. No fixtures is the right thing to start that fixpoint from: a fixture whose own signature
+/// is still being computed cannot yet say what it provides.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Salsa requires owned query keys, and lint expectations cannot observe diagnostics from the generated function"
+)]
+#[salsa::tracked(
+    returns(deref),
+    cycle_initial = |_, _, _, _, _| Box::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn module_fixture_candidates<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    name: Name,
+) -> Box<[FixtureNameCandidate<'db>]> {
+    fixture_name_candidates(db, scope)
+        .iter()
+        .filter_map(|candidate| {
+            let exposures: Box<[FixtureExposure<'db>]> = candidate
+                .exposures
+                .iter()
+                .filter(|exposure| {
+                    exposure.name == name && exposure_may_exist_at_runtime(db, exposure)
+                })
+                .cloned()
+                .collect();
+            (!exposures.is_empty()).then(|| FixtureNameCandidate {
+                name: candidate.name.clone(),
+                exposures,
+            })
+        })
+        .collect()
+}
+
 /// Returns whether a module, a test module or a `conftest.py`, may bind a fixture called `name` in a
-/// way that is not one of its own decorated functions, such as by importing it. `requester`, the
-/// function asking for the fixture, never fulfils its own request.
+/// way the model does not read: other than by declaring one, or importing one from where it is
+/// declared. `requester`, the function asking for the fixture, never fulfils its own request.
 pub(super) fn module_may_bind_fixture<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     name: &str,
     requester: Definition<'db>,
 ) -> bool {
+    let symbol_name = Name::new(name);
     let scope = global_scope(db, file);
     let table = place_table(db, scope);
     let binds_name = table.symbol_id(name).is_some_and(|symbol| {
@@ -572,6 +649,9 @@ pub(super) fn module_may_bind_fixture<'db>(
         bindings
             .filter_map(|binding| binding.binding.definition())
             .filter(|definition| *definition != requester)
+            .filter(|definition| {
+                exposures_contributed_by_definition(db, *definition, &symbol_name).is_empty()
+            })
             .any(|definition| {
                 let module = parsed_module(db, definition.python_file(db)).load(db);
                 match definition.kind(db) {
@@ -1596,15 +1676,41 @@ fn fixtures_in_search_scope<'db>(
     requester: Definition<'db>,
     search_scope: FixtureSearchScope<'db>,
 ) -> FxIndexMap<Definition<'db>, Vec<FixtureExposure<'db>>> {
-    let search_scopes = search_scope.scopes(db);
+    match search_scope {
+        FixtureSearchScope::Scope(scope) if scope.node(db).scope_kind().is_module() => {
+            select_fixtures(
+                name,
+                requester,
+                std::iter::once(module_fixture_candidates(db, scope, name.clone())),
+                |_| true,
+            )
+        }
+        _ => select_fixtures(
+            name,
+            requester,
+            search_scope
+                .scopes(db)
+                .map(|scope| fixture_name_candidates(db, scope)),
+            |exposure| exposure_may_exist_at_runtime(db, exposure),
+        ),
+    }
+}
 
+/// Selects the fixtures exposed as `name` among the candidates of each scope searched, an earlier
+/// scope's name shadowing a later one's, as [`fixtures_in_search_scope`] describes.
+fn select_fixtures<'a, 'db: 'a>(
+    name: &Name,
+    requester: Definition<'db>,
+    scopes: impl Iterator<Item = &'a [FixtureNameCandidate<'db>]>,
+    may_exist_at_runtime: impl Fn(&FixtureExposure<'db>) -> bool,
+) -> FxIndexMap<Definition<'db>, Vec<FixtureExposure<'db>>> {
     let mut seen_names = FxHashSet::default();
     let mut winning_name: Option<&Name> = None;
     let mut fixtures: FxIndexMap<Definition<'db>, Vec<FixtureExposure<'db>>> =
         FxIndexMap::default();
 
-    for scope in search_scopes {
-        for name_candidate in fixture_name_candidates(db, scope) {
+    for candidates in scopes {
+        for name_candidate in candidates {
             let symbol_name = &name_candidate.name;
             // A name supplied by an earlier scope shadows the same name here.
             if !seen_names.insert(symbol_name) {
@@ -1616,7 +1722,7 @@ fn fixtures_in_search_scope<'db>(
                 if *name != exposure.name
                     // A fixture definition cannot fulfill a request for itself
                     || requester == exposure.fixture
-                    || !exposure_may_exist_at_runtime(db, exposure)
+                    || !may_exist_at_runtime(exposure)
                 {
                     continue;
                 }

@@ -155,6 +155,114 @@ def test_it(shared: int, overridden: str, local: bytes) -> None:
     reveal_type(local)  # revealed: bytes
 ```
 
+## A fixture a module imports
+
+pytest takes every attribute of a test module or `conftest.py` that holds a fixture, so a fixture it
+imports is one it provides, under the name it is imported as unless its decorator names it. A star
+import leaves out the names that start with an underscore. A name an import binds that is not known
+to be a fixture is left gradual, and unreported.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`helpers.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def imported() -> int:
+    return 1
+
+@pytest.fixture
+def explicit() -> bytes:
+    return b""
+
+@pytest.fixture
+def aliased() -> str:
+    return ""
+
+@pytest.fixture(name="named")
+def _make_named() -> bool:
+    return True
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def imported() -> list[int]:
+    return []
+```
+
+`test_star.py`:
+
+```py
+from helpers import *
+
+def test_it(imported) -> None:
+    # the module's own fixture shadows the `conftest.py` one
+    reveal_type(imported)  # revealed: int
+
+def test_underscored(named) -> None:  # error: [unknown-fixture] "No fixture named `named` is defined"
+    ...
+```
+
+`test_explicit.py`:
+
+```py
+from helpers import explicit, _make_named
+from helpers import aliased as alias
+from unknown_module import unknown  # error: [import-not-found]
+
+def test_it(explicit, alias, named, unknown) -> None:
+    reveal_type(explicit)  # revealed: bytes
+    reveal_type(alias)  # revealed: str
+    reveal_type(named)  # revealed: bool
+    reveal_type(unknown)  # revealed: unknown@test_it
+
+def test_original_name(aliased) -> None:  # error: [unknown-fixture] "No fixture named `aliased` is defined"
+    ...
+```
+
 ## An unknown fixture is reported
 
 A parameter that resolves to no fixture — in the module, the `conftest.py` chain, or any plugin the

@@ -21,7 +21,7 @@ use ruff_db::files::{File, FilePath, system_path_to_file};
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
@@ -50,49 +50,23 @@ pub(in crate::types) struct ResolvedFixture<'db> {
     pub(in crate::types) definition: Option<Definition<'db>>,
 }
 
-/// what a `@pytest.fixture` decorator declares about a function.
-struct FixtureMarker {
-    /// the fixture's name, when overridden by `@pytest.fixture(name="...")`
-    /// with a literal string; `None` otherwise (the function name is used)
-    name_override: Option<Name>,
-}
-
 /// `true` if `function` is decorated with `@pytest.fixture` (bare or called).
 pub(in crate::types) fn is_fixture_function<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
 ) -> bool {
-    fixture_marker(db, function).is_some()
-}
-
-fn fixture_marker<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> Option<FixtureMarker> {
-    let file = function.file(db);
-    let definition = function.definition(db);
     let module = parsed_module(db, function.python_file(db)).load(db);
-    let node = function.node(db, file, &module);
-    let types = infer_definition_types(db, definition);
+    let node = function.node(db, function.file(db), &module);
+    let types = infer_definition_types(db, function.definition(db));
 
-    node.decorator_list.iter().find_map(|decorator| {
-        match &decorator.expression {
+    node.decorator_list.iter().any(|decorator| {
+        let marker = match &decorator.expression {
             // `@pytest.fixture(scope=..., name=...)`: the marker is the callee
-            ast::Expr::Call(call) => {
-                if !is_pytest_fixture(db, types.expression_type(&call.func)) {
-                    return None;
-                }
-                let name_override = call.arguments.find_keyword("name").and_then(|keyword| {
-                    definition_expression_type(db, definition, &keyword.value)
-                        .as_string_literal()
-                        .map(|literal| Name::new(literal.value(db)))
-                });
-                Some(FixtureMarker { name_override })
-            }
+            ast::Expr::Call(call) => call.func.as_ref(),
             // `@pytest.fixture`
-            expression => {
-                is_pytest_fixture(db, types.expression_type(expression)).then_some(FixtureMarker {
-                    name_override: None,
-                })
-            }
-        }
+            expression => expression,
+        };
+        is_pytest_fixture(db, types.expression_type(marker))
     })
 }
 
@@ -102,51 +76,6 @@ fn is_pytest_fixture<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
         Type::FunctionLiteral(function)
             if function.known(db).is_some_and(KnownFunction::declares_pytest_fixture)
     )
-}
-
-/// the fixtures a file defines at module level, keyed by fixture name.
-///
-/// this reads only decorator resolution and each candidate's signature, so a
-/// consumer does not drag whole-module inference in. a later definition of the
-/// same name wins, mirroring python rebinding.
-///
-/// a signature is not always cheap, though: under `infer-unannotated-signatures`
-/// an unannotated one is recovered from its body, and a body in this very module
-/// asks which fixture its parameters resolve to — so the two meet in a cycle.
-/// no fixtures is the right thing to start that fixpoint from: a test whose own
-/// signature is still being computed cannot be the fixture another one wants.
-#[salsa::tracked(
-    returns(ref),
-    cycle_initial = |_, _, _, _| FxHashMap::default(),
-    heap_size = ruff_memory_usage::heap_size,
-)]
-pub(in crate::types) fn module_fixtures<'db>(
-    db: &'db dyn Db,
-    file: ProgramFile<'db>,
-) -> FxHashMap<Name, FunctionType<'db>> {
-    let parsed = parsed_module(db, file.python_file(db)).load(db);
-    let index = semantic_index(db, file);
-
-    let mut fixtures = FxHashMap::default();
-    for statement in parsed.suite() {
-        let ast::Stmt::FunctionDef(function_node) = statement else {
-            continue;
-        };
-        let definition = index.expect_single_definition(function_node);
-        let Some(function) = infer_definition_types(db, definition).function_type(definition)
-        else {
-            continue;
-        };
-        let Some(marker) = fixture_marker(db, function) else {
-            continue;
-        };
-        let name = marker
-            .name_override
-            .unwrap_or_else(|| function_node.name.id.clone());
-        fixtures.insert(name, function);
-    }
-    fixtures.shrink_to_fit();
-    fixtures
 }
 
 /// the `conftest.py` files that apply to `file`, nearest first.
@@ -201,7 +130,7 @@ pub(in crate::types) fn resolve_fixture<'db>(
 ) -> FixtureResolution<'db> {
     let file = env.program_file_of(db, function.file(db));
     match fixtures::class_fixtures(db, function.definition(db), &Name::new(name)) {
-        fixtures::ClassFixtures::Found(definitions) => {
+        fixtures::ScopeFixtures::Found(definitions) => {
             let provided: Option<Vec<_>> = definitions
                 .iter()
                 .map(|definition| {
@@ -213,8 +142,8 @@ pub(in crate::types) fn resolve_fixture<'db>(
                 definition: definitions.first().copied(),
             });
         }
-        fixtures::ClassFixtures::Undetermined => return FixtureResolution::Undetermined,
-        fixtures::ClassFixtures::Missing => {}
+        fixtures::ScopeFixtures::Undetermined => return FixtureResolution::Undetermined,
+        fixtures::ScopeFixtures::Missing => {}
     }
 
     let modules: Vec<_> = std::iter::once(file)
@@ -226,27 +155,28 @@ pub(in crate::types) fn resolve_fixture<'db>(
         .collect();
     let mut may_be_bound_otherwise = false;
     for module in &modules {
-        if let Some(fixture) = module_fixtures(db, *module).get(name)
-            // an override asks for the fixture it overrides
-            && fixture.definition(db) != function.definition(db)
-        {
-            return if may_be_bound_otherwise {
-                FixtureResolution::Undetermined
-            } else {
-                FixtureResolution::Resolved(ResolvedFixture {
-                    provided_type: fixture_value_type(
-                        db,
-                        env,
-                        file,
-                        fixture.definition(db),
-                        FixtureSource::Project,
-                    ),
-                    definition: Some(fixture.definition(db)),
-                })
-            };
+        // an override asks for the fixture it overrides, which `module_fixtures` never answers
+        // with the requester itself
+        match fixtures::module_fixtures(db, *module, &Name::new(name), function.definition(db)) {
+            fixtures::ScopeFixtures::Found(definitions) => {
+                if may_be_bound_otherwise {
+                    return FixtureResolution::Undetermined;
+                }
+                let provided: Option<Vec<_>> = definitions
+                    .iter()
+                    .map(|definition| {
+                        fixture_value_type(db, env, file, *definition, FixtureSource::Project)
+                    })
+                    .collect();
+                return FixtureResolution::Resolved(ResolvedFixture {
+                    provided_type: provided
+                        .map(|provided| UnionType::from_elements(db, env, provided)),
+                    definition: definitions.first().copied(),
+                });
+            }
+            fixtures::ScopeFixtures::Undetermined => may_be_bound_otherwise = true,
+            fixtures::ScopeFixtures::Missing => {}
         }
-        may_be_bound_otherwise |=
-            fixtures::module_may_bind_fixture(db, *module, name, function.definition(db));
     }
 
     // `request` is injected by pytest itself rather than defined as a
