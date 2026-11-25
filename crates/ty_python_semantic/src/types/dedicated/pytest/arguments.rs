@@ -100,9 +100,8 @@ pub(in crate::types) fn requested_fixture_names<'db>(
             // pytest reads the fixture off its module, or off an instance of its class, and calls
             // the function the fixture decorator was applied to, bound to that instance. a
             // `staticmethod` above the fixture decorator gives back the fixture unbound
-            let unbound_above = match decorators.above_fixture(above) {
-                Some(unbound) => unbound,
-                None => return Box::default(),
+            let Some(unbound_above) = decorators.above_fixture(above) else {
+                return Box::default();
             };
             let receiver = match (enclosing_class, wrapping.descriptor) {
                 // a module's attribute is never bound, and pytest does not take a `staticmethod`
@@ -196,6 +195,15 @@ struct Wrapping {
     patched: usize,
 }
 
+/// what a decorator passes the function it wraps, as a `unittest.mock` patch
+enum MockPatch {
+    NotAPatch,
+    /// this many mocks, ahead of pytest's arguments
+    Passes(usize),
+    /// a patch, passing a number of mocks that cannot be read
+    Unread,
+}
+
 struct Decorators<'a, 'db> {
     db: &'db dyn Db,
     env: &'a ProgramEnvironment<'db>,
@@ -233,9 +241,12 @@ impl<'db> Decorators<'_, 'db> {
                     wrapping.descriptor = Some(Descriptor::Class);
                 }
                 _ => match self.mock_patch(decorator) {
-                    Some(supplied) => wrapping.patched += supplied?,
-                    None if is_def && self.gives_back_its_argument(decorator) => continue,
-                    None => return None,
+                    MockPatch::Passes(supplied) => wrapping.patched += supplied,
+                    MockPatch::Unread => return None,
+                    MockPatch::NotAPatch if is_def && self.gives_back_its_argument(decorator) => {
+                        continue;
+                    }
+                    MockPatch::NotAPatch => return None,
                 },
             }
             is_def = false;
@@ -264,14 +275,14 @@ impl<'db> Decorators<'_, 'db> {
     }
 
     /// how many mocks `decorator`, a `unittest.mock` patch, passes the function it wraps ahead of
-    /// pytest's arguments, or `Some(None)` when that cannot be read. `None` for any other decorator
+    /// pytest's arguments
     ///
     /// a patch passes one when its `new` is the `mock.DEFAULT` sentinel, as it is when left out,
     /// and pytest counts those it passes so (`num_mock_patch_args`). `patch.multiple` passes what
     /// it makes by keyword and `patch.dict` passes nothing; both wrap the function all the same
-    fn mock_patch(&self, decorator: &ast::Decorator) -> Option<Option<usize>> {
+    fn mock_patch(&self, decorator: &ast::Decorator) -> MockPatch {
         let ast::Expr::Call(call) = &decorator.expression else {
-            return None;
+            return MockPatch::NotAPatch;
         };
         let definition = self.function.definition(self.db);
         let is_patcher = |expression: &ast::Expr| {
@@ -290,11 +301,11 @@ impl<'db> Decorators<'_, 'db> {
         {
             match method.attr.as_str() {
                 "object" => 2,
-                "multiple" | "dict" => return Some(Some(0)),
-                _ => return None,
+                "multiple" | "dict" => return MockPatch::Passes(0),
+                _ => return MockPatch::NotAPatch,
             }
         } else {
-            return None;
+            return MockPatch::NotAPatch;
         };
 
         if call.arguments.args.iter().any(ast::Expr::is_starred_expr)
@@ -304,10 +315,10 @@ impl<'db> Decorators<'_, 'db> {
                 .iter()
                 .any(|keyword| keyword.arg.is_none())
         {
-            return Some(None);
+            return MockPatch::Unread;
         }
         let Some(new) = call.arguments.find_argument_value("new", new_position) else {
-            return Some(Some(1));
+            return MockPatch::Passes(1);
         };
         // the stubs leave `DEFAULT` dynamic, so only a `new` that cannot be the sentinel is known
         // not to be it
@@ -323,7 +334,11 @@ impl<'db> Decorators<'_, 'db> {
         let is_not_sentinel = sentinel
             .zip(self.types.expression_type(new))
             .is_some_and(|(sentinel, new)| new.is_disjoint_from(self.db, self.env, sentinel));
-        Some(is_not_sentinel.then_some(0))
+        if is_not_sentinel {
+            MockPatch::Passes(0)
+        } else {
+            MockPatch::Unread
+        }
     }
 
     /// whether `decorator`, applied to the `def`, gives back that very function: its type says the
