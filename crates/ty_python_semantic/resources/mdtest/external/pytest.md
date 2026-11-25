@@ -146,6 +146,25 @@ def test_it(value) -> None:
     reveal_type(value)  # revealed: value@test_it
 ```
 
+The same holds of a name a `pytest_generate_tests` hook parametrizes directly:
+
+`test_hook_parametrized.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def value() -> int:
+    return 1
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    if "value" in metafunc.fixturenames:
+        metafunc.parametrize("value", ["a"])
+
+def test_it(value) -> None:
+    reveal_type(value)  # revealed: value@test_it
+```
+
 ## A `pytest_generate_tests` hook supplies the names it parametrizes
 
 A name a hook parametrizes directly needs no fixture, and every other name still does.

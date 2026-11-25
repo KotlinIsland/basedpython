@@ -1959,6 +1959,80 @@ def test_mixed(other, value) -> None:
     reveal_type(value)  # revealed: int
 ```
 
+pytest gives a name parametrized directly a fixture of its own, which it finds before any other, so
+the same holds of a name a `pytest_generate_tests` hook or a `pytestmark` parametrizes, wherever the
+fixture it shadows is declared:
+
+`test_hook.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def value() -> int:
+    return 1
+
+def pytest_generate_tests(metafunc):
+    if "value" in metafunc.fixturenames:
+        metafunc.parametrize("value", ["a"])
+
+def test_it(value) -> None:
+    reveal_type(value)  # revealed: value@test_it
+```
+
+`test_pytestmark.py`:
+
+```py
+import pytest
+
+pytestmark = pytest.mark.parametrize("value", ["a"])
+
+@pytest.fixture
+def value() -> int:
+    return 1
+
+def test_it(value) -> None:
+    reveal_type(value)  # revealed: value@test_it
+```
+
+`test_class_hook.py`:
+
+```py
+import pytest
+
+class TestHook:
+    @pytest.fixture
+    def value(self) -> int:
+        return 1
+
+    def pytest_generate_tests(self, metafunc):
+        metafunc.parametrize("value", ["a"])
+
+    def test_it(self, value) -> None:
+        reveal_type(value)  # revealed: value@test_it
+```
+
+`hooked/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def value() -> int:
+    return 1
+
+def pytest_generate_tests(metafunc):
+    if "value" in metafunc.fixturenames:
+        metafunc.parametrize("value", ["a"])
+```
+
+`hooked/test_conftest_hook.py`:
+
+```py
+def test_it(value) -> None:
+    reveal_type(value)  # revealed: value@test_it
+```
+
 ## An indirectly parametrized name takes its fixture's type
 
 A name `parametrize` passes indirectly goes to the fixture of that name as `request.param`, and the

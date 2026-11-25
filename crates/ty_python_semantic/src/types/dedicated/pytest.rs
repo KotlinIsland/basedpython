@@ -127,6 +127,12 @@ pub(in crate::types) fn resolve_fixture<'db>(
     name: &str,
 ) -> FixtureResolution<'db> {
     let file = env.program_file_of(db, function.file(db));
+    let conftests = searched_conftests(db, env, file);
+    // pytest gives a name parametrized directly a fixture of its own, which it finds before any
+    // other
+    if may_be_supplied_otherwise(db, env, function, file, &conftests, &Name::new(name)) {
+        return FixtureResolution::Undetermined;
+    }
     match fixtures::class_fixtures(db, function.definition(db), &Name::new(name)) {
         fixtures::ScopeFixtures::Found(definitions) => {
             let provided: Option<Vec<_>> = definitions
@@ -144,9 +150,7 @@ pub(in crate::types) fn resolve_fixture<'db>(
         fixtures::ScopeFixtures::Missing => {}
     }
 
-    let modules: Vec<_> = std::iter::once((file, true))
-        .chain(searched_conftests(db, env, file))
-        .collect();
+    let modules: Vec<_> = std::iter::once((file, true)).chain(conftests).collect();
     let mut may_be_bound_otherwise = false;
     for (module, loaded_by_every_session) in &modules {
         // an override asks for the fixture it overrides, which `module_fixtures` never answers
@@ -187,20 +191,6 @@ pub(in crate::types) fn resolve_fixture<'db>(
     }
 
     if may_be_bound_otherwise
-        || modules.iter().any(|(module, _)| {
-            generated::module_generated_arguments(db, *module)
-                .as_ref()
-                .is_some_and(|arguments| arguments.may_supply(name))
-        })
-        || fixtures::enclosing_classes(db, function.definition(db))
-            .next()
-            .is_some_and(|class| {
-                original_class_type(db, class).is_none_or(|class| {
-                    generated::class_generated_arguments(db, class)
-                        .is_some_and(|arguments| arguments.may_supply(name))
-                })
-            })
-        || arguments_may_be_supplied_otherwise(db, env, function)
         // which session a module of fixtures that is neither a test module nor a `conftest.py` is
         // part of depends on what names it as a plugin
         || !is_test_file(db, function.file(db))
@@ -226,6 +216,39 @@ pub(in crate::types) fn resolve_fixture<'db>(
         fixtures::PluginFixtures::Missing => FixtureResolution::Missing,
         fixtures::PluginFixtures::Undetermined => FixtureResolution::Undetermined,
     }
+}
+
+/// whether something other than a fixture may pass the argument `name` of `function`: a
+/// `pytest_generate_tests` hook of its module, of a `conftest.py` that applies to it, of a plugin or
+/// of the class it is collected from, or a mark or class decorator (see
+/// [`arguments_may_be_supplied_otherwise`])
+fn may_be_supplied_otherwise<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    function: FunctionType<'db>,
+    file: ProgramFile<'db>,
+    conftests: &[(ProgramFile<'db>, bool)],
+    name: &Name,
+) -> bool {
+    std::iter::once(file)
+        .chain(conftests.iter().map(|(conftest, _)| *conftest))
+        .any(|module| {
+            generated::module_generated_arguments(db, module)
+                .as_ref()
+                .is_some_and(|arguments| arguments.may_supply(name))
+        })
+        || plugins::session_plugins(db, file)
+            .iter()
+            .any(|session| session.generates(name))
+        || fixtures::enclosing_classes(db, function.definition(db))
+            .next()
+            .is_some_and(|class| {
+                original_class_type(db, class).is_none_or(|class| {
+                    generated::class_generated_arguments(db, class)
+                        .is_some_and(|arguments| arguments.may_supply(name))
+                })
+            })
+        || arguments_may_be_supplied_otherwise(db, env, function)
 }
 
 /// where a fixture is declared, which decides what its type is read from
