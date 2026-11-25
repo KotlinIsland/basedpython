@@ -32,7 +32,9 @@ basedpython understands pytest's fixture system. fixture parameters are typed fr
 
 ### plugins that cannot be read
 
-any fixture may come from a plugin that can't be read: one whose entry point names a compiled module, one named by a `pytest_plugins` that is computed or changed, one that makes a fixture by other means than pytest's decorator, or one that supplies arguments through a `pytest_generate_tests` hook, as pytest-asyncio does. a parameter no other fixture satisfies is then neither reported as unknown nor typed. the same goes for a test under a decorator that isn't a mark, such as `mock.patch` or hypothesis' `given`, and for a plugin blocked in native toml configuration, which only pytest 9 and later reads
+any fixture may come from a plugin that can't be read: one whose entry point names a compiled module, one named by a `pytest_plugins` that is computed or changed, one that makes a fixture by other means than pytest's decorator, or one whose `pytest_generate_tests` hook hands `metafunc` to other code, as pytest-asyncio's does. a parameter no other fixture satisfies is then neither reported as unknown nor typed. the same goes for a test under a decorator that isn't a mark, such as `mock.patch` or hypothesis' `given`, and for a plugin blocked in native toml configuration, which only pytest 9 and later reads
+
+a `pytest_generate_tests` hook that only calls `metafunc.parametrize` with names it spells, and reads nothing else of `metafunc` than `fixturenames`, leaves just those names unreported, and a name it parametrizes with `indirect=True` still needs a fixture. a fixture whose name is an f-string, such as `name=f"_{scope}_runner"`, leaves unreported only the names its literal text matches
 
 fixtures a plugin creates as it runs, as pytest-factoryboy's `register` does, can't be seen, and neither can a plugin registered with `pluginmanager.register`, so a parameter asking for one may be reported
 
