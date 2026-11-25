@@ -14,7 +14,7 @@ mod arguments;
 pub(crate) mod bind;
 pub(super) use arguments::{Argument, CallArguments};
 pub(super) use bind::{
-    Binding, Bindings, CallDiagnosticOverride, CallableBinding, MatchedArgument,
+    ArgumentParameter, Binding, Bindings, CallDiagnosticOverride, CallableBinding, MatchedArgument,
 };
 
 /// The return type and deprecations retained from operator resolution.

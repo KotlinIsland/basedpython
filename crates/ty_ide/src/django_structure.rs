@@ -1973,7 +1973,9 @@ mod tests {
                              db_constraint=True, **kwargs): ...
 
             class OneToOneField(ForeignKey):
-                def __init__(self, to, on_delete, to_field=None, **kwargs): ...
+                def __init__(self, to, on_delete, to_field=None, **kwargs):
+                    kwargs['unique'] = True
+                    super().__init__(to, on_delete, to_field=to_field, **kwargs)
 
             class ManyToManyField(RelatedField):
                 def __init__(self, to, related_name=None, related_query_name=None,
@@ -3463,6 +3465,26 @@ mod tests {
             [
                 "    field parent @ shop/models.py:5 ForeignKey foreignKey -> store.Node @ shop/models.py:4 reverse store_node_children",
                 "    field parent @ shop/models.py:8 ForeignKey foreignKey -> board.Pin @ shop/models.py:7 reverse board_pins",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_related_name_a_constructor_hands_on_through_its_kwargs_names_the_accessor() {
+        let test = shop(
+            "",
+            "
+            from django.db import models
+
+            class Person(models.Model):
+                twin = models.OneToOneField('self', on_delete=models.CASCADE, related_name='mirror')
+            ",
+            "",
+        );
+        assert_eq!(
+            lines(&test, "    field"),
+            [
+                "    field twin @ shop/models.py:5 OneToOneField oneToOne -> shop.Person @ shop/models.py:4 reverse mirror",
             ]
         );
     }

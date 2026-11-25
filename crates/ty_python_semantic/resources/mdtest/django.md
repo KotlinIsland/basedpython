@@ -759,6 +759,116 @@ reveal_type(author.profile)  # revealed: Profile
 author.proofreader_set
 ```
 
+## Reverse accessors without stubs
+
+Without stubs, a field's keywords are read through django's own constructors as they hand them on:
+`OneToOneField` takes `related_name` into `**kwargs` and hands it to `ForeignKey`. A field class of
+the project's own is read the same way. A manager accessor's class is one django builds as it adds
+the accessor, which only the stubs describe, so it is `Unknown`.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/db/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/__init__.py`:
+
+```py
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField
+from django.db.models.fields.related import ForeignKey as ForeignKey, OneToOneField as OneToOneField
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/base.py`:
+
+```py
+class Model:
+    def __init__(self, *args, **kwargs):
+        pass
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/fields/__init__.py`:
+
+```py
+class Field:
+    def __init__(self, verbose_name=None, name=None, primary_key=False, null=False, unique=False):
+        self.null = null
+
+class IntegerField(Field):
+    pass
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/fields/related.py`:
+
+```py
+from django.db.models.fields import Field
+
+class RelatedField(Field):
+    def __init__(self, related_name=None, related_query_name=None, **kwargs):
+        super().__init__(**kwargs)
+
+class ForeignKey(RelatedField):
+    def __init__(self, to, on_delete=None, related_name=None, related_query_name=None, parent_link=False, **kwargs):
+        super().__init__(related_name=related_name, related_query_name=related_query_name, **kwargs)
+
+class OneToOneField(ForeignKey):
+    def __init__(self, to, on_delete=None, **kwargs):
+        kwargs["unique"] = True
+        super().__init__(to, on_delete, **kwargs)
+```
+
+`main.py`:
+
+```py
+# error: [missing-framework-stubs]
+from django.db import models
+
+class HiddenFK(models.ForeignKey):
+    def __init__(self, to, **kwargs):
+        kwargs["related_name"] = "+"
+        super().__init__(to, **kwargs)
+
+class PassFK(models.ForeignKey):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+class Author(models.Model):
+    name = models.IntegerField()
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, related_name="books")
+
+class Profile(models.Model):
+    author = models.OneToOneField(Author, related_name="bio")
+
+class Review(models.Model):
+    author = PassFK(Author, None, "reviews")
+
+class Note(models.Model):
+    author = HiddenFK(Author, related_name="notes")
+
+author = Author()
+reveal_type(author.books)  # revealed: Unknown
+reveal_type(author.bio)  # revealed: Profile
+reveal_type(author.reviews)  # revealed: Unknown
+
+# error: [missing-attribute]
+author.profile
+
+# error: [missing-attribute]
+author.notes
+```
+
 ## Lookup / create / field-name validation
 
 The queryset DSL is validated against the field list: unknown fields error, known lookups check

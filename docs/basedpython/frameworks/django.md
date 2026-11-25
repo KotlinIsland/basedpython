@@ -19,6 +19,7 @@ basedpython supports django models. the type checker understands django's unanno
 - reverse accessors: `author.book_set` resolves to `RelatedManager[Book]`
     - a relation to `"self"` or to the model's own name gives the model its own reverse accessor, so `ForeignKey("self", related_name="children")` gives `node.children`. one declared on an abstract model relates each concrete model inheriting it to itself. a symmetrical many-to-many relation to the model, which `ManyToManyField("self")` is unless `symmetrical=False`, has none
     - an `"app_label.Model"` reference names the model itself when the label is its own. the label is the model's `Meta.app_label`, or else the label of the app holding its module, which only the app registry knows, so without a `Meta.app_label` the accessor may be there
+    - a field class of the project's own is read through its `__init__` as it hands its arguments on to django's: `super().__init__(*args, **kwargs)` passes everything on, a key it sets in `kwargs` replaces the caller's, one it gives with `kwargs.setdefault` keeps it, and a parameter of its own reaches django's as it is passed on, its default included. an `__init__` that hands them on any other way, more than once, or not as a statement of its body leaves the relation's name and target unread
     - a related name with `%(app_label)s` is formatted with the model's `Meta.app_label`. without one the label is the app registry's, so `related_name="%(app_label)s_comments"` gives every accessor some label spells, `blog_comments` among them, and a lookup segment it could spell is not reported
 - primary keys: `id` is auto-synthesized; `pk` is an alias
 - multi-table inheritance: a model inheriting from a concrete model has the one-to-one link django adds to it, `place_ptr` for a parent `Place`, and its `place_ptr_id` attname, as attributes, constructor keywords and lookup fields
@@ -180,6 +181,8 @@ uv add django-stubs
 ```
 
 basedpython will notify you if django is installed without django-stubs.
+
+without them, a relation's keywords are still read as django reads them, those a field's constructor hands on to the one it extends through `**kwargs` included: `OneToOneField(..., related_name="bio")` names the accessor `bio`, as with the stubs. a manager accessor, `author.book_set`, is there but `Unknown`, as django builds its class when it adds the accessor and only the stubs describe it
 
 ## limitations and workarounds
 

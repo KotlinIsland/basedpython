@@ -15,7 +15,8 @@ use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
-use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+use ruff_python_ast::statement_visitor::{self, StatementVisitor};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{KnownModule, file_to_module};
@@ -29,14 +30,16 @@ use ty_python_core::{
 use crate::place::{Place, known_module_symbol, place_from_bindings};
 use crate::stub_mapping::runtime_class_body;
 use crate::types::ProgramEnvironment;
-use crate::types::call::{Argument, CallArguments};
+use crate::types::call::{Argument, ArgumentParameter, CallArguments};
 use crate::types::class::{CodeGeneratorKind, Field, FieldKind};
 use crate::types::creation::{
     self, CertainlyRunIndex, RunList, Statement, binding_type_in, class_statement,
     definition_reading,
 };
 use crate::types::function::FunctionType;
-use crate::types::infer::{infer_creation_definition_types, original_class_type};
+use crate::types::infer::{
+    infer_complete_scope_types, infer_creation_definition_types, original_class_type,
+};
 use crate::types::list_members::all_end_of_scope_members;
 use crate::types::member::class_member;
 use crate::types::name_fallback::claimed_by_name_resolution;
@@ -607,84 +610,324 @@ fn field_facts_in<'db>(
         });
     let string_argument = |name: &str| match arguments.get(name) {
         BoundArgument::Absent => StringArgument::Absent,
-        BoundArgument::Given(value) => reading
-            .expression_type(db, definition, value)
-            .as_string_literal()
+        bound => bound
+            .value_type(db, definition, reading)
+            .and_then(Type::as_string_literal)
             .map_or(StringArgument::Dynamic, |literal| {
                 StringArgument::Literal(literal.value(db).into())
             }),
-        BoundArgument::Unreadable => StringArgument::Dynamic,
+    };
+    let truth = |bound: BoundArgument<'_, 'db>| {
+        let env = &reading.environment(db, definition);
+        match bound.value_type(db, definition, reading)?.bool(db, env) {
+            Truthiness::AlwaysTrue => Some(true),
+            Truthiness::AlwaysFalse => Some(false),
+            Truthiness::Ambiguous | Truthiness::Uninhabited => None,
+        }
     };
     // django reads `parent_link` for its truth value
     facts.parent_link = match arguments.get("parent_link") {
         BoundArgument::Absent => Some(false),
-        BoundArgument::Given(value) => {
-            let env = &reading.environment(db, definition);
-            match reading.expression_type(db, definition, value).bool(db, env) {
-                Truthiness::AlwaysTrue => Some(true),
-                Truthiness::AlwaysFalse => Some(false),
-                Truthiness::Ambiguous | Truthiness::Uninhabited => None,
-            }
-        }
-        BoundArgument::Unreadable => None,
+        bound => truth(bound),
     };
     facts.related_name = string_argument("related_name");
     facts.related_query_name = string_argument("related_query_name");
     facts.to_field = literal_string("to_field").map(Box::from);
     let to = arguments.get("to");
-    facts.lazy_to = match to {
-        BoundArgument::Given(to) => reading
-            .expression_type(db, definition, to)
-            .as_string_literal()
-            .map(|literal| literal.value(db).into()),
-        BoundArgument::Absent | BoundArgument::Unreadable => None,
+    facts.lazy_to = to
+        .value_type(db, definition, reading)
+        .and_then(Type::as_string_literal)
+        .map(|literal| literal.value(db).into());
+    // django's `symmetrical=None` defaults to whether `to` is `"self"`
+    let symmetrical = arguments.get("symmetrical");
+    let defaults = match symmetrical {
+        BoundArgument::Absent => true,
+        bound => bound
+            .value_type(db, definition, reading)
+            .is_some_and(|ty| ty.is_none(db)),
     };
-    facts.symmetrical = match arguments.get("symmetrical") {
-        BoundArgument::Absent | BoundArgument::Given(ast::Expr::NoneLiteral(_)) => match to {
-            BoundArgument::Given(_) => {
+    facts.symmetrical = if defaults {
+        match to {
+            BoundArgument::Given(_) | BoundArgument::Set(_) => {
                 Some(facts.lazy_to.as_deref() == Some(RECURSIVE_RELATIONSHIP))
             }
             BoundArgument::Absent => Some(false),
             BoundArgument::Unreadable => None,
-        },
-        BoundArgument::Given(value) => {
-            let env = &reading.environment(db, definition);
-            match reading.expression_type(db, definition, value).bool(db, env) {
-                Truthiness::AlwaysTrue => Some(true),
-                Truthiness::AlwaysFalse => Some(false),
-                Truthiness::Ambiguous | Truthiness::Uninhabited => None,
-            }
         }
-        BoundArgument::Unreadable => None,
+    } else {
+        truth(symmetrical)
     };
     facts
 }
 
 /// an argument of a field constructor call, found by the parameter of django's
-/// own constructor it binds to
+/// own constructor it reaches
 #[derive(Clone, Copy)]
-enum BoundArgument<'a> {
+enum BoundArgument<'a, 'db> {
     Absent,
+    /// one of the call's own arguments
     Given(&'a ast::Expr),
-    /// it may be given, but where it lands can't be read: a splat may hold it,
-    /// or the field's constructor is not django's own
+    /// a value a constructor between the call and django's sets: one a field
+    /// class's own `__init__` hands on, a default of one of its parameters, or a
+    /// key a constructor sets in the `**kwargs` it hands on
+    Set(Type<'db>),
+    /// it may be given, but what django reads can't be told: a splat may hold it,
+    /// or a constructor hands its arguments on in a way that can't be followed
     Unreadable,
+}
+
+impl<'db> BoundArgument<'_, 'db> {
+    /// the type of the value django reads, an argument of the call read as `reading` reads it
+    fn value_type(
+        self,
+        db: &'db dyn Db,
+        definition: Definition<'db>,
+        reading: ArgumentReading,
+    ) -> Option<Type<'db>> {
+        match self {
+            Self::Given(value) => Some(reading.expression_type(db, definition, value)),
+            Self::Set(ty) => Some(ty),
+            Self::Absent | Self::Unreadable => None,
+        }
+    }
 }
 
 /// the arguments of a field constructor call, bound to the parameters of
 /// django's own constructor
-struct FieldConstructorArguments<'a> {
+struct FieldConstructorArguments<'a, 'db> {
     call: &'a ast::ExprCall,
-    /// the parameter each source-order argument binds to. `None` when the call
-    /// doesn't reach django's constructor as written: the field class, or a class
-    /// between it and django's, defines a constructor of its own, which decides
-    /// where an argument goes; or the call does not bind at all
-    parameters: Option<Vec<Option<Name>>>,
+    /// what reaches the parameters of django's constructors. `None` when the call
+    /// doesn't bind, or a constructor of the field class's own hands its arguments
+    /// on in a way that can't be followed
+    parameters: Option<ReachedParameters<'db>>,
     has_unpacking: bool,
 }
 
-impl<'a> FieldConstructorArguments<'a> {
-    fn bind<'db>(
+/// what reaches the parameters of django's own constructors from a field
+/// constructor call: the call's arguments, as the constructors between the call
+/// and django's hand them on, and the values those constructors set
+///
+/// django reads each parameter of its own constructors, so the first of django's
+/// constructors a value reaches by a parameter's name decides it
+#[derive(Default)]
+struct ReachedParameters<'db> {
+    parameters: FxHashMap<Name, Reached<'db>>,
+    /// whether a parameter none of them names may be given all the same: a
+    /// positional value or a splat went where it can't be followed
+    open: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Reached<'db> {
+    /// the call's argument at this source-order position
+    Argument(usize),
+    Set(Type<'db>),
+    Unreadable,
+}
+
+/// where a value handed to a constructor came from
+#[derive(Clone, Copy)]
+enum Origin<'db> {
+    /// the call's argument at this source-order position
+    Argument(usize),
+    /// a value a constructor between the call and django's set
+    Set(Type<'db>),
+    /// the default of a parameter of one of django's constructors, which django
+    /// reads as the parameter not being given
+    DjangoDefault,
+    Unknown,
+}
+
+/// a value handed to a constructor, as an argument of the call it is handed by
+#[derive(Clone)]
+enum Handed<'db> {
+    Positional(Origin<'db>),
+    Keyword(Name, Origin<'db>),
+    /// a `*` splat of values that can't be told
+    Variadic,
+    /// a `**` splat of keywords that can't be told
+    Keywords,
+}
+
+impl<'db> Handed<'db> {
+    fn origin(&self) -> Origin<'db> {
+        match self {
+            Self::Positional(origin) | Self::Keyword(_, origin) => *origin,
+            Self::Variadic | Self::Keywords => Origin::Unknown,
+        }
+    }
+
+    fn shape(&self) -> Argument<'_> {
+        match self {
+            Self::Positional(_) => Argument::Positional,
+            Self::Keyword(name, _) => Argument::Keyword(name.as_str()),
+            Self::Variadic => Argument::Variadic,
+            Self::Keywords => Argument::Keywords,
+        }
+    }
+}
+
+impl<'db> ReachedParameters<'db> {
+    fn reach(&mut self, parameter: Name, origin: Origin<'db>) {
+        let reached = match origin {
+            Origin::Argument(index) => Reached::Argument(index),
+            Origin::Set(ty) => Reached::Set(ty),
+            Origin::DjangoDefault => return,
+            Origin::Unknown => Reached::Unreadable,
+        };
+        self.parameters.entry(parameter).or_insert(reached);
+    }
+
+    /// `handed` goes where it can't be followed. a keyword keeps its name as it is
+    /// handed on, so it can only reach a parameter of that name; a positional value
+    /// or a splat may reach any
+    fn lose(&mut self, handed: impl IntoIterator<Item = Handed<'db>>) {
+        for handed in handed {
+            match handed {
+                Handed::Keyword(_, Origin::DjangoDefault)
+                | Handed::Positional(Origin::DjangoDefault) => {}
+                Handed::Keyword(name, _) => self.reach(name, Origin::Unknown),
+                Handed::Positional(_) | Handed::Variadic | Handed::Keywords => self.open = true,
+            }
+        }
+    }
+
+    /// binds `handed`, the values a call of `callee` is given, to its parameters,
+    /// and follows what the constructor hands on to the constructor it extends.
+    /// `false` when a constructor not of django's hands its values on in a way that
+    /// can't be followed
+    fn follow(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        callee: Type<'db>,
+        handed: Vec<Handed<'db>>,
+        visited: &mut FxHashSet<FunctionType<'db>>,
+    ) -> bool {
+        let Some(function) = callee_function(db, callee) else {
+            self.lose(handed);
+            return false;
+        };
+        if !visited.insert(function) {
+            self.lose(handed);
+            return false;
+        }
+        let shapes = CallArguments::from_argument_shapes(handed.iter().map(Handed::shape));
+        let Some(matched) = callee
+            .bindings(db, env)
+            .match_parameters(db, env, &shapes)
+            .plain_callee_parameter_names(db, handed.len())
+        else {
+            self.lose(handed);
+            return false;
+        };
+        let django = is_django_module(db, function.file(db));
+        let mut named: FxIndexMap<Name, Origin<'db>> = FxIndexMap::default();
+        let mut variadic = Vec::new();
+        let mut keywords = Vec::new();
+        for (handed, matched) in handed.into_iter().zip(matched) {
+            match (matched, handed) {
+                (ArgumentParameter::Named(parameter), handed) => {
+                    named.insert(parameter, handed.origin());
+                }
+                (ArgumentParameter::Variadic, handed) => variadic.push(handed),
+                (ArgumentParameter::KeywordVariadic, Handed::Keyword(name, origin)) => {
+                    keywords.push((name, origin));
+                }
+                (ArgumentParameter::KeywordVariadic | ArgumentParameter::Other, _) => {
+                    self.open = true;
+                }
+            }
+        }
+        if django {
+            for (parameter, origin) in &named {
+                self.reach(parameter.clone(), *origin);
+            }
+        }
+        let forwarding = constructor_forwarding(db, function);
+        // django's constructors are read by their parameters, and need following only
+        // for what they hand on that no parameter of theirs names
+        let sets_keys = forwarding
+            .as_ref()
+            .is_some_and(|forwarding| !forwarding.keys.is_empty());
+        if django && variadic.is_empty() && keywords.is_empty() && !sets_keys {
+            return true;
+        }
+        let Some(forwarding) = forwarding else {
+            self.lose(variadic);
+            self.lose(
+                keywords
+                    .into_iter()
+                    .map(|(name, origin)| Handed::Keyword(name, origin)),
+            );
+            if !django {
+                self.lose(named.into_values().map(Handed::Positional));
+            }
+            return django;
+        };
+        for (key, value) in &forwarding.keys {
+            match value {
+                KeyChange::Set(ty) => {
+                    keywords.retain(|(given, _)| given != key);
+                    keywords.push((key.clone(), Origin::Set(*ty)));
+                }
+                KeyChange::Default(ty) => {
+                    if !keywords.iter().any(|(given, _)| given == key) {
+                        keywords.push((key.clone(), Origin::Set(*ty)));
+                    }
+                }
+                KeyChange::Delete => keywords.retain(|(given, _)| given != key),
+            }
+        }
+        let source_origin = |source: &ForwardedSource<'db>| match source {
+            ForwardedSource::Parameter(parameter) => match named.get(parameter) {
+                Some(origin) => *origin,
+                None => match forwarding
+                    .defaults
+                    .iter()
+                    .find(|(name, _)| name == parameter)
+                {
+                    Some(_) if django => Origin::DjangoDefault,
+                    Some((_, ty)) => Origin::Set(*ty),
+                    None => Origin::Unknown,
+                },
+            },
+            ForwardedSource::Value(ty) => Origin::Set(*ty),
+            ForwardedSource::Unknown => Origin::Unknown,
+        };
+        let mut onward = Vec::new();
+        for argument in &forwarding.arguments {
+            match argument {
+                ForwardedArgument::Positional(source) => {
+                    onward.push(Handed::Positional(source_origin(source)));
+                }
+                ForwardedArgument::Keyword(name, source) => {
+                    onward.push(Handed::Keyword(name.clone(), source_origin(source)));
+                }
+                ForwardedArgument::Args => onward.append(&mut variadic),
+                ForwardedArgument::Kwargs => onward.extend(
+                    keywords
+                        .drain(..)
+                        .map(|(name, origin)| Handed::Keyword(name, origin)),
+                ),
+                ForwardedArgument::Variadic => onward.push(Handed::Variadic),
+                ForwardedArgument::Keywords => onward.push(Handed::Keywords),
+            }
+        }
+        self.follow(db, env, forwarding.callee, onward, visited) || django
+    }
+}
+
+/// the function a call of `callee`, a bound method, runs
+fn callee_function<'db>(db: &'db dyn Db, callee: Type<'db>) -> Option<FunctionType<'db>> {
+    match callee {
+        Type::BoundMethod(method) => method.function(db),
+        _ => None,
+    }
+}
+
+impl<'a, 'db> FieldConstructorArguments<'a, 'db> {
+    fn bind(
         db: &'db dyn Db,
         definition: Definition<'db>,
         call: &'a ast::ExprCall,
@@ -704,7 +947,7 @@ impl<'a> FieldConstructorArguments<'a> {
                 class
                     .class_literal(db)
                     .as_static()
-                    .is_some_and(|class| has_django_constructor(db, env, class))
+                    .is_some_and(|class| constructs_by_init(db, env, class))
             })
             .and_then(|class| {
                 Type::instance(db, env, class)
@@ -713,20 +956,23 @@ impl<'a> FieldConstructorArguments<'a> {
                     .ignore_possibly_undefined()
             })
             .and_then(|init| {
-                let shapes =
-                    CallArguments::from_argument_shapes(call.arguments.iter_source_order().map(
-                        |argument| match argument {
-                            ast::ArgOrKeyword::Arg(ast::Expr::Starred(_)) => Argument::Variadic,
-                            ast::ArgOrKeyword::Arg(_) => Argument::Positional,
-                            ast::ArgOrKeyword::Keyword(ast::Keyword {
-                                arg: Some(name), ..
-                            }) => Argument::Keyword(name.id.as_str()),
-                            ast::ArgOrKeyword::Keyword(_) => Argument::Keywords,
-                        },
-                    ));
-                init.bindings(db, env)
-                    .match_parameters(db, env, &shapes)
-                    .plain_callee_parameter_names(db, shapes.len())
+                let handed = call
+                    .arguments
+                    .iter_source_order()
+                    .enumerate()
+                    .map(|(index, argument)| match argument {
+                        ast::ArgOrKeyword::Arg(ast::Expr::Starred(_)) => Handed::Variadic,
+                        ast::ArgOrKeyword::Arg(_) => Handed::Positional(Origin::Argument(index)),
+                        ast::ArgOrKeyword::Keyword(ast::Keyword {
+                            arg: Some(name), ..
+                        }) => Handed::Keyword(name.id.clone(), Origin::Argument(index)),
+                        ast::ArgOrKeyword::Keyword(_) => Handed::Keywords,
+                    })
+                    .collect();
+                let mut reached = ReachedParameters::default();
+                reached
+                    .follow(db, env, init, handed, &mut FxHashSet::default())
+                    .then_some(reached)
             });
         Self {
             call,
@@ -735,31 +981,355 @@ impl<'a> FieldConstructorArguments<'a> {
         }
     }
 
-    fn get(&self, name: &str) -> BoundArgument<'a> {
+    fn get(&self, name: &str) -> BoundArgument<'a, 'db> {
         let Some(parameters) = &self.parameters else {
             return BoundArgument::Unreadable;
         };
-        let given = self
-            .call
-            .arguments
-            .iter_source_order()
-            .zip(parameters)
-            .find_map(|(argument, parameter)| {
-                (parameter.as_deref() == Some(name)).then_some(argument.value())
-            });
-        match given {
-            Some(value) => BoundArgument::Given(value),
-            None if self.has_unpacking => BoundArgument::Unreadable,
+        match parameters.parameters.get(name) {
+            Some(Reached::Argument(index)) => self
+                .call
+                .arguments
+                .iter_source_order()
+                .nth(*index)
+                .map_or(BoundArgument::Unreadable, |argument| {
+                    BoundArgument::Given(argument.value())
+                }),
+            Some(Reached::Set(ty)) => BoundArgument::Set(*ty),
+            Some(Reached::Unreadable) => BoundArgument::Unreadable,
+            None if self.has_unpacking || parameters.open => BoundArgument::Unreadable,
             None => BoundArgument::Absent,
         }
     }
 }
 
-/// whether constructing `class` runs django's own constructor: the `__init__`
-/// and `__new__` it inherits come from django (or `object`), and its metaclass
-/// is `type`, so nothing of the project's stands between a call's arguments and
-/// the parameters django reads them from
-fn has_django_constructor<'db>(
+/// what a constructor's body hands on to the constructor it extends: the one
+/// call of an `__init__` it makes, as a statement of the body itself in a body
+/// with no `return`
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+struct ConstructorForwarding<'db> {
+    /// what the call calls
+    callee: Type<'db>,
+    /// the call's arguments in source order
+    arguments: Box<[ForwardedArgument<'db>]>,
+    /// what the body does to the keys of its `**kwargs` mapping, in order
+    keys: Box<[(Name, KeyChange<'db>)]>,
+    /// the defaults of the constructor's parameters, past the one it is bound to
+    defaults: Box<[(Name, Type<'db>)]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+enum ForwardedArgument<'db> {
+    Positional(ForwardedSource<'db>),
+    Keyword(Name, ForwardedSource<'db>),
+    /// `*args`, the constructor's own variadic parameter
+    Args,
+    /// `**kwargs`, the constructor's own keyword-variadic parameter
+    Kwargs,
+    /// a `*` splat of anything else
+    Variadic,
+    /// a `**` splat of anything else
+    Keywords,
+}
+
+/// what an argument of the call a constructor hands on holds
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+enum ForwardedSource<'db> {
+    /// the value of a parameter of the constructor's own, which its body never rebinds
+    Parameter(Name),
+    /// a value of the body's: its type there
+    Value(Type<'db>),
+    /// a parameter the body rebinds
+    Unknown,
+}
+
+/// what a constructor's body does to a key of its `**kwargs`
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+enum KeyChange<'db> {
+    /// `kwargs[key] = value`
+    Set(Type<'db>),
+    /// `kwargs.setdefault(key, value)`, which keeps a value already there
+    Default(Type<'db>),
+    /// `del kwargs[key]`
+    Delete,
+}
+
+/// how `function`, a constructor, hands its arguments on: `None` when its body
+/// makes no call of an `__init__`, or more than one, or makes it other than as a
+/// statement of the body itself, or has a `return`, or does something with its
+/// `**kwargs` mapping other than read whether a key is in it, read a key, set or
+/// delete a literal key, give one a default and hand the mapping on whole
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+fn constructor_forwarding<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+) -> Option<ConstructorForwarding<'db>> {
+    let overload = function.literal(db).last_definition;
+    let module = parsed_module(db, overload.python_file(db)).load(db);
+    let node = function.node(db, function.file(db), &module);
+    let parameters = &node.parameters;
+    // the parameters past the one the method is bound to
+    let named: Vec<&ast::ParameterWithDefault> = parameters
+        .posonlyargs
+        .iter()
+        .chain(&parameters.args)
+        .skip(1)
+        .chain(&parameters.kwonlyargs)
+        .collect();
+    let mut uses = ConstructorUses {
+        parameters: named
+            .iter()
+            .map(|parameter| &parameter.parameter.name.id)
+            .collect(),
+        args: parameters
+            .vararg
+            .as_ref()
+            .map(|parameter| &parameter.name.id),
+        kwargs: parameters
+            .kwarg
+            .as_ref()
+            .map(|parameter| &parameter.name.id),
+        init_calls: Vec::new(),
+        keys: Vec::new(),
+        rebound: FxHashSet::default(),
+        other_kwargs_use: false,
+        returns: false,
+    };
+    uses.visit_body(&node.body);
+    let [forwarding] = uses.init_calls[..] else {
+        return None;
+    };
+    if uses.other_kwargs_use || uses.returns {
+        return None;
+    }
+    let made = node.body.iter().any(|statement| {
+        statement
+            .as_expr_stmt()
+            .is_some_and(|statement| statement.value.range() == forwarding.range())
+    });
+    if !made {
+        return None;
+    }
+    let inference = infer_complete_scope_types(db, overload.body_scope(db));
+    let value_type = |expression: &ast::Expr| {
+        inference
+            .try_expression_type(expression)
+            .unwrap_or_else(Type::unknown)
+    };
+    let source = |expression: &ast::Expr| match expression.as_name_expr() {
+        Some(name) if uses.parameters.contains(&name.id) => {
+            if uses.rebound.contains(&name.id) {
+                ForwardedSource::Unknown
+            } else {
+                ForwardedSource::Parameter(name.id.clone())
+            }
+        }
+        _ => ForwardedSource::Value(value_type(expression)),
+    };
+    let is_name = |expression: &ast::Expr, name: Option<&Name>| {
+        name.is_some_and(|name| {
+            expression
+                .as_name_expr()
+                .is_some_and(|expression| &expression.id == name)
+        })
+    };
+    let arguments = forwarding
+        .arguments
+        .iter_source_order()
+        .map(|argument| match argument {
+            ast::ArgOrKeyword::Arg(ast::Expr::Starred(starred)) => {
+                if is_name(&starred.value, uses.args)
+                    && !uses.args.is_some_and(|args| uses.rebound.contains(args))
+                {
+                    ForwardedArgument::Args
+                } else {
+                    ForwardedArgument::Variadic
+                }
+            }
+            ast::ArgOrKeyword::Arg(value) => ForwardedArgument::Positional(source(value)),
+            ast::ArgOrKeyword::Keyword(ast::Keyword {
+                arg: Some(name),
+                value,
+                ..
+            }) => ForwardedArgument::Keyword(name.id.clone(), source(value)),
+            ast::ArgOrKeyword::Keyword(ast::Keyword { value, .. }) => {
+                if is_name(value, uses.kwargs) {
+                    ForwardedArgument::Kwargs
+                } else {
+                    ForwardedArgument::Keywords
+                }
+            }
+        })
+        .collect();
+    let keys = uses
+        .keys
+        .iter()
+        .map(|(key, change)| {
+            let change = match change {
+                KeyUse::Set(value) => KeyChange::Set(value_type(value)),
+                KeyUse::Default(value) => KeyChange::Default(value_type(value)),
+                KeyUse::Delete => KeyChange::Delete,
+            };
+            (key.clone(), change)
+        })
+        .collect();
+    let definition = function.last_definition(db);
+    let defaults = named
+        .iter()
+        .filter_map(|parameter| {
+            let default = parameter.default.as_deref()?;
+            Some((
+                parameter.parameter.name.id.clone(),
+                definition_expression_type(db, definition, default),
+            ))
+        })
+        .collect();
+    Some(ConstructorForwarding {
+        callee: value_type(&forwarding.func),
+        arguments,
+        keys,
+        defaults,
+    })
+}
+
+/// what a key of `**kwargs` a constructor's body changes is set to
+enum KeyUse<'ast> {
+    Set(&'ast ast::Expr),
+    Default(&'ast ast::Expr),
+    Delete,
+}
+
+/// what a constructor's body does with its parameters
+struct ConstructorUses<'a, 'ast> {
+    /// its named parameters, past the one it is bound to
+    parameters: FxHashSet<&'a Name>,
+    args: Option<&'a Name>,
+    kwargs: Option<&'a Name>,
+    /// the calls of an `__init__` it makes
+    init_calls: Vec<&'ast ast::ExprCall>,
+    keys: Vec<(Name, KeyUse<'ast>)>,
+    /// the parameters it binds anew
+    rebound: FxHashSet<Name>,
+    /// whether it does anything with the `**kwargs` mapping that may change it, or
+    /// binds it anew
+    other_kwargs_use: bool,
+    returns: bool,
+}
+
+impl ConstructorUses<'_, '_> {
+    fn is_kwargs(&self, expression: &ast::Expr) -> bool {
+        self.kwargs.is_some_and(|kwargs| {
+            expression
+                .as_name_expr()
+                .is_some_and(|name| &name.id == kwargs)
+        })
+    }
+
+    /// the literal key of `kwargs["key"]`
+    fn literal_key(&self, expression: &ast::Expr) -> Option<Name> {
+        let subscript = expression.as_subscript_expr()?;
+        if !self.is_kwargs(&subscript.value) {
+            return None;
+        }
+        let key = subscript.slice.as_string_literal_expr()?;
+        Some(Name::new(key.value.to_str()))
+    }
+}
+
+impl<'ast> Visitor<'ast> for ConstructorUses<'_, 'ast> {
+    fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+        match statement {
+            ast::Stmt::Assign(assign)
+                if let [target] = &*assign.targets
+                    && let Some(key) = self.literal_key(target) =>
+            {
+                self.keys.push((key, KeyUse::Set(&assign.value)));
+                self.visit_expr(&assign.value);
+            }
+            ast::Stmt::Delete(delete) => {
+                for target in &delete.targets {
+                    match self.literal_key(target) {
+                        Some(key) => self.keys.push((key, KeyUse::Delete)),
+                        None => self.visit_expr(target),
+                    }
+                }
+            }
+            ast::Stmt::Return(_) => {
+                self.returns = true;
+                walk_stmt(self, statement);
+            }
+            _ => walk_stmt(self, statement),
+        }
+    }
+
+    fn visit_expr(&mut self, expression: &'ast ast::Expr) {
+        match expression {
+            ast::Expr::Name(name) => {
+                if !name.ctx.is_load() {
+                    self.rebound.insert(name.id.clone());
+                }
+                if self.is_kwargs(expression) {
+                    self.other_kwargs_use = true;
+                }
+            }
+            ast::Expr::Call(call)
+                if let ast::Expr::Attribute(attribute) = &*call.func
+                    && attribute.attr.as_str() == "setdefault"
+                    && self.is_kwargs(&attribute.value)
+                    && call.arguments.keywords.is_empty()
+                    && let [key, default] = &*call.arguments.args
+                    && let Some(key) = key.as_string_literal_expr() =>
+            {
+                self.keys
+                    .push((Name::new(key.value.to_str()), KeyUse::Default(default)));
+                self.visit_expr(default);
+            }
+            ast::Expr::Call(call)
+                if let ast::Expr::Attribute(attribute) = &*call.func
+                    && attribute.attr.as_str() == "get"
+                    && self.is_kwargs(&attribute.value) =>
+            {
+                for argument in call.arguments.iter_source_order() {
+                    self.visit_expr(argument.value());
+                }
+            }
+            ast::Expr::Call(call) => {
+                if let ast::Expr::Attribute(attribute) = &*call.func
+                    && attribute.attr.as_str() == "__init__"
+                {
+                    self.init_calls.push(call);
+                }
+                self.visit_expr(&call.func);
+                for argument in call.arguments.iter_source_order() {
+                    match argument {
+                        // a call given `**kwargs` gets a copy of the mapping
+                        ast::ArgOrKeyword::Keyword(ast::Keyword {
+                            arg: None, value, ..
+                        }) if self.is_kwargs(value) => {}
+                        _ => self.visit_expr(argument.value()),
+                    }
+                }
+            }
+            ast::Expr::Subscript(subscript)
+                if subscript.ctx.is_load()
+                    && self.is_kwargs(&subscript.value)
+                    && subscript.slice.is_string_literal_expr() => {}
+            ast::Expr::Compare(compare)
+                if let [ast::CmpOp::In | ast::CmpOp::NotIn] = &*compare.ops
+                    && let [key, mapping] = &*compare.operands
+                    && self.is_kwargs(mapping) =>
+            {
+                self.visit_expr(key);
+            }
+            _ => walk_expr(self, expression),
+        }
+    }
+}
+
+/// whether constructing `class` runs its `__init__` alone: the `__new__` it
+/// inherits comes from django (or `object`), its metaclass is `type`, and the
+/// class defining its `__init__` can be resolved. that `__init__` may be the
+/// project's, which [`FieldConstructorArguments`] follows to django's
+fn constructs_by_init<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     class: StaticClassLiteral<'db>,
@@ -767,7 +1337,8 @@ fn has_django_constructor<'db>(
     if class.metaclass(db) != KnownClass::Type.to_class_literal(db, env) {
         return false;
     }
-    let defined_by_django = |name: &str| {
+    // the class defining `name`, as far as the mro can be resolved
+    let definer = |name: &str| {
         class
             .iter_mro(db, None)
             .find_map(|base| match base {
@@ -775,18 +1346,18 @@ fn has_django_constructor<'db>(
                     let base = base.class_literal(db).as_static()?;
                     place_table(db, base.body_scope(db))
                         .symbol_id(name)
-                        .map(|_| {
-                            base.is_known(db, KnownClass::Object)
-                                || is_django_module(db, base.file(db))
-                        })
+                        .map(|_| Some(base))
                 }
                 ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => None,
                 // a base that can't be resolved may define it
-                _ => Some(false),
+                _ => Some(None),
             })
-            .unwrap_or(false)
+            .flatten()
     };
-    defined_by_django("__init__") && defined_by_django("__new__")
+    let by_django_or_object = |base: StaticClassLiteral<'db>| {
+        base.is_known(db, KnownClass::Object) || is_django_module(db, base.file(db))
+    };
+    definer("__new__").is_some_and(by_django_or_object) && definer("__init__").is_some()
 }
 
 /// whether `file` belongs to the `django` package
@@ -2613,7 +3184,7 @@ impl<'ast> StatementVisitor<'ast> for ClassStatements<'ast> {
         if let ast::Stmt::ClassDef(class) = statement {
             self.classes.push(class);
         }
-        walk_stmt(self, statement);
+        statement_visitor::walk_stmt(self, statement);
     }
 }
 
@@ -2700,7 +3271,26 @@ fn model_relations<'db>(
                     Some((target, through)) => {
                         (Some(target), Some(instance_static_class(db, env, through)))
                     }
-                    None => (None, None),
+                    // a field class that is not generic over its models, as django's own
+                    // source is without its stubs, names the through model only in its
+                    // `through` argument
+                    None => {
+                        let through = field.first_declaration.and_then(|definition| {
+                            constructor_model_argument(
+                                db,
+                                env,
+                                definition,
+                                ArgumentReading::of_model(db, source),
+                                "through",
+                            )
+                        });
+                        (
+                            None,
+                            Some(
+                                through.and_then(|through| instance_static_class(db, env, through)),
+                            ),
+                        )
+                    }
                 }
             } else if is_foreign_key {
                 (to_one_pinned_target(db, env, field), None)
@@ -2941,6 +3531,18 @@ fn constructor_target<'db>(
     definition: Definition<'db>,
     reading: ArgumentReading,
 ) -> Option<Type<'db>> {
+    constructor_model_argument(db, env, definition, reading, "to")
+}
+
+/// the instance type of the model the argument of the field constructor call
+/// `definition` assigns that binds to django's `parameter` names
+fn constructor_model_argument<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    reading: ArgumentReading,
+    parameter: &str,
+) -> Option<Type<'db>> {
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let value = match definition.kind(db) {
         DefinitionKind::Assignment(assignment) => assignment.value(&module),
@@ -2948,12 +3550,10 @@ fn constructor_target<'db>(
         _ => return None,
     };
     let call = value.as_call_expr()?;
-    let BoundArgument::Given(to) =
-        FieldConstructorArguments::bind(db, definition, call, reading).get("to")
-    else {
-        return None;
-    };
-    model_target_instance(db, env, reading.expression_type(db, definition, to))
+    let argument = FieldConstructorArguments::bind(db, definition, call, reading)
+        .get(parameter)
+        .value_type(db, definition, reading)?;
+    model_target_instance(db, env, argument)
 }
 
 /// `target`, the type a relation field's model is read from, as the model class
@@ -3422,7 +4022,11 @@ fn reverse_accessor_type<'db>(
     let source_instance = Type::instance(db, env, source.default_specialization(db));
     match accessor {
         Accessor::Instance => Some(source_instance),
-        Accessor::Manager => related_manager_instance(db, env, source_instance),
+        // django builds each manager class as it adds the accessor, so its type is
+        // the stubs' to give: without them it is unknown, though the accessor is there
+        Accessor::Manager => {
+            Some(related_manager_instance(db, env, source_instance).unwrap_or_else(Type::unknown))
+        }
         Accessor::ManyManager { through } => {
             let through = match through {
                 Some(through) => Type::instance(
@@ -3432,7 +4036,10 @@ fn reverse_accessor_type<'db>(
                 ),
                 None => Type::unknown(),
             };
-            many_related_manager_instance(db, env, source_instance, through)
+            Some(
+                many_related_manager_instance(db, env, source_instance, through)
+                    .unwrap_or_else(Type::unknown),
+            )
         }
     }
 }
@@ -5479,13 +6086,9 @@ fn structure_relation_target<'db>(
         return StructureRelationTarget::Unknown;
     };
     let reading = ArgumentReading::of_model(db, model);
-    let BoundArgument::Given(to) =
-        FieldConstructorArguments::bind(db, definition, call, reading).get("to")
-    else {
-        return StructureRelationTarget::Unknown;
-    };
+    let to = FieldConstructorArguments::bind(db, definition, call, reading).get("to");
     // `settings.AUTH_USER_MODEL`: a setting, whose value the settings module gives
-    if let ast::Expr::Attribute(attribute) = to {
+    if let BoundArgument::Given(ast::Expr::Attribute(attribute)) = to {
         let holder = reading.expression_type(db, definition, &attribute.value);
         if crate::django_settings::is_settings_instance(
             db,
@@ -5495,7 +6098,9 @@ fn structure_relation_target<'db>(
             return StructureRelationTarget::Setting(attribute.attr.id.clone());
         }
     }
-    let to = reading.expression_type(db, definition, to);
+    let Some(to) = to.value_type(db, definition, reading) else {
+        return StructureRelationTarget::Unknown;
+    };
     if let Some(literal) = to.as_string_literal() {
         return StructureRelationTarget::Lazy(literal.value(db).into());
     }

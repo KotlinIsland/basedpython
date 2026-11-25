@@ -1793,14 +1793,13 @@ impl<'db> Bindings<'db> {
         Some(overload_parameter_types(binding, overload, argument_count))
     }
 
-    /// basedpython: the name of the parameter each of the call's source-order arguments was
-    /// matched to, for a non-overloaded callee whose parameters all matched. an argument has
-    /// none when it matched more than one parameter (a splat), or a variadic one
+    /// basedpython: the parameter each of the call's source-order arguments was matched to,
+    /// for a non-overloaded callee whose parameters all matched
     pub(in crate::types) fn plain_callee_parameter_names(
         &self,
         db: &'db dyn Db,
         argument_count: usize,
-    ) -> Option<Vec<Option<Name>>> {
+    ) -> Option<Vec<ArgumentParameter>> {
         if !self.parameters_matched(db) {
             return None;
         }
@@ -1810,20 +1809,25 @@ impl<'db> Bindings<'db> {
         Some(
             (0..argument_count)
                 .map(|index| {
-                    match overload
-                        .matched_argument_for_call_argument(binding, index)?
-                        .parameters
-                        .as_slice()
-                    {
+                    let Some(matched) = overload.matched_argument_for_call_argument(binding, index)
+                    else {
+                        return ArgumentParameter::Other;
+                    };
+                    match matched.parameters.as_slice() {
                         [matched] => {
                             let parameter = &parameters[matched.index];
-                            if parameter.is_variadic() || parameter.is_keyword_variadic() {
-                                None
+                            if parameter.is_keyword_variadic() {
+                                ArgumentParameter::KeywordVariadic
+                            } else if parameter.is_variadic() {
+                                ArgumentParameter::Variadic
                             } else {
-                                parameter.name().cloned()
+                                parameter
+                                    .name()
+                                    .cloned()
+                                    .map_or(ArgumentParameter::Other, ArgumentParameter::Named)
                             }
                         }
-                        _ => None,
+                        _ => ArgumentParameter::Other,
                     }
                 })
                 .collect(),
@@ -14135,6 +14139,18 @@ impl<'db> ClassInfoValidator<'_, 'db> {
             }
         }
     }
+}
+
+/// basedpython: the parameter of a callee one of a call's arguments was matched to
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::types) enum ArgumentParameter {
+    Named(Name),
+    /// the callee's variadic parameter, which takes a positional argument no other parameter does
+    Variadic,
+    /// the callee's keyword-variadic parameter, which takes a keyword no other parameter names
+    KeywordVariadic,
+    /// more than one parameter (a splat), or none
+    Other,
 }
 
 #[cfg(test)]

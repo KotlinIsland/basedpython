@@ -797,6 +797,115 @@ author.news_pins
 Pin.objects.get(pk=1).news_children
 ```
 
+## Reverse accessors of a field class of the project's own
+
+A field class whose `__init__` hands its arguments on to django's constructor is read through it: a
+keyword it sets in the `**kwargs` it hands on replaces the caller's, one it gives a default with
+`setdefault` keeps the caller's, and a parameter of its own reaches django's as it is handed on, its
+default included.
+
+```py
+from typing import Any
+
+from django.db import models
+
+class HiddenFK(models.ForeignKey[Any, Any]):
+    def __init__(self, to, on_delete, **kwargs):
+        kwargs["related_name"] = "+"
+        super().__init__(to, on_delete, **kwargs)
+
+class NamedFK(models.ForeignKey[Any, Any]):
+    def __init__(self, to, on_delete, **kwargs):
+        kwargs.setdefault("related_name", "%(class)s_named")
+        super().__init__(to, on_delete, **kwargs)
+
+class PrefixFK(models.ForeignKey[Any, Any]):
+    def __init__(self, to, on_delete, related_name="prefixed", **kwargs):
+        super().__init__(to, on_delete, related_name=related_name, **kwargs)
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    author = HiddenFK(Author, on_delete=models.CASCADE, related_name="books")
+
+class Memo(models.Model):
+    author = HiddenFK(Author, on_delete=models.CASCADE)
+
+class Note(models.Model):
+    author = NamedFK(Author, on_delete=models.CASCADE)
+
+class Essay(models.Model):
+    author = NamedFK(Author, on_delete=models.CASCADE, related_name="essays")
+
+class Letter(models.Model):
+    author = PrefixFK(Author, on_delete=models.CASCADE)
+
+author = Author.objects.get(pk=1)
+reveal_type(author.note_named)  # revealed: RelatedManager[Note]
+reveal_type(author.essays)  # revealed: RelatedManager[Essay]
+reveal_type(author.prefixed)  # revealed: RelatedManager[Letter]
+
+# error: [missing-attribute]
+author.books
+
+# error: [missing-attribute]
+author.book_set
+
+# error: [invalid-field-lookup] "Model `Author` has no field `book` (in lookup `book__id`)"
+Author.objects.filter(book__id=1)
+
+# error: [missing-attribute]
+author.memo_set
+
+# error: [invalid-field-lookup] "Model `Author` has no field `memo` (in lookup `memo__id`)"
+Author.objects.filter(memo__id=1)
+```
+
+The commonest such class hands on whatever it is given, positional arguments included.
+
+```py
+from typing import Any
+
+from django.db import models
+
+class PassFK(models.ForeignKey[Any, Any]):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+class PassOneToOne(models.OneToOneField[Any, Any]):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    author = PassFK(Author, on_delete=models.CASCADE, related_name="books")
+
+class Review(models.Model):
+    author = PassFK(Author, models.CASCADE, "reviews")
+
+class Talk(models.Model):
+    author = PassFK(to=Author, on_delete=models.CASCADE)
+
+class Profile(models.Model):
+    author = PassOneToOne(Author, on_delete=models.CASCADE, related_name="bio")
+
+class Node(models.Model):
+    parent = PassFK("self", null=True, on_delete=models.CASCADE, related_name="children")
+
+author = Author.objects.get(pk=1)
+reveal_type(author.books)  # revealed: RelatedManager[Book]
+reveal_type(author.reviews)  # revealed: RelatedManager[Review]
+reveal_type(author.talk_set)  # revealed: RelatedManager[Talk]
+reveal_type(author.bio)  # revealed: Profile
+reveal_type(Node.objects.get(pk=1).children)  # revealed: RelatedManager[Node]
+
+# error: [invalid-field-lookup] "Model `Author` has no field `book` (in lookup `book__id`)"
+Author.objects.filter(book__id=1)
+```
+
 ## Lookup, create, and field-name validation
 
 The queryset API accepts `**kwargs` in the stubs; ty validates lookup keys, `create()` keywords, and
@@ -1034,9 +1143,9 @@ Author.objects.filter(essay__title="x")
 
 ### A field class with a constructor of its own
 
-A field class that defines its own constructor decides which of its arguments reach django's
-`related_name`, so the relation's name can't be read from the call, and no name a lookup spans it by
-is reported on the model it points at.
+A field class that defines its own constructor is read through it, as it hands its arguments on to
+django's: here `"writings"` reaches django's `related_name`, so `book` is not a name of the
+relation's.
 
 ```py
 from django.db import models
@@ -1054,11 +1163,13 @@ class Book(models.Model):
     author = OwnedBy(Author, "writings")
 
 Author.objects.filter(writings__title="x")  # no diagnostic
-Author.objects.filter(book__title="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Author` has no field `book` (in lookup `book__title`)"
+Author.objects.filter(book__title="x")
 ```
 
-Where the model it points at can't be read either, the relation may point at any model of its
-module, so no name a lookup spans is reported on any of them.
+A constructor that hands on whatever it is given, a default for `on_delete` aside, is read the same
+way, the model it points at included.
 
 ```py
 from typing import Any
@@ -1075,7 +1186,9 @@ class Magazine(models.Model):
     publisher = Owner(Publisher, related_name="magazines")
 
 Publisher.objects.filter(magazines__id=1)  # no diagnostic
-Author.objects.filter(magazine__id=1)  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Author` has no field `magazine` (in lookup `magazine__id`)"
+Author.objects.filter(magazine__id=1)
 ```
 
 ### Many-to-many and one-to-one relations
