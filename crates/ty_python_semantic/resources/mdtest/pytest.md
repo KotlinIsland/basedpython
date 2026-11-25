@@ -3999,6 +3999,143 @@ def test_it(widget) -> None:  # no diagnostic
     ...
 ```
 
+### A `conftest.py` above the configuration's directory
+
+pytest loads no `conftest.py` above the directory of its configuration file, from wherever it is
+run:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def above() -> int:
+    return 1
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+```
+
+`test_bounded.py`:
+
+```py
+def test_it(above) -> None:  # error: [unknown-fixture] "No fixture named `above` is defined"
+    ...
+```
+
+### A `conftest.py` above a `pyproject.toml` that configures nothing
+
+Without a configuration file, pytest 8.1 and later take the nearest `pyproject.toml` for one, so
+they do not load a `conftest.py` above it either, while an earlier pytest loads it when run from
+above. The fixture is neither reported nor taken for the parameter's type:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def above() -> int:
+    return 1
+```
+
+`pyproject.toml`:
+
+```toml
+[project]
+name = "bounded"
+version = "0"
+```
+
+`test_bounded.py`:
+
+```py
+def test_it(above) -> None:  # ok
+    reveal_type(above)  # revealed: above@test_it
+```
+
 ### `pytest_plugins` changed after it is assigned
 
 ```toml

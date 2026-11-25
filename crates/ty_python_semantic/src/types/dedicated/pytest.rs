@@ -17,7 +17,7 @@
 //! session registers, and typed from their declarations, so an upgrade of one
 //! updates them for free. see `docs/basedpython/frameworks/pytest.md`
 
-use ruff_db::files::{File, FilePath, system_path_to_file};
+use ruff_db::files::{File, FilePath};
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast};
@@ -78,34 +78,32 @@ fn is_pytest_fixture<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
     )
 }
 
-/// the `conftest.py` files that apply to `file`, nearest first.
+/// the `conftest.py` files a request of `request_file` is looked up in after its own module,
+/// nearest first, each with whether every session that may run the file loads it
 ///
-/// pytest merges fixtures from every `conftest.py` on the path from the test
-/// file's directory up to the rootdir. we walk the directory ancestors and
-/// collect each `conftest.py` that exists; `system_path_to_file` is
-/// revision-tracked, so a newly added or removed `conftest.py` invalidates
-/// only the files beneath it.
-#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
-pub(in crate::types) fn conftest_chain(db: &dyn Db, file: File) -> Vec<File> {
-    let mut chain = Vec::new();
-    let FilePath::System(path) = file.path(db) else {
-        return chain;
+/// pytest loads the ones from the test's directory up to its configuration file's directory (see
+/// [`plugins::SessionPlugins::conftests`]). a run of a directory above may use a configuration
+/// further out, and load conftests further out too
+fn searched_conftests<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    request_file: ProgramFile<'db>,
+) -> Vec<(ProgramFile<'db>, bool)> {
+    let sessions = plugins::session_plugins(db, request_file);
+    let (Some(nearest), Some(outermost)) = (sessions.first(), sessions.last()) else {
+        return Vec::new();
     };
-    let Some(directory) = path.parent() else {
-        return chain;
-    };
-    for ancestor in directory.ancestors() {
-        for extension in COLLECTED_EXTENSIONS {
-            if let Ok(conftest) =
-                system_path_to_file(db, ancestor.join(format!("conftest.{extension}")))
-                && conftest != file
-            {
-                chain.push(conftest);
-            }
-        }
-    }
-    chain.shrink_to_fit();
-    chain
+    outermost
+        .conftests()
+        .iter()
+        .filter(|conftest| **conftest != request_file)
+        .map(|conftest| {
+            (
+                env.program_file_of(db, conftest.file(db)),
+                nearest.conftests().contains(conftest),
+            )
+        })
+        .collect()
 }
 
 /// what a fixture request resolves to
@@ -146,20 +144,16 @@ pub(in crate::types) fn resolve_fixture<'db>(
         fixtures::ScopeFixtures::Missing => {}
     }
 
-    let modules: Vec<_> = std::iter::once(file)
-        .chain(
-            conftest_chain(db, function.file(db))
-                .iter()
-                .map(|conftest| env.program_file_of(db, *conftest)),
-        )
+    let modules: Vec<_> = std::iter::once((file, true))
+        .chain(searched_conftests(db, env, file))
         .collect();
     let mut may_be_bound_otherwise = false;
-    for module in &modules {
+    for (module, loaded_by_every_session) in &modules {
         // an override asks for the fixture it overrides, which `module_fixtures` never answers
         // with the requester itself
         match fixtures::module_fixtures(db, *module, &Name::new(name), function.definition(db)) {
             fixtures::ScopeFixtures::Found(definitions) => {
-                if may_be_bound_otherwise {
+                if may_be_bound_otherwise || !loaded_by_every_session {
                     return FixtureResolution::Undetermined;
                 }
                 let provided: Option<Vec<_>> = definitions
@@ -193,7 +187,7 @@ pub(in crate::types) fn resolve_fixture<'db>(
     }
 
     if may_be_bound_otherwise
-        || modules.iter().any(|module| {
+        || modules.iter().any(|(module, _)| {
             generated::module_generated_arguments(db, *module)
                 .as_ref()
                 .is_some_and(|arguments| arguments.may_supply(name))
@@ -329,9 +323,9 @@ fn awaited_by_asyncio<'db>(
         .is_some_and(fixtures::FixtureDeclaration::is_for_asyncio);
     let conftests_set_up = std::iter::once(request_file)
         .chain(
-            conftest_chain(db, request_file.file(db))
-                .iter()
-                .map(|conftest| env.program_file_of(db, *conftest)),
+            searched_conftests(db, env, request_file)
+                .into_iter()
+                .map(|(conftest, _)| conftest),
         )
         .any(|module| {
             plugins::implements_hook(

@@ -100,6 +100,9 @@ pub(super) struct SessionPlugins<'db> {
     /// directly, which need no fixture
     generated: Box<[Name]>,
     awaited_fixtures: AwaitedFixtures,
+    /// the `conftest.py` files the session loads from the request file's directory up, nearest
+    /// first
+    conftests: Box<[ProgramFile<'db>]>,
 }
 
 /// which asynchronous fixtures pytest-asyncio is known to run in a session, which it awaits
@@ -136,6 +139,12 @@ impl<'db> SessionPlugins<'db> {
     /// plugins say. a `conftest.py` may implement `pytest_fixture_setup` too
     pub(super) fn awaited_fixtures(&self) -> AwaitedFixtures {
         self.awaited_fixtures
+    }
+
+    /// the `conftest.py` files the session loads from the request file's directory up, nearest
+    /// first. pytest loads none above the directory of its configuration file
+    pub(super) fn conftests(&self) -> &[ProgramFile<'db>] {
+        &self.conftests
     }
 
     /// the module of every registered plugin
@@ -255,6 +264,7 @@ pub(super) fn session_plugins<'db>(
             {
                 session.unreadable = Some(UnreadablePlugin::ConftestElsewhere(conftest));
             }
+            session.conftests = conftests.into_iter().rev().collect();
             session
         })
         .collect()
@@ -901,6 +911,7 @@ impl<'db> Session<'db> {
             unreadable: self.unreadable,
             generated: self.generated.into_boxed_slice(),
             awaited_fixtures,
+            conftests: Box::default(),
         }
     }
 }

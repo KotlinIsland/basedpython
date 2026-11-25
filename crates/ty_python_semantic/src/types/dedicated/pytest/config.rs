@@ -74,11 +74,16 @@ pub(super) fn pytest_configurations<'db>(
 ) -> Vec<PytestConfiguration<'db>> {
     let mut configurations = Vec::new();
     let mut depends_on_version = false;
+    // the nearest `pyproject.toml`, whether or not it holds pytest configuration
+    let mut nearest_pyproject = None;
     for base in directory.ancestors() {
         for name in CONFIG_FILE_NAMES {
             let Ok(file) = system_path_to_file(db, base.join(name)) else {
                 continue;
             };
+            if name == "pyproject.toml" && nearest_pyproject.is_none() {
+                nearest_pyproject = Some(base.to_path_buf());
+            }
             let (controls, asyncio_mode, native_toml) = match pytest_config_file(db, file) {
                 ConfigFile::NoPytestConfiguration => continue,
                 ConfigFile::Readable {
@@ -116,10 +121,28 @@ pub(super) fn pytest_configurations<'db>(
         .is_some_and(|outermost| {
             project_root.is_some_and(|root| outermost != root && outermost.starts_with(root))
         });
-    if depends_on_version || is_below_root {
-        configurations.push(PytestConfiguration::default());
-    }
-    if configurations.is_empty() {
+    if depends_on_version || is_below_root || configurations.is_empty() {
+        // with no configuration file, pytest 8.1 and later take the nearest `pyproject.toml` for
+        // one that configures nothing, whose directory bounds the conftests it loads, while an
+        // earlier pytest bounds them by the invocation
+        // (`_pytest.config.findpaths.locate_config`)
+        if !is_below_root
+            && let Some(pyproject) = nearest_pyproject
+            && configurations
+                .last()
+                .is_none_or(|nearer: &PytestConfiguration| {
+                    nearer
+                        .directory
+                        .as_ref()
+                        .is_some_and(|nearer| pyproject.starts_with(nearer))
+                })
+        {
+            configurations.push(PytestConfiguration {
+                directory: Some(pyproject),
+                controls: ConfiguredControls::Default,
+                asyncio_mode: AsyncioMode::Strict,
+            });
+        }
         configurations.push(PytestConfiguration::default());
     }
     configurations
