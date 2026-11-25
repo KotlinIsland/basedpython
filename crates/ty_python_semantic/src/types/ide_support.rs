@@ -89,9 +89,9 @@ pub use crate::types::overrides::is_constructor_like_method;
 pub use data_flow::{ConditionVerdict, DataFlow, ValueVerdict, data_flow};
 pub use django_structure::{
     ClassAttributeValue, DjangoMetaString, DjangoModelField, DjangoModelStructure, DjangoRelation,
-    DjangoRelationKind, DjangoRelationTarget, class_attribute_value, django_model_structure,
-    django_module_models, module_global_classes, module_global_definition,
-    module_global_is_unbound,
+    DjangoRelationKind, DjangoRelationTarget, class_attribute_function, class_attribute_value,
+    django_model_structure, django_module_models, may_be_anything, module_global_classes,
+    module_global_definition, module_global_is_unbound, runtime_truthiness,
 };
 pub use unreachable_code::{UnreachableKind, UnreachableRange, unreachable_ranges};
 pub use unused_binding_support::{UnusedBinding, unused_bindings};

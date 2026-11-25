@@ -407,6 +407,9 @@ impl RelatedName {
     }
 }
 
+/// the string a relation field names its own model by
+const RECURSIVE_RELATIONSHIP: &str = "self";
+
 /// the per-field facts read from a field constructor call in a class-body
 /// assignment. literal arguments only; anything dynamic leaves the default
 pub(in crate::types) struct FieldFacts {
@@ -424,6 +427,12 @@ pub(in crate::types) struct FieldFacts {
     /// a literal-string `to_field=` passed to a relation field
     pub(in crate::types) to_field: Option<Box<str>>,
     pub(in crate::types) has_choices: bool,
+    /// whether a many-to-many field is symmetrical: its `symmetrical=` read for its truth
+    /// value, or where that is not given, whether `to` is `"self"`, as django's constructor
+    /// decides it. `None` when that can't be told
+    pub(in crate::types) symmetrical: Option<bool>,
+    /// the string `to` is given as: `"self"`, `"Model"` or `"app_label.Model"`
+    pub(in crate::types) lazy_to: Option<Box<str>>,
 }
 
 /// which reading the arguments of a field constructor call are read in
@@ -539,6 +548,8 @@ fn field_facts_in<'db>(
         parent_link: Some(false),
         to_field: None,
         has_choices: false,
+        symmetrical: Some(false),
+        lazy_to: None,
     };
     let kind = definition.kind(db);
     let value = match &kind {
@@ -612,11 +623,38 @@ fn field_facts_in<'db>(
     facts.related_name = string_argument("related_name");
     facts.related_query_name = string_argument("related_query_name");
     facts.to_field = literal_string("to_field").map(Box::from);
+    let to = arguments.get("to");
+    facts.lazy_to = match to {
+        BoundArgument::Given(to) => reading
+            .expression_type(db, definition, to)
+            .as_string_literal()
+            .map(|literal| literal.value(db).into()),
+        BoundArgument::Absent | BoundArgument::Unreadable => None,
+    };
+    facts.symmetrical = match arguments.get("symmetrical") {
+        BoundArgument::Absent | BoundArgument::Given(ast::Expr::NoneLiteral(_)) => match to {
+            BoundArgument::Given(_) => {
+                Some(facts.lazy_to.as_deref() == Some(RECURSIVE_RELATIONSHIP))
+            }
+            BoundArgument::Absent => Some(false),
+            BoundArgument::Unreadable => None,
+        },
+        BoundArgument::Given(value) => {
+            let env = &reading.environment(db, definition);
+            match reading.expression_type(db, definition, value).bool(db, env) {
+                Truthiness::AlwaysTrue => Some(true),
+                Truthiness::AlwaysFalse => Some(false),
+                Truthiness::Ambiguous | Truthiness::Uninhabited => None,
+            }
+        }
+        BoundArgument::Unreadable => None,
+    };
     facts
 }
 
 /// an argument of a field constructor call, found by the parameter of django's
 /// own constructor it binds to
+#[derive(Clone, Copy)]
 enum BoundArgument<'a> {
     Absent,
     Given(&'a ast::Expr),
@@ -2686,6 +2724,20 @@ fn model_relations<'db>(
                     .related_name(&class_name, true),
                 given => given,
             };
+            // a symmetrical many-to-many to its own model has no reverse side: django's
+            // `contribute_to_class` hides it as `<field>_rel_+`, whatever related name it
+            // was given, and `get_accessor_name` answers none for it
+            let related_name = if is_m2m {
+                match symmetrical_to_itself(db, source, target, facts.as_ref()) {
+                    Some(true) => {
+                        RelatedName::Known(NamePattern::literal(&format!("{field_name}_rel_+")))
+                    }
+                    Some(false) => related_name,
+                    None => RelatedName::Unreadable,
+                }
+            } else {
+                related_name
+            };
 
             // a related name ending in `+` hides the accessor
             let accessor_name = match &related_name {
@@ -2756,6 +2808,34 @@ fn model_relations<'db>(
         }
     }
     relations.into_boxed_slice()
+}
+
+/// whether a many-to-many field of `source` is symmetrical and points at `source` itself, as
+/// django tells it: `to` is `"self"` or the model's own name, or a class that is the model.
+/// `None` when that can't be told
+fn symmetrical_to_itself<'db>(
+    db: &'db dyn Db,
+    source: StaticClassLiteral<'db>,
+    target: Option<StaticClassLiteral<'db>>,
+    facts: Option<&FieldFacts>,
+) -> Option<bool> {
+    if target.is_some_and(|target| target != source) {
+        return Some(false);
+    }
+    let facts = facts?;
+    if !facts.symmetrical? {
+        return Some(false);
+    }
+    if target == Some(source) {
+        return Some(true);
+    }
+    match facts.lazy_to.as_deref()? {
+        RECURSIVE_RELATIONSHIP => Some(true),
+        // an `app_label.Model` reference is to the model itself when the app label is its
+        // own, which the app registry decides
+        to if to.contains('.') => None,
+        to => Some(to == source.name(db).as_str()),
+    }
 }
 
 /// the models other than `Model` that `model` inherits from, as far as its mro
@@ -5122,6 +5202,8 @@ pub(crate) struct ModelStructure<'db> {
     /// `None` when whether it is a proxy can't be told
     pub(crate) proxy: Option<bool>,
     pub(crate) app_label: StructureMetaString,
+    /// its `Meta.swappable`: the setting naming the model that may stand in for it
+    pub(crate) swappable: StructureMetaString,
     /// the fields django certainly gives it as its own, in the order its body
     /// and those of the abstract models it copies from declare them. a field
     /// django may or may not give it is left out
@@ -5174,7 +5256,7 @@ pub(crate) fn model_structure<'db>(
     let _reading = ReadingGuard::enter(db, model.program_file(db).program(db));
     let env = &creation_env(db, model);
     let abstract_model = model_abstractness(db, model);
-    let app_label = match meta_option(db, model, "app_label") {
+    let meta_string = |name: &str| match meta_option(db, model, name) {
         MetaOption::Unset => StructureMetaString::Unset,
         MetaOption::Set(value) => value
             .as_string_literal()
@@ -5183,6 +5265,8 @@ pub(crate) fn model_structure<'db>(
             }),
         MetaOption::Unreadable => StructureMetaString::Unreadable,
     };
+    let app_label = meta_string("app_label");
+    let swappable = meta_string("swappable");
     let relations = if abstract_model == Some(false) {
         model_relations(db, model)
     } else {
@@ -5241,6 +5325,7 @@ pub(crate) fn model_structure<'db>(
         abstract_model,
         proxy: is_proxy_model(db, model),
         app_label,
+        swappable,
         fields: fields.into_boxed_slice(),
     }
 }

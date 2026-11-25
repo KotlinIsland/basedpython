@@ -7,18 +7,23 @@
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
+use ruff_python_ast::{self as ast};
 use rustc_hash::FxHashSet;
-use ty_module_resolver::{ImportingFile, resolve_module_for_import_from};
+use ty_module_resolver::{ImportingFile, file_to_module, resolve_module_for_import_from};
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
-use ty_python_core::{ProgramFile, global_scope, place_table, use_def_map};
+use ty_python_core::{ProgramFile, Truthiness, global_scope, place_table, use_def_map};
 
-use crate::Db;
 use crate::place::{Place, place_from_bindings};
+use crate::semantic_model::HasType;
 use crate::types::dedicated::django::{
     self, ModelStructure, StructureMetaString, StructureRelationKind, StructureRelationTarget,
 };
+use crate::types::ide_support::{
+    ImportAliasResolution, ResolvedDefinition, definitions_for_attribute, definitions_for_name,
+};
 use crate::types::infer::original_class_type;
 use crate::types::{ClassLiteral, ProgramEnvironment, StaticClassLiteral, Type};
+use crate::{Db, SemanticModel};
 
 /// how a relation field relates its model to the one it points at
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +93,8 @@ pub struct DjangoModelStructure<'db> {
     pub proxy: Option<bool>,
     /// its `Meta.app_label`
     pub app_label: DjangoMetaString,
+    /// its `Meta.swappable`: the setting naming the model that may stand in for it
+    pub swappable: DjangoMetaString,
     /// the fields django certainly gives it as its own, in the order they are declared
     pub fields: Vec<DjangoModelField<'db>>,
 }
@@ -123,16 +130,19 @@ pub fn django_model_structure<'db>(
         abstract_model,
         proxy,
         app_label,
+        swappable,
         fields,
     } = django::model_structure(db, twin);
+    let meta_string = |value: &StructureMetaString| match value {
+        StructureMetaString::Unset => DjangoMetaString::Unset,
+        StructureMetaString::Literal(label) => DjangoMetaString::Literal(label.to_string()),
+        StructureMetaString::Unreadable => DjangoMetaString::Unreadable,
+    };
     Some(DjangoModelStructure {
         abstract_model: *abstract_model,
         proxy: *proxy,
-        app_label: match app_label {
-            StructureMetaString::Unset => DjangoMetaString::Unset,
-            StructureMetaString::Literal(label) => DjangoMetaString::Literal(label.to_string()),
-            StructureMetaString::Unreadable => DjangoMetaString::Unreadable,
-        },
+        app_label: meta_string(app_label),
+        swappable: meta_string(swappable),
         fields: fields
             .iter()
             .map(|field| DjangoModelField {
@@ -201,6 +211,89 @@ pub fn class_attribute_value<'db>(
         Err(()) => ClassAttributeValue::Other,
     }
 }
+
+/// the function `getattr(cls, name)` gives on the class a `class` statement makes, as the class
+/// bodies along its mro bind it: the `def` statement of a method. `None` where no class binds
+/// it, it is bound to something other than a function, or that can't be told
+pub fn class_attribute_function<'db>(
+    db: &'db dyn Db,
+    class: Definition<'db>,
+    name: &str,
+) -> Option<Definition<'db>> {
+    let class = static_class(db, class)?;
+    let function = django::class_attribute(db, class, name)
+        .ok()??
+        .as_function_literal()?;
+    Some(function.definition(db))
+}
+
+/// what `bool(expr)` gives as python runs the code, where the checker knows: `None` where it
+/// may be either
+///
+/// the checker reads `TYPE_CHECKING` as true, which python never does: a test of it is false
+/// at run time, and its negation true
+pub fn runtime_truthiness(model: &SemanticModel<'_>, expr: &ast::Expr) -> Option<bool> {
+    let db = model.db();
+    if let ast::Expr::UnaryOp(ast::ExprUnaryOp {
+        op: ast::UnaryOp::Not,
+        operand,
+        ..
+    }) = expr
+    {
+        return runtime_truthiness(model, operand).map(|truth| !truth);
+    }
+    if names_type_checking(model, expr) {
+        return Some(false);
+    }
+    let ty = expr.inferred_type(model)?;
+    match ty.bool(db, &model.program_environment()) {
+        Truthiness::AlwaysTrue => Some(true),
+        Truthiness::AlwaysFalse => Some(false),
+        Truthiness::Ambiguous | Truthiness::Uninhabited => None,
+    }
+}
+
+/// whether what `expr` evaluates to may be anything, as far as the checker knows: its type is
+/// `Unknown` or `Any`, or a union holding one, as a name a library binds through code the
+/// checker can't follow is
+pub fn may_be_anything(model: &SemanticModel<'_>, expr: &ast::Expr) -> bool {
+    let db = model.db();
+    match expr.inferred_type(model) {
+        None => true,
+        Some(Type::Union(union)) => union.elements(db).iter().any(Type::is_dynamic),
+        Some(ty) => ty.is_dynamic(),
+    }
+}
+
+/// whether `expr` is the `TYPE_CHECKING` constant of `typing` or `typing_extensions`
+fn names_type_checking(model: &SemanticModel<'_>, expr: &ast::Expr) -> bool {
+    let db = model.db();
+    let definitions = match expr {
+        ast::Expr::Name(name) => definitions_for_name(
+            model,
+            &name.id,
+            name.into(),
+            ImportAliasResolution::ResolveAliases,
+        ),
+        ast::Expr::Attribute(attribute) => definitions_for_attribute(model, attribute),
+        _ => return false,
+    };
+    !definitions.is_empty()
+        && definitions.iter().all(|definition| {
+            let ResolvedDefinition::Definition(definition) = definition else {
+                return false;
+            };
+            definition
+                .name(db)
+                .is_some_and(|name| name == TYPE_CHECKING)
+                && file_to_module(db, definition.program_file(db).resolver_file(db))
+                    .is_some_and(|module| TYPE_CHECKING_MODULES.contains(&module.name(db).as_str()))
+        })
+}
+
+/// the modules that bind `TYPE_CHECKING`, false at run time
+const TYPE_CHECKING_MODULES: [&str; 2] = ["typing", "typing_extensions"];
+const TYPE_CHECKING: &str = "TYPE_CHECKING";
 
 /// the `class` statements of the classes the globals of `file` hold once the module has run,
 /// with the global's name: `inspect.getmembers(module, inspect.isclass)` as far as the checker
