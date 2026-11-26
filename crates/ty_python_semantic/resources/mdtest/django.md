@@ -2306,6 +2306,294 @@ Author.objects.order_by("bogus")
 Book.objects.filter(author__missing="x")
 ```
 
+## Managers made from a queryset
+
+`BaseManager.from_queryset(SomeQuerySet)` makes a new manager class at runtime, a subclass of the
+manager it is called on, and `SomeQuerySet.as_manager()` returns an instance of
+`Manager.from_queryset(SomeQuerySet)`. The class made has a method for each method of the queryset
+class that the manager lacks, and every method that reaches the queryset calls it on
+`get_queryset()`, which returns an instance of the queryset class. The stubs declare these calls as
+returning the plain manager, which ty reads as the class django makes instead.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField
+from django.db.models.manager import BaseManager as BaseManager, Manager as Manager
+from django.db.models.query import QuerySet as QuerySet
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any, ClassVar
+from typing_extensions import Self
+
+from django.db.models.manager import Manager
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    objects: ClassVar[Manager[Self]]
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/manager.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+from typing_extensions import Self
+
+from django.db.models.query import QuerySet
+
+_T = TypeVar("_T", covariant=True)
+
+class BaseManager(Generic[_T]):
+    @classmethod
+    def from_queryset(cls, queryset_class: type[QuerySet[_T, Any]], class_name: str | None = None) -> type[Self]: ...
+    def get_queryset(self) -> QuerySet[_T, _T]: ...
+    def all(self) -> QuerySet[_T, _T]: ...
+
+class Manager(BaseManager[_T]):
+    def filter(self, *args: object, **kwargs: object) -> QuerySet[_T, _T]: ...
+    def get(self, *args: object, **kwargs: object) -> _T: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/query.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+from typing_extensions import Self
+
+from django.db.models.manager import Manager
+
+_Model = TypeVar("_Model", covariant=True)
+_Row = TypeVar("_Row", covariant=True)
+
+class QuerySet(Generic[_Model, _Row]):
+    @classmethod
+    def as_manager(cls) -> Manager[_Model]: ...
+    def filter(self, *args: object, **kwargs: object) -> Self: ...
+    def get(self, *args: object, **kwargs: object) -> _Row: ...
+    def delete(self) -> int: ...
+    def _update(self, values: Any) -> int: ...
+```
+
+Whether a method of the queryset reaches the manager is up to django's own `queryset_only` markers,
+which no stub can carry, so they are read from django's source:
+
+`/.venv/<path-to-site-packages>/django/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/db/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/query.py`:
+
+```py
+class QuerySet:
+    @classmethod
+    def as_manager(cls): ...
+    def filter(self, *args, **kwargs): ...
+    def get(self, *args, **kwargs): ...
+    def delete(self): ...
+
+    delete.queryset_only = True
+
+    def _update(self, values): ...
+
+    _update.queryset_only = False
+```
+
+The models, with a queryset class each and the managers made from them:
+
+`main.py`:
+
+```py
+from django.db import models
+
+class ItemQuerySet(models.QuerySet["Item", "Item"]):
+    def cheap(self) -> "ItemQuerySet":
+        return self.filter(price__lt=10)
+
+    def _hidden(self) -> int:
+        return 1
+
+    @staticmethod
+    def helper() -> int:
+        return 2
+
+class Item(models.Model):
+    price = models.IntegerField()
+
+    objects = ItemQuerySet.as_manager()
+
+class CustomManager(models.Manager["Thing"]):
+    def cheap(self) -> int:
+        return 1
+
+class ThingQuerySet(models.QuerySet["Thing", "Thing"]):
+    def cheap(self) -> "ThingQuerySet":
+        return self
+
+    def fresh(self) -> "ThingQuerySet":
+        return self
+
+ThingManager = CustomManager.from_queryset(ThingQuerySet)
+Renamed = models.Manager.from_queryset(ThingQuerySet, class_name="Renamed")
+
+class SubclassedManager(models.Manager.from_queryset(ThingQuerySet)):
+    def own(self) -> int:
+        return 1
+
+class Thing(models.Model):
+    objects = ThingManager()
+    subclassed = SubclassedManager()
+```
+
+`Item.objects` is not the `objects` manager `Model` declares for a model without one of its own:
+django's `ModelBase` hands the model's own manager to its `contribute_to_class`, so the binding is
+not checked against that declaration, and reading it gives the manager itself.
+
+A manager `as_manager()` returns has the queryset's methods, and the manager's own `filter()`
+returns the queryset class too, since it is the queryset's `filter()` that runs:
+
+`as_manager.py`:
+
+```py
+from main import Item
+
+reveal_type(Item.objects)  # revealed: ManagerFromItemQuerySet
+reveal_type(Item.objects.cheap())  # revealed: ItemQuerySet
+reveal_type(Item.objects.filter(price=1))  # revealed: ItemQuerySet
+reveal_type(Item.objects.filter(price=1).cheap())  # revealed: ItemQuerySet
+reveal_type(Item.objects.all())  # revealed: ItemQuerySet
+reveal_type(Item.objects.get_queryset())  # revealed: ItemQuerySet
+reveal_type(Item.objects.get(pk=1))  # revealed: Item
+reveal_type(Item.objects.helper())  # revealed: int
+```
+
+A private method reaches the manager only where it is marked `queryset_only = False`, and a method
+marked `queryset_only = True` never does:
+
+`markers.py`:
+
+```py
+from main import Item
+
+reveal_type(Item.objects._update({}))  # revealed: int
+
+# error: [missing-attribute] "Object of type `ManagerFromItemQuerySet` has no attribute `_hidden`"
+Item.objects._hidden()
+
+# error: [missing-attribute] "Object of type `ManagerFromItemQuerySet` has no attribute `delete`"
+Item.objects.delete()
+```
+
+The lookups of each call are checked against the model's fields:
+
+`lookups.py`:
+
+```py
+from main import Item
+
+# error: [invalid-field-lookup] "Model `Item` has no field `nme`"
+Item.objects.filter(nme=1)
+
+# error: [invalid-field-lookup] "Model `Item` has no field `nme`"
+Item.objects.cheap().filter(nme=1)
+```
+
+`from_queryset()` keeps the methods of the manager it is called on, and names the class it makes
+after `class_name` where it is given one:
+
+`from_queryset.py`:
+
+```py
+from main import Renamed, SubclassedManager, Thing, ThingManager
+
+reveal_type(ThingManager)  # revealed: <class 'CustomManagerFromThingQuerySet'>
+reveal_type(Renamed)  # revealed: <class 'Renamed'>
+reveal_type(Thing.objects.cheap())  # revealed: int
+reveal_type(Thing.objects.fresh())  # revealed: ThingQuerySet
+reveal_type(Thing.subclassed.fresh())  # revealed: ThingQuerySet
+reveal_type(Thing.subclassed.own())  # revealed: int
+```
+
+Where the queryset class can't be told, the stubs' types stand:
+
+`untold.py`:
+
+```py
+from django.db import models
+from main import ItemQuerySet
+
+def make_queryset() -> type[ItemQuerySet]:
+    return ItemQuerySet
+
+reveal_type(models.Manager.from_queryset(make_queryset()))  # revealed: type[Manager[Unknown]]
+```
+
 ## Many-to-many reverse accessors
 
 The reverse of a `ManyToManyField` is a `ManyRelatedManager` on the target model, honoring

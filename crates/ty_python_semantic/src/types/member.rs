@@ -3,6 +3,7 @@ use crate::place::{
     ConsideredDefinitions, DefinedPlace, Place, PlaceAndQualifiers, RequiresExplicitReExport,
     TypeOrigin, place_by_id, place_from_bindings, place_from_declarations,
 };
+use crate::types::dedicated::django;
 use crate::types::{
     ProgramEnvironment, StaticClassLiteral, Type, class::MroLookup, infer::nearest_enclosing_class,
 };
@@ -88,6 +89,8 @@ pub(super) fn class_member_with_symbol<'db>(
         if let Place::Defined(ref mut place) = place_and_quals.place
             && place.origin == TypeOrigin::Inferred
             && let Some(inherited) = inherited_class_body_declaration(db, scope, symbol_id)
+            // basedpython: django's `ModelBase` takes a manager binding out of the namespace
+            && !django::class_body_contributes_manager(db, scope, place.ty)
         {
             if let Place::Defined(declared) = inherited.member.place {
                 // The annotation determines the public type, but the value is still supplied

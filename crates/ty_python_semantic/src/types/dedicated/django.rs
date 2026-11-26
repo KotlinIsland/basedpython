@@ -45,7 +45,8 @@ use crate::types::creation::{
 use crate::types::function::FunctionType;
 use crate::types::ide_support::{definitions_for_name, module_global_definition};
 use crate::types::infer::{
-    infer_complete_scope_types, infer_creation_definition_types, original_class_type,
+    infer_complete_scope_types, infer_creation_definition_types, nearest_enclosing_class,
+    original_class_type,
 };
 use crate::types::list_members::all_end_of_scope_members;
 use crate::types::member::class_member;
@@ -2457,24 +2458,362 @@ fn is_manager<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>
             }
         }
         _ => {
-            let Some(class) = instance_static_class(db, env, ty) else {
+            let Some(class) = nominal_class(db, env, ty) else {
                 return Some(false);
             };
-            // django's `Manager` derives from a class `BaseManager.from_queryset` builds, so
-            // `BaseManager` may not show in the mro of a class deriving from it
-            if has_base(db, class, KnownClass::DjangoManager)
-                || has_base_named(db, class, "django.db.models.manager", "BaseManager")
+            is_manager_class(db, class)
+        }
+    }
+}
+
+/// whether `class` is a manager class, `None` when it may be
+fn is_manager_class(db: &dyn Db, class: ClassType<'_>) -> Option<bool> {
+    let mut may_be = false;
+    for base in class.iter_mro(db) {
+        let base = match base {
+            ClassBase::Class(base) => base,
+            ClassBase::Any | ClassBase::Dynamic(_) => {
+                may_be = true;
+                continue;
+            }
+            _ => continue,
+        };
+        // django's `Manager` derives from a class `BaseManager.from_queryset` builds, so
+        // `BaseManager` may not show in the mro of a class deriving from it
+        if base.is_known(db, KnownClass::DjangoManager)
+            || is_class_named(db, base, "django.db.models.manager", "BaseManager")
+        {
+            return Some(true);
+        }
+    }
+    if may_be { None } else { Some(false) }
+}
+
+/// whether `class` is the class declared as `name` in the module `module`
+fn is_class_named(db: &dyn Db, class: ClassType<'_>, module: &str, name: &str) -> bool {
+    class.class_literal(db).as_static().is_some_and(|literal| {
+        literal.name(db) == name
+            && file_to_module(db, literal.program_file(db).resolver_file(db))
+                .is_some_and(|literal_module| literal_module.name(db) == module)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// managers made from a queryset
+//
+// `BaseManager.from_queryset(Q)` makes a manager class with `type(name, (cls,), namespace)`: the
+// manager class it is called on is the base, and the namespace holds `_queryset_class = Q` and a
+// method for each function of `Q` the base lacks that is public or marked `queryset_only = False`,
+// and not marked `queryset_only = True`. each of those methods calls the method of its name on
+// `self.get_queryset()`, and `get_queryset()` returns an instance of `_queryset_class`.
+// `QuerySet.as_manager()` returns an instance of `Manager.from_queryset(Q)`, and django's `Manager`
+// is itself `BaseManager.from_queryset(QuerySet)`
+//
+// the stubs declare `from_queryset` as returning `type[Self]` and `as_manager` as returning
+// `Manager[M]`, which loses `Q`. such a call is read here as making the class django makes, a
+// dynamic class with the namespace django builds
+// ---------------------------------------------------------------------------
+
+/// the class a call of django's `BaseManager.from_queryset` makes, and whether the call returns an
+/// instance of it, as `QuerySet.as_manager` does
+pub(in crate::types) struct QuerysetManager<'db> {
+    pub(in crate::types) name: Name,
+    pub(in crate::types) base: ClassType<'db>,
+    pub(in crate::types) namespace: Box<[(Name, Type<'db>)]>,
+    pub(in crate::types) returns_instance: bool,
+}
+
+/// the manager class a call of `callable` makes, where `callable` is django's `from_queryset` or
+/// `as_manager` called on a class the call names: `None` for any other call, and where the
+/// queryset class or what it gives the manager can't be told
+///
+/// a manager class `from_queryset` already made is not made from another queryset here
+pub(in crate::types) fn queryset_manager<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callable: Type<'db>,
+    arguments: &ast::Arguments,
+    argument_type: impl Fn(&ast::Expr) -> Option<Type<'db>>,
+    return_ty: Type<'db>,
+) -> Option<QuerysetManager<'db>> {
+    let Type::BoundMethod(bound) = callable else {
+        return None;
+    };
+    let function = bound.function(db)?;
+    let method = function.name(db).as_str();
+    if !matches!(method, "from_queryset" | "as_manager") {
+        return None;
+    }
+    // `cls.from_queryset(…)` in a classmethod may be called on any subclass of `cls`
+    let receiver = match bound.self_instance(db) {
+        Type::ClassLiteral(class) => ClassType::NonGeneric(class),
+        Type::GenericAlias(alias) => ClassType::Generic(alias),
+        _ => return None,
+    };
+    if arguments.args.iter().any(ast::Expr::is_starred_expr)
+        || arguments
+            .keywords
+            .iter()
+            .any(|keyword| keyword.arg.is_none())
+    {
+        return None;
+    }
+    let (name, base, queryset, returns_instance) = match method {
+        "from_queryset" => {
+            if !first_declarer(db, receiver, "from_queryset").is_some_and(|declarer| {
+                is_class_named(db, declarer, "django.db.models.manager", "BaseManager")
+            }) || arguments.len() > 2
             {
-                Some(true)
-            } else if class
-                .iter_mro(db, None)
-                .any(|base| matches!(base, ClassBase::Any | ClassBase::Dynamic(_)))
+                return None;
+            }
+            let queryset = class_object(argument_type(
+                arguments.find_argument_value("queryset_class", 0)?,
+            )?)?;
+            let Type::SubclassOf(made) = return_ty else {
+                return None;
+            };
+            let base = made.subclass_of().into_class(db, env)?;
+            let name = match arguments.find_argument_value("class_name", 1) {
+                None => default_manager_name(db, base, queryset),
+                Some(class_name) => match argument_type(class_name)? {
+                    ty if ty.is_none(db) => default_manager_name(db, base, queryset),
+                    ty => ty.as_string_literal().map_or_else(
+                        || Name::new_static("<unknown>"),
+                        |literal| Name::new(literal.value(db)),
+                    ),
+                },
+            };
+            (name, base, queryset, false)
+        }
+        "as_manager" => {
+            if !first_declarer(db, receiver, "as_manager").is_some_and(|declarer| {
+                is_class_named(db, declarer, "django.db.models.query", "QuerySet")
+            }) || !arguments.is_empty()
             {
-                None
-            } else {
-                Some(false)
+                return None;
+            }
+            let base = nominal_class(db, env, return_ty)?;
+            (
+                default_manager_name(db, base, receiver),
+                base,
+                receiver,
+                true,
+            )
+        }
+        _ => return None,
+    };
+    if !queryset
+        .iter_mro(db)
+        .filter_map(ClassBase::into_class)
+        .any(|class| class.is_known(db, KnownClass::DjangoQuerySet))
+        || base
+            .iter_mro(db)
+            .filter_map(ClassBase::into_class)
+            .any(|class| matches!(class.class_literal(db), ClassLiteral::Dynamic(_)))
+    {
+        return None;
+    }
+    Some(QuerysetManager {
+        name,
+        base,
+        namespace: from_queryset_namespace(db, env, base, queryset)?,
+        returns_instance,
+    })
+}
+
+/// the class a type of a class object is
+fn class_object(ty: Type<'_>) -> Option<ClassType<'_>> {
+    match ty {
+        Type::ClassLiteral(class) => Some(ClassType::NonGeneric(class)),
+        Type::GenericAlias(alias) => Some(ClassType::Generic(alias)),
+        _ => None,
+    }
+}
+
+/// the name `from_queryset` gives the class it makes without a `class_name`
+fn default_manager_name(db: &dyn Db, manager: ClassType<'_>, queryset: ClassType<'_>) -> Name {
+    Name::new(format!("{}From{}", manager.name(db), queryset.name(db)))
+}
+
+/// the first class in the mro of `class` whose body binds or declares `name`
+fn first_declarer<'db>(
+    db: &'db dyn Db,
+    class: ClassType<'db>,
+    name: &str,
+) -> Option<ClassType<'db>> {
+    class
+        .iter_mro(db)
+        .filter_map(ClassBase::into_class)
+        .find(|candidate| {
+            candidate
+                .class_literal(db)
+                .as_static()
+                .is_some_and(|literal| body_has(db, literal.body_scope(db), name))
+        })
+}
+
+fn body_has(db: &dyn Db, body: ScopeId<'_>, name: &str) -> bool {
+    let table = place_table(db, body);
+    table.symbol_id(name).is_some_and(|symbol| {
+        let symbol = table.symbol(symbol);
+        symbol.is_bound() || symbol.is_declared()
+    })
+}
+
+/// the namespace `from_queryset` gives the class it makes on `manager` from `queryset`
+///
+/// besides what django puts in it, it gives the methods each call `get_queryset()` that the class
+/// would otherwise read from `manager`: those `BaseManager.from_queryset(QuerySet)` made, which
+/// the stubs declare in the body of `Manager`, and `BaseManager`'s own `get_queryset()` and
+/// `all()`. on the class made, each returns what the method of `queryset` returns
+fn from_queryset_namespace<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    manager: ClassType<'db>,
+    queryset: ClassType<'db>,
+) -> Option<Box<[(Name, Type<'db>)]>> {
+    let queryset_object = Type::from(queryset);
+    let queryset_instance = Type::instance(db, env, queryset);
+    let manager_object = Type::from(manager);
+    let mut namespace = vec![(Name::new_static("_queryset_class"), queryset_object)];
+
+    // `_get_queryset_methods`: the functions `inspect.getmembers` finds on the queryset class
+    let mut seen = FxHashSet::default();
+    for class in queryset.iter_mro(db).filter_map(ClassBase::into_class) {
+        let literal = class.class_literal(db).as_static()?;
+        let body = literal.body_scope(db);
+        for symbol in place_table(db, body).symbols() {
+            let name = symbol.name();
+            if !(symbol.is_bound() || symbol.is_declared()) || !seen.insert(name.clone()) {
+                continue;
+            }
+            // only a name the manager class lacks is copied, and only a function: not a
+            // classmethod, a property or any other attribute
+            if !manager_object.member(db, env, name).place.is_undefined()
+                || !matches!(
+                    queryset_object
+                        .member(db, env, name)
+                        .place
+                        .ignore_possibly_undefined(),
+                    Some(Type::FunctionLiteral(_))
+                )
+            {
+                continue;
+            }
+            let copied = match (
+                queryset_only_marker(db, literal, name),
+                name.starts_with('_'),
+            ) {
+                (QuerysetOnly::Set(queryset_only), _) => !queryset_only,
+                (QuerysetOnly::Unset, private) => !private,
+                (QuerysetOnly::Unknown, true) => false,
+                (QuerysetOnly::Unknown, false) => return None,
+            };
+            if copied {
+                namespace.push((
+                    name.clone(),
+                    queryset_attribute(db, env, queryset_instance, name)?,
+                ));
             }
         }
+    }
+
+    let get_queryset = Type::function_like_callable(
+        db,
+        Signature::new(
+            Parameters::standard([Parameter::positional_only(Some(Name::new_static("self")))]),
+            queryset_instance,
+        ),
+    );
+    let mut seen = FxHashSet::default();
+    for class in manager.iter_mro(db).filter_map(ClassBase::into_class) {
+        let literal = class.class_literal(db).as_static()?;
+        let body = literal.body_scope(db);
+        let in_stub = body.file(db).is_stub(db);
+        let made_by_from_queryset = in_stub && class.is_known(db, KnownClass::DjangoManager);
+        let base_manager =
+            in_stub && is_class_named(db, class, "django.db.models.manager", "BaseManager");
+        for symbol in place_table(db, body).symbols() {
+            let name = symbol.name();
+            if !(symbol.is_bound() || symbol.is_declared()) || !seen.insert(name.clone()) {
+                continue;
+            }
+            let method = if made_by_from_queryset {
+                queryset_attribute(db, env, queryset_instance, name)
+            } else if base_manager && matches!(name.as_str(), "get_queryset" | "all") {
+                Some(get_queryset)
+            } else {
+                None
+            };
+            if let Some(method) = method {
+                namespace.push((name.clone(), method));
+            }
+        }
+    }
+    Some(namespace.into_boxed_slice())
+}
+
+/// the attribute `name` of a queryset instance, as a method of the manager made from it gives it:
+/// it calls that attribute, so a static method is not bound to the manager
+fn queryset_attribute<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    queryset_instance: Type<'db>,
+    name: &str,
+) -> Option<Type<'db>> {
+    match queryset_instance
+        .member(db, env, name)
+        .place
+        .ignore_possibly_undefined()?
+    {
+        Type::FunctionLiteral(function) => Some(Type::Callable(
+            function.into_callable_type(db).into_regular(db),
+        )),
+        attribute => Some(attribute),
+    }
+}
+
+/// what the `queryset_only` attribute django reads off a method of a queryset says
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuerysetOnly {
+    /// the attribute isn't set
+    Unset,
+    Set(bool),
+    /// whether, or to what, it is set can't be told
+    Unknown,
+}
+
+/// what the `queryset_only` attribute django reads off the function `name` of `class` says
+///
+/// a stub can't set it, so for a class a stub declares it is read from the class the stub
+/// describes in the runtime module. a private method is copied only where it is set to `False`,
+/// so one whose marker can't be read is not
+fn queryset_only_marker(db: &dyn Db, class: StaticClassLiteral<'_>, name: &str) -> QuerysetOnly {
+    let body = class.body_scope(db);
+    let body = if body.file(db).is_stub(db) {
+        match runtime_class_body(db, class.definition(db)) {
+            Some(runtime) => runtime,
+            None => return QuerysetOnly::Unknown,
+        }
+    } else {
+        body
+    };
+    let table = place_table(db, body);
+    let marker = format!("{name}.queryset_only");
+    let Some(place) = table
+        .members_of_symbol(name)
+        .find(|place| table.place(*place).to_string() == marker)
+    else {
+        return QuerysetOnly::Unset;
+    };
+    let env = ProgramEnvironment::from_scope(body);
+    match place_from_bindings(db, &env, use_def_map(db, body).end_of_scope_bindings(place)).place {
+        Place::Undefined => QuerysetOnly::Unset,
+        Place::Defined(defined) if defined.is_definitely_defined() => defined
+            .ty
+            .as_bool_literal()
+            .map_or(QuerysetOnly::Unknown, QuerysetOnly::Set),
+        Place::Defined(_) => QuerysetOnly::Unknown,
     }
 }
 
@@ -5474,21 +5813,23 @@ pub(in crate::types) fn extra_constructor_parameters<'db>(
 // risk a false positive on valid code (custom lookups, lazy references)
 // ---------------------------------------------------------------------------
 
-/// the model a `Manager[M]` / `QuerySet[M, _]` instance is parameterized by
+/// the model a manager or queryset instance is of: the `M` of the `Manager[M]` or
+/// `QuerySet[M, _]` its class derives from, `class ItemQuerySet(QuerySet[Item])` and the class
+/// `from_queryset` makes from it included
 pub(in crate::types) fn queryset_or_manager_model<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     self_instance: Type<'db>,
 ) -> Option<StaticClassLiteral<'db>> {
     let class = nominal_class(db, env, self_instance)?;
-    let is_qs_or_manager = class.class_literal(db).as_static().is_some_and(|literal| {
-        has_base(db, literal, KnownClass::DjangoManager)
-            || has_base(db, literal, KnownClass::DjangoQuerySet)
-    });
-    if !is_qs_or_manager {
-        return None;
-    }
-    let ClassType::Generic(alias) = class else {
+    let base = class
+        .iter_mro(db)
+        .filter_map(ClassBase::into_class)
+        .find(|base| {
+            base.is_known(db, KnownClass::DjangoManager)
+                || base.is_known(db, KnownClass::DjangoQuerySet)
+        })?;
+    let ClassType::Generic(alias) = base else {
         return None;
     };
     let model_instance = alias.specialization(db).types(db).first()?;
@@ -6646,6 +6987,42 @@ pub(in crate::types) fn metaclass_consumes<'db>(
         instance_static_class(db, env, *value)
             .is_some_and(|field| has_base_named(db, field, "rest_framework.fields", "Field"))
     })
+}
+
+/// whether django's `ModelBase` takes `class`'s class-body binding of a manager, to a `value_ty`
+/// value, out of the namespace and hands it to the manager's `contribute_to_class`, which sets
+/// the class attribute to a `ManagerDescriptor` giving the manager itself back on the class
+///
+/// the binding is then never the class's attribute, and no declaration a base makes of its name
+/// governs it: django-stubs before 6.1 declare `objects: ClassVar[Manager[Self]]` on `Model`, for
+/// the manager `ModelBase` gives a model that has none of its own
+pub(in crate::types) fn model_base_contributes_manager<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    value_ty: Type<'db>,
+) -> bool {
+    metaclass_has_base_named(db, class, "django.db.models.base", "ModelBase")
+        && model_base_makes(db, class) == Some(true)
+        && is_manager(db, env, value_ty) == Some(true)
+}
+
+/// [`model_base_contributes_manager`] for a binding in the class body `scope`
+pub(in crate::types) fn class_body_contributes_manager<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    value_ty: Type<'db>,
+) -> bool {
+    nearest_enclosing_class(db, semantic_index(db, scope.program_file(db)), scope).is_some_and(
+        |class| {
+            model_base_contributes_manager(
+                db,
+                &ProgramEnvironment::from_scope(scope),
+                class,
+                value_ty,
+            )
+        },
+    )
 }
 
 /// [`metaclass_consumes`] of what `class`'s body binds `name` to. a name the

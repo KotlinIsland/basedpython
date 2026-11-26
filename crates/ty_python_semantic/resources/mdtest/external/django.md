@@ -113,6 +113,59 @@ reveal_type(Author.DoesNotExist)  # revealed: type[ObjectDoesNotExist]
 reveal_type(Author.MultipleObjectsReturned)  # revealed: type[MultipleObjectsReturned]
 ```
 
+## Managers made from a queryset
+
+`as_manager()` and `from_queryset()` make the manager class django makes at runtime, with the
+queryset's methods, and every method that reaches the queryset returns the queryset class. A model's
+own manager is not checked against the `objects` manager the stubs declare on `Model`.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class ItemQuerySet(models.QuerySet["Item"]):
+    def cheap(self) -> "ItemQuerySet":
+        return self.filter(price__lt=10)
+
+class ItemManager(models.Manager.from_queryset(ItemQuerySet)):
+    def priced(self, price: int) -> ItemQuerySet:
+        return self.filter(price=price)
+
+class Item(models.Model):
+    price = models.IntegerField()
+
+    objects = ItemQuerySet.as_manager()
+    via_from_queryset = models.Manager.from_queryset(ItemQuerySet)()
+    subclassed = ItemManager()
+
+reveal_type(Item.objects)  # revealed: ManagerFromItemQuerySet
+reveal_type(Item.objects.cheap())  # revealed: ItemQuerySet
+reveal_type(Item.objects.filter(price=1).cheap())  # revealed: ItemQuerySet
+reveal_type(Item.objects.get(pk=1))  # revealed: Item
+reveal_type(Item.via_from_queryset.cheap())  # revealed: ItemQuerySet
+reveal_type(Item.subclassed.priced(1).cheap())  # revealed: ItemQuerySet
+
+# django marks `QuerySet.delete` `queryset_only = True`
+# error: [missing-attribute] "Object of type `ManagerFromItemQuerySet` has no attribute `delete`"
+Item.objects.delete()
+
+# error: [invalid-field-lookup] "Model `Item` has no field `nme`"
+Item.objects.cheap().filter(nme=1)
+```
+
 ## Field descriptor reads
 
 Unannotated field assignments get their descriptor specialization pinned at the constructor call

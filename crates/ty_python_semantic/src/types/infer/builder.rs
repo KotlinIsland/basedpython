@@ -247,6 +247,7 @@ pub(crate) use binary_expressions::{
 mod class;
 mod conditions;
 mod dict;
+mod django_manager;
 mod dynamic_class;
 mod enum_call;
 mod final_attribute;
@@ -13421,6 +13422,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     ) -> Type<'db> {
         let return_type =
             self.infer_call_expression_inner(call_expression, callable_type, call_expression_tcx);
+        let return_type = self
+            .django_queryset_manager(call_expression, callable_type, return_type)
+            .unwrap_or(return_type);
         self.basedpython_exact_construction(callable_type, return_type)
     }
 
@@ -20081,6 +20085,7 @@ impl<'db, 'ast> AddBinding<'db, 'ast> {
                 nearest_enclosing_class(db, builder.index, builder.scope()).is_some_and(|class| {
                     let name = place_table.symbol(symbol).name();
                     django::metaclass_consumes(db, env, class, name, bound_ty)
+                        || django::model_base_contributes_manager(db, env, class, bound_ty)
                 })
             });
         if !consumed_by_metaclass {
