@@ -199,10 +199,77 @@ book.author = author
 book.author = 1
 ```
 
+## Foreign keys whose `to` is a string
+
+A string `to=` names the model django's app registry resolves once every model is registered:
+`"self"` is the model the field is contributed to, `"Model"` a model of its own app, and
+`"app_label.Model"` one of the app with that label. The field reads as one given that model, its
+`<field>_id` column, lookups through it and the constructor included. A string `through=` names the
+intermediate model the same way.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=100)
+
+class Tag(models.Model):
+    label = models.CharField(max_length=100)
+
+class Item(models.Model):
+    shelf = models.ForeignKey("Shelf", on_delete=models.CASCADE, related_name="items")
+    parent = models.ForeignKey("self", null=True, on_delete=models.CASCADE)
+    display = models.OneToOneField("mdtest_snippet.shelf", on_delete=models.CASCADE, related_name="+")
+    tags = models.ManyToManyField("Tag", through="Tagging")
+
+class Tagging(models.Model):
+    item = models.ForeignKey("Item", on_delete=models.CASCADE)
+    tag = models.ForeignKey("Tag", on_delete=models.CASCADE)
+
+item = Item.objects.get(pk=1)
+reveal_type(item.shelf)  # revealed: Shelf
+reveal_type(item.parent)  # revealed: Item | None
+reveal_type(item.display)  # revealed: Shelf
+reveal_type(item.shelf_id)  # revealed: int
+reveal_type(item.parent_id)  # revealed: int | None
+reveal_type(item.tags)  # revealed: ManyRelatedManager[Tag, Tagging]
+reveal_type(item.tags.all())  # revealed: QuerySet[Tag, Tag]
+reveal_type(Shelf.objects.get(pk=1).items)  # revealed: RelatedManager[Item]
+
+Item.objects.filter(shelf__name="x")  # ok
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `nme` (in lookup `shelf__nme`)"
+Item.objects.filter(shelf__nme="x")
+
+shelf = Shelf.objects.get(pk=1)
+Item(shelf=shelf, display=shelf)  # ok
+
+# error: [invalid-argument-type]
+Item(shelf=Tag.objects.get(pk=1))
+
+# error: [invalid-assignment]
+item.shelf = Tag.objects.get(pk=1)
+```
+
 ## Dynamic field facts degrade gracefully
 
-A string `to=` (lazy reference) or a non-literal `null=` cannot be resolved statically; the field
-keeps its unpinned `Unknown` specialization instead of guessing:
+Without a settings module, the installed apps can't be told, so neither can the model a string `to=`
+other than `"self"` names. Neither can a non-literal `null=` be resolved statically. The field keeps
+its unpinned `Unknown` specialization instead of guessing:
 
 ```py
 from django.db import models

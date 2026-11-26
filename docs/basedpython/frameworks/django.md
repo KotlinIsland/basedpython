@@ -10,6 +10,8 @@ basedpython supports django models. the type checker understands django's unanno
 - `null=True` correctly widens field types to include `None`
 - field access on instances: `author.name` → `str`, `author.birthday` → `date | None`
 - field access on the class: `Author.name` → the descriptor type
+- a relation field naming its model by a string points at the model django resolves: `ForeignKey("self")` at the model whose body declares it, `ForeignKey("Author")` at a model of that model's own app, and `ForeignKey("library.author")` at one of the app labelled `library`, the name compared in lower case. a string `through` names the intermediate model the same way. the model is looked for where django has registered it by the time it resolves the string: the `models` module of the app the label names, and the module declaring the field
+    - a field declared on an abstract model is resolved against each concrete model inheriting it, each in its own app, so it keeps the stubs' gradual types, as does a string naming no model the app registry holds, an abstract one, or one swapped out by its `swappable` setting. without a settings module the installed apps can't be told, so only `"self"` is resolved
 
 ### model construction
 

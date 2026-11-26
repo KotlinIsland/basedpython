@@ -758,3 +758,61 @@ pub(crate) fn project_registry(db: &dyn Db, settings: File) -> ProjectRegistry {
             .collect(),
     }
 }
+
+/// the apps `INSTALLED_APPS` installs, as django reads them from the settings module, without
+/// the modules django imports as it sets them up
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(crate) struct InstalledAppLabels {
+    /// whether every installed app is known
+    pub(crate) complete: bool,
+    /// each installed app, by its package's dotted name and its label
+    pub(crate) apps: Box<[(CompactString, CompactString)]>,
+}
+
+impl InstalledAppLabels {
+    /// the label of the app whose package holds `module`, the innermost where one app's package
+    /// holds another's, as `apps.get_containing_app_config` decides it. `None` where not every
+    /// installed app is known, since one that isn't may hold `module` more closely
+    pub(crate) fn label_of_module(&self, module: &str) -> Option<&str> {
+        if !self.complete {
+            return None;
+        }
+        self.apps
+            .iter()
+            .filter(|(name, _)| {
+                module
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            })
+            .max_by_key(|(name, _)| name.len())
+            .map(|(_, label)| label.as_str())
+    }
+
+    /// the package of the app labelled `label`. django refuses two apps of one label, so where
+    /// one is found it is the one, whatever the apps that aren't known are
+    pub(crate) fn app_labelled(&self, label: &str) -> Option<&str> {
+        self.apps
+            .iter()
+            .find(|(_, own)| own == label)
+            .map(|(name, _)| name.as_str())
+    }
+}
+
+/// the apps the settings module `settings` installs. it reads no module django imports as it is
+/// set up, so what depends on it never waits on what those modules mean
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+pub(crate) fn installed_app_labels(db: &dyn Db, settings: File) -> InstalledAppLabels {
+    let importing =
+        ImportingFile::File(settings, db.program_file(settings).resolver_environment(db));
+    let values = Settings::new(db, importing, settings);
+    let apps: Box<[(CompactString, CompactString)]> = values
+        .apps()
+        .iter()
+        .map(|app| (app.name.as_str().into(), app.label.as_str().into()))
+        .collect();
+    let complete = !values
+        .into_undecided()
+        .iter()
+        .any(|name| name == INSTALLED_APPS);
+    InstalledAppLabels { complete, apps }
+}

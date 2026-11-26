@@ -23,11 +23,14 @@ use ty_module_resolver::{ImportingFile, KnownModule, ModuleName, file_to_module,
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::ScopeId;
 use ty_python_core::{
-    CreationReading, Program, ProgramFile, ReadingGuard, Truthiness, place_table, semantic_index,
-    use_def_map,
+    CreationReading, Program, ProgramFile, ReadingGuard, Truthiness, global_scope, place_table,
+    semantic_index, use_def_map,
 };
 
-use crate::django_registry::{MODELS_MODULE, Settings, project_registry};
+use crate::django_registry::settings::Value as SettingValue;
+use crate::django_registry::{
+    InstalledAppLabels, MODELS_MODULE, Settings, installed_app_labels, project_registry,
+};
 use crate::place::{
     ModuleGlobals, Place, imported_symbol, known_module_symbol, place_from_bindings,
 };
@@ -4422,59 +4425,207 @@ fn project_relations<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<Proj
 }
 
 /// the field a relation field constructor call `call` makes, of the class `callee`, where its
-/// `to` is a setting of `django.conf.settings`: `ForeignKey(settings.AUTH_USER_MODEL, ...)`. django
-/// resolves the setting's `"app_label.Model"` by the app registry once every model is
-/// registered, so the field reads as one given that model. `expression_type` gives the type of
-/// an expression of the call, read under `env`, the ordinary reading
+/// `to` or its `through` names a model by name: a string, `"self"`, `"Model"` or
+/// `"app_label.Model"`, or a setting of `django.conf.settings` holding one, as
+/// `ForeignKey(settings.AUTH_USER_MODEL, ...)`. django resolves the name by the app registry once
+/// every model is registered, so the field reads as one given that model. `expression_type`
+/// gives the type of an expression of the call, read under `env`, the ordinary reading, and
+/// `declaring_model` the model the call's field is contributed to: the class whose body assigns
+/// it, which django resolves a string against
 ///
 /// `None` for any other call, or where the model or the field's other arguments can't be told,
 /// which leaves the field unpinned
-pub(in crate::types) fn setting_relation_instance_type<'db>(
+pub(in crate::types) fn lazy_relation_instance_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     callee: Type<'db>,
     call: &ast::ExprCall,
     expression_type: impl Fn(&ast::Expr) -> Type<'db>,
+    declaring_model: impl FnOnce() -> Option<StaticClassLiteral<'db>>,
 ) -> Option<Type<'db>> {
     if !is_ordinary_reading(db, env) {
         return None;
     }
     let class = callee.as_class_literal()?.as_static()?;
-    if !is_relation_field_class(db, class)
-        && !has_base(db, class, KnownClass::DjangoManyToManyField)
-    {
-        return None;
-    }
-    let setting_of = |expression: &ast::Expr| {
-        let attribute = expression.as_attribute_expr()?;
-        crate::django_settings::is_settings_instance(db, env, expression_type(&attribute.value))
-            .then(|| attribute.attr.id.clone())
-    };
-    if !call
-        .arguments
-        .iter_source_order()
-        .any(|argument| setting_of(argument.value()).is_some())
+    // a field class that is not generic over its models, as django's own source is without its
+    // stubs, has nothing to pin
+    if (!is_relation_field_class(db, class)
+        && !has_base(db, class, KnownClass::DjangoManyToManyField))
+        || class
+            .generic_context(db)
+            .is_none_or(|generic_context| generic_context.len(db) != 2)
     {
         return None;
     }
     let arguments = FieldConstructorArguments::bind_callee(db, env, callee, call);
-    let BoundArgument::Given(to) = arguments.get("to") else {
-        return None;
-    };
-    let model = setting_model(db, env.program(db), setting_of(to)?)?;
     let value = |name: &str| match arguments.get(name) {
         BoundArgument::Absent => Ok(None),
         BoundArgument::Given(value) => Ok(Some(expression_type(value))),
         BoundArgument::Set(ty) => Ok(Some(ty)),
         BoundArgument::Unreadable => Err(()),
     };
-    field_constructor_instance_type(
+    let setting_of = |argument: BoundArgument<'_, 'db>| {
+        let BoundArgument::Given(expression) = argument else {
+            return None;
+        };
+        let attribute = expression.as_attribute_expr()?;
+        crate::django_settings::is_settings_instance(db, env, expression_type(&attribute.value))
+            .then(|| attribute.attr.id.clone())
+    };
+    let mut declaring_model = Some(declaring_model);
+    let mut declaring = None;
+    // what an argument naming a model gives: the model it names by name, which may not be
+    // found, or else the value itself
+    let mut named = |name: &str| -> Result<Option<Named<'db>>, ()> {
+        let argument = arguments.get(name);
+        if let Some(setting) = setting_of(argument) {
+            return Ok(Some(Named::Lazily(setting_model(
+                db,
+                env.program(db),
+                setting,
+            ))));
+        }
+        let Some(ty) = value(name)? else {
+            return Ok(None);
+        };
+        let Some(reference) = ty.as_string_literal() else {
+            return Ok(Some(Named::Value(ty)));
+        };
+        if let Some(model) = declaring_model.take() {
+            declaring = model();
+        }
+        Ok(Some(Named::Lazily(declaring.and_then(|model| {
+            lazy_reference_model(db, model, Name::new(reference.value(db)))
+        }))))
+    };
+    let to = named("to").ok()??;
+    let through = named("through").ok()?;
+    if !matches!(to, Named::Lazily(_)) && !matches!(through, Some(Named::Lazily(_))) {
+        // nothing is named by name: the constructor's own binding pins the field
+        return None;
+    }
+    let to = to.into_type()?;
+    let through = through.and_then(Named::into_type);
+    field_constructor_instance_type(db, env, class, Some(to), value("null").ok()?, through)
+}
+
+/// what a `to` or `through` argument of a relation field gives
+#[derive(Clone, Copy)]
+enum Named<'db> {
+    /// a model named by name, as django's app registry resolves it. `None` where which model
+    /// that is can't be told
+    Lazily(Option<StaticClassLiteral<'db>>),
+    /// the value itself
+    Value(Type<'db>),
+}
+
+impl<'db> Named<'db> {
+    /// the type the field is pinned from, a model class, or `None` where that can't be told
+    fn into_type(self) -> Option<Type<'db>> {
+        match self {
+            Self::Lazily(model) => {
+                model.map(|model| Type::ClassLiteral(ClassLiteral::Static(model)))
+            }
+            Self::Value(ty) => Some(ty),
+        }
+    }
+}
+
+/// the class whose body assigns the call `call`, in the scope `scope`, as the whole value of one
+/// of its statements: the model a field the call makes is contributed to. `None` for a call
+/// anywhere else, whose field may be contributed to any model, or to none
+pub(in crate::types) fn class_assigning_call<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    module: &ParsedModuleRef,
+    call: &ast::ExprCall,
+) -> Option<StaticClassLiteral<'db>> {
+    let class_node = scope.node(db).as_class()?;
+    let mut assigned = AssignedCall {
+        call: call.range(),
+        found: false,
+    };
+    assigned.visit_body(&class_node.node(module).body);
+    if !assigned.found {
+        return None;
+    }
+    let index = semantic_index(db, scope.program_file(db));
+    original_class_type(db, index.expect_single_definition(class_node))?.as_static()
+}
+
+/// finds whether a statement of a class body, outside the functions and classes it defines,
+/// assigns the call at `call` as its whole value
+struct AssignedCall {
+    call: TextRange,
+    found: bool,
+}
+
+impl StatementVisitor<'_> for AssignedCall {
+    fn visit_stmt(&mut self, statement: &ast::Stmt) {
+        match statement {
+            ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => {}
+            ast::Stmt::Assign(assign) => self.found |= assign.value.range() == self.call,
+            ast::Stmt::AnnAssign(assign) => {
+                self.found |= assign
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.range() == self.call);
+            }
+            _ => statement_visitor::walk_stmt(self, statement),
+        }
+    }
+}
+
+/// the model the string `reference` names as the `to` of a relation field `model`'s body
+/// declares, as django's `resolve_relation` reads it and the app registry finds it: `"self"` is
+/// `model`, `"Model"` a model of `model`'s own app, and `"app_label.Model"` one of the app of
+/// that label. read by the ordinary reading
+///
+/// a field of an abstract model is contributed to each concrete model inheriting it, which
+/// django resolves the string against in turn, each in its own app. so the field is pinned only
+/// where `model` is certainly concrete
+///
+/// `None` where that can't be told: `model` may be abstract, the project names no settings
+/// module or its app can't be told, or the app registry holds no such model (see
+/// [`registered_model`])
+#[allow(clippy::needless_pass_by_value)]
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn lazy_reference_model<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    reference: Name,
+) -> Option<StaticClassLiteral<'db>> {
+    let program = model.program_file(db).program(db);
+    if program.creation(db).is_some() {
+        return None;
+    }
+    let twin = creation_class(db, model)?;
+    if model_abstractness(db, twin) != Some(false) {
+        return None;
+    }
+    if reference == RECURSIVE_RELATIONSHIP {
+        return Some(model);
+    }
+    let settings = db.django_settings_file()?;
+    let apps = installed_app_labels(db, settings);
+    let (label, name) = match reference.split_once('.') {
+        Some((label, name)) => (Cow::Borrowed(label), name),
+        None => (
+            Cow::Owned(registered_label(db, apps, twin)?),
+            reference.as_str(),
+        ),
+    };
+    registered_model(
         db,
-        env,
-        class,
-        Some(Type::ClassLiteral(ClassLiteral::Static(model))),
-        value("null").ok()?,
-        value("through").ok()?,
+        program,
+        settings,
+        &label,
+        name,
+        Some(model.program_file(db).file(db)),
     )
 }
 
@@ -4516,16 +4667,9 @@ pub(crate) fn user_model_placeholder<'db>(
 /// one an `"app_label.Model"` string names: `get_user_model()` is
 /// `apps.get_model(settings.AUTH_USER_MODEL)`. read by the ordinary reading, in `program`
 ///
-/// django imports each installed app's `models` module as it is set up, and a model the module
-/// binds under its own name is registered to the app it is a model of. that is where it is
-/// looked for, so that what the model is never waits on what the other modules django imports
-/// mean, which may in turn read the model this gives: a relation field to it, or the stubs'
-/// user model
-///
 /// `None` where that can't be told: the project names no settings module, the setting's value
-/// can't be read or isn't such a string, the label is no installed app's, the app's `models`
-/// module binds no model of that name, or one of another app, or the model is abstract. django
-/// refuses all but the first two
+/// can't be read or isn't such a string, or the app registry holds no such model (see
+/// [`registered_model`])
 #[allow(clippy::needless_pass_by_value)]
 #[salsa::tracked(
     returns(copy),
@@ -4543,61 +4687,147 @@ pub(crate) fn setting_model<'db>(
     let settings = db.django_settings_file()?;
     let importing =
         ImportingFile::File(settings, db.program_file(settings).resolver_environment(db));
-    let values = Settings::new(db, importing, settings);
-    let value = values.string(&setting)?;
+    let value = Settings::new(db, importing, settings).string(&setting)?;
     let (label, name) = value.split_once('.')?;
-    // django refuses a reference with more than one dot
-    if name.contains('.') {
-        return None;
-    }
-    // `apps.get_model` finds the app by its label as written
-    let apps = values.apps();
-    let app = apps.iter().find(|app| app.label == label)?;
-    let models_module = ModuleName::new(&format!("{}.{MODELS_MODULE}", app.name))?;
-    let file = resolve_module(db, importing, &models_module)?.file(db)?;
+    registered_model(db, program, settings, label, name, None)
+}
+
+/// the model django's app registry holds as `label.name` once it is set up with the settings
+/// module `settings`, as `apps.get_model` finds it: the app labelled `label` as written, and a
+/// model of it whose name is `name` in lower case. read by the ordinary reading, in `program`
+///
+/// django imports each installed app's `models` module as it is set up, so a model that module
+/// binds under its own name is registered to the app it is a model of. that is where it is
+/// looked for, and in `declaring_module`, the module of a model whose field names it: that module
+/// has run where the field is made, so a model it binds is registered as well. what the model
+/// is then never waits on what the other modules django imports mean, which may in turn read the
+/// model this gives
+///
+/// `None` where that can't be told, or django refuses the model: django refuses a label no
+/// installed app has, a name no model of that app has (one with another dot among them), two
+/// models of one name in an app, an abstract model, and a model swapped out for another by its
+/// `swappable` setting. a model registered only from a module neither of those binds it in, and
+/// a model whose app can't be told, are not found
+fn registered_model<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    settings: File,
+    label: &str,
+    name: &str,
+    declaring_module: Option<File>,
+) -> Option<StaticClassLiteral<'db>> {
+    let importing =
+        ImportingFile::File(settings, db.program_file(settings).resolver_environment(db));
+    let apps = installed_app_labels(db, settings);
+    let models_module = apps.app_labelled(label).and_then(|app| {
+        let module = ModuleName::new(&format!("{app}.{MODELS_MODULE}"))?;
+        resolve_module(db, importing, &module)?.file(db)
+    });
     let env = ProgramEnvironment::from_program(program);
-    let bound = imported_symbol(
-        db,
-        &env,
-        ModuleGlobals::File(ProgramFile::new(db, file, program.file_program(db))),
-        name,
-        None,
-    )
-    .place;
-    if !bound.is_definitely_bound() {
-        return None;
-    }
-    let Some(Type::ClassLiteral(ClassLiteral::Static(model))) = bound.ignore_possibly_undefined()
-    else {
-        return None;
-    };
     // the app registry looks a model up by its name in lower case
-    if !is_model(db, model) || model.name(db).to_lowercase() != name.to_lowercase() {
-        return None;
-    }
-    // what django makes of the class statement is read on the class the creation readings share
-    let twin = creation_class(db, model)?;
-    let own_label = match meta_option(db, twin, "app_label") {
-        MetaOption::Unset => {
-            // the app containing the model's module, the innermost where one app's package
-            // holds another's, as `apps.get_containing_app_config` decides it
-            let module = file_to_module(db, model.program_file(db).resolver_file(db))?;
-            apps.iter()
-                .filter(|app| app.contains(module.name(db).as_str()))
-                .max_by_key(|app| app.name.len())?
-                .label
-                .clone()
+    let name = name.to_lowercase();
+    let mut found = None;
+    for file in models_module.into_iter().chain(declaring_module) {
+        let globals = ProgramFile::new(db, file, program.file_program(db));
+        for symbol in place_table(db, global_scope(db, globals)).symbols() {
+            if symbol.name().to_lowercase() != name {
+                continue;
+            }
+            let bound =
+                imported_symbol(db, &env, ModuleGlobals::File(globals), symbol.name(), None).place;
+            if !bound.is_definitely_bound() {
+                continue;
+            }
+            let Some(Type::ClassLiteral(ClassLiteral::Static(model))) =
+                bound.ignore_possibly_undefined()
+            else {
+                continue;
+            };
+            if !is_model(db, model)
+                || model.is_known(db, KnownClass::DjangoModel)
+                || model.name(db).to_lowercase() != name
+                || !is_registered_as(db, importing, settings, apps, model, label)
+            {
+                continue;
+            }
+            // django refuses a second model of the same name in an app
+            if found.is_some_and(|found| found != model) {
+                return None;
+            }
+            found = Some(model);
         }
-        MetaOption::Set(value) => value.as_string_literal()?.value(db).to_owned(),
-        MetaOption::Unreadable => return None,
+    }
+    found
+}
+
+/// whether django registers `model`, a model whose name is the one looked up, in the app
+/// labelled `label`, and resolves a relation to it there: not abstract, and not swapped out
+fn is_registered_as<'db>(
+    db: &'db dyn Db,
+    importing: ImportingFile<'db>,
+    settings: File,
+    apps: &InstalledAppLabels,
+    model: StaticClassLiteral<'db>,
+    label: &str,
+) -> bool {
+    // what django makes of the class statement is read on the class the creation readings share
+    let Some(twin) = creation_class(db, model) else {
+        return false;
     };
-    if own_label != label {
-        return None;
+    if registered_label(db, apps, twin).is_none_or(|own| own != label)
+        || model_abstractness(db, twin) == Some(true)
+    {
+        return false;
     }
-    if model_abstractness(db, twin) == Some(true) {
-        return None;
+    // `Options.swapped`: a model whose `swappable` setting names another model is swapped out
+    match meta_option(db, twin, "swappable") {
+        MetaOption::Unset => true,
+        MetaOption::Set(swappable) => {
+            let Some(swappable) = swappable.as_string_literal() else {
+                return false;
+            };
+            let swappable = swappable.value(db);
+            let values = Settings::new(db, importing, settings);
+            let swapped_for = values.value(swappable).cloned();
+            if values
+                .into_undecided()
+                .iter()
+                .any(|undecided| undecided == swappable)
+            {
+                return false;
+            }
+            match swapped_for {
+                None | Some(SettingValue::None) => true,
+                Some(SettingValue::Str(swapped_for)) if swapped_for.is_empty() => true,
+                Some(SettingValue::Str(swapped_for)) => {
+                    swapped_for.split_once('.').is_some_and(|(own, object)| {
+                        own == label && object.to_lowercase() == model.name(db).to_lowercase()
+                    })
+                }
+                Some(_) => false,
+            }
+        }
+        MetaOption::Unreadable => false,
     }
-    Some(model)
+}
+
+/// the label of the app django registers `model`, a class of the creation readings, to: its
+/// `Meta.app_label`, or else the label of the installed app containing its module. `None` where
+/// that can't be told
+fn registered_label(
+    db: &dyn Db,
+    apps: &InstalledAppLabels,
+    model: StaticClassLiteral<'_>,
+) -> Option<String> {
+    match meta_option(db, model, "app_label") {
+        MetaOption::Unset => {
+            let module = file_to_module(db, model.program_file(db).resolver_file(db))?;
+            apps.label_of_module(module.name(db).as_str())
+                .map(str::to_owned)
+        }
+        MetaOption::Set(value) => Some(value.as_string_literal()?.value(db).to_owned()),
+        MetaOption::Unreadable => None,
+    }
 }
 
 /// `model`, a model of `program` read from the module python runs, as the code of `program`

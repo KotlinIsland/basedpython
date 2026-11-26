@@ -14027,13 +14027,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let db = self.db();
         let return_ty = bindings.return_type(db, env);
-        // a django relation field whose `to` is a setting, which the app registry resolves
-        let return_ty = django::setting_relation_instance_type(
+        // a django relation field naming its model by name, which the app registry resolves
+        let return_ty = django::lazy_relation_instance_type(
             db,
             env,
             callable_type,
             call_expression,
             |expression| self.expression_type(expression),
+            || django::class_assigning_call(db, self.scope(), self.module(), call_expression),
         )
         .unwrap_or(return_ty);
         let return_ty = match collection_initializer_class {

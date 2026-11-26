@@ -4426,3 +4426,543 @@ class Note(models.Model):
 
 reveal_type(Note().owner)  # revealed: Unknown
 ```
+
+## A relation field whose `to` is a string
+
+A relation field can name its model by a string: `"self"` is the model the field is contributed to,
+`"Model"` a model of that model's own app, and `"app_label.Model"` one of the app with that label.
+django resolves the string by its app registry once every model is registered, finding the model by
+its name in lower case, so the field reads as one given that model class. A string `through` names
+the intermediate model the same way.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey, ManyToManyField as ManyToManyField
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, primary_key: bool = False, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str | int
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+from django.db.models.fields import Field, _ST, _GT
+from django.db.models.fields.related_descriptors import ManyRelatedManager
+
+_To = TypeVar("_To")
+_Through = TypeVar("_Through")
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+
+class ManyToManyField(Field[Any, Any], Generic[_To, _Through]):
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, through: Any = None, **kwargs: Any) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> ManyRelatedManager[_To, _Through]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+_Through = TypeVar("_Through")
+
+class ManyRelatedManager(Generic[_To, _Through]):
+    def first(self) -> _To: ...
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["club", "people"]
+```
+
+`club/__init__.py`:
+
+```py
+```
+
+`people/__init__.py`:
+
+```py
+```
+
+`people/models.py`:
+
+```py
+from django.db import models
+
+class Person(models.Model):
+    name = models.CharField()
+```
+
+`club/models.py`:
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField()
+
+class Thing(models.Model):
+    shelf = models.ForeignKey("Shelf")
+    labelled = models.ForeignKey("club.Shelf", related_name="+")
+    parent = models.ForeignKey("self", null=True)
+    owner = models.ForeignKey("people.person")
+    keepers = models.ManyToManyField("people.Person")
+
+class Membership(models.Model):
+    club = models.ForeignKey("Club")
+    person = models.ForeignKey("people.Person")
+
+class Club(models.Model):
+    members = models.ManyToManyField("people.Person", through="Membership")
+
+from club.extra import Extra, Visitor
+```
+
+`club/views.py`:
+
+```py
+from club.models import Club, Membership, Thing
+
+thing = Thing()
+reveal_type(thing.shelf)  # revealed: Shelf
+reveal_type(thing.labelled)  # revealed: Shelf
+reveal_type(thing.parent)  # revealed: Thing | None
+reveal_type(thing.owner)  # revealed: Person
+reveal_type(thing.keepers)  # revealed: ManyRelatedManager[Person, Unknown]
+reveal_type(thing.shelf_id)  # revealed: int
+reveal_type(thing.parent_id)  # revealed: int | None
+
+reveal_type(Club().members)  # revealed: ManyRelatedManager[Person, Membership]
+reveal_type(Membership().club)  # revealed: Club
+```
+
+A model registered to an app is found in that app's `models` module, and a name without a label in
+the app of the model declaring the field, whether that is the app containing its module or the one
+its `Meta.app_label` names. The module declaring the field has run by the time django resolves it,
+so a model it defines is found there too:
+
+`club/extra.py`:
+
+```py
+from django.db import models
+
+class Extra(models.Model):
+    shelf = models.ForeignKey("Shelf")
+    sibling = models.ForeignKey("ExtraSibling")
+
+class ExtraSibling(models.Model):
+    pass
+
+class Visitor(models.Model):
+    person = models.ForeignKey("Person")
+
+    class Meta:
+        app_label = "people"
+```
+
+`club/tests.py`:
+
+```py
+from club.extra import Extra, Visitor
+
+reveal_type(Extra().shelf)  # revealed: Shelf
+reveal_type(Extra().sibling)  # revealed: ExtraSibling
+reveal_type(Visitor().person)  # revealed: Person
+```
+
+## A string `to` the app registry holds no model for
+
+A field keeps the stubs' gradual types where which model its string names can't be told, or django
+refuses the one it names.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey, ManyToManyField as ManyToManyField
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, primary_key: bool = False, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str | int
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+from django.db.models.fields import Field, _ST, _GT
+from django.db.models.fields.related_descriptors import ManyRelatedManager
+
+_To = TypeVar("_To")
+_Through = TypeVar("_Through")
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+
+class ManyToManyField(Field[Any, Any], Generic[_To, _Through]):
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, through: Any = None, **kwargs: Any) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> ManyRelatedManager[_To, _Through]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+_Through = TypeVar("_Through")
+
+class ManyRelatedManager(Generic[_To, _Through]):
+    def first(self) -> _To: ...
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["club"]
+SWAPPED_SHELF = "club.Replacement"
+```
+
+`club/__init__.py`:
+
+```py
+```
+
+`club/models.py`:
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField()
+
+class Base(models.Model):
+    class Meta:
+        abstract = True
+
+class Refused(models.Model):
+    missing = models.ForeignKey("Missing")
+    uninstalled = models.ForeignKey("nowhere.Shelf")
+    dotted = models.ForeignKey("club.models.Shelf")
+    abstract = models.ForeignKey("club.Base")
+
+class Swappable(models.Model):
+    class Meta:
+        swappable = "SWAPPED_SHELF"
+
+class Replacement(models.Model):
+    pass
+
+class ToSwapped(models.Model):
+    swapped = models.ForeignKey("club.Swappable")
+    replacement = models.ForeignKey("club.Replacement")
+
+class Tree(models.Model):
+    parent = models.ForeignKey("self", null=True)
+    shelf = models.ForeignKey("Shelf")
+
+    class Meta:
+        abstract = True
+
+class Folder(Tree):
+    pass
+```
+
+A name no model of the app has, a label no installed app has, a name with a second dot, and an
+abstract model, are all refused by django:
+
+`club/views.py`:
+
+```py
+from club.models import Refused
+
+refused = Refused()
+reveal_type(refused.missing)  # revealed: Unknown
+reveal_type(refused.uninstalled)  # revealed: Unknown
+reveal_type(refused.dotted)  # revealed: Unknown
+reveal_type(refused.abstract)  # revealed: Unknown
+```
+
+So is a model its `swappable` setting swaps out for another, as `auth.User` is when
+`AUTH_USER_MODEL` names a model of the project's:
+
+`club/admin.py`:
+
+```py
+from club.models import ToSwapped
+
+reveal_type(ToSwapped().swapped)  # revealed: Unknown
+reveal_type(ToSwapped().replacement)  # revealed: Replacement
+```
+
+A field of an abstract model is contributed to each concrete model inheriting it, and django
+resolves its string against each of those in turn, each in its own app. The field is not pinned to
+one of them:
+
+`club/tests.py`:
+
+```py
+from club.models import Folder
+
+reveal_type(Folder().parent)  # revealed: Unknown
+reveal_type(Folder().shelf)  # revealed: Unknown
+```
+
+Nor is a field made anywhere but as the value a class body assigns, which django may contribute to
+any model, or to none:
+
+`club/fields.py`:
+
+```py
+from django.db import models
+
+PARENT = models.ForeignKey("self")
+reveal_type(PARENT)  # revealed: ForeignKey[Unknown, Unknown]
+
+class Spares(models.Model):
+    spares = [models.ForeignKey("self")]
+
+reveal_type(Spares.spares)  # revealed: list[ForeignKey[Unknown, Unknown]]
+```
+
+## A string `to` where the project names no settings module
+
+Without a settings module the installed apps can't be told, so neither can the app a name without a
+label is looked up in. `"self"` needs no app registry:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey, ManyToManyField as ManyToManyField
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, primary_key: bool = False, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str | int
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+from django.db.models.fields import Field, _ST, _GT
+from django.db.models.fields.related_descriptors import ManyRelatedManager
+
+_To = TypeVar("_To")
+_Through = TypeVar("_Through")
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+
+class ManyToManyField(Field[Any, Any], Generic[_To, _Through]):
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, through: Any = None, **kwargs: Any) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> ManyRelatedManager[_To, _Through]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+_Through = TypeVar("_Through")
+
+class ManyRelatedManager(Generic[_To, _Through]):
+    def first(self) -> _To: ...
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    pass
+
+class Thing(models.Model):
+    parent = models.ForeignKey("self")
+    shelf = models.ForeignKey("Shelf")
+    labelled = models.ForeignKey("main.Shelf")
+
+thing = Thing()
+reveal_type(thing.parent)  # revealed: Thing
+reveal_type(thing.shelf)  # revealed: Unknown
+reveal_type(thing.labelled)  # revealed: Unknown
+```
