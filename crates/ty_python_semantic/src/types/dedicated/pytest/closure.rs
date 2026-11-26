@@ -44,15 +44,13 @@ use super::generated::{AddedFixtureNames, HookEffects, class_hook_effects, modul
 use super::nodes::test_nodes;
 use super::plugins::{ITEM_HOOK, PluginScope, implements_hook, session_plugins};
 use super::{
-    FixtureLookup, is_mark_generator, lookup_fixture, marking_classes_of, parametrize_marker,
-    searched_conftests,
+    FixtureLookup, decorator_expression_type, is_mark_generator, lookup_fixture,
+    marking_classes_of, parametrize_marker, searched_conftests,
 };
-use crate::Db;
 use crate::place::definitions::DefinitionResolution;
 use crate::types::infer::original_class_type;
-use crate::types::{
-    FunctionType, ProgramEnvironment, definition_expression_type, infer_definition_types,
-};
+use crate::types::{FunctionType, ProgramEnvironment, infer_definition_types};
+use crate::{Db, FxIndexSet};
 
 /// the name anyio's `pytest_pycollect_makeitem` has a coroutine test use
 pub(super) const ANYIO_BACKEND: &str = "anyio_backend";
@@ -70,15 +68,11 @@ pub(super) fn fixture_closure<'db>(
 ) -> Option<Box<[Name]>> {
     // pytest checks the marks of the test collected under each node against the names it computes
     // there, so a name any node's closure holds may be used
-    let mut closure: Vec<Name> = Vec::new();
+    let mut closure: FxIndexSet<Name> = FxIndexSet::default();
     for node in test_nodes(db, test.definition(db)) {
-        for name in closure_at(db, test, node.module, &node.classes)? {
-            if !closure.contains(&name) {
-                closure.push(name);
-            }
-        }
+        closure.extend(closure_at(db, test, node.module, &node.classes)?);
     }
-    Some(closure.into_boxed_slice())
+    Some(closure.into_iter().collect())
 }
 
 /// the names pytest computes for `test` collected from `file` under `classes`, or `None` when they
@@ -88,7 +82,7 @@ fn closure_at<'db>(
     test: FunctionType<'db>,
     file: ProgramFile<'db>,
     classes: &[Definition<'db>],
-) -> Option<Vec<Name>> {
+) -> Option<FxIndexSet<Name>> {
     let env = &ProgramEnvironment::from_file(test.program_file(db));
     let sessions = session_plugins(db, file);
     if let Some(reason) = sessions.iter().find_map(|session| session.unreadable()) {
@@ -127,7 +121,10 @@ fn closure_at<'db>(
     }
 
     // a name a hook adds joins the names pytest checks, but the fixtures it asks for do not
-    let mut closure = added_fixture_names(db, classes, file, &conftests, sessions)?;
+    let mut closure: FxIndexSet<Name> =
+        added_fixture_names(db, classes, file, &conftests, sessions)?
+            .into_iter()
+            .collect();
     let ignored = certainly_direct_names(db, test, classes);
     let mut seen: FxHashSet<(Name, Definition<'db>)> = FxHashSet::default();
     let mut pending: Vec<(Name, FunctionType<'db>)> =
@@ -136,9 +133,7 @@ fn closure_at<'db>(
         if !seen.insert((name.clone(), requester.definition(db))) {
             continue;
         }
-        if !closure.contains(&name) {
-            closure.push(name.clone());
-        }
+        closure.insert(name.clone());
         if ignored.contains(&name) {
             continue;
         }
@@ -294,7 +289,7 @@ pub(super) fn mark_usefixtures<'db>(
         is_mark_generator(
             db,
             env,
-            definition_expression_type(db, definition, mark.value.as_ref()),
+            decorator_expression_type(db, definition, mark.value.as_ref()),
         )
     }) else {
         return MarkUses::NotAMark;

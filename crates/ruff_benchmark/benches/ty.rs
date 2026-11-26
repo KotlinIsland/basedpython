@@ -1388,6 +1388,151 @@ fn benchmark_nested_generic_materialization(criterion: &mut Criterion) {
 /// Materializing nested callables reuses shared parameter and return types. A recursive leaf
 /// permits reuse after its cycle closes; a cycle through the whole graph also needs reuse while
 /// the cycle is still active. Both cases should avoid exponential work as the nesting grows.
+/// Sets up a project of several files, each given by its path from the root `/`, checking those
+/// under `/src`. A file under `/.venv` makes that directory the environment.
+fn setup_micro_project(files: &[(String, String)]) -> Case {
+    let system = TestSystem::default();
+    let fs = system.memory_file_system().clone();
+
+    let mut checked = Vec::new();
+    let mut has_venv = false;
+    for (path, code) in files {
+        let path = SystemPathBuf::from(path.as_str());
+        has_venv |= path.starts_with("/.venv");
+        fs.write_file_all(&path, &*ruff_python_trivia::textwrap::dedent(code))
+            .unwrap();
+        if path.starts_with("/src") {
+            checked.push(path);
+        }
+    }
+
+    let src_root = SystemPath::new("/src");
+    let mut metadata = ProjectMetadata::discover(src_root, &system).unwrap();
+    metadata.set_override_options(Options {
+        environment: Some(EnvironmentOptions {
+            python_version: Some(RangedValue::cli(SupportedPythonVersion::Py312)),
+            python: has_venv.then(|| RelativePathBuf::cli(SystemPath::new(".venv"))),
+            ..EnvironmentOptions::default()
+        }),
+        ..Options::default()
+    });
+
+    let mut db = ProjectDatabase::fallible(metadata, system).unwrap();
+    let checked = checked
+        .iter()
+        .map(|path| system_path_to_file(&db, path).unwrap())
+        .collect();
+
+    db.set_check_mode(CheckMode::OpenFiles);
+    db.project().set_open_files(&mut db, checked);
+
+    Case { db }
+}
+
+/// The mock pytest the pytest benchmarks run against, as the files of a virtual environment.
+fn mock_pytest() -> Vec<(String, String)> {
+    let site_packages = if cfg!(windows) {
+        "/.venv/Lib/site-packages"
+    } else {
+        "/.venv/lib/python3.12/site-packages"
+    };
+    [
+        (
+            "pytest/__init__.pyi",
+            "
+            from _pytest.fixtures import fixture as fixture
+            from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+            mark: MarkGenerator
+            ",
+        ),
+        ("_pytest/__init__.pyi", ""),
+        (
+            "_pytest/config/__init__.py",
+            "
+            default_plugins = ()
+            builtin_plugins = {*default_plugins, \"pytester\"}
+            ",
+        ),
+        ("_pytest/mark/__init__.pyi", ""),
+        (
+            "_pytest/mark/structures.pyi",
+            "
+            from typing import Any, Callable, TypeVar, overload
+
+            F = TypeVar(\"F\", bound=Callable[..., Any])
+
+            class MarkDecorator:
+                @overload
+                def __call__(self, function: F) -> F: ...
+                @overload
+                def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+            class MarkGenerator:
+                def __getattr__(self, name: str) -> MarkDecorator: ...
+            ",
+        ),
+        (
+            "_pytest/fixtures.pyi",
+            "
+            from typing import Any, Callable, overload
+
+            class FixtureFunctionDefinition: ...
+
+            class FixtureFunctionMarker:
+                def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+            @overload
+            def fixture(function: Callable[..., Any], *, name: str | None = None) -> FixtureFunctionDefinition: ...
+            @overload
+            def fixture(function: None = ..., *, name: str | None = None) -> FixtureFunctionMarker: ...
+            ",
+        ),
+    ]
+    .into_iter()
+    .map(|(path, code)| (format!("{site_packages}/{path}"), code.to_string()))
+    .collect()
+}
+
+/// A test that parametrizes a name and requests the last of a long chain of fixtures, each of
+/// which requests the one before. Typing a fixture of the chain once read the test's `parametrize`
+/// marks by inferring the test's whole definition, which applies its decorators and so infers its
+/// body, and with it the chain: every fixture became part of one cycle, and the check grew with the
+/// square of the chain's length. This is a regression benchmark for that.
+fn benchmark_pytest_fixture_chain(criterion: &mut Criterion) {
+    const LENGTH: usize = 300;
+    setup_rayon();
+
+    let mut conftest = String::from("import pytest\n\n@pytest.fixture\ndef f0():\n    return 0\n");
+    for index in 1..LENGTH {
+        let previous = index - 1;
+        write!(
+            &mut conftest,
+            "\n@pytest.fixture\ndef f{index}(f{previous}):\n    return f{previous}\n"
+        )
+        .ok();
+    }
+    let test = format!(
+        "import pytest\n\n@pytest.mark.parametrize(\"f0\", [1])\ndef test_chain(f{}): ...\n",
+        LENGTH - 1
+    );
+    let mut files = mock_pytest();
+    files.push(("/src/conftest.py".to_string(), conftest));
+    files.push(("/src/test_chain.py".to_string(), test));
+
+    criterion.bench_function("ty_micro[pytest_fixture_chain]", |b| {
+        b.iter_batched_ref(
+            || setup_micro_project(&files),
+            |case| {
+                let Case { db } = case;
+                let result = db.check();
+                assert_eq!(result.len(), 0);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 fn benchmark_recursive_callable_materialization(criterion: &mut Criterion) {
     for (leaf_depth, cycle_depth) in [(8, 8), (12, 10)] {
         // Implicit aliases in the leaf case expose shared callables directly, without an
@@ -3191,6 +3336,7 @@ criterion_group!(
     benchmark_recursive_protocol_materialization_scaling,
     benchmark_nested_generic_materialization,
     benchmark_recursive_callable_materialization,
+    benchmark_pytest_fixture_chain,
     benchmark_recursive_protocol_growing_specialization,
     benchmark_recursive_protocol_specialized_receiver,
     benchmark_async_context_manager_recursive_protocol,

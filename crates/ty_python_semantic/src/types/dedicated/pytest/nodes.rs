@@ -831,7 +831,7 @@ fn module_autouse_names<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Optio
 /// looked up among the fixtures, so these are all the fixtures the tests may use. as in
 /// [`super::closure`], a hook that may make the test's item leaves them unbounded
 #[salsa::tracked(
-    returns(as_deref),
+    returns(as_ref),
     cycle_initial = |_, _, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
@@ -839,7 +839,7 @@ pub(super) fn node_fixtures<'db>(
     db: &'db dyn Db,
     module: ProgramFile<'db>,
     position: usize,
-) -> Option<Box<[Definition<'db>]>> {
+) -> Option<FxHashSet<Definition<'db>>> {
     let node = module_collection(db, module).nodes.get(position)?;
     let classes = &*node.node.classes;
     let env = ProgramEnvironment::from_file(module);
@@ -936,7 +936,7 @@ pub(super) fn node_fixtures<'db>(
     // every fixture of a name any scope of the node exposes is taken, whichever pytest finds, so
     // that reading them infers no fixture, whose body may ask what the tests of this very node use
     let scopes = node_scopes(db, module, classes, &conftests, sessions)?;
-    let mut used: Vec<Definition<'db>> = Vec::new();
+    let mut used: FxHashSet<Definition<'db>> = FxHashSet::default();
     let mut seen: FxHashSet<Name> = FxHashSet::default();
     while let Some(name) = names.pop() {
         if !seen.insert(name.clone()) {
@@ -946,18 +946,42 @@ pub(super) fn node_fixtures<'db>(
             if unread_fixtures(db, *scope).may_expose(&name) {
                 return None;
             }
-            for exposure in fixture_name_candidates(db, *scope)
-                .iter()
-                .flat_map(|candidate| &*candidate.exposures)
-                .filter(|exposure| *exposure.name() == name)
+            for fixture in fixtures_by_name(db, *scope)
+                .get(&name)
+                .into_iter()
+                .flatten()
             {
-                if used.contains(&exposure.fixture()) {
-                    continue;
+                if used.insert(*fixture) {
+                    names.extend(declared_parameter_names(db, *fixture)?);
                 }
-                used.push(exposure.fixture());
-                names.extend(declared_parameter_names(db, exposure.fixture())?);
             }
         }
     }
-    Some(used.into_boxed_slice())
+    used.shrink_to_fit();
+    Some(used)
+}
+
+/// the fixtures `scope` exposes, by the name each is exposed under (see
+/// [`fixture_name_candidates`])
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn fixtures_by_name<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+) -> FxHashMap<Name, Box<[Definition<'db>]>> {
+    let mut fixtures: FxHashMap<Name, Vec<Definition<'db>>> = FxHashMap::default();
+    for exposure in fixture_name_candidates(db, scope)
+        .iter()
+        .flat_map(|candidate| &*candidate.exposures)
+    {
+        let named = fixtures.entry(exposure.name().clone()).or_default();
+        if !named.contains(&exposure.fixture()) {
+            named.push(exposure.fixture());
+        }
+    }
+    let mut fixtures: FxHashMap<Name, Box<[Definition<'db>]>> = fixtures
+        .into_iter()
+        .map(|(name, named)| (name, named.into_boxed_slice()))
+        .collect();
+    fixtures.shrink_to_fit();
+    fixtures
 }

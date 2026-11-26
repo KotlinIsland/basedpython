@@ -901,9 +901,29 @@ fn is_mark(
         is_mark_generator(
             db,
             env,
-            definition_expression_type(db, definition, mark.value.as_ref()),
+            decorator_expression_type(db, definition, mark.value.as_ref()),
         )
     })
+}
+
+/// the type of `expression`, part of a decorator of the function or class `definition` defines
+///
+/// a function's decorators are read without being applied: applying them reads the function's
+/// signature, whose return type is recovered from the body, where the parameters are typed by the
+/// fixtures they request. typing a fixture reads the marks of the tests that may use it, so a test
+/// inferred whole for its marks would wait on every fixture down the ones it requests, each of
+/// them part of one cycle that grows with the square of their number
+pub(super) fn decorator_expression_type<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    expression: &ast::Expr,
+) -> Type<'db> {
+    match definition.kind(db) {
+        DefinitionKind::Function(_) => function_known_decorators(db, definition)
+            .expression_type(expression)
+            .unwrap_or_else(Type::unknown),
+        _ => definition_expression_type(db, definition, expression),
+    }
 }
 
 /// whether `decorator` of the function or class `definition` defines is a `parametrize` mark whose
@@ -1162,7 +1182,7 @@ fn parametrize_call<'ast>(
     call: &'ast ast::ExprCall,
 ) -> Option<ParametrizeMarker<'ast>> {
     parametrize_call_typed(db, env, call, &|expression| {
-        Some(definition_expression_type(db, definition, expression))
+        Some(decorator_expression_type(db, definition, expression))
     })
 }
 
