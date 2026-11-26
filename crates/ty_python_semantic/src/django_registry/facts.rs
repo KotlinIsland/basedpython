@@ -27,21 +27,18 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::{
     ImportingFile, ModuleName, resolve_module_for_import_from, resolve_real_module,
 };
-use ty_project::Db;
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_semantic::types::ide_support::{
-    ImportAliasResolution, ResolvedDefinition, may_be_anything, runtime_truthiness,
-    string_literal_value,
-};
-use ty_python_semantic::{HasDefinition, SemanticModel};
 
 use super::{
     AdminRef, MODEL, MODEL_ADMIN, ModelRef, is_class_of, module_name_of, mro_names, qualified_name,
 };
-use crate::declaration::declaration;
-use crate::endpoints::single_definition;
-use crate::goto::GotoTarget;
+use crate::declaration::{declaration, expression_definitions, single_definition};
+use crate::types::ide_support::{
+    ImportAliasResolution, ResolvedDefinition, may_be_anything, runtime_truthiness,
+    string_literal_value,
+};
+use crate::{Db, HasDefinition, SemanticModel};
 
 /// the classes django gives a role to, by their qualified names
 const INLINE_MODEL_ADMIN: &str = "django.contrib.admin.options.InlineModelAdmin";
@@ -49,8 +46,8 @@ const BASE_FORM: &str = "django.forms.forms.BaseForm";
 const BASE_SERIALIZER: &str = "rest_framework.serializers.BaseSerializer";
 
 /// the functions and methods django registers with, by their qualified names
-pub(super) const SITE_REGISTER: &str = "django.contrib.admin.sites.AdminSite.register";
-pub(super) const SITE_UNREGISTER: &str = "django.contrib.admin.sites.AdminSite.unregister";
+pub const SITE_REGISTER: &str = "django.contrib.admin.sites.AdminSite.register";
+pub const SITE_UNREGISTER: &str = "django.contrib.admin.sites.AdminSite.unregister";
 const REGISTER_DECORATOR: &str = "django.contrib.admin.decorators.register";
 const RECEIVER_DECORATOR: &str = "django.dispatch.dispatcher.receiver";
 /// django's `connect` methods: `Signal`'s, and the `ModelSignal` override its model signals use
@@ -67,14 +64,14 @@ const AUTODISCOVER_MODULES: &str = "django.utils.module_loading.autodiscover_mod
 const IMPORT_MODULE: &str = "importlib.import_module";
 const DJANGO_INCLUDE: &str = "django.urls.conf.include";
 /// the submodule of each installed app `admin.autodiscover()` imports
-pub(super) const ADMIN_MODULE: &str = "admin";
+pub const ADMIN_MODULE: &str = "admin";
 
 /// how deep an alias of a site or a bound method is followed
 const MAX_DEPTH: usize = 16;
 
 /// whether python runs a piece of code once what holds it runs
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, get_size2::GetSize)]
-pub(super) enum Runs {
+pub enum Runs {
     /// it may or may not: it is in a branch whose test can't be told, a loop, or a handler
     Maybe,
     Certainly,
@@ -82,13 +79,14 @@ pub(super) enum Runs {
 
 impl Runs {
     /// code that runs as `inner` says within code that runs as `self` says
-    pub(super) fn and(self, inner: Runs) -> Runs {
+    #[must_use]
+    pub fn and(self, inner: Runs) -> Runs {
         self.min(inner)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize)]
-pub(super) enum ClassRole {
+pub enum ClassRole {
     Admin { inline: bool },
     Form,
     Serializer,
@@ -96,16 +94,16 @@ pub(super) enum ClassRole {
 
 /// a class of a module django gives a role to
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-pub(super) struct ClassFact {
-    pub(super) name: CompactString,
-    pub(super) name_range: TextRange,
-    pub(super) full_range: TextRange,
-    pub(super) role: ClassRole,
+pub struct ClassFact {
+    pub name: CompactString,
+    pub name_range: TextRange,
+    pub full_range: TextRange,
+    pub role: ClassRole,
 }
 
 /// the admin site a registration is made with
 #[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize)]
-pub(super) enum Site {
+pub enum Site {
     /// django's own, `admin.site`
     Default,
     /// another, such as an `AdminSite()` of the project's
@@ -116,7 +114,7 @@ pub(super) enum Site {
 
 /// what a call to a site's method does
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-pub(super) enum Method {
+pub enum Method {
     Register,
     Unregister,
     /// the attribute of this name of `admin.site`, a `LazyObject` whose attributes are those of
@@ -127,7 +125,7 @@ pub(super) enum Method {
 
 /// the admin class a registration names
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-pub(super) enum AdminArgument {
+pub enum AdminArgument {
     /// none: django's own `ModelAdmin`
     Default,
     Class(AdminRef),
@@ -137,33 +135,33 @@ pub(super) enum AdminArgument {
 
 /// a call registering models with an admin site, or unregistering them
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-pub(super) struct Registration {
-    pub(super) method: Method,
-    pub(super) site: Site,
+pub struct Registration {
+    pub method: Method,
+    pub site: Site,
     /// `None` where which models can't be read
-    pub(super) models: Option<Box<[ModelRef]>>,
-    pub(super) admin: AdminArgument,
+    pub models: Option<Box<[ModelRef]>>,
+    pub admin: AdminArgument,
     /// the call, which the same registration reached twice is told apart by
-    pub(super) file: File,
-    pub(super) range: TextRange,
+    pub file: File,
+    pub range: TextRange,
 }
 
 /// a function connected to a signal
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-pub(super) struct ReceiverFact {
-    pub(super) file: File,
+pub struct ReceiverFact {
+    pub file: File,
     /// the module the function is in
-    pub(super) module: CompactString,
-    pub(super) name: CompactString,
-    pub(super) name_range: TextRange,
-    pub(super) full_range: TextRange,
-    pub(super) signal: CompactString,
-    pub(super) sender: Option<ModelRef>,
+    pub module: CompactString,
+    pub name: CompactString,
+    pub name_range: TextRange,
+    pub full_range: TextRange,
+    pub signal: CompactString,
+    pub sender: Option<ModelRef>,
 }
 
 /// something running a module does to what django holds, in the order it does it
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-pub(super) enum Event {
+pub enum Event {
     /// a module imported, which runs it unless it has run already
     Import(File),
     /// `autodiscover_modules(name)`: the submodule `name` of each installed app imported
@@ -177,13 +175,13 @@ pub(super) enum Event {
 
 /// what running a module, or a function, does
 #[derive(Debug, Clone, PartialEq, Eq, Default, get_size2::GetSize)]
-pub(super) struct Facts {
-    pub(super) events: Box<[(Event, Runs)]>,
+pub struct Facts {
+    pub events: Box<[(Event, Runs)]>,
 }
 
 /// the classes django gives a role to that a module declares where python runs it
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-pub(super) fn file_classes(db: &dyn Db, file: File) -> Box<[ClassFact]> {
+pub fn file_classes(db: &dyn Db, file: File) -> Box<[ClassFact]> {
     let program_file = db.program_file(file);
     let parsed = parsed_module(db, program_file.python_file(db)).load(db);
     let model = SemanticModel::new(db, program_file);
@@ -194,7 +192,7 @@ pub(super) fn file_classes(db: &dyn Db, file: File) -> Box<[ClassFact]> {
 
 /// what python running `file` as it imports it does
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-pub(super) fn file_facts(db: &dyn Db, file: File) -> Facts {
+pub fn file_facts(db: &dyn Db, file: File) -> Facts {
     let program_file = db.program_file(file);
     let parsed = parsed_module(db, program_file.python_file(db)).load(db);
     let model = SemanticModel::new(db, program_file);
@@ -207,7 +205,7 @@ pub(super) fn file_facts(db: &dyn Db, file: File) -> Facts {
 
 /// what python running the body of the function `function` does when it is called
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-pub(super) fn function_facts<'db>(db: &'db dyn Db, function: Definition<'db>) -> Facts {
+pub fn function_facts<'db>(db: &'db dyn Db, function: Definition<'db>) -> Facts {
     let DefinitionKind::Function(node) = function.kind(db) else {
         return Facts::default();
     };
@@ -865,10 +863,9 @@ fn called(db: &dyn Db, model: &SemanticModel<'_>, func: &Expr, depth: usize) -> 
             return called(db, &SemanticModel::new(db, file), value, depth + 1);
         }
     }
-    let definitions: Vec<ResolvedDefinition<'_>> = GotoTarget::Expression(func.into())
-        .expression_definitions(model, ImportAliasResolution::ResolveAliases)
-        .map(|definitions| definitions.iter().cloned().collect())
-        .unwrap_or_default();
+    let definitions: Vec<ResolvedDefinition<'_>> =
+        expression_definitions(model, func.into(), ImportAliasResolution::ResolveAliases)
+            .unwrap_or_default();
     let mut names = definitions.iter().map(|resolved| {
         declaration(db, resolved).and_then(|declaration| declaration.qualified_name)
     });

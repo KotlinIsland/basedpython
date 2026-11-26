@@ -33,16 +33,14 @@ use rustc_hash::FxHashMap;
 use ty_module_resolver::{
     ImportingFile, ModuleName, resolve_module, resolve_module_for_import_from, resolve_real_module,
 };
-use ty_project::Db;
 use ty_python_core::ProgramFile;
-use ty_python_semantic::SemanticModel;
-use ty_python_semantic::types::ide_support::{
+
+use crate::declaration::{callee, declaration, single_definition};
+use crate::types::ide_support::{
     ResolvedDefinition, definitions_for_attribute, definitions_for_bin_op,
     reads_module_implicit_global, runtime_truthiness, string_literal_value,
 };
-
-use crate::declaration::declaration;
-use crate::endpoints::callee;
+use crate::{Db, SemanticModel};
 
 /// the path operations a settings module builds a database file's path with
 const PATH_CLASS: &str = "pathlib.Path";
@@ -101,7 +99,7 @@ const MAX_DEPTH: usize = 64;
 
 /// a value a module's code makes, as far as it can be told
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-pub(super) enum Value {
+pub enum Value {
     Str(CompactString),
     /// a filesystem path, as `pathlib` and `os.path` build one
     Path(CompactString),
@@ -120,24 +118,24 @@ pub(super) enum Value {
 
 /// an item of a dict, with where it is written
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-pub(super) struct Entry {
-    pub(super) key: CompactString,
-    pub(super) value: Value,
-    pub(super) written: Option<Written>,
+pub struct Entry {
+    pub key: CompactString,
+    pub value: Value,
+    pub written: Option<Written>,
 }
 
 /// where a dict's item is written: its key, and the key with its value
 #[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize)]
-pub(super) struct Written {
-    pub(super) file: File,
-    pub(super) key: TextRange,
-    pub(super) entry: TextRange,
+pub struct Written {
+    pub file: File,
+    pub key: TextRange,
+    pub entry: TextRange,
 }
 
 /// the settings a module holds once it has run: each global whose name django takes for a
 /// setting, `name.isupper()`, with its value
 #[derive(Debug, Clone, PartialEq, Eq, Default, get_size2::GetSize)]
-pub(super) struct ModuleSettings {
+pub struct ModuleSettings {
     settings: Box<[(CompactString, Setting)]>,
     /// whether the module may bind names it does not list: what it brings in from a library's
     /// module with `import *`, or binds after a statement that may raise, can't be told
@@ -146,14 +144,14 @@ pub(super) struct ModuleSettings {
 
 /// what a module binds a name to
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-pub(super) enum Setting {
+pub enum Setting {
     Bound(Value),
     /// it may or may not be bound
     MaybeUnbound,
 }
 
 /// what a module makes of a setting
-pub(super) enum SettingRead<'a> {
+pub enum SettingRead<'a> {
     /// it binds no such name
     Unbound,
     Bound(&'a Value),
@@ -162,7 +160,7 @@ pub(super) enum SettingRead<'a> {
 }
 
 impl ModuleSettings {
-    pub(super) fn read(&self, name: &str) -> SettingRead<'_> {
+    pub fn read(&self, name: &str) -> SettingRead<'_> {
         match self.settings.iter().find(|(setting, _)| setting == name) {
             Some((_, Setting::Bound(value))) => SettingRead::Bound(value),
             Some((_, Setting::MaybeUnbound)) => SettingRead::Unknown,
@@ -174,7 +172,7 @@ impl ModuleSettings {
 
 /// the settings `file` holds once python has run it
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-pub(super) fn module_settings(db: &dyn Db, file: File) -> ModuleSettings {
+pub fn module_settings(db: &dyn Db, file: File) -> ModuleSettings {
     let mut interpreter = Interpreter {
         db,
         modules: FxHashMap::default(),
@@ -795,7 +793,7 @@ impl<'db> Runner<'_, 'db> {
             single => std::slice::from_ref(single),
         };
         caught.iter().any(|caught| {
-            crate::endpoints::single_definition(self.model, caught).is_some_and(|definition| {
+            single_definition(self.model, caught).is_some_and(|definition| {
                 declaration(self.db(), &definition)
                     .and_then(|declaration| declaration.qualified_name)
                     .is_some_and(|name| CATCHES_IMPORT_ERROR.contains(&name.as_str()))
@@ -865,7 +863,7 @@ impl<'db> Runner<'_, 'db> {
             let slot = match file {
                 Some(file) if is_project_module(db, file) => match submodule {
                     Some(submodule)
-                        if ty_python_semantic::types::ide_support::module_global_is_unbound(
+                        if crate::types::ide_support::module_global_is_unbound(
                             db,
                             db.program_file(file),
                             alias.name.as_str(),
@@ -1525,11 +1523,7 @@ fn copy_slot(from: &State, slot: &Slot, to: &mut State, depth: usize) -> Slot {
 }
 
 /// whether every definition is the declaration `qualified`
-pub(super) fn all_named(
-    db: &dyn Db,
-    definitions: &[ResolvedDefinition<'_>],
-    qualified: &str,
-) -> bool {
+pub fn all_named(db: &dyn Db, definitions: &[ResolvedDefinition<'_>], qualified: &str) -> bool {
     !definitions.is_empty()
         && definitions.iter().all(|definition| {
             declaration(db, definition)

@@ -34,9 +34,6 @@
 //! django-stubs do). a setting whose value can't be told in full is named in the project's
 //! `undecided`, so a list read from it is not taken for the whole of it
 
-mod facts;
-mod settings;
-
 use compact_str::CompactString;
 use ruff_db::files::{File, FileRange};
 use ruff_db::parsed::parsed_module;
@@ -45,15 +42,14 @@ use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
-use ty_module_resolver::{ImportingFile, Module, ModuleName, file_to_module, resolve_real_module};
+use ty_module_resolver::{ImportingFile, ModuleName, resolve_real_module};
 use ty_project::Db;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_semantic::django_settings as settings_source;
 use ty_python_semantic::types::ide_support::{
     ClassAttributeValue, DjangoMetaString, DjangoModelField, DjangoRelation, DjangoRelationKind,
     DjangoRelationTarget, ResolvedDefinition, class_attribute_function, class_attribute_value,
-    class_definition_mro, django_model_structure, django_module_models, module_global_classes,
-    module_global_definition, string_literal_value,
+    django_model_structure, module_global_definition, string_literal_value,
 };
 use ty_python_semantic::{SemanticModel, with_display_for_file};
 
@@ -63,35 +59,23 @@ use crate::django_template::{django_settings_naming, resolve_django_template};
 use crate::endpoints::{callee, django_routes};
 use crate::goto::navigation_target;
 
-use facts::{
-    ADMIN_MODULE, AdminArgument, ClassRole, Event, Method, ReceiverFact, Registration, Runs,
-    SITE_REGISTER, SITE_UNREGISTER, Site, file_classes, file_facts, function_facts,
+use ty_python_semantic::django_registry::facts::{
+    self, AdminArgument, ClassRole, Method, Runs, SITE_REGISTER, SITE_UNREGISTER, Site,
+    file_classes,
 };
-use settings::{SettingRead, Value, module_settings};
+use ty_python_semantic::django_registry::settings::{self, Value};
+use ty_python_semantic::django_registry::{
+    AdminRef, App, InstalledApps, Model, ModelIndex, ModelRef, Settings, Setup, is_djangos_own,
+    is_stub, module_name_of, qualified_name, resolve_module_named, resolve_real,
+};
 
-/// the setting that lists the installed apps
-const INSTALLED_APPS: &str = "INSTALLED_APPS";
 /// the setting naming the urlconf module django starts its url tree at
 const ROOT_URLCONF: &str = "ROOT_URLCONF";
 /// the setting holding the database connections
 const DATABASES: &str = "DATABASES";
-/// the module holding django's default for every setting
-const GLOBAL_SETTINGS: &str = "django.conf.global_settings";
-
-/// the classes django gives a role to, by their qualified names
-const MODEL: &str = "django.db.models.base.Model";
-const APP_CONFIG: &str = "django.apps.config.AppConfig";
-const ADMIN_CONFIG: &str = "django.contrib.admin.apps.AdminConfig";
-const MODEL_ADMIN: &str = "django.contrib.admin.options.ModelAdmin";
-
 /// the label of the app whose config names the class of `admin.site`, in `default_site`
 const ADMIN_LABEL: &str = "admin";
 const DEFAULT_SITE_ATTRIBUTE: &str = "default_site";
-/// the method of an app config django calls once every app is registered
-const READY: &str = "ready";
-/// the package django's own modules are in, whose app configs' `ready` registers nothing with
-/// the admin but the autodiscovery the admin's own runs
-const DJANGO_PACKAGE: &str = "django";
 
 /// the calls a view renders a template with, with where they take its name
 const TEMPLATE_RENDERERS: [(&str, &str, usize); 3] = [
@@ -111,9 +95,6 @@ const GET_TEMPLATE_NAMES: &str = "get_template_names";
 const CORE_COMMANDS: &str = "django.core.management.commands";
 /// what `get_commands` names the app of django's own commands
 const CORE_COMMANDS_APP: &str = "django";
-/// the modules of an app django imports as it sets it up
-const MODELS_MODULE: &str = "models";
-const APPS_MODULE: &str = "apps";
 /// the package below an app that holds its management commands
 const COMMANDS_PACKAGE: &str = "management.commands";
 
@@ -380,7 +361,7 @@ fn project_structure(
     }
 
     let commands = structure.commands();
-    let databases = values.databases();
+    let databases = databases(&values);
     Some(DjangoProjectStructure {
         settings: StructureSymbol {
             name: settings_name,
@@ -402,355 +383,90 @@ fn project_structure(
         commands,
         databases,
         apps: app_structures,
-        undecided: values.undecided.into_inner(),
+        undecided: values.into_undecided(),
     })
 }
 
-/// what the settings module holds once it has run, with django's default for each setting it
-/// leaves alone, and the name of each setting read whose value can't be told
-struct Settings<'a, 'db> {
-    db: &'db dyn Db,
-    importing: ImportingFile<'db>,
-    own: &'a settings::ModuleSettings,
-    defaults: Option<&'a settings::ModuleSettings>,
-    undecided: std::cell::RefCell<Vec<String>>,
+/// each entry of `DATABASES` whose engine can be read
+fn databases(values: &Settings<'_, '_>) -> Vec<DjangoDatabaseStructure> {
+    let Some(value) = values.value(DATABASES) else {
+        return Vec::new();
+    };
+    let Value::Dict(entries) = value else {
+        values.undecided(DATABASES);
+        return Vec::new();
+    };
+    let mut databases = Vec::new();
+    for entry in entries {
+        match database(values, entry) {
+            Some(database) => databases.push(database),
+            None => values.undecided(DATABASES),
+        }
+    }
+    databases
 }
 
-impl<'a, 'db: 'a> Settings<'a, 'db> {
-    fn new(db: &'db dyn Db, importing: ImportingFile<'db>, settings: File) -> Self {
-        Self {
-            db,
-            importing,
-            own: module_settings(db, settings),
-            defaults: resolve_real(db, importing, GLOBAL_SETTINGS)
-                .map(|global| module_settings(db, global)),
-            undecided: std::cell::RefCell::new(Vec::new()),
-        }
-    }
-
-    /// marks the setting `name` as one whose value can't be told in full
-    fn undecided(&self, name: &str) {
-        let mut undecided = self.undecided.borrow_mut();
-        if !undecided.iter().any(|known| known == name) {
-            undecided.push(name.to_string());
-        }
-    }
-
-    /// the value of the setting `name`: `None` where neither the settings module nor django's
-    /// defaults bind it, and where it can't be told, which marks it undecided
-    fn value(&self, name: &str) -> Option<&'a Value> {
-        let read = match self.own.read(name) {
-            SettingRead::Unbound => self
-                .defaults
-                .map_or(SettingRead::Unbound, |defaults| defaults.read(name)),
-            read => read,
-        };
-        match read {
-            SettingRead::Bound(Value::Unknown) | SettingRead::Unknown => {
-                self.undecided(name);
-                None
+fn database(values: &Settings<'_, '_>, entry: &settings::Entry) -> Option<DjangoDatabaseStructure> {
+    let Value::Dict(items) = &entry.value else {
+        return None;
+    };
+    let setting = |name: &str| {
+        items
+            .iter()
+            .find(|item| item.key == name)
+            .map(|item| &item.value)
+    };
+    // django takes an empty string for a setting left at its default
+    let text = |name: &str| match setting(name) {
+        Some(Value::Str(text)) if !text.is_empty() => Some(text.to_string()),
+        _ => None,
+    };
+    let engine = text("ENGINE")?;
+    let name = if engine == SQLITE_ENGINE {
+        // a file, given where django finds it, or a database django's sqlite backend keeps
+        // in memory, which `is_in_memory_db` tells by its name
+        match setting("NAME") {
+            Some(Value::Str(name))
+                if name == SQLITE_IN_MEMORY || name.contains(SQLITE_MEMORY_MODE) =>
+            {
+                Some(name.to_string())
             }
-            SettingRead::Bound(value) => Some(value),
-            SettingRead::Unbound => None,
-        }
-    }
-
-    /// the string the setting `name` holds
-    fn string(&self, name: &str) -> Option<String> {
-        match self.value(name)? {
-            Value::Str(text) => Some(text.to_string()),
-            _ => {
-                self.undecided(name);
-                None
+            Some(Value::Path(path) | Value::Str(path))
+                if SystemPath::new(path.as_str()).is_absolute() =>
+            {
+                Some(path.to_string())
             }
-        }
-    }
-
-    /// the apps `INSTALLED_APPS` installs, each resolved as django resolves its entry
-    fn apps(&self) -> Vec<App<'db>> {
-        let Some(value) = self.value(INSTALLED_APPS) else {
-            return Vec::new();
-        };
-        let entries = match value {
-            Value::Seq(entries) => entries,
-            // the apps it starts with are installed, and what follows them can't be told
-            Value::Prefix(entries) => {
-                self.undecided(INSTALLED_APPS);
-                entries
-            }
-            _ => {
-                self.undecided(INSTALLED_APPS);
-                return Vec::new();
-            }
-        };
-        let mut apps = Vec::new();
-        for entry in entries {
-            let app = match entry {
-                Value::Str(entry) => App::resolve(self.db, self.importing, entry),
-                _ => None,
-            };
-            match app {
-                Some(app) => apps.push(app),
-                None => self.undecided(INSTALLED_APPS),
-            }
-        }
-        apps
-    }
-
-    /// each entry of `DATABASES` whose engine can be read
-    fn databases(&self) -> Vec<DjangoDatabaseStructure> {
-        let Some(value) = self.value(DATABASES) else {
-            return Vec::new();
-        };
-        let Value::Dict(entries) = value else {
-            self.undecided(DATABASES);
-            return Vec::new();
-        };
-        let mut databases = Vec::new();
-        for entry in entries {
-            match self.database(entry) {
-                Some(database) => databases.push(database),
-                None => self.undecided(DATABASES),
-            }
-        }
-        databases
-    }
-
-    fn database(&self, entry: &settings::Entry) -> Option<DjangoDatabaseStructure> {
-        let Value::Dict(items) = &entry.value else {
-            return None;
-        };
-        let setting = |name: &str| {
-            items
-                .iter()
-                .find(|item| item.key == name)
-                .map(|item| &item.value)
-        };
-        // django takes an empty string for a setting left at its default
-        let text = |name: &str| match setting(name) {
-            Some(Value::Str(text)) if !text.is_empty() => Some(text.to_string()),
             _ => None,
-        };
-        let engine = text("ENGINE")?;
-        let name = if engine == SQLITE_ENGINE {
-            // a file, given where django finds it, or a database django's sqlite backend keeps
-            // in memory, which `is_in_memory_db` tells by its name
-            match setting("NAME") {
-                Some(Value::Str(name))
-                    if name == SQLITE_IN_MEMORY || name.contains(SQLITE_MEMORY_MODE) =>
-                {
-                    Some(name.to_string())
-                }
-                Some(Value::Path(path) | Value::Str(path))
-                    if SystemPath::new(path.as_str()).is_absolute() =>
-                {
-                    Some(path.to_string())
-                }
-                _ => None,
-            }
-        } else {
-            text("NAME")
-        };
-        Some(DjangoDatabaseStructure {
-            alias: entry.key.to_string(),
-            engine,
-            name,
-            host: text("HOST"),
-            port: text("PORT"),
-            user: text("USER"),
-            symbol: entry.written.map(|written| StructureSymbol {
-                name: entry.key.to_string(),
-                target: NavigationTarget::create(self.db, written.file, written.key, written.entry),
-            }),
-        })
-    }
-}
-
-/// an installed app, resolved as django's `AppConfig.create` resolves its entry
-struct App<'db> {
-    label: String,
-    name: String,
-    config: Option<Definition<'db>>,
-    /// the app's package
-    module: Option<Module<'db>>,
-    /// the module the entry names, which django imports first: the package, or the module of
-    /// the config class the entry names
-    entry_module: Option<Module<'db>>,
-    external: bool,
-}
-
-impl<'db> App<'db> {
-    /// the app an `INSTALLED_APPS` entry installs: the entry names its package, whose `apps`
-    /// submodule may hold the config, or names a config class itself. `None` where which config
-    /// django takes, and so the app's label, can't be told
-    fn resolve(db: &'db dyn Db, importing: ImportingFile<'db>, entry: &str) -> Option<Self> {
-        let found = resolve_module_named(db, importing, entry).map(|module| {
-            let choice =
-                match resolve_module_named(db, importing, &format!("{entry}.{APPS_MODULE}")) {
-                    Some(apps) => default_app_config(db, apps),
-                    None => AppConfigChoice::Base,
-                };
-            (choice, module)
-        });
-        let (config, module, entry_module) = match found {
-            Some((AppConfigChoice::Class(config), module)) => {
-                (Some(config), Some(module), Some(module))
-            }
-            Some((AppConfigChoice::Base, module)) => (None, Some(module), Some(module)),
-            Some((AppConfigChoice::Undecided, _)) => return None,
-            // an entry that is no module is the dotted path of a config class
-            None => {
-                let (module, class) = entry.rsplit_once('.')?;
-                let module = resolve_module_named(db, importing, module)?;
-                let file = db.program_file(module.file(db)?);
-                let class = module_global_definition(db, file, class)?;
-                if !is_class_of(db, class, APP_CONFIG) {
-                    return None;
-                }
-                (Some(class), None, Some(module))
-            }
-        };
-        let (name, label) = match config {
-            None => (entry.to_string(), None),
-            Some(config) => {
-                let ClassAttributeValue::String(name) = class_attribute_value(db, config, "name")
-                else {
-                    return None;
-                };
-                let label = match class_attribute_value(db, config, "label") {
-                    ClassAttributeValue::Absent => None,
-                    ClassAttributeValue::String(label) => Some(label),
-                    _ => return None,
-                };
-                (name, label)
-            }
-        };
-        let module = module.or_else(|| resolve_module_named(db, importing, &name));
-        let label = label.unwrap_or_else(|| name.rsplit('.').next().unwrap_or(&name).to_string());
-        let external = module
-            .and_then(|module| module.search_path(db))
-            .is_none_or(|search_path| !search_path.is_first_party());
-        Some(App {
-            label,
-            name,
-            config,
-            module,
-            entry_module,
-            external,
-        })
-    }
-
-    /// whether the module `module` is the app's package or one inside it
-    fn contains(&self, module: &str) -> bool {
-        module
-            .strip_prefix(self.name.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-    }
-}
-
-/// which config class django takes for an app from its `apps` module
-enum AppConfigChoice<'db> {
-    /// a class of the module's
-    Class(Definition<'db>),
-    /// none: django's own `AppConfig`
-    Base,
-    /// which one can't be told, or django refuses to choose
-    Undecided,
-}
-
-/// the config class django takes from an app's `apps` module, as `AppConfig.create` picks it:
-/// the one `AppConfig` subclass among the module's globals that does not say `default = False`,
-/// or else the one that says `default = True`. a class bound to two of the globals is two
-/// candidates to django, which reads the module's members by name
-fn default_app_config<'db>(db: &'db dyn Db, apps: Module<'db>) -> AppConfigChoice<'db> {
-    let Some(file) = apps.file(db) else {
-        return AppConfigChoice::Base;
-    };
-    let Some(globals) = module_global_classes(db, db.program_file(file)) else {
-        return AppConfigChoice::Undecided;
-    };
-    let mut candidates = Vec::new();
-    for (_, class) in globals {
-        // django's own `AppConfig` is in every such module that imports it, and is no candidate
-        if !is_class_of(db, class, APP_CONFIG)
-            || qualified_name(db, class).as_deref() == Some(APP_CONFIG)
-        {
-            continue;
         }
-        let default = match class_attribute_value(db, class, "default") {
-            ClassAttributeValue::Absent => None,
-            ClassAttributeValue::Bool(default) => Some(default),
-            _ => return AppConfigChoice::Undecided,
-        };
-        candidates.push((class, default));
-    }
-    let not_refused: Vec<_> = candidates
-        .iter()
-        .filter(|(_, default)| *default != Some(false))
-        .collect();
-    if let [(only, _)] = not_refused.as_slice() {
-        return AppConfigChoice::Class(*only);
-    }
-    let chosen: Vec<_> = not_refused
-        .iter()
-        .filter(|(_, default)| *default == Some(true))
-        .collect();
-    match chosen.as_slice() {
-        [] => AppConfigChoice::Base,
-        [(only, _)] => AppConfigChoice::Class(*only),
-        // django refuses to start
-        _ => AppConfigChoice::Undecided,
-    }
+    } else {
+        text("NAME")
+    };
+    Some(DjangoDatabaseStructure {
+        alias: entry.key.to_string(),
+        engine,
+        name,
+        host: text("HOST"),
+        port: text("PORT"),
+        user: text("USER"),
+        symbol: entry.written.map(|written| StructureSymbol {
+            name: entry.key.to_string(),
+            target: NavigationTarget::create(values.db, written.file, written.key, written.entry),
+        }),
+    })
 }
 
-/// a model django registers, with what it is
-struct Model<'db> {
-    definition: Definition<'db>,
-    label: String,
-    /// `app_label.ClassName`
-    full_label: String,
-}
-
-/// the models django registers, by `app_label` and their name in lower case, as
-/// `apps.get_model` finds the one a string names
-struct ModelIndex<'a, 'db> {
-    models: &'a [Model<'db>],
-    by_label: FxHashMap<String, usize>,
-}
-
-impl<'a, 'db> ModelIndex<'a, 'db> {
-    fn new(models: &'a [Model<'db>]) -> Self {
-        Self {
-            models,
-            by_label: models
-                .iter()
-                .enumerate()
-                .map(|(index, model)| (model.full_label.to_lowercase(), index))
-                .collect(),
-        }
-    }
-
-    /// the model a relation's string names, as django's `resolve_relation` resolves it against
-    /// the model the field is on: `"self"`, a model of the same app, or `"app_label.Model"`
-    fn lazy_target(
-        &self,
-        db: &dyn Db,
-        model: &Model<'db>,
-        reference: &str,
-    ) -> Option<(String, Option<StructureSymbol>)> {
-        let full = if reference == "self" {
-            model.full_label.clone()
-        } else if reference.contains('.') {
-            reference.to_string()
-        } else {
-            format!("{}.{reference}", model.label)
-        };
-        let target = &self.models[*self.by_label.get(&full.to_lowercase())?];
-        Some((
-            target.full_label.clone(),
-            Some(definition_symbol(db, target.definition)),
-        ))
-    }
+/// the model a relation's string names, with its symbol
+fn lazy_target(
+    db: &dyn Db,
+    models: &ModelIndex<'_, '_>,
+    model: &Model<'_>,
+    reference: &str,
+) -> Option<(String, Option<StructureSymbol>)> {
+    let target = models.lazy_target(model, reference)?;
+    Some((
+        target.full_label.clone(),
+        Some(definition_symbol(db, target.definition)),
+    ))
 }
 
 /// one view a route reaches, with the module it is in
@@ -790,18 +506,6 @@ impl Registry {
     }
 }
 
-/// what python runs as django is set up and its url tree imported
-struct Setup {
-    /// each module run whose running is read, in the order it first runs, with whether it
-    /// certainly does
-    modules: Vec<(File, Runs)>,
-    /// each registration with an admin site, in the order they run
-    registrations: Vec<(Registration, Runs)>,
-    /// whether a call that may register with `admin.site` runs
-    may_register: bool,
-    receivers: Vec<(ReceiverFact, Runs)>,
-}
-
 /// the project's modules by name, stubs left out
 struct ProjectModules {
     modules: Vec<(String, File)>,
@@ -818,134 +522,29 @@ struct Structure<'a, 'db> {
 }
 
 impl<'db> Structure<'_, 'db> {
-    /// the index of the app whose package holds `module`, the innermost where one app's package
-    /// holds another's, as `apps.get_containing_app_config` decides it
-    fn app_of_module(&self, module: &str) -> Option<usize> {
-        self.apps
-            .iter()
-            .enumerate()
-            .filter(|(_, app)| app.contains(module))
-            .max_by_key(|(_, app)| app.name.len())
-            .map(|(index, _)| index)
+    fn installed(&self) -> InstalledApps<'_, 'db> {
+        InstalledApps {
+            db: self.db,
+            settings: self.settings,
+            importing: self.importing,
+            apps: self.apps,
+        }
     }
 
-    /// the label of the app a model is registered under: its `Meta.app_label`, or the app whose
-    /// package holds its module
-    fn model_label(&self, model: &ModelRef) -> Option<String> {
-        match &model.app_label {
-            MetaLabel::Literal(label) => Some(label.to_string()),
-            MetaLabel::Unset => {
-                let index = self.app_of_module(&model.module)?;
-                Some(self.apps[index].label.clone())
-            }
-            MetaLabel::Unreadable => None,
-        }
+    fn app_of_module(&self, module: &str) -> Option<usize> {
+        self.installed().app_of_module(module)
     }
 
     fn full_label(&self, model: &ModelRef) -> Option<String> {
-        Some(format!("{}.{}", self.model_label(model)?, model.name))
+        self.installed().full_label(model)
     }
 
-    /// what python runs as django sets the project up, in the order it runs it: the settings
-    /// module, each installed app's entry module and its `apps` module, then each app's `models`
-    /// module, then what each app config's `ready` runs, the admin's autodiscovery among it, and
-    /// last the url tree django imports for its first request
     fn setup(&self, urlconf: Option<File>) -> Setup {
-        let db = self.db;
-        let mut walk = Walk {
-            structure: self,
-            visited: FxHashMap::default(),
-            setup: Setup {
-                modules: Vec::new(),
-                registrations: Vec::new(),
-                may_register: false,
-                receivers: Vec::new(),
-            },
-        };
-        walk.module(self.settings, Runs::Certainly);
-        for app in self.apps {
-            if let Some(file) = app.entry_module.and_then(|module| module.file(db)) {
-                walk.module(file, Runs::Certainly);
-            }
-            if let Some(file) = self.app_submodule(app, APPS_MODULE) {
-                walk.module(file, Runs::Certainly);
-            }
-        }
-        for app in self.apps {
-            if let Some(file) = self.app_submodule(app, MODELS_MODULE) {
-                walk.module(file, Runs::Certainly);
-            }
-        }
-        for app in self.apps {
-            let Some(config) = app.config else {
-                continue;
-            };
-            if is_class_of(db, config, ADMIN_CONFIG) {
-                walk.autodiscover(ADMIN_MODULE, Runs::Certainly);
-            }
-            // django's own configs register nothing with the admin in `ready` but what the
-            // admin's autodiscovery does
-            if let Some(ready) = class_attribute_function(db, config, READY)
-                && !is_djangos_own(db, ready)
-            {
-                walk.events(&function_facts(db, ready).events, Runs::Certainly);
-            }
-        }
-        if let Some(urlconf) = urlconf {
-            walk.module(urlconf, Runs::Certainly);
-        }
-        walk.setup
+        self.installed().setup(urlconf)
     }
 
-    /// the file of the submodule `name` of `app`'s package
-    fn app_submodule(&self, app: &App<'db>, name: &str) -> Option<File> {
-        resolve_real(self.db, self.importing, &format!("{}.{name}", app.name))
-    }
-
-    /// whether what running `file` does is read: a module of the project's, or of an installed
-    /// app's package. a library's other modules register nothing of an app's with django
-    fn reads(&self, file: File) -> bool {
-        let Some(module) =
-            file_to_module(self.db, self.db.program_file(file).resolver_file(self.db))
-        else {
-            return false;
-        };
-        module
-            .search_path(self.db)
-            .is_some_and(ty_module_resolver::SearchPath::is_first_party)
-            || self.app_of_module(module.name(self.db).as_str()).is_some()
-    }
-
-    /// every model django has registered once it is set up: those the modules it runs make, in
-    /// the order it runs them
     fn models(&self, setup: &Setup) -> Vec<Model<'db>> {
-        let db = self.db;
-        let mut found = Vec::new();
-        let mut seen = FxHashSet::default();
-        for (file, _) in &setup.modules {
-            if is_stub(db, *file) {
-                continue;
-            }
-            for definition in django_module_models(db, db.program_file(*file)) {
-                if !seen.insert(definition) {
-                    continue;
-                }
-                let Some(model) = ModelRef::of(db, definition) else {
-                    continue;
-                };
-                let (Some(label), Some(full_label)) =
-                    (self.model_label(&model), self.full_label(&model))
-                else {
-                    continue;
-                };
-                found.push(Model {
-                    definition,
-                    label,
-                    full_label,
-                });
-            }
-        }
-        found
+        self.installed().models(setup)
     }
 
     /// the model `definition` makes as django has it once it is set up: `None` where another
@@ -983,7 +582,7 @@ impl<'db> Structure<'_, 'db> {
             proxy: structure.as_ref().and_then(|structure| structure.proxy),
             fields,
             admins: match registered {
-                Some(Registered::By(Some(admin))) => vec![admin.symbol()],
+                Some(Registered::By(Some(admin))) => vec![admin_symbol(admin)],
                 _ => Vec::new(),
             },
             in_admin: key.as_ref().and_then(|key| registry.in_admin(key)),
@@ -1053,9 +652,9 @@ impl<'db> Structure<'_, 'db> {
                 self.full_label(&ModelRef::of(db, *target)?)?,
                 Some(definition_symbol(db, *target)),
             ),
-            DjangoRelationTarget::Lazy(reference) => models.lazy_target(db, model, reference)?,
+            DjangoRelationTarget::Lazy(reference) => lazy_target(db, models, model, reference)?,
             DjangoRelationTarget::Setting(setting) => {
-                models.lazy_target(db, model, &self.values.string(setting)?)?
+                lazy_target(db, models, model, &self.values.string(setting)?)?
             }
             DjangoRelationTarget::Unknown => return None,
         };
@@ -1238,7 +837,7 @@ impl<'db> Structure<'_, 'db> {
                     .filter(|(_, registered)| {
                         **registered == Registered::By(Some(reference.clone()))
                     })
-                    .filter_map(|(model, _)| self.full_label(&ModelRef::from_key(db, model)?))
+                    .filter_map(|(model, _)| self.full_label(&model_from_key(db, model)?))
                     .collect();
                 models.sort();
                 let registered = if inline {
@@ -1423,81 +1022,6 @@ impl<'db> Structure<'_, 'db> {
                 }
             })
             .collect()
-    }
-}
-
-/// follows what running each module does, each module once, as python imports it once
-struct Walk<'s, 'a, 'db> {
-    structure: &'s Structure<'a, 'db>,
-    /// each module reached, with whether it certainly runs
-    visited: FxHashMap<File, Runs>,
-    setup: Setup,
-}
-
-impl Walk<'_, '_, '_> {
-    /// what running `file` does, where python runs it as `runs` says. a module reached again
-    /// does nothing more, unless it now certainly runs where before it only may have
-    fn module(&mut self, file: File, runs: Runs) {
-        let first = match self.visited.get(&file) {
-            Some(known) if *known >= runs => return,
-            Some(_) => false,
-            None => true,
-        };
-        self.visited.insert(file, runs);
-        if !self.structure.reads(file) {
-            return;
-        }
-        if first {
-            self.setup.modules.push((file, runs));
-        } else if let Some(entry) = self
-            .setup
-            .modules
-            .iter_mut()
-            .find(|(module, _)| *module == file)
-        {
-            entry.1 = runs;
-        }
-        let facts = file_facts(self.structure.db, file);
-        self.events(&facts.events, runs);
-    }
-
-    /// the submodule `name` of each installed app, imported as `autodiscover_modules` imports it
-    fn autodiscover(&mut self, name: &str, runs: Runs) {
-        let structure = self.structure;
-        for app in structure.apps {
-            if let Some(file) = structure.app_submodule(app, name) {
-                self.module(file, runs);
-            }
-        }
-    }
-
-    fn events(&mut self, events: &[(Event, Runs)], runs: Runs) {
-        for (event, event_runs) in events {
-            let runs = runs.and(*event_runs);
-            match event {
-                Event::Import(file) => self.module(*file, runs),
-                Event::Autodiscover(name) => self.autodiscover(name, runs),
-                Event::Registration(registration) => {
-                    match self.setup.registrations.iter_mut().find(|(known, _)| {
-                        known.file == registration.file && known.range == registration.range
-                    }) {
-                        Some((_, known)) => *known = (*known).max(runs),
-                        None => self.setup.registrations.push((registration.clone(), runs)),
-                    }
-                }
-                Event::MayRegister => self.setup.may_register = true,
-                Event::Receiver(receiver) => {
-                    if !self
-                        .setup
-                        .receivers
-                        .iter()
-                        .any(|(known, _)| known == receiver)
-                    {
-                        self.setup.receivers.push((receiver.clone(), runs));
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1724,36 +1248,12 @@ fn project_modules(db: &dyn Db) -> ProjectModules {
     ProjectModules { modules }
 }
 
-/// the module python imports for `name` from `importing`: its source rather than a stub, since
-/// it is what python runs that registers an app, a model or a command
-fn resolve_module_named<'db>(
-    db: &'db dyn Db,
-    importing: ImportingFile<'db>,
-    name: &str,
-) -> Option<Module<'db>> {
-    resolve_real_module(db, importing, &ModuleName::new(name)?)
-}
-
-/// the file of the module python imports for `name`, its source rather than a stub
-fn resolve_real(db: &dyn Db, importing: ImportingFile<'_>, name: &str) -> Option<File> {
-    resolve_real_module(db, importing, &ModuleName::new(name)?)?.file(db)
-}
-
-fn module_name_of(db: &dyn Db, file: File) -> Option<String> {
-    file_to_module(db, db.program_file(file).resolver_file(db))
-        .map(|module| module.name(db).to_string())
-}
-
 /// whether `file` is a package's `__init__`
 fn is_package(db: &dyn Db, file: File) -> bool {
     file.path(db)
         .as_system_path()
         .and_then(SystemPath::file_stem)
         == Some("__init__")
-}
-
-fn is_stub(db: &dyn Db, file: File) -> bool {
-    matches!(file.path(db).extension(), Some("pyi" | "byi"))
 }
 
 fn file_target(file: File) -> NavigationTarget {
@@ -1780,81 +1280,12 @@ fn class_symbol(file: File, class: &facts::ClassFact) -> StructureSymbol {
     }
 }
 
-/// `module.Name` of what `definition` declares
-fn qualified_name(db: &dyn Db, definition: Definition<'_>) -> Option<String> {
-    declaration(db, &ResolvedDefinition::Definition(definition))?.qualified_name
-}
-
-/// whether `definition` is one of django's own, made by a module of the `django` package
-fn is_djangos_own(db: &dyn Db, definition: Definition<'_>) -> bool {
-    qualified_name(db, definition)
-        .is_some_and(|name| name.split('.').next() == Some(DJANGO_PACKAGE))
-}
-
-/// whether `class` makes a class that is `base`, or inherits from it, by their qualified names
-fn is_class_of(db: &dyn Db, class: Definition<'_>, base: &str) -> bool {
-    if !matches!(class.kind(db), DefinitionKind::Class(_)) {
-        return false;
-    }
-    qualified_name(db, class).as_deref() == Some(base)
-        || mro_names(db, class).iter().any(|name| name == base)
-}
-
-/// `module.Class` of every class in `class`'s mro but itself
-fn mro_names(db: &dyn Db, class: Definition<'_>) -> Vec<String> {
-    class_definition_mro(db, class)
-        .into_iter()
-        .filter_map(|base| {
-            let module = file_to_module(db, base.file)?;
-            Some(format!("{}.{}", module.name(db), base.name))
-        })
-        .collect()
-}
-
-/// a model's `Meta.app_label`
-#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize)]
-enum MetaLabel {
-    Unset,
-    Literal(CompactString),
-    Unreadable,
-}
-
-/// a model, by what identifies it whether it is read from a stub or from the module the stub
-/// describes: its module and class name, with the `Meta.app_label` that decides its app
-#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize)]
-struct ModelRef {
-    module: CompactString,
-    name: CompactString,
-    app_label: MetaLabel,
-}
-
-impl ModelRef {
-    fn of(db: &dyn Db, model: Definition<'_>) -> Option<Self> {
-        let qualified = qualified_name(db, model)?;
-        let (module, name) = qualified.rsplit_once('.')?;
-        let app_label = match django_model_structure(db, model)?.app_label {
-            DjangoMetaString::Unset => MetaLabel::Unset,
-            DjangoMetaString::Literal(label) => MetaLabel::Literal(label.into()),
-            DjangoMetaString::Unreadable => MetaLabel::Unreadable,
-        };
-        Some(ModelRef {
-            module: module.into(),
-            name: name.into(),
-            app_label,
-        })
-    }
-
-    fn key(&self) -> CompactString {
-        compact_str::format_compact!("{}.{}", self.module, self.name)
-    }
-
-    /// the model a registry key names, read back through the module it is in
-    fn from_key(db: &dyn Db, key: &str) -> Option<Self> {
-        let (module, name) = key.rsplit_once('.')?;
-        let file = file_of_module(db, module)?;
-        let definition = module_global_definition(db, db.program_file(file), name)?;
-        ModelRef::of(db, definition)
-    }
+/// the model a registry key names, read back through the module it is in
+fn model_from_key(db: &dyn Db, key: &str) -> Option<ModelRef> {
+    let (module, name) = key.rsplit_once('.')?;
+    let file = file_of_module(db, module)?;
+    let definition = module_global_definition(db, db.program_file(file), name)?;
+    ModelRef::of(db, definition)
 }
 
 /// the file of the module `module` as the project resolves it
@@ -1868,25 +1299,15 @@ fn file_of_module(db: &dyn Db, module: &str) -> Option<File> {
     .file(db)
 }
 
-/// an admin class, by where it is declared
-#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize)]
-struct AdminRef {
-    file: File,
-    name: CompactString,
-    name_range: TextRange,
-    full_range: TextRange,
-}
-
-impl AdminRef {
-    fn symbol(&self) -> StructureSymbol {
-        StructureSymbol {
-            name: self.name.to_string(),
-            target: NavigationTarget {
-                file: self.file,
-                focus_range: self.name_range,
-                full_range: self.full_range,
-            },
-        }
+/// where an admin class is declared
+fn admin_symbol(admin: &AdminRef) -> StructureSymbol {
+    StructureSymbol {
+        name: admin.name.to_string(),
+        target: NavigationTarget {
+            file: admin.file,
+            focus_range: admin.name_range,
+            full_range: admin.full_range,
+        },
     }
 }
 #[cfg(test)]
