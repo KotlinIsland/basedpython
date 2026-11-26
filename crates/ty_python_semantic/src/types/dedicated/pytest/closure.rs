@@ -4,8 +4,8 @@
 //! (`_validate_if_using_arg_names`). those are the `names_closure` `FixtureManager.getfixtureinfo`
 //! computes for the test's function, with what the `pytest_generate_tests` hooks that run before
 //! pytest applies the marks add to it (see [`super::generated`]). the closure starts from the names
-//! of the autouse fixtures that serve the test, the names its `usefixtures` marks give and the names
-//! it asks the fixtures for, and takes in every name the fixture found for each of them asks for,
+//! of the autouse fixtures that serve the test, those the configuration's `usefixtures` option
+//! gives, the names its `usefixtures` marks give and the names it asks the fixtures for, and takes in every name the fixture found for each of them asks for,
 //! looked up from the test (`getfixtureclosure`). pytest does not look up a name a `parametrize`
 //! mark passes directly (`_get_direct_parametrize_args`), so what a fixture of that name asks for
 //! is not taken in
@@ -103,6 +103,9 @@ fn closure_at<'db>(
     let mut initial: Vec<Name> = Vec::new();
     for scope in serving_scopes(db, classes, file, &conftests, sessions)? {
         initial.extend(autouse_fixtures(db, scope)?);
+    }
+    for session in sessions {
+        initial.extend(session.usefixtures()?.iter().cloned());
     }
     initial.extend(usefixtures_names(db, env, test, file, classes)?);
     initial.extend(fixture_argument_names(db, test)?.iter().cloned());

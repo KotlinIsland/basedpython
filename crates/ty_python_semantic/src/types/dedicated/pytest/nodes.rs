@@ -21,11 +21,12 @@
 //! from test_base import TestBase  # collected again, under `test_other.py::TestBase`
 //! ```
 //!
-//! pytest collects every attribute of a test module named `test*` that is a function, and every
-//! one named `Test*` that is a class it collects tests from, however the module came to hold it.
-//! from a class it collects every attribute named so that the class has through its hierarchy, a
-//! nested class among them. this module reads those attributes for every test module of the
-//! project, following imports to what they import
+//! pytest collects every attribute of a test module that its `python_functions` names and that is
+//! a function, and every one its `python_classes` names that is a class it collects tests from,
+//! however the module came to hold it (see [`super::collection::CollectionConventions`]). from a
+//! class it collects every attribute named so that the class has through its hierarchy, a nested
+//! class among them. this module reads those attributes for every test module of the project,
+//! following imports to what they import
 //!
 //! a value the checker cannot see, such as a class's base that is not known or an attribute typed
 //! `Any`, holds only what it cannot see, as `Any` does everywhere else: it is never taken to be one
@@ -36,6 +37,7 @@ use ruff_db::files::{
     File, FilePath, directory_listing, system_path_to_directory, system_path_to_file,
 };
 use ruff_db::parsed::parsed_module;
+use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -49,12 +51,13 @@ use ty_python_core::{
 use super::arguments::decorators_may_mark;
 use super::closure::{ANYIO_BACKEND, MarkUses, mark_usefixtures, pytestmark_usefixtures};
 use super::collection::{
-    PytestTestKind, class_collection_kind, is_default_pytest_test_file, is_excluded_test_function,
+    PytestTestKind, class_collection_kind, collection_conventions, fnmatch,
+    is_excluded_test_function, is_pytest_test_file,
 };
+use super::config::{project_root, pytest_configurations};
 use super::fixtures::{
     FixtureSearchScope, autouse_fixtures, declared_parameter_names, enclosing_classes,
-    fixture_declaration, fixture_name_candidates, module_may_bind_fixture, scope_autouse_fixtures,
-    unread_fixtures,
+    fixture_declaration, fixture_name_candidates, scope_autouse_fixtures, unread_fixtures,
 };
 use super::generated::{AddedFixtureNames, HookEffects, class_hook_effects, module_hook_effects};
 use super::plugins::{ITEM_HOOK, PluginScope, SessionPlugins, implements_hook, session_plugins};
@@ -122,7 +125,7 @@ pub(super) fn module_collection<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> ModuleCollection<'db> {
-    if !is_default_pytest_test_file(db, file) {
+    if !is_pytest_test_file(db, file) {
         return ModuleCollection::default();
     }
     let mut collector = Collector {
@@ -167,8 +170,9 @@ impl<'db> Collector<'db> {
         bindings: &[Definition<'db>],
     ) {
         let db = self.db;
-        let is_function_name = name.starts_with("test");
-        let is_class_name = name.starts_with("Test");
+        let conventions = collection_conventions(db, self.module);
+        let is_function_name = conventions.collects_function_name(name);
+        let is_class_name = conventions.collects_class_name(name);
         if !is_function_name && !is_class_name {
             return;
         }
@@ -452,12 +456,14 @@ pub(super) fn project_collection<'db>(
 ) -> ProjectCollection<'db> {
     let mut modules: Vec<ProgramFile<'db>> = Vec::new();
     for root in program.search_paths(db).first_party_roots() {
-        let Ok(root) = system_path_to_directory(db, root) else {
-            continue;
-        };
-        for module in test_modules(db, program, root) {
-            if !modules.contains(module) {
-                modules.push(*module);
+        for (start, norecursedirs) in walks(db, program, root) {
+            let Ok(start) = system_path_to_directory(db, &start) else {
+                continue;
+            };
+            for module in test_modules(db, program, start, norecursedirs) {
+                if !modules.contains(module) {
+                    modules.push(*module);
+                }
             }
         }
     }
@@ -513,13 +519,87 @@ fn visible_hierarchy<'db>(db: &'db dyn Db, class: Definition<'db>) -> Vec<Defini
         .collect()
 }
 
-/// the modules named as test modules below `directory`, at any depth, leaving out the directories
-/// pytest does not look in: a virtual environment, and those its default `norecursedirs` names
+/// patterns of the names or paths of directories
+type Patterns = Box<[Box<str>]>;
+
+/// pytest's default `norecursedirs`
+const DEFAULT_NORECURSEDIRS: [&str; 9] = [
+    "*.egg",
+    ".*",
+    "_darcs",
+    "build",
+    "CVS",
+    "dist",
+    "node_modules",
+    "venv",
+    "{arch}",
+];
+
+/// the directories a run of pytest from `root` with no path given looks in for tests, each with
+/// the `norecursedirs` it leaves out below them, `None` when those are not known, for every
+/// configuration the run may use
+///
+/// a run from the directory of its configuration file looks in the configuration's `testpaths`
+/// that exist, when it gives any (`Config._decide_args`), and otherwise in `root`. a `testpaths`
+/// entry that is a `glob` pattern has the run look in what it matches, which here is taken to be
+/// anywhere below `root`
+fn walks<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    root: &SystemPath,
+) -> Vec<(SystemPathBuf, Option<Patterns>)> {
+    let mut walks = Vec::new();
+    for configuration in pytest_configurations(db, root, project_root(db, program, root)) {
+        let options = configuration.options;
+        let norecursedirs: Option<Patterns> = match options {
+            Some(options) => options
+                .norecursedirs
+                .values(&DEFAULT_NORECURSEDIRS)
+                .map(|values| values.into_iter().map(Box::from).collect()),
+            None => Some(DEFAULT_NORECURSEDIRS.into_iter().map(Box::from).collect()),
+        };
+        let testpaths = options
+            .filter(|_| configuration.directory.as_deref() == Some(root))
+            .and_then(|options| options.testpaths.values(&[]));
+        let mut starts: Vec<SystemPathBuf> = Vec::new();
+        match testpaths {
+            Some(testpaths) if testpaths.iter().all(|path| !path.contains(['*', '?', '['])) => {
+                for path in testpaths {
+                    let path = root.join(path);
+                    if system_path_to_directory(db, &path).is_ok() {
+                        starts.push(path);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if starts.is_empty() {
+            starts.push(root.to_path_buf());
+        }
+        for start in starts {
+            let walk = (start, norecursedirs.clone());
+            if !walks.contains(&walk) {
+                walks.push(walk);
+            }
+        }
+    }
+    walks
+}
+
+/// the modules pytest collects tests from below `directory`, at any depth, leaving out the
+/// directories pytest does not look in: a virtual environment, and those `norecursedirs` names,
+/// as `_pytest.pathlib.fnmatch_ex` matches them. with `norecursedirs` not known, only the virtual
+/// environments are left out
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Salsa requires owned query keys, and lint expectations cannot observe diagnostics from the generated function"
+)]
 #[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
 fn test_modules<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
     directory: File,
+    norecursedirs: Option<Patterns>,
 ) -> Box<[ProgramFile<'db>]> {
     let mut modules = Vec::new();
     let FilePath::System(path) = directory.path(db) else {
@@ -532,7 +612,9 @@ fn test_modules<'db>(
         let child = path.join(name);
         if listing.entry_is_directory(db, path, name) {
             if name == "__pycache__"
-                || is_not_recursed_into(name)
+                || norecursedirs
+                    .as_deref()
+                    .is_some_and(|patterns| is_not_recursed_into(&child, patterns))
                 || directory_listing(db, &child)
                     .is_ok_and(|listing| listing.file_type("pyvenv.cfg").is_some())
             {
@@ -541,34 +623,39 @@ fn test_modules<'db>(
             let Ok(subdirectory) = system_path_to_directory(db, &child) else {
                 continue;
             };
-            modules.extend(test_modules(db, program, subdirectory).iter().copied());
-        } else if let Some(stem) = child.file_stem()
-            && (stem.starts_with("test_") || stem.ends_with("_test"))
-            && child
-                .extension()
-                .is_some_and(|extension| COLLECTED_EXTENSIONS.contains(&extension))
+            modules.extend(
+                test_modules(db, program, subdirectory, norecursedirs.clone())
+                    .iter()
+                    .copied(),
+            );
+        } else if child
+            .extension()
+            .is_some_and(|extension| COLLECTED_EXTENSIONS.contains(&extension))
             && let Ok(file) = system_path_to_file(db, &child)
         {
-            modules.push(ProgramFile::new(db, file, program));
+            let file = ProgramFile::new(db, file, program);
+            if is_pytest_test_file(db, file) {
+                modules.push(file);
+            }
         }
     }
     modules.into_boxed_slice()
 }
 
-/// whether pytest leaves out a directory named `name` when it looks for tests, by the patterns of
-/// its default `norecursedirs`: `*.egg`, `.*`, `_darcs`, `build`, `CVS`, `dist`, `node_modules`,
-/// `venv` and `{arch}`
-#[expect(
-    clippy::case_sensitive_file_extension_comparisons,
-    reason = "pytest matches `*.egg` as `fnmatch` does, by case on a posix system"
-)]
-fn is_not_recursed_into(name: &str) -> bool {
-    name.ends_with(".egg")
-        || name.starts_with('.')
-        || matches!(
-            name,
-            "_darcs" | "build" | "CVS" | "dist" | "node_modules" | "venv" | "{arch}"
-        )
+/// whether pytest leaves out the directory at `path` when it looks for tests, by the patterns of
+/// its `norecursedirs`: one with no `/` matches the directory's name, any other its whole path
+fn is_not_recursed_into(path: &SystemPath, patterns: &[Box<str>]) -> bool {
+    patterns.iter().any(|pattern| {
+        if pattern.contains('/') {
+            if path.is_absolute() && !pattern.starts_with('/') {
+                fnmatch(path.as_str(), &format!("*/{pattern}"))
+            } else {
+                fnmatch(path.as_str(), pattern)
+            }
+        } else {
+            path.file_name().is_some_and(|name| fnmatch(name, pattern))
+        }
+    })
 }
 
 /// the nodes pytest may collect the test `test` declares under: where it is declared, and every
@@ -633,7 +720,7 @@ pub(super) fn fixture_nodes<'db>(
         let conftest_directory = path
             .filter(|path| path.file_stem().is_some_and(|stem| stem == "conftest"))
             .and_then(|path| path.parent());
-        let is_test_module = is_default_pytest_test_file(db, file);
+        let is_test_module = is_pytest_test_file(db, file);
         for module in &project.modules {
             let sees = match conftest_directory {
                 Some(directory) => module
@@ -737,8 +824,8 @@ fn module_autouse_names<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Optio
 /// the fixtures the tests collected under the node at `position` among the nodes of `module` may
 /// use, or `None` when they cannot be bounded
 ///
-/// a test uses the fixtures of the names it asks for, of its `usefixtures` marks and of the
-/// autouse fixtures that serve it, then every fixture those ask for in turn, each looked up for the
+/// a test uses the fixtures of the names it asks for, of its `usefixtures` marks, of the
+/// configuration's `usefixtures` option and of the autouse fixtures that serve it, then every fixture those ask for in turn, each looked up for the
 /// test (`getfixtureclosure`). here every parameter of a test or a fixture is taken to be asked for,
 /// whichever decorators stand between, and a name a mark or a hook may parametrize directly is still
 /// looked up among the fixtures, so these are all the fixtures the tests may use. as in
@@ -780,6 +867,7 @@ pub(super) fn node_fixtures<'db>(
         if hooks.anyio {
             names.push(Name::new_static(ANYIO_BACKEND));
         }
+        names.extend(session.usefixtures()?.iter().cloned());
     }
 
     // a base that is not known holds only what cannot be seen
@@ -853,12 +941,6 @@ pub(super) fn node_fixtures<'db>(
     while let Some(name) = names.pop() {
         if !seen.insert(name.clone()) {
             continue;
-        }
-        if std::iter::once(module)
-            .chain(conftests.iter().copied())
-            .any(|scope| module_may_bind_fixture(db, scope, name.as_str(), None))
-        {
-            return None;
         }
         for scope in &scopes {
             if unread_fixtures(db, *scope).may_expose(&name) {

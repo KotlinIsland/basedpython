@@ -17,7 +17,7 @@
 //! session registers, and typed from their declarations, so an upgrade of one
 //! updates them for free. see `docs/basedpython/frameworks/pytest.md`
 
-use ruff_db::files::{File, FilePath};
+use ruff_db::files::FilePath;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast};
@@ -315,7 +315,7 @@ fn fixture_lookup<'db>(
             // fixtures is not read here. the body of a fixture of an installed plugin is not
             // checked, and nothing it is given decides what it provides, which is only ever read
             // off its annotation (see `fixture_value_type`)
-            if is_own_name && !is_test_file(db, function.file(db))
+            if is_own_name && !is_test_file(db, function.program_file(db))
                 || is_installed(db, function.program_file(db))
             {
                 Vec::new()
@@ -337,7 +337,7 @@ fn fixture_lookup<'db>(
         // it the name though the project's do not
         Some(FixtureLookup::Missing)
             if role == Some(FunctionFrameworkRole::PytestFixture)
-                && (!is_test_file(db, function.file(db))
+                && (!is_test_file(db, function.program_file(db))
                     || requesters::requesters_may_supply(db, env, function, name)) =>
         {
             FixtureLookup::Undetermined
@@ -638,7 +638,7 @@ fn lookup_in_module_chain<'db>(
     if may_be_bound_otherwise
         // which session a module of fixtures that is neither a test module nor a `conftest.py` is
         // part of depends on what names it as a plugin
-        || !is_test_file(db, module.file(db))
+        || !is_test_file(db, module)
     {
         return FixtureLookup::Undetermined;
     }
@@ -1371,26 +1371,20 @@ fn is_installed(db: &dyn Db, file: ProgramFile<'_>) -> bool {
 /// same rules and has to be recognised here under its own name
 const COLLECTED_EXTENSIONS: [&str; 2] = ["py", "by"];
 
-/// `true` if `file` is collected by pytest under the default conventions:
-/// its name is `conftest`, `test_*`, or `*_test`.
-fn is_test_file(db: &dyn Db, file: File) -> bool {
-    let FilePath::System(path) = file.path(db) else {
+/// `true` if `file` is a `conftest.py`, or a module pytest collects tests from by every
+/// configuration's `python_files` (see [`collection::CollectionConventions`])
+fn is_test_file(db: &dyn Db, file: ProgramFile<'_>) -> bool {
+    let FilePath::System(path) = file.file(db).path(db) else {
         return false;
     };
-    let Some(name) = path.file_name() else {
-        return false;
-    };
-    let Some(extension) = path.extension() else {
-        return false;
-    };
-    if !COLLECTED_EXTENSIONS.contains(&extension) {
-        return false;
+    if path.file_stem() == Some("conftest")
+        && path
+            .extension()
+            .is_some_and(|extension| COLLECTED_EXTENSIONS.contains(&extension))
+    {
+        return true;
     }
-    let stem = name
-        .strip_suffix(extension)
-        .and_then(|stem| stem.strip_suffix('.'))
-        .unwrap_or(name);
-    stem == "conftest" || stem.starts_with("test_") || stem.ends_with("_test")
+    collection::collection_conventions(db, file).collects_file(db, file)
 }
 
 /// `true` if `function` is a test pytest collects and fills from the fixtures: a `test*`-named

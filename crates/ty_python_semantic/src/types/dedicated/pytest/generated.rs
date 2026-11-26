@@ -11,11 +11,10 @@
 //! reading another attribute of it) and any use of `locals`, `vars`, `eval` or `exec`, which reach
 //! it without naming it, may parametrize through it, and leaves the hook able to supply any name
 //!
-//! reading `metafunc.definition` or `metafunc.config`, and passing what they hold on, is taken to
-//! supply nothing either. this is an assumption: through private api the test's item can add to its
-//! fixture table (`_fixtureinfo.name2fixturedefs`) and the configuration can register a plugin
-//! (`pluginmanager.register`). but every other hook that receives an item or the configuration has
-//! the same powers, and the model reads none of them as supplying fixtures
+//! reading `metafunc.definition` or `metafunc.config`, and passing what they hold on, supplies
+//! nothing: what a hook writes through either is ignored, by decision. through private api the
+//! test's item can add to its fixture table (`_fixtureinfo.name2fixturedefs`) and the configuration
+//! can register a plugin (`pluginmanager.register`), and neither write is read
 //!
 //! `metafunc.fixturenames` is the list of names pytest checks a `parametrize` mark against, and a
 //! hook runs before pytest applies the marks, so a name a hook adds to it may be parametrized. a hook

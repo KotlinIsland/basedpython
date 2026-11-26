@@ -79,6 +79,49 @@ PublicTypeOnlyClass  # error: [unresolved-reference]
 public_type_only_function  # error: [unresolved-reference]
 ```
 
+## A builtin function is type-checking-only by its decorators
+
+Whether a function is type-checking-only is read off its decorators, wherever `type_check_only`
+stands among them, without applying them.
+
+```toml
+[environment]
+typeshed = "/typeshed"
+```
+
+`/typeshed/stdlib/typing.pyi`:
+
+```pyi
+def type_check_only(obj): ...
+```
+
+`/typeshed/stdlib/builtins.pyi`:
+
+```pyi
+from typing import type_check_only
+
+class object: ...
+class int: ...
+
+def _passthrough(function): ...
+@_passthrough
+@type_check_only
+def under_another_decorator(): ...
+@type_check_only
+@_passthrough
+def over_another_decorator(): ...
+@_passthrough
+def decorated_at_runtime(): ...
+```
+
+`module.py`:
+
+```py
+under_another_decorator  # error: [unresolved-reference]
+over_another_decorator  # error: [unresolved-reference]
+decorated_at_runtime
+```
+
 ## Explicitly importing private builtin helpers
 
 We still allow users to explicitly import implementation details from the `builtins` module.

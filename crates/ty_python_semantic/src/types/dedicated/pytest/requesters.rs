@@ -40,15 +40,12 @@ use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ty_python_core::definition::Definition;
 use ty_python_core::scope::FileScopeId;
-use ty_python_core::{
-    Program, ProgramFile, global_scope, place_table, semantic_index, use_def_map,
-};
+use ty_python_core::{Program, ProgramFile, global_scope, semantic_index};
 
 use super::fixtures::{
     FixtureNameCandidate, FixtureSearchScope, NamePattern, PluginFixtures, UnreadFixtures,
-    enclosing_classes, fixture_declaration, fixture_name_candidates,
-    fixtures_declared_in_functions, has_unresolved_star_import, may_provide_any_fixture,
-    module_binding_may_hold_unread_fixture, plugin_fixtures, unread_fixtures,
+    enclosing_classes, fixture_declaration, fixture_name_candidates, may_provide_any_fixture,
+    plugin_fixtures, unread_fixtures,
 };
 use super::generated::{GeneratedArguments, class_generated_arguments, module_generated_arguments};
 use super::plugins::binds_symbol;
@@ -224,22 +221,9 @@ pub(super) fn module_supplies<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> M
     let module_scope = global_scope(db, file);
     expose(&mut supplies, fixture_name_candidates(db, module_scope));
     // a module's other bindings are read as its fixture lookup reads them
-    let table = place_table(db, module_scope);
-    for (symbol, bindings) in use_def_map(db, module_scope).all_end_of_scope_symbol_bindings() {
-        let name = table.symbol(symbol).name();
-        if bindings
-            .filter_map(|binding| binding.binding.definition())
-            .any(|definition| module_binding_may_hold_unread_fixture(db, definition, name))
-        {
-            supplies.name(name);
-            holds_unread = true;
-        }
-    }
-    supplies.unread(fixtures_declared_in_functions(db, file));
-    if has_unresolved_star_import(db, file, module.suite()) {
-        supplies.any = true;
-        holds_unread = true;
-    }
+    let unread = unread_fixtures(db, module_scope);
+    holds_unread |= unread.any_name || !unread.names.is_empty() || !unread.patterns.is_empty();
+    supplies.unread(unread);
     // the plugins `pytest_plugins` names register while the module is collected
     supplies.any |= binds_symbol(db, file, "pytest_plugins");
     supplies.pytestmark(pytestmark_direct_names(db, env, module_scope));

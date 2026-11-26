@@ -50,7 +50,8 @@ use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::helpers::TypeModifier;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
-use ruff_python_ast::{self as ast, name::Name};
+use ruff_python_ast::visitor::{self, Visitor, walk_expr};
+use ruff_python_ast::{self as ast, PythonVersion, name::Name};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use ty_module_resolver::{
@@ -59,16 +60,18 @@ use ty_module_resolver::{
     stub_file_to_real_module,
 };
 use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
-use ty_python_core::scope::{FileScopeId, ScopeId, ScopeKind};
+use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind};
 use ty_python_core::{
-    Program, ProgramFile, global_scope, place_table, semantic_index, use_def_map,
+    Program, ProgramFile, Truthiness, global_scope, place_table, semantic_index, use_def_map,
 };
 
+use super::collection::pytest_test_for_binding;
 use super::is_available_definition;
 use super::plugins::{PluginScope, installed_plugins, session_plugins};
 use crate::lexical_name_path::lexical_name_path_for_definition;
 use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
 use crate::place::known_module_symbol;
+use crate::reachability::{is_range_reachable, literal_condition_truthiness};
 use crate::types::function::{FunctionType, KnownFunction};
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
 use crate::types::{
@@ -326,19 +329,19 @@ pub(super) fn module_fixtures<'db>(
     name: &Name,
     requester: Option<Definition<'db>>,
 ) -> ScopeFixtures<'db> {
-    if module_may_bind_fixture(db, file, name.as_str(), requester) {
+    // as among the plugins, a binding that may hold a fixture of this very name shadows the ones
+    // found, and one that may hold a fixture of any name only stands for one that is not found
+    let search_scope = FixtureSearchScope::Scope(global_scope(db, file));
+    if binds_unread_fixture(db, name, search_scope) {
         return ScopeFixtures::Undetermined;
     }
-    let fixtures = fixtures_in_search_scope(
-        db,
-        name,
-        requester,
-        FixtureSearchScope::Scope(global_scope(db, file)),
-    );
-    if fixtures.is_empty() {
-        ScopeFixtures::Missing
-    } else {
+    let fixtures = fixtures_in_search_scope(db, name, requester, search_scope);
+    if !fixtures.is_empty() {
         ScopeFixtures::Found(fixtures)
+    } else if may_provide_any_fixture(db, search_scope) {
+        ScopeFixtures::Undetermined
+    } else {
+        ScopeFixtures::Missing
     }
 }
 
@@ -362,13 +365,7 @@ pub(super) fn may_provide_any_fixture<'db>(
     search_scope: FixtureSearchScope<'db>,
 ) -> bool {
     if let FixtureSearchScope::Class(class) = search_scope
-        // The attributes of a base that is not statically known could be anything.
-        && class.iter_mro(db).any(|base| {
-            matches!(base, ClassBase::Dynamic(_))
-                || base
-                    .into_class()
-                    .is_some_and(|base| base.static_class_literal(db).is_none())
-        })
+        && class_may_gain_attributes(db, class)
     {
         return true;
     }
@@ -377,9 +374,67 @@ pub(super) fn may_provide_any_fixture<'db>(
         .any(|scope| unread_fixtures(db, scope).any_name)
 }
 
+/// Returns whether pytest may find attributes on `class` that neither its body nor the bodies of
+/// its bases show, which may be fixtures of any name:
+///
+/// ```py
+/// class Base:
+///     def __init_subclass__(cls):
+///         cls.resource = pytest.fixture(lambda self: 1)  # added to every subclass
+///
+/// class Meta(type):
+///     def __new__(mcs, name, bases, namespace):
+///         namespace["resource"] = pytest.fixture(lambda self: 1)  # added to every instance
+///         return super().__new__(mcs, name, bases, namespace)
+/// ```
+///
+/// That is a class with a base that is not statically known, whose attributes could be anything, a
+/// metaclass other than `type` or one of the standard library's, or a base other than `object` and
+/// the standard library's classes that defines `__init_subclass__`. The standard library makes no
+/// fixture, as [`makes_no_fixture`] says.
+fn class_may_gain_attributes<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> bool {
+    let is_standard_library = |class: ClassLiteral<'db>| {
+        file_to_module(db, class.program_file(db).resolver_file(db))
+            .and_then(|module| module.search_path(db))
+            .is_some_and(SearchPath::is_standard_library)
+    };
+    let metaclass_may_add = match class.metaclass(db) {
+        Type::ClassLiteral(metaclass) => {
+            !metaclass.is_known(db, KnownClass::Type) && !is_standard_library(metaclass)
+        }
+        _ => true,
+    };
+    // `type.__new__` calls the `__init_subclass__` the class inherits, never its own
+    metaclass_may_add
+        || class
+            .iter_mro(db)
+            .enumerate()
+            .any(|(position, base)| match base {
+                ClassBase::Dynamic(_) => true,
+                base => base.into_class().is_some_and(|base| {
+                    if base.is_object(db) {
+                        return false;
+                    }
+                    let Some((base, _)) = base.static_class_literal(db) else {
+                        return true;
+                    };
+                    position > 0
+                        && !is_standard_library(ClassLiteral::Static(base))
+                        && place_table(db, base.body_scope(db))
+                            .symbol_id("__init_subclass__")
+                            .is_some_and(|symbol| {
+                                place_table(db, base.body_scope(db))
+                                    .symbol(symbol)
+                                    .is_bound()
+                            })
+                }),
+            })
+}
+
 /// The names of the autouse fixtures `search_scope` holds, or `None` when it may hold one the model
 /// does not read: a binding that may hold a fixture it does not recognise, a fixture whose
-/// `autouse` is not a literal `bool`, or, for a class, a base that is not statically known.
+/// `autouse` is not a literal `bool`, or, for a class, attributes that it may gain at runtime (see
+/// [`class_may_gain_attributes`]).
 ///
 /// A name a scope later in the search shadows is still taken, so these are the names pytest may
 /// find autouse fixtures by.
@@ -388,12 +443,7 @@ pub(super) fn autouse_fixtures<'db>(
     search_scope: FixtureSearchScope<'db>,
 ) -> Option<Vec<Name>> {
     if let FixtureSearchScope::Class(class) = search_scope
-        && class.iter_mro(db).any(|base| {
-            matches!(base, ClassBase::Dynamic(_))
-                || base
-                    .into_class()
-                    .is_some_and(|base| base.static_class_literal(db).is_none())
-        })
+        && class_may_gain_attributes(db, class)
     {
         return None;
     }
@@ -664,6 +714,12 @@ fn unread_value<'db>(
                     _ => return UnreadBinding::AnyName,
                 };
             };
+            // pytest reads a class's attribute through the descriptor protocol, so what any call
+            // makes, a `staticmethod` of a fixture among them, may give it a fixture of any name:
+            // its type decides (see `may_hold_fixture_object`)
+            if definition.scope(db).node(db).scope_kind() == ScopeKind::Class {
+                return UnreadBinding::AnyName;
+            }
             let table = place_table(db, definition.scope(db));
             let is_bound = table
                 .symbol_id(&root.id)
@@ -675,7 +731,7 @@ fn unread_value<'db>(
             let is_class = end_of_scope_definition(db, definition.program_file(db), &root.id)
                 .is_some_and(|root| matches!(root.kind(db), DefinitionKind::Class(_)));
             if is_class
-                || imported_value(db, definition, root, attribute)
+                || imported_value(db, definition.program_file(db), root, attribute)
                     .is_some_and(|callee| makes_no_fixture(db, definition, callee))
             {
                 UnreadBinding::NotAFixture
@@ -690,6 +746,11 @@ fn unread_value<'db>(
 /// Returns whether calling `callee` cannot make a fixture, because it comes from the standard
 /// library, from pluggy, or is an object of pytest's other than the fixture decorator.
 fn makes_no_fixture<'db>(db: &'db dyn Db, definition: Definition<'db>, callee: Type<'db>) -> bool {
+    makes_no_fixture_in(db, definition.program_file(db), callee)
+}
+
+/// [`makes_no_fixture`] for a call in the module `file`.
+fn makes_no_fixture_in<'db>(db: &'db dyn Db, file: ProgramFile<'db>, callee: Type<'db>) -> bool {
     let file = match callee {
         Type::FunctionLiteral(function) => {
             if function
@@ -701,8 +762,12 @@ fn makes_no_fixture<'db>(db: &'db dyn Db, definition: Definition<'db>, callee: T
             function.program_file(db)
         }
         Type::ClassLiteral(class) => class.program_file(db),
+        Type::BoundMethod(method) => match method.function(db) {
+            Some(function) => function.program_file(db),
+            None => return false,
+        },
         Type::NominalInstance(instance) => {
-            let environment = ProgramEnvironment::from_definition(definition);
+            let environment = ProgramEnvironment::from_file(file);
             instance
                 .class(db, &environment)
                 .class_literal(db)
@@ -805,57 +870,6 @@ fn module_fixture_candidates<'db>(
         .collect()
 }
 
-/// Returns whether a module, a test module or a `conftest.py`, may bind a fixture called `name` in a
-/// way the model does not read: other than by declaring one, or importing one from where it is
-/// declared. `requester`, the function asking for the fixture, never fulfils its own request.
-pub(super) fn module_may_bind_fixture<'db>(
-    db: &'db dyn Db,
-    file: ProgramFile<'db>,
-    name: &str,
-    requester: Option<Definition<'db>>,
-) -> bool {
-    let symbol_name = Name::new(name);
-    let scope = global_scope(db, file);
-    let table = place_table(db, scope);
-    let binds_name = table.symbol_id(name).is_some_and(|symbol| {
-        let bindings = use_def_map(db, scope).end_of_scope_symbol_bindings(symbol);
-        bindings
-            .filter_map(|binding| binding.binding.definition())
-            .filter(|definition| Some(*definition) != requester)
-            .any(|definition| module_binding_may_hold_unread_fixture(db, definition, &symbol_name))
-    });
-    binds_name || fixtures_declared_in_functions(db, file).may_expose(name) || {
-        let module = parsed_module(db, file.python_file(db)).load(db);
-        has_unresolved_star_import(db, file, module.suite())
-    }
-}
-
-/// Returns whether `definition`, a binding of `symbol_name` in a module's scope, may hold a fixture
-/// under that name that the model does not read as one it declares or imports.
-pub(super) fn module_binding_may_hold_unread_fixture<'db>(
-    db: &'db dyn Db,
-    definition: Definition<'db>,
-    symbol_name: &Name,
-) -> bool {
-    // pytest never sees what only a type checker runs
-    if is_type_checking_only(db, definition)
-        || !exposures_contributed_by_definition(db, definition, symbol_name).is_empty()
-    {
-        return false;
-    }
-    let module = parsed_module(db, definition.python_file(db)).load(db);
-    let by_kind = match definition.kind(db) {
-        DefinitionKind::Class(_) | DefinitionKind::Import(_) => false,
-        DefinitionKind::Function(function) => !function.node(&module).decorator_list.is_empty(),
-        DefinitionKind::ImportFrom(_) | DefinitionKind::StarImport(_) => !matches!(
-            imported_binding(db, definition, &mut FxHashSet::default()),
-            UnreadBinding::NotAFixture
-        ),
-        _ => true,
-    };
-    by_kind && may_hold_fixture_object(db, definition)
-}
-
 /// Returns whether the value `definition` binds may be an object pytest takes for a fixture, as
 /// far as its type says.
 ///
@@ -875,6 +889,15 @@ pub(super) fn module_binding_may_hold_unread_fixture<'db>(
 /// marker, and most objects can be given an attribute at runtime, so with an earlier or unknown
 /// version every value may be one.
 ///
+/// pytest reads a class's attribute from the class (`safe_getattr(holderobj_tp, name)`), through
+/// the descriptor protocol, so the value a class binds is taken as its `__get__` returns it with no
+/// instance:
+///
+/// ```py
+/// class TestGroup:
+///     resource = staticmethod(make_resource)  # the fixture `make_resource`, under `resource`
+/// ```
+///
 /// Inferring the binding may infer the body of a fixture whose parameters are looked up among the
 /// bindings of this very module, as in `alias = fixture` where `fixture` requests `alias`, so the
 /// two meet in a cycle. A value that may be a fixture is the right thing to start that fixpoint
@@ -886,7 +909,19 @@ fn may_hold_fixture_object<'db>(db: &'db dyn Db, definition: Definition<'db>) ->
         return true;
     };
     let env = ProgramEnvironment::from_definition(definition);
-    !binding_type(db, definition).is_disjoint_from(db, &env, fixture_object)
+    let mut value = binding_type(db, definition);
+    let index = semantic_index(db, definition.program_file(db));
+    if let Some(class_ref) = index.scope(definition.file_scope(db)).node().as_class() {
+        let Some(class) = original_class_type(db, index.expect_single_definition(class_ref)) else {
+            return true;
+        };
+        value = match value.try_call_dunder_get(db, &env, None, Type::ClassLiteral(class)) {
+            Ok(Some(got)) => got.return_type,
+            Ok(None) => value,
+            Err(error) => error.fallback().return_type,
+        };
+    }
+    !value.is_disjoint_from(db, &env, fixture_object)
 }
 
 /// The type of the objects the installed pytest takes for fixtures, `final FixtureFunctionDefinition`,
@@ -963,78 +998,190 @@ fn installed_pytest_decides_fixtures_by_type<'db>(db: &'db dyn Db, program: Prog
         return false;
     };
     // `(8, 4, 0, "rc1")` is a pre-release of 8.4.0, while `(8, 4, 1, "dev2")` comes after it
-    (major, minor) > (8, 4) || (major, minor) == (8, 4) && (patch > 0 || tuple.elts.len() == 3)
+    (major, minor) > (8, 4) || ((major, minor) == (8, 4) && (patch > 0 || tuple.elts.len() == 3))
 }
 
-/// Finds the fixtures declared in the functions of a module, which a call of those functions may
-/// make attributes of the module without binding any name to them in its scope:
+/// Finds the fixtures a module may hold that no binding of its scope declares, under the names
+/// they may be exposed by.
 ///
-/// ```py
-/// def _make_runner(scope):
-///     @pytest.fixture(scope=scope, name=f"_{scope}_runner")
-///     def runner(): ...
+/// pytest takes every attribute of the module that holds a fixture, however it came to hold it,
+/// and names the fixture by its decorator's `name`, or else by the attribute. So these are:
 ///
-///     return runner
+/// - the fixtures declared in the module's functions, which a call of those functions may make
+///   attributes of the module, each under the name it is given, or any when it is given none:
 ///
-/// for scope in ("function", "session"):
-///     globals()[f"_{scope}_runner"] = _make_runner(scope)
-/// ```
+///   ```py
+///   def _make_runner(scope):
+///       @pytest.fixture(scope=scope, name=f"_{scope}_runner")
+///       def runner(): ...
 ///
-/// Each may be exposed under the name it is given. One given no name may be exposed under any:
-/// pytest names a fixture by the attribute that holds it unless its decorator names it. Whether
-/// anything ever binds the fixture is not asked.
+///       return runner
+///
+///   for scope in ("function", "session"):
+///       globals()[f"_{scope}_runner"] = _make_runner(scope)  # what `_make_runner` declares
+///   ```
+///
+/// - what the module writes to its own namespace without a binding, under the name it writes:
+///
+///   ```py
+///   setattr(sys.modules[__name__], "resource", pytest.fixture(make))  # named `resource`
+///   ```
+///
+///   That is a write through `globals()`, `vars()` or, in its own scope, `locals()`, through an
+///   attribute or `setattr` of `sys.modules[...]` (or of a name the module binds to that) or, in
+///   its own scope, of one of its classes. A name spelled as a literal or an f-string is read, and
+///   any other may be anything. So may the name the value written carries, unless the write makes
+///   it or a function of the module returns it. A namespace passed on, or written through other
+///   than a subscript, may get any name, as may `exec` and `eval` run without a namespace of their
+///   own. Writes to the module from other modules are not read.
+///
+/// - the names a module `__getattr__` answers for: pytest asks for those `__dir__` lists, so a
+///   module that binds both may hold anything.
 #[salsa::tracked(
     returns(ref),
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(super) fn fixtures_declared_in_functions<'db>(
-    db: &'db dyn Db,
-    file: ProgramFile<'db>,
-) -> UnreadFixtures {
-    struct Declarations<'db, 'index> {
+fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnreadFixtures {
+    struct Unbound<'db, 'a> {
         db: &'db dyn Db,
-        index: &'index ty_python_core::SemanticIndex<'db>,
+        file: ProgramFile<'db>,
+        index: &'a ty_python_core::SemanticIndex<'db>,
+        /// whether the code visited is in a function or lambda
         in_function: bool,
-        any_name: bool,
-        names: Vec<Name>,
-        patterns: Vec<NamePattern>,
-        may_be_autouse: bool,
+        /// whether the code visited is in a function, lambda or class body, rather than the
+        /// module's own scope
+        nested: bool,
+        /// the names the module binds to `sys.modules[...]`
+        module_objects: FxHashSet<&'a str>,
+        /// the names of the classes and functions the module's own scope defines
+        classes: FxHashSet<&'a str>,
+        functions: FxHashSet<&'a str>,
+        found: UnreadFixtures,
     }
 
-    impl<'db> Declarations<'db, '_> {
+    impl<'db, 'a> Unbound<'db, 'a> {
+        /// takes note of a fixture that may be exposed as `name`, and may be autouse
+        fn name(&mut self, name: FixtureName, autouse: bool) {
+            self.found.may_be_autouse |= autouse;
+            match name {
+                FixtureName::Default | FixtureName::Unknown => self.found.any_name = true,
+                FixtureName::Explicit { name, .. } => {
+                    if !self.found.names.contains(&name) {
+                        let mut names = std::mem::take(&mut self.found.names).into_vec();
+                        names.push(name);
+                        self.found.names = names.into_boxed_slice();
+                    }
+                }
+                FixtureName::Pattern(pattern) => {
+                    if !self.found.patterns.contains(&pattern) {
+                        let mut patterns = std::mem::take(&mut self.found.patterns).into_vec();
+                        patterns.push(pattern);
+                        self.found.patterns = patterns.into_boxed_slice();
+                    }
+                }
+            }
+        }
+
+        /// takes note of what a binding in a function declares, which a call of the function may
+        /// make an attribute of the module by any name, unless its decorator names it
         fn declares(&mut self, definition: Option<Definition<'db>>) {
             let Some(declaration) =
                 definition.and_then(|definition| fixture_declaration(self.db, definition).as_ref())
             else {
                 return;
             };
-            self.may_be_autouse |= declaration.autouse != Autouse::No;
-            match &declaration.name {
-                FixtureName::Default | FixtureName::Unknown => self.any_name = true,
-                FixtureName::Explicit { name, .. } => {
-                    if !self.names.contains(name) {
-                        self.names.push(name.clone());
-                    }
+            let name = match &declaration.name {
+                FixtureName::Default | FixtureName::Unknown => FixtureName::Unknown,
+                FixtureName::Explicit { name, .. } => FixtureName::Explicit {
+                    name: name.clone(),
+                    range: None,
+                },
+                FixtureName::Pattern(pattern) => FixtureName::Pattern(pattern.clone()),
+            };
+            self.name(name, declaration.autouse != Autouse::No);
+        }
+
+        /// whether `expression` calls `globals`, `vars` or, in the module's own scope, `locals`,
+        /// with no argument, which gives the module's namespace
+        fn is_namespace(&self, expression: &ast::Expr) -> bool {
+            let ast::Expr::Call(call) = expression else {
+                return false;
+            };
+            call.arguments.is_empty()
+                && matches!(call.func.as_ref(), ast::Expr::Name(name)
+                    if matches!(name.id.as_str(), "globals" | "vars")
+                        || (name.id.as_str() == "locals" && !self.nested))
+        }
+
+        /// whether `target` may be the module, or in the module's own scope one of its classes
+        fn may_be_module_or_class(&self, target: &ast::Expr) -> bool {
+            is_modules_subscript(target)
+                || matches!(target, ast::Expr::Name(name)
+                    if self.module_objects.contains(name.id.as_str())
+                        || (!self.nested && self.classes.contains(name.id.as_str())))
+        }
+
+        /// takes note of `value` written to the attribute `key` names
+        ///
+        /// a fixture's own name outranks the attribute's. what the value may carry is read only
+        /// when the write makes it, or when a function of the module returns it, whose own
+        /// declarations are found where they are
+        fn writes(&mut self, key: FixtureName, value: Option<&ast::Expr>) {
+            if let Some(application) =
+                value.and_then(|value| fixture_application(self.db, self.file, value))
+            {
+                let autouse = application.autouse != Autouse::No;
+                match application.name {
+                    FixtureName::Default => self.name(key, autouse),
+                    name => self.name(name, autouse),
                 }
-                FixtureName::Pattern(pattern) => {
-                    if !self.patterns.contains(pattern) {
-                        self.patterns.push(pattern.clone());
-                    }
-                }
+                return;
             }
+            let returned_by_function = value.is_some_and(|value| {
+                matches!(value, ast::Expr::Call(call)
+                    if matches!(call.func.as_ref(), ast::Expr::Name(name)
+                        if self.functions.contains(name.id.as_str())))
+            });
+            if returned_by_function {
+                // whether it is autouse is what the function's declarations say
+                self.name(key, false);
+            } else {
+                self.name(key, true);
+                self.name(FixtureName::Unknown, true);
+            }
+        }
+
+        fn visit_nested_body(&mut self, body: &'a [ast::Stmt], in_function: bool) {
+            let was_nested = std::mem::replace(&mut self.nested, true);
+            let in_function = self.in_function || in_function;
+            let was_in_function = std::mem::replace(&mut self.in_function, in_function);
+            self.visit_body(body);
+            self.nested = was_nested;
+            self.in_function = was_in_function;
         }
     }
 
-    impl<'ast> StatementVisitor<'ast> for Declarations<'_, '_> {
-        fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+    impl<'a> Visitor<'a> for Unbound<'_, 'a> {
+        fn visit_stmt(&mut self, statement: &'a ast::Stmt) {
             match statement {
                 ast::Stmt::FunctionDef(function) => {
                     if self.in_function && !function.decorator_list.is_empty() {
                         self.declares(self.index.try_definition(function));
                     }
-                    let in_function = std::mem::replace(&mut self.in_function, true);
-                    self.visit_body(&function.body);
-                    self.in_function = in_function;
+                    for decorator in &function.decorator_list {
+                        self.visit_decorator(decorator);
+                    }
+                    self.visit_parameters(&function.parameters);
+                    self.visit_nested_body(&function.body, true);
+                }
+                ast::Stmt::ClassDef(class) => {
+                    for decorator in &class.decorator_list {
+                        self.visit_decorator(decorator);
+                    }
+                    if let Some(arguments) = &class.arguments {
+                        self.visit_arguments(arguments);
+                    }
+                    self.visit_nested_body(&class.body, false);
                 }
                 ast::Stmt::Assign(assignment) if self.in_function => {
                     for target in &assignment.targets {
@@ -1042,28 +1189,245 @@ pub(super) fn fixtures_declared_in_functions<'db>(
                             self.declares(self.index.try_definition(target));
                         }
                     }
+                    visitor::walk_stmt(self, statement);
                 }
-                statement => walk_stmt(self, statement),
+                ast::Stmt::Assign(ast::StmtAssign { targets, value, .. }) => {
+                    for target in targets {
+                        match target {
+                            ast::Expr::Subscript(subscript)
+                                if self.is_namespace(&subscript.value) =>
+                            {
+                                self.writes(key_name(&subscript.slice), Some(value));
+                                self.visit_expr(&subscript.slice);
+                            }
+                            ast::Expr::Attribute(attribute)
+                                if self.may_be_module_or_class(&attribute.value) =>
+                            {
+                                self.writes(
+                                    FixtureName::Explicit {
+                                        name: attribute.attr.id.clone(),
+                                        range: None,
+                                    },
+                                    Some(value),
+                                );
+                            }
+                            target => self.visit_expr(target),
+                        }
+                    }
+                    self.visit_expr(value);
+                }
+                statement => visitor::walk_stmt(self, statement),
+            }
+        }
+
+        fn visit_expr(&mut self, expression: &'a ast::Expr) {
+            match expression {
+                ast::Expr::Lambda(lambda) => {
+                    if let Some(parameters) = &lambda.parameters {
+                        self.visit_parameters(parameters);
+                    }
+                    let was_nested = std::mem::replace(&mut self.nested, true);
+                    let was_in_function = std::mem::replace(&mut self.in_function, true);
+                    self.visit_expr(&lambda.body);
+                    self.nested = was_nested;
+                    self.in_function = was_in_function;
+                }
+                // reading a name of the namespace writes nothing
+                ast::Expr::Subscript(subscript)
+                    if subscript.ctx.is_load() && self.is_namespace(&subscript.value) =>
+                {
+                    self.visit_expr(&subscript.slice);
+                }
+                ast::Expr::Subscript(subscript)
+                    if subscript.ctx.is_store() && self.is_namespace(&subscript.value) =>
+                {
+                    self.writes(key_name(&subscript.slice), None);
+                    self.visit_expr(&subscript.slice);
+                }
+                ast::Expr::Attribute(attribute)
+                    if attribute.ctx.is_store()
+                        && self.may_be_module_or_class(&attribute.value) =>
+                {
+                    self.writes(
+                        FixtureName::Explicit {
+                            name: attribute.attr.id.clone(),
+                            range: None,
+                        },
+                        None,
+                    );
+                }
+                ast::Expr::Attribute(attribute)
+                    if attribute.attr.as_str() == "__dict__"
+                        && self.may_be_module_or_class(&attribute.value) =>
+                {
+                    self.name(FixtureName::Unknown, true);
+                }
+                ast::Expr::Call(call) => {
+                    match call.func.as_ref() {
+                        // reading the namespace writes nothing
+                        ast::Expr::Attribute(method)
+                            if self.is_namespace(&method.value)
+                                && matches!(
+                                    method.attr.as_str(),
+                                    "get"
+                                        | "keys"
+                                        | "values"
+                                        | "items"
+                                        | "copy"
+                                        | "__contains__"
+                                        | "__getitem__"
+                                ) =>
+                        {
+                            self.visit_arguments(&call.arguments);
+                            return;
+                        }
+                        ast::Expr::Name(name) if name.id.as_str() == "setattr" => {
+                            let [target, key, value, ..] = &*call.arguments.args else {
+                                self.visit_arguments(&call.arguments);
+                                return;
+                            };
+                            if self.may_be_module_or_class(target) {
+                                self.writes(key_name(key), Some(value));
+                            }
+                            self.visit_arguments(&call.arguments);
+                            return;
+                        }
+                        ast::Expr::Name(name) if matches!(name.id.as_str(), "exec" | "eval") => {
+                            // code run without a namespace of its own runs in the caller's
+                            let namespace = call.arguments.args.get(1).or_else(|| {
+                                call.arguments
+                                    .find_keyword("globals")
+                                    .map(|keyword| &keyword.value)
+                            });
+                            if namespace.is_none_or(|namespace| self.is_namespace(namespace)) {
+                                self.name(FixtureName::Unknown, true);
+                            }
+                            self.visit_arguments(&call.arguments);
+                            return;
+                        }
+                        ast::Expr::Name(name)
+                            if name.id.as_str() == "vars"
+                                && call
+                                    .arguments
+                                    .args
+                                    .first()
+                                    .is_some_and(|target| self.may_be_module_or_class(target)) =>
+                        {
+                            self.name(FixtureName::Unknown, true);
+                        }
+                        _ => {}
+                    }
+                    // the namespace itself, called for, may be written through
+                    if self.is_namespace(expression) {
+                        self.name(FixtureName::Unknown, true);
+                        return;
+                    }
+                    visitor::walk_expr(self, expression);
+                }
+                expression => visitor::walk_expr(self, expression),
             }
         }
     }
 
+    let table = place_table(db, global_scope(db, file));
+    let binds = |name: &str| {
+        table
+            .symbol_id(name)
+            .is_some_and(|symbol| table.symbol(symbol).is_bound())
+    };
+    if binds("__getattr__") && binds("__dir__") {
+        return UnreadFixtures {
+            any_name: true,
+            may_be_autouse: true,
+            ..UnreadFixtures::default()
+        };
+    }
+
     let module = parsed_module(db, file.python_file(db)).load(db);
-    let mut declarations = Declarations {
+    let mut module_objects = FxHashSet::default();
+    let mut classes = FxHashSet::default();
+    let mut functions = FxHashSet::default();
+    let mut statements: Vec<&ast::Stmt> = module.suite().iter().collect();
+    // the statements of the module's own scope, through its compound statements
+    while let Some(statement) = statements.pop() {
+        match statement {
+            ast::Stmt::ClassDef(class) => {
+                classes.insert(class.name.id.as_str());
+            }
+            ast::Stmt::FunctionDef(function) => {
+                functions.insert(function.name.id.as_str());
+            }
+            ast::Stmt::Assign(assignment) if is_modules_subscript(&assignment.value) => {
+                for target in &assignment.targets {
+                    if let ast::Expr::Name(name) = target {
+                        module_objects.insert(name.id.as_str());
+                    }
+                }
+            }
+            ast::Stmt::If(node) => {
+                statements.extend(&node.body);
+                for clause in &node.elif_else_clauses {
+                    statements.extend(&clause.body);
+                }
+            }
+            ast::Stmt::Try(node) => {
+                statements.extend(&node.body);
+                statements.extend(&node.orelse);
+                statements.extend(&node.finalbody);
+                for handler in &node.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    statements.extend(&handler.body);
+                }
+            }
+            ast::Stmt::With(node) => statements.extend(&node.body),
+            ast::Stmt::For(node) => {
+                statements.extend(&node.body);
+                statements.extend(&node.orelse);
+            }
+            ast::Stmt::While(node) => {
+                statements.extend(&node.body);
+                statements.extend(&node.orelse);
+            }
+            _ => {}
+        }
+    }
+    let mut unbound = Unbound {
         db,
+        file,
         index: semantic_index(db, file),
         in_function: false,
-        any_name: false,
-        names: Vec::new(),
-        patterns: Vec::new(),
-        may_be_autouse: false,
+        nested: false,
+        module_objects,
+        classes,
+        functions,
+        found: UnreadFixtures::default(),
     };
-    declarations.visit_body(module.suite());
-    UnreadFixtures {
-        any_name: declarations.any_name,
-        names: declarations.names.into_boxed_slice(),
-        patterns: declarations.patterns.into_boxed_slice(),
-        may_be_autouse: declarations.may_be_autouse,
+    unbound.visit_body(module.suite());
+    unbound.found
+}
+
+/// The name of the attribute `key` spells: a literal, an f-string, or anything else.
+fn key_name(key: &ast::Expr) -> FixtureName {
+    match key {
+        ast::Expr::StringLiteral(literal) => FixtureName::Explicit {
+            name: Name::new(literal.value.to_str()),
+            range: None,
+        },
+        ast::Expr::FString(f_string) => f_string_fixture_name(f_string),
+        _ => FixtureName::Unknown,
+    }
+}
+
+/// Returns whether `expression` is a subscript of `sys.modules`, read off its spelling:
+/// `sys.modules[...]` or, after `from sys import modules`, `modules[...]`.
+fn is_modules_subscript(expression: &ast::Expr) -> bool {
+    let ast::Expr::Subscript(subscript) = expression else {
+        return false;
+    };
+    match subscript.value.as_ref() {
+        ast::Expr::Attribute(attribute) => attribute.attr.as_str() == "modules",
+        ast::Expr::Name(name) => name.id.as_str() == "modules",
+        _ => false,
     }
 }
 
@@ -1085,8 +1449,11 @@ pub(super) fn fixtures_declared_in_functions<'db>(
 /// def runner(): ...  # a fixture of a name that starts with `_` and ends with `_runner`
 /// ```
 ///
-/// A module may also hold a fixture declared in one of its functions: see
-/// [`fixtures_declared_in_functions`].
+/// A module may also hold fixtures no binding of its scope declares, such as one declared in one
+/// of its functions: see [`unbound_fixtures`]. A binding the checker does not reach may run where
+/// pytest runs: see [`runtime_only_bindings`]. A class body may write to its namespace: see
+/// [`class_body_binds_unseen_names`]. A test module's own tests are left out: pytest collects no
+/// fixture as a test.
 ///
 /// This is decided by the kind of definition, inferring only decorators and imports, and then by
 /// the binding's type, which pytest 8.4 and later decide by: see [`may_hold_fixture_object`] and
@@ -1133,7 +1500,16 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
                 }
                 _ => {}
             }
-            if !exposures_contributed_by_definition(db, definition, name).is_empty() {
+            // a module's `def` that pytest collects as a test is taken for one, as its requests
+            // are when they are checked: pytest collects no fixture as a test. whether a method is
+            // one asks whether its class exists, which may infer a fixture's body that asks for
+            // this very scope, and what another binding collects is read off its value, so neither
+            // is asked
+            if !exposures_contributed_by_definition(db, definition, name).is_empty()
+                || (definition.file_scope(db).is_global()
+                    && matches!(definition.kind(db), DefinitionKind::Function(_))
+                    && pytest_test_for_binding(db, definition).is_some())
+            {
                 continue;
             }
             match unread_binding(db, definition) {
@@ -1159,19 +1535,40 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
         }
     }
 
-    if let Some(module) = scope
-        .node(db)
-        .scope_kind()
-        .is_module()
-        .then(|| parsed_module(db, scope.program_file(db).python_file(db)).load(db))
+    for (name, binding) in runtime_only_bindings(db, scope) {
+        match binding {
+            UnreadBinding::NotAFixture => continue,
+            UnreadBinding::OwnName => names.push(name.clone()),
+            UnreadBinding::AnyName => any_name = true,
+        }
+        tracing::debug!(
+            "`{name}` in `{}` may be a fixture at runtime though the checker does not reach it",
+            scope.file(db).path(db)
+        );
+        may_be_autouse = true;
+    }
+
+    let file = scope.program_file(db);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    if let NodeWithScopeKind::Class(class) = scope.node(db)
+        && class_body_binds_unseen_names(&class.node(&module).body)
     {
+        tracing::debug!(
+            "a class body of `{}` may bind names it does not show",
+            scope.file(db).path(db)
+        );
+        any_name = true;
+        may_be_autouse = true;
+    }
+
+    if scope.node(db).scope_kind().is_module() {
         // An unresolved star import may bind any name.
         if has_unresolved_star_import(db, scope.program_file(db), module.suite()) {
             any_name = true;
             may_be_autouse = true;
         }
 
-        let declared = fixtures_declared_in_functions(db, scope.program_file(db));
+        let declared = unbound_fixtures(db, scope.program_file(db));
         any_name |= declared.any_name;
         may_be_autouse |= declared.may_be_autouse;
         for name in &declared.names {
@@ -1192,6 +1589,383 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
         patterns: patterns.into_boxed_slice(),
         may_be_autouse,
     }
+}
+
+/// The bindings of `scope` that may run although the checker never reaches them, with what each
+/// may expose.
+///
+/// The checker takes `TYPE_CHECKING` to be true and the python version and platform to be the ones
+/// configured, and none of those holds for certain at runtime, where pytest runs:
+///
+/// ```py
+/// if TYPE_CHECKING:
+///     def resource() -> int: ...  # what the checker reads, which pytest never sees
+/// else:
+///     @pytest.fixture
+///     def resource(): ...  # what pytest finds
+///
+/// if sys.version_info >= (3, 14):
+///     @pytest.fixture
+///     def new_resource(): ...  # found when the tests run on python 3.14
+/// ```
+///
+/// What such a binding holds is never inferred, since the checker infers nothing it does not
+/// reach: a declaration exposes the name its decorator gives, and any other binding what its kind
+/// of definition allows (see [`unread_binding_by_kind`]).
+fn runtime_only_bindings<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Vec<(Name, UnreadBinding)> {
+    let file = scope.program_file(db);
+    let index = semantic_index(db, file);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let table = place_table(db, scope);
+    let file_scope = scope.file_scope_id(db);
+    let body = match scope.node(db) {
+        NodeWithScopeKind::Module => module.suite(),
+        NodeWithScopeKind::Class(class) => &class.node(&module).body,
+        _ => return Vec::new(),
+    };
+    let mut bindings = Vec::new();
+    for (_, definition, _) in use_def_map(db, scope).definitions_with_usage() {
+        let Some(symbol) = definition.place(db).as_symbol() else {
+            continue;
+        };
+        let range = definition.full_range(db, &module).range();
+        if index.is_in_type_checking_block(file_scope, range)
+            || is_range_reachable(db, index, file_scope, range)
+            || !may_run_at_runtime(body, range, file.python_version(db))
+        {
+            continue;
+        }
+        let name = table.symbol(symbol).name();
+        let binding = match definition.kind(db) {
+            DefinitionKind::Function(function) => {
+                match runtime_only_declaration(db, file, &function.node(&module).decorator_list) {
+                    None => UnreadBinding::NotAFixture,
+                    Some(FixtureName::Default) => UnreadBinding::OwnName,
+                    Some(FixtureName::Explicit { name, .. }) => {
+                        bindings.push((name, UnreadBinding::OwnName));
+                        continue;
+                    }
+                    Some(FixtureName::Pattern(_) | FixtureName::Unknown) => UnreadBinding::AnyName,
+                }
+            }
+            // a value read off an import of the standard library's holds no fixture
+            DefinitionKind::Assignment(assignment)
+                if runtime_only_value_holds_no_fixture(db, file, assignment.value(&module)) =>
+            {
+                UnreadBinding::NotAFixture
+            }
+            _ => unread_binding_by_kind(db, definition),
+        };
+        bindings.push((name.clone(), binding));
+    }
+    bindings
+}
+
+/// Returns whether the statement at `range` among `body`, a module's or a class's statements, may
+/// run where pytest runs, by the conditions of the branches it is on, read as they hold at runtime:
+/// `TYPE_CHECKING` is false there, and the python version may be any from `minimum` on. A condition
+/// that is neither of those nor a literal may hold either way.
+fn may_run_at_runtime(body: &[ast::Stmt], range: TextRange, minimum: PythonVersion) -> bool {
+    let Some(statement) = body
+        .iter()
+        .find(|statement| statement.range().contains_range(range))
+    else {
+        return true;
+    };
+    let nested = |body: &[ast::Stmt]| {
+        body.iter()
+            .any(|statement| statement.range().contains_range(range))
+            .then(|| may_run_at_runtime(body, range, minimum))
+    };
+    match statement {
+        ast::Stmt::If(node) => {
+            let test = runtime_truthiness(&node.test, minimum);
+            if let Some(may_run) = nested(&node.body) {
+                return test.may_be_true() && may_run;
+            }
+            // a later clause runs only when every test before it fails
+            let mut earlier_may_fail = test.may_be_false();
+            for clause in &node.elif_else_clauses {
+                let test = clause.test.as_ref().map_or(Truthiness::AlwaysTrue, |test| {
+                    runtime_truthiness(test, minimum)
+                });
+                if let Some(may_run) = nested(&clause.body) {
+                    return earlier_may_fail && test.may_be_true() && may_run;
+                }
+                earlier_may_fail &= test.may_be_false();
+            }
+            true
+        }
+        ast::Stmt::Try(node) => nested(&node.body)
+            .or_else(|| nested(&node.orelse))
+            .or_else(|| nested(&node.finalbody))
+            .or_else(|| {
+                node.handlers.iter().find_map(|handler| {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    nested(&handler.body)
+                })
+            })
+            .unwrap_or(true),
+        ast::Stmt::With(node) => nested(&node.body).unwrap_or(true),
+        ast::Stmt::For(node) => nested(&node.body)
+            .or_else(|| nested(&node.orelse))
+            .unwrap_or(true),
+        ast::Stmt::While(node) => nested(&node.body)
+            .or_else(|| nested(&node.orelse))
+            .unwrap_or(true),
+        _ => true,
+    }
+}
+
+/// Whether `condition` holds where pytest runs: see [`may_run_at_runtime`].
+fn runtime_truthiness(condition: &ast::Expr, minimum: PythonVersion) -> Truthiness {
+    match condition {
+        ast::Expr::Name(name) if name.id.as_str() == "TYPE_CHECKING" => Truthiness::AlwaysFalse,
+        ast::Expr::Attribute(attribute) if attribute.attr.as_str() == "TYPE_CHECKING" => {
+            Truthiness::AlwaysFalse
+        }
+        ast::Expr::UnaryOp(ast::ExprUnaryOp {
+            op: ast::UnaryOp::Not,
+            operand,
+            ..
+        }) => runtime_truthiness(operand, minimum).negate(),
+        ast::Expr::BoolOp(bool_op) => {
+            let values = bool_op
+                .values
+                .iter()
+                .map(|value| runtime_truthiness(value, minimum));
+            match bool_op.op {
+                ast::BoolOp::And => {
+                    values.fold(Truthiness::AlwaysTrue, |all, value| match (all, value) {
+                        (Truthiness::AlwaysFalse, _) | (_, Truthiness::AlwaysFalse) => {
+                            Truthiness::AlwaysFalse
+                        }
+                        (Truthiness::AlwaysTrue, Truthiness::AlwaysTrue) => Truthiness::AlwaysTrue,
+                        _ => Truthiness::Ambiguous,
+                    })
+                }
+                ast::BoolOp::Or => {
+                    values.fold(Truthiness::AlwaysFalse, |any, value| match (any, value) {
+                        (Truthiness::AlwaysTrue, _) | (_, Truthiness::AlwaysTrue) => {
+                            Truthiness::AlwaysTrue
+                        }
+                        (Truthiness::AlwaysFalse, Truthiness::AlwaysFalse) => {
+                            Truthiness::AlwaysFalse
+                        }
+                        _ => Truthiness::Ambiguous,
+                    })
+                }
+            }
+        }
+        ast::Expr::Compare(compare) => version_comparison(compare, minimum),
+        condition => literal_condition_truthiness(condition),
+    }
+}
+
+/// Whether a comparison of `sys.version_info`, or a prefix of it, with a tuple of integers holds for every python
+/// version from `minimum` on, for none, or for some. The version only grows, so it holds for all
+/// when it holds for `minimum` and for a version later than any, and for none when it holds for
+/// neither.
+fn version_comparison(compare: &ast::ExprCompare, minimum: PythonVersion) -> Truthiness {
+    let ([op], [left, right]) = (&*compare.ops, &*compare.operands) else {
+        return Truthiness::Ambiguous;
+    };
+    let (op, tuple) = if is_version_info(left) {
+        (*op, right)
+    } else if is_version_info(right) {
+        // `(3, 12) <= sys.version_info` is `sys.version_info >= (3, 12)`
+        let op = match op {
+            ast::CmpOp::Lt => ast::CmpOp::Gt,
+            ast::CmpOp::LtE => ast::CmpOp::GtE,
+            ast::CmpOp::Gt => ast::CmpOp::Lt,
+            ast::CmpOp::GtE => ast::CmpOp::LtE,
+            _ => return Truthiness::Ambiguous,
+        };
+        (op, left)
+    } else {
+        return Truthiness::Ambiguous;
+    };
+    let ast::Expr::Tuple(tuple) = tuple else {
+        return Truthiness::Ambiguous;
+    };
+    let Some(parts) = tuple
+        .elts
+        .iter()
+        .map(|element| match element {
+            ast::Expr::NumberLiteral(ast::ExprNumberLiteral {
+                value: ast::Number::Int(int),
+                ..
+            }) => int.as_u64(),
+            _ => None,
+        })
+        .collect::<Option<Vec<u64>>>()
+    else {
+        return Truthiness::Ambiguous;
+    };
+    let configured = [u64::from(minimum.major), u64::from(minimum.minor)];
+    // the configured version names no release of it, so a tuple that goes on past the minor
+    // version compares with it either way when the two agree that far
+    let at_minimum = match configured.as_slice().cmp(&parts[..parts.len().min(2)]) {
+        std::cmp::Ordering::Equal if parts.len() > 2 => return Truthiness::Ambiguous,
+        ordering => ordering,
+    };
+    let holds = |ordering: std::cmp::Ordering| match op {
+        ast::CmpOp::Lt => ordering.is_lt(),
+        ast::CmpOp::LtE => ordering.is_le(),
+        ast::CmpOp::Gt => ordering.is_gt(),
+        ast::CmpOp::GtE => ordering.is_ge(),
+        _ => false,
+    };
+    if !matches!(
+        op,
+        ast::CmpOp::Lt | ast::CmpOp::LtE | ast::CmpOp::Gt | ast::CmpOp::GtE
+    ) {
+        return Truthiness::Ambiguous;
+    }
+    match (holds(at_minimum), holds(std::cmp::Ordering::Greater)) {
+        (true, true) => Truthiness::AlwaysTrue,
+        (false, false) => Truthiness::AlwaysFalse,
+        _ => Truthiness::Ambiguous,
+    }
+}
+
+/// Returns whether `expression` spells `sys.version_info`, or a prefix of it.
+fn is_version_info(expression: &ast::Expr) -> bool {
+    match expression {
+        ast::Expr::Attribute(attribute) => attribute.attr.as_str() == "version_info",
+        ast::Expr::Name(name) => name.id.as_str() == "version_info",
+        // a prefix, `sys.version_info[:2]`, compares with a tuple as the whole does
+        ast::Expr::Subscript(subscript) => {
+            matches!(subscript.slice.as_ref(), ast::Expr::Slice(slice)
+                if slice.step.is_none()
+                    && slice.lower.as_deref().is_none_or(|lower| matches!(lower,
+                        ast::Expr::NumberLiteral(ast::ExprNumberLiteral {
+                            value: ast::Number::Int(int),
+                            ..
+                        }) if int.as_u64() == Some(0))))
+                && is_version_info(&subscript.value)
+        }
+        _ => false,
+    }
+}
+
+/// Returns whether `value`, assigned where the checker never reaches, is read off an import of a
+/// module that holds no fixture, as [`makes_no_fixture`] says: the standard library, pluggy, or
+/// pytest's own modules other than the fixture decorator.
+fn runtime_only_value_holds_no_fixture(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    value: &ast::Expr,
+) -> bool {
+    let (root, attribute) = match value {
+        ast::Expr::Name(root) => (root, None),
+        ast::Expr::Attribute(attribute) => {
+            let mut value = attribute;
+            loop {
+                match value.value.as_ref() {
+                    ast::Expr::Attribute(inner) => value = inner,
+                    ast::Expr::Name(root) => break (root, Some(&value.attr.id)),
+                    _ => return false,
+                }
+            }
+        }
+        _ => return false,
+    };
+    imported_value(db, file, root, attribute)
+        .is_some_and(|value| makes_no_fixture_in(db, file, value))
+}
+
+/// The name a `def` the checker never reaches may declare a fixture under, by its decorators, or
+/// `None` when it declares none, as far as the decorators' spelling and the module's imports say:
+/// none of the code the checker does not reach is inferred.
+///
+/// A fixture decorator, bare or called with no function, declares one by the name it gives. A
+/// decorator imported from the standard library, pluggy or pytest's own modules other than the
+/// fixture decorator makes none, and any other may make one of any name.
+fn runtime_only_declaration(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    decorators: &[ast::Decorator],
+) -> Option<FixtureName> {
+    let mut declared = None;
+    for decorator in decorators {
+        let (callee, arguments) = match &decorator.expression {
+            ast::Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments)),
+            expression => (expression, None),
+        };
+        if imported_fixture_decorator(db, file, callee).is_some()
+            && arguments.is_none_or(|arguments| arguments.args.is_empty())
+        {
+            declared = Some(arguments.map_or(FixtureName::Default, literal_fixture_name));
+            continue;
+        }
+        let root = match callee {
+            ast::Expr::Name(root) => Some((root, None)),
+            ast::Expr::Attribute(attribute) => match attribute.value.as_ref() {
+                ast::Expr::Name(root) => Some((root, Some(&attribute.attr.id))),
+                _ => None,
+            },
+            _ => None,
+        };
+        let makes_none = root
+            .and_then(|(root, attribute)| imported_value(db, file, root, attribute))
+            .is_some_and(|callee| makes_no_fixture_in(db, file, callee));
+        if !makes_none {
+            return Some(FixtureName::Unknown);
+        }
+    }
+    declared
+}
+
+/// Returns whether a class body may bind names it does not show, through `locals`, `vars`, `exec`
+/// or `eval` in its own scope, which reach the class's namespace without naming what they bind:
+///
+/// ```py
+/// class TestGroup:
+///     locals()["resource"] = pytest.fixture(make)
+/// ```
+fn class_body_binds_unseen_names(body: &[ast::Stmt]) -> bool {
+    struct Writes {
+        depth: usize,
+        writes: bool,
+    }
+
+    impl<'ast> Visitor<'ast> for Writes {
+        fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+            match statement {
+                ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => {
+                    self.depth += 1;
+                    visitor::walk_stmt(self, statement);
+                    self.depth -= 1;
+                }
+                statement => visitor::walk_stmt(self, statement),
+            }
+        }
+
+        fn visit_expr(&mut self, expression: &'ast ast::Expr) {
+            match expression {
+                ast::Expr::Name(name)
+                    if self.depth == 0
+                        && matches!(name.id.as_str(), "locals" | "vars" | "exec" | "eval") =>
+                {
+                    self.writes = true;
+                }
+                ast::Expr::Lambda(_) => {
+                    self.depth += 1;
+                    walk_expr(self, expression);
+                    self.depth -= 1;
+                }
+                expression => walk_expr(self, expression),
+            }
+        }
+    }
+
+    let mut writes = Writes {
+        depth: 0,
+        writes: false,
+    };
+    writes.visit_body(body);
+    writes.writes
 }
 
 /// Resolves `name` among a group of plugins registered in an unknown order relative to each other,
@@ -1826,7 +2600,8 @@ pub(super) fn fixture_declaration<'db>(
         DefinitionKind::Function(function_ref) => function_ref,
         DefinitionKind::Assignment(assignment) => {
             let module = parsed_module(db, definition.python_file(db)).load(db);
-            let application = fixture_application(db, definition, assignment.value(&module))?;
+            let application =
+                fixture_application(db, definition.program_file(db), assignment.value(&module))?;
             return Some(FixtureDeclaration {
                 definition,
                 name: application.name,
@@ -1913,7 +2688,7 @@ struct FixtureApplication<'ast> {
 /// in code that a fixture lookup has no reason to infer.
 fn fixture_application<'db, 'ast>(
     db: &'db dyn Db,
-    definition: Definition<'db>,
+    file: ProgramFile<'db>,
     value: &'ast ast::Expr,
 ) -> Option<FixtureApplication<'ast>> {
     let call = value.as_call_expr()?;
@@ -1928,7 +2703,7 @@ fn fixture_application<'db, 'ast>(
     if let ast::Expr::Call(marker) = call.func.as_ref()
         && call.arguments.keywords.is_empty()
         && marker.arguments.args.is_empty()
-        && let Some(decorator) = imported_fixture_decorator(db, definition, &marker.func)
+        && let Some(decorator) = imported_fixture_decorator(db, file, &marker.func)
     {
         return Some(FixtureApplication {
             name: literal_fixture_name(&marker.arguments),
@@ -1939,7 +2714,7 @@ fn fixture_application<'db, 'ast>(
     }
 
     // `fixture(function, ...)`
-    let decorator = imported_fixture_decorator(db, definition, &call.func)?;
+    let decorator = imported_fixture_decorator(db, file, &call.func)?;
     Some(FixtureApplication {
         name: literal_fixture_name(&call.arguments),
         function,
@@ -1952,7 +2727,7 @@ fn fixture_application<'db, 'ast>(
 /// an imported module: pytest's, or pytest-asyncio's.
 fn imported_fixture_decorator<'db>(
     db: &'db dyn Db,
-    definition: Definition<'db>,
+    file: ProgramFile<'db>,
     expression: &ast::Expr,
 ) -> Option<KnownFunction> {
     let (root, attribute) = match expression {
@@ -1963,7 +2738,7 @@ fn imported_fixture_decorator<'db>(
         },
         _ => return None,
     };
-    let Type::FunctionLiteral(function) = imported_value(db, definition, root, attribute)? else {
+    let Type::FunctionLiteral(function) = imported_value(db, file, root, attribute)? else {
         return None;
     };
     function
@@ -1971,15 +2746,15 @@ fn imported_fixture_decorator<'db>(
         .filter(|known| known.declares_pytest_fixture())
 }
 
-/// Returns the value an import binds to `root` in the module of `definition`, or the value of
-/// `attribute` in the module that it binds.
+/// Returns the value an import binds to `root` in the module `file`, or the value of `attribute` in
+/// the module that it binds.
 fn imported_value<'db>(
     db: &'db dyn Db,
-    definition: Definition<'db>,
+    file: ProgramFile<'db>,
     root: &ast::ExprName,
     attribute: Option<&Name>,
 ) -> Option<Type<'db>> {
-    let import = end_of_scope_definition(db, definition.program_file(db), &root.id)?;
+    let import = end_of_scope_definition(db, file, &root.id)?;
     if !matches!(
         import.kind(db),
         DefinitionKind::Import(_) | DefinitionKind::ImportFrom(_)
@@ -2051,7 +2826,8 @@ pub(super) fn fixture_function<'db>(
             (definition, if static_method { 2 } else { 1 })
         }
         DefinitionKind::Assignment(assignment) => {
-            let application = fixture_application(db, definition, assignment.value(&module))?;
+            let application =
+                fixture_application(db, definition.program_file(db), assignment.value(&module))?;
             let name = application.function.as_name_expr()?;
             let function = end_of_scope_definition(db, definition.program_file(db), &name.id)?;
             (function, 0)
@@ -2078,7 +2854,8 @@ pub(super) fn declared_parameter_names<'db>(
     let function = match definition.kind(db) {
         DefinitionKind::Function(_) => definition,
         DefinitionKind::Assignment(assignment) => {
-            let application = fixture_application(db, definition, assignment.value(&module))?;
+            let application =
+                fixture_application(db, definition.program_file(db), assignment.value(&module))?;
             let name = application.function.as_name_expr()?;
             end_of_scope_definition(db, definition.program_file(db), &name.id)?
         }
@@ -2502,7 +3279,7 @@ mod tests {
     use ruff_python_trivia::textwrap::dedent;
     use ruff_text_size::Ranged;
     use ty_python_core::definition::Definition;
-    use ty_python_core::semantic_index;
+    use ty_python_core::{global_scope, semantic_index};
 
     use super::super::closure::fixture_closure;
     use super::super::plugins::{AwaitedFixtures, UnreadablePlugin, session_plugins};
@@ -2510,7 +3287,7 @@ mod tests {
     use super::{
         FixtureBinding, FixtureExposure, FixtureNameSource, PluginFixtures,
         end_of_scope_definition, fixture_bindings_for_parameter, fixture_exposures_for_definition,
-        module_may_bind_fixture, plugin_fixtures, pytest_global_plugin_files,
+        plugin_fixtures, pytest_global_plugin_files, unread_fixtures,
     };
     use crate::Db as _;
     use crate::db::tests::{TestDb, TestDbBuilder};
@@ -4584,30 +5361,10 @@ def resource(): ...
         let conftest =
             db.program_file(system_path_to_file(db, "/src/conftest.py").expect("conftest exists"));
         let module = requester.program_file(db);
-        assert!(module_may_bind_fixture(
-            db,
-            conftest,
-            "_function_runner",
-            Some(requester)
-        ));
-        assert!(!module_may_bind_fixture(
-            db,
-            conftest,
-            "_function_runer",
-            Some(requester)
-        ));
-        assert!(!module_may_bind_fixture(
-            db,
-            conftest,
-            "runner",
-            Some(requester)
-        ));
-        assert!(module_may_bind_fixture(
-            db,
-            module,
-            "gadget",
-            Some(requester)
-        ));
+        assert!(unread_fixtures(db, global_scope(db, conftest)).may_expose("_function_runner"));
+        assert!(!unread_fixtures(db, global_scope(db, conftest)).may_expose("_function_runer"));
+        assert!(!unread_fixtures(db, global_scope(db, conftest)).may_expose("runner"));
+        assert!(unread_fixtures(db, global_scope(db, module)).may_expose("gadget"));
     }
 
     #[test]

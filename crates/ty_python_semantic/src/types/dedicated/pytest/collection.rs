@@ -1,7 +1,8 @@
 //! Models test collection for fixture resolution, parametrization, and editor test discovery.
 //!
-//! The model applies pytest's [default naming and class rules][test-discovery] to function
-//! bindings in a file, including functions exposed through assignments and imports:
+//! The model applies pytest's [naming and class rules][test-discovery] to function bindings in a
+//! file, including functions exposed through assignments and imports. The names are the ones the
+//! project's configuration gives (see [`CollectionConventions`]), by default:
 //!
 //! - Files must be named `test_*.py` or `*_test.py`.
 //! - Modules and classes with a falsy `__test__` flag are excluded, as are abstract test classes.
@@ -14,6 +15,8 @@
 //!   methods whose names start with `test`, including inherited methods.
 //! - Classes that do not inherit from `unittest.TestCase` must have names starting with `Test` and
 //!   inherit both `__init__` and `__new__` from `object`.
+//! - The methods of a `unittest.TestCase` are named by unittest's `test` prefix, whatever the
+//!   configuration says.
 //!
 //! Test functions must be bound at module scope or in an eligible class. Test classes must be
 //! defined at module scope or nested inside an eligible class that does not inherit from
@@ -76,6 +79,12 @@ use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::ScopeKind;
 use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index, use_def_map};
 
+use ruff_db::system::{SystemPath, SystemPathBuf};
+use ty_python_core::Program;
+
+use super::config::{
+    ConfiguredOptions, ListOption, PytestConfiguration, project_root, pytest_configurations,
+};
 use crate::Db;
 use crate::place::definitions::DefinitionResolution;
 use crate::place::{ConsideredDefinitions, Place, symbol};
@@ -112,7 +121,7 @@ pub struct CollectedTestClass {
     pub focus_range: TextRange,
 }
 
-/// The tests pytest collects from `file` under the default collection conventions, in source order.
+/// The tests pytest collects from `file` under its collection conventions, in source order.
 ///
 /// Statically: nothing is imported or run, so this is what an editor can show before anyone asks
 /// pytest itself.
@@ -167,13 +176,13 @@ fn placed<'db>(
         .collect()
 }
 
-/// Returns the tests that pytest collects from `file` under the default collection conventions.
+/// Returns the tests that pytest collects from `file` under its collection conventions.
 #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
 pub fn pytest_tests_in_file<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Box<[PytestTest<'db>]> {
-    if !is_default_pytest_test_file(db, file) {
+    if !is_pytest_test_file(db, file) {
         return Box::default();
     }
 
@@ -212,7 +221,7 @@ fn tests_in_file<'db>(
         }
         for (symbol, bindings) in index.use_def_map(scope).all_end_of_scope_symbol_bindings() {
             let name = index.place_table(scope).symbol(symbol).name();
-            if !name.starts_with("test") && name != "runTest" {
+            if !may_name_test(db, file, name) {
                 continue;
             }
             let resolution = DefinitionResolution::from_bindings(db, bindings);
@@ -274,7 +283,7 @@ pub(crate) enum PytestTestKind {
     StdlibUnittest,
 }
 
-/// Returns the pytest test exposed by `binding` under the default collection conventions.
+/// Returns the pytest test exposed by `binding` under its file's collection conventions.
 ///
 /// The binding can be a function declaration, assignment, or import. Its name, file, and enclosing
 /// scope determine collection eligibility; the underlying function may be defined elsewhere.
@@ -285,7 +294,7 @@ pub(crate) fn pytest_test_for_binding<'db>(
     db: &'db dyn Db,
     binding: Definition<'db>,
 ) -> Option<PytestTest<'db>> {
-    if !is_default_pytest_test_file(db, binding.program_file(db)) {
+    if !is_pytest_test_file(db, binding.program_file(db)) {
         return None;
     }
 
@@ -302,7 +311,7 @@ fn test_for_binding<'db>(
     let symbol = binding.place(db).as_symbol()?;
     let table = place_table(db, binding.scope(db));
     let name = table.symbol(symbol).name();
-    if !name.starts_with("test") && name != "runTest" {
+    if !may_name_test(db, binding.program_file(db), name) {
         return None;
     }
 
@@ -311,6 +320,17 @@ fn test_for_binding<'db>(
         EnclosingScope::Module => (PytestTestKind::Pytest, None),
         EnclosingScope::Class(class) => (class_kind(class)?, Some(class)),
     };
+    // pytest names the tests of its own classes by `python_functions`, and unittest's loader the
+    // test methods of a `unittest.TestCase` by their `test` prefix
+    let is_test_name = match kind {
+        PytestTestKind::Pytest => {
+            collection_conventions(db, binding.program_file(db)).collects_function_name(name)
+        }
+        PytestTestKind::StdlibUnittest => name.starts_with("test") || name == "runTest",
+    };
+    if !is_test_name {
+        return None;
+    }
     if name == "runTest"
         && (kind != PytestTestKind::StdlibUnittest
             || has_unittest_test_methods(db, original_class_type(db, enclosing_class?)?))
@@ -457,9 +477,9 @@ fn enclosing_scope<'db>(
     }
 }
 
-/// Returns the collection kind for a class under pytest's default conventions.
+/// Returns the collection kind for a class under its file's collection conventions.
 ///
-/// Returns [`PytestTestKind::Pytest`] for classes whose names start with `Test` and whose
+/// Returns [`PytestTestKind::Pytest`] for classes named as `python_classes` says and whose
 /// constructors are inherited from `object`, or [`PytestTestKind::StdlibUnittest`] for
 /// `unittest.TestCase` subclasses. In either case, the class must be at module scope or nested in an
 /// eligible class that does not inherit from `unittest.TestCase`. Abstract classes and classes
@@ -493,7 +513,8 @@ fn pytest_test_class_kind<'db>(
 }
 
 /// Returns how pytest collects the tests of the class `definition` defines when it finds the class
-/// bound to `name`, wherever it finds it: [`PytestTestKind::Pytest`] for a class named `Test*` that
+/// bound to `name`, wherever it finds it: [`PytestTestKind::Pytest`] for a class named as
+/// `python_classes` says (see [`CollectionConventions`]) that
 /// inherits both constructors from `object`, [`PytestTestKind::StdlibUnittest`] for a
 /// `unittest.TestCase` subclass, and `None` for an abstract class, one with a falsy `__test__` or
 /// one whose type is not known.
@@ -523,7 +544,7 @@ pub(super) fn class_collection_kind<'db>(
         return Some(PytestTestKind::StdlibUnittest);
     }
 
-    if !name.starts_with("Test") {
+    if !collection_conventions(db, definition.program_file(db)).collects_class_name(name) {
         return None;
     }
 
@@ -621,25 +642,11 @@ fn has_unittest_test_methods<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> 
         })
 }
 
-pub(super) fn is_default_pytest_test_file(db: &dyn Db, file: ProgramFile<'_>) -> bool {
-    let Some(file_name) = file
-        .file(db)
-        .path(db)
-        .as_system_path()
-        .and_then(|path| path.file_name())
-    else {
-        return false;
-    };
-
-    // a `.by` module transpiles to a `.py` of the same stem, which is the file pytest collects
-    let Some(stem) = file_name
-        .strip_suffix(".py")
-        .or_else(|| file_name.strip_suffix(".by"))
-    else {
-        return false;
-    };
-
-    if !(stem.starts_with("test_") || stem.ends_with("_test")) {
+/// Returns whether pytest collects tests from `file`: whether every configuration pytest may use
+/// for it names it as a test module (see [`CollectionConventions`]), and it does not set a falsy
+/// `__test__`.
+pub(super) fn is_pytest_test_file(db: &dyn Db, file: ProgramFile<'_>) -> bool {
+    if !collection_conventions(db, file).collects_file(db, file) {
         return false;
     }
 
@@ -655,6 +662,279 @@ pub(super) fn is_default_pytest_test_file(db: &dyn Db, file: ProgramFile<'_>) ->
         .place,
     )
     .is_some_and(|flag| flag.bool(db, &env).is_always_false())
+}
+
+/// Returns whether `name` may name a test of `file`, pytest's or unittest's.
+fn may_name_test(db: &dyn Db, file: ProgramFile<'_>, name: &str) -> bool {
+    name.starts_with("test")
+        || name == "runTest"
+        || collection_conventions(db, file).collects_function_name(name)
+}
+
+/// pytest's default `python_files`
+const DEFAULT_PYTHON_FILES: [&str; 2] = ["test_*.py", "*_test.py"];
+/// pytest's default `python_classes`
+const DEFAULT_PYTHON_CLASSES: [&str; 1] = ["Test"];
+/// pytest's default `python_functions`
+const DEFAULT_PYTHON_FUNCTIONS: [&str; 1] = ["test"];
+
+/// The names pytest collects tests by in a file, under each configuration it may use for the file
+/// (see [`pytest_configurations`]): its `python_files`, `python_classes` and `python_functions`
+/// options, or their defaults.
+///
+/// A file, class or function is collected only when every one of those configurations names it so:
+/// which configuration a run uses is the invocation's choice, and a function only some of them
+/// collect may never be run as a test.
+#[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct CollectionConventions {
+    /// The naming of each configuration, `None` for one whose naming is not known.
+    namings: Box<[Option<Naming>]>,
+}
+
+#[derive(Debug, Eq, PartialEq, get_size2::GetSize)]
+struct Naming {
+    files: Box<[Box<str>]>,
+    classes: Box<[Box<str>]>,
+    functions: Box<[Box<str>]>,
+}
+
+impl Naming {
+    fn of(options: Option<&ConfiguredOptions>) -> Option<Self> {
+        let list = |option: Option<&ListOption>, default: &[&str]| -> Option<Box<[Box<str>]>> {
+            let values = match option {
+                Some(option) => option.values(default)?,
+                None => default.to_vec(),
+            };
+            Some(values.into_iter().map(Box::from).collect())
+        };
+        Some(Self {
+            files: list(
+                options.map(|options| &options.python_files),
+                &DEFAULT_PYTHON_FILES,
+            )?,
+            classes: list(
+                options.map(|options| &options.python_classes),
+                &DEFAULT_PYTHON_CLASSES,
+            )?,
+            functions: list(
+                options.map(|options| &options.python_functions),
+                &DEFAULT_PYTHON_FUNCTIONS,
+            )?,
+        })
+    }
+}
+
+impl CollectionConventions {
+    /// Returns whether pytest collects tests from `file`.
+    ///
+    /// pytest takes a `.py` file whose path matches one of the `python_files` patterns, as
+    /// `_pytest.pathlib.fnmatch_ex` matches it: a pattern with no `/` against the file's name, any
+    /// other against its whole path. A `.by` module transpiles to the `.py` of the same stem, which
+    /// is the file pytest collects.
+    pub(super) fn collects_file(&self, db: &dyn Db, file: ProgramFile<'_>) -> bool {
+        let Some(path) = file.file(db).path(db).as_system_path() else {
+            return false;
+        };
+        let path = match path.extension() {
+            Some("py") => path.to_path_buf(),
+            Some("by") => path.with_extension("py"),
+            _ => return false,
+        };
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        self.all(|naming| {
+            naming.files.iter().any(|pattern| {
+                if pattern.contains('/') {
+                    if path.is_absolute() && !pattern.starts_with('/') {
+                        fnmatch(path.as_str(), &format!("*/{pattern}"))
+                    } else {
+                        fnmatch(path.as_str(), pattern)
+                    }
+                } else {
+                    fnmatch(name, pattern)
+                }
+            })
+        })
+    }
+
+    /// Returns whether pytest collects a class bound to `name` as a test class, unless it is a
+    /// `unittest.TestCase`, which pytest collects by any name.
+    pub(super) fn collects_class_name(&self, name: &str) -> bool {
+        self.all(|naming| matches_prefix_or_glob(&naming.classes, name))
+    }
+
+    /// Returns whether pytest collects a function bound to `name` as a test, unless it is a method
+    /// of a `unittest.TestCase`, which unittest's loader names.
+    pub(super) fn collects_function_name(&self, name: &str) -> bool {
+        self.all(|naming| matches_prefix_or_glob(&naming.functions, name))
+    }
+
+    fn all(&self, matches: impl Fn(&Naming) -> bool) -> bool {
+        self.namings
+            .iter()
+            .all(|naming| naming.as_ref().is_some_and(&matches))
+    }
+}
+
+/// Returns the [`CollectionConventions`] of `file`.
+pub(super) fn collection_conventions<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> &'db CollectionConventions {
+    let directory = file
+        .file(db)
+        .path(db)
+        .as_system_path()
+        .and_then(SystemPath::parent)
+        .map(SystemPath::to_path_buf);
+    directory_conventions(db, file.program(db), directory)
+}
+
+/// Returns the [`CollectionConventions`] of the files in `directory`, or of a file with no
+/// directory, such as an unsaved one, which no configuration file configures.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Salsa requires owned query keys, and lint expectations cannot observe diagnostics from the generated function"
+)]
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn directory_conventions<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    directory: Option<SystemPathBuf>,
+) -> CollectionConventions {
+    let configurations = match &directory {
+        Some(directory) => {
+            pytest_configurations(db, directory, project_root(db, program, directory))
+        }
+        None => vec![PytestConfiguration::default()],
+    };
+    let mut namings: Vec<Option<Naming>> = Vec::new();
+    for configuration in configurations {
+        let naming = Naming::of(configuration.options);
+        if !namings.contains(&naming) {
+            namings.push(naming);
+        }
+    }
+    CollectionConventions {
+        namings: namings.into_boxed_slice(),
+    }
+}
+
+/// Returns whether `name` starts with one of `options` or matches one of those that are glob
+/// patterns, as `PyCollector._matches_prefix_or_glob_option` does.
+fn matches_prefix_or_glob(options: &[Box<str>], name: &str) -> bool {
+    options.iter().any(|option| {
+        name.starts_with(&**option) || (option.contains(['*', '?', '[']) && fnmatch(name, option))
+    })
+}
+
+/// Returns whether `name` matches the shell-style `pattern`, as python's `fnmatch.fnmatchcase`
+/// matches it: `*` matches any text, `/` included, `?` any one character, `[seq]` any character in
+/// `seq` and `[!seq]` any character not in it.
+pub(super) fn fnmatch(name: &str, pattern: &str) -> bool {
+    enum Token {
+        Any,
+        One,
+        Set {
+            negated: bool,
+            ranges: Vec<(char, char)>,
+        },
+        Literal(char),
+    }
+
+    let pattern: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while let Some(&c) = pattern.get(index) {
+        index += 1;
+        match c {
+            '*' => {
+                if !matches!(tokens.last(), Some(Token::Any)) {
+                    tokens.push(Token::Any);
+                }
+            }
+            '?' => tokens.push(Token::One),
+            '[' => {
+                // the set ends at the first `]` after its first character, which may be `]`
+                let mut end = index;
+                if pattern.get(end) == Some(&'!') {
+                    end += 1;
+                }
+                if pattern.get(end) == Some(&']') {
+                    end += 1;
+                }
+                while pattern.get(end).is_some_and(|&c| c != ']') {
+                    end += 1;
+                }
+                if end >= pattern.len() {
+                    // an unclosed `[` is itself
+                    tokens.push(Token::Literal('['));
+                    continue;
+                }
+                let mut members = &pattern[index..end];
+                index = end + 1;
+                let negated = members.first() == Some(&'!');
+                if negated {
+                    members = &members[1..];
+                }
+                let mut ranges = Vec::new();
+                let mut position = 0;
+                while let Some(&low) = members.get(position) {
+                    if members.get(position + 1) == Some(&'-')
+                        && let Some(&high) = members.get(position + 2)
+                    {
+                        // a range whose ends are reversed holds nothing
+                        if low <= high {
+                            ranges.push((low, high));
+                        }
+                        position += 3;
+                    } else {
+                        ranges.push((low, low));
+                        position += 1;
+                    }
+                }
+                tokens.push(Token::Set { negated, ranges });
+            }
+            c => tokens.push(Token::Literal(c)),
+        }
+    }
+
+    // the classic backtracking match, which only ever returns to the latest `*`
+    let name: Vec<char> = name.chars().collect();
+    let matches_one = |token: &Token, c: char| match token {
+        Token::Any => false,
+        Token::One => true,
+        Token::Set { negated, ranges } => {
+            ranges.iter().any(|(low, high)| (*low..=*high).contains(&c)) != *negated
+        }
+        Token::Literal(literal) => *literal == c,
+    };
+    let (mut token, mut character) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while character < name.len() {
+        match tokens.get(token) {
+            Some(Token::Any) => {
+                star = Some((token, character));
+                token += 1;
+            }
+            Some(current) if matches_one(current, name[character]) => {
+                token += 1;
+                character += 1;
+            }
+            _ => {
+                let Some((star_token, star_character)) = star else {
+                    return false;
+                };
+                token = star_token + 1;
+                character = star_character + 1;
+                star = Some((star_token, star_character + 1));
+            }
+        }
+    }
+    tokens[token..]
+        .iter()
+        .all(|token| matches!(token, Token::Any))
 }
 
 #[cfg(test)]
@@ -1561,5 +1841,28 @@ mark: MarkGenerator
     fn program_file<'db>(db: &'db TestDb, path: &str) -> ProgramFile<'db> {
         let file = system_path_to_file(db, path).expect("test file should exist");
         db.program_file(file)
+    }
+
+    #[test]
+    fn matches_like_fnmatch() {
+        use super::fnmatch;
+
+        assert!(fnmatch("test_a.py", "test_*.py"));
+        assert!(fnmatch("a_test.py", "*_test.py"));
+        assert!(!fnmatch("test_a.pyc", "test_*.py"));
+        assert!(fnmatch("dir/test_a.py", "*/test_*.py"), "`*` matches `/`");
+        assert!(fnmatch("a", "?"));
+        assert!(!fnmatch("ab", "?"));
+        assert!(fnmatch("b", "[abc]"));
+        assert!(!fnmatch("d", "[abc]"));
+        assert!(fnmatch("d", "[!abc]"));
+        assert!(fnmatch("m", "[a-z]"));
+        assert!(!fnmatch("m", "[z-a]"), "a reversed range holds nothing");
+        assert!(fnmatch("]", "[]]"));
+        assert!(fnmatch("[", "["), "an unclosed `[` is itself");
+        assert!(fnmatch("Test", "Test*"));
+        assert!(!fnmatch("test", "Test*"), "matching is by case");
+        assert!(fnmatch("aXbYc", "a*b*c"));
+        assert!(!fnmatch("aXbY", "a*b*c"));
     }
 }

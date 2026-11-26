@@ -15,6 +15,7 @@ use ruff_db::files::{File, system_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use rustc_hash::FxHashMap;
+use ty_python_core::Program;
 
 use crate::Db;
 
@@ -38,6 +39,9 @@ pub(super) struct PytestConfiguration<'db> {
     pub(super) directory: Option<SystemPathBuf>,
     pub(super) controls: ConfiguredControls<'db>,
     pub(super) asyncio_mode: AsyncioMode,
+    /// the options that decide what pytest collects, `None` when no configuration file gives any
+    /// or the file cannot be read
+    pub(super) options: Option<&'db ConfiguredOptions>,
 }
 
 impl PytestConfiguration<'_> {
@@ -47,6 +51,7 @@ impl PytestConfiguration<'_> {
             directory: None,
             controls: ConfiguredControls::Default,
             asyncio_mode: AsyncioMode::Strict,
+            options: None,
         }
     }
 }
@@ -84,26 +89,33 @@ pub(super) fn pytest_configurations<'db>(
             if name == "pyproject.toml" && nearest_pyproject.is_none() {
                 nearest_pyproject = Some(base.to_path_buf());
             }
-            let (controls, asyncio_mode, native_toml) = match pytest_config_file(db, file) {
+            let (controls, asyncio_mode, native_toml, options) = match pytest_config_file(db, file)
+            {
                 ConfigFile::NoPytestConfiguration => continue,
                 ConfigFile::Readable {
                     controls,
                     asyncio_mode,
                     native_toml,
+                    options,
                     ..
                 } => (
                     ConfiguredControls::Read(controls),
                     *asyncio_mode,
                     *native_toml,
+                    Some(options),
                 ),
-                ConfigFile::Unreadable => {
-                    (ConfiguredControls::Unreadable, AsyncioMode::Unknown, false)
-                }
+                ConfigFile::Unreadable => (
+                    ConfiguredControls::Unreadable,
+                    AsyncioMode::Unknown,
+                    false,
+                    None,
+                ),
             };
             configurations.push(PytestConfiguration {
                 directory: Some(base.to_path_buf()),
                 controls,
                 asyncio_mode,
+                options,
             });
             // a pytest older than 9.0 looks past native toml configuration
             if !native_toml {
@@ -141,11 +153,25 @@ pub(super) fn pytest_configurations<'db>(
                 directory: Some(pyproject),
                 controls: ConfiguredControls::Default,
                 asyncio_mode: AsyncioMode::Strict,
+                options: None,
             });
         }
         configurations.push(PytestConfiguration::default());
     }
     configurations
+}
+
+/// the outermost first-party root of `program` that holds `directory`
+pub(super) fn project_root<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    directory: &SystemPath,
+) -> Option<&'db SystemPath> {
+    program
+        .search_paths(db)
+        .first_party_roots()
+        .filter(|root| directory.starts_with(*root))
+        .min_by_key(|root| root.components().count())
 }
 
 /// the option of pytest's configuration that pytest-django sets django up by
@@ -201,6 +227,7 @@ enum ConfigFile {
         native_toml: bool,
         /// whether it holds [`DJANGO_SETTINGS_OPTION`]
         names_django_settings: bool,
+        options: ConfiguredOptions,
     },
     /// the file holds pytest configuration that cannot be read, which pytest itself refuses
     Unreadable,
@@ -208,20 +235,149 @@ enum ConfigFile {
 
 impl ConfigFile {
     /// `asyncio_mode` is the value the file gives the option of that name, `None` when it gives
-    /// none
+    /// none. `written` gives the value of a list option (see [`ConfiguredOptions`]), `None` when
+    /// the file gives none, or `Err` for one pytest refuses
     fn readable(
         addopts: &[String],
         asyncio_mode: Option<AsyncioMode>,
         native_toml: bool,
         names_django_settings: bool,
+        written: &WrittenOption<'_>,
     ) -> Self {
+        let Ok(options) = ConfiguredOptions::read(addopts, written) else {
+            return Self::Unreadable;
+        };
         Self::Readable {
             controls: PluginControls::from_arguments(addopts),
             asyncio_mode: AsyncioMode::configured(addopts, asyncio_mode),
             native_toml,
             names_django_settings,
+            options,
         }
     }
+}
+
+/// reads a list option of a configuration file by its name: `None` when the file does not give
+/// it, `Err` when pytest refuses the value it gives
+type WrittenOption<'a> = dyn Fn(&str) -> Result<Option<Vec<String>>, ()> + 'a;
+
+/// the list options of pytest's configuration (of its type `args`) that decide what it collects,
+/// and which fixtures every test uses
+#[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize)]
+pub(super) struct ConfiguredOptions {
+    /// the patterns of the names of the files pytest collects tests from
+    pub(super) python_files: ListOption,
+    /// the prefixes or patterns of the names of the classes it collects tests from
+    pub(super) python_classes: ListOption,
+    /// the prefixes or patterns of the names of the functions it collects as tests
+    pub(super) python_functions: ListOption,
+    /// the patterns of the directories it does not look in for tests
+    pub(super) norecursedirs: ListOption,
+    /// the paths, or `glob` patterns of them, it looks in for tests when run from the directory of
+    /// the configuration file with no path given
+    pub(super) testpaths: ListOption,
+    /// the fixtures every test uses, as if every test had a `usefixtures` mark of them
+    pub(super) usefixtures: ListOption,
+}
+
+impl ConfiguredOptions {
+    /// the options a configuration file gives, as `written` reads them, with the `-o` overrides
+    /// of its `addopts`
+    fn read(addopts: &[String], written: &WrittenOption<'_>) -> Result<Self, ()> {
+        let overrides = ini_overrides(addopts);
+        let option = |name: &str| -> Result<ListOption, ()> {
+            let written = written(name)?;
+            // whether `addopts` overrides the option cannot be read
+            let Some(overrides) = &overrides else {
+                return Ok(ListOption::Unknown);
+            };
+            let overridden = overrides
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| shell_split(value));
+            Ok(match (written, overridden) {
+                (written, Some(overridden)) if overridden.is_none() || overridden != written => {
+                    ListOption::Unknown
+                }
+                (Some(written), _) => {
+                    ListOption::Given(written.into_iter().map(Box::from).collect())
+                }
+                (None, _) => ListOption::Default,
+            })
+        };
+        Ok(Self {
+            python_files: option("python_files")?,
+            python_classes: option("python_classes")?,
+            python_functions: option("python_functions")?,
+            norecursedirs: option("norecursedirs")?,
+            testpaths: option("testpaths")?,
+            usefixtures: option("usefixtures")?,
+        })
+    }
+}
+
+/// the value of a list option of pytest's configuration
+#[derive(Debug, Default, Clone, Eq, PartialEq, get_size2::GetSize)]
+pub(super) enum ListOption {
+    /// the configuration does not give it, so it has pytest's default
+    #[default]
+    Default,
+    Given(Box<[Box<str>]>),
+    /// an `-o` of `addopts` gives it another value, which applies from pytest 9.2 only, or
+    /// whether one does cannot be read
+    Unknown,
+}
+
+impl ListOption {
+    /// the values, with `default` for an option the configuration does not give, or `None` when
+    /// they are not known
+    pub(super) fn values<'a>(&'a self, default: &'a [&'a str]) -> Option<Vec<&'a str>> {
+        match self {
+            Self::Default => Some(default.to_vec()),
+            Self::Given(values) => Some(values.iter().map(AsRef::as_ref).collect()),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// the `-o name=value` overrides `addopts` gives, in order, or `None` when they cannot be read
+/// (see [`AsyncioMode::configured`])
+fn ini_overrides(addopts: &[String]) -> Option<Vec<(String, String)>> {
+    let mut overrides = Vec::new();
+    let mut arguments = addopts.iter();
+    while let Some(argument) = arguments.next() {
+        let mut value_of = |attached: Option<&str>| {
+            attached.map(str::to_owned).or_else(|| {
+                arguments
+                    .next()
+                    .filter(|value| !value.starts_with('-'))
+                    .cloned()
+            })
+        };
+        let value = if argument == "--" {
+            break;
+        } else if argument == "--override-ini" {
+            value_of(None)
+        } else if let Some(value) = argument.strip_prefix("--override-ini=") {
+            Some(value.to_owned())
+        } else if let Some(flags) = argument.strip_prefix('-')
+            && !flags.starts_with('-')
+        {
+            match short_override(flags) {
+                ShortOverride::None => continue,
+                ShortOverride::Value(attached) => value_of(attached),
+                ShortOverride::Unknown => return None,
+            }
+        } else {
+            continue;
+        };
+        let (key, value) = value?
+            .split_once('=')
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))?;
+        overrides.push((key, value));
+    }
+    Some(overrides)
 }
 
 /// which asynchronous fixtures pytest-asyncio runs, as `pytest_asyncio.plugin._get_asyncio_mode`
@@ -466,7 +622,9 @@ fn pytest_config_file(db: &dyn Db, file: File) -> ConfigFile {
         "pytest.toml" | ".pytest.toml" => pytest_toml(&text),
         // these files are pytest's configuration even when they hold none
         "pytest.ini" | ".pytest.ini" => match ini_section(&text, "pytest") {
-            ConfigFile::NoPytestConfiguration => ConfigFile::readable(&[], None, false, false),
+            ConfigFile::NoPytestConfiguration => {
+                ConfigFile::readable(&[], None, false, false, &|_| Ok(None))
+            }
             config => config,
         },
         "pyproject.toml" => pyproject_toml(&text),
@@ -495,11 +653,24 @@ fn ini_section(text: &str, section: &str) -> ConfigFile {
     let asyncio_mode = section
         .get(ASYNCIO_MODE_OPTION)
         .map(|mode| AsyncioMode::from_value(mode));
+    // an ini value of a list option is split as `shlex.split` does
+    let written = |name: &str| {
+        section
+            .get(name)
+            .map(|value| shell_split(value).ok_or(()))
+            .transpose()
+    };
     let Some(addopts) = section.get("addopts") else {
-        return ConfigFile::readable(&[], asyncio_mode, false, names_django_settings);
+        return ConfigFile::readable(&[], asyncio_mode, false, names_django_settings, &written);
     };
     shell_split(addopts).map_or(ConfigFile::Unreadable, |addopts| {
-        ConfigFile::readable(&addopts, asyncio_mode, false, names_django_settings)
+        ConfigFile::readable(
+            &addopts,
+            asyncio_mode,
+            false,
+            names_django_settings,
+            &written,
+        )
     })
 }
 
@@ -513,7 +684,7 @@ fn pytest_toml(text: &str) -> ConfigFile {
         Some(_) => ConfigFile::Unreadable,
         // pytest refuses options written outside any table
         None if document.values().any(|value| !value.is_table()) => ConfigFile::Unreadable,
-        None => ConfigFile::readable(&[], None, true, false),
+        None => ConfigFile::readable(&[], None, true, false, &|_| Ok(None)),
     }
 }
 
@@ -540,12 +711,21 @@ fn pyproject_toml(text: &str) -> ConfigFile {
                 Some(toml::Value::Array(addopts)) => string_array(addopts),
                 Some(_) => None,
             };
+            // pytest reads an ini option of a `pyproject.toml` as a string, which it splits, or as
+            // a list
+            let written = |name: &str| match options.get(name) {
+                None => Ok(None),
+                Some(toml::Value::String(value)) => shell_split(value).map(Some).ok_or(()),
+                Some(toml::Value::Array(values)) => string_array(values).map(Some).ok_or(()),
+                Some(_) => Err(()),
+            };
             addopts.map_or(ConfigFile::Unreadable, |addopts| {
                 ConfigFile::readable(
                     &addopts,
                     toml_asyncio_mode(options),
                     false,
                     options.contains_key(DJANGO_SETTINGS_OPTION),
+                    &written,
                 )
             })
         }
@@ -562,12 +742,19 @@ fn native_toml_options(options: &toml::Table) -> ConfigFile {
         Some(toml::Value::Array(addopts)) => string_array(addopts),
         Some(_) => None,
     };
+    // toml mode takes a list option only as a list of strings
+    let written = |name: &str| match options.get(name) {
+        None => Ok(None),
+        Some(toml::Value::Array(values)) => string_array(values).map(Some).ok_or(()),
+        Some(_) => Err(()),
+    };
     addopts.map_or(ConfigFile::Unreadable, |addopts| {
         ConfigFile::readable(
             &addopts,
             toml_asyncio_mode(options),
             true,
             options.contains_key(DJANGO_SETTINGS_OPTION),
+            &written,
         )
     })
 }
@@ -729,8 +916,8 @@ fn shell_split(text: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AsyncioMode, ConfigFile, ImportMode, PluginArgument, PluginControls, ini_section,
-        parse_ini, pyproject_toml, pytest_toml, shell_split,
+        AsyncioMode, ConfigFile, ConfiguredOptions, ImportMode, ListOption, PluginArgument,
+        PluginControls, ini_section, parse_ini, pyproject_toml, pytest_toml, shell_split,
     };
 
     fn split(text: &str) -> Option<Vec<String>> {
@@ -842,6 +1029,7 @@ mod tests {
                 None,
                 native_toml,
                 false,
+                &|_| Ok(None),
             )
         };
         assert_eq!(
@@ -982,5 +1170,87 @@ mod tests {
         );
         assert_eq!(mode(&["-nauto"], strict), AsyncioMode::Unknown);
         assert_eq!(mode(&["-n", "auto"], auto), AsyncioMode::Auto);
+    }
+
+    fn options(config: &ConfigFile) -> &ConfiguredOptions {
+        match config {
+            ConfigFile::Readable { options, .. } => options,
+            _ => panic!("the configuration is readable"),
+        }
+    }
+
+    fn given(values: &[&str]) -> ListOption {
+        ListOption::Given(values.iter().map(|&value| Box::from(value)).collect())
+    }
+
+    #[test]
+    fn reads_list_options() {
+        let ini = ini_section(
+            "[pytest]\npython_files = check_*.py 'odd name.py'\nnorecursedirs =\n    skipped\n    .*\n",
+            "pytest",
+        );
+        assert_eq!(
+            options(&ini).python_files,
+            given(&["check_*.py", "odd name.py"])
+        );
+        assert_eq!(options(&ini).norecursedirs, given(&["skipped", ".*"]));
+        assert_eq!(options(&ini).python_classes, ListOption::Default);
+
+        let pyproject = pyproject_toml(
+            "[tool.pytest.ini_options]\npython_classes = \"Check Suite\"\nusefixtures = [\"a\", \"b\"]\n",
+        );
+        assert_eq!(
+            options(&pyproject).python_classes,
+            given(&["Check", "Suite"])
+        );
+        assert_eq!(options(&pyproject).usefixtures, given(&["a", "b"]));
+
+        let native = pyproject_toml("[tool.pytest]\ntestpaths = [\"tests\"]\n");
+        assert_eq!(options(&native).testpaths, given(&["tests"]));
+        // toml mode takes a list option only as a list
+        assert_eq!(
+            pyproject_toml("[tool.pytest]\ntestpaths = \"tests\"\n"),
+            ConfigFile::Unreadable
+        );
+        assert_eq!(
+            pyproject_toml("[tool.pytest.ini_options]\npython_files = 1\n"),
+            ConfigFile::Unreadable
+        );
+    }
+
+    #[test]
+    fn reads_list_options_overridden_in_addopts() {
+        let pyproject = |text: &str| pyproject_toml(text);
+        // an override that agrees with the configuration holds in every version
+        assert_eq!(
+            options(&pyproject(
+                "[tool.pytest.ini_options]\naddopts = \"-o python_functions=check_*\"\npython_functions = \"check_*\"\n"
+            ))
+            .python_functions,
+            given(&["check_*"])
+        );
+        // one that changes it applies from pytest 9.2 only
+        assert_eq!(
+            options(&pyproject(
+                "[tool.pytest.ini_options]\naddopts = \"-o python_functions=check_*\"\n"
+            ))
+            .python_functions,
+            ListOption::Unknown
+        );
+        assert_eq!(
+            options(&pyproject(
+                "[tool.pytest.ini_options]\naddopts = \"-o python_functions=check_*\"\n"
+            ))
+            .python_classes,
+            ListOption::Default
+        );
+        // whether an argument a plugin adds holds an `-o` cannot be read
+        assert_eq!(
+            options(&pyproject(
+                "[tool.pytest.ini_options]\naddopts = \"-zoother=1\"\n"
+            ))
+            .python_files,
+            ListOption::Unknown
+        );
     }
 }

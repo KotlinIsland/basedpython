@@ -30,7 +30,7 @@ basedpython understands pytest's fixture system. fixture parameters are typed fr
 ### test parametrization
 
 - `@pytest.mark.parametrize` checks arity and can validate literal parameter values
-- a name a `parametrize` mark passes must be one the test uses, as pytest checks it: one it asks the fixtures for, one its `usefixtures` marks or an autouse fixture serving it gives, one a `pytest_generate_tests` hook adds to `metafunc.fixturenames`, or one that the fixtures of any of these ask for in turn. a name it doesn't use is reported only when every name it may use is read. a binding that may hold an autouse fixture the checker doesn't read, a `pytest_pycollect_makeitem` hook of a plugin or `conftest.py` other than pytest's and anyio's, a hook that adds a name it doesn't spell, or a decorator other than a mark, `staticmethod`, `classmethod` or `mock.patch` leaves it unreported. which bindings may hold a fixture depends on pytest's version, see below
+- a name a `parametrize` mark passes must be one the test uses, as pytest checks it: one it asks the fixtures for, one its `usefixtures` marks, the configuration's `usefixtures` option or an autouse fixture serving it gives, one a `pytest_generate_tests` hook adds to `metafunc.fixturenames`, or one that the fixtures of any of these ask for in turn. a name it doesn't use is reported only when every name it may use is read. a binding that may hold an autouse fixture the checker doesn't read, a `pytest_pycollect_makeitem` hook of a plugin or `conftest.py` other than pytest's and anyio's, a hook that adds a name it doesn't spell, or a decorator other than a mark, `staticmethod`, `classmethod` or `mock.patch` leaves it unreported. which bindings may hold a fixture depends on pytest's version, see below
 - a name parametrized with `indirect=True`, or listed in `indirect=[...]`, goes to the fixture of that name as `request.param`, so the test receives that fixture's value and the parameter takes its type. pytest iterates a string `indirect` too, so `indirect="ab"` passes `a` and `b`. a name with no such fixture is reported. an `indirect` that isn't a literal `bool`, string, or list or tuple of names leaves the parameter untyped
 - basedpython enum variants work as parametrize values
 
@@ -51,13 +51,19 @@ any fixture may come from a plugin that can't be read: one whose entry point nam
 
 pytest reads the parameters of the function a decorator gives back. a decorator whose type says it gives back the function it's applied to, such as `def passthrough(f): return f` or one typed `(F) -> F`, leaves them as they are, and so do marks and `mock.patch`. under any other decorator, such as hypothesis' `given` or one built on `functools.wraps`, no parameter of the test is resolved, reported or typed. neither is one under a decorator applied above a patch, which gives back a function of its own
 
-a `pytest_generate_tests` hook that only calls `metafunc.parametrize` with names it spells, and reads nothing else of `metafunc` than `fixturenames`, `definition` and `config`, leaves just those names unreported, and a name it parametrizes with `indirect=True` still needs a fixture. reading `metafunc.definition` or `metafunc.config`, even to pass them on, is assumed to parametrize nothing: through private api the test item and the configuration can add fixtures, but so can the ones every other hook receives, and those aren't taken to add any either. a fixture whose name is an f-string, such as `name=f"_{scope}_runner"`, leaves unreported only the names its literal text matches
+a `pytest_generate_tests` hook that only calls `metafunc.parametrize` with names it spells, and reads nothing else of `metafunc` than `fixturenames`, `definition` and `config`, leaves just those names unreported, and a name it parametrizes with `indirect=True` still needs a fixture. what a hook writes through `metafunc.definition` or `metafunc.config`, which through private api can add fixtures, is ignored by design. a fixture whose name is an f-string, such as `name=f"_{scope}_runner"`, leaves unreported only the names its literal text matches
 
-a fixture declared inside a function of a plugin, a test module or a `conftest.py` may be bound to it later, as pytest-asyncio binds its `_{scope}_scoped_runner` fixtures through `globals()`. it leaves unreported the name its decorator gives it, the names its f-string name matches, or, when it's given no name or one that isn't literal text, any name, since pytest then names it by the attribute that holds it
+a binding that may hold a fixture of any name, such as a fixture whose decorator's `name` isn't literal text or what a call returns, leaves every name its module doesn't otherwise provide unreported, in a test module or `conftest.py` as in a plugin. a test function the checker collects from a module's top level is taken to be a test, not a fixture, whatever its decorators, while a test method under a decorator that may make a fixture of it leaves its class's unanswered requests unreported
+
+a fixture declared inside a function of a plugin, a test module or a `conftest.py` may be bound to it later, as pytest-asyncio binds its `_{scope}_scoped_runner` fixtures through `globals()`. it leaves unreported the name its decorator gives it, the names its f-string name matches, or, when it's given no name or one that isn't literal text, any name, since pytest then names it by the attribute that holds it. what a module writes to its own namespace, through `globals()`, `vars()`, `setattr(sys.modules[__name__], ...)` or an attribute of one of its classes, leaves unreported the name it writes, or any name when that isn't literal text, and so do `exec`, and a module `__getattr__` with a `__dir__`. a write to a module from another module isn't read
+
+a class whose base defines `__init_subclass__`, whose metaclass is neither `type` nor one of the standard library's, or whose body writes to `locals()` may be given fixtures of any name when it's made, so a request its hierarchy doesn't answer is left unreported. pytest reads a class's attributes from the class, so a descriptor's `__get__`, a `staticmethod` among them, decides what one holds
+
+what the checker never reaches may still run: it reads `TYPE_CHECKING` as true, and the python version as the configured one, the earliest the tests may run on. a fixture declared only where `TYPE_CHECKING` is false, or on a branch for a later python version, leaves its name unreported. a branch for an earlier version never runs
 
 the modules that may hold a fixture without declaring it, and so give its requests their names, are looked for in the project's first-party roots, leaving out virtual environments, which pytest doesn't collect from unless run with `--collect-in-virtualenv`
 
-the tests pytest collects are looked for in the test modules of the same roots, leaving out too the directories pytest's default `norecursedirs` names, such as `build`, `dist`, `node_modules` and hidden ones. a value the checker can't see into, such as a `Test*` class's base that doesn't resolve or a `test*` attribute typed `Any`, holds only what it can't see, as `Any` does everywhere else: it's never taken to hold one of the project's tests, so it changes nothing for them. the tests of a class with such a base stay untyped
+the tests pytest collects are looked for in the test modules of the same roots, leaving out too the directories the configuration's `norecursedirs` names, by default `build`, `dist`, `node_modules` and hidden ones, among others, and, where a root holds the configuration file, outside its `testpaths`. a value the checker can't see into, such as a `Test*` class's base that doesn't resolve or a `test*` attribute typed `Any`, holds only what it can't see, as `Any` does everywhere else: it's never taken to hold one of the project's tests, so it changes nothing for them. the tests of a class with such a base stay untyped
 
 fixtures a plugin creates as it runs, as pytest-factoryboy's `register` does, can't be seen, and neither can a plugin registered with `pluginmanager.register`, so a parameter asking for one may be reported
 
@@ -146,13 +152,13 @@ def test_list_users(authenticated_client: ApiClient) -> None:
 
 ## collection conventions
 
-basedpython recognizes the default pytest conventions:
+basedpython recognizes the tests pytest collects by the configuration's `python_files`, `python_classes` and `python_functions`, read from `pytest.toml`, `pytest.ini`, `pyproject.toml`, `tox.ini` or `setup.cfg` as pytest reads them. by default:
 
 - test files: `test_*.py` or `*_test.py`
 - test functions: `test_*` at module scope
 - test classes: `Test*` classes without an `__init__` or `__new__` of their own, and their `test_*` methods
 
-custom collection configs in `pytest.ini` or `pyproject.toml` aren't read yet, so stick to the defaults for full checking.
+the methods of a `unittest.TestCase` are collected by their `test` prefix whatever the configuration says, as unittest's loader names them. where pytest may use more than one configuration for a module, a name counts only when every one of them collects it. an `-o` in `addopts` that changes one of these options applies from pytest 9.2 only, so it leaves the module's tests unchecked, as does an `addopts` whose `-o` options can't be told apart from a plugin's
 
 ## running tests
 

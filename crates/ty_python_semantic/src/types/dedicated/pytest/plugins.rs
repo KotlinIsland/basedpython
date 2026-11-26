@@ -37,9 +37,8 @@
 //! or class, a `pytest_plugins` that is not a static list of names, or a `pytest_generate_tests`
 //! hook that may parametrize any name (see [`super::generated`]) — leaves the session's fixtures
 //! undetermined, and [`SessionPlugins::unreadable`] says which. a hook that parametrizes only
-//! names it spells leaves only those undetermined. a hook's reads of `metafunc.definition` and
-//! `metafunc.config` are assumed to parametrize nothing, as the test items and configuration every
-//! other hook receives are
+//! names it spells leaves only those undetermined. what a hook writes through `metafunc.definition`
+//! and `metafunc.config` is ignored by decision (see [`super::generated`])
 //!
 //! pytest-asyncio sets up the asynchronous fixtures it runs through its `pytest_fixture_setup`
 //! hook. [`SessionPlugins::awaited_fixtures`] says which those are: they depend on its mode (see
@@ -70,7 +69,7 @@ use ty_python_core::{Program, ProgramFile, global_scope, place_table};
 
 use super::COLLECTED_EXTENSIONS;
 use super::config::{
-    AsyncioMode, ConfiguredControls, ImportMode, PluginArgument, PytestConfiguration,
+    AsyncioMode, ConfiguredControls, ImportMode, PluginArgument, PytestConfiguration, project_root,
     pytest_configurations,
 };
 use super::fixtures::{end_of_scope_definition, has_unresolved_star_import};
@@ -110,6 +109,9 @@ pub(super) struct SessionPlugins<'db> {
     /// the `conftest.py` files the session loads from the request file's directory up, nearest
     /// first
     conftests: Box<[ProgramFile<'db>]>,
+    /// the names the configuration's `usefixtures` option gives, which every test uses, or `None`
+    /// when they are not known
+    usefixtures: Option<Box<[Name]>>,
 }
 
 /// what the `pytest_pycollect_makeitem` hooks of a session's plugins may do to the fixtures a test
@@ -172,6 +174,13 @@ impl<'db> SessionPlugins<'db> {
     /// first. pytest loads none above the directory of its configuration file
     pub(super) fn conftests(&self) -> &[ProgramFile<'db>] {
         &self.conftests
+    }
+
+    /// the names of the fixtures the configuration's `usefixtures` option has every test use, as
+    /// the autouse fixtures of the session's root node (`FixtureManager._nodeid_autousenames`), or
+    /// `None` when they are not known
+    pub(super) fn usefixtures(&self) -> Option<&[Name]> {
+        self.usefixtures.as_deref()
     }
 
     /// the module of every registered plugin
@@ -273,28 +282,25 @@ pub(super) fn session_plugins<'db>(
         )]);
     };
 
-    let project_root = request_file
-        .program(db)
-        .search_paths(db)
-        .first_party_roots()
-        .filter(|root| directory.starts_with(*root))
-        .min_by_key(|root| root.components().count());
-    pytest_configurations(db, directory, project_root)
-        .iter()
-        .map(|configuration| {
-            let stop = configuration.directory.as_deref();
-            let conftests = initial_conftests(db, request_file.program(db), directory, stop);
-            let mut session = session(db, request_file, configuration, &conftests);
-            if session.unreadable.is_none()
-                && let Some(conftest) =
-                    initial_conftest_elsewhere(db, request_file, directory, stop)
-            {
-                session.unreadable = Some(UnreadablePlugin::ConftestElsewhere(conftest));
-            }
-            session.conftests = conftests.into_iter().rev().collect();
-            session
-        })
-        .collect()
+    pytest_configurations(
+        db,
+        directory,
+        project_root(db, request_file.program(db), directory),
+    )
+    .iter()
+    .map(|configuration| {
+        let stop = configuration.directory.as_deref();
+        let conftests = initial_conftests(db, request_file.program(db), directory, stop);
+        let mut session = session(db, request_file, configuration, &conftests);
+        if session.unreadable.is_none()
+            && let Some(conftest) = initial_conftest_elsewhere(db, request_file, directory, stop)
+        {
+            session.unreadable = Some(UnreadablePlugin::ConftestElsewhere(conftest));
+        }
+        session.conftests = conftests.into_iter().rev().collect();
+        session
+    })
+    .collect()
 }
 
 /// the session that runs `request_file` under one configuration
@@ -342,7 +348,15 @@ fn session<'db>(
     }
     session.register_legacy_testdir_plugin();
 
-    session.finish(configuration.asyncio_mode)
+    let mut plugins = session.finish(configuration.asyncio_mode);
+    plugins.usefixtures = match configuration.options {
+        Some(options) => options
+            .usefixtures
+            .values(&[])
+            .map(|names| names.into_iter().map(Name::new).collect()),
+        None => Some(Box::default()),
+    };
+    plugins
 }
 
 /// every plugin module installed in `program`'s environment: the core plugins and the
@@ -962,6 +976,7 @@ impl<'db> Session<'db> {
             awaited_fixtures,
             item_hooks,
             conftests: Box::default(),
+            usefixtures: Some(Box::default()),
         }
     }
 }
