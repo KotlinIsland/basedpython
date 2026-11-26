@@ -48,13 +48,15 @@ use std::cmp::Ordering;
 use itertools::Either;
 use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
+use ruff_python_ast::helpers::TypeModifier;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::{self as ast, name::Name};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use ty_module_resolver::{
     ImportingFile, KnownModule, ModuleName, SearchPath, file_to_module, resolve_module,
-    resolve_module_for_import_from, resolve_real_module, stub_file_to_real_module,
+    resolve_module_for_import_from, resolve_real_module, resolve_real_module_confident,
+    stub_file_to_real_module,
 };
 use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
 use ty_python_core::scope::{FileScopeId, ScopeId, ScopeKind};
@@ -66,10 +68,12 @@ use super::is_available_definition;
 use super::plugins::{PluginScope, installed_plugins, session_plugins};
 use crate::lexical_name_path::lexical_name_path_for_definition;
 use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
+use crate::place::known_module_symbol;
 use crate::types::function::{FunctionType, KnownFunction};
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
 use crate::types::{
-    ClassBase, ClassLiteral, KnownClass, ProgramEnvironment, Type, may_exist_at_runtime,
+    ClassBase, ClassLiteral, KnownClass, ProgramEnvironment, RestrictedType, Type, binding_type,
+    may_exist_at_runtime,
 };
 use crate::{Db, FxIndexMap, FxIndexSet};
 
@@ -430,7 +434,17 @@ enum UnreadBinding {
     AnyName,
 }
 
+/// What a binding that is not a recognized fixture declaration may expose: what its kind of
+/// definition allows, unless its type rules out a fixture object.
 fn unread_binding<'db>(db: &'db dyn Db, definition: Definition<'db>) -> UnreadBinding {
+    match unread_binding_by_kind(db, definition) {
+        UnreadBinding::NotAFixture => UnreadBinding::NotAFixture,
+        _ if !may_hold_fixture_object(db, definition) => UnreadBinding::NotAFixture,
+        binding => binding,
+    }
+}
+
+fn unread_binding_by_kind<'db>(db: &'db dyn Db, definition: Definition<'db>) -> UnreadBinding {
     let module = parsed_module(db, definition.python_file(db)).load(db);
     match definition.kind(db) {
         // Neither a class nor a module is a fixture object.
@@ -786,7 +800,7 @@ pub(super) fn module_binding_may_hold_unread_fixture<'db>(
         return false;
     }
     let module = parsed_module(db, definition.python_file(db)).load(db);
-    match definition.kind(db) {
+    let by_kind = match definition.kind(db) {
         DefinitionKind::Class(_) | DefinitionKind::Import(_) => false,
         DefinitionKind::Function(function) => !function.node(&module).decorator_list.is_empty(),
         DefinitionKind::ImportFrom(_) | DefinitionKind::StarImport(_) => !matches!(
@@ -794,7 +808,118 @@ pub(super) fn module_binding_may_hold_unread_fixture<'db>(
             UnreadBinding::NotAFixture
         ),
         _ => true,
+    };
+    by_kind && may_hold_fixture_object(db, definition)
+}
+
+/// Returns whether the value `definition` binds may be an object pytest takes for a fixture, as
+/// far as its type says.
+///
+/// From pytest 8.4.0, `FixtureManager.parsefactories` registers an attribute as a fixture only when
+/// `type(value) is FixtureFunctionDefinition`, and only `pytest.fixture` makes one, so a value whose
+/// type is disjoint from exactly that class is not a fixture:
+///
+/// ```py
+/// from typing import Literal  # a special form
+/// from pathlib import Path  # a class
+/// ScopeName = Literal["session", "function"]  # a type alias
+/// _T = TypeVar("_T")  # a type variable
+/// LOCK_TIMEOUT = 60 * 60  # an `int`
+/// ```
+///
+/// Before 8.4.0 pytest takes any object whose `_pytestfixturefunction` attribute holds a fixture
+/// marker, and most objects can be given an attribute at runtime, so with an earlier or unknown
+/// version every value may be one.
+///
+/// Inferring the binding may infer the body of a fixture whose parameters are looked up among the
+/// bindings of this very module, as in `alias = fixture` where `fixture` requests `alias`, so the
+/// two meet in a cycle. A value that may be a fixture is the right thing to start that fixpoint
+/// from: it only leaves requests unreported.
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| true)]
+fn may_hold_fixture_object<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    let program = definition.program_file(db).program(db);
+    let Some(fixture_object) = fixture_object_type(db, program) else {
+        return true;
+    };
+    let env = ProgramEnvironment::from_definition(definition);
+    !binding_type(db, definition).is_disjoint_from(db, &env, fixture_object)
+}
+
+/// The type of the objects the installed pytest takes for fixtures, `final FixtureFunctionDefinition`,
+/// when it is 8.4.0 or later: see [`may_hold_fixture_object`].
+#[salsa::tracked(returns(copy), heap_size = ruff_memory_usage::heap_size)]
+fn fixture_object_type<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<Type<'db>> {
+    if !installed_pytest_decides_fixtures_by_type(db, program) {
+        return None;
     }
+    let env = ProgramEnvironment::from_program(program);
+    let Type::ClassLiteral(class) = known_module_symbol(
+        db,
+        &env,
+        KnownModule::PytestFixtures,
+        "FixtureFunctionDefinition",
+    )
+    .place
+    .ignore_possibly_undefined()?
+    else {
+        return None;
+    };
+    let instance = Type::ClassLiteral(class).to_instance_approximation(db, &env)?;
+    Some(RestrictedType::from_type_expression(
+        db,
+        &env,
+        TypeModifier::Final,
+        instance,
+    ))
+}
+
+/// Returns whether the installed pytest is 8.4.0 or later, read off the `version_tuple` its
+/// `_pytest._version` module records, which is where `pytest.__version__` comes from:
+///
+/// ```py
+/// __version_tuple__ = version_tuple = (9, 2, 0)
+/// ```
+///
+/// A pre-release of 8.4.0 is not taken for one, nor is a version that is not a literal tuple.
+fn installed_pytest_decides_fixtures_by_type<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
+    let Some(module) = resolve_real_module_confident(
+        db,
+        program.resolver_environment(db),
+        &KnownModule::PytestVersion.name(),
+    )
+    .filter(|module| module.is_known(db, KnownModule::PytestVersion)) else {
+        return false;
+    };
+    let Some(file) = module.file(db) else {
+        return false;
+    };
+    let file = program.program_file(db, file);
+    let Some(definition) = end_of_scope_definition(db, file, "version_tuple") else {
+        return false;
+    };
+    let DefinitionKind::Assignment(assignment) = definition.kind(db) else {
+        return false;
+    };
+    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    let ast::Expr::Tuple(tuple) = assignment.value(&parsed) else {
+        return false;
+    };
+    let number = |element: Option<&ast::Expr>| match element? {
+        ast::Expr::NumberLiteral(ast::ExprNumberLiteral {
+            value: ast::Number::Int(int),
+            ..
+        }) => int.as_u64(),
+        _ => None,
+    };
+    let (Some(major), Some(minor), Some(patch)) = (
+        number(tuple.elts.first()),
+        number(tuple.elts.get(1)),
+        number(tuple.elts.get(2)),
+    ) else {
+        return false;
+    };
+    // `(8, 4, 0, "rc1")` is a pre-release of 8.4.0, while `(8, 4, 1, "dev2")` comes after it
+    (major, minor) > (8, 4) || (major, minor) == (8, 4) && (patch > 0 || tuple.elts.len() == 3)
 }
 
 /// Finds the fixtures declared in the functions of a module, which a call of those functions may
@@ -919,7 +1044,8 @@ pub(super) fn fixtures_declared_in_functions<'db>(
 /// A module may also hold a fixture declared in one of its functions: see
 /// [`fixtures_declared_in_functions`].
 ///
-/// This is decided by the kind of definition, inferring nothing but decorators and imports: see
+/// This is decided by the kind of definition, inferring only decorators and imports, and then by
+/// the binding's type, which pytest 8.4 and later decide by: see [`may_hold_fixture_object`] and
 /// [`exposure_may_exist_at_runtime`].
 #[salsa::tracked(
     returns(ref),

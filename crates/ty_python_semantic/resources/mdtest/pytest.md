@@ -4726,6 +4726,371 @@ def test_it(gadget) -> None:  # no diagnostic
     ...
 ```
 
+### From pytest 8.4 only a fixture object is a fixture
+
+From pytest 8.4, an attribute is a fixture only when its value is exactly a
+`FixtureFunctionDefinition`, which only `pytest.fixture` makes. A binding whose type rules that out
+holds no fixture, whatever kind of value it is: a type alias, a class, a number, or what a function
+annotated to return something else returns. One whose type does not rule it out may still hold one.
+The installed version is read off `_pytest._version`:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/pytest_typed.py`:
+
+```py
+from pathlib import Path
+from typing import Literal
+
+from missing import unknown
+from pytest_typed_helpers import count
+
+ScopeName = Literal["session", "function"]
+PathAlias = Path
+LIMIT = 60 * 60
+counted = count()
+```
+
+`/.venv/<path-to-site-packages>/pytest_typed_helpers.py`:
+
+```py
+from typing import Any
+
+def count() -> int:
+    return 1
+
+def make() -> Any:
+    return 1
+```
+
+`/.venv/<path-to-site-packages>/pytest_typed-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+typed = pytest_typed
+```
+
+`test_typed.py`:
+
+```py
+# error: [unknown-fixture] "No fixture named `ScopeName` is defined"
+def test_type_alias(ScopeName) -> None: ...
+
+# error: [unknown-fixture] "No fixture named `PathAlias` is defined"
+def test_class(PathAlias) -> None: ...
+
+# error: [unknown-fixture] "No fixture named `LIMIT` is defined"
+def test_computed(LIMIT) -> None: ...
+
+# error: [unknown-fixture] "No fixture named `counted` is defined"
+def test_returned(counted) -> None: ...
+def test_unknown(unknown) -> None:  # no diagnostic
+    ...
+```
+
+A test module or `conftest.py` is read the same way:
+
+`local/conftest.py`:
+
+```py
+from pytest_typed import ScopeName as imported_alias
+from pytest_typed_helpers import count, make
+
+counted_here = count()
+made_here = make()
+```
+
+`local/test_local.py`:
+
+```py
+# error: [unknown-fixture] "No fixture named `counted_here` is defined"
+def test_returned(counted_here) -> None: ...
+
+# error: [unknown-fixture] "No fixture named `imported_alias` is defined"
+def test_imported(imported_alias) -> None: ...
+def test_any(made_here) -> None:  # no diagnostic
+    ...
+```
+
+### A binding of a fixture that requests it
+
+A binding that holds a fixture object may be a fixture of its own name, even when the fixture it
+holds requests it, which pytest reports at runtime as a recursive dependency. Its type depends on
+the fixture's, which depends on the fixture's body, where the request is looked up. The test module
+comes first, so that it is checked first and asks for the binding from inside that body:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`test_recursive.py`:
+
+```py
+def test_alias(alias, requests_alias) -> None:  # no diagnostic
+    ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def requests_alias(alias):
+    return alias
+
+alias = requests_alias
+```
+
+### Before pytest 8.4 any value may be a fixture
+
+Earlier versions take any object whose `_pytestfixturefunction` attribute holds a fixture marker,
+and most objects can be given an attribute at runtime, so a binding's type rules nothing out:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 3, 5)
+```
+
+`/.venv/<path-to-site-packages>/pytest_typed.py`:
+
+```py
+from pathlib import Path
+from typing import Literal
+
+from missing import unknown
+from pytest_typed_helpers import count
+
+ScopeName = Literal["session", "function"]
+PathAlias = Path
+LIMIT = 60 * 60
+counted = count()
+```
+
+`/.venv/<path-to-site-packages>/pytest_typed_helpers.py`:
+
+```py
+from typing import Any
+
+def count() -> int:
+    return 1
+
+def make() -> Any:
+    return 1
+```
+
+`/.venv/<path-to-site-packages>/pytest_typed-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+typed = pytest_typed
+```
+
+`test_typed.py`:
+
+```py
+def test_type_alias(ScopeName) -> None:  # no diagnostic
+    ...
+def test_returned(counted) -> None:  # no diagnostic
+    ...
+```
+
+### A pre-release of pytest 8.4.0 is read as an earlier version
+
+A pre-release of 8.4.0 may predate the change, so a binding's type rules nothing out there either:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 4, 0, "rc1")
+```
+
+`/.venv/<path-to-site-packages>/pytest_typed.py`:
+
+```py
+def count() -> int:
+    return 1
+
+counted = count()
+```
+
+`/.venv/<path-to-site-packages>/pytest_typed-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+typed = pytest_typed
+```
+
+`test_typed.py`:
+
+```py
+def test_returned(counted) -> None:  # no diagnostic
+    ...
+```
+
 ### A later plugin's binding that may be a fixture shadows an earlier plugin's fixture
 
 ```toml

@@ -355,6 +355,8 @@ pub enum KnownModule {
     PytestFixtures,
     #[strum(serialize = "_pytest.mark.structures")]
     PytestMarkStructures,
+    #[strum(serialize = "_pytest._version")]
+    PytestVersion,
     #[strum(serialize = "pytest_asyncio.plugin")]
     PytestAsyncioPlugin,
     #[strum(serialize = "anyio.pytest_plugin")]
@@ -434,6 +436,7 @@ impl KnownModule {
             Self::PytestConfig => "_pytest.config",
             Self::PytestFixtures => "_pytest.fixtures",
             Self::PytestMarkStructures => "_pytest.mark.structures",
+            Self::PytestVersion => "_pytest._version",
             Self::PytestAsyncioPlugin => "pytest_asyncio.plugin",
             Self::AnyioPytestPlugin => "anyio.pytest_plugin",
             Self::SqlalchemyOrmBase => "sqlalchemy.orm.base",
@@ -503,6 +506,7 @@ impl KnownModule {
             | Self::PytestConfig
             | Self::PytestFixtures
             | Self::PytestMarkStructures
+            | Self::PytestVersion
             | Self::PytestAsyncioPlugin
             | Self::AnyioPytestPlugin
             | Self::SqlalchemyOrmBase
