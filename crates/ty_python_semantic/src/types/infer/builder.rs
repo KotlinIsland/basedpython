@@ -16601,6 +16601,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             fallback_place = Place::bound(bound).into();
         }
 
+        // a django model's reverse accessors, where the modules that may declare a relation to
+        // it can't all be read, may hold any name
+        if fallback_place.place.is_undefined()
+            && let Some(ty) =
+                crate::types::dedicated::django::open_model_attribute(db, env, value_type, &attr.id)
+        {
+            fallback_place = Place::bound(ty).into();
+        }
+
         let attr_name = &attr.id;
         let lookup_result = fallback_place.into_lookup_result(db, env);
         let resolved_type = lookup_result.unwrap_or_else(|lookup_err| {

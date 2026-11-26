@@ -4,6 +4,10 @@ Types come from the `django-stubs` PEP 561 package. The stubs are designed aroun
 these tests record what works plugin-free, and what ty's dedicated django support re-derives (see
 `docs/basedpython/frameworks/django.md`).
 
+A model lacks a name only where every module that may declare a relation to it is known, which takes
+a settings module whose installed apps can all be read. So the tests that assert a missing attribute
+or field install the code they check as an app, with a `manage.py` naming a `settings.py`.
+
 ```toml
 [environment]
 python-version = "3.13"
@@ -274,6 +278,22 @@ def _(ebook: Ebook):
 
 An explicit primary key determines the type of `pk` and prevents Django from adding `id`.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 from django.db import models
 
@@ -286,23 +306,17 @@ def _(book: Book):
 
     # This is an error now, `id` is not created when a custom primary key is defined.
     book.id  # error: [missing-attribute]
-```
 
-Subclassing a model with a custom primary key inherits the primary key behavior and does not
-introduce an automatic `id` field.
-
-```py
+# Subclassing a model with a custom primary key inherits the primary key behavior and does not
+# introduce an automatic `id` field.
 class Ebook(Book):
     pass
 
 def _(ebook: Ebook):
     reveal_type(ebook.isbn)  # revealed: str
     ebook.id  # error: [missing-attribute]
-```
 
-An instance read back from a queryset is no different, and the diagnostic names the model:
-
-```py
+# An instance read back from a queryset is no different, and the diagnostic names the model:
 class Sku(models.Model):
     code = models.CharField(max_length=10, primary_key=True)
 
@@ -337,6 +351,22 @@ When a `OneToOneField` or `ForeignKey` is the primary key, `pk` has the value ty
 model's primary key. In the following example, `Book.id` is a UUID field, so `Ebook.pk` and
 `Review.pk` have type `UUID`, while their `book` attributes have type `Book`.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 from django.db import models
 
@@ -360,13 +390,10 @@ def _(ebook: Ebook, review: Review):
     reveal_type(review.book_id)  # revealed: UUID
     reveal_type(review.pk)  # revealed: UUID
     review.id  # error: [missing-attribute]
-```
 
-With `to_field`, both `pk` and `<field>_id` have the referenced field's value type, even when it
-differs from the related model's primary key. Here, `to_field="isbn"` makes `pk` and `book_id` have
-type `str`, while `Book.pk` still has type `UUID`.
-
-```py
+# With `to_field`, both `pk` and `<field>_id` have the referenced field's value type, even when it
+# differs from the related model's primary key. Here, `to_field="isbn"` makes `pk` and `book_id` have
+# type `str`, while `Book.pk` still has type `UUID`.
 class EbookByIsbn(models.Model):
     book = models.OneToOneField(Book, to_field="isbn", on_delete=models.CASCADE, primary_key=True)
 
@@ -392,6 +419,22 @@ def _(book: Book, ebook: EbookByIsbn, review: ReviewByIsbn):
 A `ForeignKey` field `author` can be used to access the referenced `Author` instance via `.author`.
 It also creates an `.author_id` attribute which contains that instance's primary-key value:
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 from django.db import models
 
@@ -411,20 +454,14 @@ def _(book: Book):
 
     book.editor = None
     book.author = None  # error: [invalid-assignment]
-```
 
-A `ForeignKey` adds a reverse accessor to the related model. By default, its name is the lowercase
-source model name followed by `_set`. The `related_name` parameter overrides this name:
-
-```py
+# A `ForeignKey` adds a reverse accessor to the related model. By default, its name is the lowercase
+# source model name followed by `_set`. The `related_name` parameter overrides this name:
 def _(author: Author):
     reveal_type(author.book_set.all())  # revealed: QuerySet[Book, Book]
     reveal_type(author.edited_books.all())  # revealed: QuerySet[Book, Book]
-```
 
-Setting `related_name="+"` disables the reverse accessor:
-
-```py
+# Setting `related_name="+"` disables the reverse accessor:
 class Review(models.Model):
     reviewer = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="+")
 
@@ -535,8 +572,21 @@ Article(views=1)  # error: [unknown-argument]
 ## Reverse accessors
 
 `author.book_set` is defined by `Book`, not `Author`: ty synthesizes reverse accessors from the
-to-one relation fields of models in the *same module* (the standard `models.py` layout).
-Cross-module relations degrade to unresolved attributes.
+relation fields declared to a model.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -563,12 +613,149 @@ reveal_type(author.profile)  # revealed: Profile
 author.proofreader_set
 ```
 
+## Reverse accessors of relations in other modules
+
+A relation declared in another module adds its accessor and its query name as well, where django
+imports that module as it is set up: the modules of the apps the settings install, and what they
+import. A string names its model by app label.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["library", "reviews"]
+```
+
+`library/__init__.py`:
+
+```py
+```
+
+`library/models.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+```
+
+`reviews/__init__.py`:
+
+```py
+```
+
+`reviews/models.py`:
+
+```py
+from django.db import models
+from library.models import Author
+
+class Review(models.Model):
+    text = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="reviews")
+
+class Mention(models.Model):
+    author = models.ForeignKey("library.Author", on_delete=models.CASCADE)
+```
+
+`library/views.py`:
+
+```py
+from library.models import Author
+
+def _(author: Author):
+    reveal_type(author.reviews)  # revealed: RelatedManager[Review]
+    reveal_type(author.mention_set)  # revealed: RelatedManager[Mention]
+
+    Author.objects.filter(reviews__text="x", mention__id=1)  # no diagnostic
+
+    # error: [invalid-field-lookup] "Model `Review` has no field `txet` (in lookup `reviews__txet`)"
+    Author.objects.filter(reviews__txet="x")
+
+    # error: [missing-attribute]
+    author.review_set
+```
+
+## Reverse accessors of relations an installed library declares
+
+An installed app's models are read from its source, as django imports them: django's own admin
+declares `LogEntry.user` as a relation to `settings.AUTH_USER_MODEL`, which gives the project's user
+model its `logentry_set`.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "accounts",
+]
+AUTH_USER_MODEL = "accounts.Customer"
+```
+
+`accounts/__init__.py`:
+
+```py
+```
+
+`accounts/models.py`:
+
+```py
+from django.contrib.auth.models import AbstractUser
+
+class Customer(AbstractUser):
+    pass
+```
+
+`accounts/views.py`:
+
+```py
+from accounts.models import Customer
+
+def _(customer: Customer):
+    reveal_type(customer.logentry_set)  # revealed: RelatedManager[LogEntry]
+
+    # error: [missing-attribute]
+    customer.entry_set
+```
+
 ## Reverse accessors of inherited relations
 
 A relation an abstract model declares belongs to each concrete model inheriting it, and a
 `Meta.default_related_name` names the accessor of every relation that gives no `related_name`. A
 model inheriting from a concrete model gets a one-to-one link to it, so the parent has an accessor
 named after the child.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -614,6 +801,22 @@ author.note_set
 A relation to `"self"` points at the model declaring it, so that model gets the reverse accessor,
 named as for any other relation.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 from django.db import models
 
@@ -650,12 +853,9 @@ reveal_type(category.subcategories)  # revealed: RelatedManager[Category]
 
 # error: [missing-attribute]
 category.category_set
-```
 
-A many-to-many relation to `"self"` is symmetrical unless `symmetrical=False` says otherwise, and a
-symmetrical one has no reverse side: the related name django gives it ends in `+`.
-
-```py
+# A many-to-many relation to `"self"` is symmetrical unless `symmetrical=False` says otherwise, and a
+# symmetrical one has no reverse side: the related name django gives it ends in `+`.
 from django.db import models
 
 class Person(models.Model):
@@ -672,12 +872,9 @@ reveal_type(person.following)  # revealed: ManyRelatedManager[Person, Unknown]
 person.person_set
 
 reveal_type(Fan.objects.get(pk=1).fan_set)  # revealed: ManyRelatedManager[Fan, Unknown]
-```
 
-The model's own name names it too, in any case, as django's app registry looks a model up by its
-name in lower case. Only `"self"` makes a many-to-many relation symmetrical by default.
-
-```py
+# The model's own name names it too, in any case, as django's app registry looks a model up by its
+# name in lower case. Only `"self"` makes a many-to-many relation symmetrical by default.
 from django.db import models
 
 class Folder(models.Model):
@@ -694,13 +891,10 @@ reveal_type(Contact.objects.get(pk=1).contact_set)  # revealed: ManyRelatedManag
 
 # error: [missing-attribute]
 Peer.objects.get(pk=1).peer_set
-```
 
-An `"app_label.Model"` reference names the model when the label is the model's own: its
-`Meta.app_label`, or else the label of the app containing its module, which the app registry
-decides. Without a `Meta.app_label`, the accessor may be there.
-
-```py
+# An `"app_label.Model"` reference names the model when the label is the model's own: its
+# `Meta.app_label`, or else the label of the app containing its module, which the app registry
+# decides. Without a `Meta.app_label`, the accessor may be there.
 from django.db import models
 
 class Labelled(models.Model):
@@ -724,12 +918,9 @@ reveal_type(Unlabelled.objects.get(pk=1).kids)  # revealed: RelatedManager[Unlab
 # `shop.Moved` is another app's model
 # error: [missing-attribute]
 Moved.objects.get(pk=1).kids
-```
 
-A relation to `"self"` declared on an abstract model is copied to each concrete model inheriting it,
-and points at that model.
-
-```py
+# A relation to `"self"` declared on an abstract model is copied to each concrete model inheriting it,
+# and points at that model.
 from django.db import models
 
 class Tree(models.Model):
@@ -758,9 +949,29 @@ section.tree_set
 
 ## Reverse accessors named with the app label
 
-django formats a related name with the declaring model's app label too. A model's `Meta.app_label`
-gives that label; otherwise it is the label of the app containing the model's module, which the app
-registry decides, so an accessor some label makes the related name spell may be there.
+django formats a related name with the declaring model's app label too: the label its `Meta` gives,
+or else the label of the installed app containing its module, which the app registry gives.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["blog"]
+```
+
+`blog/__init__.py`:
+
+```py
+```
+
+`blog/models.py`:
 
 ```py
 from django.db import models
@@ -777,24 +988,26 @@ class Pin(models.Model):
     parent = models.ForeignKey("self", null=True, on_delete=models.CASCADE, related_name="%(app_label)s_children")
 
     class Meta:
-        app_label = "blog"
+        app_label = "news"
 
 author = Author.objects.get(pk=1)
 reveal_type(author.blog_comment_set)  # revealed: RelatedManager[Comment]
-reveal_type(author.news_comment_set)  # revealed: RelatedManager[Comment]
 reveal_type(Comment.objects.get(pk=1).blog_replies)  # revealed: RelatedManager[Comment]
+
+# error: [missing-attribute]
+author.news_comment_set
 
 # error: [missing-attribute]
 author.comment_set
 
-reveal_type(author.blog_pins)  # revealed: RelatedManager[Pin]
-reveal_type(Pin.objects.get(pk=1).blog_children)  # revealed: RelatedManager[Pin]
+reveal_type(author.news_pins)  # revealed: RelatedManager[Pin]
+reveal_type(Pin.objects.get(pk=1).news_children)  # revealed: RelatedManager[Pin]
 
 # error: [missing-attribute]
-author.news_pins
+author.blog_pins
 
 # error: [missing-attribute]
-Pin.objects.get(pk=1).news_children
+Pin.objects.get(pk=1).blog_children
 ```
 
 ## Reverse accessors of a field class of the project's own
@@ -803,6 +1016,22 @@ A field class whose `__init__` hands its arguments on to django's constructor is
 keyword it sets in the `**kwargs` it hands on replaces the caller's, one it gives a default with
 `setdefault` keeps the caller's, and a parameter of its own reaches django's as it is handed on, its
 default included.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
 
 ```py
 from typing import Any
@@ -860,11 +1089,8 @@ author.memo_set
 
 # error: [invalid-field-lookup] "Model `Author` has no field `memo` (in lookup `memo__id`)"
 Author.objects.filter(memo__id=1)
-```
 
-The commonest such class hands on whatever it is given, positional arguments included.
-
-```py
+# The commonest such class hands on whatever it is given, positional arguments included.
 from typing import Any
 
 from django.db import models
@@ -913,6 +1139,20 @@ literal field-name arguments against the model's fields — the plugin's biggest
 statically. Unknown lookups, relations to unresolved models, and non-literal keys are skipped rather
 than risk a false positive.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.db import models
 
@@ -959,6 +1199,20 @@ Book.objects.filter(author__nonfield="x")
 `defaults` and `create_defaults` carry the values to apply on create; they are django's own
 keywords, not lookups, so they name no field and are not resolved as one.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.db import models
 
@@ -994,6 +1248,20 @@ Without a `related_name`, the query name is the declaring model's name in lower 
 the accessor is `book_set`. The lookup continues on the declaring model, so a typo after the
 relation is reported against that model.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.db import models
 
@@ -1027,6 +1295,20 @@ A `related_name` names the accessor and the query name both; a `related_query_na
 query name alone. A related name ending in `+` hides the accessor, but a `related_query_name` beside
 it still names the relation in lookups.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.db import models
 
@@ -1058,6 +1340,22 @@ Shelf.objects.filter(item__name="x")
 The arguments are bound to the parameters of the field's constructor, so a related name is read
 wherever the constructor takes it.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 from django.db import models
 
@@ -1074,11 +1372,8 @@ Shelf.objects.filter(spare__name="x")  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Shelf` has no field `item` (in lookup `item__name`)"
 Shelf.objects.filter(item__name="x")
-```
 
-A `ForeignObject` takes its related name after the fields it joins on.
-
-```py
+# A `ForeignObject` takes its related name after the fields it joins on.
 class Label(models.Model):
     shelf_ref = models.IntegerField()
     shelf = models.ForeignObject(Shelf, models.CASCADE, ["shelf_ref"], ["id"], None, "labels")
@@ -1094,6 +1389,20 @@ Shelf.objects.filter(label__id=1)
 A dictionary splatted into the call may hold a related name, so no name a lookup spans the relation
 by is reported on the model it points at. The model is still read from the call, and lookups on
 other models are checked as before.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from typing import Any
@@ -1122,6 +1431,20 @@ Author.objects.filter(item__id=1)
 A subclass of a relation field that defines no constructor of its own binds its arguments as
 django's does.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.db import models
 
@@ -1147,6 +1470,22 @@ A field class that defines its own constructor is read through it, as it hands i
 django's: here `"writings"` reaches django's `related_name`, so `book` is not a name of the
 relation's.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 from django.db import models
 
@@ -1166,12 +1505,9 @@ Author.objects.filter(writings__title="x")  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Author` has no field `book` (in lookup `book__title`)"
 Author.objects.filter(book__title="x")
-```
 
-A constructor that hands on whatever it is given, a default for `on_delete` aside, is read the same
-way, the model it points at included.
-
-```py
+# A constructor that hands on whatever it is given, a default for `on_delete` aside, is read the same
+# way, the model it points at included.
 from typing import Any
 
 class Publisher(models.Model):
@@ -1192,6 +1528,20 @@ Author.objects.filter(magazine__id=1)
 ```
 
 ### Many-to-many and one-to-one relations
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -1219,6 +1569,22 @@ Tag.objects.filter(articles__titel="x")
 A relation to `"self"` is declared to the model itself, so a lookup on that model spans it. A
 symmetrical many-to-many relation has no query name a lookup can use.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 from django.db import models
 
@@ -1237,12 +1603,9 @@ Person.objects.filter(following__nmae="x")
 
 # error: [invalid-field-lookup] "Model `Person` has no field `person` (in lookup `person__name`)"
 Person.objects.filter(person__name="x")
-```
 
-A relation to `"self"` an abstract model declares relates each concrete model inheriting it to
-itself.
-
-```py
+# A relation to `"self"` an abstract model declares relates each concrete model inheriting it to
+# itself.
 from django.db import models
 
 class Tree(models.Model):
@@ -1270,6 +1633,20 @@ A model's `Meta.default_related_name` is the related name of each of its relatio
 django formats a related name with the declaring model's names, so `%(class)s` reads as the model's
 name in lower case. A relation an abstract model declares belongs to each concrete model inheriting
 it.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -1306,8 +1683,29 @@ Author.objects.filter(stamped_stamps__body="x")
 
 ### A related name with the app label
 
-`%(app_label)s` comes from the app registry, so a name with it is matched against every label: a
-segment it could spell is not reported, and nothing is said about what follows it.
+A query name with `%(app_label)s` is formatted with the declaring model's app label, as an accessor
+name is.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["blog"]
+```
+
+`blog/__init__.py`:
+
+```py
+```
+
+`blog/models.py`:
 
 ```py
 from django.db import models
@@ -1319,35 +1717,24 @@ class Comment(models.Model):
     text = models.CharField(max_length=100)
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="%(app_label)s_%(class)s_set")
 
-Author.objects.filter(blog_comment_set__text="x")  # no diagnostic
-Author.objects.filter(blog_comment_set__txet="x")  # no diagnostic
-
-# error: [invalid-field-lookup] "Model `Author` has no field `comment_set` (in lookup `comment_set__text`)"
-Author.objects.filter(comment_set__text="x")
-```
-
-A model's `Meta.app_label` gives the label, so a related name with it is read in full.
-
-```py
-from django.db import models
-
-class Author(models.Model):
-    name = models.CharField(max_length=100)
-
 class Pin(models.Model):
     text = models.CharField(max_length=100)
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="%(app_label)s_pins")
 
     class Meta:
-        app_label = "blog"
+        app_label = "news"
 
-Author.objects.filter(blog_pins__text="x")  # no diagnostic
+Author.objects.filter(blog_comment_set__text="x")  # no diagnostic
+Author.objects.filter(news_pins__text="x")  # no diagnostic
 
-# error: [invalid-field-lookup] "Model `Pin` has no field `txet` (in lookup `blog_pins__txet`)"
-Author.objects.filter(blog_pins__txet="x")
+# error: [invalid-field-lookup] "Model `Comment` has no field `txet` (in lookup `blog_comment_set__txet`)"
+Author.objects.filter(blog_comment_set__txet="x")
 
-# error: [invalid-field-lookup] "Model `Author` has no field `news_pins` (in lookup `news_pins__text`)"
-Author.objects.filter(news_pins__text="x")
+# error: [invalid-field-lookup] "Model `Author` has no field `comment_set` (in lookup `comment_set__text`)"
+Author.objects.filter(comment_set__text="x")
+
+# error: [invalid-field-lookup] "Model `Author` has no field `blog_pins` (in lookup `blog_pins__text`)"
+Author.objects.filter(blog_pins__text="x")
 ```
 
 ### Multi-table inheritance
@@ -1355,6 +1742,22 @@ Author.objects.filter(news_pins__text="x")
 A model inheriting from a concrete model is linked to it by a one-to-one field django adds, whose
 query name is the child's name. A child's lookups also span the relations declared to its parent,
 except the parent's links to its children.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
 
 ```py
 from django.db import models
@@ -1373,12 +1776,9 @@ Restaurant.objects.filter(review__id=1)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Restaurant` has no field `sets` (in lookup `restaurant__sets`)"
 Place.objects.filter(restaurant__sets=1)
-```
 
-The link is a field of the child's, named after the parent, with the `_id` attribute every
-one-to-one field has.
-
-```py
+# The link is a field of the child's, named after the parent, with the `_id` attribute every
+# one-to-one field has.
 restaurant = Restaurant.objects.get(pk=1)
 reveal_type(restaurant.place_ptr)  # revealed: Place
 reveal_type(restaurant.place_ptr_id)  # revealed: int
@@ -1388,13 +1788,10 @@ Restaurant(place_ptr_id=1, seats=4)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Place` has no field `nme` (in lookup `place_ptr__nme`)"
 Restaurant.objects.filter(place_ptr__nme="x")
-```
 
-django leaves a parent's links out of the relations its children inherit from it, so a child spans
-neither its own link nor its siblings' — whether django adds the link or the child declares it with
-`parent_link=True` — and a grandchild spans neither its parent's link nor its grandparent's.
-
-```py
+# django leaves a parent's links out of the relations its children inherit from it, so a child spans
+# neither its own link nor its siblings' — whether django adds the link or the child declares it with
+# `parent_link=True` — and a grandchild spans neither its parent's link nor its grandparent's.
 class Bar(Place):
     taps = models.IntegerField()
 
@@ -1423,12 +1820,9 @@ Pizzeria.objects.filter(restaurant__seats=1)
 
 # error: [invalid-field-lookup] "Model `Pizzeria` has no field `pizzeria` (in lookup `pizzeria__ovens`)"
 Pizzeria.objects.filter(pizzeria__ovens=1)
-```
 
-A grandchild has its own link to its parent, and the link its parent has to the grandparent. A child
-that declares its link has no other.
-
-```py
+# A grandchild has its own link to its parent, and the link its parent has to the grandparent. A child
+# that declares its link has no other.
 reveal_type(Pizzeria.objects.get(pk=1).restaurant_ptr)  # revealed: Restaurant
 reveal_type(Pizzeria.objects.get(pk=1).place_ptr_id)  # revealed: int
 Pizzeria.objects.filter(place_ptr__name="x")  # no diagnostic
@@ -1436,12 +1830,9 @@ Cafe.objects.filter(place__name="x")  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Cafe` has no field `place_ptr` (in lookup `place_ptr__id`)"
 Cafe.objects.filter(place_ptr__id=1)
-```
 
-A link whose `parent_link` can't be read may be either, so a child reports neither its name nor that
-of the link django would add in its place.
-
-```py
+# A link whose `parent_link` can't be read may be either, so a child reports neither its name nor that
+# of the link django would add in its place.
 def is_link() -> bool:
     return True
 
@@ -1450,23 +1841,17 @@ class Diner(Place):
 
 Restaurant.objects.filter(diner_link__id=1)  # no diagnostic
 Diner.objects.filter(place_ptr__id=1)  # no diagnostic
-```
 
-A link whose `to` is a string may point at any model, so here too a child reports neither its name
-nor that of the link django would add in its place.
-
-```py
+# A link whose `to` is a string may point at any model, so here too a child reports neither its name
+# nor that of the link django would add in its place.
 class Bistro(Place):
     place = models.OneToOneField("Place", on_delete=models.CASCADE, parent_link=True, related_name="bistro_link")
 
 Bistro.objects.filter(place_ptr__id=1)  # no diagnostic
-```
 
-django adds the link only where the child has no attribute of its name, whether the child's own body
-binds it or a class it inherits from does. A child that has one has no link, nor the link's `_id`
-attribute, and the parent has no relation back to it.
-
-```py
+# django adds the link only where the child has no attribute of its name, whether the child's own body
+# binds it or a class it inherits from does. A child that has one has no link, nor the link's `_id`
+# attribute, and the parent has no relation back to it.
 class Tavern(Place):
     def place_ptr(self) -> int:
         return 1
@@ -1488,12 +1873,9 @@ Inn.objects.filter(place_ptr=1)
 
 # error: [invalid-field-lookup] "Model `Place` has no field `tavern` (in lookup `tavern__id`)"
 Place.objects.filter(tavern__id=1)
-```
 
-A proxy model shares its parent's table, so django adds no link for it, and its lookups are those of
-the concrete model it stands for, that model's links to its children included.
-
-```py
+# A proxy model shares its parent's table, so django adds no link for it, and its lookups are those of
+# the concrete model it stands for, that model's links to its children included.
 class CheapPlace(Place):
     class Meta:
         proxy = True
@@ -1512,6 +1894,22 @@ CheapPlace.objects.filter(place_ptr__id=1)
 django copies the fields of each abstract model a model inherits from directly, whichever of its
 bases comes first, so the relations an abstract base declares are the child's own beside a concrete
 parent too.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
 
 ```py
 from django.db import models
@@ -1536,14 +1934,11 @@ Author.objects.filter(shop_owned__id=1)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Author` has no field `place_owned` (in lookup `place_owned__id`)"
 Author.objects.filter(place_owned__id=1)
-```
 
-django does not copy a field that a class before the abstract model in the child's mro already has:
-a concrete parent among its own fields, any other class among its attributes. A child that inherits
-the abstract model through a concrete parent first has the parent's field rather than a copy, so the
-relation is the parent's alone.
-
-```py
+# django does not copy a field that a class before the abstract model in the child's mro already has:
+# a concrete parent among its own fields, any other class among its attributes. A child that inherits
+# the abstract model through a concrete parent first has the parent's field rather than a copy, so the
+# relation is the parent's alone.
 class Store(Owned):
     pass
 
@@ -1563,12 +1958,9 @@ Author.objects.filter(outlet_owned__id=1)
 
 # error: [invalid-field-lookup] "Model `Author` has no field `kiosk_owned` (in lookup `kiosk_owned__id`)"
 Author.objects.filter(kiosk_owned__id=1)
-```
 
-A non-field attribute of a concrete parent does not count: django only looks at a concrete parent's
-fields.
-
-```py
+# A non-field attribute of a concrete parent does not count: django only looks at a concrete parent's
+# fields.
 class Venue(models.Model):
     owner = None
 
@@ -1583,6 +1975,20 @@ Author.objects.filter(stall_owned__id=1)  # no diagnostic
 django links an abstract model to the concrete models it inherits from directly as it links a
 concrete one, and the models inheriting from it copy the link with its other fields. Each has the
 link as its own, so the parent has a relation back to each of them.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -1624,6 +2030,20 @@ django registers a relation on the concrete model of the one it points at, and a
 there, so a relation to a proxy model is spanned from the model the proxy stands for and from each
 of its proxies.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.db import models
 
@@ -1658,6 +2078,20 @@ Place.objects.filter(voucher__cod="x")
 A `GenericRelation` is spanned from the model it points at only under its `related_query_name`:
 without one, django hides the relation.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.contrib.contenttypes.fields import GenericForeignKey, GenericRelation
 from django.contrib.contenttypes.models import ContentType
@@ -1691,6 +2125,20 @@ TaggedItem.objects.filter(note__text="x")
 A `ForeignObject` names its target with its `to` argument, and is spanned from there as a foreign
 key is.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.db import models
 
@@ -1715,6 +2163,22 @@ it has made an abstract model, it sets `abstract = False` on the `Meta` it took 
 the documented idiom of a child's `Meta` inheriting its abstract parent's makes a concrete model,
 and the relations it declares are its own.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 from django.db import models
 
@@ -1735,14 +2199,11 @@ Author.objects.filter(child__id=1)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Author` has no field `chld` (in lookup `chld__id`)"
 Author.objects.filter(chld__id=1)
-```
 
-A `Meta` that is not one a model's body defines may have been bound as the `Meta` of an abstract
-model elsewhere, and reset there, so an `abstract = True` read from it may no longer hold. A model
-whose `Meta` inherits one, or is one, may be concrete, and the relations it declares are not
-reported.
-
-```py
+# A `Meta` that is not one a model's body defines may have been bound as the `Meta` of an abstract
+# model elsewhere, and reset there, so an `abstract = True` read from it may no longer hold. A model
+# whose `Meta` inherits one, or is one, may be concrete, and the relations it declares are not
+# reported.
 class AbstractMeta:
     abstract = True
 
@@ -1763,12 +2224,9 @@ class Final(Draft):
 Author.objects.filter(final__id=1)  # no diagnostic
 Author.objects.filter(draft__id=1)  # no diagnostic
 Author.objects.filter(shared__id=1)  # no diagnostic
-```
 
-A model whose abstractness can't be told may declare its relations or not, so their names are not
-reported on the models they point at. On any other model they are.
-
-```py
+# A model whose abstractness can't be told may declare its relations or not, so their names are not
+# reported on the models they point at. On any other model they are.
 def is_abstract() -> bool:
     return True
 
@@ -1782,15 +2240,12 @@ Author.objects.filter(undecided__id=1)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Child` has no field `undecided` (in lookup `undecided__id`)"
 Child.objects.filter(undecided__id=1)
-```
 
-A model with no `Meta` of its own takes its options from the `Meta` it inherits, `abstract` among
-them. `ModelBase` registers such a model, popping no `Meta` from it, but where the inherited `Meta`
-says abstract, the model is abstract to the models inheriting from it, and declares no relations.
-Here that `Meta` is one a class that is not a model keeps, so whether it says abstract can't be
-told.
-
-```py
+# A model with no `Meta` of its own takes its options from the `Meta` it inherits, `abstract` among
+# them. `ModelBase` registers such a model, popping no `Meta` from it, but where the inherited `Meta`
+# says abstract, the model is abstract to the models inheriting from it, and declares no relations.
+# Here that `Meta` is one a class that is not a model keeps, so whether it says abstract can't be
+# told.
 class Mixin:
     class Meta:
         abstract = True
@@ -1804,12 +2259,9 @@ class Post(Entry):
 
 Author.objects.filter(post__id=1)  # no diagnostic
 Author.objects.filter(entry__id=1)  # no diagnostic
-```
 
-A base of a `Meta` that defines `__init_subclass__` runs code of its own as the `Meta` is made,
-which may set `abstract` on it, so what that `Meta` says can't be told.
-
-```py
+# A base of a `Meta` that defines `__init_subclass__` runs code of its own as the `Meta` is made,
+# which may set `abstract` on it, so what that `Meta` says can't be told.
 class AbstractByDefault:
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
@@ -1832,6 +2284,22 @@ Owned.Meta  # no diagnostic
 
 The relations a model's own body declares are its own whatever its bases are, so they have their
 accessors and query names even where a model it inherits from may be abstract or concrete.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
 
 ```py
 from django.db import models
@@ -1856,14 +2324,11 @@ Team.objects.filter(thing__id=1)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Team` has no field `thng` (in lookup `thng__id`)"
 Team.objects.filter(thng__id=1)
-```
 
-django links an abstract model to its concrete parents as it does a concrete one, so a model whose
-abstractness can't be told has its links all the same. A model inheriting it may be linked to it,
-where it is concrete, so the name of that link is not reported, but django names a link after a
-model's concrete model, so no link is ever named after a proxy model it inherits from.
-
-```py
+# django links an abstract model to its concrete parents as it does a concrete one, so a model whose
+# abstractness can't be told has its links all the same. A model inheriting it may be linked to it,
+# where it is concrete, so the name of that link is not reported, but django names a link after a
+# model's concrete model, so no link is ever named after a proxy model it inherits from.
 class Site(models.Model):
     name = models.CharField(max_length=100)
 
@@ -1893,6 +2358,20 @@ relations, so the value can't see the accessor the model's own relation adds: at
 raises. Whether such a model is abstract can't be told, so it may keep its `Meta`, and its relation
 may be registered: the relation's query name is not reported, though a name no relation has still
 is.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -2007,6 +2486,20 @@ Club.objects.filter(member__id=1)  # no diagnostic
 by then: where it has, `Guest` is abstract, and where it hasn't, reading it raises, so `Guest` is
 abstract wherever it is made at all, and `Club` gets no accessor from it.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.db import models
 
@@ -2077,6 +2570,20 @@ A value django reads while a class statement runs, an option of its `Meta` or an
 its fields, sees what the classes created before it added: the accessor of a relation declared
 earlier in the module is there, and that of one declared later is not.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.db import models
 
@@ -2105,6 +2612,20 @@ def _():
 
 Each related name here reads the accessor the relation before it adds, so each relation is named
 after the one before it, as django names it.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -2186,6 +2707,20 @@ Place.objects.filter(restaurant__id=1)  # no diagnostic
 A model of a module the current one imports, which imports nothing that imports the current one, is
 created before any of the current module's statements runs, so a value read there sees all that
 django added to it.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["app"]
+```
 
 `app/__init__.py`:
 
@@ -2329,6 +2864,20 @@ A package's `__init__` is already being imported when the modules it imports run
 package again from one of them runs nothing: the modules of a package are not an import cycle for
 that.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["app"]
+```
+
 `app/__init__.py`:
 
 ```py
@@ -2466,6 +3015,20 @@ class Club(Stamped):
 The statements of a block run in order, so a model made earlier in the same `try:` or `if` block is
 created before a later one in it.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 import sys
 from django.db import models
@@ -2500,6 +3063,20 @@ def _():
 The `else` of a `try` runs only once its body has run to its end, so the models the body makes are
 created there. A branch of an `if` whose tests literals decide is taken whatever the program, as the
 body of `if True:` is, so once the `if` has run, so have all of that branch's statements.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -2553,6 +3130,20 @@ takes its `else`, and `None`, `""` and `b""` are false as `0` is, so a later `el
 test only types decide, as `flag` here, leaves every later branch undecided, and the body of a loop
 may stop at any statement, even under `while True:`: which accessors `Shelf` has by `Reader` can't
 be told.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -2628,6 +3219,20 @@ def _():
 A value sees what each model created before it added however many there are: `Reader` is the
 sixteenth model of the module after `Club` and `Later` the seventeenth, and each sees the accessor
 of the first model, the eighth and the last one before it.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -2745,6 +3350,20 @@ class Club(models.Model):
 
 ### An option unpacked from a tuple
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.db import models
 
@@ -2770,6 +3389,20 @@ def _():
 An option bound in the branches of an `if`, or by the capture of a `match` case, is read as the
 class statement runs too: the test and the subject see the accessor `Club`'s earlier relation added,
 so both models are abstract, and their relations are not registered on `Club`.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet", "shelves"]
+```
 
 ```py
 from django.db import models
@@ -2853,6 +3486,22 @@ user model inheriting it is concrete, with a `Meta` of its own or without one: t
 `AbstractUser.Meta` it inherits has been reset by django. The relations declared to it, and those it
 declares itself, are its own.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 from django.contrib.auth.models import AbstractUser
 from django.db import models
@@ -2873,11 +3522,8 @@ Member.objects.filter(post__id=1)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Member` has no field `pots` (in lookup `pots__id`)"
 Member.objects.filter(pots__id=1)
-```
 
-One with no `Meta` of its own is concrete too.
-
-```py
+# One with no `Meta` of its own is concrete too.
 class Guest(AbstractUser):
     pass
 
@@ -2888,12 +3534,9 @@ Guest.objects.filter(visit__id=1)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Guest` has no field `vist` (in lookup `vist__id`)"
 Guest.objects.filter(vist__id=1)
-```
 
-`AbstractUser` and the models it inherits from, `AbstractBaseUser` and `PermissionsMixin`, are all
-abstract, so a user model copies their fields, and multi-table inheritance links it to none of them.
-
-```py
+# `AbstractUser` and the models it inherits from, `AbstractBaseUser` and `PermissionsMixin`, are all
+# abstract, so a user model copies their fields, and multi-table inheritance links it to none of them.
 # revealed: (self: Guest, /, *, is_superuser: bool | Combinable = ..., password: str | int | Combinable = ..., last_login: str | date | Combinable | None = ..., username: str | int | Combinable = ..., first_name: str | int | Combinable = ..., last_name: str | int | Combinable = ..., email: str | Combinable = ..., is_staff: bool | Combinable = ..., is_active: bool | Combinable = ..., date_joined: str | date | Combinable = ..., pk: int | None = ...) -> None
 reveal_type(Guest.__init__)
 
@@ -2967,6 +3610,20 @@ runs. A model a function makes is created only if the function is called, so the
 relation adds may or may not exist, but its own `Meta` is still read: its relation is named
 `visits`, and no other name.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.db import models
 
@@ -3011,11 +3668,24 @@ def _(club: Club):
     club.nope
 ```
 
-### A relation whose target can't be resolved
+### A relation to a model named by a string
 
-A relation to a model named by a string may point at any model of its module, so its query name is
-not reported there, and neither is anything after it. A relation declared in another module is not
-seen at all.
+A string names its model by app label and name, as django's app registry resolves it; a name without
+a label is a model of the declaring model's own app.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -3026,6 +3696,44 @@ class Shelf(models.Model):
 class Item(models.Model):
     name = models.CharField(max_length=100)
     shelf = models.ForeignKey("Shelf", on_delete=models.CASCADE, related_name="items")
+
+Shelf.objects.filter(items__name="x")  # no diagnostic
+
+# error: [invalid-field-lookup] "Model `Item` has no field `nme` (in lookup `items__nme`)"
+Shelf.objects.filter(items__nme="x")
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `itemz` (in lookup `itemz__name`)"
+Shelf.objects.filter(itemz__name="x")
+```
+
+### A relation whose target can't be resolved
+
+A string that names no model the app registry holds may point at any model, so its query name is not
+reported, and neither is anything after it.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=100)
+
+class Item(models.Model):
+    name = models.CharField(max_length=100)
+    shelf = models.ForeignKey("elsewhere.Shelf", on_delete=models.CASCADE, related_name="items")
 
 Shelf.objects.filter(items__name="x")  # no diagnostic
 Shelf.objects.filter(items__nme="x")  # no diagnostic
@@ -3039,6 +3747,22 @@ Shelf.objects.filter(itemz__name="x")
 django's `ModelBase` takes a model's `Meta` out of the class body and reads the model's options from
 it, so a concrete model has no `Meta` attribute of its own, and its `Meta` overrides nothing it
 inherits.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
 
 ```py
 from django.db import models
@@ -3063,21 +3787,15 @@ class Place(models.Model):
 class Restaurant(Place):
     class Meta:  # no diagnostic
         ordering = ["-id"]
-```
 
-A `Meta` inheriting the abstract parent's makes a concrete model too: django has reset that `Meta`'s
-`abstract` by then.
-
-```py
+# A `Meta` inheriting the abstract parent's makes a concrete model too: django has reset that `Meta`'s
+# `abstract` by then.
 class Bin(Stamped):
     class Meta(Stamped.Meta):  # no diagnostic
         ordering = ["-id"]
-```
 
-Reading `Meta` off a concrete model finds what its bases leave: an abstract model's `Meta`, whose
-`abstract` django has reset, or nothing at all.
-
-```py
+# Reading `Meta` off a concrete model finds what its bases leave: an abstract model's `Meta`, whose
+# `abstract` django has reset, or nothing at all.
 reveal_type(Shelf.Meta.abstract)  # revealed: bool
 
 # error: [missing-attribute] "Class `Restaurant` has no attribute `Meta`"
@@ -3085,22 +3803,16 @@ Restaurant.Meta
 
 # error: [missing-attribute] "Class `Place` has no attribute `Meta`"
 Place.Meta
-```
 
-An abstract model gets its `Meta` back as an attribute, for the models inheriting from it to inherit
-its options from, so a `Meta` there is checked as any nested class replacing an inherited one is.
-
-```py
+# An abstract model gets its `Meta` back as an attribute, for the models inheriting from it to inherit
+# its options from, so a `Meta` there is checked as any nested class replacing an inherited one is.
 class Archived(Stamped):
     class Meta:  # error: [incompatible-attribute-override]
         abstract = True
-```
 
-`ModelBase` pops a `Meta` only from a class with a base that is an instance of `ModelBase` in turn.
-Any other class it is the metaclass of, `Model` itself among them, is made as `type` makes any
-other.
-
-```py
+# `ModelBase` pops a `Meta` only from a class with a base that is an instance of `ModelBase` in turn.
+# Any other class it is the metaclass of, `Model` itself among them, is made as `type` makes any
+# other.
 from django.db.models.base import ModelBase
 
 class Registry(metaclass=ModelBase):
@@ -3108,12 +3820,9 @@ class Registry(metaclass=ModelBase):
         app_label = "registry"
 
 reveal_type(Registry.Meta)  # revealed: <class 'Meta'>
-```
 
-A class inheriting from such a class has a base that is an instance of `ModelBase`, so its `Meta` is
-popped, model or not.
-
-```py
+# A class inheriting from such a class has a base that is an instance of `ModelBase`, so its `Meta` is
+# popped, model or not.
 class Root(metaclass=ModelBase):
     pass
 
@@ -3123,12 +3832,9 @@ class Entry(Root):
 
 # error: [missing-attribute] "Class `Entry` has no attribute `Meta`"
 Entry.Meta
-```
 
-A `Meta` whose `abstract` is computed from its other options is read like any other: here it is
-false, so django registers the model, checks its `ordering`, and pops its `Meta`.
-
-```py
+# A `Meta` whose `abstract` is computed from its other options is read like any other: here it is
+# false, so django registers the model, checks its `ordering`, and pops its `Meta`.
 class Shop(models.Model):
     name = models.CharField(max_length=100)
 
@@ -3139,14 +3845,11 @@ class Shop(models.Model):
 
 # error: [missing-attribute] "Class `Shop` has no attribute `Meta`"
 Shop.Meta
-```
 
-A model whose abstractness can't be told may or may not keep its `Meta`, so whether that `Meta`
-overrides anything can't be told either, and nothing is reported: one whose `Meta` inherits
-`abstract = True` from a class that may have been the `Meta` of another abstract model, and reset
-there, or one whose `abstract` has no known truth value.
-
-```py
+# A model whose abstractness can't be told may or may not keep its `Meta`, so whether that `Meta`
+# overrides anything can't be told either, and nothing is reported: one whose `Meta` inherits
+# `abstract = True` from a class that may have been the `Meta` of another abstract model, and reset
+# there, or one whose `abstract` has no known truth value.
 class AbstractMeta:
     abstract = True
 
@@ -3219,6 +3922,22 @@ def _():
 resolves it at import time and reports a bad entry as `models.E015`; the stubs type it as plain
 `list[str]`, so ty resolves each literal entry against the model declaring the `Meta`.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 from django.db import models
 
@@ -3244,12 +3963,9 @@ class Bad(models.Model):
             # error: [invalid-field-lookup] "Model `Bad` has no field `alsonope` (in `ordering`)"
             "-alsonope",
         ]
-```
 
-django checks the ordering of the models it registers, which an abstract model is not, so an
-abstract model's ordering may name a field only the models inheriting it have.
-
-```py
+# django checks the ordering of the models it registers, which an abstract model is not, so an
+# abstract model's ordering may name a field only the models inheriting it have.
 class Stamped(models.Model):
     class Meta:
         abstract = True
@@ -3260,6 +3976,20 @@ class Stamped(models.Model):
 
 Nothing is reported when the list cannot be read exhaustively, when the `Meta` belongs to something
 that is not a model, or when `ordering` is written outside a `Meta`.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -3311,6 +4041,22 @@ class AlsoNotChecked(models.Model):
 The `choices` parameter can be used to map the actual stored values for a field to human-readable
 labels. Django adds `get_<field>_display()` methods for fields that have `choices` defined:
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 from django.db import models
 
@@ -3329,11 +4075,8 @@ article = Article(status="P")
 
 reveal_type(article.status)  # revealed: str
 reveal_type(article.get_status_display())  # revealed: str
-```
 
-An explicit `name` determines the names of generated methods, overriding the assignment name:
-
-```py
+# An explicit `name` determines the names of generated methods, overriding the assignment name:
 reveal_type(article.get_access_display())  # revealed: str
 
 # A `get_<field>_display()` method for the original field name is not available.
@@ -3343,6 +4086,20 @@ article.get_visibility_display()  # error: [missing-attribute]
 ### Fields without choices
 
 A field declared without `choices`, or with `choices=None`, gets no such method:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -3369,6 +4126,22 @@ Django adds `get_next_by_<field>()` and `get_previous_by_<field>()` methods for 
 not have `null=True`. These methods return the next/previous instance of the corresponding model
 when ordered by that specific date field:
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 from django.db import models
 
@@ -3384,27 +4157,18 @@ def _(article: Article):
     # Date fields with `null=True` do not generate these methods.
     article.get_next_by_reviewed()  # error: [missing-attribute]
     article.get_previous_by_reviewed()  # error: [missing-attribute]
-```
 
-`DateTimeField` also generates these methods:
-
-```py
+# `DateTimeField` also generates these methods:
 def _(article: Article):
     reveal_type(article.get_next_by_updated())  # revealed: Article
     reveal_type(article.get_previous_by_updated())  # revealed: Article
-```
 
-Keyword arguments filter the candidate instances:
-
-```py
+# Keyword arguments filter the candidate instances:
 def _(article: Article):
     reveal_type(article.get_next_by_published(published__year=2026))  # revealed: Article
     reveal_type(article.get_previous_by_published(published__year=2026))  # revealed: Article
-```
 
-These methods return `Self`, so when invoked on subclasses, we get back instances of the subclass:
-
-```py
+# These methods return `Self`, so when invoked on subclasses, we get back instances of the subclass:
 class NewsArticle(Article):
     pass
 
@@ -3421,6 +4185,20 @@ def _(article: NewsArticle):
 
 An abstract model provides reusable fields without creating its own database table. Its concrete
 subclasses receive an integer primary key unless they declare or inherit an explicit primary key.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```py
 from django.db import models
@@ -3776,6 +4554,20 @@ reveal_type(settings.SECRET_KEY)  # revealed: str
 A constructor call infers as `final CharField[…]` in basedpython, so everything a model's fields
 drive has to read through the use-site modifier to see the class the call constructs.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```by
 from django.db import models
 
@@ -3849,6 +4641,20 @@ Book.objects.filter(published.nonmember == 1970)
 
 ## An unknown segment is reported
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```by
 from django.db import models
 
@@ -3867,6 +4673,20 @@ Book.objects.filter(author.nonfield == "x")
 
 The leading name can be the query name of a relation another model declares, and the segments after
 it are member accesses on that model.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
 
 ```by
 from django.db import models

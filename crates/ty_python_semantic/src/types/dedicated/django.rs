@@ -19,7 +19,7 @@ use ruff_python_ast::statement_visitor::{self, StatementVisitor};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
-use ty_module_resolver::{KnownModule, file_to_module};
+use ty_module_resolver::{ImportingFile, KnownModule, file_to_module, resolve_module};
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::ScopeId;
 use ty_python_core::{
@@ -27,6 +27,7 @@ use ty_python_core::{
     use_def_map,
 };
 
+use crate::django_registry::{Settings, project_registry};
 use crate::place::{Place, known_module_symbol, place_from_bindings};
 use crate::stub_mapping::runtime_class_body;
 use crate::types::ProgramEnvironment;
@@ -37,6 +38,7 @@ use crate::types::creation::{
     definition_reading,
 };
 use crate::types::function::FunctionType;
+use crate::types::ide_support::{definitions_for_name, module_global_definition};
 use crate::types::infer::{
     infer_complete_scope_types, infer_creation_definition_types, original_class_type,
 };
@@ -49,7 +51,7 @@ use crate::types::{
     IntersectionType, KnownClass, SelfTypeVarOrigin, StaticClassLiteral, SubclassOfType, Type,
     UnionType, binding_type, definition_expression_type,
 };
-use crate::{Db, FxIndexMap, FxIndexSet};
+use crate::{Db, FxIndexMap, FxIndexSet, ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
 pub(in crate::types) fn is_model(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
     has_base(db, class, KnownClass::DjangoModel)
@@ -2203,6 +2205,30 @@ pub(in crate::types) fn synthesized_model_attribute<'db>(
         .or_else(|| synthesized_creation_member(db, env, known, class, name))
 }
 
+/// what an attribute `name` read off `value` that nothing declares is, where it may still be
+/// a reverse accessor django adds: `Unknown`, on a concrete model or an instance of one whose
+/// reverse accessors can't all be told (see [`reverse_accessors_open`])
+pub(crate) fn open_model_attribute<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    value: Type<'db>,
+    name: &str,
+) -> Option<Type<'db>> {
+    // a reverse accessor is never a dunder
+    if name.starts_with("__") || !is_ordinary_reading(db, env) {
+        return None;
+    }
+    let class = match value {
+        Type::ClassLiteral(ClassLiteral::Static(class)) => class,
+        _ => instance_static_class(db, env, value)?,
+    };
+    if !is_model(db, class) || class.is_known(db, KnownClass::DjangoModel) {
+        return None;
+    }
+    let twin = creation_class(db, class)?;
+    (has_reverse_accessors(db, twin) && reverse_accessors_open(db, twin)).then(Type::unknown)
+}
+
 /// the attributes `ModelBase` sets on a class it makes besides those of its fields and
 /// relations: `_meta` on every model, the `DoesNotExist`, `MultipleObjectsReturned` and
 /// `NotUpdated` exceptions on a model it registers, and the `objects` manager on a
@@ -2663,6 +2689,11 @@ impl NamePattern {
         &self.fragments
     }
 
+    /// the name with `label` in each of its app label's places
+    fn with_label(&self, label: &str) -> Self {
+        Self::literal(&self.fragments.join(label))
+    }
+
     /// the name, when it holds no placeholder
     fn as_literal(&self) -> Option<&str> {
         match &*self.fragments {
@@ -2735,6 +2766,22 @@ pub(in crate::types) struct DeclaredRelation<'db> {
     /// field multi-table inheritance adds, or a field given `parent_link=True`.
     /// `None` when that can't be told
     parent_link: Option<bool>,
+    /// what `to` names the model by where it names it by name: a string, or a setting
+    /// holding one, that django resolves by the app registry once every model is registered
+    reference: Option<LazyReference>,
+    /// whether django certainly registers the relation for its model, whatever model it
+    /// points at: `certain`, before what can't be told of its target is taken into account
+    source_certain: bool,
+}
+
+/// a model as a relation's `to` names it by name, which django looks up in its app registry
+/// once every model is registered
+#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+enum LazyReference {
+    /// `"Model"` or `"app_label.Model"`
+    Name(Box<str>),
+    /// a setting of `django.conf.settings` holding such a string: `AUTH_USER_MODEL`
+    Setting(Name),
 }
 
 impl<'db> DeclaredRelation<'db> {
@@ -3374,10 +3421,6 @@ struct ModuleModel<'db> {
 /// is and whatever name ends up bound to it, so each class statement is one
 /// model, a class nested in another's body and one whose name is bound again
 /// later included
-///
-/// a relation declared in another module is not among those of a module's
-/// models: a project-wide index of relations was deliberately deferred for its
-/// incrementality cost (see `docs/basedpython/frameworks/django.md`)
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
 fn module_models<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[ModuleModel<'db>]> {
     let _reading = ReadingGuard::enter(db, file.program(db));
@@ -3567,6 +3610,7 @@ fn model_relations<'db>(
                     None => (Some(target), model_ancestors(db, target), false),
                 },
             };
+            let field_certain_for_source = certain;
             let certain = certain && determined && names_source;
             let one_to_one = is_one_to_one(db, env, field);
 
@@ -3632,16 +3676,26 @@ fn model_relations<'db>(
                 given => given.query_name(&class_name),
             };
 
+            let reference = match field.first_declaration {
+                Some(definition) => match structure_relation_target(db, env, source, definition) {
+                    StructureRelationTarget::Lazy(name) => Some(LazyReference::Name(name)),
+                    StructureRelationTarget::Setting(name) => Some(LazyReference::Setting(name)),
+                    StructureRelationTarget::Model(_) | StructureRelationTarget::Unknown => None,
+                },
+                None => None,
+            };
             relations.push(DeclaredRelation {
                 source,
                 target,
                 alternative_targets,
+                source_certain: field_certain_for_source,
                 certain,
                 accessor,
                 field: Some(field_name.clone()),
                 accessor_name,
                 query_name,
                 parent_link,
+                reference,
             });
         }
 
@@ -3666,6 +3720,8 @@ fn model_relations<'db>(
                 accessor_name,
                 query_name: related_name.query_name(&class_name),
                 parent_link: Some(true),
+                reference: None,
+                source_certain: link.certain && abstractness.is_some(),
             });
         }
     }
@@ -4010,8 +4066,8 @@ fn known_parent_link_names<'db>(
 /// same-module reverse accessors for `class`, a class of the creation readings:
 /// the accessor each relation declared to it in its own module adds — the
 /// related name, or `<source>_set` (bare `<source>` for one-to-one) — with the
-/// model declaring the relation and what the accessor reads as. cross-module
-/// relations degrade to unresolved attributes
+/// model declaring the relation and what the accessor reads as. those of the
+/// relations other modules declare are [`project_accessors`]
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
 fn reverse_accessors<'db>(
     db: &'db dyn Db,
@@ -4217,6 +4273,386 @@ fn module_model_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Certainly
     )
 }
 
+/// the relations the modules django imports as it is set up declare, as the app registry has
+/// them once every model is registered: each with the model a string names resolved, and with
+/// whether django certainly registers it. `None` where the project names no settings module
+/// django can be set up from, or while that is being worked out
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+struct ProjectRelations<'db> {
+    /// whether these are all the relations django registers. an installed app that can't be
+    /// read may declare relations to any model
+    complete: bool,
+    /// the modules these are the relations of
+    files: Box<[File]>,
+    relations: Box<[DeclaredRelation<'db>]>,
+}
+
+/// the relations of the project django is set up for, read in `program`, the creation readings'
+/// program of the class asking. see [`ProjectRelations`]
+///
+/// what the modules django imports run is read through what the code means, and a module's
+/// meaning may read the reverse accessors these give, so the fixpoint starts from knowing none
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn project_relations<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<ProjectRelations<'db>> {
+    let settings = db.django_settings_file()?;
+    let registry = project_registry(db, settings);
+    let importing =
+        ImportingFile::File(settings, db.program_file(settings).resolver_environment(db));
+    let files: Vec<(File, bool)> = registry
+        .modules
+        .iter()
+        .copied()
+        .filter(|(file, _)| !is_stub_file(db, *file) && may_make_models(db, *file))
+        .collect();
+
+    // the app registry's models, by `app_label.model_name` in lower case, as `apps.get_model`
+    // finds the one a string names
+    let mut models: FxHashMap<String, StaticClassLiteral<'db>> = FxHashMap::default();
+    for (file, _) in &files {
+        let program_file = ProgramFile::new(db, *file, program);
+        let module = file_to_module(db, program_file.resolver_file(db))
+            .map(|module| module.name(db).to_string());
+        for model in module_models(db, program_file) {
+            let label = match meta_option(db, model.model, "app_label") {
+                MetaOption::Unset => module
+                    .as_deref()
+                    .and_then(|module| registry.label_of_module(module))
+                    .map(str::to_owned),
+                MetaOption::Set(value) => value
+                    .as_string_literal()
+                    .map(|label| label.value(db).to_owned()),
+                MetaOption::Unreadable => None,
+            };
+            let (Some(label), Some(seen)) = (label, as_seen(db, program, importing, model.model))
+            else {
+                continue;
+            };
+            models
+                .entry(format!("{label}.{}", model.model.name(db)).to_lowercase())
+                .or_insert(seen);
+        }
+    }
+    let label_of = |model: StaticClassLiteral<'db>| -> Option<String> {
+        match meta_option(db, model, "app_label") {
+            MetaOption::Unset => {
+                let module = file_to_module(db, model.program_file(db).resolver_file(db))?;
+                registry
+                    .label_of_module(module.name(db).as_str())
+                    .map(str::to_owned)
+            }
+            MetaOption::Set(value) => value
+                .as_string_literal()
+                .map(|label| label.value(db).to_owned()),
+            MetaOption::Unreadable => None,
+        }
+    };
+    let setting_values = Settings::new(db, importing, settings);
+
+    let mut relations = Vec::new();
+    for (file, certainly_runs) in &files {
+        for relation in module_relations(db, ProgramFile::new(db, *file, program)) {
+            let mut relation = relation.clone();
+            relation.certain &= *certainly_runs;
+            let label = label_of(relation.source);
+            if let Some(source) = as_seen(db, program, importing, relation.source) {
+                relation.source = source;
+            }
+            // django's `resolve_relation`: `"self"` is the declaring model, and a name without
+            // an app label one of the declaring model's own app
+            let full = match &relation.reference {
+                Some(LazyReference::Name(name)) if &**name == RECURSIVE_RELATIONSHIP => None,
+                Some(LazyReference::Name(name)) => Some(name.to_string()),
+                Some(LazyReference::Setting(setting)) => setting_values.string(setting),
+                None => None,
+            }
+            .and_then(|name| {
+                if name.contains('.') {
+                    Some(name)
+                } else {
+                    Some(format!("{}.{name}", label.as_deref()?))
+                }
+            });
+            if let Some(target) = full.and_then(|full| models.get(&full.to_lowercase())) {
+                let (target, alternatives, determined) = match concrete_model(db, *target) {
+                    Some(concrete) => (concrete, Box::default(), true),
+                    None => (*target, model_ancestors(db, *target), false),
+                };
+                relation.target = Some(target);
+                relation.alternative_targets = alternatives;
+                relation.certain = relation.source_certain && *certainly_runs && determined;
+            }
+            // a related name's `%(app_label)s`, which the app registry gives
+            if let Some(label) = &label {
+                if let Some((pattern, accessor)) = &relation.accessor {
+                    relation.accessor = Some((pattern.with_label(label), *accessor));
+                }
+                relation.accessor_name = relation
+                    .accessor_name
+                    .as_ref()
+                    .map(|pattern| pattern.with_label(label));
+                relation.query_name = relation
+                    .query_name
+                    .as_ref()
+                    .map(|pattern| pattern.with_label(label));
+            }
+            relations.push(relation);
+        }
+    }
+    Some(ProjectRelations {
+        complete: registry.complete,
+        files: files.into_iter().map(|(file, _)| file).collect(),
+        relations: relations.into_boxed_slice(),
+    })
+}
+
+/// `model`, a model of `program` read from the module python runs, as the code of `program`
+/// sees it: the class of the same name in its module as the program resolves the module, which
+/// is a stub of it where there is one. django names a model by its module and class name
+fn as_seen<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    importing: ImportingFile<'db>,
+    model: StaticClassLiteral<'db>,
+) -> Option<StaticClassLiteral<'db>> {
+    let program_file = model.program_file(db);
+    let module = file_to_module(db, program_file.resolver_file(db))?;
+    let seen = resolve_module(db, importing, module.name(db))?.file(db)?;
+    if seen == program_file.file(db) {
+        return Some(model);
+    }
+    let definition =
+        module_global_definition(db, ProgramFile::new(db, seen, program), model.name(db))?;
+    match binding_type(db, definition) {
+        Type::ClassLiteral(ClassLiteral::Static(seen)) => Some(seen),
+        _ => None,
+    }
+}
+
+/// whether a class statement of `file` may make a model: a module none of whose class statements
+/// makes one declares no relation, and its classes need no creation reading. so an `admin.py` or
+/// a `views.py` the walk reaches is not read again, along with the parts of django its classes
+/// inherit from
+///
+/// django's `ModelBase.__new__` runs from the class statement itself, decided by its bases and
+/// metaclass, before any decorator runs, and the class it makes is a model where one of its
+/// bases is. so this reads each statement's bases, and never its decorators or its body, which
+/// keeps it from changing as a method body is edited. it may only say a module makes no model
+/// where it can show that: whatever it can't tell counts as a model
+///
+/// reading a base of another module may read a model's reverse accessors, which the relations
+/// this filters give, so the fixpoint starts from a module that may make one
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _| true,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn may_make_models(db: &dyn Db, file: File) -> bool {
+    let program_file = db.program_file(file);
+    let module = parsed_module(db, program_file.python_file(db)).load(db);
+    let model = SemanticModel::new(db, program_file);
+    let mut statements = ClassStatements::default();
+    statements.visit_body(module.suite());
+    let mut reading = BaseReading {
+        db,
+        model: &model,
+        module: &module,
+        file,
+        visiting: FxHashSet::default(),
+    };
+    statements
+        .classes
+        .into_iter()
+        .any(|class| reading.class_may_make_model(class))
+}
+
+/// reads the bases of the class statements of one module for [`may_make_models`]
+struct BaseReading<'a, 'db> {
+    db: &'db dyn Db,
+    model: &'a SemanticModel<'db>,
+    module: &'a ParsedModuleRef,
+    file: File,
+    /// the class statements of the module whose bases are being read, against a class graph
+    /// that loops, as `class A(B)` and `class B(A)` in code that never runs do
+    visiting: FxHashSet<TextRange>,
+}
+
+impl BaseReading<'_, '_> {
+    /// whether the class `class` makes may be a model
+    fn class_may_make_model(&mut self, class: &ast::StmtClassDef) -> bool {
+        // a basedpython class's injected base, and a metaclass, are not read here
+        if class.has_injected_base()
+            || class
+                .arguments
+                .as_deref()
+                .is_some_and(|arguments| arguments.find_keyword("metaclass").is_some())
+        {
+            return true;
+        }
+        if !self.visiting.insert(class.range()) {
+            // a statement whose bases are already being read adds nothing to what they say
+            return false;
+        }
+        let may = class
+            .bases()
+            .iter()
+            .any(|base| self.base_may_be_model(base));
+        self.visiting.remove(&class.range());
+        may
+    }
+
+    /// whether the class `base`, a base of a class statement of the module, names may be a model
+    fn base_may_be_model(&mut self, base: &ast::Expr) -> bool {
+        let db = self.db;
+        match base {
+            ast::Expr::Name(name) => {
+                let definitions = definitions_for_name(
+                    self.model,
+                    name.id.as_str(),
+                    ast::AnyNodeRef::ExprName(name),
+                    ImportAliasResolution::ResolveAliases,
+                );
+                // a name nothing binds may be anything
+                definitions.is_empty()
+                    || definitions
+                        .iter()
+                        .any(|definition| self.definition_may_be_model(definition))
+            }
+            ast::Expr::Attribute(attribute) => {
+                let ast::Expr::Name(value) = &*attribute.value else {
+                    return true;
+                };
+                let definitions = definitions_for_name(
+                    self.model,
+                    value.id.as_str(),
+                    ast::AnyNodeRef::ExprName(value),
+                    ImportAliasResolution::ResolveAliases,
+                );
+                let [ResolvedDefinition::Module(module)] = definitions.as_slice() else {
+                    return true;
+                };
+                module_global_definition(db, *module, attribute.attr.as_str()).is_none_or(
+                    |definition| {
+                        self.definition_may_be_model(&ResolvedDefinition::Definition(definition))
+                    },
+                )
+            }
+            _ => true,
+        }
+    }
+
+    /// whether what `definition`, a binding reaching a base, binds may be a model
+    fn definition_may_be_model(&mut self, definition: &ResolvedDefinition<'_>) -> bool {
+        let db = self.db;
+        let ResolvedDefinition::Definition(definition) = definition else {
+            return true;
+        };
+        if definition.file(db) == self.file {
+            // a class statement of this module is read through its own bases. any other
+            // binding, an assignment or an import among them, may bind anything
+            return match definition.kind(db) {
+                DefinitionKind::Class(class) => {
+                    let module = self.module;
+                    self.class_may_make_model(class.node(module))
+                }
+                _ => true,
+            };
+        }
+        // another module's class, as the ordinary reading reads it
+        match binding_type(db, *definition) {
+            Type::ClassLiteral(ClassLiteral::Static(class)) => is_model(db, class),
+            _ => true,
+        }
+    }
+}
+
+fn is_stub_file(db: &dyn Db, file: File) -> bool {
+    matches!(file.path(db).extension(), Some("pyi" | "byi"))
+}
+
+/// the reverse accessors the relations [`project_relations_for`] gives add to `class`, a class
+/// of the creation readings, once django is set up, each with the model declaring the relation
+/// and what the accessor reads as: an accessor django may add is given where no certain one has
+/// its name. read only by the ordinary reading, which alone knows the modules django imports
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+fn project_accessors<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+) -> FxIndexMap<Name, (StaticClassLiteral<'db>, Accessor<'db>)> {
+    let mut accessors = FxIndexMap::default();
+    if !has_reverse_accessors(db, class) {
+        return accessors;
+    }
+    let (_, relations) = project_relations_for(db, class);
+    for certain in [true, false] {
+        for relation in &relations {
+            if relation.certain == certain
+                && let Some((pattern, accessor)) = reverse_accessor_of(relation, class)
+                && let Some(name) = pattern.as_literal()
+            {
+                accessors
+                    .entry(Name::new(name))
+                    .or_insert((relation.source, accessor));
+            }
+        }
+    }
+    accessors.shrink_to_fit();
+    accessors
+}
+
+/// the relations of the modules django imports that the ordinary reading adds to those of the
+/// module of `class`, a class of the creation readings: where that module is among them, all of
+/// them, with every string `to` resolved, which stand for its own; otherwise those of the other
+/// modules. with whether they stand for the module's own
+fn project_relations_for<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+) -> (bool, Vec<&'db DeclaredRelation<'db>>) {
+    let file = class.program_file(db);
+    let own_file = file.file(db);
+    let Some(project) = project_relations(db, file.program(db)).as_ref() else {
+        return (false, Vec::new());
+    };
+    if project.files.contains(&own_file) {
+        return (true, project.relations.iter().collect());
+    }
+    (
+        false,
+        project
+            .relations
+            .iter()
+            .filter(|relation| relation.source.program_file(db).file(db) != own_file)
+            .collect(),
+    )
+}
+
+/// whether the ordinary reading reads the relations of the module of `class` from the modules
+/// django imports, rather than from the module alone
+fn project_holds_module<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> bool {
+    let file = class.program_file(db);
+    project_relations(db, file.program(db))
+        .as_ref()
+        .is_some_and(|project| project.files.contains(&file.file(db)))
+}
+
+/// whether `env` is the ordinary reading, the one that knows the modules django imports
+fn is_ordinary_reading(db: &dyn Db, env: &ProgramEnvironment<'_>) -> bool {
+    env.program(db).creation(db).is_none()
+}
+
+/// whether a name `class`, a class of the creation readings, does not have may still be a
+/// reverse accessor django adds to it: where the settings module the project is set up from
+/// can't be read, or not all of the apps it installs, a module the checker doesn't read may
+/// declare a relation to any model
+fn reverse_accessors_open<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> bool {
+    project_relations(db, class.program_file(db).program(db))
+        .as_ref()
+        .is_none_or(|project| !project.complete)
+}
+
 /// the relations every model of the module `file`, a file of the creation
 /// readings, declares
 ///
@@ -4248,8 +4684,19 @@ fn reverse_accessor_type<'db>(
     known: Known<'db>,
     name: &str,
 ) -> Option<Type<'db>> {
-    let (source, accessor) = reverse_accessor_up_to(db, known.twin, known.horizon, name)
-        .or_else(|| labelled_reverse_accessor(db, known.twin, known.horizon, name))?;
+    let ordinary = is_ordinary_reading(db, env);
+    let from_project = || {
+        ordinary
+            .then(|| project_accessors(db, known.twin).get(name).copied())
+            .flatten()
+    };
+    let (source, accessor) = if ordinary && project_holds_module(db, known.twin) {
+        from_project()
+    } else {
+        reverse_accessor_up_to(db, known.twin, known.horizon, name)
+            .or_else(|| labelled_reverse_accessor(db, known.twin, known.horizon, name))
+            .or_else(from_project)
+    }?;
     let source = known.class(db, source)?;
     let source_instance = Type::instance(db, env, source.default_specialization(db));
     match accessor {
@@ -4332,6 +4779,7 @@ fn reverse_relation<'db>(
         return ReverseRelation::Undetermined;
     };
     let concrete = concrete_model(db, known_model.twin);
+    let ordinary = is_ordinary_reading(db, env);
     let mut undetermined = false;
     for ancestor in known_model
         .twin
@@ -4352,7 +4800,16 @@ fn reverse_relation<'db>(
         if is_abstract_model(db, ancestor) {
             continue;
         }
-        for relation in relations_up_to(db, ancestor, known_ancestor.horizon) {
+        let relations = if ordinary {
+            let (own, mut from_project) = project_relations_for(db, ancestor);
+            if !own {
+                from_project.extend(relations_up_to(db, ancestor, known_ancestor.horizon));
+            }
+            from_project
+        } else {
+            relations_up_to(db, ancestor, known_ancestor.horizon)
+        };
+        for relation in relations {
             let names_it = relation
                 .query_name
                 .as_ref()
@@ -4394,7 +4851,7 @@ fn reverse_relation<'db>(
             }
         }
     }
-    if undetermined {
+    if undetermined || (ordinary && reverse_accessors_open(db, known_model.twin)) {
         ReverseRelation::Undetermined
     } else {
         ReverseRelation::None
@@ -4514,7 +4971,13 @@ pub(in crate::types) fn synthesized_member_names<'db>(
             names.push(Name::new(format!("{name}_id")));
         }
     }
-    names.extend(reverse_accessor_names_up_to(db, known.twin, known.horizon));
+    let ordinary = is_ordinary_reading(db, env);
+    if !(ordinary && project_holds_module(db, known.twin)) {
+        names.extend(reverse_accessor_names_up_to(db, known.twin, known.horizon));
+    }
+    if ordinary {
+        names.extend(project_accessors(db, known.twin).keys().cloned());
+    }
     names
 }
 

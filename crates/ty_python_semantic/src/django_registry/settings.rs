@@ -171,7 +171,11 @@ impl ModuleSettings {
 }
 
 /// the settings `file` holds once python has run it
-#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| ModuleSettings::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
 pub fn module_settings(db: &dyn Db, file: File) -> ModuleSettings {
     let mut interpreter = Interpreter {
         db,

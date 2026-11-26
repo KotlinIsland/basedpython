@@ -306,6 +306,20 @@ reveal_type(Chapter().book)  # revealed: Unknown
 python = "/.venv"
 ```
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
 `/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
 
 ```pyi
@@ -551,6 +565,20 @@ class Unpaired(models.Model):
         abstract: ClassVar[bool]
 ```
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
 `main.py`:
 
 ```py
@@ -643,6 +671,20 @@ Reverse accessors come from the to-one relation fields of models in the same mod
 ```toml
 [environment]
 python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
 ```
 
 `/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
@@ -759,6 +801,998 @@ reveal_type(author.profile)  # revealed: Profile
 author.proofreader_set
 ```
 
+## Reverse accessors across modules
+
+A relation declared in another module adds its reverse accessor too, where django imports that
+module as it is set up: the modules of the installed apps the settings module names, and what they
+import. A string `to` names its model by its app label, which the app registry gives.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField
+from django.db.models.fields.related import ForeignKey as ForeignKey, OneToOneField as OneToOneField
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class Model:
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(
+        self,
+        *args: Any,
+        primary_key: bool = False,
+        null: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(
+        self,
+        to: Any,
+        *args: Any,
+        related_name: str | None = None,
+        primary_key: bool = False,
+        null: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
+
+class OneToOneField(ForeignKey[_ST, _GT]): ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["shop", "blog"]
+```
+
+`shop/__init__.py`:
+
+```py
+```
+
+`shop/models.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.IntegerField()
+```
+
+`blog/__init__.py`:
+
+```py
+```
+
+`blog/models.py`:
+
+```py
+from django.db import models
+from shop.models import Author
+
+class Post(models.Model):
+    author = models.ForeignKey(Author, related_name="posts")
+
+class Note(models.Model):
+    author = models.ForeignKey("shop.Author", related_name="notes")
+```
+
+`shop/probe.py`:
+
+```py
+from shop.models import Author
+
+def _(author: Author):
+    reveal_type(author.posts)  # revealed: RelatedManager[Post]
+    reveal_type(author.notes)  # revealed: RelatedManager[Note]
+
+    # error: [missing-attribute]
+    author.nope
+```
+
+## Reverse accessors from a module whose models are read through its bindings
+
+A module none of whose class statements makes a model declares no relation, and the checker skips
+reading its classes again. It only does so where it can show that: a base bound to anything but a
+class statement of the module, such as an alias, a rebinding or a binding a branch makes, may be a
+model, and so is a class inheriting one from another module or through a chain of the module's own
+classes. A chain that loops back on itself is read once.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField
+from django.db.models.fields.related import ForeignKey as ForeignKey, OneToOneField as OneToOneField
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class Model:
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(
+        self,
+        *args: Any,
+        primary_key: bool = False,
+        null: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(
+        self,
+        to: Any,
+        *args: Any,
+        related_name: str | None = None,
+        primary_key: bool = False,
+        null: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
+
+class OneToOneField(ForeignKey[_ST, _GT]): ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["shop", "blog"]
+```
+
+`shop/__init__.py`:
+
+```py
+```
+
+`shop/models.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.IntegerField()
+```
+
+`blog/__init__.py`:
+
+```py
+```
+
+`blog/models.py`:
+
+```py
+from blog import aliased, chained, conditional, imported, looping, rebound
+```
+
+`blog/aliased.py`:
+
+```py
+from django.db import models
+from shop.models import Author
+
+Base = models.Model
+
+class Aliased(Base):
+    author = models.ForeignKey(Author, related_name="aliased")
+```
+
+`blog/rebound.py`:
+
+```py
+from django.db import models
+from shop.models import Author
+
+class Plain: ...
+
+Base = Plain
+Base = models.Model
+
+class Rebound(Base):
+    author = models.ForeignKey(Author, related_name="rebound")
+```
+
+`blog/conditional.py`:
+
+```py
+import os
+
+from django.db import models
+from shop.models import Author
+
+if os.environ.get("PLAIN") is not None:
+    Base = models.Model
+else:
+    from django.db.models import Model as Base
+
+class Conditional(Base):
+    author = models.ForeignKey(Author, related_name="conditional")
+```
+
+`blog/looping.py`:
+
+```py
+if False:
+    class Ping(Pong): ...
+    class Pong(Ping): ...
+```
+
+`blog/chained.py`:
+
+```py
+from django.db import models
+from shop.models import Author
+
+class Stamped(models.Model):
+    class Meta:
+        abstract = True
+
+class Owned(Stamped): ...
+
+class Chained(Owned):
+    author = models.ForeignKey(Author, related_name="chained")
+```
+
+`blog/bases.py`:
+
+```py
+from django.db import models
+
+class Stamped(models.Model):
+    class Meta:
+        abstract = True
+```
+
+`blog/imported.py`:
+
+```py
+from blog.bases import Stamped
+from django.db import models
+from shop.models import Author
+
+class Imported(Stamped):
+    author = models.ForeignKey(Author, related_name="imported")
+```
+
+`shop/probe.py`:
+
+```py
+from shop.models import Author
+
+def _(author: Author):
+    reveal_type(author.aliased)  # revealed: RelatedManager[Aliased]
+    reveal_type(author.rebound)  # revealed: RelatedManager[Rebound]
+    reveal_type(author.conditional)  # revealed: RelatedManager[Conditional]
+    reveal_type(author.chained)  # revealed: RelatedManager[Chained]
+    reveal_type(author.imported)  # revealed: RelatedManager[Imported]
+
+    # error: [missing-attribute]
+    author.nope
+```
+
+## Reverse accessors of a relation the url tree declares
+
+django imports the url tree when it serves its first request, not as it is set up, so a relation a
+module only the url tree imports declares may not have been registered yet: its accessor is not
+reported, but not certain either.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField
+from django.db.models.fields.related import ForeignKey as ForeignKey, OneToOneField as OneToOneField
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class Model:
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(
+        self,
+        *args: Any,
+        primary_key: bool = False,
+        null: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(
+        self,
+        to: Any,
+        *args: Any,
+        related_name: str | None = None,
+        primary_key: bool = False,
+        null: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
+
+class OneToOneField(ForeignKey[_ST, _GT]): ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["shop"]
+ROOT_URLCONF = "urls"
+```
+
+`shop/__init__.py`:
+
+```py
+```
+
+`shop/models.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.IntegerField()
+```
+
+`urls.py`:
+
+```py
+import pins
+
+urlpatterns = []
+```
+
+`pins.py`:
+
+```py
+from django.db import models
+from shop.models import Author
+
+class Pin(models.Model):
+    author = models.ForeignKey(Author, related_name="pins")
+
+    class Meta:
+        app_label = "shop"
+```
+
+`shop/probe.py`:
+
+```py
+from shop.models import Author
+
+def _(author: Author):
+    reveal_type(author.pins)  # revealed: RelatedManager[Pin]
+
+    # error: [missing-attribute]
+    author.nope
+```
+
+## A module django imports as it is set up that reads a reverse accessor
+
+What django imports as it is set up, and what the url tree imports, is read through what each
+module's code means, so a module that reads a reverse accessor at its top level is read while the
+accessors it reads are still being worked out.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField
+from django.db.models.fields.related import ForeignKey as ForeignKey, OneToOneField as OneToOneField
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class Model:
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(
+        self,
+        *args: Any,
+        primary_key: bool = False,
+        null: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(
+        self,
+        to: Any,
+        *args: Any,
+        related_name: str | None = None,
+        primary_key: bool = False,
+        null: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
+
+class OneToOneField(ForeignKey[_ST, _GT]): ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["shop", "blog"]
+ROOT_URLCONF = "urls"
+```
+
+`shop/__init__.py`:
+
+```py
+```
+
+`shop/models.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.IntegerField()
+```
+
+`blog/__init__.py`:
+
+```py
+```
+
+`blog/models.py`:
+
+```py
+from django.db import models
+from shop.models import Author
+
+class Post(models.Model):
+    author = models.ForeignKey(Author, related_name="posts")
+```
+
+`urls.py`:
+
+```py
+import views
+
+urlpatterns = []
+```
+
+`views.py`:
+
+```py
+from shop.models import Author
+
+reveal_type(Author().posts)  # revealed: RelatedManager[Post]
+
+if Author().posts.most_recent():
+    pass
+```
+
+`shop/probe.py`:
+
+```py
+from shop.models import Author
+
+def _(author: Author):
+    reveal_type(author.posts)  # revealed: RelatedManager[Post]
+```
+
+## Reverse accessors where the settings can't be read
+
+Without a settings module whose installed apps can all be read, a module the checker doesn't read
+may declare a relation to any model, so a name a model lacks is not reported. The relations the
+checker does read still add their accessors.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField
+from django.db.models.fields.related import ForeignKey as ForeignKey, OneToOneField as OneToOneField
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class Model:
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(
+        self,
+        *args: Any,
+        primary_key: bool = False,
+        null: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(
+        self,
+        to: Any,
+        *args: Any,
+        related_name: str | None = None,
+        primary_key: bool = False,
+        null: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
+
+class OneToOneField(ForeignKey[_ST, _GT]): ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.IntegerField()
+
+class Book(models.Model):
+    author = models.ForeignKey(Author)
+
+def _(author: Author):
+    reveal_type(author.book_set)  # revealed: RelatedManager[Book]
+    reveal_type(author.nope)  # revealed: Unknown
+```
+
+## Reverse accessors where not every installed app can be read
+
+The apps an `INSTALLED_APPS` holds before a value that can't be read are installed, and their
+relations add accessors, but an app after them may declare a relation to any model.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField
+from django.db.models.fields.related import ForeignKey as ForeignKey, OneToOneField as OneToOneField
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class Model:
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(
+        self,
+        *args: Any,
+        primary_key: bool = False,
+        null: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(
+        self,
+        to: Any,
+        *args: Any,
+        related_name: str | None = None,
+        primary_key: bool = False,
+        null: bool = False,
+        **kwargs: Any,
+    ) -> None: ...
+
+class OneToOneField(ForeignKey[_ST, _GT]): ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+import os
+
+INSTALLED_APPS = ["shop"]
+INSTALLED_APPS += os.environ["EXTRA_APPS"].split(",")
+```
+
+`shop/__init__.py`:
+
+```py
+```
+
+`shop/models.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.IntegerField()
+
+class Book(models.Model):
+    author = models.ForeignKey(Author)
+```
+
+`shop/probe.py`:
+
+```py
+from shop.models import Author
+
+def _(author: Author):
+    reveal_type(author.book_set)  # revealed: RelatedManager[Book]
+    reveal_type(author.nope)  # revealed: Unknown
+```
+
 ## Reverse accessors without stubs
 
 Without stubs, a field's keywords are read through django's own constructors as they hand them on:
@@ -769,6 +1803,20 @@ the accessor, which only the stubs describe, so it is `Unknown`.
 ```toml
 [environment]
 python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
 ```
 
 `/.venv/<path-to-site-packages>/django/__init__.py`:
@@ -881,6 +1929,20 @@ bases its source names, so it reads as a subclass of those.
 ```toml
 [environment]
 python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main", "abstract", "managers", "columns"]
 ```
 
 `/.venv/<path-to-site-packages>/django/__init__.py`:
@@ -1080,6 +2142,20 @@ their operand type, and unrecognized lookups/relations are skipped conservativel
 ```toml
 [environment]
 python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
 ```
 
 `/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:

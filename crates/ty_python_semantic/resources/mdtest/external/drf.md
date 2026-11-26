@@ -238,6 +238,20 @@ class Mixed(serializers.Serializer[Book]):
 own `queryset` is a queryset of. `search_fields` entries may carry one of `SearchFilter`'s lookup
 prefixes (`^`, `=`, `@`, `$`), and `"__all__"` is a sentinel.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
 ```py
 from django.db import models
 from rest_framework import generics

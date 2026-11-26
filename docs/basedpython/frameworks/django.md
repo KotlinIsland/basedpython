@@ -199,19 +199,13 @@ class MyModel(models.Model):
     custom: CustomField = CustomField()  # type: CustomType
 ```
 
-### cross-module reverse accessors
+### reverse accessors and the settings module
 
-reverse relations only work within the same module. if you define `Book` in `app/models/book.py` and `Author` in `app/models/author.py`, then `author.book_set` won't resolve, and `Author.objects.filter(book__title="x")` reports that `Author` has no field `book`. move related models to the same file to fix both
+a relation declared in one module adds its reverse accessor, and its lookup name, to a model of another, as django does: `author.book_set` resolves wherever `Book` is declared, and `Author.objects.filter(book__title="x")` checks. a `to` written as a string, `"library.Author"` or `"Author"`, is resolved by app label, as django's app registry resolves it
 
-annotating the accessor makes the accessor resolve, but not the lookup: a lookup spans a relation by its query name, which the annotation doesn't declare, so `filter(book__title="x")` is still reported
+which relations count is read from your settings module, the one `manage.py` names: the modules of each installed app that django imports as it is set up, and what those import. a relation declared in a module only the url tree imports is given too, but as one django may not have registered yet
 
-```by
-from django.db.models.fields.related_descriptors import RelatedManager
-
-class Author(models.Model):
-    ...
-    book_set: RelatedManager[Book]  # `author.book_set` resolves, `book__title` is still reported
-```
+a name a model lacks is reported only where every installed app can be read. without a settings module the project names, or with an `INSTALLED_APPS` that holds a value that can't be read, an app the checker doesn't know of may declare a relation to any model, so `author.name` and `filter(name="x")` are not reported there
 
 ### dynamic model construction
 

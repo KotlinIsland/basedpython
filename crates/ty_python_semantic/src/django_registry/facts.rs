@@ -180,7 +180,11 @@ pub struct Facts {
 }
 
 /// the classes django gives a role to that a module declares where python runs it
-#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| Box::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
 pub fn file_classes(db: &dyn Db, file: File) -> Box<[ClassFact]> {
     let program_file = db.program_file(file);
     let parsed = parsed_module(db, program_file.python_file(db)).load(db);
@@ -191,7 +195,15 @@ pub fn file_classes(db: &dyn Db, file: File) -> Box<[ClassFact]> {
 }
 
 /// what python running `file` as it imports it does
-#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+///
+/// what the code means may depend on a model's reverse accessors, which the checker works out
+/// from what the modules django imports do, so reading a module may ask for itself: that
+/// fixpoint starts from a module that does nothing
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| Facts::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
 pub fn file_facts(db: &dyn Db, file: File) -> Facts {
     let program_file = db.program_file(file);
     let parsed = parsed_module(db, program_file.python_file(db)).load(db);
@@ -204,7 +216,11 @@ pub fn file_facts(db: &dyn Db, file: File) -> Facts {
 }
 
 /// what python running the body of the function `function` does when it is called
-#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| Facts::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
 pub fn function_facts<'db>(db: &'db dyn Db, function: Definition<'db>) -> Facts {
     let DefinitionKind::Function(node) = function.kind(db) else {
         return Facts::default();

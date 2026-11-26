@@ -292,6 +292,22 @@ fn whether_a_model_is_in_the_admin_is_left_out_where_a_registration_cannot_be_re
     Ok(())
 }
 
+/// what `admin.py` runs depends on `question.choices`, which the checker works out from the
+/// modules django imports as it is set up, `admin.py` among them
+#[cfg_attr(windows, ignore = "site-packages layout inference is Unix-only")]
+#[test]
+fn a_module_whose_top_level_reads_a_reverse_accessor_is_read() -> Result<()> {
+    let mut server = polls_with(
+        "from django.contrib import admin\n\nfrom .models import Choice, Question\n\nif Question().choices:\n    admin.site.register(Choice)\n",
+    )?;
+    let response = server.send_request_await::<DjangoStructure>(json!({}));
+
+    let models = &response["projects"][0]["apps"][1]["models"];
+    assert_eq!(models[1]["symbol"]["name"], "Choice", "{response:#}");
+    assert_eq!(models[1].get("inAdmin"), None, "{:#}", models[1]);
+    Ok(())
+}
+
 /// an edit that lands while the structure is worked out does not answer `content modified`:
 /// the structure is worked out again on the edited project
 #[cfg_attr(windows, ignore = "site-packages layout inference is Unix-only")]

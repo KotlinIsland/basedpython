@@ -664,3 +664,97 @@ pub struct AdminRef {
     pub name_range: TextRange,
     pub full_range: TextRange,
 }
+
+/// the setting naming the urlconf module django starts its url tree at
+const ROOT_URLCONF: &str = "ROOT_URLCONF";
+
+/// what the checker knows of django's registries once `django.setup()` has run, for the
+/// project whose settings module is `settings`
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(crate) struct ProjectRegistry {
+    /// whether every installed app is known. an app `INSTALLED_APPS` may hold beyond those read
+    /// may declare relations to any model
+    pub(crate) complete: bool,
+    /// each module whose models django registers, in the order python first runs it, with
+    /// whether it certainly runs as django is set up. a module that may or may not run, or that
+    /// only the url tree imports, runs later if at all
+    pub(crate) modules: Box<[(File, bool)]>,
+    /// each installed app, by its package's dotted name and its label
+    pub(crate) apps: Box<[(CompactString, CompactString)]>,
+}
+
+impl ProjectRegistry {
+    /// a registry nothing is known of: where reading one starts
+    fn unknown() -> Self {
+        Self {
+            complete: false,
+            modules: Box::default(),
+            apps: Box::default(),
+        }
+    }
+
+    /// the label of the app whose package holds `module`, the innermost where one app's package
+    /// holds another's, as `apps.get_containing_app_config` decides it
+    pub(crate) fn label_of_module(&self, module: &str) -> Option<&str> {
+        self.apps
+            .iter()
+            .filter(|(name, _)| {
+                module
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            })
+            .max_by_key(|(name, _)| name.len())
+            .map(|(_, label)| label.as_str())
+    }
+}
+
+/// what django's registries hold once it is set up with the settings module `settings`
+///
+/// what python runs as django is set up is read through what the code means, and a module's
+/// meaning may read a model's reverse accessors, which this answers: so a module the walk reads
+/// may ask for this while it is being worked out. that fixpoint starts from knowing nothing
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| ProjectRegistry::unknown(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(crate) fn project_registry(db: &dyn Db, settings: File) -> ProjectRegistry {
+    let importing =
+        ImportingFile::File(settings, db.program_file(settings).resolver_environment(db));
+    let values = Settings::new(db, importing, settings);
+    let apps = values.apps();
+    let urlconf = values
+        .string(ROOT_URLCONF)
+        .and_then(|name| resolve_real(db, importing, &name));
+    let complete = !values
+        .into_undecided()
+        .iter()
+        .any(|name| name == INSTALLED_APPS);
+    let installed = InstalledApps {
+        db,
+        settings,
+        importing,
+        apps: &apps,
+    };
+    let set_up: FxHashSet<File> = installed
+        .setup(None)
+        .modules
+        .into_iter()
+        .filter(|(_, runs)| *runs == Runs::Certainly)
+        .map(|(file, _)| file)
+        .collect();
+    let modules = installed
+        .setup(urlconf)
+        .modules
+        .into_iter()
+        .map(|(file, _)| (file, set_up.contains(&file)))
+        .collect();
+    ProjectRegistry {
+        complete,
+        modules,
+        apps: apps
+            .iter()
+            .map(|app| (app.name.as_str().into(), app.label.as_str().into()))
+            .collect(),
+    }
+}

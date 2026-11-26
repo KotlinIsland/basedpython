@@ -23,6 +23,22 @@ The signature ty infers for each constructor from its body asks `to` for `_meta`
 reads inside a `try` that catches the `AttributeError`, so a relation field whose `to` is a string
 is reported. A model has the `_meta` `ModelBase` sets on it.
 
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
 ```py
 # error: [missing-framework-stubs]
 from django.db import models
@@ -55,22 +71,16 @@ author.profile
 
 # error: [missing-attribute]
 author.tag_set
-```
 
-`ModelBase` gives each model it registers its exceptions and, without a manager of its own, an
-`objects` manager. Each to-one relation has its column:
-
-```py
+# `ModelBase` gives each model it registers its exceptions and, without a manager of its own, an
+# `objects` manager. Each to-one relation has its column:
 reveal_type(Author.DoesNotExist)  # revealed: type[ObjectDoesNotExist]
 reveal_type(Author._meta)  # revealed: Options
 reveal_type(Author.objects)  # revealed: Unknown
 reveal_type(Book().author_id)  # revealed: Unknown
-```
 
-A relation to the model itself reads its keywords the same way, and a symmetrical many-to-many
-relation has no reverse side.
-
-```py
+# A relation to the model itself reads its keywords the same way, and a symmetrical many-to-many
+# relation has no reverse side.
 class Person(models.Model):
     # TODO: no error
     # error: [invalid-argument-type]
@@ -86,11 +96,8 @@ reveal_type(person.mirror)  # revealed: Person
 
 # error: [missing-attribute]
 person.person_set
-```
 
-A child that declares its link to its parent with `parent_link=True` gets no link of django's.
-
-```py
+# A child that declares its link to its parent with `parent_link=True` gets no link of django's.
 class Place(models.Model):
     name = models.CharField(max_length=100)
 
