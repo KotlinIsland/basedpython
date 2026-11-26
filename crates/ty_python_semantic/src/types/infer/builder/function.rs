@@ -992,6 +992,22 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 continue;
             };
 
+            if let Some((node, class)) = pytest::missing_under(db, function, name)
+                && let Some(builder) = self.context.report_lint(&UNKNOWN_FIXTURE, range)
+            {
+                let mut diagnostic = builder.into_diagnostic(format_args!(
+                    "No fixture named `{name}` is defined for the test collected under `{node}`"
+                ));
+                if let Some(class) = class {
+                    let class_module =
+                        parsed_module(db, class.program_file(db).python_file(db)).load(db);
+                    diagnostic.annotate(
+                        Annotation::secondary(Span::from(class.focus_range(db, &class_module)))
+                            .message("the test is collected under this class"),
+                    );
+                }
+            }
+
             match pytest::resolve_fixture(db, env, function, name) {
                 pytest::FixtureResolution::Resolved(fixture) => {
                     // only an explicitly annotated parameter can disagree with

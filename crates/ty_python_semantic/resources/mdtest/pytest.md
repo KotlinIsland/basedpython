@@ -1346,6 +1346,404 @@ def test_it(outer) -> None:
     reveal_type(outer)  # revealed: str
 ```
 
+## A fixture's requests take what the tests that use it are given
+
+pytest looks a fixture's requests up from the test that uses the fixture, not from where the fixture
+is declared. A parameter of a fixture is typed by what every test that may use the fixture would
+give it: a fixture that overrides the one the declaration sees, for a test that sees the override,
+widens the type, and a test that may pass the name some other way leaves it unknown. A test that
+does not use the fixture does not count.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, TypeVar, overload
+
+Markable = TypeVar("Markable")
+
+class MarkDecorator:
+    @overload
+    def __call__(self, arg: Markable) -> Markable: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+The only test that uses `client` sees a `backend` that overrides the `conftest.py` one, so that is
+what `client` is given:
+
+`overridden/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend() -> int:
+    return 1
+
+@pytest.fixture
+def client(backend) -> None:
+    reveal_type(backend)  # revealed: str
+
+@pytest.fixture
+def annotated_client(backend: str) -> None:  # ok
+    pass
+```
+
+`overridden/test_overridden.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend() -> str:
+    return ""
+
+def test_client(client, annotated_client) -> None: ...
+```
+
+A test that does not see the override is given the `conftest.py` fixture:
+
+`widened/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend() -> int:
+    return 1
+
+@pytest.fixture
+def client(backend) -> None:
+    reveal_type(backend)  # revealed: int | str
+```
+
+`widened/test_widened.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend() -> str:
+    return ""
+
+def test_client(client) -> None: ...
+```
+
+`widened/test_plain.py`:
+
+```py
+def test_client(client) -> None: ...
+```
+
+A test module that overrides `backend` but uses nothing that asks for it changes nothing:
+
+`unused/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend() -> int:
+    return 1
+
+@pytest.fixture
+def client(backend) -> None:
+    reveal_type(backend)  # revealed: int
+```
+
+`unused/test_unused_override.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend() -> str:
+    return ""
+
+def test_backend(backend) -> None: ...
+```
+
+`unused/test_plain.py`:
+
+```py
+def test_client(client) -> None: ...
+```
+
+A class's fixture overrides the module's for the tests of the class:
+
+`test_class_override.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend() -> int:
+    return 1
+
+@pytest.fixture
+def client(backend) -> None:
+    reveal_type(backend)  # revealed: str
+
+class TestClient:
+    @pytest.fixture
+    def backend(self) -> str:
+        return ""
+
+    def test_client(self, client) -> None: ...
+```
+
+A name a test's mark or its module's `pytest_generate_tests` parametrizes directly is passed to the
+fixtures it uses too, as whatever the parametrization holds:
+
+`test_parametrized.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend() -> int:
+    return 1
+
+@pytest.fixture
+def client(backend) -> None:
+    reveal_type(backend)  # revealed: backend@client
+
+@pytest.mark.parametrize("backend", [""])
+def test_client(client) -> None: ...
+```
+
+`generated/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend() -> int:
+    return 1
+
+@pytest.fixture
+def client(backend) -> None:
+    reveal_type(backend)  # revealed: backend@client
+```
+
+`generated/test_generated.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    if "client" in metafunc.fixturenames:
+        metafunc.parametrize("backend", [""])
+
+def test_client(client) -> None: ...
+```
+
+## A test collected under several nodes takes what each gives it
+
+pytest collects a test method again under every test class that inherits it, and a test function or
+class again in every test module that holds it, imported or not. It looks the test's requests up
+from each, so a parameter is typed by what any of them gives it.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`TestStr::test_impl` is given the `str` its class overrides `impl` with:
+
+`test_inherited.py`:
+
+```py
+import pytest
+
+class TestBase:
+    @pytest.fixture
+    def impl(self) -> int:
+        return 1
+
+    def test_impl(self, impl) -> None:
+        reveal_type(impl)  # revealed: int | str
+
+class TestStr(TestBase):
+    @pytest.fixture
+    def impl(self) -> str:
+        return ""
+```
+
+A test module that imports a test class or a test function collects it again, with its own fixtures:
+
+`test_defining.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def value() -> int:
+    return 1
+
+class TestShared:
+    def test_method(self, value) -> None:
+        reveal_type(value)  # revealed: int | str
+
+def test_function(value) -> None:
+    reveal_type(value)  # revealed: int | str
+```
+
+`test_importing.py`:
+
+```py
+import pytest
+
+from test_defining import TestShared, test_function
+
+@pytest.fixture
+def value() -> str:
+    return ""
+```
+
+A request no fixture answers under one of those nodes fails the test pytest collects there, though
+it resolves under another. It is reported, naming where:
+
+`test_abstract.py`:
+
+```py
+import pytest
+
+class TestAbstract:
+    # snapshot: unknown-fixture
+    def test_impl(self, only_in_subclass) -> None: ...
+
+class TestConcrete(TestAbstract):
+    @pytest.fixture
+    def only_in_subclass(self) -> int:
+        return 1
+```
+
+```snapshot
+error[unknown-fixture]: No fixture named `only_in_subclass` is defined for the test collected under `TestAbstract`
+ --> src/test_abstract.py:5:25
+  |
+3 | class TestAbstract:
+  |       ------------ the test is collected under this class
+4 |     # snapshot: unknown-fixture
+5 |     def test_impl(self, only_in_subclass) -> None: ...
+  |                         ^^^^^^^^^^^^^^^^
+```
+
+A value the checker cannot see into, such as a base class it cannot resolve, holds only what it
+cannot see, as `Any` does everywhere else. It is never taken to hold one of the project's tests, so
+it changes nothing for the tests of other modules:
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def user() -> str:
+    return ""
+```
+
+`test_legacy.py`:
+
+```py
+from some_unresolved_lib import LegacyBase  # error: [import-not-found]
+
+class TestLegacy(LegacyBase):
+    def test_legacy(self) -> None: ...
+```
+
+`test_plain.py`:
+
+```py
+def test_user(user) -> None:
+    reveal_type(user)  # revealed: str
+
+def test_typo(usr) -> None: ...  # error: [unknown-fixture] "No fixture named `usr` is defined"
+```
+
 ## What a project fixture provides
 
 pytest passes on what a fixture's function returns, or for a generator function, what it first
@@ -3010,6 +3408,29 @@ pytestmark = pytest.mark.usefixtures("used")
 
 @pytest.mark.parametrize("used_dependency", [1])
 def test_used_by_the_module() -> None: ...
+```
+
+pytest checks the marks of a test against the names it computes under each node it collects the test
+under, so a name the autouse fixtures or `usefixtures` marks of any of them give is not reported:
+
+`test_collected_twice.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("dependency_elsewhere", [1])
+def test_collected_twice() -> None: ...
+```
+
+`test_collecting.py`:
+
+```py
+import pytest
+
+from test_collected_twice import test_collected_twice
+
+@pytest.fixture(autouse=True)
+def automatic_here(dependency_elsewhere) -> None: ...
 ```
 
 ### Names a `pytest_generate_tests` hook adds

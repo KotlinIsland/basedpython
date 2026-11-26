@@ -13,6 +13,9 @@
 //! a fixture that asks for its own name asks for the fixture it overrides, the next one pytest finds
 //! for the test (`traverse_fixture_closure`), which is the one a lookup from that fixture finds
 //!
+//! a test pytest collects under several nodes (see [`super::nodes`]) is given the autouse fixtures,
+//! `usefixtures` marks and hooks of each, so its marks are checked against the names of any of them
+//!
 //! [`fixture_closure`] holds every name pytest may compute, or is `None` when they cannot be bounded:
 //! a session the checker cannot read, a scope serving the test that may hold an autouse fixture it
 //! does not read, a decorator or `pytestmark` that may give the test marks it does not read, a
@@ -36,11 +39,12 @@ use ty_python_core::{global_scope, place_table, semantic_index, use_def_map};
 use super::arguments::{
     applied_fixture_argument_names, decorators_may_mark, fixture_argument_names,
 };
-use super::fixtures::{FixtureSearchScope, autouse_fixtures, enclosing_classes, fixture_function};
+use super::fixtures::{FixtureSearchScope, autouse_fixtures, fixture_function};
 use super::generated::{AddedFixtureNames, HookEffects, class_hook_effects, module_hook_effects};
+use super::nodes::test_nodes;
 use super::plugins::{ITEM_HOOK, PluginScope, implements_hook, session_plugins};
 use super::{
-    FixtureLookup, is_mark_generator, lookup_fixture, marking_classes, parametrize_marker,
+    FixtureLookup, is_mark_generator, lookup_fixture, marking_classes_of, parametrize_marker,
     searched_conftests,
 };
 use crate::Db;
@@ -51,7 +55,7 @@ use crate::types::{
 };
 
 /// the name anyio's `pytest_pycollect_makeitem` has a coroutine test use
-const ANYIO_BACKEND: &str = "anyio_backend";
+pub(super) const ANYIO_BACKEND: &str = "anyio_backend";
 
 /// every name pytest may check a `parametrize` mark of `test` against, or `None` when they cannot
 /// be bounded (see the module docs)
@@ -64,23 +68,43 @@ pub(super) fn fixture_closure<'db>(
     db: &'db dyn Db,
     test: FunctionType<'db>,
 ) -> Option<Box<[Name]>> {
+    // pytest checks the marks of the test collected under each node against the names it computes
+    // there, so a name any node's closure holds may be used
+    let mut closure: Vec<Name> = Vec::new();
+    for node in test_nodes(db, test.definition(db)) {
+        for name in closure_at(db, test, node.module, &node.classes)? {
+            if !closure.contains(&name) {
+                closure.push(name);
+            }
+        }
+    }
+    Some(closure.into_boxed_slice())
+}
+
+/// the names pytest computes for `test` collected from `file` under `classes`, or `None` when they
+/// cannot be bounded
+fn closure_at<'db>(
+    db: &'db dyn Db,
+    test: FunctionType<'db>,
+    file: ProgramFile<'db>,
+    classes: &[Definition<'db>],
+) -> Option<Vec<Name>> {
     let env = &ProgramEnvironment::from_file(test.program_file(db));
-    let file = env.program_file_of(db, test.file(db));
     let sessions = session_plugins(db, file);
     if let Some(reason) = sessions.iter().find_map(|session| session.unreadable()) {
         tracing::debug!("the fixture closure of a test is unknown: {reason}");
         return None;
     }
-    let conftests: Vec<ProgramFile<'db>> = searched_conftests(db, env, file)
-        .into_iter()
-        .map(|(conftest, _)| conftest)
+    let conftests: Vec<ProgramFile<'db>> = searched_conftests(db, file)
+        .iter()
+        .map(|(conftest, _)| *conftest)
         .collect();
 
     let mut initial: Vec<Name> = Vec::new();
-    for scope in serving_scopes(db, test, file, &conftests, sessions)? {
+    for scope in serving_scopes(db, classes, file, &conftests, sessions)? {
         initial.extend(autouse_fixtures(db, scope)?);
     }
-    initial.extend(usefixtures_names(db, env, test)?);
+    initial.extend(usefixtures_names(db, env, test, file, classes)?);
     initial.extend(fixture_argument_names(db, test)?.iter().cloned());
 
     if conftests
@@ -100,8 +124,8 @@ pub(super) fn fixture_closure<'db>(
     }
 
     // a name a hook adds joins the names pytest checks, but the fixtures it asks for do not
-    let mut closure = added_fixture_names(db, test, file, &conftests, sessions)?;
-    let ignored = certainly_direct_names(db, test);
+    let mut closure = added_fixture_names(db, classes, file, &conftests, sessions)?;
+    let ignored = certainly_direct_names(db, test, classes);
     let mut seen: FxHashSet<(Name, Definition<'db>)> = FxHashSet::default();
     let mut pending: Vec<(Name, FunctionType<'db>)> =
         initial.into_iter().map(|name| (name, test)).collect();
@@ -115,9 +139,9 @@ pub(super) fn fixture_closure<'db>(
         if ignored.contains(&name) {
             continue;
         }
-        match lookup_fixture(db, env, requester, &name) {
-            FixtureLookup::Found { fixtures, .. } => {
-                for fixture in fixtures.keys() {
+        match lookup_fixture(db, requester, &name) {
+            FixtureLookup::Found(fixtures) => {
+                for (fixture, _) in fixtures {
                     let (requests, function) = fixture_requests(db, *fixture)?;
                     for request in requests {
                         if request == name {
@@ -132,21 +156,21 @@ pub(super) fn fixture_closure<'db>(
             FixtureLookup::Undetermined => return None,
         }
     }
-    Some(closure.into_boxed_slice())
+    Some(closure)
 }
 
 /// the scopes whose autouse fixtures serve `test`: the classes it is defined in, its module, the
 /// `conftest.py` files that may apply to it and the plugins of every session that may run it
 fn serving_scopes<'db>(
     db: &'db dyn Db,
-    test: FunctionType<'db>,
+    classes: &[Definition<'db>],
     file: ProgramFile<'db>,
     conftests: &[ProgramFile<'db>],
     sessions: &[super::plugins::SessionPlugins<'db>],
 ) -> Option<Vec<FixtureSearchScope<'db>>> {
     let mut scopes = Vec::new();
-    for class in enclosing_classes(db, test.definition(db)) {
-        scopes.push(FixtureSearchScope::Class(original_class_type(db, class)?));
+    for class in classes {
+        scopes.push(FixtureSearchScope::Class(original_class_type(db, *class)?));
     }
     scopes.push(FixtureSearchScope::Scope(global_scope(db, file)));
     for conftest in conftests {
@@ -198,8 +222,10 @@ fn usefixtures_names<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     test: FunctionType<'db>,
+    file: ProgramFile<'db>,
+    classes: &[Definition<'db>],
 ) -> Option<Vec<Name>> {
-    if decorators_may_mark(db, test) {
+    if decorators_may_mark(db, test.definition(db)) {
         return None;
     }
     let definition = test.definition(db);
@@ -213,7 +239,7 @@ fn usefixtures_names<'db>(
             MarkUses::Unread => return None,
         }
     }
-    for class in marking_classes(db, definition)? {
+    for class in marking_classes_of(db, classes)? {
         let DefinitionKind::Class(class_ref) = class.kind(db) else {
             return None;
         };
@@ -227,16 +253,12 @@ fn usefixtures_names<'db>(
             .to_scope_id(db, class.program_file(db));
         names.extend(pytestmark_usefixtures(db, env, body)?);
     }
-    names.extend(pytestmark_usefixtures(
-        db,
-        env,
-        global_scope(db, definition.program_file(db)),
-    )?);
+    names.extend(pytestmark_usefixtures(db, env, global_scope(db, file))?);
     Some(names)
 }
 
 /// what the names a mark has a test use are
-enum MarkUses {
+pub(super) enum MarkUses {
     /// the expression is not a mark
     NotAMark,
     Names(Vec<Name>),
@@ -246,7 +268,7 @@ enum MarkUses {
 
 impl MarkUses {
     /// the names, or `None` when they are not known or the expression is not a mark
-    fn names(self) -> Option<Vec<Name>> {
+    pub(super) fn names(self) -> Option<Vec<Name>> {
         match self {
             Self::Names(names) => Some(names),
             Self::NotAMark | Self::Unread => None,
@@ -255,7 +277,7 @@ impl MarkUses {
 }
 
 /// the names the mark `expression` makes in the scope of `definition` has a test use
-fn mark_usefixtures<'db>(
+pub(super) fn mark_usefixtures<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     definition: Definition<'db>,
@@ -292,7 +314,7 @@ fn mark_usefixtures<'db>(
 
 /// the names the `usefixtures` marks of the `pytestmark` a module or class body binds give, or
 /// `None` when it may hold anything but marks whose names are read
-fn pytestmark_usefixtures<'db>(
+pub(super) fn pytestmark_usefixtures<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     scope: ScopeId<'db>,
@@ -327,7 +349,11 @@ fn pytestmark_usefixtures<'db>(
 
 /// the names a `parametrize` mark of `test`, or of a class it is defined in, certainly passes
 /// directly, which pytest does not look up among the fixtures
-fn certainly_direct_names<'db>(db: &'db dyn Db, test: FunctionType<'db>) -> FxHashSet<Name> {
+fn certainly_direct_names<'db>(
+    db: &'db dyn Db,
+    test: FunctionType<'db>,
+    classes: &[Definition<'db>],
+) -> FxHashSet<Name> {
     let env = &ProgramEnvironment::from_file(test.program_file(db));
     let definition = test.definition(db);
     let module = parsed_module(db, test.python_file(db)).load(db);
@@ -338,7 +364,7 @@ fn certainly_direct_names<'db>(db: &'db dyn Db, test: FunctionType<'db>) -> FxHa
         .filter_map(|decorator| parametrize_marker(db, env, definition, decorator))
         .flat_map(super::ParametrizeMarker::certainly_direct_names)
         .collect();
-    for class in marking_classes(db, definition).into_iter().flatten() {
+    for class in marking_classes_of(db, classes).into_iter().flatten() {
         let DefinitionKind::Class(class_ref) = class.kind(db) else {
             continue;
         };
@@ -360,7 +386,7 @@ fn certainly_direct_names<'db>(db: &'db dyn Db, test: FunctionType<'db>) -> FxHa
 /// files that may apply to it and of the plugins of every session that may run it
 fn added_fixture_names<'db>(
     db: &'db dyn Db,
-    test: FunctionType<'db>,
+    classes: &[Definition<'db>],
     file: ProgramFile<'db>,
     conftests: &[ProgramFile<'db>],
     sessions: &[super::plugins::SessionPlugins<'db>],
@@ -372,8 +398,8 @@ fn added_fixture_names<'db>(
     for module in modules {
         effects.extend(module_hook_effects(db, module));
     }
-    let class_effects = match enclosing_classes(db, test.definition(db)).next() {
-        Some(class) => class_hook_effects(db, original_class_type(db, class)?),
+    let class_effects = match classes.first() {
+        Some(class) => class_hook_effects(db, original_class_type(db, *class)?),
         None => None,
     };
     effects.extend(class_effects.as_ref());

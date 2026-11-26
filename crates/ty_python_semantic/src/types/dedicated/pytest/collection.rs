@@ -349,7 +349,7 @@ fn test_for_binding<'db>(
 }
 
 /// Returns whether a property decorator excludes a function from collection.
-fn is_excluded_test_function<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+pub(super) fn is_excluded_test_function<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
     let DefinitionKind::Function(function) = definition.kind(db) else {
         return false;
     };
@@ -488,6 +488,20 @@ fn pytest_test_class_kind<'db>(
         }
     }
 
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    class_collection_kind(db, definition, class_ref.node(&module).name.as_str())
+}
+
+/// Returns how pytest collects the tests of the class `definition` defines when it finds the class
+/// bound to `name`, wherever it finds it: [`PytestTestKind::Pytest`] for a class named `Test*` that
+/// inherits both constructors from `object`, [`PytestTestKind::StdlibUnittest`] for a
+/// `unittest.TestCase` subclass, and `None` for an abstract class, one with a falsy `__test__` or
+/// one whose type is not known.
+pub(super) fn class_collection_kind<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    name: &str,
+) -> Option<PytestTestKind> {
     let class = original_class_type(db, definition)?;
     let env = ProgramEnvironment::from_file(definition.program_file(db));
     if place_value_type(
@@ -509,8 +523,7 @@ fn pytest_test_class_kind<'db>(
         return Some(PytestTestKind::StdlibUnittest);
     }
 
-    let module = parsed_module(db, definition.python_file(db)).load(db);
-    if !class_ref.node(&module).name.as_str().starts_with("Test") {
+    if !name.starts_with("Test") {
         return None;
     }
 
@@ -608,7 +621,7 @@ fn has_unittest_test_methods<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> 
         })
 }
 
-fn is_default_pytest_test_file(db: &dyn Db, file: ProgramFile<'_>) -> bool {
+pub(super) fn is_default_pytest_test_file(db: &dyn Db, file: ProgramFile<'_>) -> bool {
     let Some(file_name) = file
         .file(db)
         .path(db)

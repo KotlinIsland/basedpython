@@ -99,13 +99,11 @@ use crate::{Db, FxIndexMap, FxIndexSet};
 /// model the checker types and reports requests by (see [`super::lookup_fixture`]), so navigation
 /// lands on a fixture exactly where the checker takes the parameter's type from one.
 ///
-/// The resolution matches what pytest resolves at runtime for context A, but not necessarily for
-/// context B. To see why, consider this example:
+/// Pytest resolves a request at B from the test that uses `consumer`, not from where `consumer` is
+/// declared. Consider this example:
 ///
 /// ```py
 /// import pytest
-///
-/// def test_consumer(consumer): ...  # A
 ///
 /// class TestOverride:
 ///     @pytest.fixture
@@ -120,14 +118,9 @@ use crate::{Db, FxIndexMap, FxIndexSet};
 /// def consumer(dependency): ...  # B
 /// ```
 ///
-/// There is no single correct answer for the resolution at B in this example.
-/// Rather, it depends on the test that requests `consumer`: if it is requested
-/// at A then the correct answer is the global `dependency` fixture, but if it
-/// is requested at C then the correct answer is `TestOverride.dependency`. We
-/// might eventually return all statically reachable definitions of a fixture
-/// named `dependency`, but for now we just resolve both A and B with the same
-/// approach (a search through lexical scopes). That always resolves that to the
-/// global `dependency` fixture at B even though that result is incomplete.
+/// Requested at C, `consumer` is given `TestOverride.dependency`, and no other test uses it, so
+/// that is what B resolves to. Were it also requested by a test of the module itself, B would
+/// resolve to both fixtures.
 #[salsa::tracked(
     returns(deref),
     heap_size = ruff_memory_usage::heap_size,
@@ -162,14 +155,13 @@ pub fn fixture_bindings_for_parameter<'db>(
         return Box::default();
     }
 
-    let env = ProgramEnvironment::from_definition(parameter);
-    match super::lookup_fixture(db, &env, function, name) {
-        super::FixtureLookup::Found { fixtures, .. } => fixtures
-            .into_iter()
-            .map(|(fixture, exposures)| FixtureBinding {
+    match super::lookup_fixture(db, function, name) {
+        super::FixtureLookup::Found(fixtures) => fixtures
+            .iter()
+            .map(|(fixture, found)| FixtureBinding {
                 request: parameter,
-                fixture,
-                exposures: exposures.into_boxed_slice(),
+                fixture: *fixture,
+                exposures: found.exposures.clone().into_boxed_slice(),
             })
             .collect(),
         // pytest makes `request` itself rather than taking it from a fixture's declaration
@@ -202,7 +194,7 @@ pub(super) fn plugin_fixtures<'db>(
     db: &'db dyn Db,
     request_file: ProgramFile<'db>,
     name: &Name,
-    requester: Definition<'db>,
+    requester: Option<Definition<'db>>,
 ) -> PluginFixtures<'db> {
     for (index, session) in session_plugins(db, request_file).iter().enumerate() {
         for group in session.groups() {
@@ -260,28 +252,59 @@ pub(super) fn enclosing_classes<'db>(
     .map(move |class| index.expect_single_definition(class))
 }
 
-/// Resolves `name` among the classes `requester`, a method, is defined in, as pytest does for a
-/// test collected from them: through the hierarchy of each, innermost class first.
+/// Resolves `name` among the fixtures one class a test is collected under provides, through its
+/// hierarchy, as pytest finds them on the class it collects the test from. `requester` is the
+/// function asking for the fixture, which never fulfils its own request.
 pub(super) fn class_fixtures<'db>(
     db: &'db dyn Db,
-    requester: Definition<'db>,
+    class: Definition<'db>,
     name: &Name,
+    requester: Option<Definition<'db>>,
 ) -> ScopeFixtures<'db> {
-    for class in enclosing_classes(db, requester) {
-        let Some(class) = original_class_type(db, class) else {
-            return ScopeFixtures::Undetermined;
-        };
-        let search_scope = FixtureSearchScope::Class(class);
-        if binds_unread_fixture(db, name, search_scope) || may_provide_any_fixture(db, search_scope)
-        {
-            return ScopeFixtures::Undetermined;
-        }
-        let fixtures = fixtures_in_search_scope(db, name, requester, search_scope);
-        if !fixtures.is_empty() {
-            return ScopeFixtures::Found(fixtures);
-        }
+    let Some(class) = original_class_type(db, class) else {
+        return ScopeFixtures::Undetermined;
+    };
+    let search_scope = FixtureSearchScope::Class(class);
+    if binds_unread_fixture(db, name, search_scope) || may_provide_any_fixture(db, search_scope) {
+        return ScopeFixtures::Undetermined;
     }
-    ScopeFixtures::Missing
+    let fixtures = fixtures_in_search_scope(db, name, requester, search_scope);
+    if fixtures.is_empty() {
+        ScopeFixtures::Missing
+    } else {
+        ScopeFixtures::Found(fixtures)
+    }
+}
+
+/// Returns whether a test collected under the class `class` finds `fixture` among the fixtures of
+/// that class named `name`, so that a request of `fixture` for `name` asks for the one it overrides.
+pub(super) fn class_registers<'db>(
+    db: &'db dyn Db,
+    class: Definition<'db>,
+    name: &Name,
+    fixture: Definition<'db>,
+) -> bool {
+    original_class_type(db, class).is_some_and(|class| {
+        fixtures_in_search_scope(db, name, None, FixtureSearchScope::Class(class))
+            .contains_key(&fixture)
+    })
+}
+
+/// Returns whether the module `file` provides `fixture` under `name`, so that a request of
+/// `fixture` for `name` asks for the one it overrides.
+pub(super) fn module_registers<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    name: &Name,
+    fixture: Definition<'db>,
+) -> bool {
+    fixtures_in_search_scope(
+        db,
+        name,
+        None,
+        FixtureSearchScope::Scope(global_scope(db, file)),
+    )
+    .contains_key(&fixture)
 }
 
 /// Resolves `name` among the fixtures a module, a test module or a `conftest.py`, provides: those
@@ -301,7 +324,7 @@ pub(super) fn module_fixtures<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     name: &Name,
-    requester: Definition<'db>,
+    requester: Option<Definition<'db>>,
 ) -> ScopeFixtures<'db> {
     if module_may_bind_fixture(db, file, name.as_str(), requester) {
         return ScopeFixtures::Undetermined;
@@ -376,30 +399,51 @@ pub(super) fn autouse_fixtures<'db>(
     }
     let mut names = Vec::new();
     for scope in search_scope.scopes(db) {
-        if unread_fixtures(db, scope).may_be_autouse {
-            return None;
-        }
-        for candidate in fixture_name_candidates(db, scope) {
-            for exposure in &candidate.exposures {
-                if !exposure_may_exist_at_runtime(db, exposure) {
-                    continue;
-                }
-                match fixture_declaration(db, exposure.fixture)
-                    .as_ref()
-                    .map(FixtureDeclaration::autouse)
-                {
-                    Some(Autouse::No) => {}
-                    Some(Autouse::Yes) => {
-                        if !names.contains(&exposure.name) {
-                            names.push(exposure.name.clone());
-                        }
-                    }
-                    Some(Autouse::Unknown) | None => return None,
-                }
+        for name in scope_autouse_fixtures(db, scope)? {
+            if !names.contains(name) {
+                names.push(name.clone());
             }
         }
     }
     Some(names)
+}
+
+/// The names of the autouse fixtures one scope holds, as [`autouse_fixtures`] reads them.
+#[salsa::tracked(
+    returns(as_deref),
+    cycle_initial = |_, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(super) fn scope_autouse_fixtures<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+) -> Option<Box<[Name]>> {
+    if unread_fixtures(db, scope).may_be_autouse {
+        return None;
+    }
+    let mut names: Vec<Name> = Vec::new();
+    for candidate in fixture_name_candidates(db, scope) {
+        for exposure in &candidate.exposures {
+            let autouse = fixture_declaration(db, exposure.fixture)
+                .as_ref()
+                .map(FixtureDeclaration::autouse);
+            // whether the fixture exists at runtime is not asked: answering infers its body, which
+            // may ask which autouse fixtures serve the tests that use it
+            if matches!(autouse, Some(Autouse::No)) {
+                continue;
+            }
+            match autouse {
+                Some(Autouse::No) => {}
+                Some(Autouse::Yes) => {
+                    if !names.contains(&exposure.name) {
+                        names.push(exposure.name.clone());
+                    }
+                }
+                Some(Autouse::Unknown) | None => return None,
+            }
+        }
+    }
+    Some(names.into_boxed_slice())
 }
 
 /// The fixtures a scope may expose through bindings that are not recognized as declarations.
@@ -418,7 +462,7 @@ pub(super) struct UnreadFixtures {
 
 impl UnreadFixtures {
     /// Returns whether one of the fixtures may be exposed as `name`.
-    fn may_expose(&self, name: &str) -> bool {
+    pub(super) fn may_expose(&self, name: &str) -> bool {
         self.any_name
             || self.names.iter().any(|exposed| exposed == name)
             || self.patterns.iter().any(|pattern| pattern.matches(name))
@@ -768,7 +812,7 @@ pub(super) fn module_may_bind_fixture<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     name: &str,
-    requester: Definition<'db>,
+    requester: Option<Definition<'db>>,
 ) -> bool {
     let symbol_name = Name::new(name);
     let scope = global_scope(db, file);
@@ -777,7 +821,7 @@ pub(super) fn module_may_bind_fixture<'db>(
         let bindings = use_def_map(db, scope).end_of_scope_symbol_bindings(symbol);
         bindings
             .filter_map(|binding| binding.binding.definition())
-            .filter(|definition| *definition != requester)
+            .filter(|definition| Some(*definition) != requester)
             .any(|definition| module_binding_may_hold_unread_fixture(db, definition, &symbol_name))
     });
     binds_name || fixtures_declared_in_functions(db, file).may_expose(name) || {
@@ -1049,6 +1093,11 @@ pub(super) fn fixtures_declared_in_functions<'db>(
 /// [`exposure_may_exist_at_runtime`].
 #[salsa::tracked(
     returns(ref),
+    cycle_initial = |_, _, _, _| UnreadFixtures {
+        any_name: true,
+        may_be_autouse: true,
+        ..UnreadFixtures::default()
+    },
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> UnreadFixtures {
@@ -1150,7 +1199,7 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
 fn fixtures_in_plugin_group<'db>(
     db: &'db dyn Db,
     name: &Name,
-    requester: Definition<'db>,
+    requester: Option<Definition<'db>>,
     group: &[PluginScope<'db>],
 ) -> FoundFixtures<'db> {
     let mut fixtures = FoundFixtures::default();
@@ -1605,8 +1654,12 @@ impl<'db> FixtureSearchScope<'db> {
 ///
 /// Separating this summary from request resolution lets Salsa reuse scope-specific fixture
 /// discovery across parameters.
+///
+/// Reading a declaration may infer a body that asks, through what the tests of a node use, for the
+/// candidates of this very scope. No candidates is the fixpoint's start.
 #[salsa::tracked(
     returns(deref),
+    cycle_initial = |_, _, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(super) fn fixture_name_candidates<'db>(
@@ -1673,7 +1726,7 @@ fn class_attribute_exists_at_runtime<'db>(
 fn fixtures_in_search_scope<'db>(
     db: &'db dyn Db,
     name: &Name,
-    requester: Definition<'db>,
+    requester: Option<Definition<'db>>,
     search_scope: FixtureSearchScope<'db>,
 ) -> FoundFixtures<'db> {
     match search_scope {
@@ -1700,7 +1753,7 @@ fn fixtures_in_search_scope<'db>(
 /// scope's name shadowing a later one's, as [`fixtures_in_search_scope`] describes.
 fn select_fixtures<'a, 'db: 'a>(
     name: &Name,
-    requester: Definition<'db>,
+    requester: Option<Definition<'db>>,
     scopes: impl Iterator<Item = &'a [FixtureNameCandidate<'db>]>,
     may_exist_at_runtime: impl Fn(&FixtureExposure<'db>) -> bool,
 ) -> FoundFixtures<'db> {
@@ -1720,7 +1773,7 @@ fn select_fixtures<'a, 'db: 'a>(
                 // Request must match public name of the fixture
                 if *name != exposure.name
                     // A fixture definition cannot fulfill a request for itself
-                    || requester == exposure.fixture
+                    || requester == Some(exposure.fixture)
                     || !may_exist_at_runtime(exposure)
                 {
                     continue;
@@ -1756,8 +1809,13 @@ fn select_fixtures<'a, 'db: 'a>(
 
 /// Returns a fixture declaration for a function with a canonical pytest fixture decorator, or for
 /// an assignment that applies the decorator by calling it.
+///
+/// Reading the decorators may compare the function's signature, and a return type recovered from
+/// the body asks what the fixtures its parameters request provide, which may ask what the tests of
+/// a node use and so which plugin bindings hold fixtures. No declaration is the fixpoint's start.
 #[salsa::tracked(
     returns(ref),
+    cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(super) fn fixture_declaration<'db>(
@@ -2007,6 +2065,36 @@ pub(super) fn fixture_function<'db>(
         return None;
     }
     infer_definition_types(db, function).function_type(function)
+}
+
+/// The names of every parameter of the function the fixture `definition` declares calls, read off
+/// its `def`, or `None` when that function is not known from the declaration: what a test using the
+/// fixture may have it ask for, whichever decorators stand between.
+pub(super) fn declared_parameter_names<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> Option<Vec<Name>> {
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let function = match definition.kind(db) {
+        DefinitionKind::Function(_) => definition,
+        DefinitionKind::Assignment(assignment) => {
+            let application = fixture_application(db, definition, assignment.value(&module))?;
+            let name = application.function.as_name_expr()?;
+            end_of_scope_definition(db, definition.program_file(db), &name.id)?
+        }
+        _ => return None,
+    };
+    let DefinitionKind::Function(function) = function.kind(db) else {
+        return None;
+    };
+    Some(
+        function
+            .node(&module)
+            .parameters
+            .iter()
+            .map(|parameter| parameter.name().id.clone())
+            .collect(),
+    )
 }
 
 /// Returns whether the function `definition` defines is a method of a class whose outermost
@@ -2644,7 +2732,7 @@ class TestExample:
     }
 
     #[test]
-    fn uses_lexical_context_for_fixture_dependencies() {
+    fn resolves_fixture_dependencies_for_the_tests_that_use_the_fixture() {
         let test = PytestTestCase::new(
             "/src/test_example.py",
             r#"
@@ -2673,10 +2761,10 @@ class TestExample:
         8 | def consumer(dependency): ...
           |              ^^^^^^^^^^ fixture requested here
         info: Found 1 fixture
-         --> src/test_example.py:5:5
-          |
-        5 | def dependency(): ...
-          |     ----------
+          --> src/test_example.py:12:9
+           |
+        12 |     def dependency(self): ...
+           |         ----------
         ");
     }
 
@@ -4368,7 +4456,7 @@ def resource(): ...
             &test.db,
             requester.program_file(&test.db),
             &Name::new(name),
-            requester,
+            Some(requester),
         ) {
             PluginFixtures::Found(_) => "found",
             PluginFixtures::Missing => "missing",
@@ -4500,16 +4588,26 @@ def resource(): ...
             db,
             conftest,
             "_function_runner",
-            requester
+            Some(requester)
         ));
         assert!(!module_may_bind_fixture(
             db,
             conftest,
             "_function_runer",
-            requester
+            Some(requester)
         ));
-        assert!(!module_may_bind_fixture(db, conftest, "runner", requester));
-        assert!(module_may_bind_fixture(db, module, "gadget", requester));
+        assert!(!module_may_bind_fixture(
+            db,
+            conftest,
+            "runner",
+            Some(requester)
+        ));
+        assert!(module_may_bind_fixture(
+            db,
+            module,
+            "gadget",
+            Some(requester)
+        ));
     }
 
     #[test]

@@ -3424,9 +3424,9 @@ class C:
         ");
     }
 
-    /// a fixture of a plugin serves every session that registers the plugin, so a request of its
-    /// resolves only to what the plugin itself declares: here the plugin's request of `resource` is
-    /// not a reference to the fixture another plugin declares
+    /// a fixture of an installed plugin resolves its requests from where it is declared, as its body
+    /// is not checked: here the plugin's request of `resource` is not a reference to the fixture
+    /// another plugin declares
     #[test]
     fn references_pytest_fixture_requested_by_registered_plugin() {
         let mut builder = pytest_cursor_test_builder();

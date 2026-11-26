@@ -500,7 +500,7 @@ pub(super) fn requesters_may_supply<'db>(
         })
         .any(|holder| {
             module_supplies(db, holder).may_hold(definition)
-                && holder_may_supply(db, env, holder, name, definition)
+                && holder_may_supply(db, holder, name, definition)
         })
 }
 
@@ -508,17 +508,43 @@ pub(super) fn requesters_may_supply<'db>(
 /// by the module itself, a `conftest.py` that applies to it, or a plugin of its session
 fn holder_may_supply<'db>(
     db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
     holder: ProgramFile<'db>,
     name: &Name,
     requester: Definition<'db>,
 ) -> bool {
     module_supplies(db, holder).all.may_supply(name)
-        || searched_conftests(db, env, holder)
+        || searched_conftests(db, holder)
             .iter()
             .any(|(conftest, _)| module_supplies(db, *conftest).all.may_supply(name))
         || !matches!(
-            plugin_fixtures(db, holder, name, requester),
+            plugin_fixtures(db, holder, name, Some(requester)),
             PluginFixtures::Missing
         )
+}
+
+/// the modules of the project that may hold the fixture `fixture` declares, declared in another
+/// module: those that import it, hold a class that inherits it or bind a name to something that may
+/// be it
+pub(super) fn modules_holding<'db>(
+    db: &'db dyn Db,
+    fixture: Definition<'db>,
+) -> Vec<ProgramFile<'db>> {
+    let file = fixture.program_file(db);
+    let program = file.program(db);
+    let mut holders = Vec::new();
+    for root in program
+        .search_paths(db)
+        .first_party_roots()
+        .filter_map(|root| system_path_to_directory(db, root).ok())
+    {
+        for holder in &directory_supplies(db, program, root).holders {
+            if *holder != file
+                && !holders.contains(holder)
+                && module_supplies(db, *holder).may_hold(fixture)
+            {
+                holders.push(*holder);
+            }
+        }
+    }
+    holders
 }

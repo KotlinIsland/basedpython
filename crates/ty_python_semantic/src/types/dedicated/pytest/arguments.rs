@@ -12,6 +12,7 @@
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast};
+use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::ScopeKind;
 use ty_python_core::semantic_index;
 
@@ -57,7 +58,8 @@ pub(super) fn fixture_argument_names<'db>(
     let decorators = Decorators {
         db,
         env: &ProgramEnvironment::from_file(function.program_file(db)),
-        function,
+        definition,
+        function: Some(function),
         types: function_known_decorators(db, definition),
     };
 
@@ -158,14 +160,17 @@ pub(super) fn applied_fixture_argument_names<'db>(
 /// whether a decorator of `function`, a test, may give it marks beyond the ones it is written
 /// with: any decorator but a mark, a `staticmethod`, a `classmethod` or a `unittest.mock` patch,
 /// none of which gives the function a mark
-pub(super) fn decorators_may_mark<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> bool {
-    let definition = function.definition(db);
-    let module = parsed_module(db, function.python_file(db)).load(db);
-    let node = function.node(db, function.file(db), &module);
+pub(super) fn decorators_may_mark<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    let DefinitionKind::Function(function) = definition.kind(db) else {
+        return true;
+    };
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let node = function.node(&module);
     let decorators = Decorators {
         db,
-        env: &ProgramEnvironment::from_file(function.program_file(db)),
-        function,
+        env: &ProgramEnvironment::from_file(definition.program_file(db)),
+        definition,
+        function: None,
         types: function_known_decorators(db, definition),
     };
     node.decorator_list.iter().any(|decorator| {
@@ -270,7 +275,10 @@ enum MockPatch {
 struct Decorators<'a, 'db> {
     db: &'db dyn Db,
     env: &'a ProgramEnvironment<'db>,
-    function: FunctionType<'db>,
+    /// the `def` the decorators are applied to
+    definition: Definition<'db>,
+    /// the function it defines, when it is known
+    function: Option<FunctionType<'db>>,
     types: &'db FunctionDecoratorInference<'db>,
 }
 
@@ -347,7 +355,7 @@ impl<'db> Decorators<'_, 'db> {
         let ast::Expr::Call(call) = &decorator.expression else {
             return MockPatch::NotAPatch;
         };
-        let definition = self.function.definition(self.db);
+        let definition = self.definition;
         let is_patcher = |expression: &ast::Expr| {
             is_known_class_instance(
                 self.db,
@@ -407,17 +415,18 @@ impl<'db> Decorators<'_, 'db> {
     /// whether `decorator`, applied to the `def`, gives back that very function: its type says the
     /// call returns the type of the function, which nothing but the function inhabits
     fn gives_back_its_argument(&self, decorator: &ast::Decorator) -> bool {
-        let Some(decorator) = self.decorator_type(decorator) else {
+        let (Some(decorator), Some(function)) = (self.decorator_type(decorator), self.function)
+        else {
             return false;
         };
-        let argument = Type::FunctionLiteral(self.function);
+        let argument = Type::FunctionLiteral(function);
         decorator
             .try_call(self.db, self.env, &CallArguments::positional([argument]))
             .is_ok_and(|bindings| {
                 matches!(
                     bindings.return_type(self.db, self.env),
                     Type::FunctionLiteral(returned)
-                        if returned.definition(self.db) == self.function.definition(self.db)
+                        if returned.definition(self.db) == self.definition
                 )
             })
     }
