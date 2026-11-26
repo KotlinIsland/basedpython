@@ -2610,6 +2610,223 @@ def make_queryset() -> type[ItemQuerySet]:
 reveal_type(models.Manager.from_queryset(make_queryset()))  # revealed: type[Manager[Unknown]]
 ```
 
+## The model of a manager
+
+django's `ModelBase` hands a manager a model's body binds to its `contribute_to_class`, and reading
+it through the model gives a copy whose `model` is the model it is read through, a model inheriting
+the manager included. `get_queryset()` makes the manager's querysets of that model. So where the
+manager's class is generic over its model, a manager read through a model is of that model:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField
+from django.db.models.manager import BaseManager as BaseManager, Manager as Manager
+from django.db.models.query import QuerySet as QuerySet
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any, ClassVar
+from typing_extensions import Self
+
+from django.db.models.manager import Manager
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    objects: ClassVar[Manager[Self]]
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/manager.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+from django.db.models.query import QuerySet
+
+_T = TypeVar("_T", covariant=True)
+
+class BaseManager(Generic[_T]):
+    def get_queryset(self) -> QuerySet[_T, _T]: ...
+
+class Manager(BaseManager[_T]):
+    def filter(self, *args: object, **kwargs: object) -> QuerySet[_T, _T]: ...
+    def get(self, *args: object, **kwargs: object) -> _T: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/query.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+from typing_extensions import Self
+
+_Model = TypeVar("_Model", covariant=True)
+_Row = TypeVar("_Row", covariant=True)
+
+class QuerySet(Generic[_Model, _Row]):
+    def filter(self, *args: object, **kwargs: object) -> Self: ...
+    def get(self, *args: object, **kwargs: object) -> _Row: ...
+```
+
+`main.py`:
+
+```py
+from typing import TypeVar
+
+from django.db import models
+
+M = TypeVar("M", bound=models.Model)
+
+class ShelfManager(models.Manager[M]):
+    def stocked(self) -> int:
+        return 1
+
+class Shelf(models.Model):
+    width = models.IntegerField()
+
+    stock = models.Manager()
+    custom = ShelfManager()
+```
+
+`models.Manager()` names no model, but read through `Shelf` it is a manager of `Shelf`, and so is an
+instance of a manager class generic over its model:
+
+`plain.py`:
+
+```py
+from main import Shelf
+
+reveal_type(Shelf.stock)  # revealed: Manager[Shelf]
+reveal_type(Shelf.stock.filter(width=1))  # revealed: QuerySet[Shelf, Shelf]
+reveal_type(Shelf.stock.get(pk=1))  # revealed: Shelf
+reveal_type(Shelf.custom)  # revealed: ShelfManager[Shelf]
+reveal_type(Shelf.custom.get(pk=1))  # revealed: Shelf
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `nme`"
+Shelf.stock.filter(nme=1)
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `nme`"
+Shelf.custom.filter(nme=1)
+```
+
+The class the manager is read through can be any subclass of the one `type[...]` names:
+
+`subclass_of.py`:
+
+```py
+from main import Shelf
+
+def count(model: type[Shelf]) -> None:
+    reveal_type(model.stock)  # revealed: Manager[Shelf]
+```
+
+A model inheriting a manager, from an abstract model or from a model django registers, reads it as a
+manager of its own, and a manager written with a model is read through a model inheriting it as of
+that model:
+
+`inherited.py`:
+
+```py
+from django.db import models
+
+class Stocked(models.Model):
+    count = models.IntegerField()
+
+    stock = models.Manager()
+
+    class Meta:
+        abstract = True
+
+class Bin(Stocked):
+    pass
+
+class Rack(models.Model):
+    height = models.IntegerField()
+
+    stock = models.Manager()
+    written = models.Manager["Rack"]()
+
+class TallRack(Rack):
+    pass
+
+reveal_type(Bin.stock)  # revealed: Manager[Bin]
+reveal_type(Rack.written)  # revealed: Manager[Rack]
+reveal_type(TallRack.stock)  # revealed: Manager[TallRack]
+reveal_type(TallRack.written)  # revealed: Manager[TallRack]
+
+# error: [invalid-field-lookup] "Model `Bin` has no field `nme`"
+Bin.stock.filter(nme=1)
+```
+
+A manager written with a model the class it is read through isn't keeps the model it was written
+with:
+
+`other_model.py`:
+
+```py
+from django.db import models
+from main import Shelf
+
+class Crate(models.Model):
+    shelf_manager = models.Manager["Shelf"]()
+
+reveal_type(Crate.shelf_manager)  # revealed: Manager[Shelf]
+```
+
 ## Many-to-many reverse accessors
 
 The reverse of a `ManyToManyField` is a `ManyRelatedManager` on the target model, honoring

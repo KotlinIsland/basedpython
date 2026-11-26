@@ -53,9 +53,9 @@ use crate::types::member::class_member;
 use crate::types::name_fallback::claimed_by_name_resolution;
 use crate::types::signatures::{Parameter, Parameters, Signature};
 use crate::types::{
-    BindingContext, BoundTypeVarInstance, ClassBase, ClassLiteral, ClassType, GenericContext,
-    IntersectionType, KnownClass, SelfTypeVarOrigin, StaticClassLiteral, SubclassOfType, Type,
-    UnionType, binding_type, definition_expression_type,
+    BindingContext, BoundTypeVarInstance, ClassBase, ClassLiteral, ClassType, GenericAlias,
+    GenericContext, IntersectionType, KnownClass, SelfTypeVarOrigin, StaticClassLiteral,
+    SubclassOfType, Type, UnionType, binding_type, definition_expression_type,
 };
 use crate::{Db, FxIndexMap, FxIndexSet, ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
@@ -6987,6 +6987,79 @@ pub(in crate::types) fn metaclass_consumes<'db>(
         instance_static_class(db, env, *value)
             .is_some_and(|field| has_base_named(db, field, "rest_framework.fields", "Field"))
     })
+}
+
+/// the manager `name`, an attribute `owner` reads from a class body that binds it to `manager`,
+/// a manager `ModelBase` hands to `contribute_to_class`, as of the model `model`, an instance
+/// of `owner`
+///
+/// django's `ManagerDescriptor` gives back the copy of the manager in `owner._meta.managers`,
+/// whose `model` is `owner`, a model inheriting the manager included, and `get_queryset()` makes
+/// its querysets of that model. where the manager's class is generic over the model of the
+/// `BaseManager[_T]` it derives from, that type parameter is specialized with `model`, unless
+/// the manager was written with a model `model` isn't one of. `None` where nothing changes
+pub(in crate::types) fn manager_read_through_model<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    owner: Type<'db>,
+    model: Type<'db>,
+    name: &str,
+    manager: Type<'db>,
+) -> Option<Type<'db>> {
+    let Type::NominalInstance(instance) = manager else {
+        return None;
+    };
+    let manager_class = instance.class(db, env);
+    let ClassType::Generic(alias) = manager_class else {
+        return None;
+    };
+    if is_manager_class(db, manager_class) != Some(true) {
+        return None;
+    }
+    let owner = match owner {
+        Type::ClassLiteral(class) => ClassType::NonGeneric(class),
+        Type::GenericAlias(alias) => ClassType::Generic(alias),
+        Type::SubclassOf(subclass_of) => subclass_of.subclass_of().into_class(db, env)?,
+        _ => return None,
+    };
+    let declarer = first_declarer(db, owner, name)?
+        .class_literal(db)
+        .as_static()?;
+    if !model_base_contributes_manager(db, env, declarer, manager) {
+        return None;
+    }
+    let class = alias.origin(db);
+    let generic_context = class.generic_context(db)?;
+    let Some(ClassType::Generic(base)) = class
+        .identity_specialization(db)
+        .iter_mro(db)
+        .filter_map(ClassBase::into_class)
+        .find(|base| is_class_named(db, *base, "django.db.models.manager", "BaseManager"))
+    else {
+        return None;
+    };
+    let Some(Type::TypeVar(parameter)) = base.specialization(db).types(db).first() else {
+        return None;
+    };
+    let index = generic_context
+        .variables(db)
+        .position(|variable| variable == *parameter)?;
+    let types = alias.specialization(db).types(db);
+    let written = *types.get(index)?;
+    if written == model || !model.is_assignable_to(db, env, written) {
+        return None;
+    }
+    let mut types = types.to_vec();
+    types[index] = model;
+    Some(Type::instance(
+        db,
+        env,
+        ClassType::Generic(GenericAlias::new(
+            db,
+            class,
+            generic_context.specialize(db, types),
+        )),
+    ))
 }
 
 /// whether django's `ModelBase` takes `class`'s class-body binding of a manager, to a `value_ty`

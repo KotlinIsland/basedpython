@@ -166,6 +166,95 @@ Item.objects.delete()
 Item.objects.cheap().filter(nme=1)
 ```
 
+## The model of a manager
+
+Reading a manager through a model gives a copy of it whose `model` is that model, so a manager whose
+class is generic over its model is a manager of the model it is read through, whatever its type
+arguments say. A model inheriting the manager reads it as its own:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from typing import TypeVar
+
+from django.db import models
+
+M = TypeVar("M", bound=models.Model)
+
+class ShelfManager(models.Manager[M]):
+    def stocked(self) -> int:
+        return 1
+
+class Shelf(models.Model):
+    width = models.IntegerField()
+
+    stock = models.Manager()
+    custom = ShelfManager()
+
+class WideShelf(Shelf):
+    pass
+
+reveal_type(Shelf.stock)  # revealed: Manager[Shelf]
+reveal_type(Shelf.stock.filter(width=1))  # revealed: QuerySet[Shelf, Shelf]
+reveal_type(Shelf.custom.get(pk=1))  # revealed: Shelf
+reveal_type(WideShelf.stock)  # revealed: Manager[WideShelf]
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `nme`"
+Shelf.stock.filter(nme=1)
+
+# error: [invalid-field-lookup] "Model `WideShelf` has no field `nme`"
+WideShelf.custom.filter(nme=1)
+```
+
+## The model of a manager in a `.by` file
+
+A lookup written as an expression names the fields of the model the manager is read through:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```by
+from django.db import models
+
+class Crate(models.Model):
+    label = models.CharField(max_length=40)
+
+class Box(models.Model):
+    weight = models.IntegerField()
+    crate = models.ForeignKey(Crate, on_delete=models.CASCADE)
+
+    stock = models.Manager()
+
+Box.stock.filter(weight == 1)
+Box.stock.filter(crate.label == "x")
+
+# error: [invalid-field-lookup] "Model `Crate` has no field `lable` (in lookup `crate__lable`)"
+Box.stock.filter(crate.lable == "x")
+```
+
 ## Field descriptor reads
 
 Unannotated field assignments get their descriptor specialization pinned at the constructor call

@@ -8255,6 +8255,19 @@ impl<'db> Type<'db> {
                     );
                     let class_attr_plain = class_attr_plain
                         .map_type(|ty| ty.bind_self_typevars(db, env, self_instance));
+                    // basedpython: a manager django contributes to a model is of the model it
+                    // is read through
+                    let class_attr_plain = class_attr_plain.map_type(|ty| {
+                        dedicated::django::manager_read_through_model(
+                            db,
+                            env,
+                            this,
+                            self_instance,
+                            name_str,
+                            ty,
+                        )
+                        .unwrap_or(ty)
+                    });
 
                     let (class_attr_fallback, _, class_attr_error) =
                         Type::try_call_dunder_get_on_attribute(
