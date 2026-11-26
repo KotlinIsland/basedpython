@@ -665,6 +665,33 @@ class TestShadow:
         return 1
 ```
 
+A module whose test method has a decorator and no return annotation is searched like any other,
+though the method's type depends on its body, and its body on whether it is a test:
+
+`inferred/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def needs_unknown(unknown):  # error: [unknown-fixture] "No fixture named `unknown` is defined"
+    return unknown
+```
+
+`inferred/test_inferred.py`:
+
+```py
+import pytest
+
+def test_needs(needs_unknown):
+    pass
+
+class TestDecorated:
+    @pytest.mark.parametrize("value", [1])
+    def test_decorated(self, value):
+        pass
+```
+
 ## The receiver of a fixture method is not a request
 
 pytest asks the fixtures for the parameters it can pass by keyword and that have no default. It

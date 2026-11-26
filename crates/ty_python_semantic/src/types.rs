@@ -54,7 +54,8 @@ pub(crate) use self::infer::{
     is_discarded_dict_key_assignment, original_class_type,
 };
 use self::infer::{
-    infer_function_default_types, infer_legacy_type_alias, legacy_type_alias_parameters,
+    function_known_decorator_flags, infer_function_default_types, infer_legacy_type_alias,
+    legacy_type_alias_parameters,
 };
 pub(crate) use self::iteration::{
     extract_fixed_length_iterable_element_types, report_iteration_over_character,
@@ -504,6 +505,20 @@ pub(crate) fn may_exist_at_runtime<'db>(db: &'db dyn Db, definition: Definition<
     let is_stub = file.file(db).is_stub(db);
     if !definition.kind(db).category(is_stub, &module).is_binding() {
         return true;
+    }
+
+    // basedpython: whether a function is typing-only is read off its decorators without applying
+    // them. applying a decorator reads the function's signature, a return type recovered from the
+    // body infers the body, and typing the body's parameters may ask whether this binding exists:
+    // pytest asks it to decide whether the function is a test whose parameters are fixtures
+    if let DefinitionKind::Function(function) = definition.kind(db) {
+        return !(function_known_decorator_flags(db, definition)
+            .contains(FunctionDecorators::TYPE_CHECK_ONLY)
+            || KnownFunction::try_from_definition_and_name(
+                db,
+                definition,
+                &function.node(&module).name,
+            ) == Some(KnownFunction::TypeCheckOnly));
     }
 
     let inference = infer_definition_types(db, definition);

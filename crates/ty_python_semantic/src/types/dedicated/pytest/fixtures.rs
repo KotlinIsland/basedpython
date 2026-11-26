@@ -1847,7 +1847,14 @@ fn literal_fixture_name(arguments: &ast::Arguments) -> FixtureName {
 ///
 /// A decorator below the fixture's changes what the fixture calls, so the function's own
 /// annotations no longer say what the fixture provides.
-#[salsa::tracked(returns(copy))]
+///
+/// Answering infers the fixture's definition, which applies its decorator to the function's
+/// signature, and a return type recovered from the body asks what the fixtures its parameters
+/// request provide, so fixtures that request each other meet in a cycle. No function is the right
+/// thing to start that fixpoint from: a fixture whose function is not known provides nothing
+/// known, which only leaves the parameters that request it unchecked, and the function a
+/// declaration wraps does not depend on what any body infers to, so the next iteration settles.
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| None)]
 pub(super) fn fixture_function<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,

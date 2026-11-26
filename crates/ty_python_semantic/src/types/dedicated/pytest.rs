@@ -30,10 +30,9 @@ use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index};
 use crate::Db;
 use crate::place::known_module_symbol;
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
-use crate::types::infer::original_class_type;
+use crate::types::infer::{function_known_decorators, original_class_type};
 use crate::types::{
     ClassBase, FunctionType, KnownClass, KnownFunction, Type, definition_expression_type,
-    infer_definition_types,
 };
 use crate::types::{ProgramEnvironment, UnionType};
 
@@ -57,7 +56,10 @@ pub(in crate::types) fn is_fixture_function<'db>(
 ) -> bool {
     let module = parsed_module(db, function.python_file(db)).load(db);
     let node = function.node(db, function.file(db), &module);
-    let types = infer_definition_types(db, function.definition(db));
+    // the decorators are read without being applied: applying one reads the function's signature,
+    // and a return type recovered from the body infers the body, whose parameters are typed by
+    // whether the function is a fixture
+    let types = function_known_decorators(db, function.definition(db));
 
     node.decorator_list.iter().any(|decorator| {
         let marker = match &decorator.expression {
@@ -66,7 +68,9 @@ pub(in crate::types) fn is_fixture_function<'db>(
             // `@pytest.fixture`
             expression => expression,
         };
-        is_pytest_fixture(db, types.expression_type(marker))
+        types
+            .expression_type(marker)
+            .is_some_and(|ty| is_pytest_fixture(db, ty))
     })
 }
 

@@ -280,12 +280,7 @@ pub(crate) enum PytestTestKind {
 /// scope determine collection eligibility; the underlying function may be defined elsewhere.
 /// Returns `None` for unavailable bindings, values whose function cannot be identified, fixtures,
 /// and bindings that fail the naming or enclosing-class rules.
-///
-/// Whether a function binding exists at runtime is read off its inferred type, and inferring a
-/// function whose return type is recovered from its body asks whether it is a test, so the two
-/// meet in a cycle. No test is the right thing to start that fixpoint from: what the body infers to
-/// does not decide whether pytest collects the function.
-#[salsa::tracked(returns(as_ref), cycle_initial = |_, _, _, _| None)]
+#[salsa::tracked(returns(as_ref))]
 pub(crate) fn pytest_test_for_binding<'db>(
     db: &'db dyn Db,
     binding: Definition<'db>,
