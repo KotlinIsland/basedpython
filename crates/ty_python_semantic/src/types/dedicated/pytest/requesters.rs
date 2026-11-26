@@ -351,7 +351,7 @@ fn seen_classes<'db>(db: &'db dyn Db, class: Definition<'db>) -> Option<Box<[Def
             match base {
                 ClassBase::Class(base) if base.is_object(db) => {}
                 ClassBase::Class(base) => {
-                    seen.push(base.static_class_literal(db)?.0.definition(db))
+                    seen.push(base.static_class_literal(db)?.0.definition(db));
                 }
                 ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => {}
                 ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => return None,
