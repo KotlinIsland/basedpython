@@ -2550,6 +2550,22 @@ Item.objects._hidden()
 Item.objects.delete()
 ```
 
+Completions on the manager offer the methods it has:
+
+`completions.py`:
+
+```py
+from ty_extensions import static_assert
+from ty_extensions._internal import has_member
+from main import Item
+
+static_assert(has_member(Item.objects, "cheap"))
+static_assert(has_member(Item.objects, "_update"))
+static_assert(has_member(Item.objects, "get_queryset"))
+static_assert(not has_member(Item.objects, "_hidden"))
+static_assert(not has_member(Item.objects, "delete"))
+```
+
 The lookups of each call are checked against the model's fields:
 
 `lookups.py`:

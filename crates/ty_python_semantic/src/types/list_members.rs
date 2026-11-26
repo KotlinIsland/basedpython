@@ -251,8 +251,21 @@ impl<'db> AllMembers<'db> {
                         ClassLiteral::Static(class_literal),
                     );
                 } else {
-                    // For dynamic classes, we can't enumerate instance members (requires body scope),
-                    // but we can still add synthetic members for dataclass-like classes.
+                    // A dynamic class has no body scope of its own, but its namespace and the
+                    // classes in its mro still give the members of its instances
+                    for parent in class.class_literal(db).iter_mro(db) {
+                        if let Some((parent_literal, _)) = ClassBase::into_class(parent)
+                            .and_then(|parent| parent.static_class_literal(db))
+                        {
+                            self.extend_with_instance_members_for_class(
+                                db,
+                                env,
+                                ty,
+                                parent_literal,
+                            );
+                        }
+                    }
+                    self.extend_with_dynamic_namespaces(db, env, ty, class.class_literal(db));
                     self.extend_with_synthetic_members(db, env, ty, class.class_literal(db));
                 }
             }
@@ -574,6 +587,38 @@ impl<'db> AllMembers<'db> {
                 });
             }
         }
+        self.extend_with_dynamic_namespaces(db, env, ty, class_literal);
+    }
+
+    /// Includes the namespace entries of the dynamic classes in `class_literal`'s mro, which have
+    /// no class-body symbol table to read them from.
+    ///
+    /// ```python
+    /// Example = type("Example", (), {"value": 1})
+    /// ```
+    fn extend_with_dynamic_namespaces(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        ty: Type<'db>,
+        class_literal: ClassLiteral<'db>,
+    ) {
+        for parent in class_literal.iter_mro(db).filter_map(ClassBase::into_class) {
+            let ClassLiteral::Dynamic(dynamic) = parent.class_literal(db) else {
+                continue;
+            };
+            for (name, _) in dynamic.members(db) {
+                let Some(member_ty) = ty.member(db, env, name).place.ignore_possibly_undefined()
+                else {
+                    continue;
+                };
+                self.members.insert(Member {
+                    name: name.clone(),
+                    ty: member_ty,
+                    is_type_check_only: false,
+                });
+            }
+        }
     }
 
     /// Includes slot descriptors that are generated outside the class-body symbol table.
@@ -694,6 +739,7 @@ impl<'db> AllMembers<'db> {
                 self.extend_with_instance_members_for_class(db, env, ty, class_literal);
             }
         }
+        self.extend_with_dynamic_namespaces(db, env, ty, ClassLiteral::Static(class_literal));
     }
 
     fn extend_with_synthetic_members(
