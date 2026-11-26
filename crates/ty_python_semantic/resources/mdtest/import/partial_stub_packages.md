@@ -429,11 +429,16 @@ reveal_type(Fake().fake)  # revealed: Unknown
 Namespace stubs are always partial, as specified in:
 <https://peps.python.org/pep-0561/#partial-stub-packages>
 
-This is a regression test for <https://github.com/astral-sh/ty/issues/520>.
+This is a regression test for <https://github.com/astral-sh/ty/issues/520>. The packages are on an
+extra search path outside the project, which a build of the project does not lay out, so
+`shadowed-first-party-module` is turned off.
 
 ```toml
 [environment]
 extra-paths = ["/packages"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/packages/parent-stubs/foo/both.pyi`:

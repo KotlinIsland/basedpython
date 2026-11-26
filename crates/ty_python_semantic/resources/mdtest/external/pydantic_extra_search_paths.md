@@ -14,6 +14,9 @@ dependencies = ["pydantic==2.13.4"]
 ```
 
 ```py
+# TODO: no error, python finds pydantic among the installed packages, the directory this extra
+# search path names
+# error: [shadowed-first-party-module]
 from pydantic import BaseModel, ConfigDict
 
 class Model(BaseModel):

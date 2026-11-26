@@ -2,7 +2,7 @@ use crate::config::{Analysis, Experimental, Lowering, Rules, ScriptMetadata};
 use camino::{Utf8Component, Utf8PathBuf};
 use ruff_db::Db as SourceDb;
 use ruff_db::diagnostic::{Diagnostic, LintName, Severity};
-use ruff_db::files::{File, Files, system_path_to_file};
+use ruff_db::files::{File, FilePath, Files, system_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::{
     DbWithWritableSystem, InMemorySystem, OsSystem, System, SystemPath, SystemPathBuf, WhichResult,
@@ -24,6 +24,9 @@ use ty_python_semantic::{
     AnalysisSettings, Db as SemanticDb, ExperimentalSettings, PythonVersionWithSource,
     TypeCheckingPreset, check_file_unwrap, declare_lint, django_settings, register_lints,
 };
+
+/// where a test's files are written unless it gives an absolute path
+pub(crate) const PROJECT_ROOT: &str = "/src";
 
 #[salsa::db]
 #[derive(Clone)]
@@ -184,12 +187,22 @@ impl ty_module_resolver::Db for Db {}
 
 #[salsa::db]
 impl ty_python_core::Db for Db {
+    /// the files of the project, as `by check` checks a project: not the environment a test
+    /// installs or the search paths it writes outside the project root
+    ///
+    /// a checked file is inferred along with its checks, which infer far more than its types
+    /// need, so checking a dependency's source made a test of it cost many times what
+    /// `by check` takes for the same code
     fn should_check_file(&self, file: File) -> bool {
-        !file.path(self).is_vendored_path()
+        match file.path(self) {
+            FilePath::System(path) => path.starts_with(PROJECT_ROOT),
+            FilePath::SystemVirtual(_) => true,
+            FilePath::Vendored(_) => false,
+        }
     }
 
     fn project_root(&self) -> Option<&SystemPath> {
-        Some(SystemPath::new("/src"))
+        Some(SystemPath::new(PROJECT_ROOT))
     }
 
     /// as the `project` table of a `pyproject.toml` the test writes at the project root names it
@@ -891,5 +904,32 @@ impl WritableSystem for MdtestSystem {
 
     fn dyn_clone(&self) -> Box<dyn WritableSystem> {
         Box::new(self.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_db::files::system_path_to_file;
+    use ruff_db::system::DbWithWritableSystem as _;
+    use ty_python_core::Db as _;
+
+    use super::Db;
+
+    #[test]
+    fn checks_only_the_files_of_the_project() -> anyhow::Result<()> {
+        let mut db = Db::setup();
+        db.write_file("/src/main.py", "import dependency")?;
+        db.write_file("/.venv/lib/python3.13/site-packages/dependency.py", "")?;
+        db.write_file("/typeshed/stdlib/os.pyi", "")?;
+
+        let main = system_path_to_file(&db, "/src/main.py")?;
+        let dependency =
+            system_path_to_file(&db, "/.venv/lib/python3.13/site-packages/dependency.py")?;
+        let typeshed = system_path_to_file(&db, "/typeshed/stdlib/os.pyi")?;
+
+        assert!(db.should_check_file(main));
+        assert!(!db.should_check_file(dependency));
+        assert!(!db.should_check_file(typeshed));
+        Ok(())
     }
 }

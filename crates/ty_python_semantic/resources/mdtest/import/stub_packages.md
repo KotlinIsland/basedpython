@@ -3,6 +3,10 @@
 Stub packages are packages named `<package>-stubs` that provide typing stubs for `<package>`. See
 [specification](https://typing.python.org/en/latest/spec/distributing.html#stub-only-packages).
 
+Some tests put a runtime package on an extra search path outside the project. A build of the project
+does not lay such a path out, so `shadowed-first-party-module` would report an import of a module
+python finds nothing of there. Those tests are about resolution, so they turn that rule off.
+
 ## Simple stub
 
 ```toml
@@ -346,6 +350,9 @@ package from a lower-priority root.
 ```toml
 [environment]
 extra-paths = ["/extra", "/runtime"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/extra/pkg_source/vendor/get_rate.py`:
@@ -459,6 +466,9 @@ when a regular runtime package is available on a later extra path.
 ```toml
 [environment]
 extra-paths = ["/stubs", "/runtime"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/stubs/pkg-stubs/py.typed`:
@@ -559,6 +569,9 @@ here is specified, but we currently agree with pyright here.
 ```toml
 [environment]
 extra-paths = ["/packages"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/packages/shapes-stubs/polygons/pentagon.pyi`:
@@ -617,6 +630,9 @@ to be an enforced convention. At least, Pyright is fine with the following.
 ```toml
 [environment]
 extra-paths = ["/packages"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/packages/shapes-stubs/__init__.py`:
@@ -754,6 +770,9 @@ This test exists at the intersection of namespace packages and partial stub pack
 ```toml
 [environment]
 extra-paths = ["/path-one", "/path-two"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/path-one/shapes/foo.py`:

@@ -126,7 +126,7 @@ fn run_test(
         }
     }
 
-    let project_root = SystemPathBuf::from("/src");
+    let project_root = SystemPathBuf::from(db::PROJECT_ROOT);
     db.create_directory_all(&project_root)
         .expect("Creating the project root to succeed");
     db.files()

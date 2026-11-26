@@ -1,10 +1,17 @@
 # Legacy namespace packages
 
+The packages in these tests sit on extra search paths outside the project. A build of the project
+does not lay those paths out, so `shadowed-first-party-module` would report every import of the
+packages. The tests are about how the packages resolve, so they turn that rule off.
+
 ## `__import__("pkg_resources").declare_namespace`
 
 ```toml
 [environment]
 extra-paths = ["/airflow-core/src", "/providers/amazon/src/"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/airflow-core/src/airflow/__init__.py`:
@@ -47,6 +54,9 @@ reveal_type(amazon_provider_version)  # revealed: Literal["9.15.0"]
 ```toml
 [environment]
 extra-paths = ["/airflow-core/src", "/providers/amazon/src/"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/airflow-core/src/airflow/__init__.py`:
@@ -89,6 +99,9 @@ reveal_type(amazon_provider_version)  # revealed: Literal["9.15.0"]
 ```toml
 [environment]
 extra-paths = ["/airflow-core/src", "/providers/amazon/src/"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/airflow-core/src/airflow/__init__.py`:
@@ -141,6 +154,9 @@ paths.
 ```toml
 [environment]
 extra-paths = ["/first", "/second"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/first/namespace/__init__.py`:
@@ -178,6 +194,9 @@ reveal_type(value)  # revealed: Literal[1]
 ```toml
 [environment]
 extra-paths = ["/airflow-core/src", "/providers/amazon/src/"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/airflow-core/src/airflow/__init__.py`:
@@ -226,6 +245,9 @@ reveal_type(amazon_provider_version)  # revealed: Literal["9.15.0"]
 ```toml
 [environment]
 extra-paths = ["/airflow-core/src", "/providers/amazon/src/"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/airflow-core/src/airflow/__init__.py`:
@@ -267,6 +289,9 @@ reveal_type(airflow_version)  # revealed: Literal["3.2.0"]
 ```toml
 [environment]
 extra-paths = ["/airflow-core/src", "/providers/amazon/src/"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/airflow-core/src/airflow/__init__.py`:
@@ -308,6 +333,9 @@ reveal_type(airflow_version)  # revealed: Literal["3.2.0"]
 ```toml
 [environment]
 extra-paths = ["/airflow-core/src", "/providers/amazon/src/"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/airflow-core/src/airflow/__init__.py`:
@@ -349,6 +377,9 @@ reveal_type(airflow_version)  # revealed: Literal["3.2.0"]
 ```toml
 [environment]
 extra-paths = ["/airflow-core/src", "/providers/amazon/src/"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/airflow-core/src/airflow/__init__.py`:

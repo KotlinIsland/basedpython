@@ -2,11 +2,16 @@
 
 Regression test for <https://github.com/astral-sh/ty/issues/1377>.
 
-The code is an excerpt from <https://github.com/Gobot1234/steam.py>.
+The code is an excerpt from <https://github.com/Gobot1234/steam.py>, which sits on an extra search
+path outside the project. A build of the project does not lay that path out, so
+`shadowed-first-party-module` is turned off.
 
 ```toml
 [environment]
 extra-paths= ["/packages"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `main.py`:

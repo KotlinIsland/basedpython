@@ -44,11 +44,15 @@ from a import Foo
 ## Multiple search paths with different cased modules
 
 The resolved module is the first matching the file name's casing but Python falls back to later
-search paths if the file name's casing does not match.
+search paths if the file name's casing does not match. The search paths are outside the project,
+which a build of the project does not lay out, so `shadowed-first-party-module` is turned off.
 
 ```toml
 [environment]
 extra-paths = ["/search-1", "/search-2"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/search-1/A.py`:

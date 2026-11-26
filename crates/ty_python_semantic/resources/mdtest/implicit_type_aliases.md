@@ -2464,11 +2464,15 @@ def inspect(lambda_alias: LambdaAlias, comprehension_alias: ComprehensionAlias):
 
 Importing a value, accessing it through its module, or assigning it to another name does not make it
 a valid type alias, even when the value is a class. This also holds when the defining module is a
-dependency that is not checked:
+dependency that is not checked, here one on an extra search path outside the project. A build of the
+project does not lay that path out, so `shadowed-first-party-module` is turned off:
 
 ```toml
 [environment]
 extra-paths = ["/dependencies"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/dependencies/values.py`:

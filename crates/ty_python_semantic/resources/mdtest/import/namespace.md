@@ -154,11 +154,17 @@ regardless of search path ordering.
 
 These are regression tests for <https://github.com/astral-sh/ty/issues/1749>
 
+The search paths are outside the project, which a build of the project does not lay out, so
+`shadowed-first-party-module` is turned off.
+
 ### Namespace package comes first on the search path
 
 ```toml
 [environment]
 extra-paths = ["/path-one", "/path-two"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/path-one/mod/sub1.py`:
@@ -189,6 +195,9 @@ import mod.sub2
 ```toml
 [environment]
 extra-paths = ["/path-two", "/path-one"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/path-one/mod/sub1.py`:

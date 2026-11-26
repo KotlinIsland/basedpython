@@ -8,11 +8,18 @@ in the same spirit as `py.typed`.
 
 Without the marker, python wins.
 
+The packages in these tests sit on an extra search path outside the project. A build of the project
+does not lay that path out, so `shadowed-first-party-module` would report every import of the
+packages. The tests are about which half of a package is read, so they turn that rule off.
+
 ## Without a marker, the python is the module
 
 ```toml
 [environment]
 extra-paths = ["/packages"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/packages/shipped/__init__.py`:
@@ -43,6 +50,9 @@ reveal_type(NUMBER)  # revealed: int
 ```toml
 [environment]
 extra-paths = ["/packages"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/packages/shipped/by.typed`:
@@ -82,6 +92,9 @@ reach.
 ```toml
 [environment]
 extra-paths = ["/packages"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/packages/shipped/by.typed`:
@@ -115,6 +128,9 @@ and was shipped by the same build.
 ```toml
 [environment]
 extra-paths = ["/packages"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/packages/shipped/by.typed`:
@@ -158,6 +174,9 @@ source either way.
 ```toml
 [environment]
 extra-paths = ["/packages"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/packages/shipped/by.typed`:
@@ -202,6 +221,9 @@ ships a `.by` beside the `.py`. The marker makes the `.byi` the stub that speaks
 ```toml
 [environment]
 extra-paths = ["/packages"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/packages/shipped/by.typed`:
@@ -249,6 +271,9 @@ reveal_type(NUMBER)  # revealed: str
 ```toml
 [environment]
 extra-paths = ["/packages"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/packages/shipped/__init__.py`:
@@ -289,6 +314,9 @@ business making for its neighbours.
 ```toml
 [environment]
 extra-paths = ["/packages"]
+
+[rules]
+shadowed-first-party-module = "ignore"
 ```
 
 `/packages/by.typed`:

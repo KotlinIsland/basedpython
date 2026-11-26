@@ -337,7 +337,8 @@ reveal_type(util.x)  # revealed: Literal[1]
 
 A name only one directory provides is asked about all the same: python never searches an extra
 search path outside the project, so of a module there it finds nothing, and of a namespace package
-there, nothing of the modules inside it.
+there, nothing of the modules inside it. `by check` checks no file outside the project, so the name
+is reported at each import of it.
 
 ```toml
 [environment]
@@ -347,20 +348,20 @@ extra-paths = ["/vendor"]
 `/vendor/helpers.py`:
 
 ```py
-x = 1  # error: [shadowed-first-party-module]
+x = 1
 ```
 
 `/vendor/tools/lint.py`:
 
 ```py
-y = 1  # error: [shadowed-first-party-module]
+y = 1
 ```
 
 `main.py`:
 
 ```py
-import helpers  # no diagnostic
-import tools.lint  # no diagnostic
+import helpers  # error: [shadowed-first-party-module]
+import tools.lint  # error: [shadowed-first-party-module]
 ```
 
 ## An editable install inside the project
