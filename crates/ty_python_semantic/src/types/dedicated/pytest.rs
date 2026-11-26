@@ -336,7 +336,8 @@ fn fixture_value_type<'db>(
         return None;
     }
     // an `async def` that does not yield returns a coroutine of what its annotation says
-    let returned = function.signature(db).iter().last()?.return_ty;
+    let signature = function.signature(db).iter().last()?;
+    let returned = signature.return_ty;
 
     let index = semantic_index(db, function.definition(db).program_file(db));
     let is_generator = index
@@ -367,7 +368,15 @@ fn fixture_value_type<'db>(
             &[KnownClass::AsyncGenerator, KnownClass::AsyncIterator],
         ),
     }?;
-    (!provided.is_dynamic()).then_some(provided)
+    // nothing solves the fixture's own type variables when pytest calls it, nor those of a class
+    // it is a method of
+    let provided = match signature.generic_context {
+        Some(context) => {
+            provided.apply_specialization(db, context.unknown_specialization(db, None))
+        }
+        None => provided,
+    };
+    (!provided.is_dynamic() && !provided.has_typevar(db, env)).then_some(provided)
 }
 
 /// the first type argument of `ty` as an instance of one of `classes`: what a generator annotated

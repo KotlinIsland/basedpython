@@ -1426,6 +1426,30 @@ class TestMethods:
         reveal_type(decorated_method)  # revealed: decorated_method@test_it
 ```
 
+Nothing solves a fixture's own type variables when pytest calls it, so they are unknown:
+
+`test_generic.py`:
+
+```py
+from typing import TypeVar
+import pytest
+
+T = TypeVar("T")
+
+@pytest.fixture
+def generic() -> list[T]:
+    return []
+
+@pytest.fixture
+def anything() -> T:
+    raise NotImplementedError
+
+def test_it(generic, anything) -> None:
+    reveal_type(generic)  # revealed: list[Unknown]
+    generic.append(1)  # ok
+    reveal_type(anything)  # revealed: anything@test_it
+```
+
 ## Asynchronous fixtures
 
 A fixture declared with `async def` provides what pytest-asyncio awaits from it, when that plugin is
