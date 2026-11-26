@@ -121,6 +121,14 @@ pub(in crate::types) enum FixtureResolution<'db> {
     Missing,
 }
 
+/// the stack left below which typing a fixture's value moves to a new stack segment, which has to
+/// hold one step down a chain of fixtures that request each other, with the inference between two
+/// steps (see [`resolve_fixture`])
+const FIXTURE_STACK_RED_ZONE: usize = 1024 * 1024;
+
+/// the size of each stack segment typing a fixture's value moves to
+const FIXTURE_STACK_SIZE: usize = 16 * 1024 * 1024;
+
 /// resolve the fixture named `name` that `function` requests, and the type it provides (see
 /// [`lookup_fixture`])
 pub(in crate::types) fn resolve_fixture<'db>(
@@ -135,7 +143,11 @@ pub(in crate::types) fn resolve_fixture<'db>(
             let provided: Option<Vec<_>> = fixtures
                 .iter()
                 .map(|(definition, found)| {
-                    fixture_value_type(db, env, file, *definition, found.source)
+                    // what a fixture provides is recovered from its body, whose own requests are
+                    // typed the same way, so typing them goes as deep as the fixtures go
+                    stacker::maybe_grow(FIXTURE_STACK_RED_ZONE, FIXTURE_STACK_SIZE, || {
+                        fixture_value_type(db, env, file, *definition, found.source)
+                    })
                 })
                 .collect();
             FixtureResolution::Resolved(ResolvedFixture {
