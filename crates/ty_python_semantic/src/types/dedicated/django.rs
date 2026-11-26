@@ -46,8 +46,8 @@ use crate::types::name_fallback::claimed_by_name_resolution;
 use crate::types::signatures::{Parameter, Parameters, Signature};
 use crate::types::{
     BindingContext, BoundTypeVarInstance, ClassBase, ClassLiteral, ClassType, GenericContext,
-    KnownClass, SelfTypeVarOrigin, StaticClassLiteral, Type, UnionType, binding_type,
-    definition_expression_type,
+    IntersectionType, KnownClass, SelfTypeVarOrigin, StaticClassLiteral, SubclassOfType, Type,
+    UnionType, binding_type, definition_expression_type,
 };
 use crate::{Db, FxIndexMap, FxIndexSet};
 
@@ -1942,11 +1942,7 @@ pub(in crate::types) fn is_registered_model<'db>(
     env: &ProgramEnvironment<'db>,
     class: StaticClassLiteral<'db>,
 ) -> Option<bool> {
-    let class = known(db, env, class)?.twin;
-    if !model_base_makes(db, class)? {
-        return Some(false);
-    }
-    popped_meta_abstractness(db, class).map(|abstract_| !abstract_)
+    model_registration(db, known(db, env, class)?.twin)
 }
 
 /// `class`, a class of the creation readings, is certainly an abstract model
@@ -2151,12 +2147,13 @@ fn attname_type_visiting<'db>(
     if !is_relation_field_instance(db, env, field.declared_ty) {
         return None;
     }
-    let target = field_get_type(db, env, field.declared_ty)?
-        .filter_union(db, env, |element| !element.is_none(db));
-    let target_class = instance_static_class(db, env, target)?;
-    if !is_model(db, target_class) {
-        return None;
-    }
+    // django gives the field its column whatever model it points at. what the column holds is
+    // the stubs' to say: django's own field classes take no type parameters
+    let Some(target_class) =
+        to_one_pinned_target(db, env, field).and_then(|target| as_model(db, env, target))
+    else {
+        return Some(Type::unknown());
+    };
     let target_value = match to_field {
         // the column holds the target field's own value, which for a relation
         // is in turn its target's key. a name the target doesn't resolve
@@ -2203,6 +2200,241 @@ pub(in crate::types) fn synthesized_model_attribute<'db>(
     synthesized_field_attribute(db, env, known, class, fields, name)
         .or_else(|| synthesized_model_method(db, env, known, class, fields, name))
         .or_else(|| reverse_accessor_type(db, env, known, name))
+        .or_else(|| synthesized_creation_member(db, env, known, class, name))
+}
+
+/// the attributes `ModelBase` sets on a class it makes besides those of its fields and
+/// relations: `_meta` on every model, the `DoesNotExist`, `MultipleObjectsReturned` and
+/// `NotUpdated` exceptions on a model it registers, and the `objects` manager on a
+/// registered model with no manager of its own or of a model it inherits from
+///
+/// django-stubs declare these on `Model` and `ModelBase`, and those declarations stand.
+/// django's own `Model` declares none of them, so where the checker reads `Model` from
+/// django's source they are given here, typed by the values `ModelBase` sets
+fn synthesized_creation_member<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    known: Known<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<Type<'db>> {
+    if !inherits_model_from_source(db, class) {
+        return None;
+    }
+    let (holds, ty) = match name {
+        "_meta" => (
+            model_base_makes(db, known.twin),
+            model_base_module_class(db, env, "Options")
+                .map(|options| Type::instance(db, env, options)),
+        ),
+        // `subclass_exception` makes each with `type(name, bases, …)`, from the exception of
+        // the same name of each registered parent, or without one from these bases. ty reads
+        // that call as a single class, which would make every model's exception the same
+        // class, so each is read as a subclass of the bases instead
+        "DoesNotExist" => (
+            model_registration(db, known.twin),
+            subclass_of_model_base_classes(db, env, &["ObjectDoesNotExist"]),
+        ),
+        "MultipleObjectsReturned" => (
+            model_registration(db, known.twin),
+            subclass_of_model_base_classes(db, env, &["MultipleObjectsReturned"]),
+        ),
+        "NotUpdated" => (
+            model_registration(db, known.twin),
+            subclass_of_model_base_classes(db, env, &["ObjectNotUpdated", "DatabaseError"]),
+        ),
+        "objects" => (
+            adds_default_manager(db, known.twin),
+            model_base_module_class(db, env, "Manager")
+                .map(|manager| Type::instance(db, env, manager)),
+        ),
+        _ => return None,
+    };
+    match holds {
+        Some(true) => Some(ty.unwrap_or_else(Type::unknown)),
+        Some(false) => None,
+        None => Some(Type::unknown()),
+    }
+}
+
+/// the names of the attributes [`synthesized_creation_member`] gives `class`
+fn synthesized_creation_member_names<'db>(
+    db: &'db dyn Db,
+    known: Known<'db>,
+    class: StaticClassLiteral<'db>,
+) -> Vec<Name> {
+    if !inherits_model_from_source(db, class) {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    if model_base_makes(db, known.twin) != Some(false) {
+        names.push(Name::new_static("_meta"));
+    }
+    if model_registration(db, known.twin) != Some(false) {
+        names.extend(
+            ["DoesNotExist", "MultipleObjectsReturned", "NotUpdated"].map(Name::new_static),
+        );
+    }
+    if adds_default_manager(db, known.twin) != Some(false) {
+        names.push(Name::new_static("objects"));
+    }
+    names
+}
+
+/// whether the `Model` `class` inherits from is django's own class, read from its source,
+/// rather than one a stub declares
+fn inherits_model_from_source(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
+    class
+        .iter_mro(db, None)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.class_literal(db).as_static())
+        .find(|base| base.is_known(db, KnownClass::DjangoModel))
+        .is_some_and(|model| !model.body_scope(db).file(db).is_stub(db))
+}
+
+/// the class `name` binds in `django.db.models.base`, the module `ModelBase` runs in
+fn model_base_module_class<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    name: &str,
+) -> Option<ClassType<'db>> {
+    known_module_symbol(db, env, KnownModule::DjangoDbModelsBase, name)
+        .place
+        .ignore_possibly_undefined()?
+        .to_class_type(db)
+}
+
+/// `type[A] & type[B] & …` of the classes `names` bind in `django.db.models.base`, `None`
+/// where one of them doesn't resolve
+fn subclass_of_model_base_classes<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    names: &[&str],
+) -> Option<Type<'db>> {
+    let classes = names
+        .iter()
+        .map(|name| {
+            model_base_module_class(db, env, name).map(|class| SubclassOfType::from(db, env, class))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(IntersectionType::from_elements(db, env, classes))
+}
+
+/// whether django registers `class`, a class of the creation readings, as a model: `ModelBase`
+/// makes it, and the `Meta` it pops is not abstract. `None` when that can't be told
+fn model_registration<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> Option<bool> {
+    if !model_base_makes(db, class)? {
+        return Some(false);
+    }
+    popped_meta_abstractness(db, class).map(|abstract_| !abstract_)
+}
+
+/// whether `ModelBase` gives `model`, a class of the creation readings, an `objects` manager
+/// of its own, `None` when that can't be told
+///
+/// it does for a model it registers that has no managers by then: those are the managers each
+/// model in its mro has added, a model's body adding those it binds and a registered model
+/// those it has, the one django gives it included. a registered model `model` inherits from
+/// has one, and `model` reads its `objects` through that model
+#[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
+fn adds_default_manager<'db>(db: &'db dyn Db, model: StaticClassLiteral<'db>) -> Option<bool> {
+    let _reading = ReadingGuard::enter(db, model.program_file(db).program(db));
+    let registered = model_registration(db, model);
+    if registered == Some(false) {
+        return Some(false);
+    }
+    let mut has_managers = vec![declares_manager(db, model, model)];
+    for class in mro_after(db, model) {
+        // a class that can't be resolved may be a model with managers
+        let Some(class) = class else {
+            has_managers.push(None);
+            continue;
+        };
+        if class.is_known(db, KnownClass::DjangoModel) {
+            continue;
+        }
+        match model_base_makes(db, class) {
+            Some(false) => continue,
+            Some(true) if knows(db, model, class) => {}
+            _ => {
+                has_managers.push(None);
+                continue;
+            }
+        }
+        has_managers.push(model_registration(db, class));
+        has_managers.push(declares_manager(db, model, class));
+    }
+    let adds = any_holds(has_managers).map(|has| !has);
+    match (registered, adds) {
+        (Some(true), adds) => adds,
+        (_, Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+/// whether the body of `class` binds a manager, which `ModelBase` hands to its
+/// `contribute_to_class` to add to the managers of the model it makes. `None` when a binding
+/// may be one. the bindings are read as the statement making `model` reads them
+fn declares_manager<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    class: StaticClassLiteral<'db>,
+) -> Option<bool> {
+    let env = &creation_env(db, model);
+    let scope = class.body_scope(db);
+    any_holds(
+        use_def_map(db, scope)
+            .all_end_of_scope_symbol_bindings()
+            .map(
+                |(_, bindings)| match place_from_bindings(db, env, bindings).place {
+                    Place::Undefined => Some(false),
+                    Place::Defined(defined) => match is_manager(db, env, defined.ty) {
+                        Some(true) if !defined.is_definitely_defined() => None,
+                        is_manager => is_manager,
+                    },
+                },
+            ),
+    )
+}
+
+/// whether `ty` is an instance of a manager class, `None` when it may be
+fn is_manager<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) -> Option<bool> {
+    match ty {
+        Type::Dynamic(_) | Type::Divergent(_) => None,
+        Type::Union(union) => {
+            let answers: Vec<_> = union
+                .elements(db)
+                .iter()
+                .map(|element| is_manager(db, env, *element))
+                .collect();
+            if answers.iter().all(|answer| *answer == Some(false)) {
+                Some(false)
+            } else if answers.iter().all(|answer| *answer == Some(true)) {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => {
+            let Some(class) = instance_static_class(db, env, ty) else {
+                return Some(false);
+            };
+            // django's `Manager` derives from a class `BaseManager.from_queryset` builds, so
+            // `BaseManager` may not show in the mro of a class deriving from it
+            if has_base(db, class, KnownClass::DjangoManager)
+                || has_base_named(db, class, "django.db.models.manager", "BaseManager")
+            {
+                Some(true)
+            } else if class
+                .iter_mro(db, None)
+                .any(|base| matches!(base, ClassBase::Any | ClassBase::Dynamic(_)))
+            {
+                None
+            } else {
+                Some(false)
+            }
+        }
+    }
 }
 
 /// the attributes that hold a field's value: the auto `id` primary key, the
@@ -4250,10 +4482,14 @@ pub(in crate::types) fn synthesized_member_names<'db>(
     let Some(known) = known(db, env, class) else {
         return Vec::new();
     };
-    if class.is_known(db, KnownClass::DjangoModel) || is_abstract_model(db, known.twin) {
+    if class.is_known(db, KnownClass::DjangoModel) {
         return Vec::new();
     }
-    let mut names = vec![Name::new_static("pk")];
+    let mut names = synthesized_creation_member_names(db, known, class);
+    if is_abstract_model(db, known.twin) {
+        return names;
+    }
+    names.push(Name::new_static("pk"));
     if !has_explicit_primary_key(fields) {
         names.push(Name::new_static("id"));
     }

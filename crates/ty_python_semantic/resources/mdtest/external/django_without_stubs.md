@@ -20,7 +20,8 @@ named as django names it. A manager accessor holds an instance of a class django
 the accessor, which only the stubs describe, so it is `Unknown` here.
 
 The signature ty infers for each constructor from its body asks `to` for `_meta`, which the body
-reads inside a `try` that catches the `AttributeError`, so every relation field is reported.
+reads inside a `try` that catches the `AttributeError`, so a relation field whose `to` is a string
+is reported. A model has the `_meta` `ModelBase` sets on it.
 
 ```py
 # error: [missing-framework-stubs]
@@ -30,11 +31,7 @@ class Author(models.Model):
     name = models.CharField(max_length=100)
 
 class Book(models.Model):
-    # TODO: no error
-    # error: [invalid-argument-type]
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
-    # TODO: no error
-    # error: [invalid-argument-type]
     editor = models.ForeignKey(Author, on_delete=models.CASCADE)
 
 class Profile(models.Model):
@@ -44,8 +41,6 @@ class Avatar(models.Model):
     author = models.OneToOneField(Author, on_delete=models.CASCADE)
 
 class Tag(models.Model):
-    # TODO: no error
-    # error: [invalid-argument-type]
     authors = models.ManyToManyField(Author, related_name="tags")
 
 author = Author()
@@ -60,6 +55,16 @@ author.profile
 
 # error: [missing-attribute]
 author.tag_set
+```
+
+`ModelBase` gives each model it registers its exceptions and, without a manager of its own, an
+`objects` manager. Each to-one relation has its column:
+
+```py
+reveal_type(Author.DoesNotExist)  # revealed: type[ObjectDoesNotExist]
+reveal_type(Author._meta)  # revealed: Options
+reveal_type(Author.objects)  # revealed: Unknown
+reveal_type(Book().author_id)  # revealed: Unknown
 ```
 
 A relation to the model itself reads its keywords the same way, and a symmetrical many-to-many

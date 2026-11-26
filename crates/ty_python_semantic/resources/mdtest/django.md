@@ -869,6 +869,209 @@ author.profile
 author.notes
 ```
 
+## Model members without stubs
+
+`ModelBase` sets attributes on each class it makes as a model: `_meta` on every model, the
+`DoesNotExist`, `MultipleObjectsReturned` and `NotUpdated` exceptions on one it registers, and an
+`objects` manager on a registered model that has no manager of its own or of a model it inherits
+from. django-stubs declare them on `Model`; without the stubs they are typed by the values
+`ModelBase` sets, read from django's source. Each exception is a class `ModelBase` makes from the
+bases its source names, so it reads as a subclass of those.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/core/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/core/exceptions.py`:
+
+```py
+class ObjectDoesNotExist(Exception):
+    pass
+
+class MultipleObjectsReturned(Exception):
+    pass
+
+class ObjectNotUpdated(Exception):
+    pass
+```
+
+`/.venv/<path-to-site-packages>/django/db/__init__.py`:
+
+```py
+class DatabaseError(Exception):
+    pass
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/__init__.py`:
+
+```py
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+from django.db.models.manager import Manager as Manager
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/options.py`:
+
+```py
+class Options:
+    pass
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/manager.py`:
+
+```py
+class BaseManager:
+    pass
+
+class Manager(BaseManager):
+    pass
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/base.py`:
+
+```py
+from django.core.exceptions import MultipleObjectsReturned, ObjectDoesNotExist, ObjectNotUpdated
+from django.db import DatabaseError
+from django.db.models.manager import Manager
+from django.db.models.options import Options
+
+class ModelBase(type):
+    pass
+
+class Model(metaclass=ModelBase):
+    def __init__(self, *args, **kwargs):
+        pass
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/fields/__init__.py`:
+
+```py
+class Field:
+    def __init__(self, verbose_name=None, name=None, primary_key=False, null=False):
+        self.null = null
+
+class IntegerField(Field):
+    pass
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/fields/related.py`:
+
+```py
+from django.db.models.fields import Field
+
+class ForeignKey(Field):
+    def __init__(self, to, on_delete=None, **kwargs):
+        super().__init__(**kwargs)
+```
+
+`main.py`:
+
+```py
+# error: [missing-framework-stubs]
+from django.db import models
+
+class Author(models.Model):
+    name = models.IntegerField()
+
+reveal_type(Author.objects)  # revealed: Manager
+reveal_type(Author._meta)  # revealed: Options
+reveal_type(Author()._meta)  # revealed: Options
+reveal_type(Author.DoesNotExist)  # revealed: type[ObjectDoesNotExist]
+reveal_type(Author.MultipleObjectsReturned)  # revealed: type[MultipleObjectsReturned]
+reveal_type(Author.NotUpdated)  # revealed: type[ObjectNotUpdated] & type[DatabaseError]
+```
+
+An abstract model is made but not registered, so it has `_meta` and nothing else:
+
+`abstract.py`:
+
+```py
+# error: [missing-framework-stubs]
+from django.db import models
+
+class Named(models.Model):
+    class Meta:
+        abstract = True
+
+reveal_type(Named._meta)  # revealed: Options
+
+# error: [missing-attribute]
+Named.objects
+
+# error: [missing-attribute]
+Named.DoesNotExist
+```
+
+A model with a manager of its own gets no `objects`, and neither does one inheriting a manager from
+an abstract model. A model inheriting from a registered model reads that model's `objects`:
+
+`managers.py`:
+
+```py
+# error: [missing-framework-stubs]
+from django.db import models
+
+from main import Author
+
+class Publisher(models.Model):
+    people = models.Manager()
+
+# error: [missing-attribute]
+Publisher.objects
+
+class Managed(models.Model):
+    people = models.Manager()
+
+    class Meta:
+        abstract = True
+
+class Imprint(Managed):
+    pass
+
+# error: [missing-attribute]
+Imprint.objects
+
+class Novelist(Author):
+    pass
+
+reveal_type(Novelist.objects)  # revealed: Manager
+reveal_type(Novelist.DoesNotExist)  # revealed: type[ObjectDoesNotExist]
+```
+
+A to-one relation field's column is `<field>_id`, whatever model its `to` names. The value it holds
+is typed by the stubs, so without them it is unknown:
+
+`columns.py`:
+
+```py
+# error: [missing-framework-stubs]
+from django.db import models
+
+from main import Author
+
+class Book(models.Model):
+    author = models.ForeignKey(Author)
+    editor = models.ForeignKey(Author, null=True)
+    series = models.ForeignKey("library.Series")
+
+book = Book()
+reveal_type(book.author_id)  # revealed: Unknown
+reveal_type(book.editor_id)  # revealed: Unknown
+reveal_type(book.series_id)  # revealed: Unknown
+```
+
 ## Lookup / create / field-name validation
 
 The queryset DSL is validated against the field list: unknown fields error, known lookups check
