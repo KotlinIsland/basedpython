@@ -4549,6 +4549,170 @@ reveal_type(settings.ROOT_URLCONF)  # revealed: str
 reveal_type(settings.SECRET_KEY)  # revealed: str
 ```
 
+## The user model `AUTH_USER_MODEL` names
+
+django-stubs spell the user model as an alias of `AbstractBaseUser` that their mypy plugin refines
+to the model `AUTH_USER_MODEL` names. The checker refines it to the model django's app registry
+finds by the setting, wherever the stubs spell it: what `get_user_model()` returns, what
+`request.user` holds for a logged-in user, what `authenticate()` returns and what the test client's
+`force_login()` takes.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "accounts",
+]
+AUTH_USER_MODEL = "accounts.Customer"
+```
+
+`accounts/__init__.py`:
+
+```py
+```
+
+`accounts/models.py`:
+
+```py
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+
+class Customer(AbstractUser):
+    nickname = models.CharField(max_length=20)
+```
+
+`accounts/views.py`:
+
+```py
+from django.contrib.auth import authenticate, get_user_model
+from django.http import HttpRequest
+from django.test import Client
+
+from accounts.models import Customer
+
+reveal_type(get_user_model())  # revealed: type[Customer]
+
+def view(request: HttpRequest):
+    reveal_type(request.user)  # revealed: Customer | AnonymousUser
+    if request.user.is_authenticated:
+        reveal_type(request.user.nickname)  # revealed: str
+    else:
+        reveal_type(request.user)  # revealed: AnonymousUser
+    reveal_type(authenticate(request, username="someone", password="secret"))  # revealed: Customer | None
+
+def _(customer: Customer):
+    Client().force_login(customer)  # ok
+```
+
+A relation to the user model is written with the setting, which django resolves once every model is
+registered, and points at that model.
+
+`accounts/notes.py`:
+
+```py
+from django.conf import settings
+from django.db import models
+
+class Note(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    editor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="edited")
+    pin = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="pinned")
+    readers = models.ManyToManyField(settings.AUTH_USER_MODEL, related_name="read")
+
+def _(note: Note):
+    reveal_type(note.owner)  # revealed: Customer
+    reveal_type(note.editor)  # revealed: Customer | None
+    reveal_type(note.pin)  # revealed: Customer
+    reveal_type(note.readers.get())  # revealed: Customer
+    reveal_type(note.owner_id)  # revealed: int
+```
+
+The stubs spell the user model in the `Meta` of django's user forms too, where django's own value is
+its `User` model.
+
+`accounts/forms.py`:
+
+```py
+from django.contrib.auth.forms import UserCreationForm
+
+# TODO: django's is `type[User]`
+reveal_type(UserCreationForm.Meta.model)  # revealed: type[Customer]
+```
+
+## The default user model
+
+Without an `AUTH_USER_MODEL` of its own, a project's user model is django's default, `auth.User`.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["django.contrib.auth", "django.contrib.contenttypes"]
+```
+
+`views.py`:
+
+```py
+from django.contrib.auth import get_user_model
+from django.http import HttpRequest
+
+reveal_type(get_user_model())  # revealed: type[User]
+
+def view(request: HttpRequest):
+    reveal_type(request.user)  # revealed: User | AnonymousUser
+    if request.user.is_authenticated:
+        reveal_type(request.user.username)  # revealed: str
+```
+
+## The default user model where `django.contrib.auth` isn't installed
+
+django's default `auth.User` is a model of `django.contrib.auth`, and without that app installed it
+is no model, so the stubs' types stand.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["django.contrib.contenttypes"]
+```
+
+`views.py`:
+
+```py
+from django.contrib.auth import get_user_model
+from django.http import HttpRequest
+
+reveal_type(get_user_model())  # revealed: type[AbstractBaseUser]
+
+def view(request: HttpRequest):
+    reveal_type(request.user)  # revealed: AbstractBaseUser | AnonymousUser
+```
+
 ## Model fields in a `.by` file
 
 A constructor call infers as `final CharField[…]` in basedpython, so everything a model's fields

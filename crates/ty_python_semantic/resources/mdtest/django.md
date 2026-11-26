@@ -2408,3 +2408,2021 @@ reveal_type(author.book_set)  # revealed: ManyRelatedManager[Book, Unknown]
 reveal_type(author.book_set.count())  # revealed: int
 reveal_type(author.edited)  # revealed: ManyRelatedManager[Book, Unknown]
 ```
+
+## The user model `AUTH_USER_MODEL` names
+
+django-stubs declare the user model as `AbstractBaseUser`, through an alias their mypy plugin
+refines to the model the `AUTH_USER_MODEL` setting names. The checker refines it the same way, to
+the model django's app registry finds by the setting's `"app_label.Model"`: so `get_user_model()`
+returns that model, and `request.user` is an instance of it or an `AnonymousUser`.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/conf/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+class LazySettings:
+    def __getattr__(self, name: str) -> Any: ...
+
+settings: LazySettings
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/__init__.pyi`:
+
+```pyi
+from django.contrib.auth.models import _UserModel
+
+def get_user_model() -> _UserModel: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/base_user.pyi`:
+
+```pyi
+from typing import Literal
+
+from django.db import models
+
+class AbstractBaseUser(models.Model):
+    @property
+    def is_authenticated(self) -> Literal[True]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/models.pyi`:
+
+```pyi
+from typing import Literal, TypeAlias
+
+from django.contrib.auth.base_user import AbstractBaseUser as AbstractBaseUser
+
+# the placeholder the stubs' mypy plugin refines to the model `AUTH_USER_MODEL` names
+_User: TypeAlias = AbstractBaseUser
+_UserModel: TypeAlias = type[_User]
+_AnyUser: TypeAlias = _User | AnonymousUser
+
+class AnonymousUser:
+    @property
+    def is_authenticated(self) -> Literal[False]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/__init__.pyi`:
+
+```pyi
+from django.http.request import HttpRequest as HttpRequest
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/request.pyi`:
+
+```pyi
+from django.contrib.auth.models import _AnyUser
+
+class HttpRequest:
+    user: _AnyUser
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["club"]
+AUTH_USER_MODEL = "club.Member"
+```
+
+`club/__init__.py`:
+
+```py
+```
+
+`club/models.py`:
+
+```py
+from django.contrib.auth.models import AbstractBaseUser
+from django.db import models
+
+class Member(AbstractBaseUser):
+    nickname = models.CharField()
+
+from club.notes import Note
+```
+
+`club/views.py`:
+
+```py
+from django.contrib.auth import get_user_model
+from django.http import HttpRequest
+
+reveal_type(get_user_model())  # revealed: type[Member]
+reveal_type(get_user_model()().nickname)  # revealed: str
+
+def view(request: HttpRequest):
+    reveal_type(request.user)  # revealed: Member | AnonymousUser
+    if request.user.is_authenticated:
+        reveal_type(request.user)  # revealed: Member
+        reveal_type(request.user.nickname)  # revealed: str
+```
+
+A relation field whose `to` is the setting points at that model, as django resolves the setting once
+every model is registered. The model gets the relation's reverse accessor too.
+
+`club/notes.py`:
+
+```py
+from django.conf import settings
+from django.db import models
+
+class Note(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, related_name="notes")
+    editor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True)
+```
+
+`club/admin.py`:
+
+```py
+from club.models import Member, Note
+
+def _(note: Note, member: Member):
+    reveal_type(note.owner)  # revealed: Member
+    reveal_type(note.owner.nickname)  # revealed: str
+    reveal_type(note.editor)  # revealed: Member | None
+    reveal_type(member.notes)  # revealed: RelatedManager[Note]
+```
+
+## The user model of a module the app's models module imports
+
+django registers each model python creates as it imports an installed app's models module, so a
+model a module it imports declares is the app's.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/conf/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+class LazySettings:
+    def __getattr__(self, name: str) -> Any: ...
+
+settings: LazySettings
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/__init__.pyi`:
+
+```pyi
+from django.contrib.auth.models import _UserModel
+
+def get_user_model() -> _UserModel: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/base_user.pyi`:
+
+```pyi
+from typing import Literal
+
+from django.db import models
+
+class AbstractBaseUser(models.Model):
+    @property
+    def is_authenticated(self) -> Literal[True]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/models.pyi`:
+
+```pyi
+from typing import Literal, TypeAlias
+
+from django.contrib.auth.base_user import AbstractBaseUser as AbstractBaseUser
+
+# the placeholder the stubs' mypy plugin refines to the model `AUTH_USER_MODEL` names
+_User: TypeAlias = AbstractBaseUser
+_UserModel: TypeAlias = type[_User]
+_AnyUser: TypeAlias = _User | AnonymousUser
+
+class AnonymousUser:
+    @property
+    def is_authenticated(self) -> Literal[False]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/__init__.pyi`:
+
+```pyi
+from django.http.request import HttpRequest as HttpRequest
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/request.pyi`:
+
+```pyi
+from django.contrib.auth.models import _AnyUser
+
+class HttpRequest:
+    user: _AnyUser
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["club"]
+AUTH_USER_MODEL = "club.Member"
+```
+
+`club/__init__.py`:
+
+```py
+```
+
+`club/models.py`:
+
+```py
+from club.people import Member
+```
+
+`club/people.py`:
+
+```py
+from django.contrib.auth.models import AbstractBaseUser
+from django.db import models
+
+class Member(AbstractBaseUser):
+    nickname = models.CharField()
+```
+
+`club/views.py`:
+
+```py
+from django.contrib.auth import get_user_model
+
+reveal_type(get_user_model())  # revealed: type[Member]
+```
+
+## The user model of another app's label
+
+A model's `Meta.app_label` makes it a model of the app with that label, wherever its module is.
+django finds it in that app's `models` module.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/conf/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+class LazySettings:
+    def __getattr__(self, name: str) -> Any: ...
+
+settings: LazySettings
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/__init__.pyi`:
+
+```pyi
+from django.contrib.auth.models import _UserModel
+
+def get_user_model() -> _UserModel: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/base_user.pyi`:
+
+```pyi
+from typing import Literal
+
+from django.db import models
+
+class AbstractBaseUser(models.Model):
+    @property
+    def is_authenticated(self) -> Literal[True]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/models.pyi`:
+
+```pyi
+from typing import Literal, TypeAlias
+
+from django.contrib.auth.base_user import AbstractBaseUser as AbstractBaseUser
+
+# the placeholder the stubs' mypy plugin refines to the model `AUTH_USER_MODEL` names
+_User: TypeAlias = AbstractBaseUser
+_UserModel: TypeAlias = type[_User]
+_AnyUser: TypeAlias = _User | AnonymousUser
+
+class AnonymousUser:
+    @property
+    def is_authenticated(self) -> Literal[False]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/__init__.pyi`:
+
+```pyi
+from django.http.request import HttpRequest as HttpRequest
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/request.pyi`:
+
+```pyi
+from django.contrib.auth.models import _AnyUser
+
+class HttpRequest:
+    user: _AnyUser
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["club", "people"]
+AUTH_USER_MODEL = "people.Member"
+```
+
+`club/__init__.py`:
+
+```py
+```
+
+`club/models.py`:
+
+```py
+from django.contrib.auth.models import AbstractBaseUser
+
+class Member(AbstractBaseUser):
+    class Meta:
+        app_label = "people"
+```
+
+`people/__init__.py`:
+
+```py
+```
+
+`people/models.py`:
+
+```py
+from club.models import Member
+```
+
+`club/views.py`:
+
+```py
+from django.contrib.auth import get_user_model
+
+reveal_type(get_user_model())  # revealed: type[Member]
+```
+
+## The user model where the project names no settings module
+
+Without a settings module there is no app registry to find the model in, and the stubs' types stand.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/conf/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+class LazySettings:
+    def __getattr__(self, name: str) -> Any: ...
+
+settings: LazySettings
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/__init__.pyi`:
+
+```pyi
+from django.contrib.auth.models import _UserModel
+
+def get_user_model() -> _UserModel: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/base_user.pyi`:
+
+```pyi
+from typing import Literal
+
+from django.db import models
+
+class AbstractBaseUser(models.Model):
+    @property
+    def is_authenticated(self) -> Literal[True]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/models.pyi`:
+
+```pyi
+from typing import Literal, TypeAlias
+
+from django.contrib.auth.base_user import AbstractBaseUser as AbstractBaseUser
+
+# the placeholder the stubs' mypy plugin refines to the model `AUTH_USER_MODEL` names
+_User: TypeAlias = AbstractBaseUser
+_UserModel: TypeAlias = type[_User]
+_AnyUser: TypeAlias = _User | AnonymousUser
+
+class AnonymousUser:
+    @property
+    def is_authenticated(self) -> Literal[False]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/__init__.pyi`:
+
+```pyi
+from django.http.request import HttpRequest as HttpRequest
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/request.pyi`:
+
+```pyi
+from django.contrib.auth.models import _AnyUser
+
+class HttpRequest:
+    user: _AnyUser
+```
+
+`club/__init__.py`:
+
+```py
+```
+
+`club/models.py`:
+
+```py
+from django.contrib.auth.models import AbstractBaseUser
+from django.db import models
+
+class Member(AbstractBaseUser):
+    nickname = models.CharField()
+```
+
+`club/views.py`:
+
+```py
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import models
+from django.http import HttpRequest
+
+reveal_type(get_user_model())  # revealed: type[AbstractBaseUser]
+
+def view(request: HttpRequest):
+    reveal_type(request.user)  # revealed: AbstractBaseUser | AnonymousUser
+
+class Note(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL)
+
+reveal_type(Note().owner)  # revealed: Unknown
+```
+
+## The user model where the setting names no model
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/conf/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+class LazySettings:
+    def __getattr__(self, name: str) -> Any: ...
+
+settings: LazySettings
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/__init__.pyi`:
+
+```pyi
+from django.contrib.auth.models import _UserModel
+
+def get_user_model() -> _UserModel: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/base_user.pyi`:
+
+```pyi
+from typing import Literal
+
+from django.db import models
+
+class AbstractBaseUser(models.Model):
+    @property
+    def is_authenticated(self) -> Literal[True]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/models.pyi`:
+
+```pyi
+from typing import Literal, TypeAlias
+
+from django.contrib.auth.base_user import AbstractBaseUser as AbstractBaseUser
+
+# the placeholder the stubs' mypy plugin refines to the model `AUTH_USER_MODEL` names
+_User: TypeAlias = AbstractBaseUser
+_UserModel: TypeAlias = type[_User]
+_AnyUser: TypeAlias = _User | AnonymousUser
+
+class AnonymousUser:
+    @property
+    def is_authenticated(self) -> Literal[False]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/__init__.pyi`:
+
+```pyi
+from django.http.request import HttpRequest as HttpRequest
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/request.pyi`:
+
+```pyi
+from django.contrib.auth.models import _AnyUser
+
+class HttpRequest:
+    user: _AnyUser
+```
+
+`AUTH_USER_MODEL` may name a model no installed app has, or the label of no installed app, or an
+abstract model, all of which django refuses, or hold a value that can't be read. The stubs' types
+stand for each. `manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["club"]
+AUTH_USER_MODEL = "club.Nobody"
+```
+
+`club/__init__.py`:
+
+```py
+```
+
+`club/models.py`:
+
+```py
+from django.contrib.auth.models import AbstractBaseUser
+from django.db import models
+
+class Member(AbstractBaseUser):
+    nickname = models.CharField()
+```
+
+`club/views.py`:
+
+```py
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import models
+from django.http import HttpRequest
+
+reveal_type(get_user_model())  # revealed: type[AbstractBaseUser]
+
+def view(request: HttpRequest):
+    reveal_type(request.user)  # revealed: AbstractBaseUser | AnonymousUser
+
+class Note(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL)
+
+reveal_type(Note().owner)  # revealed: Unknown
+```
+
+## The user model of an app that isn't installed
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/conf/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+class LazySettings:
+    def __getattr__(self, name: str) -> Any: ...
+
+settings: LazySettings
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/__init__.pyi`:
+
+```pyi
+from django.contrib.auth.models import _UserModel
+
+def get_user_model() -> _UserModel: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/base_user.pyi`:
+
+```pyi
+from typing import Literal
+
+from django.db import models
+
+class AbstractBaseUser(models.Model):
+    @property
+    def is_authenticated(self) -> Literal[True]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/models.pyi`:
+
+```pyi
+from typing import Literal, TypeAlias
+
+from django.contrib.auth.base_user import AbstractBaseUser as AbstractBaseUser
+
+# the placeholder the stubs' mypy plugin refines to the model `AUTH_USER_MODEL` names
+_User: TypeAlias = AbstractBaseUser
+_UserModel: TypeAlias = type[_User]
+_AnyUser: TypeAlias = _User | AnonymousUser
+
+class AnonymousUser:
+    @property
+    def is_authenticated(self) -> Literal[False]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/__init__.pyi`:
+
+```pyi
+from django.http.request import HttpRequest as HttpRequest
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/request.pyi`:
+
+```pyi
+from django.contrib.auth.models import _AnyUser
+
+class HttpRequest:
+    user: _AnyUser
+```
+
+`apps.get_model` finds a model by its app, which has to be installed, whatever label models give
+themselves. `manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["club"]
+AUTH_USER_MODEL = "people.Member"
+```
+
+`club/__init__.py`:
+
+```py
+```
+
+`club/models.py`:
+
+```py
+from django.contrib.auth.models import AbstractBaseUser
+
+class Member(AbstractBaseUser):
+    class Meta:
+        app_label = "people"
+```
+
+`club/views.py`:
+
+```py
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import models
+from django.http import HttpRequest
+
+reveal_type(get_user_model())  # revealed: type[AbstractBaseUser]
+
+def view(request: HttpRequest):
+    reveal_type(request.user)  # revealed: AbstractBaseUser | AnonymousUser
+
+class Note(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL)
+
+reveal_type(Note().owner)  # revealed: Unknown
+```
+
+## A user model setting naming a model of another app
+
+A model one app's `models` module imports from another app's is a model of the other app, and the
+first app has no model of its name.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/conf/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+class LazySettings:
+    def __getattr__(self, name: str) -> Any: ...
+
+settings: LazySettings
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/__init__.pyi`:
+
+```pyi
+from django.contrib.auth.models import _UserModel
+
+def get_user_model() -> _UserModel: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/base_user.pyi`:
+
+```pyi
+from typing import Literal
+
+from django.db import models
+
+class AbstractBaseUser(models.Model):
+    @property
+    def is_authenticated(self) -> Literal[True]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/models.pyi`:
+
+```pyi
+from typing import Literal, TypeAlias
+
+from django.contrib.auth.base_user import AbstractBaseUser as AbstractBaseUser
+
+# the placeholder the stubs' mypy plugin refines to the model `AUTH_USER_MODEL` names
+_User: TypeAlias = AbstractBaseUser
+_UserModel: TypeAlias = type[_User]
+_AnyUser: TypeAlias = _User | AnonymousUser
+
+class AnonymousUser:
+    @property
+    def is_authenticated(self) -> Literal[False]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/__init__.pyi`:
+
+```pyi
+from django.http.request import HttpRequest as HttpRequest
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/request.pyi`:
+
+```pyi
+from django.contrib.auth.models import _AnyUser
+
+class HttpRequest:
+    user: _AnyUser
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["club", "people"]
+AUTH_USER_MODEL = "people.Member"
+```
+
+`club/__init__.py`:
+
+```py
+```
+
+`club/models.py`:
+
+```py
+from django.contrib.auth.models import AbstractBaseUser
+from django.db import models
+
+class Member(AbstractBaseUser):
+    nickname = models.CharField()
+```
+
+`people/__init__.py`:
+
+```py
+```
+
+`people/models.py`:
+
+```py
+from club.models import Member
+```
+
+`club/views.py`:
+
+```py
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import models
+from django.http import HttpRequest
+
+reveal_type(get_user_model())  # revealed: type[AbstractBaseUser]
+
+def view(request: HttpRequest):
+    reveal_type(request.user)  # revealed: AbstractBaseUser | AnonymousUser
+
+class Note(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL)
+
+reveal_type(Note().owner)  # revealed: Unknown
+```
+
+## An abstract user model
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/conf/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+class LazySettings:
+    def __getattr__(self, name: str) -> Any: ...
+
+settings: LazySettings
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/__init__.pyi`:
+
+```pyi
+from django.contrib.auth.models import _UserModel
+
+def get_user_model() -> _UserModel: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/base_user.pyi`:
+
+```pyi
+from typing import Literal
+
+from django.db import models
+
+class AbstractBaseUser(models.Model):
+    @property
+    def is_authenticated(self) -> Literal[True]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/models.pyi`:
+
+```pyi
+from typing import Literal, TypeAlias
+
+from django.contrib.auth.base_user import AbstractBaseUser as AbstractBaseUser
+
+# the placeholder the stubs' mypy plugin refines to the model `AUTH_USER_MODEL` names
+_User: TypeAlias = AbstractBaseUser
+_UserModel: TypeAlias = type[_User]
+_AnyUser: TypeAlias = _User | AnonymousUser
+
+class AnonymousUser:
+    @property
+    def is_authenticated(self) -> Literal[False]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/__init__.pyi`:
+
+```pyi
+from django.http.request import HttpRequest as HttpRequest
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/request.pyi`:
+
+```pyi
+from django.contrib.auth.models import _AnyUser
+
+class HttpRequest:
+    user: _AnyUser
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["club"]
+AUTH_USER_MODEL = "club.Member"
+```
+
+`club/__init__.py`:
+
+```py
+```
+
+`club/models.py`:
+
+```py
+from django.contrib.auth.models import AbstractBaseUser
+
+class Member(AbstractBaseUser):
+    class Meta:
+        abstract = True
+```
+
+`club/views.py`:
+
+```py
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import models
+from django.http import HttpRequest
+
+reveal_type(get_user_model())  # revealed: type[AbstractBaseUser]
+
+def view(request: HttpRequest):
+    reveal_type(request.user)  # revealed: AbstractBaseUser | AnonymousUser
+
+class Note(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL)
+
+reveal_type(Note().owner)  # revealed: Unknown
+```
+
+## A user model setting that can't be read
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/conf/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+class LazySettings:
+    def __getattr__(self, name: str) -> Any: ...
+
+settings: LazySettings
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/__init__.pyi`:
+
+```pyi
+from django.contrib.auth.models import _UserModel
+
+def get_user_model() -> _UserModel: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/base_user.pyi`:
+
+```pyi
+from typing import Literal
+
+from django.db import models
+
+class AbstractBaseUser(models.Model):
+    @property
+    def is_authenticated(self) -> Literal[True]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/models.pyi`:
+
+```pyi
+from typing import Literal, TypeAlias
+
+from django.contrib.auth.base_user import AbstractBaseUser as AbstractBaseUser
+
+# the placeholder the stubs' mypy plugin refines to the model `AUTH_USER_MODEL` names
+_User: TypeAlias = AbstractBaseUser
+_UserModel: TypeAlias = type[_User]
+_AnyUser: TypeAlias = _User | AnonymousUser
+
+class AnonymousUser:
+    @property
+    def is_authenticated(self) -> Literal[False]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/__init__.pyi`:
+
+```pyi
+from django.http.request import HttpRequest as HttpRequest
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/request.pyi`:
+
+```pyi
+from django.contrib.auth.models import _AnyUser
+
+class HttpRequest:
+    user: _AnyUser
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+import os
+
+INSTALLED_APPS = ["club"]
+AUTH_USER_MODEL = os.environ["USER_MODEL"]
+```
+
+`club/__init__.py`:
+
+```py
+```
+
+`club/models.py`:
+
+```py
+from django.contrib.auth.models import AbstractBaseUser
+from django.db import models
+
+class Member(AbstractBaseUser):
+    nickname = models.CharField()
+```
+
+`club/views.py`:
+
+```py
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import models
+from django.http import HttpRequest
+
+reveal_type(get_user_model())  # revealed: type[AbstractBaseUser]
+
+def view(request: HttpRequest):
+    reveal_type(request.user)  # revealed: AbstractBaseUser | AnonymousUser
+
+class Note(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL)
+
+reveal_type(Note().owner)  # revealed: Unknown
+```
+
+## A user model setting with a model name only
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_To = TypeVar("_To")
+
+class RelatedManager(Generic[_To]):
+    def most_recent(self) -> _To: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/conf/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+class LazySettings:
+    def __getattr__(self, name: str) -> Any: ...
+
+settings: LazySettings
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/__init__.pyi`:
+
+```pyi
+from django.contrib.auth.models import _UserModel
+
+def get_user_model() -> _UserModel: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/base_user.pyi`:
+
+```pyi
+from typing import Literal
+
+from django.db import models
+
+class AbstractBaseUser(models.Model):
+    @property
+    def is_authenticated(self) -> Literal[True]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/auth/models.pyi`:
+
+```pyi
+from typing import Literal, TypeAlias
+
+from django.contrib.auth.base_user import AbstractBaseUser as AbstractBaseUser
+
+# the placeholder the stubs' mypy plugin refines to the model `AUTH_USER_MODEL` names
+_User: TypeAlias = AbstractBaseUser
+_UserModel: TypeAlias = type[_User]
+_AnyUser: TypeAlias = _User | AnonymousUser
+
+class AnonymousUser:
+    @property
+    def is_authenticated(self) -> Literal[False]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/__init__.pyi`:
+
+```pyi
+from django.http.request import HttpRequest as HttpRequest
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/http/request.pyi`:
+
+```pyi
+from django.contrib.auth.models import _AnyUser
+
+class HttpRequest:
+    user: _AnyUser
+```
+
+`get_user_model()` takes `AUTH_USER_MODEL` as an `"app_label.Model"`, and refuses a name without its
+app label. `manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["club"]
+AUTH_USER_MODEL = "Member"
+```
+
+`club/__init__.py`:
+
+```py
+```
+
+`club/models.py`:
+
+```py
+from django.contrib.auth.models import AbstractBaseUser
+from django.db import models
+
+class Member(AbstractBaseUser):
+    nickname = models.CharField()
+```
+
+`club/views.py`:
+
+```py
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import models
+from django.http import HttpRequest
+
+reveal_type(get_user_model())  # revealed: type[AbstractBaseUser]
+
+def view(request: HttpRequest):
+    reveal_type(request.user)  # revealed: AbstractBaseUser | AnonymousUser
+
+class Note(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL)
+
+reveal_type(Note().owner)  # revealed: Unknown
+```

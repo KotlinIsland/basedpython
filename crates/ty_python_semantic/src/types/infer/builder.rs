@@ -6490,6 +6490,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             } else {
                 inferred_ty
             };
+            // django-stubs' placeholder for the user model, which the settings decide
+            let inferred_ty = match is_pep_613_type_alias
+                .then(|| django::user_model_placeholder(db, env, definition, target))
+                .flatten()
+            {
+                Some(model) => Type::ClassLiteral(ClassLiteral::Static(model)),
+                None => inferred_ty,
+            };
 
             self.typevar_binding_context = previous_typevar_binding_context;
             self.deferred_state = previous_deferred_state;
@@ -14019,6 +14027,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let db = self.db();
         let return_ty = bindings.return_type(db, env);
+        // a django relation field whose `to` is a setting, which the app registry resolves
+        let return_ty = django::setting_relation_instance_type(
+            db,
+            env,
+            callable_type,
+            call_expression,
+            |expression| self.expression_type(expression),
+        )
+        .unwrap_or(return_ty);
         let return_ty = match collection_initializer_class {
             Some(collection_class @ (KnownClass::List | KnownClass::Set))
                 if return_ty

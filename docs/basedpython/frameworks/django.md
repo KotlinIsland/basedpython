@@ -166,6 +166,33 @@ these stay `Any` on purpose:
 - a setting your module does not assign, even one `django.conf.global_settings` gives a default for. django's own code is written to survive a settings module putting anything in them, and typing them turns that defensive code into errors
 - writing a setting. `settings.DEBUG = 1` is what `override_settings` does, and it is checked no more strictly than before
 
+### the user model
+
+the model `AUTH_USER_MODEL` names is the user model wherever django-stubs spell it, as it is for django:
+
+```by
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import models
+from django.http import HttpRequest
+
+get_user_model()        # type[Customer], for AUTH_USER_MODEL = "accounts.Customer"
+
+def view(request: HttpRequest):
+    request.user        # Customer | AnonymousUser
+    if request.user.is_authenticated:
+        request.user    # Customer
+
+class Note(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+
+Note().owner            # Customer
+```
+
+without an `AUTH_USER_MODEL` of its own a project's user model is django's `auth.User`. the model is found where django finds it, in the `models` module of the installed app the setting's label names. where it can't be found there — no settings module, a value that can't be read, a label no installed app has — the stubs' `AbstractBaseUser` stands
+
+the stubs spell the user model in a few places where django's own value differs: the `Meta.model` of `UserCreationForm` and `UserChangeForm` is django's `User`, whatever the setting says
+
 ### transpilation compatibility
 
 - `optional?.chaining` works across nullable relations: `author?.birthday?.year`

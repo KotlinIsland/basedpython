@@ -19,7 +19,7 @@ use ruff_python_ast::statement_visitor::{self, StatementVisitor};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
-use ty_module_resolver::{ImportingFile, KnownModule, file_to_module, resolve_module};
+use ty_module_resolver::{ImportingFile, KnownModule, ModuleName, file_to_module, resolve_module};
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::ScopeId;
 use ty_python_core::{
@@ -27,8 +27,10 @@ use ty_python_core::{
     use_def_map,
 };
 
-use crate::django_registry::{Settings, project_registry};
-use crate::place::{Place, known_module_symbol, place_from_bindings};
+use crate::django_registry::{MODELS_MODULE, Settings, project_registry};
+use crate::place::{
+    ModuleGlobals, Place, imported_symbol, known_module_symbol, place_from_bindings,
+};
 use crate::stub_mapping::runtime_class_body;
 use crate::types::ProgramEnvironment;
 use crate::types::call::{Argument, ArgumentParameter, CallArguments};
@@ -935,15 +937,25 @@ impl<'a, 'db> FieldConstructorArguments<'a, 'db> {
         call: &'a ast::ExprCall,
         reading: ArgumentReading,
     ) -> Self {
+        let env = &reading.environment(db, definition);
+        let callee = reading.expression_type(db, definition, &call.func);
+        Self::bind_callee(db, env, callee, call)
+    }
+
+    /// binds the arguments of `call`, a call of `callee`, read under `env`
+    fn bind_callee(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        callee: Type<'db>,
+        call: &'a ast::ExprCall,
+    ) -> Self {
         let has_unpacking = call.arguments.args.iter().any(ast::Expr::is_starred_expr)
             || call
                 .arguments
                 .keywords
                 .iter()
                 .any(|keyword| keyword.arg.is_none());
-        let env = &reading.environment(db, definition);
-        let parameters = reading
-            .expression_type(db, definition, &call.func)
+        let parameters = callee
             .to_class_type(db)
             .filter(|class| {
                 class
@@ -4407,6 +4419,185 @@ fn project_relations<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<Proj
         files: files.into_iter().map(|(file, _)| file).collect(),
         relations: relations.into_boxed_slice(),
     })
+}
+
+/// the field a relation field constructor call `call` makes, of the class `callee`, where its
+/// `to` is a setting of `django.conf.settings`: `ForeignKey(settings.AUTH_USER_MODEL, ...)`. django
+/// resolves the setting's `"app_label.Model"` by the app registry once every model is
+/// registered, so the field reads as one given that model. `expression_type` gives the type of
+/// an expression of the call, read under `env`, the ordinary reading
+///
+/// `None` for any other call, or where the model or the field's other arguments can't be told,
+/// which leaves the field unpinned
+pub(in crate::types) fn setting_relation_instance_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+    call: &ast::ExprCall,
+    expression_type: impl Fn(&ast::Expr) -> Type<'db>,
+) -> Option<Type<'db>> {
+    if !is_ordinary_reading(db, env) {
+        return None;
+    }
+    let class = callee.as_class_literal()?.as_static()?;
+    if !is_relation_field_class(db, class)
+        && !has_base(db, class, KnownClass::DjangoManyToManyField)
+    {
+        return None;
+    }
+    let setting_of = |expression: &ast::Expr| {
+        let attribute = expression.as_attribute_expr()?;
+        crate::django_settings::is_settings_instance(db, env, expression_type(&attribute.value))
+            .then(|| attribute.attr.id.clone())
+    };
+    if !call
+        .arguments
+        .iter_source_order()
+        .any(|argument| setting_of(argument.value()).is_some())
+    {
+        return None;
+    }
+    let arguments = FieldConstructorArguments::bind_callee(db, env, callee, call);
+    let BoundArgument::Given(to) = arguments.get("to") else {
+        return None;
+    };
+    let model = setting_model(db, env.program(db), setting_of(to)?)?;
+    let value = |name: &str| match arguments.get(name) {
+        BoundArgument::Absent => Ok(None),
+        BoundArgument::Given(value) => Ok(Some(expression_type(value))),
+        BoundArgument::Set(ty) => Ok(Some(ty)),
+        BoundArgument::Unreadable => Err(()),
+    };
+    field_constructor_instance_type(
+        db,
+        env,
+        class,
+        Some(Type::ClassLiteral(ClassLiteral::Static(model))),
+        value("null").ok()?,
+        value("through").ok()?,
+    )
+}
+
+/// the setting naming the model django authenticates users as
+const USER_MODEL_SETTING: &str = "AUTH_USER_MODEL";
+
+/// the module of the alias django-stubs declare the user model by
+const USER_MODEL_PLACEHOLDER_MODULE: &str = "django.contrib.auth.models";
+
+/// the alias django-stubs declare the user model by: `_User: TypeAlias = AbstractBaseUser`, which
+/// the stubs say stands for the model `AUTH_USER_MODEL` names wherever they spell it, as
+/// `get_user_model()`'s `type[_User]` and `HttpRequest.user`'s `_User | AnonymousUser`
+const USER_MODEL_PLACEHOLDER: &str = "_User";
+
+/// the model the alias django-stubs declare the user model by stands for, where `definition`,
+/// assigning `target`, is that alias: the model `AUTH_USER_MODEL` names, which django's
+/// `get_user_model()` returns. `None` where that can't be told, which leaves the stubs'
+/// `AbstractBaseUser`
+pub(crate) fn user_model_placeholder<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    target: &ast::Expr,
+) -> Option<StaticClassLiteral<'db>> {
+    if target.as_name_expr()?.id != USER_MODEL_PLACEHOLDER {
+        return None;
+    }
+    let file = definition.file(db);
+    if !is_stub_file(db, file)
+        || file_to_module(db, definition.program_file(db).resolver_file(db))
+            .is_none_or(|module| module.name(db) != USER_MODEL_PLACEHOLDER_MODULE)
+    {
+        return None;
+    }
+    setting_model(db, env.program(db), Name::new_static(USER_MODEL_SETTING))
+}
+
+/// the model the setting `setting` names once django is set up, as `apps.get_model` finds the
+/// one an `"app_label.Model"` string names: `get_user_model()` is
+/// `apps.get_model(settings.AUTH_USER_MODEL)`. read by the ordinary reading, in `program`
+///
+/// django imports each installed app's `models` module as it is set up, and a model the module
+/// binds under its own name is registered to the app it is a model of. that is where it is
+/// looked for, so that what the model is never waits on what the other modules django imports
+/// mean, which may in turn read the model this gives: a relation field to it, or the stubs'
+/// user model
+///
+/// `None` where that can't be told: the project names no settings module, the setting's value
+/// can't be read or isn't such a string, the label is no installed app's, the app's `models`
+/// module binds no model of that name, or one of another app, or the model is abstract. django
+/// refuses all but the first two
+#[allow(clippy::needless_pass_by_value)]
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(crate) fn setting_model<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    setting: Name,
+) -> Option<StaticClassLiteral<'db>> {
+    if program.creation(db).is_some() {
+        return None;
+    }
+    let settings = db.django_settings_file()?;
+    let importing =
+        ImportingFile::File(settings, db.program_file(settings).resolver_environment(db));
+    let values = Settings::new(db, importing, settings);
+    let value = values.string(&setting)?;
+    let (label, name) = value.split_once('.')?;
+    // django refuses a reference with more than one dot
+    if name.contains('.') {
+        return None;
+    }
+    // `apps.get_model` finds the app by its label as written
+    let apps = values.apps();
+    let app = apps.iter().find(|app| app.label == label)?;
+    let models_module = ModuleName::new(&format!("{}.{MODELS_MODULE}", app.name))?;
+    let file = resolve_module(db, importing, &models_module)?.file(db)?;
+    let env = ProgramEnvironment::from_program(program);
+    let bound = imported_symbol(
+        db,
+        &env,
+        ModuleGlobals::File(ProgramFile::new(db, file, program.file_program(db))),
+        name,
+        None,
+    )
+    .place;
+    if !bound.is_definitely_bound() {
+        return None;
+    }
+    let Some(Type::ClassLiteral(ClassLiteral::Static(model))) = bound.ignore_possibly_undefined()
+    else {
+        return None;
+    };
+    // the app registry looks a model up by its name in lower case
+    if !is_model(db, model) || model.name(db).to_lowercase() != name.to_lowercase() {
+        return None;
+    }
+    // what django makes of the class statement is read on the class the creation readings share
+    let twin = creation_class(db, model)?;
+    let own_label = match meta_option(db, twin, "app_label") {
+        MetaOption::Unset => {
+            // the app containing the model's module, the innermost where one app's package
+            // holds another's, as `apps.get_containing_app_config` decides it
+            let module = file_to_module(db, model.program_file(db).resolver_file(db))?;
+            apps.iter()
+                .filter(|app| app.contains(module.name(db).as_str()))
+                .max_by_key(|app| app.name.len())?
+                .label
+                .clone()
+        }
+        MetaOption::Set(value) => value.as_string_literal()?.value(db).to_owned(),
+        MetaOption::Unreadable => return None,
+    };
+    if own_label != label {
+        return None;
+    }
+    if model_abstractness(db, twin) == Some(true) {
+        return None;
+    }
+    Some(model)
 }
 
 /// `model`, a model of `program` read from the module python runs, as the code of `program`

@@ -16,6 +16,7 @@ use ruff_text_size::{Ranged, TextRange};
 use super::{DeferredExpressionState, InferenceRegion, TypeInferenceBuilder};
 use crate::types::ClassType;
 use crate::types::call::CallArguments;
+use crate::types::dedicated::django;
 use crate::types::diagnostic::{
     self, CYCLIC_TYPE_ALIAS_DEFINITION, EXPERIMENTAL_SYNTAX, INVALID_INIT_TYPE_VARIABLE,
     INVALID_PARAMSPEC, INVALID_TYPE_FORM, MISSING_ATTRIBUTE, NOT_SUBSCRIPTABLE,
@@ -190,6 +191,22 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         self.context.inference_flags |= InferenceFlags::IN_TYPE_ALIAS;
         let ty = self.infer_type_expression(value);
         let db = self.db();
+        // django-stubs' placeholder for the user model, which the settings decide
+        let ty = match definition.kind(db) {
+            DefinitionKind::AnnotatedAssignment(assignment) => {
+                let env = self.program_environment();
+                django::user_model_placeholder(
+                    db,
+                    env,
+                    definition,
+                    assignment.target(self.module()),
+                )
+                .map_or(ty, |model| {
+                    Type::instance(db, env, model.default_specialization(db))
+                })
+            }
+            _ => ty,
+        };
         let ty = if ty.has_unguarded_alias_cycle(db) {
             let target = match definition.kind(db) {
                 DefinitionKind::Assignment(assignment) => Some(assignment.target(self.module())),
