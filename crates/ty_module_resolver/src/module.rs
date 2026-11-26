@@ -291,6 +291,7 @@ pub enum KnownModule {
     Abc,
     Dataclasses,
     Functools,
+    Random,
     Collections,
     #[strum(serialize = "collections.abc")]
     CollectionsAbc,
@@ -361,6 +362,12 @@ pub enum KnownModule {
     PytestAsyncioPlugin,
     #[strum(serialize = "anyio.pytest_plugin")]
     AnyioPytestPlugin,
+    #[strum(serialize = "pytest_django.plugin")]
+    PytestDjangoPlugin,
+    #[strum(serialize = "pytest_randomly")]
+    PytestRandomly,
+    #[strum(serialize = "pytest_html.basereport")]
+    PytestHtmlBaseReport,
     #[strum(serialize = "sqlalchemy.orm.base")]
     SqlalchemyOrmBase,
     #[strum(serialize = "sqlalchemy.orm.decl_api")]
@@ -398,6 +405,7 @@ impl KnownModule {
             Self::Abc => "abc",
             Self::Dataclasses => "dataclasses",
             Self::Functools => "functools",
+            Self::Random => "random",
             Self::Collections => "collections",
             Self::CollectionsAbc => "collections.abc",
             Self::CollectionsAbcInternal => "_collections_abc",
@@ -439,6 +447,9 @@ impl KnownModule {
             Self::PytestVersion => "_pytest._version",
             Self::PytestAsyncioPlugin => "pytest_asyncio.plugin",
             Self::AnyioPytestPlugin => "anyio.pytest_plugin",
+            Self::PytestDjangoPlugin => "pytest_django.plugin",
+            Self::PytestRandomly => "pytest_randomly",
+            Self::PytestHtmlBaseReport => "pytest_html.basereport",
             Self::SqlalchemyOrmBase => "sqlalchemy.orm.base",
             Self::SqlalchemyOrmDeclApi => "sqlalchemy.orm.decl_api",
             Self::BasedpythonUi => "basedpython_ui",
@@ -509,6 +520,9 @@ impl KnownModule {
             | Self::PytestVersion
             | Self::PytestAsyncioPlugin
             | Self::AnyioPytestPlugin
+            | Self::PytestDjangoPlugin
+            | Self::PytestRandomly
+            | Self::PytestHtmlBaseReport
             | Self::SqlalchemyOrmBase
             | Self::SqlalchemyOrmDeclApi
             | Self::BasedpythonUi
@@ -532,6 +546,7 @@ impl KnownModule {
             | Self::Abc
             | Self::Dataclasses
             | Self::Functools
+            | Self::Random
             | Self::Collections
             | Self::CollectionsAbc
             | Self::CollectionsAbcInternal

@@ -98,7 +98,11 @@ impl FunctionFrameworkRole {
 /// `None` for an ordinary function. a function that is both a fixture and
 /// named like a test classifies as a fixture: the decorator is explicit,
 /// the name convention is incidental
-#[salsa::tracked(returns(copy), heap_size = ruff_memory_usage::heap_size)]
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
 pub fn function_framework_role<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,

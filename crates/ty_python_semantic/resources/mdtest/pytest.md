@@ -251,16 +251,26 @@ def test_underscored(named) -> None:  # error: [unknown-fixture] "No fixture nam
 ```py
 from helpers import explicit, _make_named
 from helpers import aliased as alias
-from unknown_module import unknown  # error: [import-not-found]
 
-def test_it(explicit, alias, named, unknown) -> None:
+def test_it(explicit, alias, named) -> None:
     reveal_type(explicit)  # revealed: bytes
     reveal_type(alias)  # revealed: str
     reveal_type(named)  # revealed: bool
-    reveal_type(unknown)  # revealed: unknown@test_it
 
 def test_original_name(aliased) -> None:  # error: [unknown-fixture] "No fixture named `aliased` is defined"
     ...
+```
+
+A name imported from a module that does not resolve may be a fixture of any name, so no name the
+module does not otherwise provide is reported:
+
+`test_unresolved.py`:
+
+```py
+from unknown_module import unknown  # error: [import-not-found]
+
+def test_it(unknown, other) -> None:
+    reveal_type(unknown)  # revealed: unknown@test_it
 ```
 
 pytest takes only a fixture object for a fixture, so a name imported from where it is bound to
@@ -296,7 +306,7 @@ computed = make()
 `test_not_fixtures.py`:
 
 ```py
-from values import plain, Plain, CONSTANT, computed
+from values import plain, Plain, CONSTANT
 from pkg import sub
 
 def test_function(plain) -> None:  # error: [unknown-fixture] "No fixture named `plain` is defined"
@@ -307,7 +317,16 @@ def test_constant(CONSTANT) -> None:  # error: [unknown-fixture] "No fixture nam
     ...
 def test_module(sub) -> None:  # error: [unknown-fixture] "No fixture named `sub` is defined"
     ...
-def test_computed(computed) -> None:  # ok
+```
+
+and one bound to what a call returns may hold a fixture of any name:
+
+`test_computed.py`:
+
+```py
+from values import computed
+
+def test_computed(computed, other) -> None:  # ok
     ...
 ```
 
@@ -556,6 +575,35 @@ def test_it(first, anything) -> None:  # no diagnostic
     ...
 ```
 
+A `globals` the module binds itself is not the builtin, and what it gives is not the module's
+namespace:
+
+`shadowed/conftest.py`:
+
+```py
+import pytest
+
+def make() -> int:
+    return 1
+
+namespace: dict[str, object] = {}
+
+def globals() -> dict[str, object]:
+    return namespace
+
+globals()["first"] = pytest.fixture(make)
+globals().update(second=pytest.fixture(make))
+```
+
+`shadowed/test_shadowed.py`:
+
+```py
+def test_it(first) -> None:  # error: [unknown-fixture] "No fixture named `first` is defined"
+    ...
+def test_other(anything) -> None:  # error: [unknown-fixture] "No fixture named `anything` is defined"
+    ...
+```
+
 `executed/conftest.py`:
 
 ```py
@@ -593,6 +641,109 @@ def __dir__() -> list[str]:
 
 ```py
 def test_it(answered) -> None:  # no diagnostic
+    ...
+```
+
+## A branch for the configured python version
+
+`sys.version_info` is a tuple of five, so it is greater than a tuple of two that it agrees with: the
+configured version, which is the earliest the tests may run on, runs neither branch below, nor does
+any later version:
+
+```toml
+[environment]
+python = "/.venv"
+python-version = "3.13"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`conftest.py`:
+
+```py
+import sys
+import pytest
+
+if sys.version_info <= (3, 13):
+    @pytest.fixture
+    def older() -> int:
+        return 1
+
+if sys.version_info > (3, 13):
+    pass
+else:
+    @pytest.fixture
+    def older_still() -> int:
+        return 1
+
+if sys.version_info[:1] < (3,):
+    @pytest.fixture
+    def python_two() -> int:
+        return 1
+```
+
+`sys.version_info` is read through what the names it is spelled with resolve to, so an alias of the
+module is read too:
+
+`aliased_conftest/conftest.py`:
+
+```py
+import sys as system
+import pytest
+
+if system.version_info < (3, 0):
+    @pytest.fixture
+    def python_two_again() -> int:
+        return 1
+```
+
+`aliased_conftest/test_aliased_version.py`:
+
+```py
+def test_python_two_again(python_two_again) -> None:  # error: [unknown-fixture] "No fixture named `python_two_again` is defined"
+    ...
+```
+
+`test_versions.py`:
+
+```py
+def test_older(older) -> None:  # error: [unknown-fixture] "No fixture named `older` is defined"
+    ...
+def test_older_still(older_still) -> None:  # error: [unknown-fixture] "No fixture named `older_still` is defined"
+    ...
+def test_python_two(python_two) -> None:  # error: [unknown-fixture] "No fixture named `python_two` is defined"
     ...
 ```
 
@@ -737,6 +888,73 @@ from tests.sub.conftest import needs_importer
 
 @pytest.fixture
 def importer_only() -> int:
+    return 1
+```
+
+A `conftest.py` that holds the fixture serves it to the tests it applies to:
+
+`holding/test_declares.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def declared_in_test(from_conftest) -> int:  # ok
+    return 1
+```
+
+`holding/sub/conftest.py`:
+
+```py
+import pytest
+
+from holding.test_declares import declared_in_test
+
+@pytest.fixture
+def from_conftest() -> int:
+    return 1
+```
+
+`holding/sub/test_uses.py`:
+
+```py
+def test_uses(declared_in_test: int) -> None: ...
+```
+
+Only a module pytest collects tests from holds a test that could ask, so neither a module that is
+not a test module nor a test module in a directory pytest does not look in serves the fixture:
+
+`tests/collected/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def needs_helper(helper_only) -> int:  # error: [unknown-fixture] "No fixture named `helper_only` is defined"
+    return 1
+
+@pytest.fixture
+def needs_built(built_only) -> int:  # error: [unknown-fixture] "No fixture named `built_only` is defined"
+    return 1
+```
+
+`tests/collected/helpers.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def helper_only() -> int:
+    return 1
+```
+
+`tests/collected/build/test_built.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def built_only() -> int:
     return 1
 ```
 
@@ -1060,9 +1278,9 @@ python = "/.venv"
 from _pytest.fixtures import fixture as fixture
 ```
 
-`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
 
-```pyi
+```py
 ```
 
 `/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
@@ -1088,6 +1306,12 @@ default_plugins = ()
 builtin_plugins = {*default_plugins, "pytester"}
 ```
 
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
 `test_decorated.py`:
 
 ```py
@@ -1101,18 +1325,11 @@ F = TypeVar("F")
 def number() -> int:
     return 1
 
-def passthrough(function):
-    return function
-
 def identity(function: F) -> F:
     return function
 
 def replace(function: Callable[..., object]) -> Callable[..., object]:
     return function
-
-@passthrough
-def test_passthrough(number, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
-    reveal_type(number)  # revealed: int
 
 @identity
 def test_identity(number, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
@@ -1121,6 +1338,25 @@ def test_identity(number, missing) -> None:  # error: [unknown-fixture] "No fixt
 @replace
 def test_replaced(number, missing) -> None:  # ok
     reveal_type(number)  # revealed: number@test_replaced
+```
+
+A decorator that is not annotated is read for what it gives back too:
+
+`test_passthrough.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+def passthrough(function):
+    return function
+
+@passthrough
+def test_passthrough(number, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    reveal_type(number)  # revealed: int
 ```
 
 A patch gives back another function, so a decorator above one is not known to give back the function
@@ -1258,6 +1494,77 @@ class TestWithInit:
         ...
 ```
 
+## `__test__` decides over a test's name
+
+pytest leaves out a function or class whose `__test__` is falsy, and collects one whose `__test__`
+is `True` itself whatever its name. A function's flag is read where the module or class body that
+binds it assigns one:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_flags.py`:
+
+```py
+def test_left_out(missing) -> None:  # no diagnostic
+    ...
+
+test_left_out.__test__ = False  # error: [missing-attribute]
+
+def check_thing(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+
+check_thing.__test__ = True  # error: [missing-attribute]
+
+class TestLeftOut:
+    __test__ = False
+
+    def test_method(self, missing) -> None:  # no diagnostic
+        ...
+
+class Helper:
+    __test__ = True
+
+    def test_method(self, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+```
+
 ## The configuration names the tests pytest collects
 
 pytest collects tests from the modules its `python_files` patterns match, from the classes whose
@@ -1346,6 +1653,71 @@ class TestNotNamed:
 ```py
 def test_it(missing) -> None:  # no diagnostic
     ...
+```
+
+## An override in `addopts` leaves only the option it changes unknown
+
+pytest 9.2 applies an `-o` of `addopts` to the configuration's options, while earlier versions do
+not, so an option it changes is not known. The other options still are. pytest 9.2 reads the
+overrides from a parse it makes before the plugins of the `pytest11` entry points load, which knows
+none of their options: an argument that starts with one, such as xdist's `-nauto`, holds no `-o`
+there.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = -nauto -dopython_functions=check -o python_classes=Check
+```
+
+`test_things.py`:
+
+```py
+def test_function(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+
+class TestGroup:
+    def test_method(self, missing) -> None:  # no diagnostic
+        ...
 ```
 
 ## The configuration bounds where pytest looks for tests
@@ -2289,14 +2661,50 @@ class TestConcrete(TestAbstract):
 ```
 
 ```snapshot
-error[unknown-fixture]: No fixture named `only_in_subclass` is defined for the test collected under `TestAbstract`
+error[unknown-fixture]: No fixture named `only_in_subclass` is defined for the test collected under `test_abstract.py::TestAbstract`
  --> src/test_abstract.py:5:25
   |
 3 | class TestAbstract:
-  |       ------------ the test is collected under this class
+  |       ------------ pytest collects the test through this name
 4 |     # snapshot: unknown-fixture
 5 |     def test_impl(self, only_in_subclass) -> None: ...
   |                         ^^^^^^^^^^^^^^^^
+```
+
+The node is named as pytest names it, by the module's path and the name it finds the class by, which
+an import may give it:
+
+`test_picking.py`:
+
+```py
+from test_defining_local import TestLocal as TestPick
+```
+
+`test_defining_local.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def local() -> int:
+    return 1
+
+class TestLocal:
+    # snapshot: unknown-fixture
+    def test_impl(self, local) -> None: ...
+```
+
+```snapshot
+error[unknown-fixture]: No fixture named `local` is defined for the test collected under `test_picking.py::TestPick`
+ --> src/test_defining_local.py:9:25
+  |
+9 |     def test_impl(self, local) -> None: ...
+  |                         ^^^^^
+  |
+ ::: src/test_picking.py:1:33
+  |
+1 | from test_defining_local import TestLocal as TestPick
+  |                                 --------------------- pytest collects the test through this name
 ```
 
 A value the checker cannot see into, such as a base class it cannot resolve, holds only what it
@@ -2329,6 +2737,4718 @@ def test_user(user) -> None:
     reveal_type(user)  # revealed: str
 
 def test_typo(usr) -> None: ...  # error: [unknown-fixture] "No fixture named `usr` is defined"
+```
+
+## A test that asks for `request` may use any fixture it sees
+
+`request.getfixturevalue` looks a fixture up for the test by a name the checker does not read, so a
+fixture `test_b.py` imports is typed by what `test_b.py` gives it too:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_a.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def base() -> int:
+    return 1
+
+@pytest.fixture
+def impl(base):
+    reveal_type(base)  # revealed: int | str
+    return base
+
+def test_uses(impl) -> None: ...
+```
+
+`test_b.py`:
+
+```py
+import pytest
+from test_a import impl
+
+@pytest.fixture
+def base() -> str:
+    return "s"
+
+def test_dynamic(request) -> None:
+    request.getfixturevalue("impl")
+```
+
+## A test module another names as a plugin gives its fixtures there
+
+A session that registers a test module as a plugin, as `pytest_plugins` in a `conftest.py` does,
+gives its fixtures to the tests of every module it runs:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = ["test_a"]
+```
+
+`test_a.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def base() -> int:
+    return 1
+
+@pytest.fixture
+def wrap(base):
+    reveal_type(base)  # revealed: int | str
+    return base
+
+def test_a(wrap) -> None: ...
+```
+
+`test_b.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def base() -> str:
+    return "s"
+
+def test_b(wrap) -> None: ...
+```
+
+## A class `type` makes collects its bases' tests
+
+`type("TestDynamic", (TestBase,), {})` holds the tests of `TestBase` and nothing else, so they are
+collected from `test_b.py` as `TestBase` would be. A class of a `type[...]` may be any subclass,
+whose attributes may give the tests any fixture:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_a.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def impl() -> int:
+    return 1
+
+class TestBase:
+    def test_impl(self, impl) -> None:
+        reveal_type(impl)  # revealed: int | str
+
+class TestOpen:
+    def test_open(self, impl) -> None:
+        reveal_type(impl)  # revealed: impl@test_open
+```
+
+`test_b.py`:
+
+```py
+import pytest
+from test_a import TestBase as _Base, TestOpen as _Open
+
+TestDynamic = type("TestDynamic", (_Base,), {})
+
+def pick() -> type[_Open]:
+    return _Open
+
+TestPicked = pick()
+
+@pytest.fixture
+def impl() -> str:
+    return "s"
+```
+
+## A test method inherited from a class pytest does not collect
+
+pytest collects the test methods a collected class inherits from a class it does not collect itself,
+so they are typed and checked as the subclass's:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark import param as param
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.outcomes import importorskip as importorskip, skip as skip
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/outcomes.pyi`:
+
+```pyi
+from typing import Any, NoReturn
+
+def skip(reason: str = "", *, allow_module_level: bool = False) -> NoReturn: ...
+def importorskip(modname: str, minversion: str | None = None, reason: str | None = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+def param(*values: object, marks: object = (), id: str | None = None) -> object: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_inherited.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def thing() -> int:
+    return 1
+
+class Mixin:
+    def test_inherited(self, thing, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        reveal_type(thing)  # revealed: int
+
+class TestCollected(Mixin):
+    pass
+```
+
+The class may be in a module of its own, which pytest does not collect:
+
+`helpers.py`:
+
+```py
+class HelperMixin:
+    def test_from_helper(self, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+```
+
+`test_helper_mixin.py`:
+
+```py
+from helpers import HelperMixin
+
+class TestWithHelper(HelperMixin):
+    pass
+```
+
+A method a collected class binds again under a name pytest collects is a test there too, whatever
+its own name, bound directly or through a call that returns it:
+
+`aliases.py`:
+
+```py
+class Base:
+    def helper(self, value, missing_aliased) -> None:  # error: [unknown-fixture]
+        reveal_type(value)  # revealed: int
+
+def keep(function):
+    return function
+
+class Kept:
+    def other(self, value) -> None:
+        reveal_type(value)  # revealed: int
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def value() -> int:
+    return 1
+```
+
+`test_aliases.py`:
+
+```py
+from aliases import Base, Kept, keep
+
+class TestAlias(Base):
+    test_helper = Base.helper
+
+class TestKept(Kept):
+    test_other = keep(Kept.other)
+```
+
+A name a `for` statement, a walrus, an unpacking or a `match` capture rebinds no longer holds the
+class, whatever its `class` statement declares:
+
+`test_rebound.py`:
+
+```py
+class TestFor:
+    def test_for(self, missing) -> None:  # no diagnostic
+        ...
+
+for TestFor in [None]:  # error: [invalid-assignment]
+    pass
+
+class TestWalrus:
+    def test_walrus(self, missing) -> None:  # no diagnostic
+        ...
+
+(TestWalrus := None)  # error: [invalid-assignment]
+
+class TestUnpacked:
+    def test_unpacked(self, missing) -> None:  # no diagnostic
+        ...
+
+TestUnpacked, other = None, 1  # error: [invalid-assignment]
+
+class TestCaptured:
+    def test_captured(self, missing) -> None:  # no diagnostic
+        ...
+
+match None:
+    case TestCaptured:  # error: [invalid-assignment]
+        pass
+```
+
+## A node pytest only may collect a test under never fails it
+
+A test pytest may collect under a node types its requests from that node too, but a request that
+fails there is reported only where pytest's default run certainly collects the test and sets its
+fixtures up.
+
+### A binding only some paths reach
+
+A class bound only on some paths, or one of the classes a union says a binding may hold, may not be
+what pytest finds:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`test_a.py`:
+
+```py
+import pytest
+from typing import reveal_type
+
+@pytest.fixture
+def impl() -> int:
+    return 1
+
+class TestBase:
+    def test_impl(self, impl) -> None:
+        reveal_type(impl)  # revealed: int
+```
+
+`test_b.py`:
+
+```py
+import os
+
+if "RUN_SHARED" in os.environ:
+    from test_a import TestBase
+```
+
+`test_c.py`:
+
+```py
+import os
+from test_a import TestBase as _TB
+
+class TestOther:
+    def test_o(self) -> None: ...
+
+TestPick = _TB if "RUN_SHARED" in os.environ else TestOther
+```
+
+### A module the run leaves out
+
+`collect_ignore` in a `conftest.py`, and `--ignore` in `addopts`, leave a module out of the run:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+addopts = "--ignore=vendored"
+```
+
+`conftest.py`:
+
+```py
+collect_ignore = ["legacy/test_b.py"]
+```
+
+`test_a.py`:
+
+```py
+import pytest
+
+class TestBase:
+    def test_impl(self, mod) -> None: ...
+
+@pytest.fixture
+def mod() -> int:
+    return 1
+```
+
+`legacy/test_b.py`:
+
+```py
+from test_a import TestBase
+```
+
+`vendored/test_c.py`:
+
+```py
+from test_a import TestBase as TestC
+```
+
+The test module itself, where nothing leaves it out, still fails a request nothing gives:
+
+`test_d.py`:
+
+```py
+def test_d(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+### A test pytest may skip
+
+pytest skips a test before it sets its fixtures up under a `skip` mark, a `skipif` mark whose
+condition may hold, and in a module that calls `pytest.skip`:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`test_a.py`:
+
+```py
+import pytest
+
+class TestBase:
+    @pytest.fixture
+    def backend(self) -> int:
+        return 1
+
+    # error: [unknown-fixture] "No fixture named `backend` is defined for the test collected under `test_b.py::TestRun`"
+    def test_impl(self, backend) -> None: ...
+```
+
+`test_b.py`:
+
+```py
+import pytest
+from test_a import TestBase
+
+class _NoBackend(TestBase):
+    backend = None
+
+@pytest.mark.skip(reason="not ready")
+class TestSkipped(_NoBackend): ...
+
+@pytest.mark.skipif(False, reason="never")
+class TestRun(_NoBackend): ...
+```
+
+### Marks, read through what holds them
+
+A mark is read through what holds it, and the arguments every call made of it gives: a name or a
+module's attribute bound to `pytest.mark.<name>`, an import of one, an unpacking of a tuple display,
+and `with_args`, which gives its arguments as a call does unless it is the name of a mark itself.
+What a name holds is read through the definitions of it that may run at runtime, where
+`TYPE_CHECKING` is false, and a class body that may not have bound a name yet reads the module's as
+it is when the class statement runs. A value that may be a mark by its type, but is not read, may
+skip:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark import param as param
+from _pytest.mark.structures import MarkDecorator as MarkDecorator, MarkGenerator as MarkGenerator
+from _pytest.outcomes import exit as exit, fail as fail, importorskip as importorskip, skip as skip
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/outcomes.pyi`:
+
+```pyi
+from typing import Any, NoReturn
+
+class _Skip:
+    def __call__(self, reason: str = "", *, allow_module_level: bool = False) -> NoReturn: ...
+
+class _Fail:
+    def __call__(self, reason: str = "", pytrace: bool = True) -> NoReturn: ...
+
+class _Exit:
+    def __call__(self, reason: str = "", returncode: int | None = None) -> NoReturn: ...
+
+skip: _Skip
+fail: _Fail
+exit: _Exit
+
+def importorskip(modname: str, minversion: str | None = None, reason: str | None = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+from _pytest.mark.structures import ParameterSet
+
+def param(*values: object, marks: object = (), id: str | None = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`marks.py`:
+
+```py
+import pytest
+
+skipme = pytest.mark.skip
+P = pytest.mark.parametrize("a", [1])
+```
+
+`test_held.py`:
+
+```py
+import pytest
+import marks
+from marks import skipme
+
+parametrize = pytest.mark.parametrize
+skipif = pytest.mark.skipif
+
+@parametrize("a", [1, 2])
+def test_called(a, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    reveal_type(a)  # revealed: a@test_called
+
+@skipif(True, reason="always")
+def test_skipped(missing) -> None:  # no diagnostic
+    ...
+@skipif(False, reason="never")
+def test_kept(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+@marks.skipme
+def test_attribute(missing) -> None:  # no diagnostic
+    ...
+@marks.P
+def test_attribute_parametrize(a, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    reveal_type(a)  # revealed: a@test_attribute_parametrize
+
+@skipme
+def test_imported(missing) -> None:  # no diagnostic
+    ...
+@pytest.mark.skip.with_args(reason="later")
+def test_with_args(missing) -> None:  # no diagnostic
+    ...
+@pytest.mark.with_args("x")
+def test_mark_named_with_args(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`test_scopes.py`:
+
+```py
+import os
+from typing import TYPE_CHECKING
+import pytest
+
+m = pytest.mark.skip
+n = pytest.mark.slow
+
+class TestFallback:
+    if os.environ.get("X") is not None:
+        m = pytest.mark.slow
+
+    @m
+    def test_maybe_module(self, missing) -> None:  # no diagnostic
+        ...
+    @n
+    def test_before(self, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+
+    n = pytest.mark.skip
+
+class TestModuleAtTheTime:
+    @m
+    def test_skipped_then(self, missing) -> None:  # no diagnostic
+        ...
+
+m = pytest.mark.slow
+
+a, b = pytest.mark.skip, pytest.mark.slow
+
+@a
+def test_unpacked_skip(missing) -> None:  # no diagnostic
+    ...
+@b
+def test_unpacked_slow(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+
+if TYPE_CHECKING:
+    runtime = pytest.mark.slow
+else:
+    runtime = pytest.mark.skip
+
+@runtime
+def test_runtime_branch(missing) -> None:  # no diagnostic
+    ...
+
+if TYPE_CHECKING:
+    checker_only = pytest.mark.slow
+else:
+    checker_only = pytest.mark.skip
+
+@checker_only
+def test_checker_only_branch(missing) -> None:  # no diagnostic
+    ...
+```
+
+`test_union.py`:
+
+```py
+import os
+import pytest
+
+def identity(f):
+    return f
+
+maybe = pytest.mark.skip if os.environ.get("X") is None else identity
+
+@maybe
+def test_union(missing) -> None:  # no diagnostic
+    ...
+```
+
+A condition is read as it is at runtime, and otherwise by its type, so one that is always false,
+such as a comparison of `sys.version_info` that never holds, has the mark do nothing. pytest
+evaluates a string condition, which is read only where it is a constant, and reads a `condition=`
+alone when it is given. Under a bare `xfail` the missing fixture is reported, although pytest
+records an expected failure as it sets the test up:
+
+`test_conditions.py`:
+
+```py
+import sys
+from typing import TYPE_CHECKING
+import pytest
+
+@pytest.mark.skipif(sys.version_info < (3, 0), reason="python 2")
+def test_version(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+@pytest.mark.skipif(not TYPE_CHECKING, reason="at runtime")
+def test_type_checking(missing) -> None:  # no diagnostic
+    ...
+@pytest.mark.skipif("False", reason="never")
+def test_constant_string(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+@pytest.mark.skipif("sys.platform == 'win32'", reason="windows")
+def test_string(missing) -> None:  # no diagnostic
+    ...
+@pytest.mark.skipif(sys.platform == "win32", reason="windows")
+def test_platform(missing) -> None:  # no diagnostic
+    ...
+@pytest.mark.skipif(True, condition=False, reason="never")
+def test_condition_keyword(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+@pytest.mark.xfail(False, run=False)
+def test_xfail_false(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+@pytest.mark.xfail
+def test_xfail(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+pytest skips a test given no parameter sets, and runs each set under its own marks, so a test is
+skipped only maybe when every set may be, a set a name holds or a call returns among them:
+
+`test_sets.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("a", [pytest.param(1, marks=pytest.mark.skip)])
+def test_every_set(a, missing) -> None:  # no diagnostic
+    ...
+@pytest.mark.parametrize("a", [pytest.param(1, marks=pytest.mark.skip), 2])
+def test_one_set(a, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+@pytest.mark.parametrize("a", [])
+def test_no_sets(a, missing) -> None:  # no diagnostic
+    ...
+
+SKIPPED = pytest.param(1, marks=pytest.mark.skip)
+
+@pytest.mark.parametrize("a", [SKIPPED])
+def test_held_set(a, missing) -> None:  # no diagnostic
+    ...
+```
+
+A `pytestmark` list that may change after it is made is not read, and neither is one a class body
+binds on some paths only:
+
+`test_lists.py`:
+
+```py
+import os
+import pytest
+
+base = [pytest.mark.slow]
+pytestmark = base
+base.append(pytest.mark.skip)
+
+def test_changed(missing) -> None:  # no diagnostic
+    ...
+```
+
+`test_class_list.py`:
+
+```py
+import os
+import pytest
+
+m = [pytest.mark.skip]
+
+class TestHeldList:
+    if os.environ.get("X") is not None:
+        m = [pytest.mark.slow]
+    pytestmark = m
+
+    def test_held_list(self, missing) -> None:  # no diagnostic
+        ...
+```
+
+A list handed to an attribute or an item may change through it, and so may one the namespace hands
+out through `globals()`:
+
+`test_forwarded.py`:
+
+```py
+import types
+import pytest
+
+ns = types.SimpleNamespace()
+pytestmark = [pytest.mark.slow]
+ns.marks = pytestmark
+ns.marks.append(pytest.mark.skip)
+
+def test_forwarded(missing) -> None:  # no diagnostic
+    ...
+```
+
+`test_namespace_list.py`:
+
+```py
+import pytest
+
+pytestmark = [pytest.mark.slow]
+globals()["pytestmark"].append(pytest.mark.skip)
+
+def test_through_globals(missing) -> None:  # no diagnostic
+    ...
+```
+
+A decorator that is not a mark is followed to its source: one whose body may apply a mark that may
+skip, or one with no source but a stub, may skip, while a `functools.wraps` wrapper does not. So do
+a mark applied to a test's binding and a `pytestmark` written to it:
+
+`decorators.pyi`:
+
+```pyi
+from typing import Callable, TypeVar
+
+F = TypeVar("F", bound=Callable[..., object])
+
+def from_stub(f: F) -> F: ...
+```
+
+`test_decorators.py`:
+
+```py
+import functools
+import os
+from typing import Callable, TypeVar
+import pytest
+from decorators import from_stub
+
+F = TypeVar("F", bound=Callable[..., object])
+
+def requires_db(f: F) -> F:
+    return pytest.mark.skipif(os.environ.get("DB") is None, reason="no db")(f)
+
+@requires_db
+def test_skipping_decorator(missing) -> None:  # no diagnostic
+    ...
+def requires(name: str) -> Callable[[F], F]:
+    def decorate(f: F) -> F:
+        return pytest.mark.skipif(os.environ.get(name) is None, reason=name)(f)
+    return decorate
+
+@requires("NET")
+def test_factory(missing) -> None:  # no diagnostic
+    ...
+def logged(f: F) -> F:
+    @functools.wraps(f)
+    def wrapper(*args: object, **kwargs: object) -> object:
+        return f(*args, **kwargs)
+    return wrapper  # error: [invalid-explicit-return]
+
+@logged
+def test_wrapped(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+@from_stub
+def test_stub_only(missing) -> None:  # no diagnostic
+    ...
+
+class TestApplied:
+    def test_applied(self, missing) -> None:  # no diagnostic
+        ...
+
+TestApplied = pytest.mark.skip(TestApplied)
+
+def test_written(missing) -> None:  # no diagnostic
+    ...
+
+test_written.pytestmark = [pytest.mark.skip]  # error: [missing-attribute]
+```
+
+A decorator's body is read for what it gives the function it is handed and what it returns, through
+any name that may hold either: a wrapper it marks, a parameter it rebinds or reaches through
+`*args`, and a function it hands that to. A use that is not read but may write the function's
+attributes, as `vars(f)[...] = ...` may, may give it any mark. `functools.partial` calls the
+function it wraps:
+
+`test_decorator_bodies.py`:
+
+```py
+import functools
+from typing import Callable, TypeVar
+import pytest
+
+F = TypeVar("F", bound=Callable[..., object])
+
+def marks_wrapper(f: F) -> F:
+    @functools.wraps(f)
+    def wrapper(*args: object, **kwargs: object) -> object:
+        return f(*args, **kwargs)
+    wrapper.pytestmark = [pytest.mark.skip]  # error: [missing-attribute]
+    return wrapper  # error: [invalid-explicit-return]
+
+@marks_wrapper
+def test_marked_wrapper(missing) -> None:  # no diagnostic
+    ...
+def decorates_wrapper(f: F) -> F:
+    @functools.wraps(f)
+    @pytest.mark.skip
+    def wrapper(*args: object, **kwargs: object) -> object:
+        return f(*args, **kwargs)
+    return wrapper  # error: [invalid-explicit-return]
+
+@decorates_wrapper
+def test_decorated_wrapper(missing) -> None:  # no diagnostic
+    ...
+def rebinds(f: F) -> F:
+    g = f
+    return pytest.mark.skip(g)
+
+@rebinds
+def test_rebound_parameter(missing) -> None:  # no diagnostic
+    ...
+def variadic(*args: F) -> F:
+    return pytest.mark.skip(args[0])
+
+@variadic
+def test_variadic(missing) -> None:  # no diagnostic
+    ...
+def through_vars(f: F) -> F:
+    vars(f)["pytestmark"] = [pytest.mark.skip]
+    return f
+
+@through_vars
+def test_through_vars(missing) -> None:  # no diagnostic
+    ...
+def apply_skip(f: F, reason: str) -> F:
+    return pytest.mark.skip(reason=reason)(f)
+
+@functools.partial(apply_skip, reason="r")
+def test_partial(missing) -> None:  # no diagnostic
+    ...
+def skip_with(reason: str) -> Callable[[F], F]:
+    def decorate(f: F) -> F:
+        return pytest.mark.skip(reason=reason)(f)
+    return decorate
+
+def through_factory(f: F) -> F:
+    return skip_with("r")(f)
+
+@through_factory
+def test_through_factory(missing) -> None:  # no diagnostic
+    ...
+def plain(f: F) -> F:
+    @functools.wraps(f)
+    def wrapper(*args: object, **kwargs: object) -> object:
+        return f(*args, **kwargs)
+    return wrapper  # error: [invalid-explicit-return]
+
+@plain
+def test_plain(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+A module gives a test marks after binding it through any name that may hold it, and a call of a
+statement of its own, which is not read, may give what it is handed any. A method of the project
+called on an instance gives what its body gives:
+
+`test_marked_later.py`:
+
+```py
+import pytest
+
+def test_alias(missing) -> None:  # no diagnostic
+    ...
+
+alias = test_alias
+alias.pytestmark = [pytest.mark.skip]  # error: [missing-attribute]
+
+def test_setattr(missing) -> None:  # no diagnostic
+    ...
+
+setattr(test_setattr, "pytestmark", [pytest.mark.skip])
+
+def test_stored(missing) -> None:  # no diagnostic
+    ...
+
+pytest.mark.skip(test_stored)
+
+def test_looped(missing) -> None:  # no diagnostic
+    ...
+
+for each in [test_looped]:
+    each.pytestmark = [pytest.mark.skip]  # error: [missing-attribute]
+
+def test_unmarked(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+
+class TestCalled:
+    def helper(self) -> int:
+        return 1
+
+    def test_called(self, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+
+value = TestCalled().helper()
+```
+
+### Code that runs as a module is imported
+
+A call of `pytest.skip`, `pytest.importorskip`, `pytest.fail` or `pytest.exit`, a `raise`, or an
+import of a module of the project whose own import may skip, that importing a module may run skips
+or stops every test it holds, wherever in an expression it is: in a comprehension, a class keyword,
+a default or, below python 3.14, an annotation. One a `conftest.py` makes skips the directory it
+applies to. The callee is read through what its names resolve to, so a method of that name is no
+skip, and what may run is read as it is at runtime, so a call in a branch for python 2 is none,
+while one under `not TYPE_CHECKING` is. pytest 9 binds `skip` to an instance of a class of its own:
+
+```toml
+[environment]
+python = "/.venv"
+python-version = "3.13"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark import param as param
+from _pytest.mark.structures import MarkDecorator as MarkDecorator, MarkGenerator as MarkGenerator
+from _pytest.outcomes import exit as exit, fail as fail, importorskip as importorskip, skip as skip
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/outcomes.pyi`:
+
+```pyi
+from typing import Any, NoReturn
+
+class _Skip:
+    def __call__(self, reason: str = "", *, allow_module_level: bool = False) -> NoReturn: ...
+
+class _Fail:
+    def __call__(self, reason: str = "", pytrace: bool = True) -> NoReturn: ...
+
+class _Exit:
+    def __call__(self, reason: str = "", returncode: int | None = None) -> NoReturn: ...
+
+skip: _Skip
+fail: _Fail
+exit: _Exit
+
+def importorskip(modname: str, minversion: str | None = None, reason: str | None = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+from _pytest.mark.structures import ParameterSet
+
+def param(*values: object, marks: object = (), id: str | None = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_assigned.py`:
+
+```py
+import pytest
+
+found: object = pytest.importorskip("missing_module")
+
+def test_assigned(missing) -> None:  # no diagnostic
+    ...
+```
+
+`test_condition.py`:
+
+```py
+import os
+import pytest
+
+if os.environ.get("X") is None:
+    pytest.skip("no x", allow_module_level=True)
+
+def test_condition(missing) -> None:  # no diagnostic
+    ...
+```
+
+`test_runtime.py`:
+
+```py
+from typing import TYPE_CHECKING
+import pytest
+
+if not TYPE_CHECKING:
+    pytest.importorskip("missing_module")
+
+def test_runtime(missing) -> None:  # no diagnostic
+    ...
+```
+
+`test_comprehension.py`:
+
+```py
+import pytest
+
+[pytest.importorskip(name) for name in ["missing_module"]]
+
+def test_comprehension(missing) -> None:  # no diagnostic
+    ...
+```
+
+`test_keyword.py`:
+
+```py
+import pytest
+
+class Base:
+    def __init_subclass__(cls, **kwargs: object) -> None: ...
+
+class Configured(Base, backend=pytest.importorskip("missing_module")): ...
+
+def test_keyword(missing) -> None:  # no diagnostic
+    ...
+```
+
+`test_default.py`:
+
+```py
+import pytest
+
+handler = lambda backend=pytest.importorskip("missing_module"): backend
+
+def test_default(missing) -> None:  # no diagnostic
+    ...
+```
+
+`test_raise.py`:
+
+```py
+import os
+
+if os.environ.get("X") is None:
+    raise ImportError("no x")
+
+def test_raise(missing) -> None:  # no diagnostic
+    ...
+```
+
+`backend.py`:
+
+```py
+import pytest
+
+pytest.importorskip("missing_module")
+```
+
+`test_imports.py`:
+
+```py
+import backend
+
+def test_imports(missing) -> None:  # no diagnostic
+    ...
+```
+
+`test_never.py`:
+
+```py
+import sys
+import pytest
+
+if sys.version_info < (3, 0):
+    pytest.skip("python 2", allow_module_level=True)
+
+def test_never(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`test_method.py`:
+
+```py
+class Reader:
+    def skip(self) -> None: ...
+
+Reader().skip()
+
+def test_method(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+The annotations of a generic function are evaluated where it is defined too:
+
+`test_generic_annotation.py`:
+
+```py
+import pytest
+
+def helper[T](x: T) -> pytest.skip("generic", allow_module_level=True): ...  # error: [invalid-type-form]
+def test_generic_annotation(missing) -> None:  # no diagnostic
+    ...
+```
+
+Importing a module imports the packages it is in first, and pytest imports those of a test module
+before it. A call of `importlib.import_module` or `__import__` given a literal name is an import:
+
+`helpers/__init__.py`:
+
+```py
+import pytest
+
+pytest.skip("no helpers", allow_module_level=True)
+```
+
+`helpers/sub.py`:
+
+```py
+X = 1
+```
+
+`test_package.py`:
+
+```py
+import helpers.sub
+
+def test_package(missing) -> None:  # no diagnostic
+    ...
+```
+
+`own/__init__.py`:
+
+```py
+import pytest
+
+pytest.skip("whole package", allow_module_level=True)
+```
+
+`own/test_own.py`:
+
+```py
+def test_own(missing) -> None:  # no diagnostic
+    ...
+```
+
+`test_import_module.py`:
+
+```py
+import importlib
+
+loaded = importlib.import_module("backend")
+
+def test_import_module(missing) -> None:  # no diagnostic
+    ...
+```
+
+`test_dunder_import.py`:
+
+```py
+loaded = __import__("backend")
+
+def test_dunder_import(missing) -> None:  # no diagnostic
+    ...
+```
+
+`skipped/conftest.py`:
+
+```py
+import pytest
+
+pytest.importorskip("missing_module")
+```
+
+`skipped/test_under.py`:
+
+```py
+def test_under(missing) -> None:  # no diagnostic
+    ...
+```
+
+### `pytest.skip` as a function
+
+pytest before 9 binds `skip` to a function, which is read too:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark import param as param
+from _pytest.mark.structures import MarkDecorator as MarkDecorator, MarkGenerator as MarkGenerator
+from _pytest.outcomes import exit as exit, fail as fail, importorskip as importorskip, skip as skip
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/outcomes.pyi`:
+
+```pyi
+from typing import Any, NoReturn
+
+def skip(reason: str = "", *, allow_module_level: bool = False) -> NoReturn: ...
+def fail(reason: str = "", pytrace: bool = True) -> NoReturn: ...
+def exit(reason: str = "", returncode: int | None = None) -> NoReturn: ...
+def importorskip(modname: str, minversion: str | None = None, reason: str | None = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+from _pytest.mark.structures import ParameterSet
+
+def param(*values: object, marks: object = (), id: str | None = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_function_skip.py`:
+
+```py
+import os
+import pytest
+
+if os.environ.get("X") is None:
+    pytest.skip("no x", allow_module_level=True)
+
+def test_function_skip(missing) -> None:  # no diagnostic
+    ...
+```
+
+### What deselects or skips a test as pytest collects or runs it
+
+`-m` in `addopts`, written alone or among other short options, deselects the tests whose marks its
+expression does not match, and one of whitespace alone deselects every test. `--deselect` deselects
+the tests whose node ids start with what it gives. `-k` matches names and marks in ways that are not
+read. A collection hook of a `conftest.py` whose body may mark, deselect or remove the tests it sees
+has them collected only maybe, while one that changes nothing does not. A fixture, or a hook that
+runs as a test is set up, may call `pytest.skip`, but what follows a call that may raise is still
+checked, so a request no fixture answers is reported:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark import param as param
+from _pytest.mark.structures import MarkDecorator as MarkDecorator, MarkGenerator as MarkGenerator
+from _pytest.outcomes import exit as exit, fail as fail, importorskip as importorskip, skip as skip
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/outcomes.pyi`:
+
+```pyi
+from typing import Any, NoReturn
+
+class _Skip:
+    def __call__(self, reason: str = "", *, allow_module_level: bool = False) -> NoReturn: ...
+
+class _Fail:
+    def __call__(self, reason: str = "", pytrace: bool = True) -> NoReturn: ...
+
+class _Exit:
+    def __call__(self, reason: str = "", returncode: int | None = None) -> NoReturn: ...
+
+skip: _Skip
+fail: _Fail
+exit: _Exit
+
+def importorskip(modname: str, minversion: str | None = None, reason: str | None = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+from _pytest.mark.structures import ParameterSet
+
+def param(*values: object, marks: object = (), id: str | None = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`marked/pytest.ini`:
+
+```text
+[pytest]
+addopts = -qm "not slow"
+```
+
+`marked/test_marked.py`:
+
+```py
+import pytest
+
+@pytest.mark.slow
+def test_slow(missing) -> None:  # no diagnostic
+    ...
+def test_fast(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+The marks `-m` matches are every mark the test is given, those a decorator's body, a written
+`pytestmark` or a rebinding give included:
+
+`marked/test_given.py`:
+
+```py
+import pytest
+
+def slow(f):
+    return pytest.mark.slow(f)
+
+@slow
+def test_decorated(missing) -> None:  # no diagnostic
+    ...
+def test_written(missing) -> None:  # no diagnostic
+    ...
+
+test_written.pytestmark = [pytest.mark.slow]  # error: [missing-attribute]
+
+class TestRebound:
+    def test_rebound(self, missing) -> None:  # no diagnostic
+        ...
+
+TestRebound = pytest.mark.slow(TestRebound)
+```
+
+`blank/pytest.ini`:
+
+```text
+[pytest]
+addopts = -m " "
+```
+
+`blank/test_blank.py`:
+
+```py
+def test_blank(missing) -> None:  # no diagnostic
+    ...
+```
+
+`keyword/pytest.ini`:
+
+```text
+[pytest]
+addopts = -k fast
+```
+
+`keyword/test_keyword.py`:
+
+```py
+def test_fast(missing) -> None:  # no diagnostic
+    ...
+```
+
+`deselected/pytest.ini`:
+
+```text
+[pytest]
+addopts = --deselect test_d
+```
+
+`deselected/test_dropped.py`:
+
+```py
+def test_dropped(missing) -> None:  # no diagnostic
+    ...
+```
+
+`deselected/test_kept.py`:
+
+```py
+def test_kept(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`inert/conftest.py`:
+
+```py
+def pytest_collection_modifyitems(config, items):
+    print(len("collected"))
+
+def pytest_runtest_setup(item):
+    pass
+```
+
+`inert/test_inert.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def needs_gpu() -> None:
+    pytest.skip("no gpu")
+
+def test_inert(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+def test_gpu(needs_gpu, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+### A collection hook that marks the tests
+
+pytest runs the `pytest_collection_modifyitems` hook of every `conftest.py` the session loads,
+whatever directory the tests are in, so one that may mark or remove tests leaves every test's
+missing fixtures unreported, a sibling directory's too:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`hooked/conftest.py`:
+
+```py
+import pytest
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        item.add_marker(pytest.mark.skip)
+```
+
+`hooked/test_hooked.py`:
+
+```py
+def test_hooked(missing) -> None:  # no diagnostic
+    ...
+```
+
+`sibling/test_sibling.py`:
+
+```py
+def test_sibling(missing) -> None:  # no diagnostic
+    ...
+```
+
+### A collection hook that only reorders the tests
+
+A hook that sorts or shuffles the tests keeps every one, so their missing fixtures are reported. The
+parameters it leaves unannotated hold what pytest's specification of the hook says:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from typing import Any
+
+def pytest_collection_modifyitems(session: Any, config: Any, items: list[Any]) -> None: ...
+```
+
+`conftest.py`:
+
+```py
+import random
+
+def by_name(item):
+    return item.name
+
+def names(item):
+    yield item.name
+
+def by_first_name(item, default=""):
+    return next(names(item), default)
+
+def pytest_collection_modifyitems(config, items):
+    items.sort(key=by_name)
+    items.sort(key=by_first_name)
+    items.reverse()
+    random.shuffle(items)
+    items[:] = sorted(items, key=lambda item: item.name)
+```
+
+`test_reordered.py`:
+
+```py
+def test_reordered(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+### A collection hook whose sort key marks the tests
+
+What a sort calls with each test is read too, and a key that may mark the test leaves it unreported:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from typing import Any
+
+def pytest_collection_modifyitems(session: Any, config: Any, items: list[Any]) -> None: ...
+```
+
+`conftest.py`:
+
+```py
+def skipping_key(item):
+    item.add_marker("skip")
+    return item.name
+
+def pytest_collection_modifyitems(config, items):
+    items.sort(key=skipping_key)
+```
+
+`test_keyed.py`:
+
+```py
+def test_keyed(missing) -> None:  # no diagnostic
+    ...
+```
+
+### Collection hooks of a test's path
+
+The `conftest.py` files that apply to a test, and the plugins of its session, see it as it is
+collected through `pytest_collectstart`, `pytest_make_collect_report`, `pytest_collectreport` and
+`pytest_itemcollected`. One whose body may mark the test or change what is collected has it
+collected only maybe, and so does a `pytest_make_collect_report` that may return a report in place
+of pytest's:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`started/conftest.py`:
+
+```py
+def pytest_collectstart(collector):
+    collector.add_marker("skip")
+```
+
+`started/test_started.py`:
+
+```py
+def test_started(missing) -> None:  # no diagnostic
+    ...
+```
+
+`made/conftest.py`:
+
+```py
+def pytest_make_collect_report(collector):
+    return object()
+```
+
+`made/test_made.py`:
+
+```py
+def test_made(missing) -> None:  # no diagnostic
+    ...
+```
+
+`reported/conftest.py`:
+
+```py
+def pytest_collectreport(report):
+    report.result.clear()
+```
+
+`reported/test_reported.py`:
+
+```py
+def test_reported(missing) -> None:  # no diagnostic
+    ...
+```
+
+`collected/conftest.py`:
+
+```py
+def pytest_itemcollected(item):
+    item.add_marker("skip")
+```
+
+`collected/test_collected.py`:
+
+```py
+def test_collected(missing) -> None:  # no diagnostic
+    ...
+```
+
+`inert/conftest.py`:
+
+```py
+def pytest_collectstart(collector):
+    print(len("started"))
+
+def pytest_make_collect_report(collector):
+    return None
+```
+
+`inert/test_inert.py`:
+
+```py
+def test_inert(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+A hook that keeps what it sees in a list of its module's own changes only that list. A list another
+hook of the module may have bound to what pytest collects may be that:
+
+`recorded/conftest.py`:
+
+```py
+failures = []
+
+def pytest_collectreport(report):
+    if report.failed:
+        failures.append(report)
+```
+
+`recorded/test_recorded.py`:
+
+```py
+def test_recorded(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`shared/conftest.py`:
+
+```py
+results = []
+
+def pytest_make_collect_report(collector):
+    global results
+    results = collector.session.items
+    return None
+
+def pytest_collectreport(report):
+    results.clear()
+```
+
+`shared/test_shared.py`:
+
+```py
+def test_shared(missing) -> None:  # no diagnostic
+    ...
+```
+
+### pytest-django's tag hooks mark only the tests of a django test class
+
+pytest-django's `pytest_collectstart` and `pytest_itemcollected` hooks give a test a mark for each
+tag `django.test.tag` gave its class or method, when the class derives from
+`django.test.SimpleTestCase`. The tags are runtime data, so a test of such a class may get any mark,
+`skip` among them, and its missing fixtures are not reported. A class whose bases are not known may
+derive from `SimpleTestCase` too, while every other test keeps its missing fixtures reported:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+hookimpl: HookimplMarker
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/test/__init__.pyi`:
+
+```pyi
+class SimpleTestCase: ...
+```
+
+`/.venv/<path-to-site-packages>/untyped/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+Base: Any
+```
+
+`/.venv/<path-to-site-packages>/pytest_django/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_django/plugin.py`:
+
+```py
+def pytest_collectstart(collector):
+    for tag in getattr(collector.obj, "tags", ()):
+        collector.add_marker(tag)
+
+def pytest_itemcollected(item):
+    for tag in getattr(item.obj, "tags", ()):
+        item.add_marker(tag)
+```
+
+`/.venv/<path-to-site-packages>/pytest_django-4.14.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+django = pytest_django.plugin
+```
+
+`test_django.py`:
+
+```py
+import untyped
+from django.test import SimpleTestCase
+
+def test_function(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+
+class TestPlain:
+    def test_method(self, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+
+class TestDjango(SimpleTestCase):
+    def test_method(self, missing) -> None:  # no diagnostic
+        ...
+
+class TestUntyped(untyped.Base):
+    def test_method(self, missing) -> None:  # no diagnostic
+        ...
+```
+
+### Another plugin's tag hooks under pytest-django's name mark any test
+
+pytest-django's plugin is recognised by the module pytest loads, not by the name of its entry point,
+so another plugin's hooks are read as any other plugin's:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+hookimpl: HookimplMarker
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/hooks/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/hooks/pytest_plugin.py`:
+
+```py
+def pytest_itemcollected(item):
+    for tag in getattr(item.obj, "tags", ()):
+        item.add_marker(tag)
+```
+
+`/.venv/<path-to-site-packages>/hooks-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+django = hooks.pytest_plugin
+```
+
+`test_django.py`:
+
+```py
+def test_function(missing) -> None:  # no diagnostic
+    ...
+```
+
+### A collection hook registered under another name
+
+pytest registers a function a `hookimpl(specname=...)` decorator marks under the hook it names, when
+its own name starts with `pytest_`:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.hookimpl(specname="pytest_collection_modifyitems")
+def pytest_drop_everything(items):
+    items.clear()
+```
+
+`test_renamed.py`:
+
+```py
+def test_renamed(missing) -> None:  # no diagnostic
+    ...
+```
+
+### A function pytest does not register as a hook
+
+pytest registers no function whose name does not start with `pytest_` as a hook, whatever its marker
+names:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.hookimpl(specname="pytest_collection_modifyitems")
+def drop_everything(items):
+    items.clear()
+```
+
+`test_unregistered.py`:
+
+```py
+def test_unregistered(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+### A collection hook that empties the session
+
+A `pytest_collection` may change the tests the session runs. Returning a value alone only has the
+process it runs in leave collecting to it, as pytest-xdist's has its workers collect:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`conftest.py`:
+
+```py
+def pytest_collection(session):
+    session.items = []
+    return True
+```
+
+`test_replaced.py`:
+
+```py
+def test_replaced(missing) -> None:  # no diagnostic
+    ...
+```
+
+### A hook that changes the tests once they are collected
+
+`pytest_collection_finish` sees the tests pytest has collected, and may change which it runs:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`conftest.py`:
+
+```py
+def pytest_collection_finish(session):
+    session.items[:] = [item for item in session.items if "keep" in item.name]
+```
+
+`test_finished.py`:
+
+```py
+def test_dropped(missing) -> None:  # no diagnostic
+    ...
+```
+
+### Well-known plugins' collection hooks keep every test
+
+The collection hooks of some well-known plugins are known to keep every test they see, and to mark
+none: anyio's `pytest_collection_finish` replaces an `anyio`-marked coroutine test with a copy for
+each backend, which uses the test's fixtures and anyio's `anyio_backend`. pytest-randomly's
+`pytest_collection_modifyitems` shuffles the tests, and the report pytest-html registers, as one of
+its two kinds, records what it sees:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/anyio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
+
+```py
+def pytest_collection_finish(session):
+    for index, item in reversed(list(enumerate(session.items))):
+        session.items[index : index + 1] = [item, item]
+```
+
+`/.venv/<path-to-site-packages>/anyio-4.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+anyio = anyio.pytest_plugin
+```
+
+`/.venv/<path-to-site-packages>/pytest_randomly/__init__.py`:
+
+```py
+def shuffled(items):
+    return items[1:] + items[:1]
+
+def pytest_collection_modifyitems(config, items):
+    items[:] = shuffled(items)
+```
+
+`/.venv/<path-to-site-packages>/pytest_randomly-3.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+randomly = pytest_randomly
+```
+
+`/.venv/<path-to-site-packages>/pytest_html/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_html/basereport.py`:
+
+```py
+class BaseReport:
+    def __init__(self) -> None:
+        self.collected = 0
+        self.failures: list[object] = []
+
+    def pytest_collectreport(self, report):
+        if report.failed:
+            self.failures.append(report)
+
+    def pytest_collection_finish(self, session):
+        self.collected = len(session.items)
+
+class Report(BaseReport): ...
+class SelfContainedReport(BaseReport): ...
+```
+
+`/.venv/<path-to-site-packages>/pytest_html/plugin.py`:
+
+```py
+from pytest_html.basereport import Report, SelfContainedReport
+
+def pytest_configure(config):
+    report = SelfContainedReport() if config.option.self_contained_html else Report()
+    config.pluginmanager.register(report)
+```
+
+`/.venv/<path-to-site-packages>/pytest_html-4.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+html = pytest_html.plugin
+```
+
+`test_kept.py`:
+
+```py
+def test_kept(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+### A plugin registered as pytest runs
+
+A plugin a `conftest.py` registers with the plugin manager has its hooks read too, and one whose
+class is not known may implement any:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`conftest.py`:
+
+```py
+class Plugin:
+    def pytest_collection_modifyitems(self, items):
+        items.clear()
+
+def pytest_configure(config):
+    config.pluginmanager.register(Plugin())
+```
+
+`test_registered.py`:
+
+```py
+def test_registered(missing) -> None:  # no diagnostic
+    ...
+```
+
+### A collection hook of a plugin `pytest_plugins` names
+
+A module a `conftest.py` names in `pytest_plugins` is a plugin of the session, so its collection
+hooks are read as the `conftest.py`'s own are:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+hookimpl: HookimplMarker
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = ["hooks"]
+```
+
+`hooks.py`:
+
+```py
+def pytest_collection_modifyitems(items):
+    items.clear()
+```
+
+`test_named.py`:
+
+```py
+def test_named(missing) -> None:  # no diagnostic
+    ...
+```
+
+### A collection hook wrapper
+
+A `hookwrapper=True` hook runs around the others, and what it does after its `yield` is read as the
+body of any other hook is:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+hookimpl: HookimplMarker
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`marking/conftest.py`:
+
+```py
+import pytest
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_collectstart(collector):
+    yield
+    collector.add_marker("skip")
+```
+
+`marking/test_marking.py`:
+
+```py
+def test_marking(missing) -> None:  # no diagnostic
+    ...
+```
+
+`inert/conftest.py`:
+
+```py
+import pytest
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_collectstart(collector):
+    outcome = yield
+    print(outcome)
+```
+
+`inert/test_inert.py`:
+
+```py
+def test_inert(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+### A `pytest_configure` that changes the options
+
+A `pytest_configure` that writes the options pytest selects tests by, such as `-m`'s expression, may
+deselect any test, while one that only reads them deselects none:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`conftest.py`:
+
+```py
+def pytest_configure(config):
+    if not config.option.markexpr:
+        config.option.markexpr = "not slow"
+```
+
+`test_configured.py`:
+
+```py
+def test_configured(missing) -> None:  # no diagnostic
+    ...
+```
+
+### A `pytest_configure` that writes what pytest does not select tests by
+
+pytest's own collection reads only the attributes its `Config` has and a few of its options. An
+attribute a plugin gives the configuration, or an option a plugin adds, changes no test pytest
+selects; a hook that acts on one is read itself:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`conftest.py`:
+
+```py
+def pytest_configure(config):
+    setattr(config, "_started", True)
+    config.option.randomly_seed = 1
+```
+
+`test_configured.py`:
+
+```py
+def test_configured(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+### A `pytest_configure` that replaces the options
+
+Replacing an attribute `Config` has, such as `option`, may change any option:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`conftest.py`:
+
+```py
+import argparse
+
+def pytest_configure(config):
+    config.option = argparse.Namespace()
+```
+
+`test_configured.py`:
+
+```py
+def test_configured(missing) -> None:  # no diagnostic
+    ...
+```
+
+### A `pytest_configure` that only reads the options
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+An installed package is read by its source, which is what runs, rather than by the stub a stub
+package gives it:
+
+`/.venv/<path-to-site-packages>/framework/__init__.py`:
+
+```py
+def setup() -> None:
+    print("set up")
+```
+
+`/.venv/<path-to-site-packages>/framework-stubs/__init__.pyi`:
+
+```pyi
+def setup() -> None: ...
+```
+
+`conftest.py`:
+
+```py
+import framework
+
+def pytest_configure(config):
+    print(config.option.markexpr)
+    framework.setup()
+```
+
+`test_read.py`:
+
+```py
+def test_read(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+### pytest-asyncio does not run an asynchronous generator test
+
+pytest-asyncio's `pytest_pycollect_makeitem` hook wrapper replaces the item of an asynchronous
+generator test that has an `asyncio` mark, which its auto mode gives every such test, with one that
+has an `xfail(run=False)` mark, so pytest neither runs the test nor sets its fixtures up. In its
+default strict mode a test with no `asyncio` mark keeps its item:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+hookimpl: HookimplMarker
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/plugin.py`:
+
+```py
+import pytest
+
+@pytest.hookimpl(specname="pytest_pycollect_makeitem", hookwrapper=True)
+def pytest_pycollect_makeitem_convert_async_functions_to_subclass(collector, name, obj):
+    result = yield
+    result.force_result(object())
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio-1.5.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+asyncio = pytest_asyncio.plugin
+```
+
+`test_generators.py`:
+
+```py
+import pytest
+
+@pytest.mark.asyncio
+async def test_marked(missing):  # no diagnostic
+    yield
+
+async def test_unmarked(missing):  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    yield
+
+@pytest.mark.asyncio
+async def test_coroutine(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+### A test module outside `testpaths`
+
+Run from the directory of its configuration file, pytest looks only in `testpaths`, so a test
+declared outside them is collected only where a module in them holds it:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+```
+
+`tests/test_impl.py`:
+
+```py
+import pytest
+from shared.test_suite import TestSuite
+
+@pytest.fixture
+def impl() -> str:
+    return "s"
+```
+
+`shared/__init__.py`:
+
+```py
+```
+
+`shared/test_suite.py`:
+
+```py
+from typing import reveal_type
+
+class TestSuite:
+    def test_impl(self, impl) -> None:
+        reveal_type(impl)  # revealed: str
+```
+
+A first-party root below the configuration's directory, as a `src` layout has, is looked in only
+where `testpaths` reaches it:
+
+`src/pkg/__init__.py`:
+
+```py
+```
+
+`src/pkg/test_internal.py`:
+
+```py
+def test_internal(missing) -> None:  # no diagnostic
+    ...
+```
+
+### What a run looks in
+
+pytest looks in what each `glob` pattern of `testpaths` matches and in each file it names, and the
+paths `addopts` gives take the place of `testpaths`, a node id naming only the tests whose ids start
+with it. An argument that may be the value of an option no plugin declares readably, and names no
+path, is the option's. An `-o` of `addopts` overrides `testpaths` or `norecursedirs` from pytest 9.2
+only, so a test only one of the values looks in is collected only maybe:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(
+    function: None = ..., *, scope: str = ..., autouse: bool = False, name: str | None = None
+) -> FixtureFunctionMarker: ...
+```
+
+`globbed/pytest.ini`:
+
+```text
+[pytest]
+testpaths = uni*
+```
+
+`globbed/unit/test_globbed.py`:
+
+```py
+def test_globbed(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`globbed/other/test_unmatched.py`:
+
+```py
+def test_unmatched(missing) -> None:  # no diagnostic
+    ...
+```
+
+`filed/pytest.ini`:
+
+```text
+[pytest]
+testpaths = unit/test_named.py
+```
+
+`filed/unit/test_named.py`:
+
+```py
+def test_named(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`filed/unit/test_sibling.py`:
+
+```py
+def test_sibling(missing) -> None:  # no diagnostic
+    ...
+```
+
+`overridden/pytest.ini`:
+
+```text
+[pytest]
+addopts = -o testpaths=unit
+```
+
+`overridden/unit/test_kept.py`:
+
+```py
+def test_kept(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`overridden/other/test_maybe.py`:
+
+```py
+def test_maybe(missing) -> None:  # no diagnostic
+    ...
+```
+
+`unrecursed/pytest.ini`:
+
+```text
+[pytest]
+addopts = -o norecursedirs=unit
+```
+
+`unrecursed/unit/test_skipped_over.py`:
+
+```py
+def test_skipped_over(missing) -> None:  # no diagnostic
+    ...
+```
+
+`unrecursed/other/test_walked.py`:
+
+```py
+def test_walked(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`given/pytest.ini`:
+
+```text
+[pytest]
+addopts = unit
+```
+
+`given/unit/test_given.py`:
+
+```py
+def test_given(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`given/other/test_not_given.py`:
+
+```py
+def test_not_given(missing) -> None:  # no diagnostic
+    ...
+```
+
+`node/pytest.ini`:
+
+```text
+[pytest]
+addopts = unit/test_node.py::test_named
+```
+
+`node/unit/test_node.py`:
+
+```py
+def test_named(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+def test_unnamed(missing) -> None:  # no diagnostic
+    ...
+```
+
+`valued/pytest.ini`:
+
+```text
+[pytest]
+addopts = --numprocesses auto
+```
+
+`valued/test_valued.py`:
+
+```py
+def test_valued(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+An option a plugin declares in its `pytest_addoption` takes as many values as its `action` and
+`nargs` say, so what follows it is read as that option's values or as paths, whatever the paths
+name:
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+class OptionGroup:
+    def addoption(self, *opts: str, **attrs: object) -> None: ...
+
+class Parser:
+    def getgroup(self, name: str) -> OptionGroup:
+        return OptionGroup()
+
+    def addoption(self, *opts: str, **attrs: object) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config.argparsing import Parser
+
+def pytest_addoption(parser: Parser) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/sources_plugin.py`:
+
+```py
+def pytest_addoption(parser):
+    group = parser.getgroup("sources")
+    group.addoption("--source", action="append", nargs="?")
+    group.addoption("--sources", nargs="+")
+    parser.addoption("--report", action="store_true")
+```
+
+`/.venv/<path-to-site-packages>/sources_plugin-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+sources = sources_plugin
+```
+
+`declared/pytest.ini`:
+
+```text
+[pytest]
+addopts = --source src
+```
+
+`declared/src/module.py`:
+
+```py
+```
+
+`declared/tests/test_declared.py`:
+
+```py
+def test_declared(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`listed/pytest.ini`:
+
+```text
+[pytest]
+addopts = --sources src unit
+```
+
+`listed/src/module.py`:
+
+```py
+```
+
+`listed/unit/module.py`:
+
+```py
+```
+
+`listed/tests/test_listed.py`:
+
+```py
+def test_listed(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`flagged/pytest.ini`:
+
+```text
+[pytest]
+addopts = --report unit
+```
+
+`flagged/unit/test_flagged.py`:
+
+```py
+def test_flagged(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`flagged/other/test_not_given.py`:
+
+```py
+def test_not_given(missing) -> None:  # no diagnostic
+    ...
 ```
 
 ## What a project fixture provides
@@ -3554,6 +8674,123 @@ def test_it(value) -> None:
     reveal_type(value)  # revealed: value@test_it
 ```
 
+## A mark a variable holds is read through its definitions
+
+A mark a variable holds is read off the definitions of the variable that reach the decorator, as any
+other value is. `slow` is a plain mark, so the test's requests are typed and checked as usual, and
+`held` passes `impl` directly. A mark held in a way that is not read may be a `parametrize` mark of
+any names, so no parameter of its test is taken to ask for a fixture. From pytest 8.4, the variables
+hold no fixture, as their types say:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    def __call__(self, function: F) -> F: ...
+
+class _ParametrizeMarkDecorator(MarkDecorator):
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...  # type: ignore[override]
+
+class MarkGenerator:
+    parametrize: _ParametrizeMarkDecorator
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`test_held.py`:
+
+```py
+import pytest
+from _pytest.mark.structures import MarkDecorator
+
+@pytest.fixture
+def impl() -> int:
+    return 1
+
+slow = pytest.mark.slow
+
+@slow
+def test_slow(impl, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    reveal_type(impl)  # revealed: int
+
+held = pytest.mark.parametrize("impl", [b"p"])
+
+@held
+def test_held(impl, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    reveal_type(impl)  # revealed: impl@test_held
+
+class TestMarked:
+    pytestmark = slow
+
+    def test_method(self, impl, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        reveal_type(impl)  # revealed: int
+
+def make_mark() -> MarkDecorator:
+    return pytest.mark.slow
+
+made = make_mark()
+
+@made
+def test_made(impl, missing) -> None:  # no diagnostic
+    reveal_type(impl)  # revealed: impl@test_made
+```
+
 ## An indirectly parametrized name takes its fixture's type
 
 A name `parametrize` passes indirectly goes to the fixture of that name as `request.param`, and the
@@ -4491,6 +9728,145 @@ import pytest
 async def test_coroutine() -> None: ...
 @pytest.mark.parametrize("anyio_backend", ["asyncio"])  # error: [invalid-parametrize] "uses no argument `anyio_backend`"
 def test_function() -> None: ...
+```
+
+### pytest-asyncio's `pytest_pycollect_makeitem` hook makes no item of its own
+
+pytest-asyncio's hook is a wrapper around the others, which replaces each item they make for a
+coroutine or an asynchronous generator test with one of its own that keeps the item's fixtures. So
+it gives a test no name, and a name nothing gives a test is still reported:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+hookimpl: HookimplMarker
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, hookwrapper: bool = False, specname: str | None = None) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, hookwrapper: bool = False, specname: str | None = None) -> Callable[[F], F]: ...
+
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def fixture(function: Callable[..., Any]) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/plugin.py`:
+
+```py
+import pytest
+
+@pytest.hookimpl(specname="pytest_pycollect_makeitem", hookwrapper=True)
+def pytest_pycollect_makeitem_convert_async_functions_to_subclass(collector, name, obj):
+    result = yield
+    result.force_result(object())
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio-1.5.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+asyncio = pytest_asyncio.plugin
+```
+
+`test_asyncio.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("nothere", [1])  # error: [invalid-parametrize] "uses no argument `nothere`"
+def test_function() -> None: ...
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nothere", [1])  # error: [invalid-parametrize] "uses no argument `nothere`"
+async def test_coroutine() -> None: ...
 ```
 
 ## Fixtures from installed plugins
@@ -5673,9 +11049,9 @@ python = "/.venv"
 from _pytest.fixtures import fixture as fixture
 ```
 
-`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
 
-```pyi
+```py
 ```
 
 `/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
@@ -5701,11 +11077,16 @@ default_plugins = ()
 builtin_plugins = {*default_plugins, "pytester"}
 ```
 
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
 `/.venv/<path-to-site-packages>/pytest_making.py`:
 
 ```py
 import logging
-from missing import imported
 
 logger = logging.getLogger(__name__)
 ```
@@ -5721,7 +11102,7 @@ making = pytest_making
 
 ```py
 # error: [unknown-fixture] "No fixture named `gadget` is defined"
-def test_it(imported, gadget) -> None: ...
+def test_it(gadget) -> None: ...
 ```
 
 A fixture whose name is computed, or that something other than pytest's decorator makes, may have
@@ -5943,7 +11324,6 @@ __version_tuple__ = version_tuple = (9, 0, 0)
 from pathlib import Path
 from typing import Literal
 
-from missing import unknown
 from pytest_typed_helpers import count
 
 ScopeName = Literal["session", "function"]
@@ -5985,8 +11365,6 @@ def test_computed(LIMIT) -> None: ...
 
 # error: [unknown-fixture] "No fixture named `counted` is defined"
 def test_returned(counted) -> None: ...
-def test_unknown(unknown) -> None:  # no diagnostic
-    ...
 ```
 
 A test module or `conftest.py` is read the same way:
@@ -6188,6 +11566,342 @@ helpers = pytest_helpers
 ```py
 def test_it(remote) -> None: ...
 def test_misspelled(remot) -> None:  # error: [unknown-fixture] "No fixture named `remot` is defined"
+    ...
+```
+
+### A value typed `Any` or that does not resolve may hold a fixture of any name
+
+A value the checker cannot see, such as what `json.loads` gives back or a name imported from a
+module that does not resolve, may be a fixture, and pytest names a fixture by the `name` its
+decorator gives before the attribute that holds it. So a request that nothing else in the scope
+provides is neither reported nor typed, while a fixture the scope is found to provide keeps its
+type:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/pytest_unseen.py`:
+
+```py
+from missing import imported
+```
+
+`/.venv/<path-to-site-packages>/pytest_unseen-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+unseen = pytest_unseen
+```
+
+`test_plugin.py`:
+
+```py
+def test_it(imported, anything) -> None:  # no diagnostic
+    ...
+```
+
+`local/conftest.py`:
+
+```py
+import json
+import pytest
+
+data = json.loads("{}")
+
+@pytest.fixture
+def known() -> int:
+    return 1
+```
+
+`local/test_local.py`:
+
+```py
+from typing import reveal_type
+
+def test_unseen(anything) -> None:  # no diagnostic
+    ...
+def test_known(known) -> None:
+    reveal_type(known)  # revealed: int
+```
+
+### What a binding holds is read by its type, in a module and in a class
+
+Whatever is called, its type says what a call gives back, so `getattr`, `typing.cast` or `copy.copy`
+may give back a fixture, under any name, and a mock does not:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`helper.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def fx() -> int:
+    return 1
+```
+
+`passed/test_passed.py`:
+
+```py
+import copy
+from typing import Any, cast
+import helper
+
+other = getattr(helper, "fx")
+third = cast(Any, helper.fx)
+fourth = copy.copy(helper.fx)
+
+def test_it(other, third, fourth, anything) -> None:  # no diagnostic
+    ...
+```
+
+`mocked/test_mocked.py`:
+
+```py
+from unittest import mock
+
+class TestMocked:
+    replaced = mock.MagicMock()
+
+    def test_it(self, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+```
+
+A fixture held again under another name, by an assignment, a `staticmethod` in a class or a write to
+the module's namespace, is found under that name, and no other name is left unreported. A write is
+read as the binding of its name only where it certainly runs and nothing else may bind the name;
+otherwise what the name holds is not known:
+
+`aliased/conftest.py`:
+
+```py
+import sys
+import pytest
+
+@pytest.fixture
+def base() -> int:
+    return 1
+
+again = base
+globals()["written"] = base
+
+if sys.platform == "win32":
+    globals()["conditional"] = base
+
+globals()["rebound"] = base
+rebound = None
+```
+
+`aliased/test_aliased.py`:
+
+```py
+from typing import reveal_type
+import pytest
+
+@pytest.fixture
+def _impl() -> str:
+    return ""
+
+class TestHeld:
+    held = staticmethod(_impl)
+
+    def test_held(self, held) -> None:
+        reveal_type(held)  # revealed: str
+
+    def test_missing(self, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+
+def test_again(again, written, conditional) -> None:
+    reveal_type(again)  # revealed: int
+    reveal_type(written)  # revealed: int
+    reveal_type(conditional)  # revealed: conditional@test_again
+
+def test_other(other) -> None:  # error: [unknown-fixture] "No fixture named `other` is defined"
+    ...
+def test_rebound(rebound) -> None:
+    reveal_type(rebound)  # revealed: rebound@test_rebound
+```
+
+A write through the namespace that may rebind any name, such as `globals().update(...)` or a write
+under a name that is not a literal, may rebind a fixture the module or class declares, so what a
+request of one is given is not known. One under an f-string name may rebind only the names it
+matches:
+
+`updated/test_updated.py`:
+
+```py
+from typing import reveal_type
+import pytest
+
+@pytest.fixture
+def thing() -> int:
+    return 1
+
+globals().update(thing=pytest.fixture(name="thing")(lambda: "s"))
+
+def test_updated(thing) -> None:
+    reveal_type(thing)  # revealed: thing@test_updated
+```
+
+`keyed/test_keyed.py`:
+
+```py
+from typing import reveal_type
+import pytest
+
+@pytest.fixture
+def thing() -> int:
+    return 1
+
+for key in ["thing"]:
+    globals()[key] = pytest.fixture(name=key)(lambda: "s")
+
+def test_keyed(thing) -> None:
+    reveal_type(thing)  # revealed: thing@test_keyed
+```
+
+`patterned/test_patterned.py`:
+
+```py
+from typing import reveal_type
+import pytest
+
+@pytest.fixture
+def thing() -> int:
+    return 1
+
+globals()[f"other_{1}"] = pytest.fixture(lambda: "s")
+
+def test_patterned(thing) -> None:
+    reveal_type(thing)  # revealed: int
+```
+
+`classed/test_classed.py`:
+
+```py
+from typing import reveal_type
+import pytest
+
+class TestWritten:
+    @pytest.fixture
+    def thing(self) -> int:
+        return 1
+
+    vars()["thing"] = pytest.fixture(name="thing")(lambda self: "s")
+
+    def test_classed(self, thing) -> None:
+        reveal_type(thing)  # revealed: thing@test_classed
+```
+
+A test function a decorator makes a fixture of, by its type, is one, and pytest does not collect it
+as a test:
+
+`made/helpers.py`:
+
+```py
+import pytest
+
+def my_fixture(function):
+    return pytest.fixture(function)
+```
+
+`made/test_made.py`:
+
+```py
+from helpers import my_fixture
+
+@my_fixture
+def test_data() -> int:
+    return 1
+
+def test_use(test_data) -> None:  # no diagnostic
     ...
 ```
 

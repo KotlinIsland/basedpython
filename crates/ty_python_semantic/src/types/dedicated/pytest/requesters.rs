@@ -28,14 +28,12 @@
 //! a plugin's fixture serves every session that registers the plugin, so a request of its that the
 //! plugin's own module does not answer is never decided (see [`super::lookup_fixture`])
 //!
-//! the modules are found by walking the directories pytest may collect from: the fixture's own
-//! directory, and the project's first-party roots for the modules that hold the fixture elsewhere.
-//! pytest does not collect from a virtual environment, which holds a `pyvenv.cfg`, unless run with
-//! `--collect-in-virtualenv`, an option of the invocation
+//! the modules read are those a run of pytest with no path given collects tests from (see
+//! [`super::nodes::collected_test_modules`]) and the `conftest.py` files that apply to them: a
+//! module pytest does not collect holds no test that could ask. those below its directory serve a
+//! `conftest.py` fixture, and any of them may hold a fixture declared elsewhere
 
-use ruff_db::files::{
-    File, FilePath, directory_listing, system_path_to_directory, system_path_to_file,
-};
+use ruff_db::files::{File, FilePath, system_path_to_directory};
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ty_python_core::definition::Definition;
@@ -48,14 +46,12 @@ use super::fixtures::{
     plugin_fixtures, unread_fixtures,
 };
 use super::generated::{GeneratedArguments, class_generated_arguments, module_generated_arguments};
+use super::nodes::collected_test_modules;
 use super::plugins::binds_symbol;
-use super::{
-    COLLECTED_EXTENSIONS, is_mark, is_unreadable_parametrize, parametrize_marker,
-    pytestmark_direct_names, searched_conftests,
-};
-use crate::Db;
+use super::{MarkDirect, mark_direct_names, pytestmark_direct_names, searched_conftests};
 use crate::types::infer::original_class_type;
 use crate::types::{ClassBase, FunctionType, ProgramEnvironment};
+use crate::{Db, FxIndexSet};
 
 /// the names a module may give a test it holds without the fixture lookup of another module
 /// seeing them
@@ -239,12 +235,14 @@ pub(super) fn module_supplies<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> M
             let parent = index.parent_scope_id(file_scope);
             let mut marked = Supplies::default();
             for decorator in &function.node(&module).decorator_list {
-                if let Some(marker) = parametrize_marker(db, env, definition, decorator) {
-                    for name in marker.direct_names() {
-                        marked.name(&name);
+                match mark_direct_names(db, env, definition, &decorator.expression) {
+                    MarkDirect::Names(names) => {
+                        for name in names {
+                            marked.name(&name);
+                        }
                     }
-                } else if is_unreadable_parametrize(db, env, definition, decorator) {
-                    marked.any = true;
+                    MarkDirect::Any => marked.any = true,
+                    MarkDirect::NotAMark => {}
                 }
             }
             match classes.iter_mut().find(|(class, _)| Some(*class) == parent) {
@@ -285,16 +283,17 @@ pub(super) fn module_supplies<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> M
         class_supplies.generated(class_generated_arguments(db, class).as_ref());
         class_supplies.pytestmark(pytestmark_direct_names(db, env, scope));
         for decorator in &class_ref.node(&module).decorator_list {
-            if let Some(marker) = parametrize_marker(db, env, definition, decorator) {
-                for name in marker.direct_names() {
-                    class_supplies.name(&name);
+            match mark_direct_names(db, env, definition, &decorator.expression) {
+                MarkDirect::Names(names) => {
+                    for name in names {
+                        class_supplies.name(&name);
+                    }
                 }
-            } else if !is_mark(db, env, definition, decorator)
-                || is_unreadable_parametrize(db, env, definition, decorator)
-            {
                 // a decorator may give the class fixtures of any name
-                class_supplies.any = true;
-                holds_unread = true;
+                MarkDirect::NotAMark | MarkDirect::Any => {
+                    class_supplies.any = true;
+                    holds_unread = true;
+                }
             }
         }
         classes.push((
@@ -353,8 +352,24 @@ struct DirectorySupplies<'db> {
     holders: Box<[ProgramFile<'db>]>,
 }
 
-/// what the modules below `directory`, at any depth, may give the tests they hold, leaving out a
-/// virtual environment's, which pytest does not collect
+/// the modules that may give a test a fixture: the test modules pytest collects, and the
+/// `conftest.py` files that apply to them
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+fn supplying_modules<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[ProgramFile<'db>]> {
+    let mut modules: FxIndexSet<ProgramFile<'db>> = FxIndexSet::default();
+    for module in collected_test_modules(db, program) {
+        modules.insert(*module);
+        modules.extend(
+            searched_conftests(db, *module)
+                .iter()
+                .map(|(conftest, _)| *conftest),
+        );
+    }
+    modules.into_iter().collect()
+}
+
+/// what the modules of [`supplying_modules`] below `directory`, at any depth, may give the tests
+/// they hold
 ///
 /// under inferred signatures a fixture's body asks what its parameters resolve to, and so what
 /// the modules here may supply, while reading those modules infers their fixtures in turn. the
@@ -374,38 +389,22 @@ fn directory_supplies<'db>(
 ) -> DirectorySupplies<'db> {
     let mut supplies = Supplies::default();
     let mut holders = Vec::new();
-    let FilePath::System(path) = directory.path(db) else {
+    let FilePath::System(directory) = directory.path(db) else {
         return DirectorySupplies::default();
     };
-    let Ok(listing) = directory_listing(db, path) else {
-        return DirectorySupplies::default();
-    };
-    for (name, _) in listing.iter() {
-        let child = path.join(name);
-        if listing.entry_is_directory(db, path, name) {
-            if name == "__pycache__"
-                || directory_listing(db, &child)
-                    .is_ok_and(|listing| listing.file_type("pyvenv.cfg").is_some())
-            {
-                continue;
-            }
-            let Ok(subdirectory) = system_path_to_directory(db, &child) else {
-                continue;
-            };
-            let below = directory_supplies(db, program, subdirectory);
-            supplies.extend(&below.supplies);
-            holders.extend(below.holders.iter().copied());
-        } else if child
-            .extension()
-            .is_some_and(|extension| COLLECTED_EXTENSIONS.contains(&extension))
-            && let Ok(file) = system_path_to_file(db, &child)
+    for file in supplying_modules(db, program) {
+        if !file
+            .file(db)
+            .path(db)
+            .as_system_path()
+            .is_some_and(|path| path.starts_with(directory))
         {
-            let file = ProgramFile::new(db, file, program);
-            let module = module_supplies(db, file);
-            supplies.extend(&module.all);
-            if module.holds_unread || !module.foreign.is_empty() {
-                holders.push(file);
-            }
+            continue;
+        }
+        let module = module_supplies(db, *file);
+        supplies.extend(&module.all);
+        if module.holds_unread || !module.foreign.is_empty() {
+            holders.push(*file);
         }
     }
     supplies.shrink_to_fit();

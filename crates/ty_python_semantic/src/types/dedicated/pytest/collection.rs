@@ -76,7 +76,7 @@ use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast::StmtClassDef;
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_core::scope::ScopeKind;
+use ty_python_core::scope::{ScopeId, ScopeKind};
 use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index, use_def_map};
 
 use ruff_db::system::{SystemPath, SystemPathBuf};
@@ -85,6 +85,7 @@ use ty_python_core::Program;
 use super::config::{
     ConfiguredOptions, ListOption, PytestConfiguration, project_root, pytest_configurations,
 };
+use super::nodes::binds_one_value;
 use crate::Db;
 use crate::place::definitions::DefinitionResolution;
 use crate::place::{ConsideredDefinitions, Place, symbol};
@@ -211,8 +212,8 @@ fn tests_in_file<'db>(
     let index = semantic_index(db, file);
     let module = parsed_module(db, file.python_file(db)).load(db);
     let mut tests = Vec::new();
-    for scope in index.scope_ids() {
-        let scope = scope.file_scope_id(db);
+    for scope_id in index.scope_ids() {
+        let scope = scope_id.file_scope_id(db);
         if !matches!(
             index.scope(scope).kind(),
             ScopeKind::Module | ScopeKind::Class
@@ -221,10 +222,18 @@ fn tests_in_file<'db>(
         }
         for (symbol, bindings) in index.use_def_map(scope).all_end_of_scope_symbol_bindings() {
             let name = index.place_table(scope).symbol(symbol).name();
-            if !may_name_test(db, file, name) {
+            let resolution = DefinitionResolution::from_bindings(db, bindings);
+            // a name pytest's naming does not collect is collected when its `__test__` is `True`,
+            // which a function imported under it may be given where it is defined
+            if !may_name_test(db, file, name)
+                && assigned_test_flag(db, scope_id, name) != Some(TestFlag::Collected)
+                && !resolution
+                    .definitions()
+                    .iter()
+                    .any(|definition| matches!(definition.kind(db), DefinitionKind::ImportFrom(_)))
+            {
                 continue;
             }
-            let resolution = DefinitionResolution::from_bindings(db, bindings);
             tests.extend(
                 resolution
                     .definitions()
@@ -311,7 +320,12 @@ fn test_for_binding<'db>(
     let symbol = binding.place(db).as_symbol()?;
     let table = place_table(db, binding.scope(db));
     let name = table.symbol(symbol).name();
-    if !may_name_test(db, binding.program_file(db), name) {
+    let assigned_flag = assigned_test_flag(db, binding.scope(db), name);
+    // a function imported under another name may be flagged where it is defined
+    if !may_name_test(db, binding.program_file(db), name)
+        && assigned_flag != Some(TestFlag::Collected)
+        && !matches!(binding.kind(db), DefinitionKind::ImportFrom(_))
+    {
         return None;
     }
 
@@ -320,15 +334,8 @@ fn test_for_binding<'db>(
         EnclosingScope::Module => (PytestTestKind::Pytest, None),
         EnclosingScope::Class(class) => (class_kind(class)?, Some(class)),
     };
-    // pytest names the tests of its own classes by `python_functions`, and unittest's loader the
-    // test methods of a `unittest.TestCase` by their `test` prefix
-    let is_test_name = match kind {
-        PytestTestKind::Pytest => {
-            collection_conventions(db, binding.program_file(db)).collects_function_name(name)
-        }
-        PytestTestKind::StdlibUnittest => name.starts_with("test") || name == "runTest",
-    };
-    if !is_test_name {
+    // unittest's loader names the test methods of a `unittest.TestCase` by their `test` prefix
+    if kind == PytestTestKind::StdlibUnittest && !(name.starts_with("test") || name == "runTest") {
         return None;
     }
     if name == "runTest"
@@ -358,6 +365,22 @@ fn test_for_binding<'db>(
 
     if super::fixtures::fixture_declaration(db, function).is_some() {
         return None;
+    }
+
+    // pytest names the tests of its own classes by `python_functions`, unless their `__test__`
+    // says otherwise
+    if kind == PytestTestKind::Pytest {
+        let flag = assigned_flag.unwrap_or_else(|| defined_test_flag(db, function));
+        let collected = match flag {
+            TestFlag::Collected => true,
+            TestFlag::LeftOut => false,
+            TestFlag::ByName => {
+                collection_conventions(db, binding.program_file(db)).collects_function_name(name)
+            }
+        };
+        if !collected {
+            return None;
+        }
     }
 
     Some(PytestTest {
@@ -525,14 +548,10 @@ pub(super) fn class_collection_kind<'db>(
 ) -> Option<PytestTestKind> {
     let class = original_class_type(db, definition)?;
     let env = ProgramEnvironment::from_file(definition.program_file(db));
-    if place_value_type(
-        db,
-        class
-            .class_member(db, &env, "__test__", MemberLookupPolicy::default())
-            .place,
-    )
-    .is_some_and(|flag| flag.bool(db, &env).is_always_false())
-    {
+    let test_flag = class
+        .class_member(db, &env, "__test__", MemberLookupPolicy::default())
+        .place;
+    if place_value_type(db, test_flag).is_some_and(|flag| flag.bool(db, &env).is_always_false()) {
         return None;
     }
 
@@ -544,7 +563,11 @@ pub(super) fn class_collection_kind<'db>(
         return Some(PytestTestKind::StdlibUnittest);
     }
 
-    if !collection_conventions(db, definition.program_file(db)).collects_class_name(name) {
+    // a class whose `__test__` is `True` itself is collected whatever its name
+    // (`PyCollector.istestclass`)
+    if !collection_conventions(db, definition.program_file(db)).collects_class_name(name)
+        && place_value_type(db, test_flag).and_then(Type::as_bool_literal) != Some(true)
+    {
         return None;
     }
 
@@ -664,6 +687,69 @@ pub(super) fn is_pytest_test_file(db: &dyn Db, file: ProgramFile<'_>) -> bool {
     .is_some_and(|flag| flag.bool(db, &env).is_always_false())
 }
 
+/// What the `__test__` attribute pytest reads from a function says about collecting it
+/// (`PyCollector.istestfunction` and `pytest_pycollect_makeitem`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TestFlag {
+    /// `True` itself: pytest collects the function whatever its name.
+    Collected,
+    /// A falsy value: pytest leaves the function out.
+    LeftOut,
+    /// A value whose truthiness is not known, which may leave the function out or not; its name
+    /// decides.
+    ByName,
+}
+
+/// The `__test__` flag the module or class whose scope is `scope` gives the function it binds to
+/// `name`, as the scope last assigns it (`name.__test__ = False`), or `None` when the scope assigns
+/// none.
+///
+/// A flag a decorator, another scope or `setattr` gives the function is not read.
+pub(super) fn assigned_test_flag<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    name: &str,
+) -> Option<TestFlag> {
+    let table = place_table(db, scope);
+    let attribute = format!("{name}.__test__");
+    let place = table
+        .members_of_symbol(name)
+        .find(|place| table.place(*place).to_string() == attribute)?;
+    let use_def = use_def_map(db, scope);
+    let resolution = DefinitionResolution::from_bindings(db, use_def.end_of_scope_bindings(place));
+    let [definition] = resolution.definitions() else {
+        return (!resolution.definitions().is_empty()).then_some(TestFlag::ByName);
+    };
+    if !binds_one_value(db, use_def.end_of_scope_bindings(place)) {
+        return Some(TestFlag::ByName);
+    }
+    let DefinitionKind::Assignment(assignment) = definition.kind(db) else {
+        return Some(TestFlag::ByName);
+    };
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let env = ProgramEnvironment::from_file(definition.program_file(db));
+    Some(
+        match definition_expression_type(db, *definition, assignment.value(&module)) {
+            value if value.as_bool_literal() == Some(true) => TestFlag::Collected,
+            value if value.bool(db, &env).is_always_false() => TestFlag::LeftOut,
+            _ => TestFlag::ByName,
+        },
+    )
+}
+
+/// The `__test__` flag the scope that defines `function` gives it under its own name (see
+/// [`assigned_test_flag`]).
+pub(super) fn defined_test_flag<'db>(db: &'db dyn Db, function: Definition<'db>) -> TestFlag {
+    function
+        .place(db)
+        .as_symbol()
+        .and_then(|symbol| {
+            let name = place_table(db, function.scope(db)).symbol(symbol).name();
+            assigned_test_flag(db, function.scope(db), name)
+        })
+        .unwrap_or(TestFlag::ByName)
+}
+
 /// Returns whether `name` may name a test of `file`, pytest's or unittest's.
 fn may_name_test(db: &dyn Db, file: ProgramFile<'_>, name: &str) -> bool {
     name.starts_with("test")
@@ -687,19 +773,20 @@ const DEFAULT_PYTHON_FUNCTIONS: [&str; 1] = ["test"];
 /// collect may never be run as a test.
 #[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct CollectionConventions {
-    /// The naming of each configuration, `None` for one whose naming is not known.
-    namings: Box<[Option<Naming>]>,
+    /// The naming of each configuration.
+    namings: Box<[Naming]>,
 }
 
-#[derive(Debug, Eq, PartialEq, get_size2::GetSize)]
+/// The names one configuration collects tests by, each `None` when it is not known.
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
 struct Naming {
-    files: Box<[Box<str>]>,
-    classes: Box<[Box<str>]>,
-    functions: Box<[Box<str>]>,
+    files: Option<Box<[Box<str>]>>,
+    classes: Option<Box<[Box<str>]>>,
+    functions: Option<Box<[Box<str>]>>,
 }
 
 impl Naming {
-    fn of(options: Option<&ConfiguredOptions>) -> Option<Self> {
+    fn of(options: Option<&ConfiguredOptions>) -> Self {
         let list = |option: Option<&ListOption>, default: &[&str]| -> Option<Box<[Box<str>]>> {
             let values = match option {
                 Some(option) => option.values(default)?,
@@ -707,20 +794,20 @@ impl Naming {
             };
             Some(values.into_iter().map(Box::from).collect())
         };
-        Some(Self {
+        Self {
             files: list(
                 options.map(|options| &options.python_files),
                 &DEFAULT_PYTHON_FILES,
-            )?,
+            ),
             classes: list(
                 options.map(|options| &options.python_classes),
                 &DEFAULT_PYTHON_CLASSES,
-            )?,
+            ),
             functions: list(
                 options.map(|options| &options.python_functions),
                 &DEFAULT_PYTHON_FUNCTIONS,
-            )?,
-        })
+            ),
+        }
     }
 }
 
@@ -744,7 +831,7 @@ impl CollectionConventions {
             return false;
         };
         self.all(|naming| {
-            naming.files.iter().any(|pattern| {
+            naming.files.iter().flatten().any(|pattern| {
                 if pattern.contains('/') {
                     if path.is_absolute() && !pattern.starts_with('/') {
                         fnmatch(path.as_str(), &format!("*/{pattern}"))
@@ -761,19 +848,69 @@ impl CollectionConventions {
     /// Returns whether pytest collects a class bound to `name` as a test class, unless it is a
     /// `unittest.TestCase`, which pytest collects by any name.
     pub(super) fn collects_class_name(&self, name: &str) -> bool {
-        self.all(|naming| matches_prefix_or_glob(&naming.classes, name))
+        self.all(|naming| {
+            naming
+                .classes
+                .as_ref()
+                .is_some_and(|classes| matches_prefix_or_glob(classes, name))
+        })
     }
 
     /// Returns whether pytest collects a function bound to `name` as a test, unless it is a method
     /// of a `unittest.TestCase`, which unittest's loader names.
     pub(super) fn collects_function_name(&self, name: &str) -> bool {
-        self.all(|naming| matches_prefix_or_glob(&naming.functions, name))
+        self.all(|naming| {
+            naming
+                .functions
+                .as_ref()
+                .is_some_and(|functions| matches_prefix_or_glob(functions, name))
+        })
+    }
+
+    /// Returns whether one of the configurations collects a function bound to `name` by its name,
+    /// which [`Self::collects_function_name`] requires of all of them.
+    pub(super) fn may_collect_function_name(&self, name: &str) -> bool {
+        self.namings.iter().any(|naming| {
+            naming
+                .functions
+                .as_ref()
+                .is_some_and(|functions| matches_prefix_or_glob(functions, name))
+        })
+    }
+
+    /// Returns whether one of the configurations collects a class bound to `name` by its name,
+    /// which [`Self::collects_class_name`] requires of all of them.
+    pub(super) fn may_collect_class_name(&self, name: &str) -> bool {
+        self.namings.iter().any(|naming| {
+            naming
+                .classes
+                .as_ref()
+                .is_some_and(|classes| matches_prefix_or_glob(classes, name))
+        })
     }
 
     fn all(&self, matches: impl Fn(&Naming) -> bool) -> bool {
-        self.namings
-            .iter()
-            .all(|naming| naming.as_ref().is_some_and(&matches))
+        self.namings.iter().all(matches)
+    }
+}
+
+/// Returns the conventions of every one of `files`, each naming once: what one of them may collect
+/// by name, one configuration of the result may (see
+/// [`CollectionConventions::may_collect_function_name`]).
+pub(super) fn merged_conventions<'db>(
+    db: &'db dyn Db,
+    files: impl IntoIterator<Item = ProgramFile<'db>>,
+) -> CollectionConventions {
+    let mut namings: Vec<Naming> = Vec::new();
+    for file in files {
+        for naming in &collection_conventions(db, file).namings {
+            if !namings.contains(naming) {
+                namings.push(naming.clone());
+            }
+        }
+    }
+    CollectionConventions {
+        namings: namings.into_boxed_slice(),
     }
 }
 
@@ -809,7 +946,7 @@ fn directory_conventions<'db>(
         }
         None => vec![PytestConfiguration::default()],
     };
-    let mut namings: Vec<Option<Naming>> = Vec::new();
+    let mut namings: Vec<Naming> = Vec::new();
     for configuration in configurations {
         let naming = Naming::of(configuration.options);
         if !namings.contains(&naming) {

@@ -144,24 +144,32 @@ pub(super) fn module_generated_arguments<'db>(
         .map(|effects| effects.arguments.clone())
 }
 
-/// what the `pytest_generate_tests` hook `file` binds at module level may do, or `None` when it
-/// binds none
+/// what the `pytest_generate_tests` hook `file` binds at module level, or registers under that name
+/// through `hookimpl(specname=...)`, may do, or `None` when it binds none
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn module_hook_effects<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Option<HookEffects> {
-    if !super::plugins::binds_symbol(db, file, HOOK) {
+    let binds = super::plugins::binds_symbol(db, file, HOOK);
+    let specnamed = super::plugins::specnamed_hooks(db, file);
+    if !binds && specnamed.implementing(HOOK).next().is_none() {
         return None;
     }
-    let Some(resolution) = definitions_for_module_global(db, file, HOOK) else {
-        return Some(HookEffects::any());
-    };
     let mut effects = HookEffects::none();
-    for &definition in resolution.definitions() {
-        if !may_exist_at_runtime(db, definition) {
-            continue;
+    if binds {
+        let Some(resolution) = definitions_for_module_global(db, file, HOOK) else {
+            return Some(HookEffects::any());
+        };
+        for &definition in resolution.definitions() {
+            if !may_exist_at_runtime(db, definition) {
+                continue;
+            }
+            effects = effects.union(hook_effects(db, definition));
         }
+    }
+    // a function a `hookimpl(specname=...)` decorator registers under the hook
+    for definition in specnamed.implementing(HOOK) {
         effects = effects.union(hook_effects(db, definition));
     }
     Some(effects)

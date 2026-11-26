@@ -59,8 +59,8 @@ use ruff_python_ast::name::Name;
 use ruff_python_stdlib::identifiers::{is_identifier_continuation, is_identifier_start};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{
-    EntryPoint, KnownModule, ModuleName, SysPathAdditions, entry_point_index, file_to_module,
-    is_regular_package_at, resolve_real_module_confident,
+    EntryPoint, ImportingFile, KnownModule, ModuleName, SysPathAdditions, entry_point_index,
+    file_to_module, is_regular_package_at, resolve_module, resolve_real_module_confident,
     resolve_real_module_with_sys_path_additions,
 };
 use ty_python_core::definition::{Definition, DefinitionKind};
@@ -78,7 +78,7 @@ use crate::Db;
 use crate::place::definitions::definitions_for_module_global;
 use crate::types::infer::original_class_type;
 use crate::types::{
-    ClassBase, ClassLiteral, ProgramEnvironment, binding_type, may_exist_at_runtime,
+    ClassBase, ClassLiteral, ProgramEnvironment, Type, binding_type, may_exist_at_runtime,
 };
 
 /// the entry-point group pytest loads its plugins from
@@ -120,12 +120,32 @@ pub(super) struct SessionPlugins<'db> {
 /// pytest's own hook makes the test's item. a hook of another plugin runs first, and may give the
 /// function marks or make the item itself. anyio's has a coroutine test use `anyio_backend`, through
 /// a `usefixtures` mark, in its auto mode or when the test has an `anyio` mark
+///
+/// pytest-asyncio's is a hook wrapper around the others. each item they make for a coroutine or an
+/// asynchronous generator function that has an `asyncio` mark, which its auto mode gives every
+/// such test, it replaces with one of its own that keeps the item's fixtures, so it makes no item
+/// of its own. the item of an asynchronous generator function gets an `xfail(run=False)` mark,
+/// which has pytest not run the test, nor set its fixtures up
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, get_size2::GetSize)]
 pub(super) struct ItemHooks {
     /// anyio's plugin is registered
     pub(super) anyio: bool,
-    /// a plugin other than pytest's own and anyio's implements the hook
+    /// which tests pytest-asyncio's plugin may replace the items of, as far as its mode says
+    pub(super) asyncio: AsyncioItems,
+    /// a plugin other than pytest's own, anyio's and pytest-asyncio's implements the hook
     pub(super) other: bool,
+}
+
+/// which tests pytest-asyncio's `pytest_pycollect_makeitem` hook wrapper may replace the items of
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, PartialOrd, Ord, get_size2::GetSize)]
+pub(super) enum AsyncioItems {
+    /// none: the plugin is not registered
+    #[default]
+    None,
+    /// those that have an `asyncio` mark, in its strict mode
+    Marked,
+    /// every coroutine or asynchronous generator test, in its auto mode or a mode that is not known
+    All,
 }
 
 /// which asynchronous fixtures pytest-asyncio is known to run in a session, which it awaits
@@ -348,7 +368,7 @@ fn session<'db>(
     }
     session.register_legacy_testdir_plugin();
 
-    let mut plugins = session.finish(configuration.asyncio_mode);
+    let mut plugins = session.finish(configuration.asyncio_mode.mode());
     plugins.usefixtures = match configuration.options {
         Some(options) => options
             .usefixtures
@@ -934,8 +954,9 @@ impl<'db> Session<'db> {
 
     /// what the `pytest_pycollect_makeitem` hooks of the plugins registered may do to the fixtures
     /// a test uses
-    fn item_hooks(&self) -> ItemHooks {
+    fn item_hooks(&self, mode: AsyncioMode) -> ItemHooks {
         let anyio = self.known_module_file(KnownModule::AnyioPytestPlugin);
+        let asyncio = self.known_module_file(KnownModule::PytestAsyncioPlugin);
         let mut hooks = ItemHooks::default();
         for registration in &self.registrations {
             if !registration.registered || registration.provenance == Provenance::Core {
@@ -943,6 +964,11 @@ impl<'db> Session<'db> {
             }
             if Some(registration.scope) == anyio.map(PluginScope::Module) {
                 hooks.anyio = true;
+            } else if Some(registration.scope) == asyncio.map(PluginScope::Module) {
+                hooks.asyncio = match mode {
+                    AsyncioMode::Strict => AsyncioItems::Marked,
+                    AsyncioMode::Auto | AsyncioMode::Unknown => AsyncioItems::All,
+                };
             } else if implements_hook(self.db, registration.scope, ITEM_HOOK) {
                 hooks.other = true;
             }
@@ -952,7 +978,7 @@ impl<'db> Session<'db> {
 
     fn finish(self, asyncio_mode: AsyncioMode) -> SessionPlugins<'db> {
         let awaited_fixtures = self.awaited_fixtures(asyncio_mode);
-        let item_hooks = self.item_hooks();
+        let item_hooks = self.item_hooks(asyncio_mode);
         // the groups go latest first, while the plugins within one keep the index's order
         let groups: Vec<Box<[PluginScope<'db>]>> = self
             .registrations
@@ -987,16 +1013,19 @@ pub(super) const FIXTURE_SETUP_HOOK: &str = "pytest_fixture_setup";
 /// the hook through which a plugin may make a test's item, or mark its function first
 pub(super) const ITEM_HOOK: &str = "pytest_pycollect_makeitem";
 
-/// whether the plugin `scope` may implement the hook `name`: it binds that name, or binds names the
-/// checker cannot see
-///
-/// a hook implemented under another name through `hookimpl(specname=...)` is not seen
+/// whether the plugin `scope` may implement the hook `name`: it binds that name, a module binds a
+/// function a `hookimpl(specname=...)` decorator registers under it, or it binds names the checker
+/// cannot see
 pub(super) fn implements_hook<'db>(db: &'db dyn Db, scope: PluginScope<'db>, name: &str) -> bool {
     match scope {
         PluginScope::Module(file) => {
             place_table(db, global_scope(db, file))
                 .symbol_by_name(name)
                 .is_some_and(Symbol::is_bound)
+                || specnamed_hooks(db, file)
+                    .implementing(name)
+                    .next()
+                    .is_some()
                 || {
                     let module = parsed_module(db, file.python_file(db)).load(db);
                     has_unresolved_star_import(db, file, module.suite())
@@ -1254,4 +1283,184 @@ pub(super) fn assigned_value<'ast>(
         DefinitionKind::AnnotatedAssignment(assignment) => assignment.value(module),
         _ => None,
     }
+}
+
+/// whether `ty` is an instance of pluggy's `HookimplMarker`, as `pytest.hookimpl` is, resolved where
+/// `definition` is
+pub(super) fn is_hookimpl_marker<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    ty: Type<'db>,
+) -> bool {
+    pluggy_class(db, definition.program_file(db), "HookimplMarker")
+        .is_some_and(|marker| is_instance_of(db, env, ty, marker))
+}
+
+/// the class pluggy's module binds to `name`, as `file` resolves pluggy
+pub(super) fn pluggy_class<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    name: &str,
+) -> Option<ClassLiteral<'db>> {
+    module_class(db, file, "pluggy", name)
+}
+
+/// the class the module `module` binds to `name`, as `file` resolves the module
+pub(super) fn module_class<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    module: &str,
+    name: &str,
+) -> Option<ClassLiteral<'db>> {
+    let importing = ImportingFile::File(file.file(db), file.resolver_environment(db));
+    let module = ModuleName::new(module)
+        .and_then(|module| resolve_module(db, importing, &module))
+        .and_then(|module| module.file(db))?;
+    let module = ProgramFile::new(db, module, file.program(db));
+    let env = ProgramEnvironment::from_file(file);
+    let crate::place::Place::Defined(class) = crate::place::imported_symbol(
+        db,
+        &env,
+        crate::place::ModuleGlobals::File(module),
+        name,
+        None,
+    )
+    .place
+    else {
+        return None;
+    };
+    match class.ty {
+        Type::ClassLiteral(class) => Some(class),
+        _ => None,
+    }
+}
+
+/// whether `ty` is an instance of `class` or of a subclass of it
+pub(super) fn is_instance_of<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+    class: ClassLiteral<'db>,
+) -> bool {
+    ty.nominal_class(db, env).is_some_and(|nominal| {
+        nominal
+            .iter_mro(db)
+            .filter_map(ClassBase::into_class)
+            .any(|base| base.class_literal(db) == class)
+    })
+}
+
+/// the functions a module binds at module level that pytest registers under the name a
+/// `hookimpl(specname=...)` decorator gives, each with that name, `None` when it is not a literal
+#[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct SpecnamedHooks<'db> {
+    hooks: Box<[(Option<Name>, Definition<'db>)]>,
+}
+
+impl<'db> SpecnamedHooks<'db> {
+    /// every function registered under a hook
+    pub(super) fn implementing_any(&self) -> impl Iterator<Item = Definition<'db>> + '_ {
+        self.hooks.iter().map(|(_, definition)| *definition)
+    }
+
+    /// the functions that may implement the hook `hook`
+    pub(super) fn implementing<'a>(
+        &'a self,
+        hook: &'a str,
+    ) -> impl Iterator<Item = Definition<'db>> + 'a {
+        self.hooks
+            .iter()
+            .filter(move |(specname, _)| specname.as_ref().is_none_or(|specname| specname == hook))
+            .map(|(_, definition)| *definition)
+    }
+}
+
+/// the functions `file` binds at module level under a hook name of their decorator's (see
+/// [`SpecnamedHooks`])
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+pub(super) fn specnamed_hooks<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> SpecnamedHooks<'db> {
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let index = ty_python_core::semantic_index(db, file);
+    let env = ProgramEnvironment::from_file(file);
+    let mut hooks = Vec::new();
+    let mut statements: Vec<&ast::Stmt> = module.suite().iter().collect();
+    while let Some(statement) = statements.pop() {
+        match statement {
+            // pytest registers no attribute of a plugin whose name does not start with `pytest_`
+            // as a hook, whatever its marker says (`PytestPluginManager.parse_hookimpl_opts`)
+            ast::Stmt::FunctionDef(function) if function.name.starts_with("pytest_") => {
+                let Some(definition) = index
+                    .try_definitions(ast::AnyNodeRef::from(statement))
+                    .and_then(|definitions| definitions.first().copied())
+                else {
+                    continue;
+                };
+                for decorator in &function.decorator_list {
+                    let ast::Expr::Call(call) = &decorator.expression else {
+                        continue;
+                    };
+                    let Some(specname) = call.arguments.find_keyword("specname") else {
+                        continue;
+                    };
+                    if !is_hookimpl_marker(
+                        db,
+                        &env,
+                        definition,
+                        super::decorator_expression_type(db, definition, &call.func),
+                    ) {
+                        continue;
+                    }
+                    let specname = match &specname.value {
+                        ast::Expr::StringLiteral(literal) => {
+                            Some(Name::new(literal.value.to_str()))
+                        }
+                        _ => None,
+                    };
+                    hooks.push((specname, definition));
+                }
+            }
+            ast::Stmt::If(node) => {
+                statements.extend(&node.body);
+                for clause in &node.elif_else_clauses {
+                    statements.extend(&clause.body);
+                }
+            }
+            ast::Stmt::Try(node) => {
+                statements.extend(&node.body);
+                statements.extend(&node.orelse);
+                statements.extend(&node.finalbody);
+                for handler in &node.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    statements.extend(&handler.body);
+                }
+            }
+            ast::Stmt::With(node) => statements.extend(&node.body),
+            _ => {}
+        }
+    }
+    SpecnamedHooks {
+        hooks: hooks.into_boxed_slice(),
+    }
+}
+
+/// the definitions of the hook `hook` the module `file` binds once it has run: those bound to the
+/// hook's name, and the functions a `hookimpl(specname=...)` decorator registers under it. `None`
+/// when what the name holds is not read
+pub(super) fn module_hook_definitions<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    hook: &str,
+) -> Option<Vec<Definition<'db>>> {
+    let mut definitions = if binds_symbol(db, file, hook) {
+        super::marks::module_definitions(db, file, hook)?
+    } else {
+        Vec::new()
+    };
+    for definition in specnamed_hooks(db, file).implementing(hook) {
+        if !definitions.contains(&definition) {
+            definitions.push(definition);
+        }
+    }
+    Some(definitions)
 }

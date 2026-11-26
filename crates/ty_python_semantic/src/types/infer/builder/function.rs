@@ -962,6 +962,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn check_pytest_function(&self, function_node: &ast::StmtFunctionDef) {
         let env = self.program_environment();
         let db = self.db();
+        // what this checks is only ever reported, and nothing is reported for a file that is not
+        // checked, whose functions' bodies are still inferred for what they return
+        if !db.should_check_file(self.file()) {
+            return;
+        }
         let Some(function) = self.current_function_type() else {
             return;
         };
@@ -998,12 +1003,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 let mut diagnostic = builder.into_diagnostic(format_args!(
                     "No fixture named `{name}` is defined for the test collected under `{node}`"
                 ));
-                if let Some(class) = class {
-                    let class_module =
-                        parsed_module(db, class.program_file(db).python_file(db)).load(db);
+                if let Some(binding) = class {
+                    let binding_module =
+                        parsed_module(db, binding.program_file(db).python_file(db)).load(db);
                     diagnostic.annotate(
-                        Annotation::secondary(Span::from(class.focus_range(db, &class_module)))
-                            .message("the test is collected under this class"),
+                        Annotation::secondary(Span::from(binding.focus_range(db, &binding_module)))
+                            .message("pytest collects the test through this name"),
                     );
                 }
             }

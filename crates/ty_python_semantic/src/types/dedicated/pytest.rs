@@ -20,7 +20,7 @@
 use ruff_db::files::FilePath;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
-use ruff_python_ast::{self as ast};
+use ruff_python_ast::{self as ast, HasNodeIndex};
 use rustc_hash::FxHashSet;
 use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::definition::{Definition, DefinitionKind};
@@ -182,7 +182,7 @@ pub(in crate::types) fn is_fixture_request<'db>(
     name: &Name,
 ) -> bool {
     requested_fixture_names(db, function).contains(name)
-        && !parametrized_names(db, function).contains(name)
+        && !parametrized_names(db, function).may_pass(name)
 }
 
 /// the fixtures a fixture request resolves to
@@ -242,8 +242,8 @@ pub(in crate::types) fn lookup_fixture<'db>(
 
 /// where pytest collects `function`, a test, with nothing to give it `name`, though the request
 /// resolves where it collects it otherwise: pytest fails the test collected there. that is the
-/// innermost class it collects it under, by its name and definition, or the module it collects it
-/// from, by its name
+/// node's id as pytest spells it, the module's path then the names it finds the classes by, and the
+/// binding it finds the innermost class through
 pub(in crate::types) fn missing_under<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
@@ -252,15 +252,24 @@ pub(in crate::types) fn missing_under<'db>(
     let node = fixture_lookup(db, function, name.clone())
         .missing_under
         .as_ref()?;
-    if let Some(class) = node.classes.first()
-        && let DefinitionKind::Class(class_ref) = class.kind(db)
-    {
-        let module = parsed_module(db, class.python_file(db)).load(db);
-        return Some((class_ref.node(&module).name.to_string(), Some(*class)));
+    let path = node.module.file(db).path(db).as_system_path()?;
+    let relative = node
+        .module
+        .program(db)
+        .search_paths(db)
+        .first_party_roots()
+        .find_map(|root| path.strip_prefix(root).ok())
+        .map_or_else(
+            || path.file_name().unwrap_or_default().to_string(),
+            |relative| relative.as_str().replace('\\', "/"),
+        );
+    let mut id = relative;
+    for binding in node.bindings.iter().rev() {
+        let symbol = binding.place(db).as_symbol()?;
+        id.push_str("::");
+        id.push_str(place_table(db, binding.scope(db)).symbol(symbol).name());
     }
-    let name = file_to_module(db, node.module.resolver_file(db))
-        .map(|module| module.name(db).to_string())?;
-    Some((name, None))
+    Some((id, node.bindings.first().copied()))
 }
 
 /// what a request resolves to, with a node pytest collects the requesting test under that does
@@ -297,10 +306,12 @@ fn fixture_lookup<'db>(
     let definition = function.definition(db);
     let role = function_framework_role(db, function);
     let mut missing_under = None;
+    // whether a node pytest's default run certainly collects the test under fails it
+    let mut fails_certainly = false;
     let lookups: Vec<NodeLookup<'db>> = match role {
         Some(FunctionFrameworkRole::PytestTest) => nodes::test_nodes(db, definition)
             .iter()
-            .map(|node| {
+            .map(|(node, certain)| {
                 let lookup = lookup_at_node(
                     db,
                     env,
@@ -310,11 +321,13 @@ fn fixture_lookup<'db>(
                     &Requester::Function(function),
                     false,
                 );
-                // every node of a test is one pytest certainly collects it under
-                if missing_under.is_none()
-                    && matches!(lookup, NodeLookup::Lookup(FixtureLookup::Missing))
-                {
-                    missing_under = Some(node.clone());
+                // a node the test is collected under only maybe types its requests, but never
+                // fails them
+                if *certain && matches!(lookup, NodeLookup::Lookup(FixtureLookup::Missing)) {
+                    fails_certainly = true;
+                    if missing_under.is_none() {
+                        missing_under = Some(node.clone());
+                    }
                 }
                 lookup
             })
@@ -351,6 +364,12 @@ fn fixture_lookup<'db>(
             if role == Some(FunctionFrameworkRole::PytestFixture)
                 && (!is_test_file(db, function.program_file(db))
                     || requesters::requesters_may_supply(db, env, function, name)) =>
+        {
+            FixtureLookup::Undetermined
+        }
+        // a test missing the name everywhere it may be collected fails only where it certainly is
+        Some(FixtureLookup::Missing)
+            if role == Some(FunctionFrameworkRole::PytestTest) && !fails_certainly =>
         {
             FixtureLookup::Undetermined
         }
@@ -440,6 +459,10 @@ fn lookup_at_node<'db>(
     requester: &Requester<'_, 'db>,
     is_own_name: bool,
 ) -> NodeLookup<'db> {
+    // a class that is not seen may give the tests any fixture
+    if node.open {
+        return NodeLookup::Lookup(FixtureLookup::Undetermined);
+    }
     let classes = &*node.classes;
     let definition = function.definition(db);
     let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((node.module, true))
@@ -884,9 +907,7 @@ fn marked_names<'db>(
             {
                 return None;
             }
-            if let Some(marker) = parametrize_marker(db, env, class, decorator) {
-                names.extend(marker.direct_names());
-            }
+            names.extend(decorator_passed_names(db, env, class, decorator));
         }
         let body = semantic_index(db, class.program_file(db))
             .node_scope(NodeWithScopeRef::Class(class_node))
@@ -898,24 +919,97 @@ fn marked_names<'db>(
     Some(names.into_boxed_slice())
 }
 
-/// whether `decorator` of the function or class `definition` defines is a pytest mark
+/// whether `decorator` of the function or class `definition` defines is certainly a pytest mark,
+/// written where it is used or held by a variable, which stores itself on what it decorates and
+/// gives it back
 fn is_mark(
     db: &dyn Db,
     env: &ProgramEnvironment<'_>,
     definition: Definition<'_>,
     decorator: &ast::Decorator,
 ) -> bool {
-    let callee = match &decorator.expression {
-        ast::Expr::Call(call) => call.func.as_ref(),
-        expression => expression,
+    marks::read_mark(db, env, definition, &decorator.expression, &mut |_, _| {})
+        == marks::MarkReading::Read
+}
+
+/// the names a mark passes a test directly
+pub(super) enum MarkDirect {
+    /// the expression is no mark
+    NotAMark,
+    Names(Vec<Name>),
+    /// a `parametrize` mark whose names are not read, or a mark that is not read
+    Any,
+}
+
+/// the names the mark `mark`, written in the scope of `definition`, passes a test directly: those
+/// of a `parametrize` mark (see [`marks::read_mark`]). values of it that pass different names may
+/// pass any
+pub(super) fn mark_direct_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    mark: &ast::Expr,
+) -> MarkDirect {
+    let mut agreed: Option<Vec<Name>> = None;
+    let mut any = false;
+    let reading = marks::read_mark(db, env, definition, mark, &mut |name, arguments| {
+        let passed = if name == "parametrize" {
+            parametrize_direct_names(db, arguments)
+        } else {
+            Some(Vec::new())
+        };
+        match (passed, &agreed) {
+            (None, _) => any = true,
+            (Some(passed), Some(agreed)) if *agreed != passed => any = true,
+            (Some(_), Some(_)) => {}
+            (Some(passed), None) => agreed = Some(passed),
+        }
+    });
+    match reading {
+        marks::MarkReading::NotAMark => MarkDirect::NotAMark,
+        marks::MarkReading::Unreadable => MarkDirect::Any,
+        marks::MarkReading::Read if any => MarkDirect::Any,
+        marks::MarkReading::Read => MarkDirect::Names(agreed.unwrap_or_default()),
+    }
+}
+
+/// the names a `parametrize` mark given `arguments` passes directly, or `None` when they are not
+/// read
+fn parametrize_direct_names<'db>(
+    db: &'db dyn Db,
+    arguments: &marks::MarkArguments<'_, 'db>,
+) -> Option<Vec<Name>> {
+    if arguments.is_unreadable() {
+        return None;
+    }
+    let (_, argnames) = arguments.value("argnames", 0)?;
+    let names = parametrize_names(argnames)?;
+    let indirect = match arguments.value("indirect", 2) {
+        Some((definition, indirect)) => Indirect::of_value(db, indirect, &|expression| {
+            Some(decorator_expression_type(db, definition, expression))
+        }),
+        None => Indirect::None,
     };
-    callee.as_attribute_expr().is_some_and(|mark| {
-        is_mark_generator(
-            db,
-            env,
-            decorator_expression_type(db, definition, mark.value.as_ref()),
-        )
-    })
+    Some(
+        names
+            .into_iter()
+            .filter(|name| indirect.may_pass_directly(name))
+            .collect(),
+    )
+}
+
+/// the names `decorator` of the function or class `definition` defines passes directly, as a
+/// `parametrize` mark written there or held by a variable whose names are read
+pub(super) fn decorator_passed_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    decorator: &ast::Decorator,
+) -> Vec<Name> {
+    match mark_direct_names(db, env, definition, &decorator.expression) {
+        MarkDirect::Names(names) => names,
+        MarkDirect::NotAMark | MarkDirect::Any => Vec::new(),
+    }
 }
 
 /// the type of `expression`, part of a decorator of the function or class `definition` defines
@@ -931,29 +1025,794 @@ pub(super) fn decorator_expression_type<'db>(
     expression: &ast::Expr,
 ) -> Type<'db> {
     match definition.kind(db) {
+        // an expression of the function's body is typed where it is
         DefinitionKind::Function(_) => function_known_decorators(db, definition)
             .expression_type(expression)
-            .unwrap_or_else(Type::unknown),
+            .unwrap_or_else(|| definition_expression_type(db, definition, expression)),
+        // an unpacking types the value it unpacks on its own
+        DefinitionKind::Assignment(assignment) if let Some(unpack) = assignment.unpack() => {
+            crate::types::infer::infer_expression_types(
+                db,
+                unpack.value(db).expression(),
+                crate::types::TypeContext::default(),
+            )
+            .try_expression_type(expression)
+            .unwrap_or_else(Type::unknown)
+        }
         _ => definition_expression_type(db, definition, expression),
     }
 }
 
+/// the functions `expression`, written in the scope of `definition`, may resolve to when it is
+/// applied as a decorator, those of the standard library left out: a function it holds, or what a
+/// call of one returns. `None` when what it holds is not read
+pub(super) fn decorator_functions<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    expression: &ast::Expr,
+    depth: usize,
+) -> Option<Vec<Definition<'db>>> {
+    if depth > 8 {
+        return None;
+    }
+    let held = match expression {
+        ast::Expr::Name(name) => {
+            marks::reaching_definitions(db, definition.program_file(db), name)?
+        }
+        ast::Expr::Attribute(attribute) => {
+            let Type::ModuleLiteral(module) =
+                decorator_expression_type(db, definition, &attribute.value)
+            else {
+                return None;
+            };
+            let file = module.module(db).file(db)?;
+            let file = ProgramFile::new(db, file, definition.program_file(db).program(db));
+            marks::module_definitions(db, file, attribute.attr.id())?
+        }
+        // a decorator factory: what the functions called return
+        ast::Expr::Call(call) => {
+            let mut returned = Vec::new();
+            for factory in decorator_functions(db, definition, &call.func, depth + 1)? {
+                returned.extend(returned_functions(db, factory)?);
+            }
+            return Some(returned);
+        }
+        _ => return None,
+    };
+    let mut functions = Vec::new();
+    for held in held {
+        if is_standard_library_definition(db, held) {
+            continue;
+        }
+        let module = parsed_module(db, held.python_file(db)).load(db);
+        match held.kind(db) {
+            DefinitionKind::Function(_) => functions.push(held),
+            DefinitionKind::Assignment(assignment) => {
+                functions.extend(decorator_functions(
+                    db,
+                    held,
+                    assignment.value(&module),
+                    depth + 1,
+                )?);
+            }
+            // an import is read through the module it imports from
+            DefinitionKind::ImportFrom(import) => {
+                let program_file = held.program_file(db);
+                let importing = ty_module_resolver::ImportingFile::File(
+                    program_file.file(db),
+                    program_file.resolver_environment(db),
+                );
+                let name = ty_module_resolver::ModuleName::from_import_statement(
+                    db,
+                    importing,
+                    import.import(&module),
+                )
+                .ok()?;
+                let module_file =
+                    ty_module_resolver::resolve_module(db, importing, &name)?.file(db)?;
+                let module_file = ProgramFile::new(db, module_file, program_file.program(db));
+                for source in
+                    marks::module_definitions(db, module_file, &import.alias(&module).name.id)?
+                {
+                    if is_standard_library_definition(db, source) {
+                        continue;
+                    }
+                    match source.kind(db) {
+                        DefinitionKind::Function(_) => functions.push(source),
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(functions)
+}
+
+/// the functions the function `factory` defines and returns, or `None` when it may return
+/// anything else
+fn returned_functions<'db>(
+    db: &'db dyn Db,
+    factory: Definition<'db>,
+) -> Option<Vec<Definition<'db>>> {
+    let DefinitionKind::Function(function) = factory.kind(db) else {
+        return None;
+    };
+    if factory.file(db).is_stub(db) {
+        return None;
+    }
+    let module = parsed_module(db, factory.python_file(db)).load(db);
+    let node = function.node(&module);
+    let mut returns = Vec::new();
+    ruff_python_ast::statement_visitor::StatementVisitor::visit_body(
+        &mut ReturnedValues {
+            values: &mut returns,
+        },
+        &node.body,
+    );
+    let mut functions = Vec::new();
+    for value in returns {
+        let ast::Expr::Name(name) = value else {
+            return None;
+        };
+        for held in marks::reaching_definitions(db, factory.program_file(db), name)? {
+            match held.kind(db) {
+                DefinitionKind::Function(_) => functions.push(held),
+                _ => return None,
+            }
+        }
+    }
+    Some(functions)
+}
+
+/// whether the function `function` defines returns what it is given as its first parameter, and
+/// nothing else
+pub(super) fn returns_first_parameter<'db>(db: &'db dyn Db, function: Definition<'db>) -> bool {
+    let DefinitionKind::Function(node) = function.kind(db) else {
+        return false;
+    };
+    if function.file(db).is_stub(db) {
+        return false;
+    }
+    let module = parsed_module(db, function.python_file(db)).load(db);
+    let node = node.node(&module);
+    let Some(first) = node
+        .parameters
+        .posonlyargs
+        .iter()
+        .chain(&node.parameters.args)
+        .next()
+    else {
+        return false;
+    };
+    let mut returns = Vec::new();
+    ruff_python_ast::statement_visitor::StatementVisitor::visit_body(
+        &mut ReturnedValues {
+            values: &mut returns,
+        },
+        &node.body,
+    );
+    !returns.is_empty()
+        && returns.iter().all(|value| {
+            let ast::Expr::Name(name) = value else {
+                return false;
+            };
+            name.id == first.name().id
+                && marks::reaching_definitions(db, function.program_file(db), name).is_some_and(
+                    |held| {
+                        held.iter()
+                            .all(|held| matches!(held.kind(db), DefinitionKind::Parameter(_)))
+                    },
+                )
+        })
+}
+
+/// the values a function body returns, not counting those of the functions it defines
+struct ReturnedValues<'a, 'ast> {
+    values: &'a mut Vec<&'ast ast::Expr>,
+}
+
+impl<'ast> ruff_python_ast::statement_visitor::StatementVisitor<'ast> for ReturnedValues<'_, 'ast> {
+    fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+        match statement {
+            ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => {}
+            ast::Stmt::Return(ast::StmtReturn {
+                value: Some(value), ..
+            }) => self.values.push(value),
+            statement => ruff_python_ast::statement_visitor::walk_stmt(self, statement),
+        }
+    }
+}
+
+/// whether `callee` is the function or class the module `module` binds to `name`, resolved there
+pub(super) fn is_known_module_symbol<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+    module: KnownModule,
+    name: &str,
+) -> bool {
+    let crate::place::Place::Defined(place) = known_module_symbol(db, env, module, name).place
+    else {
+        return false;
+    };
+    match (callee, place.ty) {
+        (Type::ClassLiteral(callee), Type::ClassLiteral(symbol)) => callee == symbol,
+        (callee, symbol) => callable_definition(db, callee)
+            .is_some_and(|callee| Some(callee) == callable_definition(db, symbol)),
+    }
+}
+
+/// the definition of the function a value of `ty` calls, bound to an instance or not
+pub(super) fn callable_definition<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<Definition<'db>> {
+    match ty {
+        Type::FunctionLiteral(function) => Some(function.definition(db)),
+        Type::BoundMethod(method) => Some(method.function(db)?.definition(db)),
+        _ => None,
+    }
+}
+
+/// the name of the method of the builtin `list` class `callee` is, bound to a list or not: the
+/// function a `list` resolves that name to, wherever in its hierarchy that is defined
+pub(super) fn list_method_name<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+) -> Option<&'db Name> {
+    let definition = callable_definition(db, callee)?;
+    let symbol = definition.place(db).as_symbol()?;
+    let name = place_table(db, definition.scope(db)).symbol(symbol).name();
+    let crate::place::Place::Defined(list) =
+        known_module_symbol(db, env, KnownModule::Builtins, "list").place
+    else {
+        return None;
+    };
+    let crate::place::Place::Defined(member) = list.ty.member(db, env, name).place else {
+        return None;
+    };
+    (callable_definition(db, member.ty) == Some(definition)).then_some(name)
+}
+
+/// whether `callee` is the method `name` of a `list` (see [`list_method_name`])
+pub(super) fn is_list_method<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+    name: &str,
+) -> bool {
+    list_method_name(db, env, callee).is_some_and(|method| method == name)
+}
+
+/// whether `program_file` is a module of the standard library
+pub(super) fn is_standard_library(db: &dyn Db, program_file: ProgramFile<'_>) -> bool {
+    file_to_module(db, program_file.resolver_file(db)).is_some_and(|module| {
+        module
+            .search_path(db)
+            .is_some_and(ty_module_resolver::SearchPath::is_standard_library)
+    })
+}
+
+/// whether a value of `ty` is a function, class or instance of a class of the standard library
+fn is_standard_library_value<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> bool {
+    let file = match ty {
+        Type::FunctionLiteral(function) => function.program_file(db),
+        Type::BoundMethod(method) => match method.function(db) {
+            Some(function) => function.program_file(db),
+            None => return false,
+        },
+        Type::ClassLiteral(class) => class.program_file(db),
+        ty => match ty.nominal_class(db, env) {
+            Some(class) => class.class_literal(db).program_file(db),
+            None => return false,
+        },
+    };
+    is_standard_library(db, file)
+}
+
+/// whether `definition` is one of the standard library's
+fn is_standard_library_definition<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    is_standard_library(db, definition.program_file(db))
+}
+
+/// whether the mark `mark`, written in the scope of `definition`, may have pytest skip a test before
+/// it sets the test's fixtures up: a `skip` mark, a `skipif` mark whose condition may hold, or an
+/// `xfail` mark whose `run` may be false. an expression that is not a mark gives no mark, and a mark
+/// that is not read may be any
+pub(super) fn mark_may_skip(
+    db: &dyn Db,
+    env: &ProgramEnvironment<'_>,
+    definition: Definition<'_>,
+    mark: &ast::Expr,
+) -> bool {
+    let mut may_skip = false;
+    let reading = marks::read_mark(db, env, definition, mark, &mut |name, arguments| {
+        may_skip |= arguments_may_skip(db, env, name, arguments);
+    });
+    match reading {
+        marks::MarkReading::NotAMark => false,
+        marks::MarkReading::Unreadable => true,
+        marks::MarkReading::Read => may_skip,
+    }
+}
+
+/// whether the mark `name`, given `arguments`, may have pytest skip a test (see [`mark_may_skip`])
+fn arguments_may_skip<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    name: &str,
+    arguments: &marks::MarkArguments<'_, 'db>,
+) -> bool {
+    match name {
+        "skip" => true,
+        // pytest skips when any condition holds, and with none given
+        "skipif" => {
+            if arguments.is_unreadable() {
+                return true;
+            }
+            let conditions = mark_conditions(arguments);
+            conditions.is_empty()
+                || conditions.iter().any(|(definition, condition)| {
+                    !marks::runtime_condition(db, env, *definition, condition).is_always_false()
+                })
+        }
+        // pytest skips a test given no parameter sets, and runs each set under its own marks
+        "parametrize" => {
+            if arguments.is_unreadable() {
+                return true;
+            }
+            arguments
+                .value("argvalues", 1)
+                .is_none_or(|(definition, argvalues)| {
+                    every_parameter_set_may_skip(db, env, definition, argvalues, 0)
+                })
+        }
+        // an `xfail` whose conditions are all false does not apply
+        "xfail" => {
+            if arguments.is_unreadable() {
+                return true;
+            }
+            let conditions = mark_conditions(arguments);
+            if !conditions.is_empty()
+                && conditions.iter().all(|(definition, condition)| {
+                    marks::runtime_condition(db, env, *definition, condition).is_always_false()
+                })
+            {
+                return false;
+            }
+            arguments.keyword("run").is_some_and(|(definition, run)| {
+                !marks::runtime_condition(db, env, definition, run).is_always_true()
+            })
+        }
+        _ => false,
+    }
+}
+
+/// the conditions of a `skipif` or `xfail` mark given `arguments`: its `condition` keyword when it
+/// is given, which pytest then reads alone, and otherwise its positional arguments
+/// (`_pytest.skipping.evaluate_skip_marks`)
+fn mark_conditions<'a, 'db>(
+    arguments: &marks::MarkArguments<'a, 'db>,
+) -> Vec<(Definition<'db>, &'a ast::Expr)> {
+    match arguments.keyword("condition") {
+        Some(condition) => vec![condition],
+        None => arguments.positional().to_vec(),
+    }
+}
+
+/// whether every parameter set `argvalues`, the values of a `parametrize` mark written in the
+/// scope of `definition`, may have pytest skip the test: there are none, or each may (see
+/// [`parameter_set_may_skip`]). a list or tuple display is read, also through a name that holds
+/// one, and anything else may skip
+fn every_parameter_set_may_skip<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    argvalues: &ast::Expr,
+    depth: usize,
+) -> bool {
+    let sets = match argvalues {
+        ast::Expr::List(list) => &list.elts,
+        ast::Expr::Tuple(tuple) => &tuple.elts,
+        ast::Expr::Name(name) if depth < 8 => {
+            let Some(held) = marks::reaching_definitions(db, definition.program_file(db), name)
+            else {
+                return true;
+            };
+            return held.is_empty()
+                || held.iter().any(|held| {
+                    let module = parsed_module(db, held.python_file(db)).load(db);
+                    plugins::assigned_value(db, *held, &module).is_none_or(|value| {
+                        every_parameter_set_may_skip(db, env, *held, value, depth + 1)
+                    })
+                });
+        }
+        _ => return true,
+    };
+    sets.iter()
+        .all(|set| parameter_set_may_skip(db, env, definition, set))
+}
+
+/// whether `callee`, written in the scope of `definition`, is `pytest.param`
+fn is_pytest_param<'db>(db: &'db dyn Db, definition: Definition<'db>, callee: &ast::Expr) -> bool {
+    is_known_module_symbol(
+        db,
+        &ProgramEnvironment::from_file(definition.program_file(db)),
+        decorator_expression_type(db, definition, callee),
+        KnownModule::Pytest,
+        "param",
+    )
+}
+
+/// whether the parameter set `set`, written in the scope of `definition`, may have pytest skip the
+/// test: a `pytest.param` whose marks may skip it or are not read, or a value that may be a
+/// `ParameterSet` the checker does not read
+fn parameter_set_may_skip<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    set: &ast::Expr,
+) -> bool {
+    if set.is_starred_expr() {
+        return true;
+    }
+    if let ast::Expr::Call(call) = set
+        && is_pytest_param(db, definition, &call.func)
+    {
+        if call
+            .arguments
+            .keywords
+            .iter()
+            .any(|keyword| keyword.arg.is_none())
+        {
+            return true;
+        }
+        return match call
+            .arguments
+            .find_keyword("marks")
+            .map(|keyword| &keyword.value)
+        {
+            None => false,
+            Some(ast::Expr::List(list)) => list
+                .elts
+                .iter()
+                .any(|mark| mark.is_starred_expr() || mark_may_skip(db, env, definition, mark)),
+            Some(ast::Expr::Tuple(tuple)) => tuple
+                .elts
+                .iter()
+                .any(|mark| mark.is_starred_expr() || mark_may_skip(db, env, definition, mark)),
+            Some(mark) => {
+                let mut read = false;
+                let reading =
+                    marks::read_mark(db, env, definition, mark, &mut |name, arguments| {
+                        read |= arguments_may_skip(db, env, name, arguments);
+                    });
+                // what is not one mark, such as a name holding a list of them, is not read
+                reading != marks::MarkReading::Read || read
+            }
+        };
+    }
+    // a value of no more precise a type than `object` may be one
+    may_be(db, decorator_expression_type(db, definition, set), &|ty| {
+        ty.is_dynamic()
+            || ty.nominal_class(db, env).is_some_and(|class| {
+                class.is_object(db)
+                    || is_known_module_symbol(
+                        db,
+                        env,
+                        Type::ClassLiteral(class.class_literal(db)),
+                        KnownModule::PytestMarkStructures,
+                        "ParameterSet",
+                    )
+            })
+    })
+}
+
+/// hands `visit` each mark the `pytestmark` a module or class body binds holds, with the
+/// definition whose scope it is written in. `false` when what it holds is not read: anything but
+/// a mark, or a list or tuple display of them, maybe joined with `+` or held by a name
+pub(super) fn pytestmark_elements<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    visit: &mut dyn FnMut(Definition<'db>, &ast::Expr),
+) -> bool {
+    let table = place_table(db, scope);
+    let Some(symbol) = table
+        .symbol_id("pytestmark")
+        .filter(|symbol| table.symbol(*symbol).is_bound())
+    else {
+        return true;
+    };
+    let mut definitions = Vec::new();
+    for binding in use_def_map(db, scope).end_of_scope_symbol_bindings(symbol) {
+        if let ty_python_core::definition::DefinitionState::Defined(definition) = binding.binding
+            && marks::definition_may_run(db, definition)
+            && !definitions.contains(&definition)
+        {
+            definitions.push(definition);
+        }
+    }
+    if definitions.is_empty() {
+        return false;
+    }
+    let mut read = true;
+    let mut holders = vec![Name::new_static("pytestmark")];
+    for marks in &definitions {
+        let held = held_marks(db, *marks);
+        read &= held.read;
+        for holder in &held.holders {
+            if !holders.contains(holder) {
+                holders.push(holder.clone());
+            }
+        }
+        for element in &held.elements {
+            let module = parsed_module(db, element.definition.python_file(db)).load(db);
+            if let Ok(mark) = <&ast::Expr>::try_from(module.get_by_index(element.node)) {
+                visit(element.definition, mark);
+            }
+        }
+    }
+    holders.sort();
+    read && !list_may_be_mutated(db, scope.program_file(db), holders.into_boxed_slice())
+}
+
+/// the marks the value `definition` assigns holds, each with the definition whose value holds it,
+/// and the names the list is held under on the way to them
+#[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+struct HeldMarks<'db> {
+    elements: Box<[HeldElement<'db>]>,
+    holders: Box<[Name]>,
+    /// `false` when what the value holds is not read: anything but a mark, or a list or tuple
+    /// display of them, maybe joined with `+` or held by a name
+    read: bool,
+}
+
+/// an element of a list of marks, in the module of the definition whose value holds it
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+struct HeldElement<'db> {
+    definition: Definition<'db>,
+    node: ast::NodeIndex,
+}
+
+/// the marks the value `definition` assigns holds (see [`HeldMarks`]). a name read among a list's
+/// own definitions, as a loop may, starts a fixpoint from a list that is not read
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| HeldMarks::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn held_marks<'db>(db: &'db dyn Db, definition: Definition<'db>) -> HeldMarks<'db> {
+    fn collect<'db>(
+        db: &'db dyn Db,
+        definition: Definition<'db>,
+        value: &ast::Expr,
+        elements: &mut Vec<HeldElement<'db>>,
+        holders: &mut Vec<Name>,
+    ) -> bool {
+        let push = |elements: &mut Vec<_>, element: HeldElement<'db>| {
+            if !elements.contains(&element) {
+                elements.push(element);
+            }
+        };
+        match value {
+            ast::Expr::List(ast::ExprList { elts, .. })
+            | ast::Expr::Tuple(ast::ExprTuple { elts, .. }) => {
+                for mark in elts {
+                    push(
+                        elements,
+                        HeldElement {
+                            definition,
+                            node: mark.node_index().load(),
+                        },
+                    );
+                }
+                !elts.iter().any(ast::Expr::is_starred_expr)
+            }
+            ast::Expr::BinOp(ast::ExprBinOp {
+                left,
+                op: ast::Operator::Add,
+                right,
+                ..
+            }) => {
+                collect(db, definition, left, elements, holders)
+                    && collect(db, definition, right, elements, holders)
+            }
+            // a name holding a list of marks, which a single mark held by a name is not
+            ast::Expr::Name(name)
+                if !may_be_mark_decorator(
+                    db,
+                    &ProgramEnvironment::from_file(definition.program_file(db)),
+                    decorator_expression_type(db, definition, value),
+                ) =>
+            {
+                let Some(held) = marks::reaching_definitions(db, definition.program_file(db), name)
+                else {
+                    return false;
+                };
+                if !holders.contains(&name.id) {
+                    holders.push(name.id.clone());
+                }
+                let mut read = !held.is_empty();
+                for held in held {
+                    let marks = held_marks(db, held);
+                    read &= marks.read;
+                    for element in &marks.elements {
+                        push(elements, *element);
+                    }
+                    for holder in &marks.holders {
+                        if !holders.contains(holder) {
+                            holders.push(holder.clone());
+                        }
+                    }
+                }
+                read
+            }
+            mark => {
+                push(
+                    elements,
+                    HeldElement {
+                        definition,
+                        node: mark.node_index().load(),
+                    },
+                );
+                true
+            }
+        }
+    }
+
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let mut elements = Vec::new();
+    let mut holders = Vec::new();
+    let read = plugins::assigned_value(db, definition, &module)
+        .is_some_and(|value| collect(db, definition, value, &mut elements, &mut holders));
+    HeldMarks {
+        elements: elements.into_boxed_slice(),
+        holders: holders.into_boxed_slice(),
+        read,
+    }
+}
+
+/// whether the list the names `holders` hold may be changed after it is made: a use of one of them,
+/// or of a name that comes to hold it too, other than handing it to another name, such as
+/// `pytestmark.append(...)` or `holder[0] = ...`, an augmented assignment to one, a read of a
+/// `pytestmark` attribute, which may change a class's, or a call of the builtin `globals`, `vars`
+/// or `locals`, which hands out the namespace that holds it. a list handed to an attribute or an
+/// item, as `ns.marks = pytestmark` does, may be changed through it
+#[allow(
+    clippy::needless_pass_by_value,
+    clippy::boxed_local,
+    reason = "Salsa requires owned query keys, and lint expectations cannot observe diagnostics from the generated function"
+)]
+#[salsa::tracked(returns(copy), heap_size = ruff_memory_usage::heap_size)]
+fn list_may_be_mutated<'db>(db: &'db dyn Db, file: ProgramFile<'db>, holders: Box<[Name]>) -> bool {
+    struct Uses<'db> {
+        db: &'db dyn Db,
+        file: ProgramFile<'db>,
+        holders: Vec<Name>,
+        /// the names whose loads hand the list to another name, by the range of the load
+        forwarding: Vec<ruff_text_size::TextRange>,
+        mutated: bool,
+    }
+
+    impl Uses<'_> {
+        /// whether `callee` may be the builtin `globals`, `vars` or `locals` (see
+        /// [`marks::may_be_builtin`])
+        fn is_namespace_builtin(&self, callee: &ast::Expr) -> bool {
+            ["globals", "vars", "locals"]
+                .iter()
+                .any(|builtin| marks::names_builtin(self.db, self.file, callee, builtin))
+        }
+    }
+
+    impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for Uses<'_> {
+        fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+            if let ast::Stmt::AugAssign(assign) = statement
+                && let ast::Expr::Name(name) = assign.target.as_ref()
+                && self.holders.contains(&name.id)
+            {
+                self.mutated = true;
+            }
+            ruff_python_ast::visitor::walk_stmt(self, statement);
+        }
+
+        fn visit_expr(&mut self, expression: &'ast ast::Expr) {
+            match expression {
+                ast::Expr::Name(name)
+                    if name.ctx.is_load()
+                        && self.holders.contains(&name.id)
+                        && !self.forwarding.contains(&name.range) =>
+                {
+                    self.mutated = true;
+                }
+                ast::Expr::Attribute(attribute) if attribute.attr.as_str() == "pytestmark" => {
+                    self.mutated |= attribute.ctx.is_load() || attribute.ctx.is_del();
+                    ruff_python_ast::visitor::walk_expr(self, expression);
+                }
+                ast::Expr::Call(call) if self.is_namespace_builtin(&call.func) => {
+                    self.mutated = true;
+                }
+                expression => ruff_python_ast::visitor::walk_expr(self, expression),
+            }
+        }
+    }
+
+    /// the names a list held by `holders` is handed to, and the loads that hand it
+    struct Forwarding {
+        holders: Vec<Name>,
+        forwarding: Vec<ruff_text_size::TextRange>,
+    }
+
+    impl<'ast> ruff_python_ast::statement_visitor::StatementVisitor<'ast> for Forwarding {
+        fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+            let (targets, value): (Vec<&ast::Expr>, Option<&ast::Expr>) = match statement {
+                ast::Stmt::Assign(assign) => (assign.targets.iter().collect(), Some(&assign.value)),
+                ast::Stmt::AnnAssign(assign) => (vec![&*assign.target], assign.value.as_deref()),
+                statement => {
+                    ruff_python_ast::statement_visitor::walk_stmt(self, statement);
+                    return;
+                }
+            };
+            // a list handed to anything but a name is a use the names are not followed through
+            if let Some(ast::Expr::Name(source)) = value
+                && self.holders.contains(&source.id)
+                && targets.iter().all(|target| target.is_name_expr())
+            {
+                if !self.forwarding.contains(&source.range) {
+                    self.forwarding.push(source.range);
+                }
+                for target in targets {
+                    if let ast::Expr::Name(target) = target
+                        && !self.holders.contains(&target.id)
+                    {
+                        self.holders.push(target.id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    let mut forwarding = Forwarding {
+        holders: holders.to_vec(),
+        forwarding: Vec::new(),
+    };
+    // a name the list is handed to may hand it on in turn
+    loop {
+        let known = forwarding.holders.len();
+        ruff_python_ast::statement_visitor::StatementVisitor::visit_body(
+            &mut forwarding,
+            parsed.suite(),
+        );
+        if forwarding.holders.len() == known {
+            break;
+        }
+    }
+    let mut uses = Uses {
+        db,
+        file,
+        holders: forwarding.holders,
+        forwarding: forwarding.forwarding,
+        mutated: false,
+    };
+    ruff_python_ast::visitor::Visitor::visit_body(&mut uses, parsed.suite());
+    uses.mutated
+}
+
 /// whether `decorator` of the function or class `definition` defines is a `parametrize` mark whose
-/// names cannot be read
+/// names cannot be read, or a mark held in a way that is not read
 fn is_unreadable_parametrize(
     db: &dyn Db,
     env: &ProgramEnvironment<'_>,
     definition: Definition<'_>,
     decorator: &ast::Decorator,
 ) -> bool {
-    let ast::Expr::Call(call) = &decorator.expression else {
-        return false;
-    };
-    call.func
-        .as_attribute_expr()
-        .is_some_and(|mark| mark.attr.as_str() == "parametrize")
-        && is_mark(db, env, definition, decorator)
-        && parametrize_marker(db, env, definition, decorator).is_none()
+    matches!(
+        mark_direct_names(db, env, definition, &decorator.expression),
+        MarkDirect::Any
+    )
 }
 
 /// whether the `pytestmark` a module or class body binds may hold a `parametrize` mark
@@ -973,52 +1832,15 @@ fn pytestmark_direct_names<'db>(
     env: &ProgramEnvironment<'db>,
     scope: ScopeId<'db>,
 ) -> Option<Vec<Name>> {
-    let table = place_table(db, scope);
-    let Some(symbol) = table
-        .symbol_id("pytestmark")
-        .filter(|symbol| table.symbol(*symbol).is_bound())
-    else {
-        return Some(Vec::new());
-    };
-    let resolution = DefinitionResolution::from_bindings(
-        db,
-        use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
-    );
-    let [marks] = resolution.definitions() else {
-        return None;
-    };
-    let module = parsed_module(db, marks.python_file(db)).load(db);
-    let value = plugins::assigned_value(db, *marks, &module)?;
-    let elements = match value {
-        ast::Expr::List(list) => list.elts.as_slice(),
-        ast::Expr::Tuple(tuple) => tuple.elts.as_slice(),
-        mark => std::slice::from_ref(mark),
-    };
     let mut names = Vec::new();
-    for mark in elements {
-        if let ast::Expr::Call(call) = mark
-            && let Some(marker) = parametrize_call(db, env, *marks, call)
-        {
-            names.extend(marker.direct_names());
-            continue;
-        }
-        let mark = match mark {
-            ast::Expr::Call(call) => call.func.as_ref(),
-            mark => mark,
-        };
-        let is_other_mark = mark.as_attribute_expr().is_some_and(|mark| {
-            mark.attr.as_str() != "parametrize"
-                && is_mark_generator(
-                    db,
-                    env,
-                    definition_expression_type(db, *marks, mark.value.as_ref()),
-                )
-        });
-        if !is_other_mark {
-            return None;
-        }
-    }
-    Some(names)
+    let mut known = true;
+    let read = pytestmark_elements(db, scope, &mut |definition, mark| match mark_direct_names(
+        db, env, definition, mark,
+    ) {
+        MarkDirect::Names(passed) => names.extend(passed),
+        MarkDirect::NotAMark | MarkDirect::Any => known = false,
+    });
+    (read && known).then_some(names)
 }
 
 /// `true` if `ty` is an instance of pytest's `MarkGenerator` — the type of
@@ -1034,6 +1856,60 @@ fn is_mark_generator<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Ty
         && file_to_module(db, class.program_file(db).resolver_file(db))
             .and_then(|module| module.known(db))
             == Some(KnownModule::PytestMarkStructures)
+}
+
+/// whether `ty` is an instance of pytest's `MarkDecorator`, a mark, or of a subclass of it
+fn is_mark_decorator<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) -> bool {
+    ty.nominal_class(db, env).is_some_and(|class| {
+        class.iter_mro(db).any(|base| {
+            base.into_class()
+                .and_then(|base| base.static_class_literal(db))
+                .is_some_and(|(base, _)| {
+                    base.name(db).as_str() == "MarkDecorator"
+                        && file_to_module(db, base.program_file(db).resolver_file(db))
+                            .and_then(|module| module.known(db))
+                            == Some(KnownModule::PytestMarkStructures)
+                })
+        })
+    })
+}
+
+/// whether `ty` may be an instance of pytest's `MarkGenerator`: it is one, or a union or an
+/// intersection that may hold one. a type the checker cannot see into holds only what cannot be
+/// seen, as everywhere else: a decorator of that type may change the test's signature, which leaves
+/// its parameters unchecked (see `arguments`), and a `pytestmark` that holds a value of it is not
+/// read
+fn may_be_mark_generator<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> bool {
+    may_be(db, ty, &|ty| is_mark_generator(db, env, ty))
+}
+
+/// whether `ty` may be a mark (see [`may_be_mark_generator`])
+fn may_be_mark_decorator<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> bool {
+    may_be(db, ty, &|ty| is_mark_decorator(db, env, ty))
+}
+
+/// whether a value of `ty` may be one `is_one` says is: an element of a union or a positive one of
+/// an intersection may be
+fn may_be<'db>(db: &'db dyn Db, ty: Type<'db>, is_one: &dyn Fn(Type<'db>) -> bool) -> bool {
+    match ty {
+        Type::Union(union) => union
+            .elements(db)
+            .iter()
+            .any(|element| may_be(db, *element, is_one)),
+        Type::Intersection(intersection) => intersection
+            .positive(db)
+            .iter()
+            .any(|element| may_be(db, *element, is_one)),
+        ty => is_one(ty),
+    }
 }
 
 /// a `@pytest.mark.parametrize` marker on a test, with the expressions a
@@ -1074,6 +1950,16 @@ impl Indirect {
         let Some(indirect) = call.arguments.find_argument_value("indirect", 2) else {
             return Self::None;
         };
+        Self::of_value(db, indirect, expression_type)
+    }
+
+    /// reads `indirect`, the `indirect` argument of a `parametrize` mark, whose expressions
+    /// `expression_type` types
+    fn of_value<'db>(
+        db: &'db dyn Db,
+        indirect: &ast::Expr,
+        expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+    ) -> Self {
         let elements = match indirect {
             ast::Expr::List(list) => &list.elts,
             ast::Expr::Tuple(tuple) => &tuple.elts,
@@ -1131,14 +2017,6 @@ impl Indirect {
 }
 
 impl ParametrizeMarker<'_> {
-    /// the names the marker may pass to the test itself
-    fn direct_names(self) -> impl Iterator<Item = Name> {
-        let indirect = self.indirect;
-        self.names
-            .into_iter()
-            .filter(move |name| indirect.may_pass_directly(name))
-    }
-
     /// the names the marker certainly passes to the test itself
     fn certainly_direct_names(self) -> impl Iterator<Item = Name> {
         let indirect = self.indirect;
@@ -1239,20 +2117,12 @@ pub(super) fn decorator_direct_names<'db>(
         return Some(Vec::new());
     };
     let module = parsed_module(db, definition.python_file(db)).load(db);
-    let types = function_known_decorators(db, definition);
-    let expression_type = |expression: &ast::Expr| types.expression_type(expression);
     let mut names = Vec::new();
     for decorator in &function.node(&module).decorator_list {
-        let ast::Expr::Call(call) = &decorator.expression else {
-            continue;
-        };
-        if let Some(marker) = parametrize_call_typed(db, env, call, &expression_type) {
-            names.extend(marker.direct_names());
-        } else if call.func.as_attribute_expr().is_some_and(|mark| {
-            mark.attr.as_str() == "parametrize"
-                && expression_type(&mark.value).is_some_and(|ty| is_mark_generator(db, env, ty))
-        }) {
-            return None;
+        match mark_direct_names(db, env, definition, &decorator.expression) {
+            MarkDirect::Names(passed) => names.extend(passed),
+            MarkDirect::Any => return None,
+            MarkDirect::NotAMark => {}
         }
     }
     Some(names)
@@ -1269,34 +2139,46 @@ pub(super) fn decorator_direct_names<'db>(
 pub(in crate::types) fn parametrized_names(
     db: &dyn Db,
     function: FunctionType<'_>,
-) -> FxHashSet<Name> {
+) -> ParametrizedNames {
     let env = &ProgramEnvironment::from_file(function.program_file(db));
     let file = function.file(db);
     let module = parsed_module(db, function.python_file(db)).load(db);
     let definition = function.definition(db);
-    let mut names: FxHashSet<Name> = function
-        .node(db, file, &module)
-        .decorator_list
-        .iter()
-        .filter_map(|decorator| parametrize_marker(db, env, definition, decorator))
-        .flat_map(ParametrizeMarker::direct_names)
-        .collect();
+    let mut parametrized = ParametrizedNames::default();
+    let mut read = |definition: Definition<'_>, decorators: &[ast::Decorator]| {
+        for decorator in decorators {
+            match mark_direct_names(db, env, definition, &decorator.expression) {
+                MarkDirect::Names(passed) => parametrized.names.extend(passed),
+                MarkDirect::Any => parametrized.any = true,
+                MarkDirect::NotAMark => {}
+            }
+        }
+    };
+    read(definition, &function.node(db, file, &module).decorator_list);
     for class in marking_classes(db, definition).into_iter().flatten() {
         let DefinitionKind::Class(class_ref) = class.kind(db) else {
             continue;
         };
         let module = parsed_module(db, class.python_file(db)).load(db);
-        names.extend(
-            class_ref
-                .node(&module)
-                .decorator_list
-                .iter()
-                .filter_map(|decorator| parametrize_marker(db, env, class, decorator))
-                .flat_map(ParametrizeMarker::direct_names),
-        );
+        read(class, &class_ref.node(&module).decorator_list);
     }
-    names.shrink_to_fit();
-    names
+    parametrized.names.shrink_to_fit();
+    parametrized
+}
+
+/// the names `parametrize` marks pass a function directly (see [`parametrized_names`])
+#[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize)]
+pub(in crate::types) struct ParametrizedNames {
+    /// a mark whose names are not read may pass any name
+    any: bool,
+    names: FxHashSet<Name>,
+}
+
+impl ParametrizedNames {
+    /// whether a mark may pass `name`
+    pub(in crate::types) fn may_pass(&self, name: &Name) -> bool {
+        self.any || self.names.contains(name)
+    }
 }
 
 /// the classes whose marks a test method collected from them carries: each class it is defined
@@ -1308,7 +2190,7 @@ fn marking_classes<'db>(db: &'db dyn Db, method: Definition<'db>) -> Option<Vec<
 
 /// the classes whose marks a test collected under `classes` carries: each of them, with its bases.
 /// `None` when a base is not statically known
-fn marking_classes_of<'db>(
+pub(super) fn marking_classes_of<'db>(
     db: &'db dyn Db,
     collected_under: &[Definition<'db>],
 ) -> Option<Vec<Definition<'db>>> {
@@ -1426,8 +2308,11 @@ pub(in crate::types) fn is_test_function<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
 ) -> bool {
-    collection::pytest_test_for_binding(db, function.definition(db))
-        .is_some_and(|test| test.kind() == collection::PytestTestKind::Pytest)
+    let definition = function.definition(db);
+    match collection::pytest_test_for_binding(db, definition) {
+        Some(test) => test.kind() == collection::PytestTestKind::Pytest,
+        None => nodes::collected_through_subclass(db, definition),
+    }
 }
 
 use ty_python_core::use_def_map;
@@ -1435,12 +2320,14 @@ use ty_python_core::use_def_map;
 use crate::place::definitions::DefinitionResolution;
 use crate::types::may_exist_at_runtime;
 
+mod applied;
 mod arguments;
 mod closure;
 mod collection;
 mod config;
 mod fixtures;
 mod generated;
+mod marks;
 mod nodes;
 mod plugins;
 mod requesters;

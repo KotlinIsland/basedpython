@@ -485,7 +485,11 @@ pub(crate) fn binding_type<'db>(db: &'db dyn Db, definition: Definition<'db>) ->
 /// _runtime_typevar = make_typevar()  # Runtime value.
 /// _runtime_callback = callbacks[0]  # Runtime value.
 /// ```
-#[salsa::tracked(returns(copy))]
+///
+/// basedpython: pytest's collection asks this of the bindings of the modules and classes it reads,
+/// and typing a binding may type the parameters of a function it calls, which asks pytest whether
+/// that function is a test. the fixpoint starts from a binding that exists
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| true)]
 pub(crate) fn may_exist_at_runtime<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
     let file = definition.program_file(db);
     let parsed = parsed_module(db, file.python_file(db));

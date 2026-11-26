@@ -38,7 +38,7 @@ pub(super) struct PytestConfiguration<'db> {
     /// configuration. pytest loads no `conftest.py` above it
     pub(super) directory: Option<SystemPathBuf>,
     pub(super) controls: ConfiguredControls<'db>,
-    pub(super) asyncio_mode: AsyncioMode,
+    pub(super) asyncio_mode: ConfiguredAsyncioMode,
     /// the options that decide what pytest collects, `None` when no configuration file gives any
     /// or the file cannot be read
     pub(super) options: Option<&'db ConfiguredOptions>,
@@ -50,7 +50,7 @@ impl PytestConfiguration<'_> {
         Self {
             directory: None,
             controls: ConfiguredControls::Default,
-            asyncio_mode: AsyncioMode::Strict,
+            asyncio_mode: ConfiguredAsyncioMode::default(),
             options: None,
         }
     }
@@ -100,13 +100,13 @@ pub(super) fn pytest_configurations<'db>(
                     ..
                 } => (
                     ConfiguredControls::Read(controls),
-                    *asyncio_mode,
+                    asyncio_mode.clone(),
                     *native_toml,
-                    Some(options),
+                    Some(&**options),
                 ),
                 ConfigFile::Unreadable => (
                     ConfiguredControls::Unreadable,
-                    AsyncioMode::Unknown,
+                    ConfiguredAsyncioMode::unknown(),
                     false,
                     None,
                 ),
@@ -152,7 +152,7 @@ pub(super) fn pytest_configurations<'db>(
             configurations.push(PytestConfiguration {
                 directory: Some(pyproject),
                 controls: ConfiguredControls::Default,
-                asyncio_mode: AsyncioMode::Strict,
+                asyncio_mode: ConfiguredAsyncioMode::default(),
                 options: None,
             });
         }
@@ -222,12 +222,12 @@ enum ConfigFile {
     NoPytestConfiguration,
     Readable {
         controls: PluginControls,
-        asyncio_mode: AsyncioMode,
+        asyncio_mode: ConfiguredAsyncioMode,
         /// whether the configuration is native toml, which pytest reads since 9.0
         native_toml: bool,
         /// whether it holds [`DJANGO_SETTINGS_OPTION`]
         names_django_settings: bool,
-        options: ConfiguredOptions,
+        options: Box<ConfiguredOptions>,
     },
     /// the file holds pytest configuration that cannot be read, which pytest itself refuses
     Unreadable,
@@ -244,15 +244,25 @@ impl ConfigFile {
         names_django_settings: bool,
         written: &WrittenOption<'_>,
     ) -> Self {
-        let Ok(options) = ConfiguredOptions::read(addopts, written) else {
+        let read = read_addopts(addopts);
+        let Ok(options) = ConfiguredOptions::read(&read.overrides, written) else {
             return Self::Unreadable;
         };
         Self::Readable {
             controls: PluginControls::from_arguments(addopts),
-            asyncio_mode: AsyncioMode::configured(addopts, asyncio_mode),
+            asyncio_mode: ConfiguredAsyncioMode {
+                option: read.asyncio_mode,
+                written: asyncio_mode,
+                overrides: read
+                    .overrides
+                    .iter()
+                    .filter(|adopt| adopt.may_override(ASYNCIO_MODE_OPTION))
+                    .cloned()
+                    .collect(),
+            },
             native_toml,
             names_django_settings,
-            options,
+            options: Box::new(options),
         }
     }
 }
@@ -281,29 +291,18 @@ pub(super) struct ConfiguredOptions {
 }
 
 impl ConfiguredOptions {
-    /// the options a configuration file gives, as `written` reads them, with the `-o` overrides
-    /// of its `addopts`
-    fn read(addopts: &[String], written: &WrittenOption<'_>) -> Result<Self, ()> {
-        let overrides = ini_overrides(addopts);
+    /// the options a configuration file gives, as `written` reads them, with the arguments of its
+    /// `addopts` that may override them
+    fn read(overrides: &[Adopt], written: &WrittenOption<'_>) -> Result<Self, ()> {
         let option = |name: &str| -> Result<ListOption, ()> {
-            let written = written(name)?;
-            // whether `addopts` overrides the option cannot be read
-            let Some(overrides) = &overrides else {
-                return Ok(ListOption::Unknown);
-            };
-            let overridden = overrides
-                .iter()
-                .rev()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| shell_split(value));
-            Ok(match (written, overridden) {
-                (written, Some(overridden)) if overridden.is_none() || overridden != written => {
-                    ListOption::Unknown
-                }
-                (Some(written), _) => {
-                    ListOption::Given(written.into_iter().map(Box::from).collect())
-                }
-                (None, _) => ListOption::Default,
+            Ok(ListOption {
+                name: Box::from(name),
+                written: written(name)?.map(|written| written.into_iter().map(Box::from).collect()),
+                overrides: overrides
+                    .iter()
+                    .filter(|adopt| adopt.may_override(name))
+                    .cloned()
+                    .collect(),
             })
         };
         Ok(Self {
@@ -317,67 +316,48 @@ impl ConfiguredOptions {
     }
 }
 
-/// the value of a list option of pytest's configuration
+/// a list option of pytest's configuration: what the configuration file writes, and the arguments
+/// of its `addopts` that may override it
 #[derive(Debug, Default, Clone, Eq, PartialEq, get_size2::GetSize)]
-pub(super) enum ListOption {
-    /// the configuration does not give it, so it has pytest's default
-    #[default]
-    Default,
-    Given(Box<[Box<str>]>),
-    /// an `-o` of `addopts` gives it another value, which applies from pytest 9.2 only, or
-    /// whether one does cannot be read
-    Unknown,
+pub(super) struct ListOption {
+    name: Box<str>,
+    /// `None` when the file does not give it, so it has pytest's default
+    written: Option<Box<[Box<str>]>>,
+    overrides: Box<[Adopt]>,
 }
 
 impl ListOption {
-    /// the values, with `default` for an option the configuration does not give, or `None` when
-    /// they are not known
+    /// every value the option may have: the one the file gives, or `default`, and the one an `-o`
+    /// of `addopts` gives it, which applies from pytest 9.2 only. `None` when whether one does
+    /// cannot be read
+    pub(super) fn candidates(&self, default: &[&str]) -> Option<Vec<Vec<String>>> {
+        let values: Vec<String> = match &self.written {
+            Some(written) => written.iter().map(ToString::to_string).collect(),
+            None => default.iter().map(ToString::to_string).collect(),
+        };
+        let mut candidates = vec![values];
+        if let Some(overridden) = last_override(&self.overrides, &self.name).ok()? {
+            let overridden = shell_split(&overridden)?;
+            if !candidates.contains(&overridden) {
+                candidates.push(overridden);
+            }
+        }
+        Some(candidates)
+    }
+
+    /// the values, with `default` for an option the file does not give, or `None` when they are
+    /// not known: an `-o` of `addopts` gives it other values, which apply from pytest 9.2 only, or
+    /// whether one does cannot be read
     pub(super) fn values<'a>(&'a self, default: &'a [&'a str]) -> Option<Vec<&'a str>> {
-        match self {
-            Self::Default => Some(default.to_vec()),
-            Self::Given(values) => Some(values.iter().map(AsRef::as_ref).collect()),
-            Self::Unknown => None,
+        let values: Vec<&str> = match &self.written {
+            Some(written) => written.iter().map(AsRef::as_ref).collect(),
+            None => default.to_vec(),
+        };
+        match last_override(&self.overrides, &self.name).ok()? {
+            Some(overridden) if shell_split(&overridden)? != values => None,
+            _ => Some(values),
         }
     }
-}
-
-/// the `-o name=value` overrides `addopts` gives, in order, or `None` when they cannot be read
-/// (see [`AsyncioMode::configured`])
-fn ini_overrides(addopts: &[String]) -> Option<Vec<(String, String)>> {
-    let mut overrides = Vec::new();
-    let mut arguments = addopts.iter();
-    while let Some(argument) = arguments.next() {
-        let mut value_of = |attached: Option<&str>| {
-            attached.map(str::to_owned).or_else(|| {
-                arguments
-                    .next()
-                    .filter(|value| !value.starts_with('-'))
-                    .cloned()
-            })
-        };
-        let value = if argument == "--" {
-            break;
-        } else if argument == "--override-ini" {
-            value_of(None)
-        } else if let Some(value) = argument.strip_prefix("--override-ini=") {
-            Some(value.to_owned())
-        } else if let Some(flags) = argument.strip_prefix('-')
-            && !flags.starts_with('-')
-        {
-            match short_override(flags) {
-                ShortOverride::None => continue,
-                ShortOverride::Value(attached) => value_of(attached),
-                ShortOverride::Unknown => return None,
-            }
-        } else {
-            continue;
-        };
-        let (key, value) = value?
-            .split_once('=')
-            .map(|(key, value)| (key.to_owned(), value.to_owned()))?;
-        overrides.push((key, value));
-    }
-    Some(overrides)
 }
 
 /// which asynchronous fixtures pytest-asyncio runs, as `pytest_asyncio.plugin._get_asyncio_mode`
@@ -405,76 +385,135 @@ impl AsyncioMode {
             _ => Self::Unknown,
         }
     }
+}
 
-    /// reads `addopts` for the mode, `written` being the value the configuration file gives the
-    /// `asyncio_mode` option
+/// pytest-asyncio's mode as a configuration file gives it
+#[derive(Debug, Default, Clone, Eq, PartialEq, get_size2::GetSize)]
+pub(super) struct ConfiguredAsyncioMode {
+    /// the last `--asyncio-mode` of `addopts`, which outranks the configuration
+    option: Option<AsyncioMode>,
+    /// the value the file gives the `asyncio_mode` option, `None` when it gives none
+    written: Option<AsyncioMode>,
+    /// the arguments of `addopts` that may override the option
+    overrides: Box<[Adopt]>,
+}
+
+impl ConfiguredAsyncioMode {
+    /// the mode of a configuration that cannot be read
+    pub(super) fn unknown() -> Self {
+        Self {
+            option: Some(AsyncioMode::Unknown),
+            ..Self::default()
+        }
+    }
+
+    /// the mode
     ///
     /// pytest 9.2 applies an `-o asyncio_mode=...` in `addopts` to the configuration's options,
     /// while earlier versions apply only the command line's. a mode that differs between the two
     /// depends on pytest's version, which the configuration does not record
-    fn configured(addopts: &[String], written: Option<Self>) -> Self {
-        let mut option = None;
-        let mut overridden = None;
-
-        let mut arguments = addopts.iter();
-        while let Some(argument) = arguments.next() {
-            // the value of an option that takes one, given in the argument itself or as the next
-            // argument, which cannot start with `-`. without one pytest refuses the arguments
-            let mut value_of = |attached: Option<&str>| {
-                attached.map(str::to_owned).or_else(|| {
-                    arguments
-                        .next()
-                        .filter(|value| !value.starts_with('-'))
-                        .cloned()
-                })
-            };
-            let (is_override, value) = if argument == "--" {
-                break;
-            } else if argument == "--asyncio-mode" {
-                (false, value_of(None))
-            } else if let Some(value) = argument.strip_prefix("--asyncio-mode=") {
-                (false, Some(value.to_owned()))
-            } else if argument == "--override-ini" {
-                (true, value_of(None))
-            } else if let Some(value) = argument.strip_prefix("--override-ini=") {
-                (true, Some(value.to_owned()))
-            } else if let Some(flags) = argument.strip_prefix('-')
-                && !flags.starts_with('-')
-            {
-                match short_override(flags) {
-                    ShortOverride::None => continue,
-                    ShortOverride::Value(attached) => (true, value_of(attached)),
-                    ShortOverride::Unknown => return Self::Unknown,
-                }
-            } else {
-                continue;
-            };
-
-            let Some(value) = value else {
-                return Self::Unknown;
-            };
-            if is_override {
-                // pytest refuses an override that is not `option=value`
-                let Some((key, value)) = value.split_once('=') else {
-                    return Self::Unknown;
-                };
-                if key == "asyncio_mode" {
-                    overridden = Some(Self::from_value(value));
-                }
-            } else {
-                option = Some(Self::from_value(&value));
-            }
-        }
-
-        if let Some(option) = option {
+    pub(super) fn mode(&self) -> AsyncioMode {
+        if let Some(option) = self.option {
             return option;
         }
-        let without_override = written.unwrap_or(Self::Strict);
-        match overridden {
-            Some(overridden) if overridden != without_override => Self::Unknown,
-            _ => without_override,
+        let without_override = self.written.unwrap_or(AsyncioMode::Strict);
+        match last_override(&self.overrides, ASYNCIO_MODE_OPTION) {
+            Err(()) => AsyncioMode::Unknown,
+            Ok(Some(overridden)) if AsyncioMode::from_value(&overridden) != without_override => {
+                AsyncioMode::Unknown
+            }
+            Ok(_) => without_override,
         }
     }
+}
+
+/// what `addopts` gives that may change an option of the configuration
+struct ReadAddopts {
+    /// the last `--asyncio-mode`, `Some(AsyncioMode::Unknown)` for one given no value
+    asyncio_mode: Option<AsyncioMode>,
+    /// the arguments that may override an option of the configuration, in order
+    overrides: Vec<Adopt>,
+}
+
+/// an argument of `addopts` that may override an option of the configuration with `-o`
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
+enum Adopt {
+    /// `-o name=value`, `--override-ini=name=value` or the like
+    Override(Box<str>, Box<str>),
+    /// an override pytest refuses: given no value, or not `name=value`, or an argument its parser
+    /// refuses
+    Refused,
+}
+
+impl Adopt {
+    fn may_override(&self, name: &str) -> bool {
+        match self {
+            Self::Override(key, _) => &**key == name,
+            Self::Refused => true,
+        }
+    }
+}
+
+/// the value the last of `overrides` that overrides the option `name` gives it, `None` when none
+/// does, or `Err` when that cannot be read
+fn last_override(overrides: &[Adopt], name: &str) -> Result<Option<String>, ()> {
+    let mut last = None;
+    for adopt in overrides {
+        match adopt {
+            Adopt::Override(key, value) if &**key == name => last = Some(value.to_string()),
+            Adopt::Override(..) => {}
+            Adopt::Refused => return Err(()),
+        }
+    }
+    Ok(last)
+}
+
+/// reads `addopts` for what may change the configuration's options
+fn read_addopts(addopts: &[String]) -> ReadAddopts {
+    let mut read = ReadAddopts {
+        asyncio_mode: None,
+        overrides: Vec::new(),
+    };
+    let mut arguments = addopts.iter().peekable();
+    while let Some(argument) = arguments.next() {
+        // the value of an option that takes one, given in the argument itself or as the next
+        // argument, which cannot start with `-`. without one pytest refuses the arguments
+        let mut value_of = |attached: Option<&str>| {
+            attached
+                .map(str::to_owned)
+                .or_else(|| arguments.next_if(|value| !value.starts_with('-')).cloned())
+        };
+        let value = if argument == "--" {
+            break;
+        } else if argument == "--asyncio-mode" || argument.starts_with("--asyncio-mode=") {
+            let value = value_of(argument.strip_prefix("--asyncio-mode="));
+            read.asyncio_mode = Some(value.map_or(AsyncioMode::Unknown, |value| {
+                AsyncioMode::from_value(&value)
+            }));
+            continue;
+        } else if argument == "--override-ini" {
+            value_of(None)
+        } else if let Some(value) = argument.strip_prefix("--override-ini=") {
+            Some(value.to_owned())
+        } else if let Some(flags) = argument.strip_prefix('-')
+            && !flags.starts_with('-')
+        {
+            match short_override(flags) {
+                ShortOverride::None => continue,
+                ShortOverride::Value(attached) => value_of(attached),
+            }
+        } else {
+            continue;
+        };
+        // pytest refuses an override that is not `option=value`
+        read.overrides.push(
+            match value.as_deref().and_then(|value| value.split_once('=')) {
+                Some((key, value)) => Adopt::Override(Box::from(key), Box::from(value)),
+                None => Adopt::Refused,
+            },
+        );
+    }
+    read
 }
 
 /// what one argument of short options, without its `-`, says about `-o`
@@ -483,27 +522,62 @@ enum ShortOverride<'a> {
     None,
     /// it ends in an `-o` with this value attached, or without one, which the next argument gives
     Value(Option<&'a str>),
-    /// whether it holds one depends on the options a plugin adds
-    Unknown,
 }
 
-/// reads an argument of short options as `argparse` does: options that take no value run together
-/// until one that takes a value, which takes the rest of the argument
+/// reads an argument of short options as the parse pytest 9.2 takes the overrides of `addopts`
+/// from does (`Config._preparse`). that parse is made before the `pytest11` entry points load, so
+/// it knows pytest's own options and none a plugin adds: `parse_known_args` sets aside the rest of
+/// the argument from an option it does not know, as it does xdist's `-nauto`, so that holds no `-o`
 fn short_override(flags: &str) -> ShortOverride<'_> {
+    match short_cluster(flags) {
+        ShortCluster::Value('o', attached) => ShortOverride::Value(attached),
+        ShortCluster::Value(..) | ShortCluster::NoValue | ShortCluster::Unknown(_) => {
+            ShortOverride::None
+        }
+    }
+}
+
+/// what an argument of short options, without its `-`, holds, read by pytest's own options
+enum ShortCluster<'a> {
+    /// options that take no value
+    NoValue,
+    /// options that take no value, then this one, which takes the rest of the argument, or the
+    /// next argument when nothing is left
+    Value(char, Option<&'a str>),
+    /// options that take no value, then one pytest's own options do not hold, and this rest
+    Unknown(&'a str),
+}
+
+/// whether `rest`, a run of short options from one pytest's own options do not hold, may hold a
+/// `-m` or a `-k`: the option may take no value, and leave what follows to be read on
+fn may_hold_selection(rest: &str) -> bool {
+    let mut characters = rest.chars();
+    characters.next();
+    match short_cluster(characters.as_str()) {
+        ShortCluster::Value(option, _) => matches!(option, 'm' | 'k'),
+        ShortCluster::NoValue => false,
+        ShortCluster::Unknown(rest) => may_hold_selection(rest),
+    }
+}
+
+/// reads an argument of short options as `argparse` does: options that take no value run
+/// together until one that takes a value, which takes the rest of the argument, `-o=value` as
+/// `-o value`
+fn short_cluster(flags: &str) -> ShortCluster<'_> {
     for (index, flag) in flags.char_indices() {
         let rest = &flags[index + flag.len_utf8()..];
         match flag {
-            'o' => return ShortOverride::Value(Some(rest).filter(|rest| !rest.is_empty())),
-            // pytest's own options that take no value
+            // pytest's own options (`_pytest.helpconfig`, `_pytest.terminal`, `_pytest.capture`,
+            // `_pytest.main` and `_pytest.mark`)
             'h' | 'l' | 'q' | 's' | 'v' | 'V' | 'x' => {}
-            // pytest's own options that take a value
-            'c' | 'k' | 'm' | 'p' | 'r' | 'W' => return ShortOverride::None,
-            // an option a plugin adds, which may take no value
-            _ if rest.contains('o') => return ShortOverride::Unknown,
-            _ => return ShortOverride::None,
+            'c' | 'k' | 'm' | 'o' | 'p' | 'r' | 'W' => {
+                let rest = rest.strip_prefix('=').unwrap_or(rest);
+                return ShortCluster::Value(flag, Some(rest).filter(|rest| !rest.is_empty()));
+            }
+            _ => return ShortCluster::Unknown(&flags[index..]),
         }
     }
-    ShortOverride::None
+    ShortCluster::NoValue
 }
 
 /// how a session's `addopts` controls plugin loading
@@ -516,6 +590,56 @@ pub(super) struct PluginControls {
     /// how `--import-mode` has pytest import a `conftest.py` or test module, which decides where
     /// the plugins they name are found. `None` for a value pytest refuses
     pub(super) import_mode: Option<ImportMode>,
+    /// what `--ignore`, `--ignore-glob` and `--deselect` leave out of a run, or `None` when one of
+    /// them is given no value
+    pub(super) left_out: Option<Box<[LeftOut]>>,
+    /// the last `-m` expression, which deselects the tests whose marks it does not match
+    pub(super) mark_expression: Option<Selection>,
+    /// the last `-k` expression, which deselects the tests whose names and marks it does not match
+    pub(super) keyword_expression: Option<Selection>,
+    /// whether `--collect-only`, or `--co`, has the run collect the tests and run none
+    pub(super) collect_only: bool,
+    /// the arguments that are no option or value of one, which pytest collects in place of
+    /// `testpaths`
+    pub(super) positional: Box<[Positional]>,
+}
+
+/// an argument of `addopts` that may be a path or node id pytest collects
+#[derive(Debug, Eq, PartialEq, get_size2::GetSize)]
+pub(super) struct Positional {
+    pub(super) argument: Box<str>,
+    /// `false` when it follows an option whose taking a value is not known, which may take it
+    pub(super) certain: bool,
+    /// the option pytest's own options do not hold that comes before it, by its name, and how many
+    /// arguments that are no option come between them. the plugins that declare the option may
+    /// give how many values it takes
+    pub(super) follows: Option<(Box<str>, usize)>,
+}
+
+/// the expression of a `-m` or `-k` option
+#[derive(Debug, Eq, PartialEq, get_size2::GetSize)]
+pub(super) enum Selection {
+    Expression(Box<str>),
+    /// the option is given no value, which pytest refuses, or whether it is given cannot be read
+    Missing,
+}
+
+impl Selection {
+    fn of(value: Option<&str>) -> Self {
+        value.map_or(Self::Missing, |value| Self::Expression(Box::from(value)))
+    }
+}
+
+/// what an option of `addopts` leaves out of a run, by a path relative to the directory pytest is
+/// run from
+#[derive(Debug, Eq, PartialEq, get_size2::GetSize)]
+pub(super) enum LeftOut {
+    /// `--ignore`: the file or directory at the path
+    Path(Box<str>),
+    /// `--ignore-glob`: what the `fnmatch` pattern matches
+    Glob(Box<str>),
+    /// `--deselect`: the tests whose node ids start with the node id
+    NodeId(Box<str>),
 }
 
 /// how pytest imports a `conftest.py` or test module (`_pytest.pathlib.ImportMode`)
@@ -546,14 +670,42 @@ impl PluginControls {
         let mut plugin_arguments = Vec::new();
         let mut disables_autoload = false;
         let mut import_mode = Some(ImportMode::Prepend);
+        let mut left_out = Some(Vec::new());
+        let mut mark_expression = None;
+        let mut keyword_expression = None;
+        let mut collect_only = false;
         let mut options_ended = false;
+        let mut positional = Vec::new();
+        // the option pytest's own options do not hold that the arguments read follow, by its name
+        // when that can be read, and how many arguments that are no option have followed it
+        let mut unknown_option: Option<(Option<Box<str>>, usize)> = None;
 
         let mut arguments = arguments.iter().peekable();
         while let Some(argument) = arguments.next() {
+            // the value of an option is taken where the option is read, so what is left is no
+            // option's, unless it follows one whose taking a value is not known
+            if options_ended || !argument.starts_with('-') {
+                let follows =
+                    unknown_option
+                        .as_mut()
+                        .filter(|_| !options_ended)
+                        .map(|(option, count)| {
+                            *count += 1;
+                            (option.clone(), *count - 1)
+                        });
+                positional.push(Positional {
+                    argument: Box::from(argument.as_str()),
+                    certain: follows.as_ref().is_none_or(|(_, count)| *count > 0),
+                    follows: follows.and_then(|(option, count)| Some((option?, count))),
+                });
+            } else {
+                unknown_option = None;
+            }
             if !options_ended {
                 match argument.as_str() {
                     "--" => options_ended = true,
                     "--disable-plugin-autoload" => disables_autoload = true,
+                    "--collect-only" | "--co" => collect_only = true,
                     // pytest's parser takes no abbreviation of an option, refuses one that is
                     // not given a value (the next argument is not one when it is an option), and
                     // stops at the first value it refuses
@@ -562,9 +714,71 @@ impl PluginControls {
                         import_mode =
                             import_mode.and(value.and_then(|value| ImportMode::from_value(value)));
                     }
+                    option @ ("--ignore" | "--ignore-glob" | "--deselect") => {
+                        let value = arguments.next_if(|value| !value.starts_with('-'));
+                        match (value, &mut left_out) {
+                            (Some(value), Some(left_out)) => {
+                                left_out.push(LeftOut::of(option, value));
+                            }
+                            _ => left_out = None,
+                        }
+                    }
+                    // the final parse knows the options plugins add, so what follows one it does
+                    // not know here may be an `-m` or a `-k`
+                    argument
+                        if let Some(flags) = argument.strip_prefix('-')
+                            && !flags.starts_with('-') =>
+                    {
+                        match short_cluster(flags) {
+                            ShortCluster::Value(option @ ('m' | 'k'), attached) => {
+                                let value = Selection::of(attached.or_else(|| {
+                                    arguments
+                                        .next_if(|value| !value.starts_with('-'))
+                                        .map(String::as_str)
+                                }));
+                                if option == 'm' {
+                                    mark_expression = Some(value);
+                                } else {
+                                    keyword_expression = Some(value);
+                                }
+                            }
+                            // an option a plugin adds may take the rest as its value, or take none
+                            // and leave the rest to be read on
+                            ShortCluster::Unknown(rest) if may_hold_selection(rest) => {
+                                mark_expression = Some(Selection::Missing);
+                            }
+                            // `-p`'s value is read below
+                            ShortCluster::Value('p', _) => {}
+                            ShortCluster::Value(_, None) => {
+                                arguments.next_if(|value| !value.starts_with('-'));
+                            }
+                            ShortCluster::Unknown(rest) => {
+                                let mut characters = rest.chars();
+                                let name = characters
+                                    .next()
+                                    .filter(|_| characters.as_str().is_empty())
+                                    .map(|flag| Box::from(format!("-{flag}")));
+                                unknown_option = Some((name, 0));
+                            }
+                            ShortCluster::Value(..) | ShortCluster::NoValue => {}
+                        }
+                    }
                     argument => {
+                        // an option pytest's own do not hold may take the next argument
+                        if argument.starts_with("--") && !argument.contains('=') {
+                            unknown_option = Some((Some(Box::from(argument)), 0));
+                        }
                         if let Some(value) = argument.strip_prefix("--import-mode=") {
                             import_mode = import_mode.and(ImportMode::from_value(value));
+                        }
+                        for option in ["--ignore", "--ignore-glob", "--deselect"] {
+                            if let Some(value) = argument
+                                .strip_prefix(option)
+                                .and_then(|rest| rest.strip_prefix('='))
+                                && let Some(left_out) = &mut left_out
+                            {
+                                left_out.push(LeftOut::of(option, value));
+                            }
                         }
                     }
                 }
@@ -575,6 +789,14 @@ impl PluginControls {
                 let Some(value) = arguments.next() else {
                     break;
                 };
+                if options_ended {
+                    // past `--` it is a path as well
+                    positional.push(Positional {
+                        argument: Box::from(value.as_str()),
+                        certain: true,
+                        follows: None,
+                    });
+                }
                 value.as_str()
             } else if let Some(value) = argument.strip_prefix("-p") {
                 value
@@ -592,6 +814,22 @@ impl PluginControls {
             arguments: plugin_arguments.into_boxed_slice(),
             disables_autoload,
             import_mode,
+            left_out: left_out.map(Vec::into_boxed_slice),
+            mark_expression,
+            keyword_expression,
+            collect_only,
+            positional: positional.into_boxed_slice(),
+        }
+    }
+}
+
+impl LeftOut {
+    fn of(option: &str, value: &str) -> Self {
+        let value = Box::from(value);
+        match option {
+            "--ignore" => Self::Path(value),
+            "--ignore-glob" => Self::Glob(value),
+            _ => Self::NodeId(value),
         }
     }
 }
@@ -1061,7 +1299,7 @@ mod tests {
 
     fn asyncio_mode(config: &ConfigFile) -> AsyncioMode {
         match config {
-            ConfigFile::Readable { asyncio_mode, .. } => *asyncio_mode,
+            ConfigFile::Readable { asyncio_mode, .. } => asyncio_mode.mode(),
             _ => panic!("the configuration is readable"),
         }
     }
@@ -1108,7 +1346,10 @@ mod tests {
                 .iter()
                 .map(|&argument| argument.to_owned())
                 .collect();
-            AsyncioMode::configured(&addopts, written)
+            match ConfigFile::readable(&addopts, written, false, false, &|_| Ok(None)) {
+                ConfigFile::Readable { asyncio_mode, .. } => asyncio_mode.mode(),
+                _ => panic!("the configuration is readable"),
+            }
         };
         let auto = Some(AsyncioMode::Auto);
         let strict = Some(AsyncioMode::Strict);
@@ -1163,13 +1404,23 @@ mod tests {
             AsyncioMode::Auto
         );
         assert_eq!(mode(&["-Wignore"], auto), AsyncioMode::Auto);
-        // an option a plugin adds may take no value, so what follows it may be an `-o`
+        // `argparse` takes `-o=value` as `-o value`
         assert_eq!(
-            mode(&["-zoasyncio_mode=strict"], auto),
+            mode(&["-o=asyncio_mode=strict"], auto),
             AsyncioMode::Unknown
         );
-        assert_eq!(mode(&["-nauto"], strict), AsyncioMode::Unknown);
+        assert_eq!(mode(&["-qo=asyncio_mode=auto"], auto), AsyncioMode::Auto);
+
+        // the parse pytest takes the overrides from knows none of the options plugins add, so it
+        // sets aside the rest of an argument from one of them, which then holds no `-o`
+        assert_eq!(mode(&["-nauto"], strict), AsyncioMode::Strict);
+        assert_eq!(mode(&["-n=auto"], strict), AsyncioMode::Strict);
         assert_eq!(mode(&["-n", "auto"], auto), AsyncioMode::Auto);
+        assert_eq!(mode(&["-doasyncio_mode=strict"], auto), AsyncioMode::Auto);
+        assert_eq!(
+            mode(&["-qdo", "asyncio_mode=strict"], auto),
+            AsyncioMode::Auto
+        );
     }
 
     fn options(config: &ConfigFile) -> &ConfiguredOptions {
@@ -1179,8 +1430,9 @@ mod tests {
         }
     }
 
-    fn given(values: &[&str]) -> ListOption {
-        ListOption::Given(values.iter().map(|&value| Box::from(value)).collect())
+    /// the values of `option`, with no default
+    fn values(option: &ListOption) -> Option<Vec<&str>> {
+        option.values(&[])
     }
 
     #[test]
@@ -1190,23 +1442,29 @@ mod tests {
             "pytest",
         );
         assert_eq!(
-            options(&ini).python_files,
-            given(&["check_*.py", "odd name.py"])
+            values(&options(&ini).python_files),
+            Some(vec!["check_*.py", "odd name.py"])
         );
-        assert_eq!(options(&ini).norecursedirs, given(&["skipped", ".*"]));
-        assert_eq!(options(&ini).python_classes, ListOption::Default);
+        assert_eq!(
+            values(&options(&ini).norecursedirs),
+            Some(vec!["skipped", ".*"])
+        );
+        assert_eq!(values(&options(&ini).python_classes), Some(vec![]));
 
         let pyproject = pyproject_toml(
             "[tool.pytest.ini_options]\npython_classes = \"Check Suite\"\nusefixtures = [\"a\", \"b\"]\n",
         );
         assert_eq!(
-            options(&pyproject).python_classes,
-            given(&["Check", "Suite"])
+            values(&options(&pyproject).python_classes),
+            Some(vec!["Check", "Suite"])
         );
-        assert_eq!(options(&pyproject).usefixtures, given(&["a", "b"]));
+        assert_eq!(
+            values(&options(&pyproject).usefixtures),
+            Some(vec!["a", "b"])
+        );
 
         let native = pyproject_toml("[tool.pytest]\ntestpaths = [\"tests\"]\n");
-        assert_eq!(options(&native).testpaths, given(&["tests"]));
+        assert_eq!(values(&options(&native).testpaths), Some(vec!["tests"]));
         // toml mode takes a list option only as a list
         assert_eq!(
             pyproject_toml("[tool.pytest]\ntestpaths = \"tests\"\n"),
@@ -1220,37 +1478,53 @@ mod tests {
 
     #[test]
     fn reads_list_options_overridden_in_addopts() {
-        let pyproject = |text: &str| pyproject_toml(text);
+        let read = |addopts: &str| {
+            let config = pyproject_toml(&format!(
+                "[tool.pytest.ini_options]\naddopts = \"{addopts}\"\npython_classes = \"Check\"\n"
+            ));
+            let ConfigFile::Readable { options, .. } = config else {
+                panic!("the configuration is readable");
+            };
+            options
+        };
+        let values = |option: &ListOption| option.values(&["Test"]).map(|values| values.join(" "));
+
         // an override that agrees with the configuration holds in every version
         assert_eq!(
-            options(&pyproject(
-                "[tool.pytest.ini_options]\naddopts = \"-o python_functions=check_*\"\npython_functions = \"check_*\"\n"
-            ))
-            .python_functions,
-            given(&["check_*"])
+            values(&read("-o python_classes=Check").python_classes).as_deref(),
+            Some("Check")
         );
         // one that changes it applies from pytest 9.2 only
         assert_eq!(
-            options(&pyproject(
-                "[tool.pytest.ini_options]\naddopts = \"-o python_functions=check_*\"\n"
-            ))
-            .python_functions,
-            ListOption::Unknown
+            values(&read("-o python_classes=Suite").python_classes),
+            None
         );
         assert_eq!(
-            options(&pyproject(
-                "[tool.pytest.ini_options]\naddopts = \"-o python_functions=check_*\"\n"
-            ))
-            .python_classes,
-            ListOption::Default
+            values(&read("-o=python_classes=Suite").python_classes),
+            None
         );
-        // whether an argument a plugin adds holds an `-o` cannot be read
         assert_eq!(
-            options(&pyproject(
-                "[tool.pytest.ini_options]\naddopts = \"-zoother=1\"\n"
-            ))
-            .python_files,
-            ListOption::Unknown
+            values(&read("-qo=python_classes=Suite").python_classes),
+            None
+        );
+        // one that gives an option the configuration does not give its default value holds too
+        assert_eq!(
+            values(&read("-o python_functions=Test").python_functions).as_deref(),
+            Some("Test")
+        );
+        // each option is overridden on its own
+        let options = read("-o python_files=check_*.py");
+        assert_eq!(values(&options.python_files), None);
+        assert_eq!(values(&options.python_classes).as_deref(), Some("Check"));
+        // an argument that starts with an option a plugin adds holds no `-o` for the parse pytest
+        // takes the overrides from
+        assert_eq!(
+            values(&read("-nauto").python_classes).as_deref(),
+            Some("Check")
+        );
+        assert_eq!(
+            values(&read("-dopython_classes=Suite").python_classes).as_deref(),
+            Some("Check")
         );
     }
 }

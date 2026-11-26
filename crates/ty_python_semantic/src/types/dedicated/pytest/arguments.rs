@@ -19,7 +19,7 @@ use ty_python_core::semantic_index;
 use ty_module_resolver::KnownModule;
 
 use super::fixtures::is_known_class_instance;
-use super::{is_mark_generator, is_pytest_fixture};
+use super::is_pytest_fixture;
 use crate::Db;
 use crate::place::known_module_symbol;
 use crate::types::call::CallArguments;
@@ -435,17 +435,10 @@ impl<'db> Decorators<'_, 'db> {
         self.types.expression_type(&decorator.expression)
     }
 
-    /// whether `decorator` is a pytest mark, `pytest.mark.<name>` called or not
+    /// whether `decorator` is a pytest mark, `pytest.mark.<name>` called or not, or one a variable
+    /// holds
     fn is_mark(&self, decorator: &ast::Decorator) -> bool {
-        let callee = match &decorator.expression {
-            ast::Expr::Call(call) => call.func.as_ref(),
-            expression => expression,
-        };
-        callee.as_attribute_expr().is_some_and(|mark| {
-            self.types
-                .expression_type(mark.value.as_ref())
-                .is_some_and(|generator| is_mark_generator(self.db, self.env, generator))
-        })
+        super::is_mark(self.db, self.env, self.definition, decorator)
     }
 }
 

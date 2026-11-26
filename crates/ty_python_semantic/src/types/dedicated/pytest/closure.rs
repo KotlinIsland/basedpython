@@ -5,8 +5,9 @@
 //! computes for the test's function, with what the `pytest_generate_tests` hooks that run before
 //! pytest applies the marks add to it (see [`super::generated`]). the closure starts from the names
 //! of the autouse fixtures that serve the test, those the configuration's `usefixtures` option
-//! gives, the names its `usefixtures` marks give and the names it asks the fixtures for, and takes in every name the fixture found for each of them asks for,
-//! looked up from the test (`getfixtureclosure`). pytest does not look up a name a `parametrize`
+//! gives, the names its `usefixtures` marks give and the names it asks the fixtures for, and takes
+//! in every name the fixture found for each of them asks for, looked up from the test
+//! (`getfixtureclosure`). pytest does not look up a name a `parametrize`
 //! mark passes directly (`_get_direct_parametrize_args`), so what a fixture of that name asks for
 //! is not taken in
 //!
@@ -34,7 +35,7 @@ use rustc_hash::FxHashSet;
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
-use ty_python_core::{global_scope, place_table, semantic_index, use_def_map};
+use ty_python_core::{global_scope, semantic_index};
 
 use super::arguments::{
     applied_fixture_argument_names, decorators_may_mark, fixture_argument_names,
@@ -44,10 +45,8 @@ use super::generated::{AddedFixtureNames, HookEffects, class_hook_effects, modul
 use super::nodes::test_nodes;
 use super::plugins::{ITEM_HOOK, PluginScope, implements_hook, session_plugins};
 use super::{
-    FixtureLookup, decorator_expression_type, is_mark_generator, lookup_fixture,
-    marking_classes_of, parametrize_marker, searched_conftests,
+    FixtureLookup, lookup_fixture, marking_classes_of, parametrize_marker, searched_conftests,
 };
-use crate::place::definitions::DefinitionResolution;
 use crate::types::infer::original_class_type;
 use crate::types::{FunctionType, ProgramEnvironment, infer_definition_types};
 use crate::{Db, FxIndexSet};
@@ -69,7 +68,11 @@ pub(super) fn fixture_closure<'db>(
     // pytest checks the marks of the test collected under each node against the names it computes
     // there, so a name any node's closure holds may be used
     let mut closure: FxIndexSet<Name> = FxIndexSet::default();
-    for node in test_nodes(db, test.definition(db)) {
+    for (node, _) in test_nodes(db, test.definition(db)) {
+        // a class that is not seen may hold autouse fixtures and marks
+        if node.open {
+            return None;
+        }
         closure.extend(closure_at(db, test, node.module, &node.classes)?);
     }
     Some(closure.into_iter().collect())
@@ -281,33 +284,31 @@ pub(super) fn mark_usefixtures<'db>(
     definition: Definition<'db>,
     expression: &ast::Expr,
 ) -> MarkUses {
-    let (callee, arguments) = match expression {
-        ast::Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments)),
-        expression => (expression, None),
-    };
-    let Some(mark) = callee.as_attribute_expr().filter(|mark| {
-        is_mark_generator(
-            db,
-            env,
-            decorator_expression_type(db, definition, mark.value.as_ref()),
-        )
-    }) else {
-        return MarkUses::NotAMark;
-    };
-    if mark.attr.as_str() != "usefixtures" {
-        return MarkUses::Names(Vec::new());
+    let mut names = Vec::new();
+    let mut read = true;
+    let reading =
+        super::marks::read_mark(db, env, definition, expression, &mut |name, arguments| {
+            if name != "usefixtures" {
+                return;
+            }
+            if arguments.is_unreadable() {
+                read = false;
+                return;
+            }
+            // `_getusefixturesnames` takes the mark's positional arguments
+            for (_, argument) in arguments.positional() {
+                match argument.as_string_literal_expr() {
+                    Some(literal) => names.push(Name::new(literal.value.to_str())),
+                    None => read = false,
+                }
+            }
+        });
+    match reading {
+        super::marks::MarkReading::NotAMark => MarkUses::NotAMark,
+        super::marks::MarkReading::Unreadable => MarkUses::Unread,
+        super::marks::MarkReading::Read if read => MarkUses::Names(names),
+        super::marks::MarkReading::Read => MarkUses::Unread,
     }
-    // `_getusefixturesnames` takes the mark's positional arguments
-    arguments
-        .map_or(&[][..], |arguments| &arguments.args)
-        .iter()
-        .map(|argument| {
-            argument
-                .as_string_literal_expr()
-                .map(|literal| Name::new(literal.value.to_str()))
-        })
-        .collect::<Option<Vec<_>>>()
-        .map_or(MarkUses::Unread, MarkUses::Names)
 }
 
 /// the names the `usefixtures` marks of the `pytestmark` a module or class body binds give, or
@@ -317,32 +318,17 @@ pub(super) fn pytestmark_usefixtures<'db>(
     env: &ProgramEnvironment<'db>,
     scope: ScopeId<'db>,
 ) -> Option<Vec<Name>> {
-    let table = place_table(db, scope);
-    let Some(symbol) = table
-        .symbol_id("pytestmark")
-        .filter(|symbol| table.symbol(*symbol).is_bound())
-    else {
-        return Some(Vec::new());
-    };
-    let resolution = DefinitionResolution::from_bindings(
-        db,
-        use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
-    );
-    let [marks] = resolution.definitions() else {
-        return None;
-    };
-    let module = parsed_module(db, marks.python_file(db)).load(db);
-    let value = super::plugins::assigned_value(db, *marks, &module)?;
-    let elements = match value {
-        ast::Expr::List(list) => list.elts.as_slice(),
-        ast::Expr::Tuple(tuple) => tuple.elts.as_slice(),
-        mark => std::slice::from_ref(mark),
-    };
     let mut names = Vec::new();
-    for mark in elements {
-        names.extend(mark_usefixtures(db, env, *marks, mark).names()?);
-    }
-    Some(names)
+    let mut known = true;
+    let read = super::pytestmark_elements(
+        db,
+        scope,
+        &mut |definition, mark| match mark_usefixtures(db, env, definition, mark).names() {
+            Some(used) => names.extend(used),
+            None => known = false,
+        },
+    );
+    (read && known).then_some(names)
 }
 
 /// the names a `parametrize` mark of `test`, or of a class it is defined in, certainly passes
