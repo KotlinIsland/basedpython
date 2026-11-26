@@ -1502,25 +1502,7 @@ fn definitions_for_expression<'db>(
     expression: ruff_python_ast::ExprRef<'_>,
     alias_resolution: ImportAliasResolution,
 ) -> Option<Vec<ResolvedDefinition<'db>>> {
-    match expression {
-        ast::ExprRef::Name(name) => {
-            let definitions =
-                definitions_for_name(model, name.id.as_str(), expression.into(), alias_resolution);
-            if !definitions.is_empty() {
-                return Some(definitions);
-            }
-            // basedpython: nothing in scope binds a context-resolved enum member
-            // — `Red` in `c: Color = Red` is reached through the expected type —
-            // so the scope walk above has nothing to answer with
-            Some(ty_python_semantic::definitions_for_context_sensitive_name(
-                model, name,
-            ))
-        }
-        ast::ExprRef::Attribute(attribute) => Some(ty_python_semantic::definitions_for_attribute(
-            model, attribute,
-        )),
-        _ => None,
-    }
+    ty_python_semantic::declaration::expression_definitions(model, expression, alias_resolution)
 }
 
 /// basedpython: the definitions of the model field a django lookup expression's

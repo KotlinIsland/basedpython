@@ -110,6 +110,7 @@ pub use assumed::stop_offset;
 mod db;
 pub mod dependencies;
 pub mod dependency;
+pub mod declaration;
 pub mod django_settings;
 pub mod django_template;
 mod dunder_all;

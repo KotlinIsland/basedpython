@@ -766,35 +766,7 @@ impl<'db> DjangoWalk<'db> {
     }
 }
 
-/// the qualified name of what `call` calls, where every definition of it agrees
-pub(crate) fn callee(
-    db: &dyn Db,
-    model: &SemanticModel<'_>,
-    call: &ast::ExprCall,
-) -> Option<String> {
-    let definitions = GotoTarget::Expression(call.func.as_ref().into())
-        .expression_definitions(model, ImportAliasResolution::ResolveAliases)?;
-    let mut names = definitions.iter().map(|resolved| {
-        declaration(db, resolved).and_then(|declaration| declaration.qualified_name)
-    });
-    let first = names.next()??;
-    names
-        .all(|other| other.as_ref() == Some(&first))
-        .then_some(first)
-}
-
-/// the one thing `expr` names
-pub(crate) fn single_definition<'db>(
-    model: &SemanticModel<'db>,
-    expr: &ast::Expr,
-) -> Option<ResolvedDefinition<'db>> {
-    let definitions = GotoTarget::Expression(expr.into())
-        .expression_definitions(model, ImportAliasResolution::ResolveAliases)?;
-    match definitions.iter().as_slice() {
-        [single] => Some(single.clone()),
-        _ => None,
-    }
-}
+pub(crate) use ty_python_semantic::declaration::{callee, single_definition};
 
 fn target(db: &dyn Db, definition: &ResolvedDefinition<'_>) -> EndpointTarget {
     EndpointTarget {
