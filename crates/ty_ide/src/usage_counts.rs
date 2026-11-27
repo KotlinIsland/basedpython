@@ -29,21 +29,32 @@
 //! dunder function is left out, and so is an `extension` block, which names a
 //! class it does not declare. a nested function or a class inside a class is not
 //! counted
+//!
+//! a test the file's runner collects has no usages counted: it is run, not used.
+//! nor has a class it collects tests under, nor a method pytest collects as a test
+//! through a class deriving from the one it is written in. neither has an autouse
+//! fixture, which pytest asks for on behalf of every test it serves. a fixture a test asks for is used where it is asked for: a parameter
+//! naming it, and a string naming it in a `usefixtures` mark or a
+//! `request.getfixturevalue` call. what reads a test's parameter in its body reads
+//! the test's own local, not the fixture (see [`crate::find_references()`])
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::helpers::is_dunder;
 use ruff_text_size::TextRange;
-use ty_python_core::ProgramFile;
+use rustc_hash::FxHashSet;
+use ty_python_core::{ProgramFile, semantic_index};
 use ty_python_semantic::types::ide_support::{
     class_member_definitions, is_constructor_like_method, overridden_members,
 };
+use ty_python_semantic::{is_autouse_fixture, is_collected_by_pytest};
 
 use crate::declaration::ClassName;
 use crate::find_references::find_references_to_each;
 use crate::goto_implementation::implementations_at_each;
 use crate::symbols::symbols_for_file;
+use crate::test_runner::{TestRunner, collected_tests, test_runner};
 use crate::usage_kinds::is_import;
 use crate::{Db, NavigationTarget, SymbolKind};
 
@@ -77,7 +88,8 @@ pub struct DeclarationUsages {
     /// its name where it is declared
     pub name_range: TextRange,
     /// how many places use it, neither the declaration itself nor an import of
-    /// it among them. `None` when not asked for, and for a dunder method
+    /// it among them. `None` when not asked for, for a dunder method, for a test
+    /// or a class tests are collected under, and for an autouse fixture
     pub references: Option<usize>,
     /// how many classes subclass a class, directly or not, and how many members
     /// of those override a method. `None` when not asked for, and for a function
@@ -115,11 +127,15 @@ pub fn document_usage_counts(
     let mut declarations = declarations;
 
     if kinds.references {
-        // the language calls a dunder, not its name
+        // the language calls a dunder, not its name, and pytest runs a test and an autouse
+        // fixture by themselves
+        let run = run_declarations(db, file, &declarations);
         let (offsets, counted): (Vec<_>, Vec<_>) = declarations
             .iter()
             .enumerate()
-            .filter(|(_, declaration)| !is_dunder(&declaration.name))
+            .filter(|(_, declaration)| {
+                !is_dunder(&declaration.name) && !run.contains(&declaration.name_range)
+            })
             .map(|(index, declaration)| (declaration.name_range.start(), index))
             .unzip();
         let found = find_references_to_each(db, file, &offsets, false);
@@ -179,6 +195,39 @@ pub fn document_usage_counts(
         }
     }
     declarations
+}
+
+/// the names of the declarations of `file`, among `declarations`, that are run rather than used:
+/// the tests its runner collects and the classes it collects them under, and its autouse fixtures
+///
+/// under pytest that is wherever pytest collects them, a method of a class it does not collect
+/// among them when a class deriving from that class collects it
+fn run_declarations(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    declarations: &[DeclarationUsages],
+) -> FxHashSet<TextRange> {
+    let mut run: FxHashSet<TextRange> = FxHashSet::default();
+    for test in collected_tests(db, file) {
+        run.insert(test.focus_range);
+        run.extend(test.classes.iter().map(|class| class.focus_range));
+    }
+    let is_pytest = test_runner(db, file.file(db)) == TestRunner::Pytest;
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let index = semantic_index(db, file);
+    for declaration in declarations {
+        let definition = match covering_node(module.syntax().into(), declaration.full_range).node()
+        {
+            AnyNodeRef::StmtFunctionDef(function) => index.expect_single_definition(function),
+            AnyNodeRef::StmtClassDef(class) => index.expect_single_definition(class),
+            _ => continue,
+        };
+        if is_autouse_fixture(db, definition) || is_pytest && is_collected_by_pytest(db, definition)
+        {
+            run.insert(declaration.name_range);
+        }
+    }
+    run
 }
 
 /// the declarations of `file` that are counted, with no counts yet
@@ -256,6 +305,7 @@ fn counted_declarations(db: &dyn Db, file: ProgramFile<'_>) -> Vec<DeclarationUs
 mod tests {
     use std::fmt::Write as _;
 
+    use crate::tests::SitePackagesCursorTestBuilder;
     use crate::tests::{CursorTest, cursor_test};
     use insta::assert_snapshot;
     use ruff_db::source::source_text;
@@ -541,6 +591,219 @@ Circle() == Shape('shape')
         method __eq__ 11 impls=1 <main.Circle /main.py:21>
         class Circle 14 refs=2 impls=0
         method __eq__ 21 impls=0
+        ");
+    }
+
+    /// pytest, installed with what the checker reads of its fixtures and marks
+    fn pytest_builder() -> SitePackagesCursorTestBuilder {
+        let mut builder = CursorTest::builder().with_site_packages();
+        builder
+            .site_packages("_pytest/__init__.pyi", "")
+            .site_packages(
+                "_pytest/config/__init__.py",
+                "default_plugins = ()\nbuiltin_plugins = {*default_plugins}\n",
+            )
+            .site_packages("_pytest/mark/__init__.pyi", "")
+            .site_packages(
+                "_pytest/mark/structures.pyi",
+                "class MarkDecorator:\n    \
+                 def __call__(self, *args: object, **kwargs: object) -> object: ...\n\n\
+                 class MarkGenerator:\n    usefixtures: MarkDecorator\n    \
+                 parametrize: MarkDecorator\n",
+            )
+            .site_packages(
+                "_pytest/fixtures.pyi",
+                "from typing import Any, Callable\n\n\
+                 def fixture(\n    function: Callable[..., Any] | None = ...,\n    *,\n    \
+                 autouse: bool = ...,\n    name: str | None = ...,\n) -> Any: ...\n\n\
+                 class FixtureRequest:\n    def getfixturevalue(self, argname: str) -> Any: ...\n",
+            )
+            .site_packages(
+                "pytest/__init__.pyi",
+                "from _pytest.fixtures import fixture as fixture\n\
+                 from _pytest.mark.structures import MarkGenerator\n\n\
+                 mark: MarkGenerator\n",
+            );
+        builder
+    }
+
+    /// a test pytest collects, and an autouse fixture, is run rather than used, and has no usages
+    /// counted. a fixture a test asks for is counted where it is asked for: by a parameter, a
+    /// `usefixtures` mark or a `getfixturevalue` call, but not where a test reads its parameter
+    #[test]
+    fn a_fixture_is_counted_by_its_requests_and_a_test_not_at_all() {
+        let test = pytest_builder()
+            .source(
+                "test_example.py",
+                r#"<CURSOR>
+import pytest
+
+@pytest.fixture
+def backend() -> str:
+    return "sqlite"
+
+@pytest.fixture
+def user(backend):
+    return {"name": backend}
+
+@pytest.fixture(autouse=True)
+def reset(): ...
+
+def helper() -> None: ...
+
+def test_backend(backend, user):
+    print(backend, backend)
+    helper()
+
+@pytest.mark.usefixtures("backend")
+def test_marked(): ...
+
+def test_dynamic(request):
+    request.getfixturevalue("backend")
+
+class TestGroup:
+    def test_method(self, backend): ...
+
+    def helper(self) -> None: ...
+"#,
+            )
+            .build();
+        assert_snapshot!(test.usage_counts(), @"
+        function backend 5 refs=5
+        function user 9 refs=1
+        function reset 13
+        function helper 15 refs=1
+        function test_backend 17
+        function test_marked 22
+        function test_dynamic 24
+        class TestGroup 27 impls=0
+        method test_method 28 impls=0
+        method helper 30 refs=0 impls=0
+        ");
+    }
+
+    /// a `usefixtures` mark of a class applies to every test the class collects, one it inherits
+    /// from a class pytest does not collect among them, and is looked up from that class. a mark
+    /// held by a name applies to every test it marks, each looking it up from where it is
+    /// collected. a name a `parametrize` mark passes directly is not looked up among the fixtures,
+    /// whether a parameter or `getfixturevalue` asks for it
+    #[test]
+    fn a_fixture_is_counted_by_the_marks_of_every_test_they_apply_to() {
+        let test = pytest_builder()
+            .source(
+                "test_example.py",
+                r#"<CURSOR>
+import pytest
+
+@pytest.fixture
+def cfg() -> str: ...
+
+@pytest.fixture
+def db() -> int: ...
+
+uses_db = pytest.mark.usefixtures("db")
+
+class BackendTests:
+    def test_query(self): ...
+
+@pytest.mark.usefixtures("cfg")
+class TestSqlite(BackendTests): ...
+
+class TestPg(BackendTests):
+    pytestmark = [pytest.mark.usefixtures("cfg")]
+
+@uses_db
+def test_module(): ...
+
+class TestOwn:
+    @pytest.fixture
+    def db(self) -> bytes: ...
+
+    @uses_db
+    def test_in_class(self): ...
+
+@pytest.mark.parametrize("cfg", ["a"])
+def test_direct(request, cfg):
+    request.getfixturevalue("cfg")
+
+@pytest.mark.parametrize("db", [1])
+@pytest.mark.usefixtures("db")
+def test_marked_direct(): ...
+"#,
+            )
+            .build();
+        assert_snapshot!(test.usage_counts(), @"
+        function cfg 5 refs=2
+        function db 8 refs=1
+        class BackendTests 12 refs=2 impls=2 <test_example.TestSqlite /src/test_example.py:16> <test_example.TestPg /src/test_example.py:18>
+        method test_query 13 impls=0
+        class TestSqlite 16 impls=0
+        class TestPg 18 impls=0
+        function test_module 22
+        class TestOwn 24 impls=0
+        method db 26 refs=1 impls=0
+        method test_in_class 29 impls=0
+        function test_direct 32
+        function test_marked_direct 37
+        ");
+    }
+
+    /// a fixture registered under an explicit name is used where it is asked for by that name,
+    /// though the name its function is written by is another
+    #[test]
+    fn a_fixture_is_counted_by_its_explicit_name() {
+        let test = pytest_builder()
+            .source(
+                "test_example.py",
+                r#"<CURSOR>
+import pytest
+
+@pytest.fixture(name="renamed")
+def _renamed_impl() -> bytes: ...
+
+def test_parameter(renamed): ...
+
+@pytest.mark.usefixtures("renamed")
+def test_marked(): ...
+"#,
+            )
+            .build();
+        assert_snapshot!(test.usage_counts(), @"
+        function _renamed_impl 5 refs=2
+        function test_parameter 7
+        function test_marked 10
+        ");
+    }
+
+    /// an autouse fixture declared under an `if` or a `try` is run like any other
+    #[test]
+    fn an_autouse_fixture_under_a_condition_is_not_counted() {
+        let test = pytest_builder()
+            .source(
+                "test_example.py",
+                r#"<CURSOR>
+import sys
+
+import pytest
+
+if sys.version_info >= (3, 8):
+    @pytest.fixture(autouse=True)
+    def in_if() -> None: ...
+
+try:
+    @pytest.fixture(autouse=True)
+    def in_try() -> None: ...
+except ImportError:
+    pass
+
+def test_nothing(): ...
+"#,
+            )
+            .build();
+        assert_snapshot!(test.usage_counts(), @"
+        function in_if 8
+        function in_try 12
+        function test_nothing 16
         ");
     }
 }

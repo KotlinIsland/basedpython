@@ -2665,10 +2665,10 @@ class C:
             "#,
         );
 
-        let fixture_references = request_test.references();
-        assert_eq!(fixture_references, definition_test.references());
-        assert_snapshot!(fixture_references, @"
-        info[references]: Found 6 references
+        // from a request, the fixture's requests and the uses of that one parameter; from the
+        // fixture, its requests alone
+        assert_snapshot!(request_test.references(), @"
+        info[references]: Found 5 references
           --> src/test_example.py:5:5
            |
          5 | def resource(): ...
@@ -2685,8 +2685,24 @@ class C:
         12 |
         13 | def test_use(resource):
            |              --------
-        14 |     print(resource)
-           |           --------
+        ");
+        assert_snapshot!(definition_test.references(), @"
+        info[references]: Found 4 references
+          --> src/test_example.py:5:5
+           |
+         5 | def resource(): ...
+           |     --------
+         6 |
+         7 | copy = resource
+           |        --------
+         8 |
+         9 | @pytest.fixture
+        10 | def dependent(resource):
+           |               --------
+        11 |     print(resource)
+        12 |
+        13 | def test_use(resource):
+           |              --------
         ");
     }
 
@@ -2727,10 +2743,10 @@ class C:
             "#,
         );
 
-        let fixture_references = request_test.references();
-        assert_eq!(fixture_references, decorator_test.references());
-        assert_snapshot!(fixture_references, @r#"
-        info[references]: Found 5 references
+        // from a request, the fixture's requests and the uses of that one parameter; from the
+        // fixture, its requests alone
+        assert_snapshot!(request_test.references(), @r#"
+        info[references]: Found 4 references
           --> src/test_example.py:4:23
            |
          4 | @pytest.fixture(name="resource")
@@ -2745,8 +2761,22 @@ class C:
         12 |
         13 | def test_use(resource):
            |              --------
-        14 |     print(resource)
-           |           --------
+        "#);
+        assert_snapshot!(decorator_test.references(), @r#"
+        info[references]: Found 3 references
+          --> src/test_example.py:4:23
+           |
+         4 | @pytest.fixture(name="resource")
+           |                       --------
+           |
+          ::: src/test_example.py:10:15
+           |
+        10 | def dependent(resource):
+           |               --------
+        11 |     print(resource)
+        12 |
+        13 | def test_use(resource):
+           |              --------
         "#);
     }
 
@@ -2769,7 +2799,7 @@ class C:
             .expect("the fixture decorator should have a closing parenthesis");
         let expected = test.references();
         assert_snapshot!(expected, @"
-        info[references]: Found 3 references
+        info[references]: Found 2 references
          --> src/test_example.py:4:26
           |
         4 | @pytest.fixture(name=r'''resource''')
@@ -2778,8 +2808,6 @@ class C:
         6 |
         7 | def test_use(resource):
           |              --------
-        8 |     print(resource)
-          |           --------
         ");
 
         // Every position in the prefix, quotes, and contents selects the same name.
@@ -2789,8 +2817,11 @@ class C:
         }
     }
 
+    /// a fixture's `def` declares both the function and the fixture it registers, so it finds the
+    /// function's references and the fixture's requests. a request finds the fixture's requests
+    /// alone: `copy = resource` reads the function, not the fixture, though the names agree
     #[test]
-    fn explicit_fixture_name_matching_python_name_keeps_reference_families_separate() {
+    fn explicit_fixture_name_matching_python_name_keeps_python_references_out_of_requests() {
         let definition_test = pytest_cursor_test(
             r#"
             import pytest
@@ -2818,16 +2849,21 @@ class C:
             "#,
         );
 
-        assert_snapshot!(definition_test.references(), @"
-        info[references]: Found 2 references
-         --> src/test_example.py:5:5
+        assert_snapshot!(definition_test.references(), @r#"
+        info[references]: Found 4 references
+         --> src/test_example.py:4:23
           |
+        4 | @pytest.fixture(name="resource")
+          |                       --------
         5 | def resource(): ...
           |     --------
         6 |
         7 | copy = resource
           |        --------
-        ");
+        8 |
+        9 | def test_use(resource):
+          |              --------
+        "#);
         assert_snapshot!(request_test.references(), @r#"
         info[references]: Found 3 references
           --> src/test_example.py:4:23
@@ -2883,7 +2919,7 @@ class C:
             .build();
 
         assert_snapshot!(test.references(), @"
-        info[references]: Found 3 references
+        info[references]: Found 2 references
          --> src/conftest.py:5:5
           |
         5 | def resource(): ...
@@ -2893,8 +2929,6 @@ class C:
           |
         2 | def test_outer(resource):
           |                --------
-        3 |     print(resource)
-          |           --------
         ");
     }
 
@@ -2976,7 +3010,7 @@ class C:
             .build();
 
         assert_snapshot!(test.references(), @"
-        info[references]: Found 4 references
+        info[references]: Found 3 references
          --> src/reexports.py:2:34
           |
         2 | from fixtures import resource as middle
@@ -2989,8 +3023,6 @@ class C:
         3 |
         4 | def test_use(middle):
           |              ------
-        5 |     print(middle)
-          |           ------
         ");
     }
 
@@ -3308,7 +3340,7 @@ class C:
             .build();
 
         assert_snapshot!(test.references(), @"
-        info[references]: Found 3 references
+        info[references]: Found 2 references
          --> src/plugin.py:5:5
           |
         5 | def resource(): ...
@@ -3318,8 +3350,6 @@ class C:
           |
         2 | def test_use(resource):
           |              --------
-        3 |     print(resource)
-          |           --------
         ");
     }
 
@@ -3694,6 +3724,179 @@ class C:
             .build()
     }
 
+    /// a string asks for a fixture where pytest reads it as a name: in a `usefixtures` mark of a
+    /// test, of a class it is collected from or of a `pytestmark`, and as the argument of a test's
+    /// `request.getfixturevalue`. a string of the same text anywhere else does not, nor does the
+    /// argument of a `getfixturevalue` called on a request pytest does not pass the function
+    #[test]
+    fn references_pytest_fixture_requested_by_name() {
+        let test = pytest_cursor_test(
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def resource<CURSOR>(): ...
+
+            pytestmark = [pytest.mark.usefixtures("resource")]
+
+            @pytest.mark.usefixtures("resource")
+            def test_marked(): ...
+
+            @pytest.mark.usefixtures("resource")
+            class TestDecorated:
+                def test_method(self): ...
+
+            def test_dynamic(request):
+                request.getfixturevalue("resource")
+
+            def test_keyword(request):
+                request.getfixturevalue(argname="resource")
+
+            def helper(request):
+                request.getfixturevalue("resource")
+
+            def test_other(request):
+                print("resource")
+            "#,
+        );
+
+        assert_snapshot!(test.references_without_declaration(), @r#"
+        info[references]: Found 5 references
+          --> src/test_example.py:7:40
+           |
+         7 | pytestmark = [pytest.mark.usefixtures("resource")]
+           |                                        --------
+         8 |
+         9 | @pytest.mark.usefixtures("resource")
+           |                           --------
+        10 | def test_marked(): ...
+        11 |
+        12 | @pytest.mark.usefixtures("resource")
+           |                           --------
+           |
+          ::: src/test_example.py:17:30
+           |
+        17 |     request.getfixturevalue("resource")
+           |                              --------
+        18 |
+        19 | def test_keyword(request):
+        20 |     request.getfixturevalue(argname="resource")
+           |                                      --------
+        "#);
+    }
+
+    /// a name a mark or `getfixturevalue` asks for is resolved as a parameter of the name is: a
+    /// test asks for the fixture its own module declares, not one the module only shadows it with
+    #[test]
+    fn references_pytest_fixture_requested_by_name_resolve_like_a_parameter() {
+        let mut builder = pytest_cursor_test_builder();
+        builder
+            .source(
+                "conftest.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def resource<CURSOR>(): ...
+                "#,
+            )
+            .source(
+                "test_shadowed.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def resource(): ...
+
+                @pytest.mark.usefixtures("resource")
+                def test_shadowed(request):
+                    request.getfixturevalue("resource")
+                "#,
+            )
+            .source(
+                "test_plain.py",
+                r#"
+                import pytest
+
+                @pytest.mark.usefixtures("resource")
+                def test_plain(request):
+                    request.getfixturevalue("resource")
+                "#,
+            );
+
+        assert_snapshot!(builder.build().references_without_declaration(), @r#"
+        info[references]: Found 2 references
+         --> src/test_plain.py:4:27
+          |
+        4 | @pytest.mark.usefixtures("resource")
+          |                           --------
+        5 | def test_plain(request):
+        6 |     request.getfixturevalue("resource")
+          |                              --------
+        "#);
+    }
+
+    /// a class's `usefixtures` mark applies to the tests the class collects, those it inherits
+    /// from a class pytest does not collect among them, and is looked up from that class: a mark
+    /// of a class that gives a fixture of its own asks for that one. so is a mark held by a name,
+    /// for each test it marks
+    #[test]
+    fn references_pytest_fixture_requested_by_the_marks_of_collecting_classes() {
+        let test = pytest_cursor_test(
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def resource<CURSOR>(): ...
+
+            uses_resource = pytest.mark.usefixtures("resource")
+
+            class BackendTests:
+                def test_query(self): ...
+
+            @pytest.mark.usefixtures("resource")
+            class TestSqlite(BackendTests): ...
+
+            class TestPg(BackendTests):
+                pytestmark = [pytest.mark.usefixtures("resource")]
+
+            @pytest.mark.usefixtures("resource")
+            class TestOwn(BackendTests):
+                @pytest.fixture
+                def resource(self): ...
+
+            @uses_resource
+            def test_module(): ...
+
+            class TestShadowed:
+                @pytest.fixture
+                def resource(self): ...
+
+                @uses_resource
+                def test_in_class(self): ...
+            "#,
+        );
+
+        assert_snapshot!(test.references_without_declaration(), @r#"
+        info[references]: Found 3 references
+          --> src/test_example.py:7:42
+           |
+         7 | uses_resource = pytest.mark.usefixtures("resource")
+           |                                          --------
+         8 |
+         9 | class BackendTests:
+        10 |     def test_query(self): ...
+        11 |
+        12 | @pytest.mark.usefixtures("resource")
+           |                           --------
+           |
+          ::: src/test_example.py:16:44
+           |
+        16 |     pytestmark = [pytest.mark.usefixtures("resource")]
+           |                                            --------
+        "#);
+    }
+
     fn pytest_cursor_test(source: &str) -> CursorTest {
         pytest_cursor_test_builder()
             .source("test_example.py", source)
@@ -3737,6 +3940,7 @@ class C:
 
                 class MarkGenerator:
                     parametrize: _ParametrizeMarkDecorator
+                    usefixtures: MarkDecorator
                 "#,
             )
             .site_packages(
@@ -3749,6 +3953,9 @@ class C:
                     *,
                     name: str | None = ...,
                 ) -> Any: ...
+
+                class FixtureRequest:
+                    def getfixturevalue(self, argname: str) -> Any: ...
                 "#,
             )
             .site_packages(

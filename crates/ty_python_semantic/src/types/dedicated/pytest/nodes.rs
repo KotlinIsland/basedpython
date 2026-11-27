@@ -126,6 +126,13 @@ pub(super) struct NodeTests<'db> {
     tests: Box<[(Definition<'db>, bool)]>,
 }
 
+impl<'db> NodeTests<'db> {
+    /// the functions collected, by the definitions of their `def`s
+    pub(super) fn tests(&self) -> impl Iterator<Item = Definition<'db>> + '_ {
+        self.tests.iter().map(|(test, _)| *test)
+    }
+}
+
 /// the tests pytest collects from one module, under each node
 #[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct ModuleCollection<'db> {
@@ -3908,6 +3915,23 @@ pub(super) fn collected_through_subclass<'db>(
     project_collection(db, program)
         .tests
         .contains_key(&definition)
+}
+
+/// whether pytest collects tests under the class `class` itself, the innermost class of a node of
+/// one of the project's test modules: `class TestStatic(Mixin)` is, `Mixin` is not
+pub(super) fn collects_class<'db>(db: &'db dyn Db, class: Definition<'db>) -> bool {
+    let program = class.program_file(db).program(db);
+    project_collection(db, program)
+        .seeing
+        .get(&class)
+        .is_some_and(|nodes| {
+            nodes.iter().any(|(module, position)| {
+                module_collection(db, *module)
+                    .nodes
+                    .get(*position)
+                    .is_some_and(|node| node.node.classes.first() == Some(&class))
+            })
+        })
 }
 
 /// which of pytest's naming conventions a name is checked against

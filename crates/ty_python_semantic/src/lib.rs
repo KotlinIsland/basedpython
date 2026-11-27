@@ -86,11 +86,12 @@ pub use types::unused_imports::UnreadImport;
 pub use types::visibility::private_symbols;
 pub use types::{
     AnonNamedTupleClass, AnonNamedTupleId, CollectedTest, CollectedTestClass, DisplaySettings,
-    FixtureBinding, FixtureExposure, FixtureNameSource, NearestPytestConfiguration,
-    ProgramEnvironment, PytestTest, TypeQualifiers, collected_pytest_tests,
-    collected_unittest_tests, fixture_bindings_for_parameter, fixture_exposures_for_definition,
-    nearest_pytest_configuration, pytest_global_plugin_files, pytest_registered_plugin_files,
-    pytest_tests_in_file, unread_import_removals, unread_imports,
+    FixtureBinding, FixtureExposure, FixtureNameSource, LiteralFixtureRequest,
+    NearestPytestConfiguration, ProgramEnvironment, PytestTest, TypeQualifiers,
+    collected_pytest_tests, collected_unittest_tests, fixture_bindings_for_parameter,
+    fixture_exposures_for_definition, is_autouse_fixture, is_collected_by_pytest,
+    literal_fixture_requests, nearest_pytest_configuration, pytest_global_plugin_files,
+    pytest_registered_plugin_files, pytest_tests_in_file, unread_import_removals, unread_imports,
 };
 
 /// the environment variable that turns fluid specializations off

@@ -1,0 +1,499 @@
+//! the strings of a module that ask pytest for a fixture by name
+//!
+//! a test asks for a fixture by naming it as a parameter, and also by naming it in a string: an
+//! argument of a `usefixtures` mark, which pytest reads for the tests the mark applies to, or the
+//! argument of a `request.getfixturevalue` call, which looks the fixture up for the test or the
+//! fixture whose `request` it is
+//!
+//! ```py
+//! @pytest.mark.usefixtures("database")
+//! def test_query(request):
+//!     request.getfixturevalue("cache")
+//! ```
+//!
+//! each string is resolved as a parameter of the same name would be, for every test the mark
+//! applies to or for the function the call is made in (see [`super::lookup_fixture`])
+
+use ruff_db::parsed::parsed_module;
+use ruff_python_ast::name::Name;
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor, TraversalSignal};
+use ruff_python_ast::{self as ast, AnyNodeRef};
+use ruff_text_size::TextRange;
+use rustc_hash::{FxHashMap, FxHashSet};
+use ty_module_resolver::KnownModule;
+use ty_python_core::definition::{Definition, DefinitionKind};
+use ty_python_core::scope::NodeWithScopeRef;
+use ty_python_core::{Program, ProgramFile, global_scope, semantic_index};
+
+use super::collection::{PytestTestKind, pytest_tests_in_file};
+use super::fixtures::FixtureExposure;
+use super::nodes::{CollectionNode, collected_test_modules, module_collection, test_nodes};
+use super::{
+    FixtureLookup, NodeLookup, Requester, callable_definition, lookup_at_node, lookup_fixture,
+    parametrized_names, pytestmark_elements,
+};
+use crate::place::{Place, known_module_symbol};
+use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
+use crate::types::infer::{infer_definition_types, original_class_type};
+use crate::types::{ClassBase, ProgramEnvironment, Type, TypeContext, infer_scope_types};
+use crate::{Db, FxIndexMap, FxIndexSet};
+
+/// a string of a module that names a fixture pytest looks up for a test, with what it finds
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub struct LiteralFixtureRequest<'db> {
+    /// the string's content, without its quotes
+    range: TextRange,
+    /// the exposures of every fixture the name resolves to, for any test the string asks for
+    exposures: Box<[FixtureExposure<'db>]>,
+}
+
+impl<'db> LiteralFixtureRequest<'db> {
+    /// the string's content, without its quotes
+    pub fn range(&self) -> TextRange {
+        self.range
+    }
+
+    /// the exposures of every fixture the name resolves to, for any test the string asks for
+    pub fn exposures(&self) -> &[FixtureExposure<'db>] {
+        &self.exposures
+    }
+}
+
+/// the strings of `file` that name a fixture pytest looks up, in source order: each argument of a
+/// `usefixtures` mark of a test, of a class tests are collected under or of the module's or a
+/// class's `pytestmark`, and the argument of each `request.getfixturevalue` call a test or a
+/// fixture makes. a string pytest resolves to no fixture the checker reads is left out, and so is
+/// one a `parametrize` mark of the test passes directly, which pytest does not look up
+///
+/// a mark applies to a test under each node it is collected under (see [`super::nodes`]): a mark
+/// of a class to the tests it collects, its bases' among them, and the module's `pytestmark` to
+/// the tests collected from the module. its string is looked up from each of those nodes
+///
+/// a mark's argument written in another module, through a mark that module binds to a name, is
+/// left out of both, and a string written of several parts, which has no one range, too
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+pub fn literal_fixture_requests<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Box<[LiteralFixtureRequest<'db>]> {
+    let env = ProgramEnvironment::from_file(file);
+    let mut requests = Requests::default();
+
+    // the `usefixtures` marks that apply to a test under a node
+    let mut marks = MarkStrings::default();
+    for (test, node) in tests_marked_in(db, file) {
+        let Some(function) = infer_definition_types(db, test).function_type(test) else {
+            continue;
+        };
+        let mut names: Vec<(TextRange, Name)> = Vec::new();
+        if test.program_file(db) == file {
+            names.extend_from_slice(marks.of_function(db, &env, file, test));
+        }
+        for class in classes_marking(db, &node.classes) {
+            if class.program_file(db) == file {
+                names.extend_from_slice(marks.of_class(db, &env, file, class));
+            }
+        }
+        if node.module == file {
+            names.extend_from_slice(marks.of_module(db, &env, file));
+        }
+        let test_env = ProgramEnvironment::from_file(function.program_file(db));
+        for (range, name) in names {
+            if parametrized_names(db, function).may_pass(&name) {
+                continue;
+            }
+            let requester = Requester::Function(function);
+            if let NodeLookup::Lookup(FixtureLookup::Found(fixtures)) =
+                lookup_at_node(db, &test_env, &node, function, &name, &requester, false)
+            {
+                requests.add(
+                    range,
+                    fixtures.iter().flat_map(|(_, found)| &found.exposures),
+                );
+            }
+        }
+    }
+
+    // the `getfixturevalue` calls of a test or a fixture
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let index = semantic_index(db, file);
+    let mut functions = FunctionCollector::default();
+    functions.visit_body(module.suite());
+    for function in functions.functions {
+        let definition = index.expect_single_definition(function);
+        let Some(function_type) = infer_definition_types(db, definition).function_type(definition)
+        else {
+            continue;
+        };
+        if !function_framework_role(db, function_type).is_some_and(FunctionFrameworkRole::is_pytest)
+        {
+            continue;
+        }
+        let scope = index
+            .node_scope(NodeWithScopeRef::Function(function))
+            .to_scope_id(db, file);
+        let inference = infer_scope_types(db, scope, TypeContext::default());
+        let mut calls = CallCollector::default();
+        source_order::walk_body(&mut calls, &function.body);
+        for call in calls.calls {
+            let Some(callee) = inference.try_expression_type(&*call.func) else {
+                continue;
+            };
+            if !is_getfixturevalue(db, &env, callee) {
+                continue;
+            }
+            // `getfixturevalue(self, argname)`
+            let argument = call
+                .arguments
+                .find_argument_value("argname", 0)
+                .and_then(ast::Expr::as_string_literal_expr);
+            let Some((range, name)) = argument.and_then(single_part) else {
+                continue;
+            };
+            if parametrized_names(db, function_type).may_pass(&name) {
+                continue;
+            }
+            if let FixtureLookup::Found(fixtures) = lookup_fixture(db, function_type, &name) {
+                requests.add(
+                    range,
+                    fixtures.iter().flat_map(|(_, found)| &found.exposures),
+                );
+            }
+        }
+    }
+
+    requests.finish()
+}
+
+/// the tests pytest collects, each under every node it is collected under, of the project's walk
+/// (see [`collected_test_modules`])
+#[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+struct MarkedTests<'db> {
+    /// the functions the walk collects, by the definitions of their `def`s
+    collected: FxHashSet<Definition<'db>>,
+    /// for each module, the tests collected under a node whose marks may be written in it: the
+    /// module of the test's `def`, the module it is collected from, and the module of each class
+    /// whose marks it carries there
+    by_module: FxHashMap<ProgramFile<'db>, Box<[(Definition<'db>, CollectionNode<'db>)]>>,
+}
+
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn marked_tests<'db>(db: &'db dyn Db, program: Program<'db>) -> MarkedTests<'db> {
+    let mut collected: FxHashSet<Definition<'db>> = FxHashSet::default();
+    let mut by_module: FxHashMap<
+        ProgramFile<'db>,
+        FxIndexSet<(Definition<'db>, CollectionNode<'db>)>,
+    > = FxHashMap::default();
+    for module in collected_test_modules(db, program) {
+        for node_tests in &module_collection(db, *module).nodes {
+            for test in node_tests.tests() {
+                if !collected.insert(test) {
+                    continue;
+                }
+                for (node, _) in test_nodes(db, test) {
+                    let modules = std::iter::once(test.program_file(db))
+                        .chain(std::iter::once(node.module))
+                        .chain(
+                            classes_marking(db, &node.classes)
+                                .into_iter()
+                                .map(|class| class.program_file(db)),
+                        );
+                    for module in modules {
+                        by_module
+                            .entry(module)
+                            .or_default()
+                            .insert((test, node.clone()));
+                    }
+                }
+            }
+        }
+    }
+    collected.shrink_to_fit();
+    let mut by_module: FxHashMap<_, Box<[_]>> = by_module
+        .into_iter()
+        .map(|(module, tests)| (module, tests.into_iter().collect()))
+        .collect();
+    by_module.shrink_to_fit();
+    MarkedTests {
+        collected,
+        by_module,
+    }
+}
+
+/// the tests whose marks may be written in `file`, each with a node it is collected under: those
+/// of the project's walk, and the tests of `file` itself that the walk does not reach, under the
+/// nodes the checker types them for
+fn tests_marked_in<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> FxIndexSet<(Definition<'db>, CollectionNode<'db>)> {
+    let marked = marked_tests(db, file.program(db));
+    let mut tests: FxIndexSet<(Definition<'db>, CollectionNode<'db>)> = marked
+        .by_module
+        .get(&file)
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    for test in pytest_tests_in_file(db, file) {
+        let function = test.function();
+        if test.kind() != PytestTestKind::Pytest || marked.collected.contains(&function) {
+            continue;
+        }
+        for (node, _) in test_nodes(db, function) {
+            tests.insert((function, node.clone()));
+        }
+    }
+    tests
+}
+
+/// the classes whose marks a test collected under `classes` carries: each of them with the bases
+/// the checker knows of (`get_unpacked_marks` reads a class's marks through its MRO)
+fn classes_marking<'db>(db: &'db dyn Db, classes: &[Definition<'db>]) -> Vec<Definition<'db>> {
+    let mut marking = Vec::new();
+    for class in classes {
+        let Some(class_type) = original_class_type(db, *class) else {
+            if !marking.contains(class) {
+                marking.push(*class);
+            }
+            continue;
+        };
+        for base in class_type.iter_mro(db) {
+            if let ClassBase::Class(base) = base
+                && !base.is_object(db)
+                && let Some((base, _)) = base.static_class_literal(db)
+            {
+                let definition = base.definition(db);
+                if !marking.contains(&definition) {
+                    marking.push(definition);
+                }
+            }
+        }
+    }
+    marking
+}
+
+/// the names the `usefixtures` marks written in a module give, each with the range of its
+/// string, read once for every test they apply to
+#[derive(Default)]
+struct MarkStrings<'db> {
+    functions: FxHashMap<Definition<'db>, Vec<(TextRange, Name)>>,
+    classes: FxHashMap<Definition<'db>, Vec<(TextRange, Name)>>,
+    module: Option<Vec<(TextRange, Name)>>,
+}
+
+impl<'db> MarkStrings<'db> {
+    /// the names of the marks the function `definition` is decorated with
+    fn of_function(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        file: ProgramFile<'db>,
+        definition: Definition<'db>,
+    ) -> &[(TextRange, Name)] {
+        self.functions.entry(definition).or_insert_with(|| {
+            let mut names = Vec::new();
+            if let DefinitionKind::Function(function) = definition.kind(db) {
+                let module = parsed_module(db, file.python_file(db)).load(db);
+                for decorator in &function.node(&module).decorator_list {
+                    usefixtures_strings(
+                        db,
+                        env,
+                        file,
+                        definition,
+                        &decorator.expression,
+                        &mut names,
+                    );
+                }
+            }
+            names
+        })
+    }
+
+    /// the names of the marks the class `definition` is decorated with and its `pytestmark` holds
+    fn of_class(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        file: ProgramFile<'db>,
+        definition: Definition<'db>,
+    ) -> &[(TextRange, Name)] {
+        self.classes.entry(definition).or_insert_with(|| {
+            let mut names = Vec::new();
+            if let DefinitionKind::Class(class) = definition.kind(db) {
+                let module = parsed_module(db, file.python_file(db)).load(db);
+                let class = class.node(&module);
+                for decorator in &class.decorator_list {
+                    usefixtures_strings(
+                        db,
+                        env,
+                        file,
+                        definition,
+                        &decorator.expression,
+                        &mut names,
+                    );
+                }
+                let body = semantic_index(db, file)
+                    .node_scope(NodeWithScopeRef::Class(class))
+                    .to_scope_id(db, file);
+                pytestmark_elements(db, body, &mut |definition, mark| {
+                    usefixtures_strings(db, env, file, definition, mark, &mut names);
+                });
+            }
+            names
+        })
+    }
+
+    /// the names of the marks the module's `pytestmark` holds
+    fn of_module(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        file: ProgramFile<'db>,
+    ) -> &[(TextRange, Name)] {
+        self.module.get_or_insert_with(|| {
+            let mut names = Vec::new();
+            pytestmark_elements(db, global_scope(db, file), &mut |definition, mark| {
+                usefixtures_strings(db, env, file, definition, mark, &mut names);
+            });
+            names
+        })
+    }
+}
+
+/// pushes the strings written in `file` that the `usefixtures` mark `expression`, written in the
+/// scope of `definition`, names fixtures with onto `names`
+fn usefixtures_strings<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: ProgramFile<'db>,
+    definition: Definition<'db>,
+    expression: &ast::Expr,
+    names: &mut Vec<(TextRange, Name)>,
+) {
+    super::marks::read_mark(db, env, definition, expression, &mut |name, arguments| {
+        if name != "usefixtures" {
+            return;
+        }
+        // `_getusefixturesnames` takes the mark's positional arguments
+        for (written_in, argument) in arguments.positional() {
+            if written_in.program_file(db) == file
+                && let Some(string) = argument.as_string_literal_expr().and_then(single_part)
+            {
+                names.push(string);
+            }
+        }
+    });
+}
+
+/// the range of the content of `literal`, a string of one part, with the name it spells
+fn single_part(literal: &ast::ExprStringLiteral) -> Option<(TextRange, Name)> {
+    let [part] = literal.value.as_slice() else {
+        return None;
+    };
+    Some((
+        ast::StringLikePart::String(part).content_range(),
+        Name::new(part.value.as_ref()),
+    ))
+}
+
+/// the strings found to ask for fixtures, each with the exposures of every fixture it may resolve
+/// to
+#[derive(Default)]
+struct Requests<'db> {
+    exposures: FxIndexMap<TextRange, Vec<FixtureExposure<'db>>>,
+}
+
+impl<'db> Requests<'db> {
+    /// the string at `range` asks for a fixture found through `exposures`, as well as for any it
+    /// is found to ask for already
+    fn add<'a>(
+        &mut self,
+        range: TextRange,
+        exposures: impl IntoIterator<Item = &'a FixtureExposure<'db>>,
+    ) where
+        'db: 'a,
+    {
+        let known = self.exposures.entry(range).or_default();
+        for exposure in exposures {
+            if !known.contains(exposure) {
+                known.push(exposure.clone());
+            }
+        }
+    }
+
+    fn finish(self) -> Box<[LiteralFixtureRequest<'db>]> {
+        let mut requests: Vec<_> = self
+            .exposures
+            .into_iter()
+            .filter(|(_, exposures)| !exposures.is_empty())
+            .map(|(range, exposures)| LiteralFixtureRequest {
+                range,
+                exposures: exposures.into_boxed_slice(),
+            })
+            .collect();
+        requests.sort_by_key(|request| request.range.start());
+        requests.into_boxed_slice()
+    }
+}
+
+/// whether `callee` is pytest's `FixtureRequest.getfixturevalue`, bound to a request or not
+fn is_getfixturevalue<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+) -> bool {
+    let Place::Defined(request) =
+        known_module_symbol(db, env, KnownModule::PytestFixtures, "FixtureRequest").place
+    else {
+        return false;
+    };
+    let Place::Defined(member) = request.ty.member(db, env, "getfixturevalue").place else {
+        return false;
+    };
+    callable_definition(db, callee)
+        .is_some_and(|callee| Some(callee) == callable_definition(db, member.ty))
+}
+
+/// the functions a module defines, in its body or in a class's, which is where a test or a fixture
+/// is defined
+#[derive(Default)]
+struct FunctionCollector<'a> {
+    functions: Vec<&'a ast::StmtFunctionDef>,
+}
+
+impl<'a> StatementVisitor<'a> for FunctionCollector<'a> {
+    fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+        match stmt {
+            ast::Stmt::FunctionDef(function) => self.functions.push(function),
+            _ => walk_stmt(self, stmt),
+        }
+    }
+}
+
+/// the calls a function's body makes in its own scope, which is where its `request` is the one
+/// pytest passes it
+#[derive(Default)]
+struct CallCollector<'a> {
+    calls: Vec<&'a ast::ExprCall>,
+}
+
+impl<'a> SourceOrderVisitor<'a> for CallCollector<'a> {
+    fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
+        match node {
+            AnyNodeRef::StmtFunctionDef(_)
+            | AnyNodeRef::StmtClassDef(_)
+            | AnyNodeRef::ExprLambda(_)
+            | AnyNodeRef::ExprListComp(_)
+            | AnyNodeRef::ExprSetComp(_)
+            | AnyNodeRef::ExprDictComp(_)
+            | AnyNodeRef::ExprGenerator(_) => TraversalSignal::Skip,
+            AnyNodeRef::ExprCall(call) => {
+                self.calls.push(call);
+                TraversalSignal::Traverse
+            }
+            _ => TraversalSignal::Traverse,
+        }
+    }
+}

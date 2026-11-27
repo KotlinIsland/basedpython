@@ -277,6 +277,12 @@ impl<'db> PytestTest<'db> {
             .collect()
     }
 
+    /// the definition of the function the test calls, which may be in another module than its
+    /// binding
+    pub(super) fn function(&self) -> Definition<'db> {
+        self.function
+    }
+
     /// Returns the collection mechanism responsible for this test.
     pub(crate) fn kind(&self) -> PytestTestKind {
         self.kind

@@ -32,7 +32,8 @@ use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind};
 use ty_python_semantic::{
     Db as SemanticDb, FixtureExposure, FixtureNameSource, HasDefinition, ImportAliasResolution,
     ResolvedDefinition, SemanticModel, fixture_bindings_for_parameter,
-    fixture_exposures_for_definition, pytest_global_plugin_files, pytest_registered_plugin_files,
+    fixture_exposures_for_definition, literal_fixture_requests, pytest_global_plugin_files,
+    pytest_registered_plugin_files,
 };
 
 /// Salsa snapshots coordinate clone and drop through shared state. For cached files that don't
@@ -342,13 +343,13 @@ fn references_for_search(
                 .collect()
         };
         let minimum_job_len = minimum_parallel_job_len(files.len(), MAX_MIN_FILES_PER_PARALLEL_JOB);
-        let matcher = NameMatcher::new(search.target_text.as_str());
+        let matchers: Vec<_> = search.names().map(NameMatcher::new).collect();
         let other_references = files
             .into_par_iter()
             .with_min_len(minimum_job_len)
             .map_with_db(db, |db, other_file| {
                 let source = ruff_db::source::source_text(db, other_file);
-                if !matcher.may_match(&source) {
+                if !matchers.iter().any(|matcher| matcher.may_match(&source)) {
                     return Vec::new();
                 }
 
@@ -608,6 +609,23 @@ impl<'db> FixtureReferenceTarget<'db> {
                 name,
             ));
         }
+        // a `def` declares the fixture it registers under each name it registers it by, an
+        // explicit `name=` among them, which is what its requests ask for
+        if let GotoTarget::FunctionDef(function) = goto_target {
+            let db = model.db();
+            let definition = function.definition(model);
+            for exposure in fixture_exposures_for_definition(db, definition)
+                .iter()
+                .filter(|exposure| exposure.local_binding() == definition)
+            {
+                collect_fixture_reference_roots(
+                    db,
+                    exposure,
+                    &mut FxHashSet::default(),
+                    &mut resolution,
+                );
+            }
+        }
 
         (!resolution.roots.is_empty()).then(|| Self {
             name: Name::new(name),
@@ -628,6 +646,7 @@ impl<'db> FixtureReferenceTarget<'db> {
 }
 
 struct LocalReferenceSearch<'db> {
+    /// the name the target is written by in python
     target_text: String,
     target_definitions: Definitions<'db>,
     /// the scopes the target is declared in. without `includeDeclaration`, what declares the
@@ -638,6 +657,29 @@ struct LocalReferenceSearch<'db> {
     fixture_resolution: Option<FixtureReferenceResolution<'db>>,
 }
 
+impl LocalReferenceSearch<'_> {
+    /// every name an occurrence of the target is written by: its python name, and the names the
+    /// fixture it declares is requested by, which an explicit `name=` makes another
+    fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.target_text.as_str()).chain(
+            self.fixture_resolution
+                .iter()
+                .flat_map(|resolution| resolution.names.iter())
+                .map(Name::as_str)
+                .filter(|name| *name != self.target_text),
+        )
+    }
+
+    /// whether `name` is one of [`Self::names`]
+    fn is_named(&self, name: &str) -> bool {
+        name == self.target_text
+            || self
+                .fixture_resolution
+                .as_ref()
+                .is_some_and(|resolution| resolution.names.contains(name))
+    }
+}
+
 /// The name sources used to match fixture references and the files visited to find them.
 #[derive(Default)]
 struct FixtureReferenceResolution<'db> {
@@ -645,12 +687,15 @@ struct FixtureReferenceResolution<'db> {
     roots: FxHashSet<FixtureNameSource<'db>>,
     /// Includes intermediate imports, which may be outside the project's files.
     files: FxHashSet<File>,
+    /// the names the fixture is exposed by, which its requests ask for it by
+    names: FxHashSet<Name>,
 }
 
 impl FixtureReferenceResolution<'_> {
     fn extend(&mut self, other: Self) {
         self.roots.extend(other.roots);
         self.files.extend(other.files);
+        self.names.extend(other.names);
     }
 }
 
@@ -726,6 +771,7 @@ fn collect_fixture_reference_roots<'db>(
     }
     // Intermediate imports must be searched too, including files outside the project.
     resolution.files.insert(exposure.local_binding().file(db));
+    resolution.names.insert(exposure.name().clone());
 
     // Re-exports share a root only while both the fixture and its exposed name stay the same.
     // Renaming a default-named fixture (`from fixtures import resource as local`) starts a new group.
@@ -782,13 +828,13 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
         match node {
             AnyNodeRef::ExprName(name_expr) => {
                 // If the name doesn't match our target text, this isn't a match
-                if name_expr.id.as_str() != self.search.target_text {
+                if !self.search.is_named(name_expr.id.as_str()) {
                     return TraversalSignal::Traverse;
                 }
 
                 let kind = OccurrenceKind::from(name_expr.ctx);
                 let covering_node = CoveringNode::from_ancestors(self.ancestors.clone());
-                self.check_covering_node(&covering_node, kind);
+                self.check_covering_node(&covering_node, name_expr.id.as_str(), kind);
             }
             AnyNodeRef::ExprAttribute(attr_expr) => {
                 let kind = OccurrenceKind::from(attr_expr.ctx);
@@ -852,6 +898,7 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
                 // instance attribute, so renaming that attribute should rename
                 // the matching slot string too.
                 self.check_slots_string_literal(string_expr);
+                self.check_fixture_request_literal(string_expr);
 
                 // Highlight the sub-AST of a string annotation
                 if let Some((sub_ast, sub_model)) = self.model.enter_string_annotation(string_expr)
@@ -875,7 +922,7 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
                 }
                 // Only check the original name if it matches our target text
                 // This is for cases where we're renaming the imported symbol name itself
-                if alias.name.id == self.search.target_text {
+                if self.search.is_named(alias.name.id.as_str()) {
                     self.check_declaration_identifier(&alias.name);
                 }
             }
@@ -931,14 +978,14 @@ impl<'a> LocalReferencesFinder<'a> {
 
     fn check_identifier(&mut self, identifier: &ast::Identifier, kind: OccurrenceKind) {
         // Quick text-based check first
-        if identifier.id != self.search.target_text {
+        if !self.search.is_named(identifier.id.as_str()) {
             return;
         }
 
         let mut ancestors_with_identifier = self.ancestors.clone();
         ancestors_with_identifier.push(AnyNodeRef::from(identifier));
         let covering_node = CoveringNode::from_ancestors(ancestors_with_identifier);
-        self.check_covering_node(&covering_node, kind);
+        self.check_covering_node(&covering_node, identifier.id.as_str(), kind);
     }
 
     fn goto_target_for_covering_node<'node>(
@@ -952,7 +999,13 @@ impl<'a> LocalReferencesFinder<'a> {
         GotoTarget::from_covering_node(self.model, covering_node, offset, self.tokens)
     }
 
-    fn check_covering_node(&mut self, covering_node: &CoveringNode<'_>, kind: OccurrenceKind) {
+    /// checks an occurrence of `name`, one of the target's names, at `covering_node`
+    fn check_covering_node(
+        &mut self,
+        covering_node: &CoveringNode<'_>,
+        name: &str,
+        kind: OccurrenceKind,
+    ) {
         let Some(goto_target) = self.goto_target_for_covering_node(covering_node) else {
             return;
         };
@@ -969,7 +1022,16 @@ impl<'a> LocalReferencesFinder<'a> {
                 .iter()
                 .filter_map(ResolvedDefinition::definition)
             {
-                if self.definition_matches_fixture_target(definition, fixture_resolution) {
+                // a parameter asks for the fixture where it is declared, and what reads it in the
+                // body reads the function's own local
+                if matches!(
+                    definition.kind(self.model.db()),
+                    DefinitionKind::Parameter(_)
+                ) && kind != OccurrenceKind::Declaration
+                {
+                    continue;
+                }
+                if self.definition_matches_fixture_target(definition, name, fixture_resolution) {
                     fixture_match = true;
                     fixture_request_match |= matches!(
                         definition.kind(self.model.db()),
@@ -1023,9 +1085,11 @@ impl<'a> LocalReferencesFinder<'a> {
         self.references.push(target);
     }
 
+    /// whether `definition`, which an occurrence of `name` resolves to, requests the target fixture
     fn definition_matches_fixture_target(
         &mut self,
         definition: Definition<'a>,
+        name: &str,
         fixture_resolution: &FixtureReferenceResolution<'a>,
     ) -> bool {
         // A parameter and its uses share one definition:
@@ -1040,13 +1104,49 @@ impl<'a> LocalReferencesFinder<'a> {
             .fixture_match_cache
             .entry(definition)
             .or_insert_with(|| {
-                let resolution = fixture_reference_resolution_for_definition(
-                    self.model.db(),
-                    definition,
-                    &self.search.target_text,
-                );
+                let resolution =
+                    fixture_reference_resolution_for_definition(self.model.db(), definition, name);
                 !resolution.roots.is_disjoint(&fixture_resolution.roots)
             })
+    }
+
+    /// checks a string literal that may ask pytest for the target fixture by name: an argument of
+    /// a `usefixtures` mark or of `request.getfixturevalue`
+    fn check_fixture_request_literal(&mut self, string_expr: &ast::ExprStringLiteral) {
+        let Some(fixture_resolution) = &self.search.fixture_resolution else {
+            return;
+        };
+        let [part] = string_expr.value.as_slice() else {
+            return;
+        };
+        if !fixture_resolution.names.contains(part.value.as_ref()) {
+            return;
+        }
+        let range = ast::StringLikePart::String(part).content_range();
+        let db = self.model.db();
+        let Some(request) = literal_fixture_requests(db, self.model.program_file())
+            .iter()
+            .find(|request| request.range() == range)
+        else {
+            return;
+        };
+        let mut resolution = FixtureReferenceResolution::default();
+        for exposure in request.exposures() {
+            collect_fixture_reference_roots(
+                db,
+                exposure,
+                &mut FxHashSet::default(),
+                &mut resolution,
+            );
+        }
+        if resolution.roots.is_disjoint(&fixture_resolution.roots) {
+            return;
+        }
+        self.references.push(ReferenceTarget::new(
+            self.model.file(),
+            range,
+            ReferenceKind::Other,
+        ));
     }
 
     /// Checks a string literal that may be an entry in a class's `__slots__`.

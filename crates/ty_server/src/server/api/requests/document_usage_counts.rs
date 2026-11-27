@@ -92,7 +92,8 @@ pub(crate) struct DeclarationUsages {
     selection_range: Range,
     /// how many places use it, as `by/references` answers without the declaration,
     /// less its imports. there when asked for, except on a dunder method, which
-    /// the language calls rather than its name
+    /// the language calls rather than its name, and on a test, a class tests are
+    /// collected under and an autouse fixture, which the test runner runs itself
     #[serde(skip_serializing_if = "Option::is_none")]
     references: Option<usize>,
     /// how many classes subclass a class, directly or not, and how many of their

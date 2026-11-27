@@ -2308,7 +2308,12 @@ pub(in crate::types) fn is_test_function<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
 ) -> bool {
-    let definition = function.definition(db);
+    is_test_definition(db, function.definition(db))
+}
+
+/// `true` if the `def` `definition` declares a test pytest collects and fills from the fixtures,
+/// in the class it is defined in or through a class deriving from it (see [`is_test_function`])
+fn is_test_definition<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
     match collection::pytest_test_for_binding(db, definition) {
         Some(test) => test.kind() == collection::PytestTestKind::Pytest,
         None => nodes::collected_through_subclass(db, definition),
@@ -2327,6 +2332,7 @@ mod collection;
 mod config;
 mod fixtures;
 mod generated;
+mod literal_requests;
 mod marks;
 mod nodes;
 mod plugins;
@@ -2342,6 +2348,26 @@ pub use fixtures::{
     FixtureBinding, FixtureExposure, FixtureNameSource, fixture_bindings_for_parameter,
     fixture_exposures_for_definition, pytest_global_plugin_files, pytest_registered_plugin_files,
 };
+pub use literal_requests::{LiteralFixtureRequest, literal_fixture_requests};
+
+/// whether `definition` declares a fixture pytest certainly asks for on behalf of every test it
+/// serves, as `@pytest.fixture(autouse=True)` does
+pub fn is_autouse_fixture<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    fixtures::fixture_declaration(db, definition)
+        .as_ref()
+        .is_some_and(|declaration| declaration.autouse() == fixtures::Autouse::Yes)
+}
+
+/// whether pytest runs what `definition` declares itself, rather than through what uses it: a
+/// function it collects as a test, where it is defined or through a class deriving from the class
+/// it is defined in, and a class it collects tests under
+pub fn is_collected_by_pytest<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    match definition.kind(db) {
+        DefinitionKind::Function(_) => is_test_definition(db, definition),
+        DefinitionKind::Class(_) => nodes::collects_class(db, definition),
+        _ => false,
+    }
+}
 
 /// Returns whether `definition` remains bound in its defining scope and may exist at runtime.
 fn is_available_definition<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {

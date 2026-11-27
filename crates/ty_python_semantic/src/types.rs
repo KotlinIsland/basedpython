@@ -36,9 +36,11 @@ pub(crate) use self::cyclic::TypeTransformer;
 use self::cyclic::{ActiveRecursionDetector, HasIdentity, TypeIdentity};
 pub use self::dedicated::pytest::{
     CollectedTest, CollectedTestClass, FixtureBinding, FixtureExposure, FixtureNameSource,
-    NearestPytestConfiguration, PytestTest, collected_pytest_tests, collected_unittest_tests,
-    fixture_bindings_for_parameter, fixture_exposures_for_definition, nearest_pytest_configuration,
-    pytest_global_plugin_files, pytest_registered_plugin_files, pytest_tests_in_file,
+    LiteralFixtureRequest, NearestPytestConfiguration, PytestTest, collected_pytest_tests,
+    collected_unittest_tests, fixture_bindings_for_parameter, fixture_exposures_for_definition,
+    is_autouse_fixture, is_collected_by_pytest, literal_fixture_requests,
+    nearest_pytest_configuration, pytest_global_plugin_files, pytest_registered_plugin_files,
+    pytest_tests_in_file,
 };
 pub(crate) use self::diagnostic::TypeCheckDiagnostics;
 pub(crate) use self::diagnostic::register_lints;
