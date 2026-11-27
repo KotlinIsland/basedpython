@@ -1759,3 +1759,61 @@ def f():
 
     Ok(())
 }
+
+/// a project whose environment holds a pytest, with a fixture in its `conftest.py`, and a test
+/// module of `content`
+fn server_for_fixtures(content: &str) -> Result<crate::TestServer> {
+    let site_packages = SystemPath::new(if cfg!(windows) {
+        "project/env/Lib/site-packages"
+    } else {
+        "project/env/lib/python3.13/site-packages"
+    });
+    let test = SystemPath::new("project/test_query.py");
+    let mut server = TestServerBuilder::new()?
+        .with_initialization_options(&ClientOptions::default())
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_file(
+            SystemPath::new("project/pyproject.toml"),
+            "[tool.ty.environment]\npython = \"env\"\n",
+        )?
+        .with_file(SystemPath::new("project/env/pyvenv.cfg"), "home = bin\n")?
+        .with_file(site_packages.join("_pytest/__init__.py"), "")?
+        .with_file(
+            site_packages.join("_pytest/config/__init__.py"),
+            "default_plugins = ()\nbuiltin_plugins = {*default_plugins}\n",
+        )?
+        .with_file(
+            site_packages.join("_pytest/fixtures.pyi"),
+            "from typing import Any\n\ndef fixture(function: Any = ..., *, name: str | None = ...) -> Any: ...\n\nclass FixtureRequest: ...\n",
+        )?
+        .with_file(
+            site_packages.join("pytest/__init__.pyi"),
+            "from _pytest.fixtures import fixture as fixture\n",
+        )?
+        .with_file(
+            SystemPath::new("project/conftest.py"),
+            "import pytest\n\n@pytest.fixture\ndef database() -> str:\n    return \"\"\n",
+        )?
+        .with_file(test, content)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    server.open_text_document(test, content, 1);
+    Ok(server)
+}
+
+/// asked for at a test's parameter, completion offers the fixtures, each with the type the
+/// parameter takes from it
+#[test]
+fn parameter_completion_offers_fixtures() -> Result<()> {
+    let mut server = server_for_fixtures("def test_query(data)\n")?;
+    let uri = server.file_uri("project/test_query.py");
+
+    let labels: Vec<(String, Option<String>)> = server
+        .completion_request(&uri, Position::new(0, 19))
+        .into_iter()
+        .map(|item| (item.label, item.detail))
+        .collect();
+    insta::assert_debug_snapshot!(labels);
+
+    Ok(())
+}

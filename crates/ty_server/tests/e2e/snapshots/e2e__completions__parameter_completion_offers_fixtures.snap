@@ -1,0 +1,12 @@
+---
+source: crates/ty_server/tests/e2e/completions.rs
+expression: labels
+---
+[
+    (
+        "database",
+        Some(
+            "str",
+        ),
+    ),
+]
