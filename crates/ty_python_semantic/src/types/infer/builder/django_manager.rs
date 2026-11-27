@@ -1,9 +1,9 @@
 use ruff_python_ast as ast;
 
 use crate::types::class::{ClassLiteral, DynamicClassAnchor, DynamicClassLiteral};
-use crate::types::dedicated::django;
+use crate::types::dedicated::django::{self, QuerysetManagerReturns};
 use crate::types::infer::builder::TypeInferenceBuilder;
-use crate::types::{ClassType, Type};
+use crate::types::{ClassType, GenericAlias, Type};
 
 impl<'db> TypeInferenceBuilder<'db, '_> {
     /// basedpython: django's `BaseManager.from_queryset` makes a class with `type(…)`, and
@@ -37,11 +37,18 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             manager.namespace,
             false,
             None,
+            manager.generic_context,
         ));
-        Some(if manager.returns_instance {
-            Type::instance(db, env, ClassType::NonGeneric(class))
-        } else {
-            Type::ClassLiteral(class)
+        Some(match manager.returns {
+            QuerysetManagerReturns::Instance(Some(specialization)) => Type::instance(
+                db,
+                env,
+                ClassType::Generic(GenericAlias::new(db, class, specialization)),
+            ),
+            QuerysetManagerReturns::Instance(None) => {
+                Type::instance(db, env, ClassType::NonGeneric(class))
+            }
+            QuerysetManagerReturns::Class => Type::ClassLiteral(class),
         })
     }
 }

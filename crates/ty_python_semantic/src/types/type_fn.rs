@@ -517,7 +517,7 @@ fn specialize<'db>(
     let class_literal = match origin {
         Type::NominalInstance(nominal) => nominal.class(db, env).class_literal(db),
         Type::ClassLiteral(class) => class,
-        Type::GenericAlias(alias) => alias.origin(db).into(),
+        Type::GenericAlias(alias) => alias.origin(db),
         _ => {
             return Err(format!(
                 "`{}` cannot take type arguments",

@@ -48,6 +48,7 @@ basedpython supports django models. the type checker understands django's unanno
 - managers made from a queryset: `objects = ItemQuerySet.as_manager()` and `models.Manager.from_queryset(ItemQuerySet)()` are the class django makes. the queryset's methods that are public or marked `queryset_only = False`, and not marked `queryset_only = True`, are the manager's, and `filter()`, `all()` and every other method that reaches the queryset return the queryset class, so `Item.objects.filter(price=1).cheap()` is checked. a class that inherits from `from_queryset(...)` keeps its own methods, and so does the manager `from_queryset` is called on
 - a model's own manager is not checked against the `objects` manager that django-stubs before 6.1 declare on `Model`
 - a manager is of the model it is read through: `Shelf.stock`, where `stock = models.Manager()`, is `Manager[Shelf]`, and so is a manager the model inherits, from an abstract model or a registered one, read through it. this holds for a manager class generic over its model, `class ShelfManager(models.Manager[M])` included
+- a queryset or manager class written without its model, `class ShelfQuerySet(models.QuerySet)` or `class ShelfManager(models.Manager)`, is generic over the model, as django-stubs' mypy plugin reads it, and so is the class `from_queryset()` makes. so `objects = ShelfQuerySet.as_manager()` read through `Shelf` is `ManagerFromShelfQuerySet[Shelf]`, its querysets are `ShelfQuerySet[Shelf, Shelf]`, and the lookups through them are checked. inside the queryset class, the queryset may be of any model, so its own lookups are not checked. a class that is generic otherwise, through a type parameter of its own or through another base, is left as it is written
 - a relation an abstract model declares belongs to each model django copies it to. django copies a field to a model unless the model's own body binds its name, or a class before the abstract model in the model's mro already has it, so a model that inherits the abstract model through a concrete parent first has the parent's relation rather than one of its own
 
 ### lookups written as expressions
@@ -266,9 +267,9 @@ both stay `Any`. their key sets look like they follow from `Meta.fields`, and th
 
 a `TypedDict` is closed, so every one of these turns correct code into an error. `Any` reports nothing, which is the right answer here
 
-### a queryset class that doesn't name its model
+### a queryset class written without its model in an annotation
 
-`class BoxQuerySet(models.QuerySet)` is a queryset of an unknown model, so the manager `as_manager()` makes from it doesn't know the model either: lookups through it go unchecked, and lookups written as expressions can't be read. name the model, `models.QuerySet["Box"]`. a `.by` file can't name a model its class statement comes before. the same goes for a manager class that doesn't name its model, `class BoxManager(models.Manager)`: unlike `models.Manager()`, it isn't generic, so reading it through a model can't make it a manager of that model
+`class BoxQuerySet(models.QuerySet)` is generic over the model, so an annotation that writes it without a type argument, `def heavy(boxes: BoxQuerySet)`, is a queryset of an unknown model: `missing-type-argument` reports it, and lookups through it go unchecked. write the model, `BoxQuerySet[Box]`. the same goes for a manager class written without its model
 
 ### querysets from `values()` and `annotate()`
 

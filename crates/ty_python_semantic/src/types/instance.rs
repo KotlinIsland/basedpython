@@ -594,7 +594,7 @@ impl<'db> NominalInstanceType<'db> {
         let ClassType::Generic(alias) = class.class(db) else {
             return None;
         };
-        Some((alias.origin(db), alias.specialization(db)))
+        Some((alias.origin(db).as_static()?, alias.specialization(db)))
     }
 
     /// This instance with the specialization from [`Self::generic_parts`] replaced.

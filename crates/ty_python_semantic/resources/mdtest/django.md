@@ -2400,6 +2400,7 @@ from django.db.models.query import QuerySet
 _T = TypeVar("_T", covariant=True)
 
 class BaseManager(Generic[_T]):
+    model: type[_T]
     @classmethod
     def from_queryset(cls, queryset_class: type[QuerySet[_T, Any]], class_name: str | None = None) -> type[Self]: ...
     def get_queryset(self) -> QuerySet[_T, _T]: ...
@@ -2413,13 +2414,13 @@ class Manager(BaseManager[_T]):
 `/.venv/<path-to-site-packages>/django-stubs/db/models/query.pyi`:
 
 ```pyi
-from typing import Any, Generic, TypeVar
-from typing_extensions import Self
+from typing import Any, Generic
+from typing_extensions import Self, TypeVar
 
 from django.db.models.manager import Manager
 
 _Model = TypeVar("_Model", covariant=True)
-_Row = TypeVar("_Row", covariant=True)
+_Row = TypeVar("_Row", covariant=True, default=_Model)
 
 class QuerySet(Generic[_Model, _Row]):
     @classmethod
@@ -2523,7 +2524,7 @@ returns the queryset class too, since it is the queryset's `filter()` that runs:
 ```py
 from main import Item
 
-reveal_type(Item.objects)  # revealed: ManagerFromItemQuerySet
+reveal_type(Item.objects)  # revealed: ManagerFromItemQuerySet[Item]
 reveal_type(Item.objects.cheap())  # revealed: ItemQuerySet
 reveal_type(Item.objects.filter(price=1))  # revealed: ItemQuerySet
 reveal_type(Item.objects.filter(price=1).cheap())  # revealed: ItemQuerySet
@@ -2543,10 +2544,10 @@ from main import Item
 
 reveal_type(Item.objects._update({}))  # revealed: int
 
-# error: [missing-attribute] "Object of type `ManagerFromItemQuerySet` has no attribute `_hidden`"
+# error: [missing-attribute] "Object of type `ManagerFromItemQuerySet[Item]` has no attribute `_hidden`"
 Item.objects._hidden()
 
-# error: [missing-attribute] "Object of type `ManagerFromItemQuerySet` has no attribute `delete`"
+# error: [missing-attribute] "Object of type `ManagerFromItemQuerySet[Item]` has no attribute `delete`"
 Item.objects.delete()
 ```
 
@@ -2608,6 +2609,123 @@ def make_queryset() -> type[ItemQuerySet]:
     return ItemQuerySet
 
 reveal_type(models.Manager.from_queryset(make_queryset()))  # revealed: type[Manager[Unknown]]
+```
+
+The class `from_queryset()` makes is generic over the model, as the manager class it derives from
+is, and a manager read through a model is of that model:
+
+`model.py`:
+
+```py
+from main import Item, Thing
+
+reveal_type(Thing.objects)  # revealed: CustomManagerFromThingQuerySet
+reveal_type(Thing.subclassed)  # revealed: SubclassedManager[Thing]
+reveal_type(Thing.subclassed.model)  # revealed: type[Thing]
+reveal_type(Item.objects.model)  # revealed: type[Item]
+```
+
+A queryset class that doesn't name its model is generic over it, so a manager made from it is a
+manager of the model it is read through, and so are the querysets it hands out:
+
+`plain.py`:
+
+```py
+from django.db import models
+
+class PlainQuerySet(models.QuerySet):
+    def wide(self):
+        return self.filter(width__gt=1)
+
+class Shelf(models.Model):
+    width = models.IntegerField()
+
+    objects = PlainQuerySet.as_manager()
+    made = models.Manager.from_queryset(PlainQuerySet)()
+
+reveal_type(Shelf.objects)  # revealed: ManagerFromPlainQuerySet[Shelf]
+reveal_type(Shelf.objects.wide())  # revealed: PlainQuerySet[Shelf, Shelf]
+reveal_type(Shelf.objects.filter(width=1))  # revealed: PlainQuerySet[Shelf, Shelf]
+reveal_type(Shelf.objects.get(pk=1))  # revealed: Shelf
+reveal_type(Shelf.made)  # revealed: ManagerFromPlainQuerySet[Shelf]
+reveal_type(Shelf.made.get(pk=1))  # revealed: Shelf
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `nme`"
+Shelf.objects.filter(nme=1)
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `nme`"
+Shelf.objects.wide().filter(nme=1)
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `nme`"
+Shelf.made.filter(nme=1)
+```
+
+A specialization of the class made relates to its bases as a specialization of a class statement
+does, so narrowing to a base keeps it as it is, and narrowing it away leaves nothing:
+
+`plain_narrowing.py`:
+
+```py
+from typing import Any
+
+from django.db import models
+from django.db.models.manager import BaseManager
+from ty_extensions import Top, static_assert
+from ty_extensions._internal import TypeOf, is_disjoint_from, is_subtype_of
+from plain import Shelf
+
+objects = Shelf.objects
+
+if isinstance(objects, models.Manager):
+    reveal_type(objects)  # revealed: ManagerFromPlainQuerySet[Shelf]
+else:
+    reveal_type(objects)  # revealed: Never
+
+if isinstance(objects, BaseManager):
+    reveal_type(objects)  # revealed: ManagerFromPlainQuerySet[Shelf]
+
+match objects:
+    case models.Manager():
+        reveal_type(objects)  # revealed: ManagerFromPlainQuerySet[Shelf]
+    case _:
+        reveal_type(objects)  # revealed: Never
+
+made = type(objects)
+reveal_type(made)  # revealed: type[ManagerFromPlainQuerySet[Shelf]]
+
+if issubclass(made, models.Manager):
+    reveal_type(made)  # revealed: type[ManagerFromPlainQuerySet[Shelf]]
+else:
+    reveal_type(made)  # revealed: Never
+
+static_assert(is_subtype_of(TypeOf[objects], models.Manager[Shelf]))
+static_assert(is_subtype_of(TypeOf[objects], Top[models.Manager[Any]]))
+static_assert(is_subtype_of(TypeOf[made], type[models.Manager[Shelf]]))
+static_assert(not is_disjoint_from(TypeOf[objects], models.Manager[Shelf]))
+```
+
+A manager class deriving from the class `from_queryset()` makes, without type arguments, is generic
+over the model too:
+
+`plain_subclass.py`:
+
+```py
+from django.db import models
+from plain import PlainQuerySet
+
+class PlainManager(models.Manager.from_queryset(PlainQuerySet)):
+    pass
+
+class Rack(models.Model):
+    height = models.IntegerField()
+
+    objects = PlainManager()
+
+reveal_type(Rack.objects)  # revealed: PlainManager[Rack]
+reveal_type(Rack.objects.wide())  # revealed: PlainQuerySet[Rack, Rack]
+
+# error: [invalid-field-lookup] "Model `Rack` has no field `nme`"
+Rack.objects.filter(nme=1)
 ```
 
 ## The model of a manager
@@ -2825,6 +2943,205 @@ class Crate(models.Model):
     shelf_manager = models.Manager["Shelf"]()
 
 reveal_type(Crate.shelf_manager)  # revealed: Manager[Shelf]
+```
+
+## A queryset or manager class that doesn't name its model
+
+django-stubs' mypy plugin reads a queryset or manager class whose header writes its queryset or
+manager base without type arguments as generic over that base's type parameters, so
+`class PlainManager(models.Manager)` is read as `class PlainManager(models.Manager[_T])`. Read
+through a model, such a manager is of that model:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField
+from django.db.models.manager import BaseManager as BaseManager, Manager as Manager
+from django.db.models.query import QuerySet as QuerySet
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/manager.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+from django.db.models.base import Model
+from django.db.models.query import QuerySet
+
+_T = TypeVar("_T", bound=Model, covariant=True)
+
+class BaseManager(Generic[_T]):
+    def get_queryset(self) -> QuerySet[_T]: ...
+
+class Manager(BaseManager[_T]):
+    def filter(self, *args: object, **kwargs: object) -> QuerySet[_T]: ...
+    def get(self, *args: object, **kwargs: object) -> _T: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/query.pyi`:
+
+```pyi
+from typing import Generic
+from typing_extensions import Self, TypeVar
+
+from django.db.models.base import Model
+
+_Model = TypeVar("_Model", bound=Model, covariant=True)
+_Row = TypeVar("_Row", covariant=True, default=_Model)
+
+class QuerySet(Generic[_Model, _Row]):
+    def filter(self, *args: object, **kwargs: object) -> Self: ...
+    def get(self, *args: object, **kwargs: object) -> _Row: ...
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class PlainManager(models.Manager):
+    def stocked(self) -> int:
+        return 1
+
+class SubPlainManager(PlainManager):
+    pass
+
+class Shelf(models.Model):
+    width = models.IntegerField()
+
+    plain = PlainManager()
+    sub_plain = SubPlainManager()
+```
+
+The base is not missing its type argument: the class is generic over it, as it would be written
+`models.Manager[_T]`. A class deriving from such a class without type arguments is generic over the
+model too:
+
+`read.py`:
+
+```py
+from main import PlainManager, Shelf, SubPlainManager
+
+reveal_type(PlainManager)  # revealed: <class 'PlainManager'>
+reveal_type(Shelf.plain)  # revealed: PlainManager[Shelf]
+reveal_type(Shelf.plain.filter())  # revealed: QuerySet[Shelf, Shelf]
+reveal_type(Shelf.plain.get(pk=1))  # revealed: Shelf
+reveal_type(Shelf.sub_plain)  # revealed: SubPlainManager[Shelf]
+reveal_type(Shelf.sub_plain.get(pk=1))  # revealed: Shelf
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `nme`"
+Shelf.plain.filter(nme=1)
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `nme`"
+Shelf.sub_plain.filter(nme=1)
+```
+
+A queryset class is generic over the model and the row type, and the row type defaults to the model.
+Inside the class, a queryset may be of any model, so its lookups aren't checked:
+
+`queryset.py`:
+
+```py
+from django.db import models
+from main import Shelf
+
+class PlainQuerySet(models.QuerySet):
+    def wide(self):
+        return self.filter(width__gt=1)  # ok
+
+def wide_shelves(shelves: PlainQuerySet[Shelf]) -> None:
+    reveal_type(shelves.wide())  # revealed: PlainQuerySet[Shelf, Shelf]
+    reveal_type(shelves.get(pk=1))  # revealed: Shelf
+
+    # error: [invalid-field-lookup] "Model `Shelf` has no field `nme`"
+    shelves.filter(nme=1)
+
+# error: [missing-type-argument] "Missing type argument for generic class `PlainQuerySet` (expected 1 type argument)"
+def any_shelves(shelves: PlainQuerySet) -> None: ...
+```
+
+A class that is generic otherwise, through a type parameter of its own or through another base, is
+left as written:
+
+`generic_otherwise.py`:
+
+```py
+from typing import Generic, TypeVar
+
+from django.db import models
+
+M = TypeVar("M", bound=models.Model)
+X = TypeVar("X")
+
+class Tagged(Generic[X]): ...
+
+# error: [missing-type-argument]
+class TaggedQuerySet(Tagged[X], models.QuerySet): ...
+class OwnQuerySet(models.QuerySet[M], Generic[M]): ...
+
+reveal_type(OwnQuerySet[models.Model]().filter())  # revealed: OwnQuerySet[Model]
 ```
 
 ## Many-to-many reverse accessors

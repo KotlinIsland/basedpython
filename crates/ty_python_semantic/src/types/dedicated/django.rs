@@ -43,6 +43,7 @@ use crate::types::creation::{
     definition_reading,
 };
 use crate::types::function::FunctionType;
+use crate::types::generics::Specialization;
 use crate::types::ide_support::{definitions_for_name, module_global_definition};
 use crate::types::infer::{
     infer_complete_scope_types, infer_creation_definition_types, nearest_enclosing_class,
@@ -54,8 +55,9 @@ use crate::types::name_fallback::claimed_by_name_resolution;
 use crate::types::signatures::{Parameter, Parameters, Signature};
 use crate::types::{
     BindingContext, BoundTypeVarInstance, ClassBase, ClassLiteral, ClassType, GenericAlias,
-    GenericContext, IntersectionType, KnownClass, SelfTypeVarOrigin, StaticClassLiteral,
-    SubclassOfType, Type, UnionType, binding_type, definition_expression_type,
+    GenericContext, IntersectionType, KnownClass, KnownInstanceType, SelfTypeVarOrigin,
+    StaticClassLiteral, SubclassOfType, Type, TypeVarKind, UnionType, binding_type,
+    definition_expression_type,
 };
 use crate::{Db, FxIndexMap, FxIndexSet, ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
@@ -2499,6 +2501,102 @@ fn is_class_named(db: &dyn Db, class: ClassType<'_>, module: &str, name: &str) -
 }
 
 // ---------------------------------------------------------------------------
+// querysets and managers generic over their model
+//
+// django-stubs' mypy plugin reads a `QuerySet` or manager subclass whose header writes its
+// generic queryset or manager base without type arguments as generic over that base's type
+// parameters (`reparameterize_any_queryset_hook`, `reparameterize_any_manager_hook`):
+//
+//     class PlainQuerySet(models.QuerySet): ...
+//
+// is read as `class PlainQuerySet(models.QuerySet[_Model, _Row])`, so a manager of `Box` hands out
+// `PlainQuerySet[Box, Box]`. a class that is generic otherwise, through its own type parameters or
+// through another base, is left as written
+// ---------------------------------------------------------------------------
+
+/// the position of the base `class`'s header writes without type arguments that django-stubs'
+/// mypy plugin reads as subscripted with the base's own type parameters, and that subscript, its
+/// type parameters bound by `class`. `bases` are the bases the header writes, as they are
+/// inherited
+///
+/// the base is the first that is a manager class, where one is, and otherwise the first that is a
+/// queryset class. `None` where that base is written with type arguments or isn't generic, and
+/// where `class` is generic otherwise
+pub(in crate::types) fn implicitly_generic_base<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    bases: &[Type<'db>],
+) -> Option<(usize, Type<'db>)> {
+    // most classes write no generic class without type arguments, so this is asked first
+    if !bases.iter().any(
+        |base| matches!(base, Type::ClassLiteral(literal) if literal.generic_context(db).is_some()),
+    ) {
+        return None;
+    }
+    if class.has_pep_695_type_params(db)
+        || bases.iter().any(|base| {
+            matches!(
+                base,
+                Type::KnownInstance(
+                    KnownInstanceType::SubscriptedGeneric(_)
+                        | KnownInstanceType::SubscriptedProtocol(_)
+                )
+            )
+        })
+        || GenericContext::from_base_classes(
+            db,
+            class.definition(db),
+            bases
+                .iter()
+                .copied()
+                .filter(|base| matches!(base, Type::GenericAlias(_))),
+        )
+        .is_some()
+    {
+        return None;
+    }
+    let base_class = |base: Type<'db>| match base {
+        Type::ClassLiteral(literal) => Some(literal.default_specialization(db)),
+        Type::GenericAlias(alias) => Some(ClassType::Generic(alias)),
+        _ => None,
+    };
+    let is_manager = |base: Type<'db>| {
+        base_class(base).is_some_and(|class| is_manager_class(db, class) == Some(true))
+    };
+    let is_queryset = |base: Type<'db>| {
+        base_class(base).is_some_and(|class| {
+            class
+                .iter_mro(db)
+                .filter_map(ClassBase::into_class)
+                .any(|base| base.is_known(db, KnownClass::DjangoQuerySet))
+        })
+    };
+    let index = match bases.iter().position(|base| is_manager(*base)) {
+        Some(index) => index,
+        None => bases.iter().position(|base| is_queryset(*base))?,
+    };
+    let Type::ClassLiteral(parent) = bases[index] else {
+        return None;
+    };
+    let generic_context = parent.generic_context(db)?;
+    // only a legacy type variable is found as `class`'s own once it is bound by `class`
+    let definition = class.definition(db);
+    let parameters = generic_context
+        .variables(db)
+        .map(|variable| {
+            matches!(variable.kind(db), TypeVarKind::LegacyTypeVar)
+                .then(|| Type::TypeVar(variable.typevar(db).with_binding_context(db, definition)))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((
+        index,
+        Type::from(parent.apply_specialization(db, |generic_context| {
+            generic_context.specialize(db, parameters)
+        })),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // managers made from a queryset
 //
 // `BaseManager.from_queryset(Q)` makes a manager class with `type(name, (cls,), namespace)`: the
@@ -2520,7 +2618,19 @@ pub(in crate::types) struct QuerysetManager<'db> {
     pub(in crate::types) name: Name,
     pub(in crate::types) base: ClassType<'db>,
     pub(in crate::types) namespace: Box<[(Name, Type<'db>)]>,
-    pub(in crate::types) returns_instance: bool,
+    /// the type parameters of the class, those of the manager class it derives from, where that
+    /// is generic and the call doesn't write its type arguments
+    pub(in crate::types) generic_context: Option<GenericContext<'db>>,
+    pub(in crate::types) returns: QuerysetManagerReturns<'db>,
+}
+
+/// what a call of `from_queryset` or `as_manager` returns
+pub(in crate::types) enum QuerysetManagerReturns<'db> {
+    /// the class made, as `from_queryset` does
+    Class,
+    /// an instance of the class made, as `as_manager` does: of the class specialized by the
+    /// specialization given, where the class is generic
+    Instance(Option<Specialization<'db>>),
 }
 
 /// the manager class a call of `callable` makes, where `callable` is django's `from_queryset` or
@@ -2545,11 +2655,8 @@ pub(in crate::types) fn queryset_manager<'db>(
         return None;
     }
     // `cls.from_queryset(…)` in a classmethod may be called on any subclass of `cls`
-    let receiver = match bound.self_instance(db) {
-        Type::ClassLiteral(class) => ClassType::NonGeneric(class),
-        Type::GenericAlias(alias) => ClassType::Generic(alias),
-        _ => return None,
-    };
+    let receiver_type = bound.self_instance(db);
+    let receiver = class_object(db, receiver_type)?;
     if arguments.args.iter().any(ast::Expr::is_starred_expr)
         || arguments
             .keywords
@@ -2558,7 +2665,7 @@ pub(in crate::types) fn queryset_manager<'db>(
     {
         return None;
     }
-    let (name, base, queryset, returns_instance) = match method {
+    let (name, base, queryset_type, generic, returns_instance) = match method {
         "from_queryset" => {
             if !first_declarer(db, receiver, "from_queryset").is_some_and(|declarer| {
                 is_class_named(db, declarer, "django.db.models.manager", "BaseManager")
@@ -2566,9 +2673,8 @@ pub(in crate::types) fn queryset_manager<'db>(
             {
                 return None;
             }
-            let queryset = class_object(argument_type(
-                arguments.find_argument_value("queryset_class", 0)?,
-            )?)?;
+            let queryset_type = argument_type(arguments.find_argument_value("queryset_class", 0)?)?;
+            let queryset = class_object(db, queryset_type)?;
             let Type::SubclassOf(made) = return_ty else {
                 return None;
             };
@@ -2583,7 +2689,9 @@ pub(in crate::types) fn queryset_manager<'db>(
                     ),
                 },
             };
-            (name, base, queryset, false)
+            // a receiver written with type arguments makes a class of the manager it names
+            let generic = matches!(receiver_type, Type::ClassLiteral(_));
+            (name, base, queryset_type, generic, false)
         }
         "as_manager" => {
             if !first_declarer(db, receiver, "as_manager").is_some_and(|declarer| {
@@ -2596,12 +2704,14 @@ pub(in crate::types) fn queryset_manager<'db>(
             (
                 default_manager_name(db, base, receiver),
                 base,
-                receiver,
+                receiver_type,
+                true,
                 true,
             )
         }
         _ => return None,
     };
+    let queryset = class_object(db, queryset_type)?;
     if !queryset
         .iter_mro(db)
         .filter_map(ClassBase::into_class)
@@ -2613,18 +2723,82 @@ pub(in crate::types) fn queryset_manager<'db>(
     {
         return None;
     }
+    // django-stubs' mypy plugin makes the class generic over the type parameters of the manager
+    // class it derives from, and derives it from that class subscripted with them
+    let generic_context = base
+        .class_literal(db)
+        .generic_context(db)
+        .filter(|_| generic);
+    let (base, specialization) = match (generic_context, base) {
+        (Some(_), ClassType::Generic(alias)) => (
+            alias.origin(db).identity_specialization(db),
+            Some(alias.specialization(db)),
+        ),
+        _ => (base, None),
+    };
+    // a queryset class written with type arguments is of the model they name
+    let queryset = match queryset_type {
+        Type::ClassLiteral(literal) => queryset_of_manager_model(db, base, literal),
+        _ => queryset,
+    };
     Some(QuerysetManager {
         name,
         base,
         namespace: from_queryset_namespace(db, env, base, queryset)?,
-        returns_instance,
+        generic_context: generic_context.filter(|_| specialization.is_some()),
+        returns: if returns_instance {
+            QuerysetManagerReturns::Instance(specialization)
+        } else {
+            QuerysetManagerReturns::Class
+        },
+    })
+}
+
+/// the queryset class `queryset` as the manager class `manager` gives it out: django's
+/// `get_queryset()` makes it with `model=self.model`, so the type parameter `queryset` gives the
+/// model of `QuerySet` is the type `manager` gives the model of `BaseManager`, and every other one
+/// takes its default
+fn queryset_of_manager_model<'db>(
+    db: &'db dyn Db,
+    manager: ClassType<'db>,
+    queryset: ClassLiteral<'db>,
+) -> ClassType<'db> {
+    let first_argument_of = |class: ClassType<'db>, base: &dyn Fn(ClassType<'db>) -> bool| {
+        let Some(ClassType::Generic(alias)) = class
+            .iter_mro(db)
+            .filter_map(ClassBase::into_class)
+            .find(|ancestor| base(*ancestor))
+        else {
+            return None;
+        };
+        alias.specialization(db).types(db).first().copied()
+    };
+    let model = first_argument_of(manager, &|ancestor| {
+        is_class_named(db, ancestor, "django.db.models.manager", "BaseManager")
+    });
+    let parameter = first_argument_of(queryset.identity_specialization(db), &|ancestor| {
+        ancestor.is_known(db, KnownClass::DjangoQuerySet)
+    });
+    let (Some(generic_context), Some(model), Some(Type::TypeVar(parameter))) =
+        (queryset.generic_context(db), model, parameter)
+    else {
+        return queryset.default_specialization(db);
+    };
+    queryset.apply_specialization(db, |_| {
+        generic_context.specialize_partial(
+            db,
+            generic_context
+                .variables(db)
+                .map(|variable| (variable == parameter).then_some(model))
+                .collect::<Vec<_>>(),
+        )
     })
 }
 
 /// the class a type of a class object is
-fn class_object(ty: Type<'_>) -> Option<ClassType<'_>> {
+fn class_object<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<ClassType<'db>> {
     match ty {
-        Type::ClassLiteral(class) => Some(ClassType::NonGeneric(class)),
+        Type::ClassLiteral(class) => Some(class.default_specialization(db)),
         Type::GenericAlias(alias) => Some(ClassType::Generic(alias)),
         _ => None,
     }
@@ -3602,7 +3776,7 @@ fn direct_model_bases<'db>(
     class.explicit_bases(db).iter().filter_map(move |base| {
         let base = match base {
             Type::ClassLiteral(base) => base.as_static()?,
-            Type::GenericAlias(alias) => alias.origin(db),
+            Type::GenericAlias(alias) => alias.origin(db).as_static()?,
             _ => return None,
         };
         (is_model(db, base) && !base.is_known(db, KnownClass::DjangoModel)).then_some(base)
@@ -5832,8 +6006,13 @@ pub(in crate::types) fn queryset_or_manager_model<'db>(
     let ClassType::Generic(alias) = base else {
         return None;
     };
-    let model_instance = alias.specialization(db).types(db).first()?;
-    let model = instance_static_class(db, env, *model_instance)?;
+    let model_instance = *alias.specialization(db).types(db).first()?;
+    // a queryset of a type variable is of whichever model the variable stands for, so it has no
+    // one model's fields: the mypy plugin reads a model only from a class instance
+    if matches!(model_instance.erase_restriction(db), Type::TypeVar(_)) {
+        return None;
+    }
+    let model = instance_static_class(db, env, model_instance)?;
     is_model(db, model).then_some(model)
 }
 

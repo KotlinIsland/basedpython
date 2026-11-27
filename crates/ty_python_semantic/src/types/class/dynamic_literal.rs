@@ -15,6 +15,7 @@ use crate::{
             dynamic_class_header_range, typed_dict::typed_dict_fallback_class_member,
         },
         definition_expression_type, extract_fixed_length_iterable_element_types,
+        generics::{GenericContext, Specialization},
         member::Member,
         mro::{DynamicMroError, Mro, MroIterator},
     },
@@ -81,6 +82,12 @@ pub struct DynamicClassLiteral<'db> {
     /// or passed to `dataclass()` as a function.
     #[returns(copy)]
     pub dataclass_params: Option<DataclassParams<'db>>,
+
+    /// basedpython: the type parameters of the class, which a `type()` call never gives it.
+    /// django's `BaseManager.from_queryset` makes a class generic over those of the manager class
+    /// it derives from, as django-stubs' mypy plugin reads it
+    #[returns(copy)]
+    pub generic_context: Option<GenericContext<'db>>,
 }
 
 /// Anchor for identifying a dynamic class literal.
@@ -385,14 +392,17 @@ impl<'db> DynamicClassLiteral<'db> {
         MroIterator::new(db, ClassLiteral::Dynamic(self), None)
     }
 
-    /// Look up an instance member by iterating through the MRO.
+    /// Look up an instance member by iterating through the MRO, of the class specialized by
+    /// `specialization` where it is generic.
     pub(crate) fn instance_member(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
+        specialization: Option<Specialization<'db>>,
         name: &str,
     ) -> PlaceAndQualifiers<'db> {
-        match MroLookup::new(db, env, self.iter_mro(db)).instance_member(name) {
+        let mro = MroIterator::new(db, ClassLiteral::Dynamic(self), specialization);
+        match MroLookup::new(db, env, mro).instance_member(name) {
             InstanceMemberResult::Done(result) => result,
             InstanceMemberResult::TypedDict => {
                 // Simplified `TypedDict` handling without type mapping.
@@ -403,15 +413,18 @@ impl<'db> DynamicClassLiteral<'db> {
         }
     }
 
-    /// Look up a class-level member by iterating through the MRO.
+    /// Look up a class-level member by iterating through the MRO, of the class specialized by
+    /// `specialization` where it is generic.
     ///
     /// Uses `MroLookup` with:
-    /// - No inherited generic context (dynamic classes aren't generic).
+    /// - The class's own generic context as the inherited one, which a dynamic class has only
+    ///   where it is generic.
     /// - `is_self_object = false` (dynamic classes are never `object`).
     pub(crate) fn class_member(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
+        specialization: Option<Specialization<'db>>,
         name: &str,
         policy: MemberLookupPolicy,
     ) -> PlaceAndQualifiers<'db> {
@@ -436,8 +449,11 @@ impl<'db> DynamicClassLiteral<'db> {
             }
         }
 
-        let result = MroLookup::new(db, env, self.iter_mro(db)).class_member(
-            name, policy, None,  // No inherited generic context.
+        let mro = MroIterator::new(db, ClassLiteral::Dynamic(self), specialization);
+        let result = MroLookup::new(db, env, mro).class_member(
+            name,
+            policy,
+            self.generic_context(db),
             false, // Dynamic classes are never `object`.
         );
 
@@ -549,6 +565,7 @@ impl<'db> DynamicClassLiteral<'db> {
             self.members(db),
             self.has_dynamic_namespace(db),
             dataclass_params,
+            self.generic_context(db),
         )
     }
 }
@@ -586,6 +603,7 @@ impl<'db> DynamicClassLiteral<'db> {
             members,
             self.has_dynamic_namespace(db),
             dataclass_params,
+            self.generic_context(db),
         ))
     }
 }

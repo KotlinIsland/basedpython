@@ -5042,7 +5042,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                         class.iter_mro(db).skip(1).any(|base| match base {
                             ClassBase::Any | ClassBase::Dynamic(_) => true,
                             ClassBase::Class(ClassType::Generic(base))
-                                if in_formal(ClassLiteral::Static(base.origin(db))) =>
+                                if in_formal(base.origin(db)) =>
                             {
                                 // Only bases present in the formal type can supply this evidence:
                                 // `str` inheriting `Container[Any]` does not make it gradual here.

@@ -413,7 +413,7 @@ impl<'db> LockfileWriter<'db, '_> {
 fn described_definition<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<Definition<'db>> {
     match ty {
         Type::ClassLiteral(class) => class.definition(db),
-        Type::GenericAlias(alias) => Some(alias.origin(db).definition(db)),
+        Type::GenericAlias(alias) => alias.origin(db).definition(db),
         Type::FunctionLiteral(function) => Some(function.definition(db)),
         Type::KnownInstance(KnownInstanceType::TypeAliasType(alias)) | Type::TypeAlias(alias) => {
             Some(alias.definition(db))
@@ -971,7 +971,7 @@ fn render_type<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db
         Type::GenericAlias(alias) => {
             format!(
                 "{}{}",
-                qualified_class_name(db, ClassLiteral::Static(alias.origin(db))),
+                qualified_class_name(db, alias.origin(db)),
                 render_specialization(db, env, ty)
             )
         }
@@ -1150,7 +1150,7 @@ fn render_class_base<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Ty
         Type::GenericAlias(alias) => {
             format!(
                 "{}{}",
-                qualified_class_name(db, ClassLiteral::Static(alias.origin(db))),
+                qualified_class_name(db, alias.origin(db)),
                 render_specialization(db, env, ty)
             )
         }

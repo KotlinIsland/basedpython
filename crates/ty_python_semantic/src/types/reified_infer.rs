@@ -1082,7 +1082,7 @@ fn spell_class_with<'db>(
     match class {
         ClassType::NonGeneric(literal) => spell_class_name(db, env, file, literal, cells),
         ClassType::Generic(alias) => {
-            let origin = ClassLiteral::Static(alias.origin(db));
+            let origin = alias.origin(db);
             let name = spell_class_name(db, env, file, origin, cells)?;
             spell_specialization_of(db, env, file, name, alias, cells)
         }
@@ -1098,7 +1098,7 @@ fn spell_specialization_of<'db>(
     alias: GenericAlias<'db>,
     cells: TypeParamCells<'_, 'db>,
 ) -> Option<RuntimeSpelling> {
-    let origin = ClassLiteral::Static(alias.origin(db));
+    let origin = alias.origin(db);
     let arguments =
         spell_specialization_arguments(db, env, file, origin, alias.specialization(db), cells)
             .ok()?;
@@ -1274,8 +1274,7 @@ pub(crate) fn bare_type_argument_spelling<'db>(
                 let ClassType::Generic(alias) = instance.class(db, env) else {
                     return false;
                 };
-                ClassLiteral::Static(alias.origin(db)).default_specialization(db)
-                    == ClassType::Generic(alias)
+                alias.origin(db).default_specialization(db) == ClassType::Generic(alias)
                     || alias
                         .specialization(db)
                         .types(db)
@@ -1297,7 +1296,7 @@ pub(crate) fn bare_type_argument_spelling<'db>(
     if let Some((class, written)) = written_class
         && let Type::NominalInstance(instance) = read
         && let ClassType::Generic(alias) = instance.class(db, env)
-        && ClassLiteral::Static(alias.origin(db)) == class
+        && alias.origin(db) == class
     {
         return written_unbound_read(db, env, node, site.inferred())
             .is_none()
@@ -1371,7 +1370,7 @@ fn spell_target_at<'db>(
         // a name that evaluates to the class has to be told what its defaults solve
         (ClassType::Generic(alias), Some(node)) => {
             let (origin, name) = written_class_at(db, env, written_in, scope, node)?;
-            if origin != ClassLiteral::Static(alias.origin(db))
+            if origin != alias.origin(db)
                 || written_unbound_read(db, env, node, written.inferred?).is_some()
             {
                 return None;
@@ -1724,7 +1723,7 @@ pub(crate) fn constructor_specialization<'db>(
     let ClassType::Generic(alias) = instance.class(db, env) else {
         return Err(ReifiedInferenceError::NoBinding);
     };
-    let origin = ClassLiteral::Static(alias.origin(db));
+    let origin = alias.origin(db);
     if origin != class_literal {
         return Err(ReifiedInferenceError::NoBinding);
     }
@@ -2172,15 +2171,15 @@ pub(crate) fn erased_union<'db>(
         };
         let arm_origin = alias.origin(db);
         if !matches!(
-            erased_target_reason(db, ClassLiteral::Static(arm_origin)),
+            erased_target_reason(db, arm_origin),
             Some(ErasedTargetReason::BuiltinCollection)
         ) {
             return None;
         }
         match origin {
-            Some(seen) if seen != ClassLiteral::Static(arm_origin) => return None,
+            Some(seen) if seen != arm_origin => return None,
             Some(_) => {}
-            None => origin = Some(ClassLiteral::Static(arm_origin)),
+            None => origin = Some(arm_origin),
         }
         rows.push(alias.specialization(db).types(db).to_vec());
     }
@@ -2384,7 +2383,7 @@ pub(crate) fn classify_parametric_is<'db>(
     rhs_alias: crate::types::class::GenericAlias<'db>,
     written: Option<WrittenTarget<'_, 'db>>,
 ) -> ParametricIsPlan {
-    let target_origin = ClassLiteral::Static(rhs_alias.origin(db));
+    let target_origin = rhs_alias.origin(db);
     let target_args_ast: Vec<&ast::Expr> = match written.and_then(WrittenTarget::node) {
         Some(ast::Expr::Subscript(subscript)) => match subscript.slice.as_ref() {
             ast::Expr::Tuple(tuple) => tuple.elts.iter().collect(),
@@ -3153,18 +3152,16 @@ fn class_target_plan<'db>(
                 .all(Type::is_dynamic) =>
         {
             match written_or_spelled(db, env, written, false, || {
-                spell_class_literal(db, env, file, ClassLiteral::Static(alias.origin(db))).or_else(
-                    || {
-                        let (written_in, scope) = written?.scope(db, env, file)?;
-                        let cells = TypeParamCells::WrittenIn {
-                            file: written_in,
-                            scope,
-                            min_version: None,
-                        };
-                        let origin = ClassLiteral::Static(alias.origin(db));
-                        spell_class_name(db, env, file, origin, cells)
-                    },
-                )
+                spell_class_literal(db, env, file, alias.origin(db)).or_else(|| {
+                    let (written_in, scope) = written?.scope(db, env, file)?;
+                    let cells = TypeParamCells::WrittenIn {
+                        file: written_in,
+                        scope,
+                        min_version: None,
+                    };
+                    let origin = alias.origin(db);
+                    spell_class_name(db, env, file, origin, cells)
+                })
             }) {
                 Ok(spelling) => ParametricIsPlan::Isinstance(spelling),
                 Err(reason) => ParametricIsPlan::ErasedTarget(reason),
@@ -3469,7 +3466,7 @@ fn classify_value<'db>(
     target_args_ast: &[&ast::Expr],
     written: Option<WrittenTarget<'_, 'db>>,
 ) -> ParametricIsPlan {
-    let target_origin = ClassLiteral::Static(rhs_alias.origin(db));
+    let target_origin = rhs_alias.origin(db);
     // when the value's type is carried by a reified type parameter, the answer
     // lives in a runtime cell rather than the static type — extract the cell
     // comparisons before falling back to static subtyping
@@ -3547,7 +3544,7 @@ fn try_token_eq<'db>(
             let ClassType::Generic(alias) = instance.class(db, env) else {
                 return None;
             };
-            if ClassLiteral::Static(alias.origin(db)) != target_origin {
+            if alias.origin(db) != target_origin {
                 return None;
             }
             let mut tokens = Vec::new();
@@ -3591,7 +3588,7 @@ pub(crate) fn parametric_soundness_spelling<'db>(
     let ClassType::Generic(alias) = instance.class(db, env) else {
         return None;
     };
-    let origin = ClassLiteral::Static(alias.origin(db));
+    let origin = alias.origin(db);
     // a target whose instances don't carry a usable `__orig_class__` — a
     // builtin collection (erased arguments) or a protocol — has nothing to
     // probe, so the base `isinstance` check is all that's sound
@@ -3616,7 +3613,7 @@ pub(crate) fn parametric_soundness_spelling<'db>(
 /// construction (`A[bool](…)`) and never a projected view, so the source side
 /// of the combination carries no projection
 fn target_variances<'db>(db: &'db dyn Db, alias: GenericAlias<'db>) -> Box<[ArgVariance]> {
-    let origin = ClassLiteral::Static(alias.origin(db));
+    let origin = alias.origin(db);
     let Some(generic_context) = origin.generic_context(db) else {
         return Box::default();
     };
@@ -3736,7 +3733,7 @@ fn unify_argument<'db>(
         return unify_specializations(
             db,
             env,
-            ClassLiteral::Static(value_alias.origin(db)),
+            value_alias.origin(db),
             value_alias.specialization(db),
             target_alias.specialization(db),
             nested_ast.as_deref(),

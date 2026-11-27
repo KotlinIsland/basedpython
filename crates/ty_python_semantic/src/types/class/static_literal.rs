@@ -821,7 +821,11 @@ impl<'db> StaticClassLiteral<'db> {
             Some(generic_context) => {
                 let specialization = f(generic_context);
 
-                ClassType::Generic(GenericAlias::new(db, self, specialization))
+                ClassType::Generic(GenericAlias::new(
+                    db,
+                    ClassLiteral::Static(self),
+                    specialization,
+                ))
             }
         }
     }
@@ -933,6 +937,12 @@ impl<'db> StaticClassLiteral<'db> {
                     })
                     .collect();
 
+            // django-stubs' mypy plugin reads a queryset or manager class whose generic base
+            // is written without type arguments as generic over that base's type parameters
+            if let Some((index, base)) = django::implicitly_generic_base(db, class, &bases) {
+                bases[index] = base;
+            }
+
             // basedpython `protocol Foo` parses to a class with a synthetic
             // `protocol_class` decorator. inject the `Protocol` base so ty treats the class
             // as a protocol without needing the transpile step. `has_injected_base` lists
@@ -982,6 +992,14 @@ impl<'db> StaticClassLiteral<'db> {
             return &[];
         }
         explicit_bases_inner(db, self)
+    }
+
+    /// basedpython: whether the class inherits `base`, which its header writes without type
+    /// arguments, at the ones its body's overrides solve for
+    pub(crate) fn solves_base_arguments(self, db: &'db dyn Db, base: Type<'db>) -> bool {
+        self.file(db).source_type(db).is_basedpython()
+            && matches!(base, Type::ClassLiteral(ClassLiteral::Static(literal))
+                if inferred_base_specialization(db, self, literal).is_some())
     }
 
     /// Return `Some()` if this class is known to be a [`DisjointBase`], or `None` if it is not.
@@ -1187,7 +1205,8 @@ impl<'db> StaticClassLiteral<'db> {
         match specialization {
             None => self.try_mro_ancestors_unspecialized(db),
             Some(specialization) => {
-                GenericAlias::new(db, self, specialization).try_mro_ancestors(db)
+                GenericAlias::new(db, ClassLiteral::Static(self), specialization)
+                    .try_mro_ancestors(db)
             }
         }
         .map(Box::as_ref)
@@ -4232,7 +4251,7 @@ impl<'db> StaticClassLiteral<'db> {
                 for explicit_base in class.explicit_bases(db) {
                     let explicit_base_class_literal = match explicit_base {
                         Type::ClassLiteral(class_literal) => class_literal.as_static(),
-                        Type::GenericAlias(generic_alias) => Some(generic_alias.origin(db)),
+                        Type::GenericAlias(generic_alias) => generic_alias.origin(db).as_static(),
                         _ => continue,
                     };
                     let Some(explicit_base_class_literal) = explicit_base_class_literal else {

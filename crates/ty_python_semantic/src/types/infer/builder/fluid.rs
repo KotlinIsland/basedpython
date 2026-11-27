@@ -55,8 +55,7 @@ use crate::types::generics::{GenericContext, SpecializationBuilder};
 use crate::types::infer::{InferenceRegion, infer_expression_types_in, infer_statement_types};
 use crate::types::member::inherited_class_body_declaration;
 use crate::types::{
-    KnownFunction, RestrictedType, Specialization, StaticClassLiteral, Type, TypeContext,
-    TypeVarVariance,
+    ClassLiteral, KnownFunction, RestrictedType, Specialization, Type, TypeContext, TypeVarVariance,
 };
 
 /// the constraining and locking events of a fluid candidate binding that can
@@ -436,7 +435,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     pub(super) fn fluid_class_specialization(
         &self,
         ty: Type<'db>,
-    ) -> Option<(StaticClassLiteral<'db>, Specialization<'db>)> {
+    ) -> Option<(ClassLiteral<'db>, Specialization<'db>)> {
         ty.erase_restriction(self.db())
             .class_specialization(self.db(), self.program_environment())
     }

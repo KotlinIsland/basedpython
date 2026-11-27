@@ -387,7 +387,7 @@ fn arm_class<'db>(
     }
     match arm.to_meta_type(db, env) {
         Type::ClassLiteral(class) => Some(class),
-        Type::GenericAlias(alias) => Some(ClassLiteral::Static(alias.origin(db))),
+        Type::GenericAlias(alias) => Some(alias.origin(db)),
         Type::SubclassOf(subclass_of) => subclass_of
             .subclass_of()
             .into_class(db, env)

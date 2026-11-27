@@ -443,7 +443,7 @@ impl<'db> CodeGeneratorKind<'db> {
 #[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct GenericAlias<'db> {
     #[returns(copy)]
-    pub(crate) origin: StaticClassLiteral<'db>,
+    pub(crate) origin: ClassLiteral<'db>,
     #[returns(copy)]
     pub(crate) specialization: Specialization<'db>,
 }
@@ -491,10 +491,6 @@ impl<'db> GenericAlias<'db> {
         } else {
             Some(Self::new(db, self.origin(db), normalized))
         }
-    }
-
-    pub(crate) fn definition(self, db: &'db dyn Db) -> Definition<'db> {
-        self.origin(db).definition(db)
     }
 
     pub(super) fn apply_type_mapping_impl<'a>(
@@ -583,13 +579,10 @@ impl<'db> GenericAlias<'db> {
     #[salsa::tracked(
         returns(as_ref),
         cycle_initial=|db, _, _, alias: GenericAlias<'db>| {
-            let origin = alias.origin(db);
-            let env = ProgramEnvironment::from_scope(origin.body_scope(db));
-            Err(Box::new(StaticMroError::cycle(
-                db,
-                &env,
-                origin.apply_optional_specialization(db, Some(alias.specialization(db))),
-            )))
+            let env = ProgramEnvironment::from_program(
+                alias.specialization(db).generic_context(db).program(db),
+            );
+            Err(Box::new(StaticMroError::cycle(db, &env, ClassType::Generic(alias))))
         },
         heap_size=ruff_memory_usage::heap_size
     )]
@@ -597,15 +590,26 @@ impl<'db> GenericAlias<'db> {
         self,
         db: &'db dyn Db,
     ) -> Result<Box<[ClassBase<'db>]>, Box<StaticMroError<'db>>> {
-        let origin = self.origin(db);
-        tracing::trace!("GenericAlias::try_mro_ancestors: {}", origin.name(db));
-        Mro::ancestors_of_static_class(
-            db,
-            origin,
-            Some(self.specialization(db)),
-            origin.explicit_bases(db),
-        )
-        .map_err(Box::new)
+        let specialization = self.specialization(db);
+        match self.origin(db) {
+            ClassLiteral::Static(origin) => {
+                tracing::trace!("GenericAlias::try_mro_ancestors: {}", origin.name(db));
+                Mro::ancestors_of_static_class(
+                    db,
+                    origin,
+                    Some(specialization),
+                    origin.explicit_bases(db),
+                )
+                .map_err(Box::new)
+            }
+            // a dynamic class's bases are fixed when it is made, so its ancestors are those of
+            // the class it specializes, specialized
+            origin => Ok(origin
+                .iter_mro(db)
+                .skip(1)
+                .map(|base| base.apply_optional_specialization(db, Some(specialization)))
+                .collect()),
+        }
     }
 
     /// Compose each type argument's variance with its formal parameter's variance. Inferred
@@ -657,11 +661,14 @@ impl<'db> GenericAlias<'db> {
                         {
                             explicit_variance.into()
                         }
-                        Some(explicit_variance) => VarianceTerm::variable(
-                            db,
-                            VarianceOrigin::ProtocolParameter(origin, explicit_variance),
-                            generic_typevar.identity(db),
-                        ),
+                        Some(explicit_variance) => match origin.as_static() {
+                            Some(origin) => VarianceTerm::variable(
+                                db,
+                                VarianceOrigin::ProtocolParameter(origin, explicit_variance),
+                                generic_typevar.identity(db),
+                            ),
+                            None => explicit_variance.into(),
+                        },
                         None => origin.variance_of(db, &env, generic_typevar.identity(db)),
                     })
             });
@@ -812,7 +819,7 @@ impl<'db> ClassLiteral<'db> {
     ) -> PlaceAndQualifiers<'db> {
         match self {
             Self::Static(class) => class.class_member(db, env, name, policy),
-            Self::Dynamic(class) => class.class_member(db, env, name, policy),
+            Self::Dynamic(class) => class.class_member(db, env, None, name, policy),
             Self::DynamicNamedTuple(namedtuple) => namedtuple.class_member(db, env, name, policy),
             Self::DynamicTypedDict(typeddict) => typeddict.class_member(db, env, name, policy),
             Self::DynamicEnum(enum_lit) => enum_lit.class_member(db, env, name, policy),
@@ -857,12 +864,15 @@ impl<'db> ClassLiteral<'db> {
     /// Returns the default specialization for this class.
     ///
     /// For static classes, this applies default type arguments.
-    /// For dynamic classes, this returns a non-generic class type.
+    /// For dynamic classes, this returns a non-generic class type, unless the class is generic
+    /// (basedpython: see [`DynamicClassLiteral::generic_context`]).
     pub(crate) fn default_specialization(self, db: &'db dyn Db) -> ClassType<'db> {
-        self.as_static().map_or_else(
-            || ClassType::NonGeneric(self),
-            |class| class.default_specialization(db),
-        )
+        match self {
+            Self::Static(class) => class.default_specialization(db),
+            _ => self.apply_specialization(db, |generic_context| {
+                generic_context.default_specialization(db, None)
+            }),
+        }
     }
 
     /// Returns the unknown specialization of this class.
@@ -871,23 +881,31 @@ impl<'db> ClassLiteral<'db> {
     /// For a non-specialized generic class, we return a generic alias that maps each of the class's
     /// typevars to `Unknown`.
     pub(crate) fn unknown_specialization(self, db: &'db dyn Db) -> ClassType<'db> {
-        self.as_static().map_or_else(
-            || ClassType::NonGeneric(self),
-            |class| class.unknown_specialization(db),
-        )
+        match self {
+            Self::Static(class) => class.unknown_specialization(db),
+            _ => self.apply_specialization(db, |generic_context| {
+                generic_context.unknown_specialization(db, None)
+            }),
+        }
     }
 
     /// Returns the identity specialization for this class (same as default for non-generic).
     pub(crate) fn identity_specialization(self, db: &'db dyn Db) -> ClassType<'db> {
-        self.as_static().map_or_else(
-            || ClassType::NonGeneric(self),
-            |class| class.identity_specialization(db),
-        )
+        match self {
+            Self::Static(class) => class.identity_specialization(db),
+            _ => self.apply_specialization(db, |generic_context| {
+                generic_context.identity_specialization(db)
+            }),
+        }
     }
 
     /// Returns the generic context if this is a generic class.
     pub fn generic_context(self, db: &'db dyn Db) -> Option<GenericContext<'db>> {
-        self.as_static().and_then(|class| class.generic_context(db))
+        match self {
+            Self::Static(class) => class.generic_context(db),
+            Self::Dynamic(class) => class.generic_context(db),
+            Self::DynamicNamedTuple(_) | Self::DynamicTypedDict(_) | Self::DynamicEnum(_) => None,
+        }
     }
 
     /// Returns whether this class is a protocol.
@@ -1156,6 +1174,21 @@ impl<'db> ClassLiteral<'db> {
             .and_then(|class| class.into_protocol_class(db))
     }
 
+    /// basedpython: `specialization` applied to this class, or its default specialization where
+    /// it's `None`
+    pub(crate) fn apply_optional_specialization(
+        self,
+        db: &'db dyn Db,
+        specialization: Option<Specialization<'db>>,
+    ) -> ClassType<'db> {
+        match self {
+            Self::Static(class) => class.apply_optional_specialization(db, specialization),
+            _ => self.apply_specialization(db, |generic_context| {
+                specialization.unwrap_or_else(|| generic_context.default_specialization(db, None))
+            }),
+        }
+    }
+
     /// Apply a specialization to this class.
     pub(crate) fn apply_specialization(
         self,
@@ -1164,10 +1197,15 @@ impl<'db> ClassLiteral<'db> {
     ) -> ClassType<'db> {
         match self {
             Self::Static(class) => class.apply_specialization(db, f),
-            Self::Dynamic(_)
-            | Self::DynamicNamedTuple(_)
-            | Self::DynamicTypedDict(_)
-            | Self::DynamicEnum(_) => ClassType::NonGeneric(self),
+            Self::Dynamic(class) => match class.generic_context(db) {
+                Some(generic_context) => {
+                    ClassType::Generic(GenericAlias::new(db, self, f(generic_context)))
+                }
+                None => ClassType::NonGeneric(self),
+            },
+            Self::DynamicNamedTuple(_) | Self::DynamicTypedDict(_) | Self::DynamicEnum(_) => {
+                ClassType::NonGeneric(self)
+            }
         }
     }
 
@@ -1181,7 +1219,7 @@ impl<'db> ClassLiteral<'db> {
     ) -> PlaceAndQualifiers<'db> {
         match self {
             Self::Static(class) => class.instance_member(db, env, specialization, name),
-            Self::Dynamic(class) => class.instance_member(db, env, name),
+            Self::Dynamic(class) => class.instance_member(db, env, specialization, name),
             Self::DynamicNamedTuple(namedtuple) => namedtuple.instance_member(db, env, name),
             Self::DynamicTypedDict(_) => PlaceAndQualifiers::default(),
             Self::DynamicEnum(enum_lit) => enum_lit.instance_member(db, env, name),
@@ -1353,7 +1391,7 @@ impl<'db> ClassType<'db> {
     pub(crate) fn class_literal(self, db: &'db dyn Db) -> ClassLiteral<'db> {
         match self {
             Self::NonGeneric(literal) => literal,
-            Self::Generic(generic) => ClassLiteral::Static(generic.origin(db)),
+            Self::Generic(generic) => generic.origin(db),
         }
     }
 
@@ -1367,10 +1405,7 @@ impl<'db> ClassType<'db> {
     ) -> (ClassLiteral<'db>, Option<Specialization<'db>>) {
         match self {
             Self::NonGeneric(literal) => (literal, None),
-            Self::Generic(generic) => (
-                ClassLiteral::Static(generic.origin(db)),
-                Some(generic.specialization(db)),
-            ),
+            Self::Generic(generic) => (generic.origin(db), Some(generic.specialization(db))),
         }
     }
 
@@ -1388,7 +1423,10 @@ impl<'db> ClassType<'db> {
                 | ClassLiteral::DynamicTypedDict(_)
                 | ClassLiteral::DynamicEnum(_),
             ) => None,
-            Self::Generic(generic) => Some((generic.origin(db), Some(generic.specialization(db)))),
+            Self::Generic(generic) => generic
+                .origin(db)
+                .as_static()
+                .map(|origin| (origin, Some(generic.specialization(db)))),
         }
     }
 
@@ -1408,7 +1446,7 @@ impl<'db> ClassType<'db> {
                 | ClassLiteral::DynamicEnum(_),
             ) => None,
             Self::Generic(generic) => {
-                let origin = generic.origin(db);
+                let origin = generic.origin(db).as_static()?;
                 Some((
                     origin,
                     Some(
@@ -1524,11 +1562,9 @@ impl<'db> ClassType<'db> {
     pub(super) fn iter_mro(self, db: &'db dyn Db) -> MroIterator<'db> {
         match self {
             Self::NonGeneric(class) => class.iter_mro(db),
-            Self::Generic(generic) => MroIterator::new(
-                db,
-                ClassLiteral::Static(generic.origin(db)),
-                Some(generic.specialization(db)),
-            ),
+            Self::Generic(generic) => {
+                MroIterator::new(db, generic.origin(db), Some(generic.specialization(db)))
+            }
         }
     }
 
@@ -1545,7 +1581,7 @@ impl<'db> ClassType<'db> {
                 let origin = generic.origin(db);
                 MroIterator::new(
                     db,
-                    ClassLiteral::Static(origin),
+                    origin,
                     Some(
                         generic
                             .specialization(db)
@@ -2023,13 +2059,21 @@ impl<'db> ClassType<'db> {
     ) -> PlaceAndQualifiers<'db> {
         match self {
             Self::NonGeneric(class) => class.class_member(db, env, name, policy),
-            Self::Generic(generic) => generic.origin(db).class_member_inner(
-                db,
-                env,
-                Some(generic.specialization(db)),
-                name,
-                policy,
-            ),
+            Self::Generic(generic) => match generic.origin(db) {
+                ClassLiteral::Static(origin) => origin.class_member_inner(
+                    db,
+                    env,
+                    Some(generic.specialization(db)),
+                    name,
+                    policy,
+                ),
+                ClassLiteral::Dynamic(origin) => {
+                    origin.class_member(db, env, Some(generic.specialization(db)), name, policy)
+                }
+                ClassLiteral::DynamicNamedTuple(_)
+                | ClassLiteral::DynamicTypedDict(_)
+                | ClassLiteral::DynamicEnum(_) => Place::Undefined.into(),
+            },
         }
     }
 
@@ -2076,7 +2120,22 @@ impl<'db> ClassType<'db> {
                 return enum_lit.own_class_member(db, name);
             }
             Self::NonGeneric(ClassLiteral::Static(class)) => (class, None),
-            Self::Generic(generic) => (generic.origin(db), Some(generic.specialization(db))),
+            Self::Generic(generic) => match generic.origin(db) {
+                ClassLiteral::Static(origin) => (origin, Some(generic.specialization(db))),
+                ClassLiteral::Dynamic(dynamic) => {
+                    let specialization = Some(generic.specialization(db));
+                    return dynamic.own_class_member(db, name).map_type(|ty| {
+                        ty.apply_projected_optional_owner_specialization_to_member(
+                            db,
+                            env,
+                            specialization,
+                        )
+                    });
+                }
+                ClassLiteral::DynamicNamedTuple(_)
+                | ClassLiteral::DynamicTypedDict(_)
+                | ClassLiteral::DynamicEnum(_) => return Member::default(),
+            },
         };
 
         let fallback_member_lookup = || {
@@ -2336,7 +2395,9 @@ impl<'db> ClassType<'db> {
         name: &str,
     ) -> PlaceAndQualifiers<'db> {
         match self {
-            Self::NonGeneric(ClassLiteral::Dynamic(class)) => class.instance_member(db, env, name),
+            Self::NonGeneric(ClassLiteral::Dynamic(class)) => {
+                class.instance_member(db, env, None, name)
+            }
             Self::NonGeneric(ClassLiteral::DynamicNamedTuple(namedtuple)) => {
                 namedtuple.instance_member(db, env, name)
             }
@@ -2379,6 +2440,7 @@ impl<'db> ClassType<'db> {
             }
             Self::Generic(generic) => generic
                 .origin(db)
+                .as_static()?
                 .converter_input_type_for_field(db, name)
                 .map(|ty| ty.apply_optional_specialization(db, Some(generic.specialization(db)))),
             Self::NonGeneric(
@@ -2421,13 +2483,13 @@ impl<'db> ClassType<'db> {
             }
             Self::Generic(generic) => {
                 let specialization = generic.specialization(db);
-                generic
-                    .origin(db)
-                    .own_instance_member(db, env, name)
-                    .map_type(|ty| {
-                        ty.freshen_member_for_owner_specialization(db, env, Some(specialization))
-                            .apply_optional_owner_specialization_to_member(db, Some(specialization))
-                    })
+                let ClassLiteral::Static(origin) = generic.origin(db) else {
+                    return Member::default();
+                };
+                origin.own_instance_member(db, env, name).map_type(|ty| {
+                    ty.freshen_member_for_owner_specialization(db, env, Some(specialization))
+                        .apply_optional_owner_specialization_to_member(db, Some(specialization))
+                })
             }
         }
     }
@@ -2799,7 +2861,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
 
         let mut matched_origin = false;
         let candidates = source
-            .relation_bases(db, origin.into())
+            .relation_bases(db, origin)
             .filter(|&base| match base {
                 ClassBase::Class(ClassType::Generic(alias)) => alias.origin(db) == origin,
                 _ => unknown_base_matches(base),

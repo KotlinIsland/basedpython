@@ -1167,10 +1167,13 @@ impl<'db> TestedCells<'_, 'db> {
             let Type::GenericAlias(alias) = base else {
                 continue;
             };
-            let Some(context) = alias.origin(db).generic_context(db) else {
+            let ClassLiteral::Static(origin) = alias.origin(db) else {
                 continue;
             };
-            let tested = tested_type_params(db, alias.origin(db).body_scope(db));
+            let Some(context) = origin.generic_context(db) else {
+                continue;
+            };
+            let tested = tested_type_params(db, origin.body_scope(db));
             let arguments = context
                 .variables(db)
                 .zip(alias.specialization(db).types(db))

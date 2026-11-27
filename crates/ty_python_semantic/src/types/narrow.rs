@@ -1312,7 +1312,7 @@ fn specialize_narrowing_target_from_intersection<'db>(
         .iter()
         .filter_map(|element| {
             let subject_class = element.nominal_class(db, env)?;
-            subject_class.static_class_literal(db)?.1?;
+            subject_class.class_literal_and_specialization(db).1?;
             let target_base = target_identity
                 .iter_mro(db)
                 .filter_map(ClassBase::into_class)
@@ -1403,7 +1403,7 @@ fn specialize_narrowing_target<'db>(
     };
 
     // An unspecialized class cannot contribute type arguments to the narrowing target.
-    subject_class.static_class_literal(db)?.1?;
+    subject_class.class_literal_and_specialization(db).1?;
 
     let target_class =
         if subject_class.is_subtype_of_class_literal(db, target_class.class_literal(db)) {

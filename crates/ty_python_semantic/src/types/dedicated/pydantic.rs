@@ -27,10 +27,10 @@ use crate::types::known_instance::FieldInstance;
 use crate::types::member::class_member;
 use crate::types::special_form::SpecialFormType;
 use crate::types::{
-    ClassBase, ClassType, DataclassTransformerParams, FunctionType, KnownClass, KnownFunction,
-    KnownInstanceType, KnownUnion, MemberLookupPolicy, Parameter, Parameters, Signature,
-    Specialization, StaticClassLiteral, Type, TypeAliasType, UnionType, definition_expression_type,
-    definition_expression_type_in_scope,
+    ClassBase, ClassLiteral, ClassType, DataclassTransformerParams, FunctionType, KnownClass,
+    KnownFunction, KnownInstanceType, KnownUnion, MemberLookupPolicy, Parameter, Parameters,
+    Signature, Specialization, StaticClassLiteral, Type, TypeAliasType, UnionType,
+    definition_expression_type, definition_expression_type_in_scope,
 };
 
 /// Pydantic treats underscore-prefixed annotations as private instance attributes.
@@ -1311,7 +1311,9 @@ fn lax_input_type_impl<'db>(
     }
 
     let alias = if (module, symbol) == (KnownModule::Re, "Pattern") {
-        let Some(specialization) = field_type.specialization_of(db, env, class) else {
+        let Some(specialization) =
+            field_type.specialization_of(db, env, ClassLiteral::Static(class))
+        else {
             return Type::any();
         };
         let [pattern_type] = specialization.types(db) else {

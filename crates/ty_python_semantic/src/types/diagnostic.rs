@@ -5560,7 +5560,7 @@ pub(super) fn note_numbers_module_not_supported<'db>(
 }
 
 fn covariant_supertype_hint<'db>(
-    class: StaticClassLiteral<'db>,
+    class: ClassLiteral<'db>,
     db: &'db dyn Db,
     mismatched_invariant_parameters: &[usize],
 ) -> Option<&'static str> {
@@ -9378,7 +9378,7 @@ pub(crate) fn report_invalid_typevar_default_reference<'db>(
 /// A type parameter of a generic ancestor, independent of its specialization.
 #[derive(PartialEq, Eq, Hash, Debug)]
 struct GenericBaseParameter<'db> {
-    origin: StaticClassLiteral<'db>,
+    origin: ClassLiteral<'db>,
     parameter_index: usize,
 }
 

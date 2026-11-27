@@ -2806,7 +2806,7 @@ fn extract_class_literal<'db>(
                 | crate::types::SubclassOfInner::TypeVar(_) => None,
             }
         }
-        Type::GenericAlias(generic_alias) => Some(ClassLiteral::Static(generic_alias.origin(db))),
+        Type::GenericAlias(generic_alias) => Some(generic_alias.origin(db)),
         Type::NominalInstance(instance) => Some(instance.class(db, env).class_literal(db)),
         Type::Union(union) => union
             .elements(db)
@@ -4709,7 +4709,7 @@ pub fn inferred_base_type_arguments<'db>(
         .into_iter()
         .zip(inherited)
         .filter_map(|(entry, inherited)| {
-            if entry.ty() == *inherited {
+            if !class.solves_base_arguments(db, entry.ty()) {
                 return None;
             }
             let Type::GenericAlias(alias) = inherited else {

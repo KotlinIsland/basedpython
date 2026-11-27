@@ -11,8 +11,8 @@
 //! widening annotation on it does not make the body another view of the class.
 
 use super::{
-    BoundTypeVarInstance, ClassBase, ClassLiteral, MemberLookupPolicy, Type, TypeVarVariance,
-    any_over_type, is_private_member,
+    BoundTypeVarInstance, ClassBase, MemberLookupPolicy, Type, TypeVarVariance, any_over_type,
+    is_private_member,
 };
 use crate::Db;
 use crate::types::ProgramEnvironment;
@@ -101,7 +101,7 @@ pub(super) fn private_member_view<'db>(
         return None;
     };
     let specialization = alias.specialization(db);
-    let class = ClassLiteral::Static(alias.origin(db));
+    let class = alias.origin(db);
 
     // the substituted type parameters, cheapest first: a receiver that carries the class's
     // own parameters *is* the class's own view of every member, so there is nothing to do.

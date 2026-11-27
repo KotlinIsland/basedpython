@@ -11,7 +11,7 @@
 
 use crate::Db;
 use crate::types::ProgramEnvironment;
-use crate::types::{ClassBase, KnownClass, StaticClassLiteral, Type};
+use crate::types::{ClassBase, ClassLiteral, KnownClass, StaticClassLiteral, Type};
 
 /// `class` is a sqlalchemy 2.0 declarative model: `DeclarativeBase` in its
 /// mro, and not a `MappedAsDataclass` model. the dataclass path (pep 681
@@ -43,7 +43,7 @@ pub(in crate::types) fn mapped_field_type<'db>(
     declared_ty: Type<'db>,
 ) -> Option<Type<'db>> {
     let mapped = KnownClass::SqlalchemyMapped.try_to_class_literal(db, env)?;
-    let specialization = declared_ty.specialization_of(db, env, mapped)?;
+    let specialization = declared_ty.specialization_of(db, env, ClassLiteral::Static(mapped))?;
     let [element] = specialization.types(db) else {
         return None;
     };

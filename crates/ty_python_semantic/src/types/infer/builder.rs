@@ -9144,7 +9144,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 _ => return None,
             };
 
-            if class.as_static()? == generic_alias.origin(db) {
+            if class == generic_alias.origin(db) {
                 Some(generic_alias)
             } else {
                 None

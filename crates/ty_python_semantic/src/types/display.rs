@@ -871,7 +871,7 @@ impl<'db> TypeVisitor<'db> for AmbiguousNameCollector<'_, 'db> {
                 }
             }
             Type::GenericAlias(alias) => {
-                self.record_class(db, ClassLiteral::Static(alias.origin(db)));
+                self.record_class(db, alias.origin(db));
             }
             Type::TypeAlias(type_alias) => self.record_type_alias(db, type_alias),
             Type::Recursive(recursive) => self.record(db, NamedItem::Recursive(recursive)),
@@ -1218,7 +1218,7 @@ impl<'db> TypeVisitor<'db> for ClassCollector<'_, 'db> {
                     self.record(literal.enum_class(db));
                 }
             }
-            Type::GenericAlias(alias) => self.record(ClassLiteral::Static(alias.origin(db))),
+            Type::GenericAlias(alias) => self.record(alias.origin(db)),
             Type::ProtocolInstance(protocol) if let Some(class) = protocol.class_origin(db) => {
                 return self.visit_type(db, Type::from(class));
             }
@@ -3307,7 +3307,7 @@ impl<'db> GenericAlias<'db> {
         settings: DisplaySettings<'db>,
     ) -> DisplayGenericAlias<'env, 'db> {
         DisplayGenericAlias {
-            origin: ClassLiteral::Static(self.origin(db)),
+            origin: self.origin(db),
             specialization: self.specialization(db),
             db,
             env,

@@ -208,7 +208,7 @@ fn class_of<'db>(
 ) -> Option<ClassLiteral<'db>> {
     match ty {
         Type::ClassLiteral(class) => Some(class),
-        Type::GenericAlias(alias) => Some(ClassLiteral::Static(alias.origin(db))),
+        Type::GenericAlias(alias) => Some(alias.origin(db)),
         Type::NominalInstance(instance) => Some(instance.class(db, env).class_literal(db)),
         Type::ProtocolInstance(protocol) => Some(protocol.class_origin(db)?.class_literal(db)),
         Type::SubclassOf(subclass_of) => match subclass_of.subclass_of() {

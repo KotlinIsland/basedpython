@@ -199,7 +199,7 @@ pub(crate) fn check_class<'db>(
         for base in stub_class.explicit_bases(db).iter().copied() {
             let base_class = match base {
                 Type::ClassLiteral(class) => class,
-                Type::GenericAlias(alias) => ClassLiteral::Static(alias.origin(db)),
+                Type::GenericAlias(alias) => alias.origin(db),
                 _ => continue,
             };
             if base_class.is_protocol(db) {

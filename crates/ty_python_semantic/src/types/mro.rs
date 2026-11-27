@@ -9,7 +9,8 @@ use crate::types::class::{DynamicClassLiteral, DynamicEnumLiteral};
 use crate::types::class_base::ClassBase;
 use crate::types::generics::Specialization;
 use crate::types::{
-    ClassLiteral, ClassType, KnownInstanceType, SpecialFormType, StaticClassLiteral, Type,
+    ClassLiteral, ClassType, GenericAlias, KnownInstanceType, SpecialFormType, StaticClassLiteral,
+    Type,
 };
 
 use itertools::{Either, Itertools};
@@ -640,9 +641,17 @@ impl<'db> MroIterator<'db> {
             ClassLiteral::Static(literal) => {
                 ClassBase::Class(literal.apply_optional_specialization(db, self.specialization))
             }
-            ClassLiteral::Dynamic(literal) => {
-                ClassBase::Class(ClassType::NonGeneric(literal.into()))
-            }
+            ClassLiteral::Dynamic(literal) => ClassBase::Class(
+                match self
+                    .specialization
+                    .filter(|_| literal.generic_context(db).is_some())
+                {
+                    Some(specialization) => {
+                        ClassType::Generic(GenericAlias::new(db, self.class, specialization))
+                    }
+                    None => ClassType::NonGeneric(literal.into()),
+                },
+            ),
             ClassLiteral::DynamicNamedTuple(literal) => {
                 ClassBase::Class(ClassType::NonGeneric(literal.into()))
             }
@@ -667,6 +676,17 @@ impl<'db> MroIterator<'db> {
                     });
                     literal
                         .try_mro_ancestors(db, specialization)
+                        .unwrap_or_else(StaticMroError::fallback_ancestors)
+                        .iter()
+                }
+                ClassLiteral::Dynamic(literal)
+                    if let Some(specialization) = self.specialization
+                        && literal.generic_context(db).is_some() =>
+                {
+                    GenericAlias::new(db, self.class, specialization)
+                        .try_mro_ancestors(db)
+                        .map(Box::as_ref)
+                        .map_err(Box::as_ref)
                         .unwrap_or_else(StaticMroError::fallback_ancestors)
                         .iter()
                 }
@@ -755,8 +775,13 @@ impl<'db> ClassType<'db> {
                         .try_mro_ancestors(db)
                         .map(Box::as_ref)
                         .map_err(Box::as_ref)
+                } else if let ClassLiteral::Static(origin) = alias.origin(db) {
+                    origin.try_mro_ancestors(db, Some(runtime))
                 } else {
-                    alias.origin(db).try_mro_ancestors(db, Some(runtime))
+                    alias
+                        .try_mro_ancestors(db)
+                        .map(Box::as_ref)
+                        .map_err(Box::as_ref)
                 };
                 ancestors
                     .unwrap_or_else(StaticMroError::fallback_ancestors)

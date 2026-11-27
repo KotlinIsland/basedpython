@@ -151,7 +151,7 @@ class Item(models.Model):
     via_from_queryset = models.Manager.from_queryset(ItemQuerySet)()
     subclassed = ItemManager()
 
-reveal_type(Item.objects)  # revealed: ManagerFromItemQuerySet
+reveal_type(Item.objects)  # revealed: ManagerFromItemQuerySet[Item]
 reveal_type(Item.objects.cheap())  # revealed: ItemQuerySet
 reveal_type(Item.objects.filter(price=1).cheap())  # revealed: ItemQuerySet
 reveal_type(Item.objects.get(pk=1))  # revealed: Item
@@ -159,7 +159,7 @@ reveal_type(Item.via_from_queryset.cheap())  # revealed: ItemQuerySet
 reveal_type(Item.subclassed.priced(1).cheap())  # revealed: ItemQuerySet
 
 # django marks `QuerySet.delete` `queryset_only = True`
-# error: [missing-attribute] "Object of type `ManagerFromItemQuerySet` has no attribute `delete`"
+# error: [missing-attribute] "Object of type `ManagerFromItemQuerySet[Item]` has no attribute `delete`"
 Item.objects.delete()
 
 # error: [invalid-field-lookup] "Model `Item` has no field `nme`"
@@ -253,6 +253,101 @@ Box.stock.filter(crate.label == "x")
 
 # error: [invalid-field-lookup] "Model `Crate` has no field `lable` (in lookup `crate__lable`)"
 Box.stock.filter(crate.lable == "x")
+```
+
+## A queryset or manager class that doesn't name its model
+
+A queryset or manager class whose base is written without type arguments is generic over the model,
+as django-stubs' mypy plugin reads it, and so is the class `from_queryset()` makes. A manager read
+through a model is then of that model, and so are the querysets it hands out:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class PublishedQuerySet(models.QuerySet):
+    def published(self):
+        return self.filter(status="published")
+
+class PublishedManager(models.Manager):
+    def get_queryset(self):
+        return super().get_queryset().filter(status="published")
+
+class Post(models.Model):
+    status = models.CharField(max_length=10)
+
+    objects = PublishedQuerySet.as_manager()
+    via_from_queryset = models.Manager.from_queryset(PublishedQuerySet)()
+    published_posts = PublishedManager()
+
+reveal_type(Post.objects)  # revealed: ManagerFromPublishedQuerySet[Post]
+reveal_type(Post.objects.published())  # revealed: PublishedQuerySet[Post, Post]
+reveal_type(Post.objects.get(pk=1))  # revealed: Post
+reveal_type(Post.via_from_queryset.model)  # revealed: type[Post]
+reveal_type(Post.published_posts)  # revealed: PublishedManager[Post]
+reveal_type(Post.published_posts.get(pk=1))  # revealed: Post
+
+# error: [invalid-field-lookup] "Model `Post` has no field `stat`"
+Post.objects.published().filter(stat="draft")
+
+# error: [invalid-field-lookup] "Model `Post` has no field `stat`"
+Post.published_posts.filter(stat="draft")
+```
+
+## A queryset class that doesn't name its model in a `.by` file
+
+A `.by` file can't name a model its class statement comes before, which the queryset class needn't:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```by
+from django.db import models
+
+class Crate(models.Model):
+    label = models.CharField(max_length=40)
+
+class BoxQuerySet(models.QuerySet):
+    def heavy(self):
+        return self.filter(weight__gt=10)
+
+class Box(models.Model):
+    weight = models.IntegerField()
+    crate = models.ForeignKey(Crate, on_delete=models.CASCADE)
+
+    objects = BoxQuerySet.as_manager()
+
+reveal_type(Box.objects.heavy())  # revealed: BoxQuerySet[Box, Box]
+
+# error: [invalid-field-lookup] "Model `Box` has no field `nme`"
+Box.objects.filter(nme="x")
+
+# error: [invalid-field-lookup] "Model `Crate` has no field `lable` (in lookup `crate__lable`)"
+Box.objects.heavy().filter(crate.lable == "x")
 ```
 
 ## Field descriptor reads
