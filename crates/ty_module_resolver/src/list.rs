@@ -252,7 +252,7 @@ mod tests {
         [
             Module::File("asyncio", "std-custom", "/typeshed/stdlib/asyncio/__init__.pyi", Package, None),
             Module::File("functools", "std-custom", "/typeshed/stdlib/functools.pyi", Module, Some(Functools)),
-            Module::File("random", "std-custom", "/typeshed/stdlib/random.pyi", Module, None),
+            Module::File("random", "std-custom", "/typeshed/stdlib/random.pyi", Module, Some(Random)),
         ]
         "#,
         );
