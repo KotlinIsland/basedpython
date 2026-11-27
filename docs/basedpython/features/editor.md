@@ -1650,6 +1650,15 @@ out: a subclass's constructor takes what its own class needs, so it overrides
 nothing and nothing overrides it. a module's dunder function is left out, and so
 is an `extension` block, which names a class it does not declare
 
+a test the file's runner collects has no `references` either: it is run, not
+used. nor has a class it collects tests under, nor a method pytest collects
+through a class deriving from the one it is written in, nor an autouse pytest
+fixture, which pytest asks for on behalf of every test it serves. a fixture a
+test asks for is counted by those requests, by every name it is registered
+under: each parameter that names it, and each string naming it in a
+`usefixtures` mark or a `request.getfixturevalue` call. what reads a test's parameter in its body
+reads the test's own local, so it counts for neither
+
 each declaration comes with its `name`, its `kind` (`class`, `function` or
 `method`), its whole `range` from its first decorator, its `selectionRange` on
 its name, and the counts named in the request's `counts`:

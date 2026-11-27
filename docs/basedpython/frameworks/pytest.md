@@ -8,6 +8,8 @@ basedpython understands pytest's fixture system. fixture parameters are typed fr
 
 - fixture parameters resolve correctly by name
 - go to definition, find references and hover follow the same resolution the checker types a parameter by, so a parameter goes to the fixture whose type it takes, and one pytest doesn't ask a fixture for, or that the checker leaves untyped, goes to none
+- find references on a fixture lists where it is asked for, by every name it is registered under, a `name=` among them: each parameter naming it, and each string naming it in a `usefixtures` mark or a test's `request.getfixturevalue` call. a class's mark asks for the fixture each test the class collects is given, one it inherits included, and a name a `parametrize` mark passes directly asks for no fixture. what reads a parameter in the test's body reads the test's own local, and is listed from that parameter rather than from the fixture
+- an editor shows the fixture's type after an unannotated parameter pytest fills from it, `def test_write(tmp_path: Path)`, under the `fixtureParameterTypes` inlay hint setting
 - only the parameters pytest asks the fixtures for are resolved: those it can pass by keyword that have no default. the receiver of a fixture method isn't one, unless a `staticmethod` holds it
 - `mock.patch`: the parameters a `unittest.mock` patch decorator fills with the mocks it makes aren't fixtures, and the rest are resolved as usual. a patch given a `new` that may be `mock.DEFAULT` leaves the whole test unchecked
 - an unannotated parameter takes the fixture's type, so the body sees `int` rather than `Unknown` for a fixture returning `int` — no annotation needed just to get checking
