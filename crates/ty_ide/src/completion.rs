@@ -37,7 +37,9 @@ use ty_python_semantic::types::ide_support::{
 };
 use ty_python_semantic::types::{SpecialFormType, UnionType};
 use ty_python_semantic::{
-    Completion as SemanticCompletion, NameKind, SemanticModel, implicit_names,
+    Completion as SemanticCompletion, FixtureCompletion, HasDefinition, NameKind, ParameterSlot,
+    ResolvedDefinition, SemanticModel, fixture_parameter_completions, fixture_string_completions,
+    implicit_names,
     types::{CycleDetector, KnownClass, Type},
 };
 
@@ -93,6 +95,18 @@ pub fn completion<'db>(
         let Some(string_expr) = context.cursor.enclosing_string_literal_expr() else {
             return vec![];
         };
+
+        // a string pytest reads a fixture's name from offers nothing but fixtures
+        if let Some(fixtures) = fixture_string_completions(db, program_file, string_expr, offset) {
+            let mut completions = Completions::new(
+                db,
+                program_file,
+                CollectionContext::none(),
+                UserQuery::fuzzy(Some(&source[fixtures.typed]).filter(|typed| !typed.is_empty())),
+            );
+            add_fixture_completions(db, fixtures.completions, &mut completions);
+            return replacing(completions.into_completions(), fixtures.typed);
+        }
 
         let mut completions = Completions::new(
             db,
@@ -163,6 +177,9 @@ pub fn completion<'db>(
             for &modifier in modifiers {
                 completions.add(CompletionBuilder::keyword(modifier).context_specific(true));
             }
+        }
+        ContextKind::ParameterName { function, slot } => {
+            add_fixture_parameter_completions(db, &model, function, slot, &mut completions);
         }
         ContextKind::Import(ref import) => {
             import.add_completions(db, program_file, &mut completions);
@@ -1197,6 +1214,12 @@ enum ContextKind<'m> {
     /// basedpython: the modifiers a type parameter opens with. A type
     /// parameter is being named, so nothing else is valid there.
     TypeParamModifiers(&'static [&'static str]),
+    /// the name of a parameter of a `def`, which pytest fills from the
+    /// fixture of that name when the `def` is a test's or a fixture's
+    ParameterName {
+        function: &'m ast::StmtFunctionDef,
+        slot: ParameterSlot,
+    },
     Import(ImportStatement<'m>),
     NonImport(ContextNonImport<'m>),
 }
@@ -1261,6 +1284,8 @@ impl<'m> Context<'m> {
             ContextKind::TypeParamModifiers(modifiers)
         } else if let Some((class, def_keyword)) = cursor.class_body_def_name() {
             ContextKind::OverrideName { class, def_keyword }
+        } else if let Some((function, slot)) = cursor.parameter_being_named() {
+            ContextKind::ParameterName { function, slot }
         } else if cursor.is_in_definition_place() {
             return None;
         } else if let Some(import) = ImportStatement::detect(
@@ -1293,6 +1318,7 @@ impl<'m> Context<'m> {
             ContextKind::Keywords(_)
             | ContextKind::OverrideName { .. }
             | ContextKind::TypeParamModifiers(_)
+            | ContextKind::ParameterName { .. }
             | ContextKind::Import(_) => CollectionContext {
                 type_checking_block,
                 ..CollectionContext::none()
@@ -1691,6 +1717,108 @@ impl<'m> ContextCursor<'m> {
             ast::AnyNodeRef::StmtClassDef(class) => Some((class, def_keyword.range())),
             _ => None,
         }
+    }
+
+    /// the parameter of a `def` whose name is being written at the cursor:
+    /// one already named there, or a new one right after the `(` or a `,`
+    ///
+    /// ```python
+    /// def test_query(data<CURSOR>): ...       # the parameter `data`
+    /// def test_query(database, <CURSOR>): ... # a new one, after `database`
+    /// def test_query(*, <CURSOR>): ...        # a new keyword-only one
+    /// ```
+    ///
+    /// a variadic parameter's name, an annotation and a default are no such
+    /// place, nor is a lambda's parameter
+    fn parameter_being_named(&self) -> Option<(&'m ast::StmtFunctionDef, ParameterSlot)> {
+        let mut ancestors = self.covering_node.ancestors();
+        let parameters = ancestors.find_map(|node| match node {
+            ast::AnyNodeRef::Parameters(parameters) => Some(parameters),
+            _ => None,
+        })?;
+        let ast::AnyNodeRef::StmtFunctionDef(function) = ancestors.next()? else {
+            return None;
+        };
+        let listed = || {
+            parameters
+                .posonlyargs
+                .iter()
+                .chain(&parameters.args)
+                .chain(&parameters.kwonlyargs)
+        };
+        if let Some(named) =
+            listed().find(|parameter| parameter.name().range.contains_range(self.range))
+        {
+            return Some((function, ParameterSlot::Named(named.name().range)));
+        }
+        if parameters
+            .iter()
+            .any(|parameter| parameter.range().contains_range(self.range))
+        {
+            return None;
+        }
+        // a new parameter starts after the parameter list's `(` or a `,`,
+        // and a line break or a comment between them changes nothing
+        let previous = self
+            .tokens_before
+            .iter()
+            .rev()
+            .find(|token| !token.kind().is_trivia())?;
+        let opens_list = previous.kind() == TokenKind::Lpar
+            && previous.end() == parameters.start() + TextSize::new(1);
+        if !opens_list && previous.kind() != TokenKind::Comma
+            || !parameters.range.contains_range(self.range)
+        {
+            return None;
+        }
+        // a `/` after the cursor makes the parameter positional-only
+        let tokens = self.parsed.tokens();
+        let after = &tokens[tokens.partition_point(|token| token.end() <= self.offset)..];
+        if after
+            .iter()
+            .take_while(|token| token.end() <= parameters.end())
+            .filter(|token| {
+                !parameters
+                    .iter()
+                    .any(|parameter| parameter.range().contains_range(token.range()))
+            })
+            .any(|token| token.kind() == TokenKind::Slash)
+        {
+            return None;
+        }
+        // a `*` before the cursor, alone or naming the variadic parameter,
+        // makes the parameters after it keyword-only, and nothing follows a
+        // `**` one
+        let mut keyword_only = false;
+        for token in self.tokens_before.iter().rev() {
+            if token.start() < parameters.start() {
+                break;
+            }
+            if listed().any(|parameter| parameter.range().contains_range(token.range())) {
+                continue;
+            }
+            match token.kind() {
+                TokenKind::Star => keyword_only = true,
+                TokenKind::DoubleStar => return None,
+                _ => {}
+            }
+        }
+        let list = if keyword_only {
+            &parameters.kwonlyargs
+        } else {
+            &parameters.args
+        };
+        let index = list
+            .iter()
+            .take_while(|parameter| parameter.end() <= self.offset)
+            .count();
+        Some((
+            function,
+            ParameterSlot::New {
+                keyword_only,
+                index,
+            },
+        ))
     }
 
     /// Returns true when the tokens indicate that the definition of a new
@@ -4975,6 +5103,50 @@ fn is_name_prefix(text: &str) -> bool {
         return true;
     };
     is_identifier_start(first) && chars.all(is_identifier_continuation)
+}
+
+/// the fixtures pytest may fill the parameter `slot` of `function` from, a
+/// test's or a fixture's, less the names its other parameters already take
+fn add_fixture_parameter_completions<'db>(
+    db: &'db dyn Db,
+    model: &SemanticModel<'db>,
+    function: &ast::StmtFunctionDef,
+    slot: ParameterSlot,
+    completions: &mut Completions<'db>,
+) {
+    let taken: FxHashSet<&str> = function
+        .parameters
+        .iter()
+        .map(ast::AnyParameterRef::name)
+        .filter(|name| slot != ParameterSlot::Named(name.range))
+        .map(ast::Identifier::as_str)
+        .collect();
+    // a name the query leaves out is not looked up
+    let fixtures = fixture_parameter_completions(db, function.definition(model), slot, |name| {
+        !taken.contains(name) && completions.query.is_match(name)
+    });
+    add_fixture_completions(db, fixtures, completions);
+}
+
+/// `fixtures`, each with the type a parameter it fills is given and the
+/// fixture's docstring
+fn add_fixture_completions<'db>(
+    db: &'db dyn Db,
+    fixtures: Vec<FixtureCompletion<'db>>,
+    completions: &mut Completions<'db>,
+) {
+    for fixture in fixtures {
+        let documentation = fixture.fixture.and_then(|definition| {
+            Definitions::new(vec![ResolvedDefinition::Definition(definition)]).docstring(db)
+        });
+        completions.add(
+            Completion::builder(fixture.name.as_str())
+                .ty(fixture.ty)
+                .kind(CompletionKind::Variable)
+                .context_specific(true)
+                .docstring(documentation),
+        );
+    }
 }
 
 /// Adds the django names the string literal under the cursor could be spelling.
@@ -18016,6 +18188,638 @@ raise <CURSOR>
         yield
         ",
         );
+    }
+
+    /// a pytest whose core plugins declare `tmp_path` and `monkeypatch`
+    fn pytest_completion_builder() -> SitePackagesCursorTestBuilder {
+        let mut builder = CursorTest::builder().with_site_packages();
+        builder
+            .site_packages("_pytest/__init__.py", "")
+            .site_packages(
+                "_pytest/config/__init__.py",
+                r#"
+                default_plugins = ("tmpdir", "monkeypatch")
+                builtin_plugins = {*default_plugins}
+                "#,
+            )
+            .site_packages("_pytest/mark/__init__.pyi", "")
+            .site_packages(
+                "_pytest/mark/structures.pyi",
+                r#"
+                class MarkDecorator:
+                    def __call__(self, *args: object, **kwargs: object) -> object: ...
+
+                class _ParametrizeMarkDecorator(MarkDecorator): ...
+
+                class MarkGenerator:
+                    parametrize: _ParametrizeMarkDecorator
+                    usefixtures: MarkDecorator
+                "#,
+            )
+            .site_packages(
+                "_pytest/fixtures.pyi",
+                r#"
+                from typing import Any, Callable
+
+                def fixture(
+                    function: Callable[..., Any] | None = ...,
+                    *,
+                    name: str | None = ...,
+                ) -> Any: ...
+
+                class FixtureRequest:
+                    def getfixturevalue(self, argname: str) -> Any: ...
+                "#,
+            )
+            .site_packages(
+                "_pytest/tmpdir.py",
+                r#"
+                from pathlib import Path
+
+                from _pytest.fixtures import fixture
+
+                @fixture
+                def tmp_path() -> Path:
+                    """a temporary directory, unique to the test"""
+                    ...
+                "#,
+            )
+            .site_packages(
+                "_pytest/monkeypatch.py",
+                r#"
+                from collections.abc import Iterator
+
+                from _pytest.fixtures import fixture
+
+                class MonkeyPatch: ...
+
+                @fixture
+                def monkeypatch() -> Iterator[MonkeyPatch]:
+                    yield MonkeyPatch()
+                "#,
+            )
+            .site_packages(
+                "pytest/__init__.pyi",
+                r#"
+                from _pytest.fixtures import fixture as fixture
+                from _pytest.mark.structures import MarkGenerator
+
+                mark: MarkGenerator
+                "#,
+            )
+            .source(
+                "conftest.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def database() -> str:
+                    return "sqlite"
+                "#,
+            );
+        builder
+    }
+
+    fn pytest_completions(source: &str) -> String {
+        pytest_completion_builder()
+            .source("test_example.py", source)
+            .completion_test_builder()
+            .type_signatures()
+            .build()
+            .snapshot()
+    }
+
+    #[test]
+    fn fixture_parameter_offers_every_fixture_the_test_sees() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def cache() -> int:
+                return 1
+
+            def test_query(<CURSOR>): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        cache :: int
+        database :: str
+        monkeypatch :: MonkeyPatch
+        request :: FixtureRequest
+        tmp_path :: Path
+        ");
+    }
+
+    #[test]
+    fn fixture_parameter_matches_what_is_typed() {
+        let snapshot = pytest_completions(
+            r#"
+            def test_query(tm<CURSOR>): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"tmp_path :: Path");
+    }
+
+    #[test]
+    fn fixture_parameter_carries_the_fixture_docstring() {
+        let builder = pytest_completion_builder()
+            .source("test_example.py", "def test_query(tmp_<CURSOR>): ...")
+            .completion_test_builder();
+        let test = builder.build();
+        let [completion] = test.completions() else {
+            panic!("expected one completion, got {:?}", test.completions());
+        };
+        let documentation = completion
+            .documentation
+            .as_ref()
+            .expect("a docstring for `tmp_path`");
+        assert_snapshot!(documentation.render(crate::MarkupKind::PlainText), @"a temporary directory, unique to the test");
+    }
+
+    /// a fixture of a nearer scope shadows a farther one of the same name, so its type is the one
+    /// a parameter is given
+    #[test]
+    fn fixture_parameter_offers_the_nearest_fixture_of_a_name() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def tmp_path() -> bytes:
+                return b""
+
+            def test_query(tmp<CURSOR>): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"tmp_path :: bytes");
+    }
+
+    /// what is being typed is not a complete `def` yet
+    #[test]
+    fn fixture_parameter_of_an_unfinished_def() {
+        for source in [
+            "def test_query(<CURSOR>",
+            "def test_query(tmp_<CURSOR>",
+            "def test_query(database,<CURSOR>",
+            "def test_query(database, tmp_<CURSOR>\n\nx = 1",
+        ] {
+            let snapshot = pytest_completions(source);
+            assert!(
+                snapshot.lines().any(|line| line == "tmp_path :: Path"),
+                "in `{source}`: {snapshot}"
+            );
+        }
+    }
+
+    /// a parameter on a line of its own, the way a long signature is written
+    #[test]
+    fn fixture_parameter_on_a_line_of_its_own() {
+        for source in [
+            "def test_query(\n    <CURSOR>\n): ...",
+            "def test_query(\n    database,\n    <CURSOR>\n): ...",
+            "def test_query(  # the fixtures\n    <CURSOR>\n): ...",
+            "def test_query(\n    database,  # the database\n    <CURSOR>\n): ...",
+        ] {
+            let snapshot = pytest_completions(source);
+            assert!(
+                snapshot.lines().any(|line| line == "tmp_path :: Path"),
+                "in `{source}`: {snapshot}"
+            );
+        }
+    }
+
+    /// a `/` before the parameter, or in a default after it, leaves it one pytest fills
+    #[test]
+    fn fixture_parameter_around_a_slash() {
+        for source in [
+            "def test_query(database, /, <CURSOR>): ...",
+            "def test_query(<CURSOR>, x=1 / 2): ...",
+        ] {
+            let snapshot = pytest_completions(source);
+            assert!(
+                snapshot.lines().any(|line| line == "tmp_path :: Path"),
+                "in `{source}`: {snapshot}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixture_parameter_leaves_out_names_already_taken() {
+        let snapshot = pytest_completions(
+            r#"
+            def test_query(database, <CURSOR>, tmp_path): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        monkeypatch :: MonkeyPatch
+        request :: FixtureRequest
+        ");
+    }
+
+    #[test]
+    fn fixture_parameter_after_a_bare_star() {
+        let snapshot = pytest_completions(
+            r#"
+            def test_query(*, <CURSOR>): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        database :: str
+        monkeypatch :: MonkeyPatch
+        request :: FixtureRequest
+        tmp_path :: Path
+        ");
+    }
+
+    /// a fixture asking for its own name asks for the one it overrides, which here there is none of
+    #[test]
+    fn fixture_parameter_of_a_fixture() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def database(<CURSOR>) -> str:
+                return "sqlite"
+
+            def test_query(database): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        database :: str
+        monkeypatch :: MonkeyPatch
+        request :: FixtureRequest
+        tmp_path :: Path
+        ");
+    }
+
+    #[test]
+    fn fixture_parameter_of_a_test_method_skips_the_receiver() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            class TestQuery:
+                @pytest.fixture
+                def connection(self) -> list[int]:
+                    return []
+
+                def test_query(<CURSOR>): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"<No completions found>");
+    }
+
+    #[test]
+    fn fixture_parameter_of_a_test_method_sees_the_class_fixtures() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            class TestQuery:
+                @pytest.fixture
+                def connection(self) -> list[int]:
+                    return []
+
+                def test_query(self, <CURSOR>): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        connection :: list[int]
+        database :: str
+        monkeypatch :: MonkeyPatch
+        request :: FixtureRequest
+        tmp_path :: Path
+        ");
+    }
+
+    /// pytest drops the first name a test method's signature gives, a keyword-only one too, which
+    /// here is `database`
+    #[test]
+    fn fixture_parameter_of_a_test_method_after_a_bare_star() {
+        let snapshot = pytest_completions(
+            r#"
+            class TestQuery:
+                def test_query(*, database, <CURSOR>): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        monkeypatch :: MonkeyPatch
+        request :: FixtureRequest
+        tmp_path :: Path
+        ");
+    }
+
+    /// a fixture asking for its own name is given the one it overrides, and a fixture only the
+    /// module declares overrides none
+    #[test]
+    fn fixture_parameter_of_a_fixture_leaves_out_its_own_name() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def cache(<CURSOR>) -> int:
+                return 1
+
+            def test_query(cache): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        database :: str
+        monkeypatch :: MonkeyPatch
+        request :: FixtureRequest
+        tmp_path :: Path
+        ");
+    }
+
+    /// a name a `parametrize` mark passes the test directly is not looked up among the fixtures
+    #[test]
+    fn fixture_parameter_leaves_out_a_name_parametrized_directly() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize("database", ["sqlite"])
+            def test_query(<CURSOR>): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        monkeypatch :: MonkeyPatch
+        request :: FixtureRequest
+        tmp_path :: Path
+        ");
+    }
+
+    /// pytest fills no parameter of a function it does not call, nor one with a default, nor the
+    /// variadic ones
+    #[test]
+    fn fixture_parameter_only_where_pytest_fills_it() {
+        for source in [
+            "def helper(<CURSOR>): ...",
+            "def test_query(tmp<CURSOR>=None): ...",
+            "def test_query(database, tmp<CURSOR>=None): ...",
+            "def test_query(*tmp<CURSOR>): ...",
+            "def test_query(**tmp<CURSOR>): ...",
+            "def test_query(**kwargs, <CURSOR>): ...",
+            "def test_query(x=lambda tmp<CURSOR>: 1): ...",
+            "def test_query(database, <CURSOR>/): ...",
+            "def test_query(database, <CURSOR>, /): ...",
+            "def test_query(tmp<CURSOR>, /): ...",
+        ] {
+            assert_eq!(
+                pytest_completions(source),
+                "<No completions found>",
+                "in `{source}`"
+            );
+        }
+    }
+
+    #[test]
+    fn fixture_parameter_in_an_annotation_is_an_expression() {
+        let builder = pytest_completion_builder()
+            .source(
+                "test_example.py",
+                "def test_query(database: st<CURSOR>): ...",
+            )
+            .completion_test_builder();
+        let test = builder.build();
+        test.contains("str").not_contains("database");
+    }
+
+    #[test]
+    fn fixture_name_in_usefixtures() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.mark.usefixtures("data<CURSOR>")
+            def test_query(): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"database :: str");
+    }
+
+    #[test]
+    fn fixture_name_in_usefixtures_replaces_what_is_typed() {
+        let builder = pytest_completion_builder()
+            .source(
+                "test_example.py",
+                r#"
+import pytest
+
+@pytest.mark.usefixtures("data<CURSOR>")
+def test_query(): ...
+"#,
+            )
+            .completion_test_builder();
+        let test = builder.build();
+        assert_snapshot!(test.apply("database"), @r#"
+
+        import pytest
+
+        @pytest.mark.usefixtures("database")
+        def test_query(): ...
+        "#);
+    }
+
+    #[test]
+    fn fixture_name_in_getfixturevalue() {
+        let snapshot = pytest_completions(
+            r#"
+            def test_query(request):
+                request.getfixturevalue("<CURSOR>")
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        database :: str
+        monkeypatch :: MonkeyPatch
+        request :: FixtureRequest
+        tmp_path :: Path
+        ");
+    }
+
+    #[test]
+    fn fixture_name_in_indirect_parametrize() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize("value, data<CURSOR>", [(1, 2)], indirect=True)
+            def test_query(value, database): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"database :: str");
+    }
+
+    /// of the names `indirect` lists, only those are passed to fixtures
+    #[test]
+    fn fixture_name_in_parametrize_indirect_by_name() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize(["value", "<CURSOR>"], [(1, 2)], indirect=["database"])
+            def test_query(value, database): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"database :: str");
+    }
+
+    /// a name a `parametrize` mark passes to the test itself is no fixture's
+    #[test]
+    fn fixture_name_in_direct_parametrize_is_a_plain_string() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize("data<CURSOR>", [1])
+            def test_query(database): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"<No completions found>");
+    }
+
+    /// a name the mark already gives is not offered again
+    #[test]
+    fn fixture_name_in_usefixtures_leaves_out_the_mark_names() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def cache() -> int:
+                return 1
+
+            @pytest.mark.usefixtures("cache", "<CURSOR>")
+            @pytest.mark.usefixtures("monkeypatch")
+            def test_query(): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        database :: str
+        monkeypatch :: MonkeyPatch
+        tmp_path :: Path
+        ");
+    }
+
+    /// a class's mark asks for a name for each test the class collects, and one `parametrize`
+    /// passes one of them directly is still asked for by the other
+    #[test]
+    fn fixture_name_in_a_class_mark() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.mark.usefixtures("data<CURSOR>")
+            class TestQuery:
+                @pytest.mark.parametrize("database", ["sqlite"])
+                def test_one(self, database): ...
+
+                def test_two(self): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"database :: str");
+    }
+
+    #[test]
+    fn fixture_name_in_a_class_mark_every_test_parametrizes() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.mark.usefixtures("data<CURSOR>")
+            class TestQuery:
+                @pytest.mark.parametrize("database", ["sqlite"])
+                def test_one(self, database): ...
+
+                @pytest.mark.parametrize("database", ["sqlite"])
+                def test_two(self, database): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"<No completions found>");
+    }
+
+    /// pytest fails a name `indirect` passes to a fixture the test does not use, so only the
+    /// fixtures it asks for, and those they ask for in turn, are offered
+    #[test]
+    fn fixture_name_in_indirect_parametrize_is_one_the_test_uses() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def cache(tmp_path) -> int:
+                return 1
+
+            @pytest.mark.parametrize("<CURSOR>", [1], indirect=True)
+            def test_query(cache): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        cache :: int
+        tmp_path :: Path
+        ");
+    }
+
+    /// a name the mark already gives is not offered again
+    #[test]
+    fn fixture_name_in_indirect_parametrize_leaves_out_the_other_names() {
+        for (source, expected) in [
+            (
+                r#"
+                import pytest
+
+                @pytest.mark.parametrize("database, <CURSOR>", [(1, 2)], indirect=True)
+                def test_query(database, tmp_path): ...
+                "#,
+                "tmp_path :: Path",
+            ),
+            (
+                r#"
+                import pytest
+
+                @pytest.mark.parametrize("database,<CURSOR> tmp_path", [(1, 2)], indirect=True)
+                def test_query(database, tmp_path, monkeypatch): ...
+                "#,
+                "monkeypatch :: MonkeyPatch",
+            ),
+            (
+                r#"
+                import pytest
+
+                @pytest.mark.parametrize(["database", "<CURSOR>"], [(1, 2)], indirect=True)
+                def test_query(database, tmp_path): ...
+                "#,
+                "tmp_path :: Path",
+            ),
+        ] {
+            assert_eq!(pytest_completions(source), expected, "in `{source}`");
+        }
+    }
+
+    /// pytest makes `request` itself, so a project without pytest has none
+    #[test]
+    fn fixture_parameter_without_pytest() {
+        let snapshot = CursorTest::builder()
+            .source("test_example.py", "def test_query(<CURSOR>): ...")
+            .completion_test_builder()
+            .type_signatures()
+            .build()
+            .snapshot();
+        assert_snapshot!(snapshot, @"<No completions found>");
+    }
+
+    #[test]
+    fn fixture_name_not_in_another_string() {
+        let snapshot = pytest_completions(
+            r#"
+            def test_query(request):
+                print("data<CURSOR>")
+            "#,
+        );
+        assert_snapshot!(snapshot, @"<No completions found>");
     }
 
     /// A way to create a simple single-file (named `main.py`) completion test

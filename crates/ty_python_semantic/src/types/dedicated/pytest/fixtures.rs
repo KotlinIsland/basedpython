@@ -2598,7 +2598,7 @@ fn is_available_fixture_search_scope<'db>(
 }
 
 /// A class hierarchy or scope searched when resolving a fixture request.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum FixtureSearchScope<'db> {
     /// Searches a class and its statically known ancestors.
     Class(ClassLiteral<'db>),
@@ -2689,6 +2689,20 @@ pub(super) fn fixture_name_candidates<'db>(
     }
 
     name_candidates.into_boxed_slice()
+}
+
+/// the names `search_scope` exposes fixtures under, the shadowed ones among them, which a lookup of
+/// each decides
+pub(super) fn exposed_names<'db>(
+    db: &'db dyn Db,
+    search_scope: FixtureSearchScope<'db>,
+) -> impl Iterator<Item = &'db Name> {
+    search_scope.scopes(db).flat_map(move |scope| {
+        fixture_name_candidates(db, scope)
+            .iter()
+            .flat_map(|candidate| &candidate.exposures)
+            .map(|exposure| &exposure.name)
+    })
 }
 
 /// Returns fixture exposures reachable from the resolved definitions for one symbol.

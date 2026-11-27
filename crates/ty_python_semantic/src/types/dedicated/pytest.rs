@@ -137,9 +137,20 @@ pub(in crate::types) fn resolve_fixture<'db>(
     function: FunctionType<'db>,
     name: &Name,
 ) -> FixtureResolution<'db> {
-    match lookup_fixture(db, function, name) {
+    let file = env.program_file_of(db, function.file(db));
+    resolution_of(db, env, file, lookup_fixture(db, function, name))
+}
+
+/// what `lookup`, of a request a function of `request_file` makes, resolves to, with the type the
+/// fixtures found provide
+fn resolution_of<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: ProgramFile<'db>,
+    lookup: &FixtureLookup<'db>,
+) -> FixtureResolution<'db> {
+    match lookup {
         FixtureLookup::Found(fixtures) => {
-            let file = env.program_file_of(db, function.file(db));
             let provided: Option<Vec<_>> = fixtures
                 .iter()
                 .map(|(definition, found)| {
@@ -2329,6 +2340,7 @@ mod applied;
 mod arguments;
 mod closure;
 mod collection;
+mod completion;
 mod config;
 mod fixtures;
 mod generated;
@@ -2338,10 +2350,15 @@ mod nodes;
 mod plugins;
 mod requesters;
 
+pub use arguments::ParameterSlot;
 pub(in crate::types) use arguments::requested_fixture_names;
 pub use collection::{
     CollectedTest, CollectedTestClass, PytestTest, collected_pytest_tests,
     collected_unittest_tests, pytest_tests_in_file,
+};
+pub use completion::{
+    FixtureCompletion, FixtureStringCompletions, fixture_parameter_completions,
+    fixture_string_completions,
 };
 pub use config::{NearestPytestConfiguration, nearest_pytest_configuration};
 pub use fixtures::{

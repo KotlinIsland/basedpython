@@ -12,6 +12,7 @@
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast};
+use ruff_text_size::TextRange;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::ScopeKind;
 use ty_python_core::semantic_index;
@@ -51,6 +52,74 @@ pub(super) fn fixture_argument_names<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
 ) -> Option<Box<[Name]>> {
+    let reading = signature_reading(db, function)?;
+    let module = parsed_module(db, function.python_file(db)).load(db);
+    let node = function.node(db, function.file(db), &module);
+    Some(
+        parameters_pytest_reads(&node.parameters, reading.receiver, reading.patched)?
+            .into_iter()
+            .map(|parameter| parameter.parameter.name.id.clone())
+            .collect(),
+    )
+}
+
+/// a parameter of a `def` that is being written, as completion asks whether pytest fills it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParameterSlot {
+    /// the parameter whose name is at this range
+    Named(TextRange),
+    /// one not written yet, at `index` among the parameters that can be passed by position or
+    /// keyword, or among the keyword-only ones
+    New { keyword_only: bool, index: usize },
+}
+
+/// whether pytest asks the fixtures for the parameter `slot` of `function`, a test or a fixture
+pub(in crate::types) fn fills_parameter<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    slot: ParameterSlot,
+) -> bool {
+    let Some(reading) = signature_reading(db, function) else {
+        return false;
+    };
+    let module = parsed_module(db, function.python_file(db)).load(db);
+    let parameters = &function.node(db, function.file(db), &module).parameters;
+    match slot {
+        ParameterSlot::Named(range) => {
+            parameters_pytest_reads(parameters, reading.receiver, reading.patched).is_some_and(
+                |read| {
+                    read.iter()
+                        .any(|parameter| parameter.parameter.name.range == range)
+                },
+            )
+        }
+        ParameterSlot::New {
+            keyword_only,
+            index,
+        } => read_parameters(
+            parameters,
+            Some((keyword_only, index)),
+            reading.receiver,
+            reading.patched,
+        )
+        .is_some_and(|read| read.contains(&None)),
+    }
+}
+
+/// what pytest drops from the parameters of a function it calls before it asks the fixtures for
+/// the rest
+struct SignatureReading {
+    receiver: Receiver,
+    /// how many parameters `mock.patch` decorators fill
+    patched: usize,
+}
+
+/// how pytest reads the signature of `function`, a test or a fixture, or `None` when a decorator
+/// may change the signature it reads, or `function` is not one pytest calls
+fn signature_reading<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+) -> Option<SignatureReading> {
     let role = function_framework_role(db, function)?;
     let definition = function.definition(db);
     let module = parsed_module(db, function.python_file(db)).load(db);
@@ -128,7 +197,10 @@ pub(super) fn fixture_argument_names<'db>(
         FunctionFrameworkRole::Composable => return None,
     };
 
-    names_pytest_reads(&node.parameters, receiver, wrapping.patched)
+    Some(SignatureReading {
+        receiver,
+        patched: wrapping.patched,
+    })
 }
 
 /// the names pytest asks the fixtures for when it calls `function`, a function of a module that an
@@ -154,7 +226,12 @@ pub(super) fn applied_fixture_argument_names<'db>(
     if !node.decorator_list.is_empty() {
         return None;
     }
-    names_pytest_reads(&node.parameters, Receiver::None, 0)
+    Some(
+        parameters_pytest_reads(&node.parameters, Receiver::None, 0)?
+            .into_iter()
+            .map(|parameter| parameter.parameter.name.id.clone())
+            .collect(),
+    )
 }
 
 /// whether a decorator of `function`, a test, may give it marks beyond the ones it is written
@@ -186,13 +263,31 @@ pub(super) fn decorators_may_mark<'db>(db: &'db dyn Db, definition: Definition<'
     })
 }
 
-/// the names `getfuncargnames` reads off `parameters`: those that can be passed by keyword and
-/// have no default, less the receiver and the first `patched`, which `mock.patch` decorators fill
-fn names_pytest_reads(
+/// the parameters whose names `getfuncargnames` reads off `parameters`: those that can be passed
+/// by keyword and have no default, less the receiver and the first `patched`, which `mock.patch`
+/// decorators fill
+fn parameters_pytest_reads(
     parameters: &ast::Parameters,
     receiver: Receiver,
     patched: usize,
-) -> Option<Box<[Name]>> {
+) -> Option<Vec<&ast::ParameterWithDefault>> {
+    Some(
+        read_parameters(parameters, None, receiver, patched)?
+            .into_iter()
+            .flatten()
+            .collect(),
+    )
+}
+
+/// the parameters [`parameters_pytest_reads`] reads off `parameters` with one more being written
+/// among them, with no default, at `new`: an index among the parameters that can be passed by
+/// position or keyword, or among the keyword-only ones. the new one is read as `None`
+fn read_parameters<'a>(
+    parameters: &'a ast::Parameters,
+    new: Option<(bool, usize)>,
+    receiver: Receiver,
+    patched: usize,
+) -> Option<Vec<Option<&'a ast::ParameterWithDefault>>> {
     // a `.by` module's destructuring or `context` parameter is lowered to a parameter of the
     // transpiler's choosing
     if parameters
@@ -203,11 +298,30 @@ fn names_pytest_reads(
         return None;
     }
 
-    let mut names: Vec<&ast::ParameterWithDefault> = parameters
-        .args
+    let listed = |list: &'a [ast::ParameterWithDefault], keyword_only: bool| {
+        let mut listed: Vec<Option<&'a ast::ParameterWithDefault>> =
+            list.iter().map(Some).collect();
+        if let Some((new_keyword_only, index)) = new
+            && new_keyword_only == keyword_only
+        {
+            if index > listed.len() {
+                return None;
+            }
+            listed.insert(index, None);
+        }
+        Some(listed)
+    };
+    let args = listed(&parameters.args, false)?;
+    let kwonlyargs = listed(&parameters.kwonlyargs, true)?;
+    let has_no_default = |parameter: Option<&ast::ParameterWithDefault>| {
+        parameter.is_none_or(|parameter| parameter.default.is_none())
+    };
+
+    let mut names: Vec<Option<&'a ast::ParameterWithDefault>> = args
         .iter()
-        .chain(&parameters.kwonlyargs)
-        .filter(|parameter| parameter.default.is_none())
+        .chain(&kwonlyargs)
+        .copied()
+        .filter(|parameter| has_no_default(*parameter))
         .collect();
     match receiver {
         Receiver::None => {}
@@ -218,8 +332,11 @@ fn names_pytest_reads(
         }
         Receiver::Bound => {
             if parameters.posonlyargs.is_empty() {
-                if let Some(first) = parameters.args.first() {
-                    names.retain(|parameter| !std::ptr::eq(*parameter, first));
+                if let Some(first) = args.first() {
+                    // the first of `args`, when it has no default, is the first name
+                    if has_no_default(*first) {
+                        names.remove(0);
+                    }
                 } else if parameters.vararg.is_none() {
                     // `inspect.signature` refuses a method with no positional parameter, and pytest
                     // fails to collect it
@@ -229,13 +346,8 @@ fn names_pytest_reads(
         }
     }
     let supplied = patched.min(names.len());
-    Some(
-        names
-            .into_iter()
-            .skip(supplied)
-            .map(|parameter| parameter.parameter.name.id.clone())
-            .collect(),
-    )
+    names.drain(..supplied);
+    Some(names)
 }
 
 /// what `getfuncargnames` takes for the receiver of a method

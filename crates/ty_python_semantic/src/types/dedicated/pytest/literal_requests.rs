@@ -30,13 +30,15 @@ use super::collection::{PytestTestKind, pytest_tests_in_file};
 use super::fixtures::FixtureExposure;
 use super::nodes::{CollectionNode, collected_test_modules, module_collection, test_nodes};
 use super::{
-    FixtureLookup, NodeLookup, Requester, callable_definition, lookup_at_node, lookup_fixture,
-    parametrized_names, pytestmark_elements,
+    FixtureLookup, NodeLookup, Requester, callable_definition, has_unreadable_parametrize,
+    lookup_at_node, lookup_fixture, parametrized_names, pytestmark_elements,
 };
 use crate::place::{Place, known_module_symbol};
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
 use crate::types::infer::{infer_definition_types, original_class_type};
-use crate::types::{ClassBase, ProgramEnvironment, Type, TypeContext, infer_scope_types};
+use crate::types::{
+    ClassBase, FunctionType, ProgramEnvironment, Type, TypeContext, infer_scope_types,
+};
 use crate::{Db, FxIndexMap, FxIndexSet};
 
 /// a string of a module that names a fixture pytest looks up for a test, with what it finds
@@ -77,8 +79,115 @@ pub fn literal_fixture_requests<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Box<[LiteralFixtureRequest<'db>]> {
-    let env = ProgramEnvironment::from_file(file);
     let mut requests = Requests::default();
+    for (range, string) in fixture_strings(db, file) {
+        for requester in &string.requesters {
+            if parametrized_names(db, requester.function()).may_pass(&string.name) {
+                continue;
+            }
+            if let FixtureLookup::Found(fixtures) = requester.lookup(db, &string.name) {
+                requests.add(
+                    range,
+                    fixtures.iter().flat_map(|(_, found)| &found.exposures),
+                );
+            }
+        }
+    }
+    requests.finish()
+}
+
+/// a string of a module that names a fixture, with what it asks for it on behalf of
+pub(super) struct FixtureString<'db> {
+    /// the name the string spells
+    pub(super) name: Name,
+    /// the names the other strings of the same `usefixtures` mark spell
+    pub(super) others: Vec<Name>,
+    pub(super) requesters: Vec<StringRequester<'db>>,
+}
+
+/// what a string naming a fixture asks for it on behalf of
+pub(super) enum StringRequester<'db> {
+    /// a test a `usefixtures` mark applies to, collected under the node
+    Marked(FunctionType<'db>, CollectionNode<'db>),
+    /// the test or the fixture whose `request.getfixturevalue` call it is the argument of
+    Called(FunctionType<'db>),
+}
+
+impl<'db> StringRequester<'db> {
+    pub(super) fn function(&self) -> FunctionType<'db> {
+        match self {
+            Self::Marked(function, _) | Self::Called(function) => *function,
+        }
+    }
+
+    /// what pytest finds for `name` asked for so
+    pub(super) fn lookup(&self, db: &'db dyn Db, name: &Name) -> FixtureLookup<'db> {
+        match self {
+            Self::Marked(function, node) => {
+                let env = ProgramEnvironment::from_file(function.program_file(db));
+                let requester = Requester::Function(*function);
+                match lookup_at_node(db, &env, node, *function, name, &requester, false) {
+                    NodeLookup::Lookup(lookup) => lookup,
+                    // only a fixture asking for its own name is unregistered
+                    NodeLookup::Unregistered => FixtureLookup::Missing,
+                }
+            }
+            Self::Called(function) => lookup_fixture(db, *function, name).clone(),
+        }
+    }
+
+    /// what [`Self::lookup`] depends on besides the name, so that requesters of equal keys find
+    /// the same for every name: a mark's request is looked up under the node the test is collected
+    /// under, for a test of the module its `def` is in, and is undetermined for a test whose
+    /// `parametrize` marks may pass any name (see [`super::lookup_at_node`]). the tests a class's
+    /// or a module's mark applies to mostly share one
+    pub(super) fn lookup_key(&self, db: &'db dyn Db) -> LookupKey<'db> {
+        match self {
+            Self::Marked(function, node) => {
+                let module = function.program_file(db);
+                let env = ProgramEnvironment::from_file(module);
+                LookupKey::Node {
+                    node: node.clone(),
+                    module,
+                    unreadable_parametrize: has_unreadable_parametrize(db, &env, *function),
+                }
+            }
+            Self::Called(function) => LookupKey::Function(*function),
+        }
+    }
+}
+
+/// see [`StringRequester::lookup_key`]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum LookupKey<'db> {
+    Node {
+        node: CollectionNode<'db>,
+        module: ProgramFile<'db>,
+        unreadable_parametrize: bool,
+    },
+    Function(FunctionType<'db>),
+}
+
+/// the strings of `file` that name a fixture pytest looks up, by the range of their content, each
+/// with every test or fixture it is looked up for (see [`literal_fixture_requests`])
+pub(super) fn fixture_strings<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> FxIndexMap<TextRange, FixtureString<'db>> {
+    let env = ProgramEnvironment::from_file(file);
+    let mut strings: FxIndexMap<TextRange, FixtureString<'db>> = FxIndexMap::default();
+    let mut add =
+        |range: TextRange, name: Name, others: &[Name], requester: StringRequester<'db>| {
+            strings
+                .entry(range)
+                .or_insert_with(|| FixtureString {
+                    name,
+                    others: others.to_vec(),
+                    requesters: Vec::new(),
+                })
+                .requesters
+                .push(requester);
+        };
 
     // the `usefixtures` marks that apply to a test under a node
     let mut marks = MarkStrings::default();
@@ -86,7 +195,7 @@ pub fn literal_fixture_requests<'db>(
         let Some(function) = infer_definition_types(db, test).function_type(test) else {
             continue;
         };
-        let mut names: Vec<(TextRange, Name)> = Vec::new();
+        let mut names: Vec<MarkString> = Vec::new();
         if test.program_file(db) == file {
             names.extend_from_slice(marks.of_function(db, &env, file, test));
         }
@@ -98,20 +207,13 @@ pub fn literal_fixture_requests<'db>(
         if node.module == file {
             names.extend_from_slice(marks.of_module(db, &env, file));
         }
-        let test_env = ProgramEnvironment::from_file(function.program_file(db));
-        for (range, name) in names {
-            if parametrized_names(db, function).may_pass(&name) {
-                continue;
-            }
-            let requester = Requester::Function(function);
-            if let NodeLookup::Lookup(FixtureLookup::Found(fixtures)) =
-                lookup_at_node(db, &test_env, &node, function, &name, &requester, false)
-            {
-                requests.add(
-                    range,
-                    fixtures.iter().flat_map(|(_, found)| &found.exposures),
-                );
-            }
+        for string in names {
+            add(
+                string.range,
+                string.name,
+                &string.others,
+                StringRequester::Marked(function, node.clone()),
+            );
         }
     }
 
@@ -151,19 +253,11 @@ pub fn literal_fixture_requests<'db>(
             let Some((range, name)) = argument.and_then(single_part) else {
                 continue;
             };
-            if parametrized_names(db, function_type).may_pass(&name) {
-                continue;
-            }
-            if let FixtureLookup::Found(fixtures) = lookup_fixture(db, function_type, &name) {
-                requests.add(
-                    range,
-                    fixtures.iter().flat_map(|(_, found)| &found.exposures),
-                );
-            }
+            add(range, name, &[], StringRequester::Called(function_type));
         }
     }
 
-    requests.finish()
+    strings
 }
 
 /// the tests pytest collects, each under every node it is collected under, of the project's walk
@@ -274,13 +368,24 @@ fn classes_marking<'db>(db: &'db dyn Db, classes: &[Definition<'db>]) -> Vec<Def
     marking
 }
 
-/// the names the `usefixtures` marks written in a module give, each with the range of its
-/// string, read once for every test they apply to
+/// a string of a `usefixtures` mark
+#[derive(Clone)]
+struct MarkString {
+    /// the string's content
+    range: TextRange,
+    /// the name it spells
+    name: Name,
+    /// the names the mark's other strings spell
+    others: Vec<Name>,
+}
+
+/// the strings of the `usefixtures` marks written in a module, read once for every test they apply
+/// to
 #[derive(Default)]
 struct MarkStrings<'db> {
-    functions: FxHashMap<Definition<'db>, Vec<(TextRange, Name)>>,
-    classes: FxHashMap<Definition<'db>, Vec<(TextRange, Name)>>,
-    module: Option<Vec<(TextRange, Name)>>,
+    functions: FxHashMap<Definition<'db>, Vec<MarkString>>,
+    classes: FxHashMap<Definition<'db>, Vec<MarkString>>,
+    module: Option<Vec<MarkString>>,
 }
 
 impl<'db> MarkStrings<'db> {
@@ -291,7 +396,7 @@ impl<'db> MarkStrings<'db> {
         env: &ProgramEnvironment<'db>,
         file: ProgramFile<'db>,
         definition: Definition<'db>,
-    ) -> &[(TextRange, Name)] {
+    ) -> &[MarkString] {
         self.functions.entry(definition).or_insert_with(|| {
             let mut names = Vec::new();
             if let DefinitionKind::Function(function) = definition.kind(db) {
@@ -318,7 +423,7 @@ impl<'db> MarkStrings<'db> {
         env: &ProgramEnvironment<'db>,
         file: ProgramFile<'db>,
         definition: Definition<'db>,
-    ) -> &[(TextRange, Name)] {
+    ) -> &[MarkString] {
         self.classes.entry(definition).or_insert_with(|| {
             let mut names = Vec::new();
             if let DefinitionKind::Class(class) = definition.kind(db) {
@@ -351,7 +456,7 @@ impl<'db> MarkStrings<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         file: ProgramFile<'db>,
-    ) -> &[(TextRange, Name)] {
+    ) -> &[MarkString] {
         self.module.get_or_insert_with(|| {
             let mut names = Vec::new();
             pytestmark_elements(db, global_scope(db, file), &mut |definition, mark| {
@@ -370,25 +475,36 @@ fn usefixtures_strings<'db>(
     file: ProgramFile<'db>,
     definition: Definition<'db>,
     expression: &ast::Expr,
-    names: &mut Vec<(TextRange, Name)>,
+    names: &mut Vec<MarkString>,
 ) {
     super::marks::read_mark(db, env, definition, expression, &mut |name, arguments| {
         if name != "usefixtures" {
             return;
         }
         // `_getusefixturesnames` takes the mark's positional arguments
-        for (written_in, argument) in arguments.positional() {
-            if written_in.program_file(db) == file
-                && let Some(string) = argument.as_string_literal_expr().and_then(single_part)
-            {
-                names.push(string);
-            }
+        let strings: Vec<(TextRange, Name)> = arguments
+            .positional()
+            .iter()
+            .filter(|(written_in, _)| written_in.program_file(db) == file)
+            .filter_map(|(_, argument)| argument.as_string_literal_expr().and_then(single_part))
+            .collect();
+        for (index, (range, name)) in strings.iter().enumerate() {
+            names.push(MarkString {
+                range: *range,
+                name: name.clone(),
+                others: strings
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index)
+                    .map(|(_, (_, name))| name.clone())
+                    .collect(),
+            });
         }
     });
 }
 
 /// the range of the content of `literal`, a string of one part, with the name it spells
-fn single_part(literal: &ast::ExprStringLiteral) -> Option<(TextRange, Name)> {
+pub(super) fn single_part(literal: &ast::ExprStringLiteral) -> Option<(TextRange, Name)> {
     let [part] = literal.value.as_slice() else {
         return None;
     };
@@ -459,8 +575,8 @@ fn is_getfixturevalue<'db>(
 /// the functions a module defines, in its body or in a class's, which is where a test or a fixture
 /// is defined
 #[derive(Default)]
-struct FunctionCollector<'a> {
-    functions: Vec<&'a ast::StmtFunctionDef>,
+pub(super) struct FunctionCollector<'a> {
+    pub(super) functions: Vec<&'a ast::StmtFunctionDef>,
 }
 
 impl<'a> StatementVisitor<'a> for FunctionCollector<'a> {
