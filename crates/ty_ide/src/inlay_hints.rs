@@ -42,7 +42,8 @@ use ty_python_semantic::types::ide_support::{
     inherited_parameter_annotation, inherited_parameter_default, inherited_parameter_source,
     inlay_hint_call_argument_details, is_composable_function, is_inferred_parameter_hole,
     is_reveal_type_function, is_union_special_form, numeric_promotion, parameter_stability,
-    trailing_lambda_implicit_parameters, type_parameter_names,
+    public_reexporting_module, pytest_fixture_parameter_type, trailing_lambda_implicit_parameters,
+    type_parameter_names,
 };
 use ty_python_semantic::types::{
     BoundTypeVarInstance, DisplaySettings, Type, TypeDetail, TypeDisplayDetails,
@@ -854,6 +855,8 @@ pub enum InlayHintKind {
     InferredReturnType,
     /// basedpython: the bound an unannotated parameter of a `def` takes from its body
     InferredParameterType,
+    /// the type of the fixture pytest passes an unannotated parameter of a test or a fixture
+    FixtureParameterType,
     /// basedpython: the type arguments a generic base takes from the class body
     InferredBaseTypeArguments,
     CallArgumentName,
@@ -911,6 +914,7 @@ impl InlayHintKind {
             | InlayHintKind::PropertyType
             | InlayHintKind::InferredReturnType
             | InlayHintKind::InferredParameterType
+            | InlayHintKind::FixtureParameterType
             | InlayHintKind::InferredBaseTypeArguments
             // basedpython: an inferred exception set is a type, like a return type
             | InlayHintKind::Raises
@@ -991,6 +995,7 @@ hint_switches!(InlayHintKind, enabled, set_enabled, {
     PropertyType => property_types = "propertyTypes",
     InferredReturnType => inferred_return_types = "returnTypes",
     InferredParameterType => inferred_parameter_types = "inferredParameterTypes",
+    FixtureParameterType => fixture_parameter_types = "fixtureParameterTypes",
     InferredBaseTypeArguments => inferred_base_type_arguments = "inferredBaseTypeArguments",
     CallArgumentName => call_argument_names = "callArgumentNames",
     Raises => inferred_raises = "inferredRaises",
@@ -1522,6 +1527,14 @@ pub struct InlayHintSettings {
     /// ```
     pub inferred_parameter_types: bool,
 
+    /// whether to show the type of the fixture pytest passes an unannotated
+    /// parameter of a test or a fixture
+    ///
+    /// ```python
+    /// def test_write(tmp_path": Path"): ...
+    /// ```
+    pub fixture_parameter_types: bool,
+
     /// basedpython: whether to show the type arguments a generic base written
     /// without them takes from the members the class body overrides
     ///
@@ -1619,6 +1632,7 @@ impl InlayHintSettings {
             inherited_parameter_defaults: false,
             inferred_return_types: false,
             inferred_parameter_types: false,
+            fixture_parameter_types: false,
             inferred_base_type_arguments: false,
             property_types: false,
             implicit_arguments: false,
@@ -1653,6 +1667,7 @@ impl InlayHintSettings {
             inherited_parameter_defaults,
             inferred_return_types,
             inferred_parameter_types,
+            fixture_parameter_types,
             inferred_base_type_arguments,
             property_types,
             implicit_arguments,
@@ -1684,6 +1699,7 @@ impl InlayHintSettings {
             || inherited_parameter_defaults
             || inferred_return_types
             || inferred_parameter_types
+            || fixture_parameter_types
             || inferred_base_type_arguments
             || property_types
             || implicit_arguments
@@ -1719,6 +1735,7 @@ impl Default for InlayHintSettings {
             inherited_parameter_defaults: true,
             inferred_return_types: true,
             inferred_parameter_types: true,
+            fixture_parameter_types: true,
             inferred_base_type_arguments: true,
             property_types: true,
             implicit_arguments: true,
@@ -1923,6 +1940,13 @@ fn spell_type_with<'db>(
                         implicit_type_name_module(db, &env, file, definition_name, *ty);
 
                     let module = file_to_module(db, definition.program_file(db).resolver_file(db))?;
+                    // a private module's symbol is imported from the public module of its
+                    // distribution that exports it, as `pytest` does `_pytest`'s
+                    let module = implicit_module
+                        .is_none()
+                        .then(|| public_reexporting_module(db, &env, module, definition_name, *ty))
+                        .flatten()
+                        .unwrap_or(module);
 
                     // Types like `ty_extensions.Unknown` only exist in stubs and cannot be
                     // imported at runtime, so we do not provide edits.
@@ -3082,6 +3106,49 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
         ));
     }
 
+    /// hint the type of the fixture pytest passes an unannotated parameter of a
+    /// test or a fixture
+    ///
+    /// a parameter typed by the method it overrides has that type in the body
+    /// rather than the fixture's, and is hinted with it under its own setting
+    fn add_fixture_parameter_type(&mut self, parameter: &ast::Parameter) {
+        if !self.settings.enabled(InlayHintKind::FixtureParameterType)
+            || self.lambda.is_some()
+            || parameter.annotation.is_some()
+            || parameter.range().is_empty()
+            || self.stub_covered.contains(&parameter.name.range().end())
+            || inherited_parameter_annotation(&self.model, parameter).is_some()
+        {
+            return;
+        }
+
+        let Some(ty) = pytest_fixture_parameter_type(&self.model, parameter) else {
+            return;
+        };
+        let Some(function) = self.signature_of else {
+            return;
+        };
+
+        let type_params_in_scope = self.model.type_params_in_signature(function);
+        self.push(InlayHint::inferred_annotation(
+            self.import_context(),
+            InlayHintKind::FixtureParameterType,
+            &AnnotationSlot {
+                position: parameter.name.range().end(),
+                scope_node: function.into(),
+                default: self.parameter_default,
+                parenthesize: None,
+            },
+            ": ",
+            ty,
+            &type_params_in_scope,
+            Some(format!(
+                "The fixture {}",
+                inline_code(parameter.name.as_str())
+            )),
+        ));
+    }
+
     /// basedpython: hint the type arguments each generic base a class writes
     /// without them takes from the members its body overrides, after the base
     fn add_inferred_base_type_arguments(&mut self, class: &ast::StmtClassDef) {
@@ -3578,6 +3645,7 @@ impl<'a> SourceOrderVisitor<'a> for InlayHintVisitor<'a, '_> {
             self.add_implicit_self(parameter);
             self.add_lambda_parameter_type(parameter);
             self.add_inherited_parameter_type(parameter);
+            self.add_fixture_parameter_type(parameter);
             self.add_inferred_parameter_type(parameter);
             self.parameter_default = None;
         }
@@ -4150,11 +4218,13 @@ mod tests {
     use rustc_hash::FxHashSet;
     use strum::IntoEnumIterator;
 
+    use ruff_db::files::FileRootKind;
     use ruff_db::system::{
         DbWithTestSystem, DbWithWritableSystem, SystemPathBuf, SystemVirtualPath,
     };
+    use ty_module_resolver::{FallibleStrategy, SearchPathSettings};
     use ty_project::metadata::options::{AnalysisOptions, Options};
-    use ty_project::{ProjectMetadata, SemanticDb as _};
+    use ty_project::{Db as _, ProjectMetadata, SemanticDb as _};
     use ty_python_core::semantic_index;
     use ty_python_semantic::ReturnTypeInference;
 
@@ -5197,10 +5267,22 @@ Source with applied edits:
             "def g(a: int) -> None: ...\ndef h() -> None: ...\n",
         );
 
+        // a pytest test, for the hints a fixture's parameter takes
+        let mut pytest = pytest_inlay_hint_test(
+            "
+            import pytest
+
+            @pytest.fixture
+            def numbers() -> list[int]: ...
+
+            def test_sum(numbers): ...
+            ",
+        );
+
         let mut produced = FxHashSet::default();
         for kind in InlayHintKind::iter() {
             let settings = only(kind);
-            for test in [&mut by, &mut python, &mut stubbed] {
+            for test in [&mut by, &mut python, &mut stubbed, &mut pytest] {
                 let hints = inlay_hints(
                     &test.db,
                     ProgramFile::new(
@@ -17301,6 +17383,333 @@ def each(fn: (int) -> None) -> None:
 
         scores: dict[[Key=]str, [Value=]int] = {}
         ");
+    }
+
+    /// a test of `source` as the pytest test module `test_example.py`, with the stand-in for
+    /// pytest the hint catalog's examples import, and its marks, installed
+    fn pytest_inlay_hint_test(source: &str) -> InlayHintTest {
+        pytest_inlay_hint_test_in("test_example.py", source, Options::default())
+    }
+
+    /// [`pytest_inlay_hint_test`], for the test module `file_name` read with `options`
+    fn pytest_inlay_hint_test_in(file_name: &str, source: &str, options: Options) -> InlayHintTest {
+        let mut test = inlay_hint_test_in(file_name, source, options);
+        let site_packages = SystemPathBuf::from("/site-packages");
+        let marks = [
+            ("_pytest/mark/__init__.pyi", ""),
+            (
+                "_pytest/mark/structures.pyi",
+                "from typing import Any, TypeVar, overload\n\n\
+                 Markable = TypeVar(\"Markable\")\n\n\
+                 class MarkDecorator:\n    \
+                 @overload\n    def __call__(self, arg: Markable) -> Markable: ...\n    \
+                 @overload\n    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...\n\n\
+                 class MarkGenerator:\n    def __getattr__(self, name: str) -> MarkDecorator: ...\n",
+            ),
+            (
+                "pytest/__init__.pyi",
+                "from _pytest.fixtures import FixtureRequest as FixtureRequest, fixture as fixture\n\
+                 from _pytest.mark.structures import MarkGenerator\n\n\
+                 mark: MarkGenerator\n",
+            ),
+            // what an install of pytest records, which says `pytest` and `_pytest` are one
+            // distribution's
+            (
+                "pytest-8.3.0.dist-info/RECORD",
+                "_pytest/__init__.pyi,,\npytest/__init__.pyi,,\n",
+            ),
+        ];
+        for (path, source) in crate::inlay_hint_catalog::PYTEST.iter().chain(&marks) {
+            test.db
+                .write_file(site_packages.join(path), source)
+                .expect("write to memory file system to be successful");
+        }
+        let search_paths = SearchPathSettings {
+            src_roots: vec![SystemPathBuf::from("/")],
+            site_packages_paths: vec![site_packages.clone()],
+            ..SearchPathSettings::empty()
+        }
+        .to_search_paths(test.db.system(), test.db.vendored(), &FallibleStrategy)
+        .expect("valid search paths");
+        let project = test.db.project();
+        let mut settings = project.program_settings(&test.db).clone();
+        settings.search_paths = search_paths;
+        project.update_program(&mut test.db, settings);
+        test.db
+            .files()
+            .try_add_root(&test.db, &site_packages, FileRootKind::SearchPath);
+        test
+    }
+
+    /// a parameter pytest fills from a fixture is hinted with the type the body sees it as: the
+    /// fixture's, recovered from its body where it writes no return annotation, and pytest's own
+    /// `request`, imported from `pytest`, which exports it, rather than from the private module
+    /// of the same distribution that defines it. one written with an annotation, given a default, or asking for a fixture no one
+    /// declares or whose type is gradual is not, and neither is the parameter of a function pytest
+    /// does not call
+    #[test]
+    fn a_fixture_parameter_is_hinted_with_the_fixtures_type() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            from typing import Any
+
+            import pytest
+
+            @pytest.fixture
+            def backend() -> str:
+                return "sqlite"
+
+            @pytest.fixture
+            def user(backend):
+                return {"name": backend}
+
+            @pytest.fixture
+            def anything() -> Any: ...
+
+            def test_all(backend, user, request, annotated: str, missing, anything, number=1): ...
+
+            def helper(backend): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            fixture_parameter_types: true,
+            ..InlayHintSettings::none()
+        }), @r#"
+
+        from typing import Any
+
+        import pytest
+
+        @pytest.fixture
+        def backend() -> str:
+            return "sqlite"
+
+        @pytest.fixture
+        def user(backend[: str]):
+            return {"name": backend}
+
+        @pytest.fixture
+        def anything() -> Any: ...
+
+        def test_all(backend[: str], user[: dict[str, str]], request[: FixtureRequest], annotated: str, missing, anything, number=1): ...
+
+        def helper(backend): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:20
+           |
+        LL | def user(backend[: str]):
+           |                    ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:24
+           |
+        LL | def test_all(backend[: str], user[: dict[str, str]], request[: FixtureRequest], annotated: str, missing, anything, number=1): ...
+           |                        ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class dict[in out Key: Hashable, in out Value](MutableMapping[Key, Value]):
+           |       ^^^^
+        info: Source
+          --> main2.py:LL:37
+           |
+        LL | def test_all(backend[: str], user[: dict[str, str]], request[: FixtureRequest], annotated: str, missing, anything, number=1): ...
+           |                                     ^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:42
+           |
+        LL | def test_all(backend[: str], user[: dict[str, str]], request[: FixtureRequest], annotated: str, missing, anything, number=1): ...
+           |                                          ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:47
+           |
+        LL | def test_all(backend[: str], user[: dict[str, str]], request[: FixtureRequest], annotated: str, missing, anything, number=1): ...
+           |                                               ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> site-packages/_pytest/fixtures.pyi:9:7
+          |
+        9 | class FixtureRequest: ...
+          |       ^^^^^^^^^^^^^^
+        info: Source
+          --> main2.py:17:64
+           |
+        17 | def test_all(backend[: str], user[: dict[str, str]], request[: FixtureRequest], annotated: str, missing, anything, number=1): ...
+           |                                                                ^^^^^^^^^^^^^^
+
+        ---------------------------------------------
+        info[inlay-hint-edit]: Inlay hint edits
+        --> test_example.py:1:1
+           |
+        10 | @pytest.fixture
+           - def user(backend):
+        11 + def user(backend: str):
+        12 |     return {"name": backend}
+        --------------------------------------------------------------------------------
+        16 |
+           - def test_all(backend, user, request, annotated: str, missing, anything, number=1): ...
+        17 + def test_all(backend: str, user: dict[str, str], request: pytest.FixtureRequest, annotated: str, missing, anything, number=1): ...
+        18 |
+           |
+        "#);
+    }
+
+    /// a name `parametrize` passes is the mark's value rather than a fixture's, in the test and in
+    /// every fixture that test uses, so neither the test's parameter nor the parameter of the
+    /// fixture asking for the name is hinted with the fixture's type
+    #[test]
+    fn a_parametrized_parameter_is_not_hinted_as_a_fixture() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def backend() -> str:
+                return "sqlite"
+
+            @pytest.fixture
+            def user(backend) -> str:
+                return backend
+
+            @pytest.mark.parametrize("backend", ["a"])
+            def test_parametrized(backend, user): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            fixture_parameter_types: true,
+            ..InlayHintSettings::none()
+        }), @r#"
+
+        import pytest
+
+        @pytest.fixture
+        def backend() -> str:
+            return "sqlite"
+
+        @pytest.fixture
+        def user(backend) -> str:
+            return backend
+
+        @pytest.mark.parametrize("backend", ["a"])
+        def test_parametrized(backend, user[: str]): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:39
+           |
+        LL | def test_parametrized(backend, user[: str]): ...
+           |                                       ^^^
+
+        ---------------------------------------------
+        info[inlay-hint-edit]: Inlay hint edits
+        --> test_example.py:1:1
+           |
+        12 | @pytest.mark.parametrize("backend", ["a"])
+           - def test_parametrized(backend, user): ...
+        13 + def test_parametrized(backend, user: str): ...
+           |
+        "#);
+    }
+
+    /// a test method's parameter that takes its type from the method it overrides is given that
+    /// type rather than the fixture's, and is hinted with it alone
+    #[test]
+    fn an_inherited_parameter_type_outranks_the_fixtures() {
+        let mut test = pytest_inlay_hint_test_in(
+            "test_example.by",
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def backend() -> str:
+                return "sqlite"
+
+            class TestBase:
+                def test_backend(self, backend: object): ...
+
+            class TestChild(TestBase):
+                def test_backend(self, backend): ...
+            "#,
+            Options {
+                analysis: Some(AnalysisOptions {
+                    sound_types: Some(true),
+                    ..AnalysisOptions::default()
+                }),
+                ..Options::default()
+            },
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            fixture_parameter_types: true,
+            inherited_parameter_types: true,
+            ..InlayHintSettings::none()
+        }), @r#"
+
+        import pytest
+
+        @pytest.fixture
+        def backend() -> str:
+            return "sqlite"
+
+        class TestBase:
+            def test_backend(self, backend: object): ...
+
+        class TestChild(TestBase):
+            def test_backend(self, backend[: object]): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class object:
+           |       ^^^^^^
+        info: Source
+          --> main2.py:LL:38
+           |
+        LL |     def test_backend(self, backend[: object]): ...
+           |                                      ^^^^^^
+
+        ---------------------------------------------
+        info[inlay-hint-edit]: Inlay hint edits
+        --> test_example.by:1:1
+           |
+        11 | class TestChild(TestBase):
+           -     def test_backend(self, backend): ...
+        12 +     def test_backend(self, backend: object): ...
+           |
+        "#);
     }
 
     impl InlayHintTextEdit {

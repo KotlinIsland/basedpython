@@ -12,11 +12,13 @@
 //! [`inlay_hints()`], on a database that holds nothing but the examples, so what a client shows in
 //! its preview is what this server draws in a file.
 
-use ruff_db::files::{File, system_path_to_file};
+use ruff_db::Db as _;
+use ruff_db::files::{File, FileRootKind, system_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::{InMemorySystem, MemoryFileSystem, SystemPathBuf};
 use ruff_text_size::{TextRange, TextSize};
-use ty_project::{ProjectDatabase, ProjectMetadata, SemanticDb as _};
+use ty_module_resolver::{FallibleStrategy, SearchPathSettings};
+use ty_project::{Db as _, ProjectDatabase, ProjectMetadata, SemanticDb as _};
 
 use crate::{InlayHint, InlayHintKind, InlayHintSettings, TemplateInlayHintKind, inlay_hints};
 
@@ -176,6 +178,16 @@ impl InlayHintKind {
                 "The bound an unannotated parameter takes from what the function's body does with \
                  it, written as the annotation that would declare it.",
                 "def greet(person):\n    name: str = person.name\n    return \"Hello, \" + name\n",
+            ),
+            Self::FixtureParameterType => about(
+                "Fixture parameter types",
+                Types,
+                Preceding,
+                "The type of the fixture pytest passes a test's or a fixture's parameter, where the \
+                 parameter has no annotation.",
+                "import pytest\n\n@pytest.fixture\ndef numbers() -> list[int]:\n    \
+                 return [1, 2, 3]\n\n@pytest.fixture\ndef total(numbers) -> int:\n    \
+                 return sum(numbers)\n",
             ),
             Self::PropertyType => about(
                 "Property types",
@@ -459,6 +471,7 @@ pub const INLAY_HINT_CATALOG: &[AnyInlayHintKind] = {
         Source(K::LambdaParameterType),
         Source(K::InheritedParameterType),
         Source(K::InferredParameterType),
+        Source(K::FixtureParameterType),
         Source(K::PropertyType),
         Source(K::StubTypes),
         // generics
@@ -519,13 +532,35 @@ const BASEDPYTHON_UI: &[(&str, &str)] = &[
     ),
 ];
 
+/// a stand-in for pytest, installed where the examples import it from. the checker knows a fixture
+/// by the module that declares `fixture`, and reads the plugins of a session from the core plugins
+/// pytest's configuration module names, of which this names none
+pub(crate) const PYTEST: &[(&str, &str)] = &[
+    ("_pytest/__init__.pyi", ""),
+    (
+        "_pytest/config/__init__.py",
+        "default_plugins = ()\nbuiltin_plugins = {*default_plugins}\n",
+    ),
+    (
+        "_pytest/fixtures.pyi",
+        "from typing import Any, Callable\n\n\
+         def fixture(\n    function: Callable[..., Any] | None = ...,\n    *,\n    \
+         name: str | None = ...,\n) -> Any: ...\n\n\
+         class FixtureRequest: ...\n",
+    ),
+    (
+        "pytest/__init__.pyi",
+        "from _pytest.fixtures import FixtureRequest as FixtureRequest, fixture as fixture\n",
+    ),
+];
+
 /// the examples' hints, as this server draws them
 ///
 /// every source kind's example is a file of a database of its own, which holds nothing but the
-/// examples and the stand-in for the ui framework they import, read with the analysis a fresh
-/// project gets. the database is attached as it is read, so it is built and read on a thread that
-/// has attached no other: a request handler that holds the session's must not do this on its own
-/// thread
+/// examples, the stand-in for the ui framework they import and the stand-in for pytest, installed
+/// as a third-party package is, read with the analysis a fresh project gets. the database is
+/// attached as it is read, so it is built and read on a thread that has attached no other: a
+/// request handler that holds the session's must not do this on its own thread
 pub struct InlayHintExamples {
     db: ProjectDatabase,
     files: Vec<(InlayHintKind, File)>,
@@ -565,8 +600,29 @@ impl InlayHintExamples {
         for (path, source) in BASEDPYTHON_UI {
             system.fs().write_file_all(path, source).ok()?;
         }
+        let site_packages = SystemPathBuf::from("/site-packages");
+        for (path, source) in PYTEST {
+            system
+                .fs()
+                .write_file_all(site_packages.join(path), source)
+                .ok()?;
+        }
 
-        let db = ProjectDatabase::use_defaults(ProjectMetadata::new("examples", root), system);
+        let mut db =
+            ProjectDatabase::use_defaults(ProjectMetadata::new("examples", root.clone()), system);
+        let search_paths = SearchPathSettings {
+            src_roots: vec![root],
+            site_packages_paths: vec![site_packages.clone()],
+            ..SearchPathSettings::empty()
+        }
+        .to_search_paths(db.system(), db.vendored(), &FallibleStrategy)
+        .ok()?;
+        let project = db.project();
+        let mut settings = project.program_settings(&db).clone();
+        settings.search_paths = search_paths;
+        project.update_program(&mut db, settings);
+        db.files()
+            .try_add_root(&db, &site_packages, FileRootKind::SearchPath);
         let files = paths
             .into_iter()
             .map(|(kind, path)| Some((kind, system_path_to_file(&db, &path).ok()?)))

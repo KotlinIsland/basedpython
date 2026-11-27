@@ -173,6 +173,18 @@ impl DistributionIndex {
         self.owners_of_top_level(module.name(db).first_component())
     }
 
+    /// The top-level names any of `distributions` installs, sorted.
+    pub fn top_levels_installed_by(&self, distributions: &[DistributionName]) -> Vec<&str> {
+        let mut top_levels: Vec<&str> = self
+            .owners
+            .iter()
+            .filter(|(_, owners)| owners.iter().any(|owner| distributions.contains(owner)))
+            .map(|(top_level, _)| &**top_level)
+            .collect();
+        top_levels.sort_unstable();
+        top_levels
+    }
+
     /// Whether the index knows of any installed distribution at all.
     ///
     /// An environment with no readable install metadata cannot answer any

@@ -4059,6 +4059,49 @@ pub fn implicit_type_name_module<'db>(
         .map(ty_module_resolver::KnownModule::as_str)
 }
 
+/// the public module that the distribution installing `module`, a private module, exports what
+/// defines `ty` from under `name`, which is where a program imports it from: `pytest` exports
+/// `_pytest.fixtures.FixtureRequest` as `FixtureRequest`
+///
+/// the candidates are the public top-level modules the same distribution installs, as its
+/// `RECORD` lists them, of which the first by name whose `name` resolves to that definition.
+/// `None` for a module that is not private or that no distribution installs, and when none of
+/// them exports it
+pub fn public_reexporting_module<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    module: Module<'db>,
+    name: &str,
+    ty: Type<'db>,
+) -> Option<Module<'db>> {
+    if !module.name(db).is_private() {
+        return None;
+    }
+    let resolver_environment = env.resolver_environment(db);
+    let index = ty_module_resolver::distribution_index(db, resolver_environment);
+    let owners = index.owners_of(db, module);
+    if owners.is_empty() {
+        return None;
+    }
+    let definition = ty.definition(db, env)?;
+    index
+        .top_levels_installed_by(owners)
+        .into_iter()
+        .filter_map(ModuleName::new)
+        .filter(|public| !public.is_private())
+        .filter_map(|public| resolve_module_confident(db, resolver_environment, &public))
+        .find(|public| {
+            let Some(file) = public.file(db) else {
+                return false;
+            };
+            let globals = ModuleGlobals::File(ProgramFile::new(db, file, env.program(db)));
+            let Place::Defined(member) = imported_symbol(db, env, globals, name, None).place else {
+                return false;
+            };
+            member.ty.definition(db, env).as_ref() == Some(&definition)
+        })
+}
+
 /// basedpython: how a method is reached, which is how a declaration of it says so: `class def`
 /// for a classmethod, `static def` for a staticmethod
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4592,6 +4635,31 @@ pub fn inherited_parameter_annotation<'db>(
 
     let ty = matched.annotated_type();
     (!ty.is_unknown() && !ty.is_inferred_parameter_hole(db)).then_some(ty)
+}
+
+/// the type pytest's fixture gives `parameter`, an unannotated parameter of a test or a fixture
+/// that pytest fills from the fixture of its name, which the checker gives the parameter in the body
+/// where no override or default gives it another. `None` where pytest does not fill it from a
+/// fixture, where `parametrize` passes it, and where the fixture's type is not known or is a gradual
+/// one
+pub fn pytest_fixture_parameter_type<'db>(
+    model: &SemanticModel<'db>,
+    parameter: &ast::Parameter,
+) -> Option<Type<'db>> {
+    if parameter.annotation.is_some() {
+        return None;
+    }
+    let db = model.db();
+    let index = semantic_index(db, db.program_file(model.file()));
+    let definition = index.try_definition(parameter)?;
+    let function = nearest_enclosing_function(db, index, definition.scope(db))?;
+    let env = model.program_environment();
+    crate::types::dedicated::pytest::injected_parameter_type(
+        db,
+        &env,
+        function,
+        parameter.name.as_str(),
+    )
 }
 
 /// basedpython: `ty`, a type the stub of `function`'s module writes for it, as the runtime
