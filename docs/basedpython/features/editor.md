@@ -1962,20 +1962,29 @@ text by the server, which runs nothing. a file is one or the other, never both:
     }
     ```
 
-- what failed to collect that is no file's, a directory, or what stopped pytest before it
-    collected anything, such as an option pytest does not take, is in the answer's `errors`,
-    each with its `message`, and its `name` and the `uri` of its directory where it has them
+- what failed to collect that is no file's, a directory, or what stopped pytest as it
+    collected or once it had, such as a hook that raised, a `-k` it cannot read or an option
+    `--strict-config` refuses, is in the answer's `errors`, beside what was collected, each with
+    its `message`, and its `name` and the `uri` of its directory where it has them
 
 - the tests of a file django's runner runs are read from the text (see
     [what runs a file's tests](#what-runs-a-files-tests))
 
 when pytest cannot collect, the tests of every file are read from the text, and the answer says
 why as `collectionUnavailable`: the interpreter cannot import pytest, its pytest is older than
-8.0, or a `.by` module of the project has an error `by check` reports. that is `by run`'s rule:
-it runs nothing of a project one of whose `.by` modules does not check, while an error in a `.py`
-module stops neither the run nor the collection. collecting imports every test module and `conftest`, which runs the project's code, so in a
-workspace the client does not trust (`untrustedWorkspace`) nothing is ever collected, and the
-answer says so the same way
+8.0, a `.by` module of the project has an error `by check` reports, or pytest stopped before it
+collected anything, as an option it does not take, a `conftest` that fails to import, or a
+plugin's `pytest_configure` that raises or calls `pytest.exit` stops it, which it says with
+pytest's error first, without what pytest writes before it, as
+`pytest stopped before it collected anything: unrecognized arguments: --no-such-option`,
+followed by the configuration file and root directory pytest names. when pytest collects nothing
+as it is asked to, as `--markers` has it, the answer says so, with the exit code it ended with
+
+the collection checks the project as `by run` does: `by run` runs nothing of a project one of
+whose `.by` modules does not check, while an error in a `.py` module stops neither the run nor
+the collection. collecting imports every test module and `conftest`, which runs the project's code,
+so in a workspace the client does not trust (`untrustedWorkspace`) nothing is ever collected, and
+the answer says so the same way
 
 the client setting `testCollection` chooses where the tests are from: `"pytest"`, the default,
 or `"static"`, which collects nothing. a request's own `testCollection` comes before the setting,

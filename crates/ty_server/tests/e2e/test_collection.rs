@@ -396,7 +396,7 @@ fn errors_are_items_of_their_files_or_of_the_answer() -> Result<()> {
             "errors": [
                 {"path": file, "name": "test_a.py", "message": "E   NameError: name 'x' is not defined", "line": 3},
                 {"path": directory, "name": "tests", "message": "a directory failed", "line": null},
-                {"path": null, "name": null, "message": "ERROR: usage: pytest [options]", "line": null},
+                {"path": null, "name": null, "message": "INTERNALERROR> RuntimeError: a hook failed", "line": null},
             ],
         })
         .to_string(),
@@ -423,7 +423,7 @@ fn errors_are_items_of_their_files_or_of_the_answer() -> Result<()> {
         all["errors"],
         json!([
             {"message": "a directory failed", "name": "tests", "uri": directory.as_str()},
-            {"message": "ERROR: usage: pytest [options]"},
+            {"message": "INTERNALERROR> RuntimeError: a hook failed"},
         ])
     );
     Ok(())

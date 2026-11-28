@@ -22724,7 +22724,10 @@ fn the_server_collects_what_by_run_runs() {
     }
 }
 
-/// a usage error, which stops pytest before it collects anything, is an error of the answer's own
+/// what stops pytest before it collects anything, an option of `addopts` it does not take, a
+/// `conftest` that fails to import, or a `pytest_configure` that raises a usage error or exits,
+/// leaves the collection unavailable: every file's tests are read from the text, and the answer
+/// says why, pytest's error first, whatever pytest writes before it
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -22736,38 +22739,139 @@ fn the_server_says_what_stopped_pytest() {
         eprintln!("skipping: {python} cannot import pytest");
         return;
     }
-    let dir = tempdir().expect("tempdir");
-    let cache = tempdir().expect("tempdir");
-    collection_project(
-        dir.path(),
-        &python,
-        "addopts = \"--no-such-option-of-the-collection-test\"\n",
-    );
-    fs::write(
-        dir.path().join("tests/test_a.py"),
-        "def test_a():\n    pass\n",
-    )
-    .unwrap();
+    for (pytest, conftest, reason) in [
+        (
+            "addopts = \"--no-such-option-of-the-collection-test\"\n",
+            None,
+            "pytest stopped before it collected anything: unrecognized arguments: \
+             --no-such-option-of-the-collection-test",
+        ),
+        (
+            "",
+            Some("\nimport missing_module_of_the_collection_test\n"),
+            "pytest stopped before it collected anything: ImportError while loading conftest",
+        ),
+        (
+            "",
+            Some(
+                "import pytest\n\n\n\
+                 def pytest_configure(config):\n    \
+                     raise pytest.UsageError(\"a usage error of the collection test\")\n",
+            ),
+            "pytest stopped before it collected anything: a usage error of the collection test",
+        ),
+        (
+            "",
+            Some(
+                "import pytest\n\n\n\
+                 def pytest_configure(config):\n    \
+                     pytest.exit(\"the collection test exits\")\n",
+            ),
+            "pytest stopped before it collected anything: Exit: the collection test exits",
+        ),
+        (
+            "",
+            Some(
+                "def pytest_configure(config):\n    \
+                     raise RuntimeError(\"the collection test fails\")\n",
+            ),
+            "pytest stopped before it collected anything: RuntimeError: the collection test fails",
+        ),
+        (
+            "addopts = \"--markers\"\n",
+            None,
+            "pytest collected nothing, ending with exit code 0",
+        ),
+    ] {
+        let dir = tempdir().expect("tempdir");
+        let cache = tempdir().expect("tempdir");
+        collection_project(dir.path(), &python, pytest);
+        if let Some(conftest) = conftest {
+            fs::write(dir.path().join("conftest.py"), conftest).unwrap();
+        }
+        fs::write(
+            dir.path().join("tests/test_a.py"),
+            "def test_a():\n    pass\n",
+        )
+        .unwrap();
 
-    let mut server = LspServer::start(dir.path(), cache.path());
-    let answer = server.settled_test_items(&serde_json::json!({}));
-    server.shutdown();
-    assert_eq!(answer.get("collectionUnavailable"), None, "{answer:#}");
-    assert_eq!(answer["files"], serde_json::json!([]), "{answer:#}");
-    let [error] = answer["errors"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    else {
-        panic!("one error: {answer:#}");
-    };
-    assert!(
-        error["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("--no-such-option-of-the-collection-test")),
-        "{error:#}"
-    );
-    assert_eq!(error.get("uri"), None, "{error:#}");
+        let mut server = LspServer::start(dir.path(), cache.path());
+        let answer = server.settled_test_items(&serde_json::json!({}));
+        server.shutdown();
+        assert!(
+            answer["collectionUnavailable"]
+                .as_str()
+                .is_some_and(|unavailable| unavailable.starts_with(reason)),
+            "{answer:#}"
+        );
+        assert_eq!(answer["errors"], serde_json::json!([]), "{answer:#}");
+        assert_eq!(
+            collected_ids(dir.path(), &answer),
+            ["tests/test_a.py::test_a"],
+            "{answer:#}"
+        );
+        assert_eq!(answer["files"][0]["source"], "static", "{answer:#}");
+    }
+}
+
+/// what pytest raises once it has collected, a `-k` it cannot read or a configuration
+/// `--strict-config` refuses, is an error of the answer's own, beside what pytest collected, and
+/// what collects without the hook, as `--fixtures` does, is pytest's collection still
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_lists_what_pytest_collected_before_it_stopped() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    for (pytest, error) in [
+        (
+            "addopts = \"-k 'foo and'\"\n",
+            Some("Wrong expression passed to '-k'"),
+        ),
+        (
+            "addopts = \"--strict-config\"\nno_such_key_of_the_collection_test = 1\n",
+            Some("Unknown config option: no_such_key_of_the_collection_test"),
+        ),
+        ("addopts = \"--fixtures\"\n", None),
+    ] {
+        let dir = tempdir().expect("tempdir");
+        let cache = tempdir().expect("tempdir");
+        collection_project(dir.path(), &python, pytest);
+        fs::write(
+            dir.path().join("tests/test_a.py"),
+            "def test_a():\n    pass\n",
+        )
+        .unwrap();
+
+        let mut server = LspServer::start(dir.path(), cache.path());
+        let answer = server.settled_test_items(&serde_json::json!({}));
+        server.shutdown();
+        assert_eq!(answer.get("collectionUnavailable"), None, "{answer:#}");
+        assert_eq!(answer["files"][0]["source"], "pytest", "{answer:#}");
+        assert_eq!(
+            collected_ids(dir.path(), &answer),
+            ["tests/test_a.py::test_a"],
+            "{answer:#}"
+        );
+        let errors: Vec<&str> = answer["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|error| error["message"].as_str())
+            .collect();
+        match error {
+            Some(error) => assert!(
+                errors.len() == 1 && errors[0].starts_with(error),
+                "{answer:#}"
+            ),
+            None => assert!(errors.is_empty(), "{answer:#}"),
+        }
+    }
 }
 
 /// every file below `dir`, relative to it

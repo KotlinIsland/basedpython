@@ -9,8 +9,8 @@
 //! what it writes is always one json object, at the path it was given:
 //!
 //! - `{"unavailable": "<why>"}` when pytest cannot be run: a `.by` module of the project does not
-//!   check, so `by run` runs none of it, the interpreter cannot import pytest, or its pytest is too
-//!   old for by's plugin
+//!   check, so `by run` runs none of it, the interpreter cannot import pytest, its pytest is too
+//!   old for by's plugin, or pytest stopped before it collected anything
 //! - otherwise `{"items": [...], "errors": [...]}`, read by `ty_server`'s test collection, see
 //!   [`BY_COLLECT_SRC`]
 //!
@@ -226,8 +226,9 @@ fn unavailable(out: &Path, reason: &str) -> anyhow::Result<ExitStatus> {
 /// a line of the item's file. an item is a row only when its node id, and each of its collectors',
 /// is its file's node id and `::` and what comes after, so the file and the `id` put together are
 /// pytest's node id. each collector that failed is an error, at the file it failed in, with the
-/// line the error was raised at in that file when there is one, and so is what stopped pytest
-/// before it collected anything
+/// line the error was raised at in that file when there is one, and so is what stopped pytest as it
+/// collected. what stopped it before it collected anything, an option it does not take or a
+/// `conftest` that failed to import, is written as `unavailable`, with pytest's error first
 ///
 /// once pytest has collected, the interpreter ends at once, so nothing pytest or a plugin does as
 /// a session finishes or is unconfigured runs. what they write before that is switched off before
@@ -288,7 +289,7 @@ def _raised_at(error, path):
 
 class _Stderr:
     """standard error, with what is written to it kept: pytest writes what stops it before it
-    collects, a usage error, there and nowhere else"""
+    collects, such as a `conftest` that failed to import, there and nowhere else"""
 
     def __init__(self, stream):
         self.stream = stream
@@ -306,16 +307,29 @@ class _Collection:
     def __init__(self):
         self.items = []
         self.errors = []
-        self.finished = False
+        # whether pytest started collecting, which what stops it before that keeps it from
+        self.collecting = False
+        # each internal error, as its exception and as pytest reports it
+        self._internal = []
+        # standard error, as `_Stderr` keeps what is written to it
+        self.stderr = None
         # where each collector that raised failed, by its node id
         self._failed_at = {}
-        # the `conftest` that failed to import before pytest collected anything, and the line
-        self.conftest = None
         self._rootpath = ""
+        # the parser of pytest's arguments, and the usage error it raised
+        self._parser = None
+        self.usage_error = None
+
+    def pytest_addoption(self, parser):
+        self._parser = parser
 
     @pytest.hookimpl(wrapper=True, trylast=True)
     def pytest_cmdline_parse(self):
-        config = yield
+        try:
+            config = yield
+        except pytest.UsageError as error:
+            self.usage_error = error
+            raise
         # pytest's own wrapper, outside this one, opens the `--debug` file once parsing is done
         config.option.debug = None
         return config
@@ -324,14 +338,20 @@ class _Collection:
     def pytest_load_initial_conftests(self, early_config):
         # pytest-cov starts measuring, and later writes its reports, from these options
         early_config.known_args_namespace.no_cov = True
-        try:
-            return (yield)
-        except Exception as error:
-            path = getattr(error, "path", None)
-            cause = getattr(error, "cause", None)
-            if path is not None and isinstance(cause, BaseException):
-                self.conftest = (os.fspath(path), _raised_at(cause, path))
-            raise
+        return (yield)
+
+    def usage(self):
+        # the usage error pytest stopped on, without the synopsis of the usage and the
+        # `<prog>: error: ` argparse puts before the error
+        if self.usage_error is None:
+            return None
+        message = "\n".join(map(str, self.usage_error.args))
+        optparser = getattr(self._parser, "optparser", None)
+        if optparser is not None:
+            lead = optparser.format_usage() + f"{optparser.prog}: error: "
+            if message.startswith(lead):
+                message = message[len(lead):]
+        return message.strip()
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_configure(self, config):
@@ -342,6 +362,29 @@ class _Collection:
         config.option.log_file = os.devnull
         config.option.report_log = None
         config.option.htmlpath = None
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_cmdline_main(self):
+        # a usage error the configuring raises, as a plugin's `pytest_configure` may
+        try:
+            return (yield)
+        except pytest.UsageError as error:
+            self.usage_error = error
+            raise
+
+    def stopped(self, written, code):
+        # why pytest collected nothing: the usage error it stopped on, the internal error, or what
+        # it wrote on standard error, which says what else stopped it. what ends it as it is asked
+        # to, as `--markers` does, says nothing
+        message = (
+            self.usage()
+            or "\n\n".join(f"{error}\n{report}" for error, report in self._internal)
+            or written.strip()
+        )
+        if message:
+            return {"unavailable": f"pytest stopped before it collected anything: {message}"}
+        ended = f", ending with exit code {int(code)}" if code is not None else ""
+        return {"unavailable": f"pytest collected nothing{ended}"}
 
     def pytest_exception_interact(self, node, call, report):
         if not isinstance(report, pytest.CollectReport) or call.excinfo is None:
@@ -377,31 +420,53 @@ class _Collection:
         )
 
     def pytest_internalerror(self, excrepr, excinfo):
+        self._internal.append((excinfo.exconly(), str(excrepr)))
         self.errors.append({"path": None, "name": None, "message": str(excrepr), "line": None})
+
+    def pytest_collectstart(self, collector):
+        # the session's own collecting is of the arguments, which may name nothing that is there
+        if not isinstance(collector, pytest.Session):
+            self.collecting = True
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_finish(self, session):
-        self.finished = True
         self.items = [row for row in map(_row, session.items) if row is not None]
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_collection(self):
-        result = yield
+        try:
+            result = yield
+        except pytest.UsageError as error:
+            # before it collects, as when what it is asked to collect is not there, it collected
+            # nothing. after, as a `-k` it cannot read or `--strict-config` stops it, the error is
+            # the answer's, beside what was collected
+            self.usage_error = error
+            if self.collecting:
+                self.errors.append(
+                    {"path": None, "name": None, "message": self.usage(), "line": None}
+                )
+            self.end()
         self.end()
         return result
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_sessionfinish(self):
-        # reached only when collecting stopped before it was done, as an internal error stops it
+        # reached only when collecting stopped before it was done, as an internal error stops it,
+        # or pytest collected for something else than the hook, as `--fixtures` does
         self.end()
         return (yield)
 
     def end(self):
         # the session is never finished: what pytest and its plugins do as a session ends, write
         # a report or remove the snapshots no test used, is not for a run that ran no test
-        _write(_OUT, {"items": self.items, "errors": self.errors})
         sys.stderr.flush()
+        _write(_OUT, self.answer(None))
         os._exit(0)
+
+    def answer(self, code):
+        if self.collecting:
+            return {"items": self.items, "errors": self.errors}
+        return self.stopped("".join(self.stderr.written), code)
 
 
 def _line(node, path):
@@ -454,18 +519,21 @@ def _row(item):
 def main():
     collection = _Collection()
     stderr = _Stderr(sys.stderr)
+    collection.stderr = stderr
     sys.stderr = stderr
     try:
         code = pytest.main(sys.argv[2:], plugins=[collection])
+    except (Exception, SystemExit) as error:
+        # what pytest itself does not catch, as an error in a plugin's `pytest_addoption` or a
+        # `conftest` that exits as it is imported
+        code = None
+        stderr.written.append("".join(traceback.format_exception_only(type(error), error)))
     finally:
         sys.stderr = stderr.stream
-    errors = collection.errors
-    stopped = code in (pytest.ExitCode.USAGE_ERROR, pytest.ExitCode.INTERNAL_ERROR)
-    if not collection.finished and stopped and not errors:
-        message = "".join(stderr.written).strip() or f"pytest stopped with {code!r}"
-        path, line = collection.conftest if collection.conftest is not None else (None, None)
-        errors = [{"path": path, "name": None, "message": message, "line": line}]
-    _write(_OUT, {"items": collection.items, "errors": errors})
+    if collection.collecting:
+        _write(_OUT, {"items": collection.items, "errors": collection.errors})
+    else:
+        _write(_OUT, collection.stopped("".join(stderr.written), code))
 
 
 main()
