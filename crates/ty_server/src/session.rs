@@ -595,11 +595,14 @@ impl Session {
 
     /// whether pytest collects the tests of the session's projects in the background: never in a
     /// workspace the client does not trust, as it runs the project's code, and otherwise when
-    /// the client's setting asks for it, or a request has
+    /// the latest request asked for pytest's collection, or the client's setting does and that
+    /// request did not say
     fn collects_tests(&self) -> bool {
         self.is_workspace_trusted()
-            && (self.global_settings.test_collection() == TestCollection::Pytest
-                || self.test_collections.pytest_asked())
+            && self
+                .test_collections
+                .wanted(self.global_settings.test_collection())
+                == TestCollection::Pytest
     }
 
     /// asks for a collection of the project registered under `key` once changes stop coming,

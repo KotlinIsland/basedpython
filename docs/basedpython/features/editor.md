@@ -1988,9 +1988,19 @@ the answer says so the same way
 
 the client setting `testCollection` chooses where the tests are from: `"pytest"`, the default,
 or `"static"`, which collects nothing. a request's own `testCollection` comes before the setting,
-and a request that asks for `"pytest"` has the tests collected from then on. with the tests read
-from the text, the server sends `by/testItemsChanged` once an edit changes them, for the file
-they changed in
+and the tests stay where the latest request for every file took them from: from where it asked,
+or from where the setting says when it did not ask. what the server collects and what it tells the
+client of follow them, so a request for `"pytest"` has every project collected and kept
+collected, and a later one that takes them to the text, asking for `"static"` or not asking while
+the setting is `"static"`, ends every collection and has nothing collected until one takes them to
+pytest's collection again. before the first request the setting says where they are from. a
+request with a `uri` answers that file from where it asks, or from where the tests are when it
+does not ask, and moves nothing, but for one that asks for `"pytest"` while the tests are read
+from the text, which needs a collection and takes them to pytest's collection as a request for
+every file would. so in a session whose setting is `"static"`, a request for one file asking for
+`"pytest"` and a request for every file asking for nothing take the tests back and forth, and
+each ends the collection the other started. with the tests read from the text, the
+server sends `by/testItemsChanged` once an edit changes them, for the file they changed in
 
 ### the autouse fixtures of a test
 

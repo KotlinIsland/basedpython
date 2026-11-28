@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::program_model::TestItems;
 use crate::test_cases::with_pytest_environment;
-use crate::{AwaitResponseError, TestServer, TestServerBuilder};
+use crate::{Arrival, AwaitResponseError, TestServer, TestServerBuilder};
 
 enum TestItemsChanged {}
 
@@ -350,6 +350,54 @@ fn builder_pytest_setting_static_request() -> Result<TestServer> {
         answer.to_string(),
     )?;
     Ok(builder.build().wait_until_workspaces_are_initialized())
+}
+
+/// the tests are taken from where the latest request asked, or from where the setting says when it
+/// did not say: once a request has had the project collected, a request for the tests read from
+/// the text leaves nothing collected, and the client is told of an edit that changes them
+#[test]
+fn the_latest_request_says_where_the_tests_are_from() -> Result<()> {
+    let builder = builder(&json!({}), Some(json!({"testCollection": "static"})))?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+
+    let collected = settled(&mut server, &json!({ "testCollection": "pytest" }));
+    assert_eq!(collected["files"][0]["source"], "pytest", "{collected:#}");
+    let read = server
+        .send_request_await::<TestItems>(json!({ "testCollection": "static" }))
+        .expect("an answer");
+    assert_eq!(read["files"][0]["source"], "static", "{read:#}");
+
+    server.open_text_document("project/tests/test_a.py", TEST_A, 1);
+    let edited = format!("{TEST_A}\n\ndef test_added():\n    pass\n");
+    server.change_text_document(
+        "project/tests/test_a.py",
+        vec![
+            TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
+                TextDocumentContentChangeWholeDocument {
+                    text: edited.clone(),
+                },
+            ),
+        ],
+        2,
+    );
+    let changed = server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told the file's tests changed");
+    let uri = server.file_uri("project/tests/test_a.py");
+    assert_eq!(changed, json!({ "uri": uri.as_str() }));
+
+    server.write_file("project/tests/test_a.py", &edited)?;
+    server.save_text_document("project/tests/test_a.py");
+    std::thread::sleep(test_collection_debounce());
+    let read = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(read["files"][0]["source"], "static", "{read:#}");
+    assert_eq!(read["collecting"], json!(false), "{read:#}");
+    assert_eq!(collections(&server), ["collect"]);
+    Ok(())
 }
 
 /// a file no project holds is in no file of the answer, which says, as every answer does, whether
@@ -1136,6 +1184,77 @@ fn the_news_a_request_waited_for_is_of_the_whole_project() -> Result<()> {
         .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
         .expect("the client is told the collection has come");
     assert_eq!(told, json!({}));
+    Ok(())
+}
+
+/// a request for one file answers it from where it asks and moves nothing: one for the text
+/// leaves every collection as it is. one for pytest's collection in a session that reads the
+/// text has the project collected, as a whole-project request would, and the session collects
+/// from then on
+#[test]
+fn a_request_for_one_file_moves_the_session_only_to_a_collection() -> Result<()> {
+    let mut server = builder_pytest_setting_static_request()?;
+    settled(&mut server, &json!({}));
+    let uri = server.file_uri("project/tests/test_a.py");
+    let read = server
+        .send_request_await::<TestItems>(json!({ "uri": uri, "testCollection": "static" }))
+        .expect("an answer");
+    assert_eq!(read["files"][0]["source"], "static", "{read:#}");
+    let all = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(all["collecting"], json!(false), "{all:#}");
+    assert_eq!(all["files"][0]["source"], "pytest", "{all:#}");
+    assert_eq!(collections(&server), ["collect"]);
+    drop(server);
+
+    let builder = builder(&json!({}), Some(json!({"testCollection": "static"})))?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let uri = server.file_uri("project/tests/test_a.py");
+    let alone = settled(
+        &mut server,
+        &json!({ "uri": uri, "testCollection": "pytest" }),
+    );
+    assert_eq!(alone["files"][0]["source"], "pytest", "{alone:#}");
+    let alone = server
+        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .expect("an answer");
+    assert_eq!(alone["files"][0]["source"], "pytest", "{alone:#}");
+    assert_eq!(collections(&server), ["collect"]);
+    Ok(())
+}
+
+/// the client is told a collection a request ends will not come after the response to that
+/// request
+#[test]
+fn the_news_follows_the_response_to_the_request_that_caused_it() -> Result<()> {
+    let builder = builder(&json!({}), None)?.with_file(SystemPath::new("by/hold"), "")?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let coming = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(coming["collecting"], json!(true), "{coming:#}");
+
+    let id = server.send_request::<TestItems>(json!({ "testCollection": "static" }));
+    server.await_response::<TestItems>(&id).expect("an answer");
+    server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told the collection will not come");
+    let told = Arrival::Notification(TestItemsChanged::METHOD.as_str().to_owned());
+    let arrivals = server.arrivals();
+    let answered = arrivals
+        .iter()
+        .position(|arrival| *arrival == Arrival::Response(id.clone()));
+    let first_told = arrivals.iter().position(|arrival| *arrival == told);
+    assert!(
+        answered.is_some_and(|answered| first_told.is_some_and(|told| told > answered)),
+        "{arrivals:?}"
+    );
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
     Ok(())
 }
 

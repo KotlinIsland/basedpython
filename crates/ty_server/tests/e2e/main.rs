@@ -244,6 +244,17 @@ pub(crate) enum ReceiveError {
     ServerDisconnected,
 }
 
+/// A message received from the server, as [`TestServer::arrivals`] records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    /// A request, by its method
+    Request(String),
+    /// The response to the request with this ID
+    Response(RequestId),
+    /// A notification, by its method
+    Notification(String),
+}
+
 /// A test server for the ty language server that provides helpers for sending requests,
 /// correlating responses, and handling notifications.
 pub(crate) struct TestServer {
@@ -280,6 +291,9 @@ pub(crate) struct TestServer {
 
     /// An ordered queue of all the requests received from the server
     requests: VecDeque<lsp_server::Request>,
+
+    /// Every message received from the server, in the order it arrived
+    arrivals: Vec<Arrival>,
 
     /// The response from server initialization
     initialize_response: Option<InitializeResult>,
@@ -383,6 +397,7 @@ impl TestServer {
             responses: FxHashMap::default(),
             notifications: VecDeque::new(),
             requests: VecDeque::new(),
+            arrivals: Vec::new(),
             initialize_response: None,
             workspace_configurations,
             shutdown_requested: false,
@@ -871,6 +886,13 @@ impl TestServer {
     /// - Responses are stored in `self.responses` with the request ID as the key
     /// - Notifications are stored in `self.notifications`
     fn handle_message(&mut self, message: Message) {
+        self.arrivals.push(match &message {
+            Message::Request(request) => Arrival::Request(request.method.clone()),
+            Message::Response(response) => Arrival::Response(response.id.clone()),
+            Message::Notification(notification) => {
+                Arrival::Notification(notification.method.clone())
+            }
+        });
         match message {
             Message::Request(request) => {
                 tracing::debug!("Received server request `{}`", &request.method);
@@ -888,6 +910,11 @@ impl TestServer {
                 self.notifications.push_back(notification);
             }
         }
+    }
+
+    /// Every message received from the server so far, in the order it arrived
+    pub(crate) fn arrivals(&self) -> &[Arrival] {
+        &self.arrivals
     }
 
     #[track_caller]

@@ -38,6 +38,7 @@ use ty_project::watch::{ChangeEvent, CreatedKind};
 
 use self::process_tree::ProcessTree;
 use crate::server::{Action, Event, MainLoopSender};
+use crate::session::TestCollection;
 use crate::session::client::Client;
 
 /// how long a collection waits after the last change that asked for it
@@ -92,9 +93,12 @@ pub(crate) struct TestCollections {
 struct State {
     /// whether a client has asked for the tests, which nothing is sent about until it has
     asked: bool,
-    /// whether a request has asked for pytest's collection, which keeps it collected whatever
-    /// the client's setting
-    pytest_asked: bool,
+    /// where the latest request asked for the tests to be taken from, `None` when it did not say,
+    /// which leaves it to the client's setting
+    requested: Option<TestCollection>,
+    /// where the latest request took the tests from, `None` before the first, when they are from
+    /// where the setting says
+    taken: Option<TestCollection>,
     /// each project's, by the root the session registers it under
     projects: BTreeMap<SystemPathBuf, ProjectCollection>,
     /// the last generation given to a collection asked for, of any project: a project added
@@ -274,21 +278,35 @@ impl TestCollections {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// a client asked for the tests, and for pytest's collection when `pytest`: from now on it is
-    /// told when they change. the first time, the answer read from the text is looked at soon,
-    /// to know when it changes
-    pub(crate) fn asked(&self, pytest: bool, now: Instant) {
+    /// a client asked for the tests: from now on it is told when they change. the first time, the
+    /// answer read from the text is looked at soon, to know when it changes
+    pub(crate) fn asked(&self, now: Instant) {
         let mut state = self.state();
         if !state.asked {
             state.asked = true;
             state.static_check = Some(now);
         }
-        state.pytest_asked |= pytest;
     }
 
-    /// whether a request has asked for pytest's collection
-    pub(crate) fn pytest_asked(&self) -> bool {
-        self.state().pytest_asked
+    /// a request asked for the tests to be taken from `requested`, or from the client's `setting`
+    /// when it did not say: says where the request before it took them from, and where they are
+    /// from now. a setting changed since then moves them too
+    pub(crate) fn request(
+        &self,
+        requested: Option<TestCollection>,
+        setting: TestCollection,
+    ) -> (TestCollection, TestCollection) {
+        let mut state = self.state();
+        let wanted = requested.unwrap_or(setting);
+        let before = state.taken.replace(wanted).unwrap_or(setting);
+        state.requested = requested;
+        (before, wanted)
+    }
+
+    /// where the tests are taken from, as the latest request asked, or as the client's `setting`
+    /// says when it did not say or none has asked yet
+    pub(crate) fn wanted(&self, setting: TestCollection) -> TestCollection {
+        self.state().requested.unwrap_or(setting)
     }
 
     /// the last collection of the project registered under `key`, and the one coming, if one is
@@ -313,13 +331,23 @@ impl TestCollections {
 
     /// a request answered that the collection `generation` of the project registered under `key`
     /// was coming, and the answer was queued: says whether the client is to be told now, as that
-    /// collection, or a later one, has already finished. otherwise it is told once one has
+    /// collection, or a later one, has already finished, or none that late is running or due any
+    /// more, as when one was ended while the answer was put together. otherwise it is told once
+    /// one has finished, or is ended
     pub(crate) fn answered_coming(&self, key: &SystemPath, generation: u64) -> bool {
         let mut state = self.state();
         let Some(project) = state.projects.get_mut(key) else {
             return true;
         };
-        if project.settled >= generation {
+        let coming = project
+            .running
+            .as_ref()
+            .is_some_and(|running| running.generation >= generation)
+            || project
+                .due
+                .as_ref()
+                .is_some_and(|due| due.generation >= generation);
+        if project.settled >= generation || !coming {
             return true;
         }
         project.owed = Some(project.owed.map_or(generation, |owed| owed.max(generation)));
@@ -1311,7 +1339,7 @@ mod tests {
                 .collect()
         };
         let collections = TestCollections::default();
-        collections.asked(true, Instant::now());
+        collections.asked(Instant::now());
         let found = |tests: &[&str]| {
             let written: Written = serde_json::from_value(serde_json::json!({
                 "items": tests
@@ -1368,7 +1396,7 @@ mod tests {
                 .count()
         };
         let collections = TestCollections::default();
-        collections.asked(true, Instant::now());
+        collections.asked(Instant::now());
         let found = || Collected::Found(Found::default());
 
         // answered while the collection ran, and queued before it finished
@@ -1429,6 +1457,26 @@ mod tests {
         assert_eq!(collections.peek(key), None);
         collections.finish(key, added.generation, found(), &sender);
         assert_eq!(collections.peek(key).as_deref(), Some(&found()));
+    }
+
+    /// a request that answered a collection was coming, which a later request ended before the
+    /// answer was queued, is told at once, as nothing will come
+    #[test]
+    fn what_was_coming_and_was_ended_is_told_of_at_once() {
+        let key = SystemPath::new("/p");
+        let collections = TestCollections::default();
+        collections.schedule(key, Instant::now());
+        let [_starting] = &collections.take_due(Instant::now(), &|_, _| false)[..] else {
+            panic!("one collection is due");
+        };
+        let coming = collections.view(key).coming.expect("one is coming");
+        assert!(!collections.cancel_all());
+        assert!(collections.answered_coming(key, coming));
+
+        collections.schedule(key, Instant::now());
+        let coming = collections.view(key).coming.expect("one is coming");
+        assert!(!collections.cancel_all());
+        assert!(collections.answered_coming(key, coming));
     }
 
     /// pytest reports the paths below the project's root with the root's symbolic links resolved,

@@ -74,7 +74,10 @@ pub(crate) struct TestItemsParams {
     /// One file — its buffer when it is open. Absent for every file of every project.
     #[serde(default)]
     uri: Option<Uri>,
-    /// Where to take the tests from, ahead of the client's `testCollection` setting.
+    /// Where to take the tests from, ahead of the client's `testCollection` setting: for a
+    /// whole-project request, until a later one says otherwise, and for one file, only for that
+    /// answer, but that asking for pytest's collection while the tests are read from the text
+    /// moves them as a whole-project request would.
     #[serde(default)]
     test_collection: Option<TestCollection>,
 }
@@ -169,53 +172,98 @@ impl RequestHandler for TestItemsHandler {
 }
 
 impl BackgroundRequestHandler for TestItemsHandler {
+    /// the answer alone: what is told of the tests follows the response, which
+    /// [`Self::handle_request`] sends, and it is that which answers every request
     fn run(
         snapshot: &SessionSnapshot,
         _client: &Client,
         params: TestItemsParams,
     ) -> crate::server::Result<TestItemsResponse> {
-        Ok(answer(snapshot, params, &mut Vec::new()))
+        Ok(answer(snapshot, params).response)
     }
 
     /// answers, and then notes each collection the answer said was coming: the client is told
-    /// once it has come, after the answer, however soon it comes
+    /// once it has come, after the answer, however soon it comes. nothing is sent about the tests
+    /// before the response to the request that caused it
     fn handle_request(
         id: &RequestId,
         snapshot: SessionSnapshot,
         client: &Client,
         params: TestItemsParams,
     ) {
-        let mut coming = Vec::new();
-        let answer = answer(&snapshot, params, &mut coming);
-        client.respond(id, Ok(answer));
+        let Answered {
+            response,
+            coming,
+            mut tell,
+        } = answer(&snapshot, params);
+        client.respond(id, Ok(response));
         let collections = snapshot.test_collections();
-        let mut come = false;
         for (key, generation) in coming {
-            come |= collections.answered_coming(&key, generation);
+            tell |= collections.answered_coming(&key, generation);
         }
-        if come {
+        if tell {
             client.queue_action(Action::TestItemsChanged(None));
         }
     }
 }
 
+/// an answer, and what follows its response
+struct Answered {
+    response: TestItemsResponse,
+    /// each project whose collection the answer says is coming, with its generation
+    coming: Vec<(SystemPathBuf, u64)>,
+    /// whether the client is to be told to ask about the whole project again
+    tell: bool,
+}
+
 impl RetriableRequestHandler for TestItemsHandler {}
 
-/// the answer to `params`, each project whose collection it says is coming added to `coming`,
-/// with that collection's generation
-fn answer(
-    snapshot: &SessionSnapshot,
-    params: TestItemsParams,
-    coming: &mut Vec<(SystemPathBuf, u64)>,
-) -> TestItemsResponse {
+/// the answer to `params`
+///
+/// the tests are taken from where a whole-project request asks, or from where the client's
+/// setting says when it does not say, and the server keeps them so until a whole-project request
+/// asks otherwise: one that moves them to pytest's collection has every project collected again,
+/// as nothing is collected while they are read from the text, and one that moves them to the text
+/// ends every collection. a request for one file answers it from where it asks, and moves nothing,
+/// but for one that asks for pytest's collection while the tests are read from the text, which
+/// moves them as a whole-project request would, since the file needs a collection
+fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
     let encoding = snapshot.position_encoding();
     let collections = snapshot.test_collections();
-    let asked_for_pytest = params.test_collection == Some(TestCollection::Pytest);
-    let wanted = params
-        .test_collection
-        .unwrap_or_else(|| snapshot.global_settings().test_collection());
-    let pytest = snapshot.is_workspace_trusted() && wanted == TestCollection::Pytest;
-    collections.asked(pytest && asked_for_pytest, Instant::now());
+    let trusted = snapshot.is_workspace_trusted();
+    let setting = snapshot.global_settings().test_collection();
+    let mut coming = Vec::new();
+    let mut tell = false;
+    let moves = match (&params.uri, params.test_collection) {
+        (None, requested) => Some(requested),
+        (Some(_), Some(TestCollection::Pytest))
+            if collections.wanted(setting) == TestCollection::Static =>
+        {
+            Some(Some(TestCollection::Pytest))
+        }
+        (Some(_), _) => None,
+    };
+    let wanted = match moves {
+        Some(requested) => {
+            let (before, wanted) = collections.request(requested, setting);
+            if trusted && before != wanted {
+                match wanted {
+                    TestCollection::Pytest => {
+                        for (key, _) in snapshot.projects_with_keys() {
+                            collections.schedule(key, Instant::now());
+                        }
+                    }
+                    TestCollection::Static => tell |= collections.cancel_all(),
+                }
+            }
+            wanted
+        }
+        None => params
+            .test_collection
+            .unwrap_or_else(|| collections.wanted(setting)),
+    };
+    let pytest = trusted && wanted == TestCollection::Pytest;
+    collections.asked(Instant::now());
     let mut source = |key: &SystemPath| -> Source {
         if !pytest {
             return Source::Static;
@@ -245,7 +293,11 @@ fn answer(
         });
         // a file no project holds is no project's test file, and in no file of the answer
         let Some((key, db, file)) = held else {
-            return answer.into_response();
+            return Answered {
+                response: answer.into_response(),
+                coming,
+                tell,
+            };
         };
         let source = source(key);
         answer.note(&source);
@@ -273,12 +325,13 @@ fn answer(
             answer.errors(found);
         }
         answer.files.push(test_file);
-        return answer.into_response();
+        return Answered {
+            response: answer.into_response(),
+            coming,
+            tell,
+        };
     }
 
-    let automatic = snapshot.is_workspace_trusted()
-        && (snapshot.global_settings().test_collection() == TestCollection::Pytest
-            || collections.pytest_asked());
     let mut static_answer = BTreeMap::new();
     // pytest's files in the order of their first items, after the project's they are of
     let mut collected_files = Vec::new();
@@ -328,11 +381,8 @@ fn answer(
             });
         }
     }
-    // what the client now knows of the tests read from the text, when they are read from the
-    // files they are read from when nothing asks
-    if pytest == automatic {
-        collections.answered_static(static_answer);
-    }
+    // what the client now knows of the tests read from the text
+    collections.answered_static(static_answer);
     // the files read from the text by their uris, after pytest's
     answer
         .files
@@ -342,7 +392,11 @@ fn answer(
         0..0,
         collected_files.into_iter().map(|(_, test_file)| test_file),
     );
-    answer.into_response()
+    Answered {
+        response: answer.into_response(),
+        coming,
+        tell,
+    }
 }
 
 /// what a project's tests are taken from
@@ -805,8 +859,8 @@ fn static_answer(
     let encoding = snapshot.position_encoding();
     let collections = snapshot.test_collections();
     let pytest = snapshot.is_workspace_trusted()
-        && (snapshot.global_settings().test_collection() == TestCollection::Pytest
-            || collections.pytest_asked());
+        && collections.wanted(snapshot.global_settings().test_collection())
+            == TestCollection::Pytest;
     let mut answer = BTreeMap::new();
     for (key, db) in snapshot.projects_with_keys() {
         let collected =
