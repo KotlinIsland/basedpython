@@ -9,6 +9,7 @@ use crate::import_order;
 
 mod stub;
 use crate::{Db, HasNavigationTargets, NavigationTarget};
+use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::{line_index, source_text};
 use ruff_python_ast::helpers::is_compound_statement;
@@ -49,7 +50,9 @@ use ty_python_semantic::types::{
     BoundTypeVarInstance, DisplaySettings, Type, TypeDetail, TypeDisplayDetails,
     is_valid_annotation_target,
 };
-use ty_python_semantic::{HasType, SemanticModel, with_display_for_file};
+use ty_python_semantic::{
+    HasType, ParametrizeMark, SemanticModel, parametrize_mark, with_display_for_file,
+};
 
 #[derive(Debug, Clone)]
 pub struct InlayHint {
@@ -183,6 +186,30 @@ impl InlayHint {
                     .fenced_code_block(declaration, "python")
                     .to_string()
             }),
+        }
+    }
+
+    /// the name a `parametrize` mark passes a value of a parameter set by, before the value. no
+    /// edit writes it, since a value of a parameter set takes no name
+    fn parametrize_argument_name(
+        position: TextSize,
+        name: &str,
+        navigation_target: Option<NavigationTarget>,
+    ) -> Self {
+        Self {
+            position,
+            kind: InlayHintKind::ParametrizeArgumentName,
+            label: InlayHintLabel {
+                parts: vec![
+                    InlayHintLabelPart::new(name).with_target(navigation_target),
+                    "=".into(),
+                ],
+            },
+            padding_left: false,
+            padding_right: false,
+            text_edits: vec![],
+            placement: None,
+            tooltip: None,
         }
     }
 
@@ -860,6 +887,8 @@ pub enum InlayHintKind {
     /// basedpython: the type arguments a generic base takes from the class body
     InferredBaseTypeArguments,
     CallArgumentName,
+    /// the name a pytest `parametrize` mark passes a value of a parameter set by
+    ParametrizeArgumentName,
     /// basedpython: a function's inferred exception set
     Raises,
     /// basedpython: the variance inferred for a class type parameter
@@ -936,6 +965,7 @@ impl InlayHintKind {
             | InlayHintKind::StubTypes
             | InlayHintKind::StubOnlyMembers => false,
             InlayHintKind::CallArgumentName
+            | InlayHintKind::ParametrizeArgumentName
             | InlayHintKind::ImplicitParameter
             | InlayHintKind::ImplicitSelf
             | InlayHintKind::ImplicitArgument
@@ -998,6 +1028,7 @@ hint_switches!(InlayHintKind, enabled, set_enabled, {
     FixtureParameterType => fixture_parameter_types = "fixtureParameterTypes",
     InferredBaseTypeArguments => inferred_base_type_arguments = "inferredBaseTypeArguments",
     CallArgumentName => call_argument_names = "callArgumentNames",
+    ParametrizeArgumentName => parametrize_argument_names = "parametrizeArgumentNames",
     Raises => inferred_raises = "inferredRaises",
     Variance => inferred_variance = "inferredVariance",
     Reification => inferred_reification = "inferredReification",
@@ -1347,6 +1378,15 @@ pub struct InlayHintSettings {
     /// ```
     pub call_argument_names: bool,
 
+    /// whether to show the name a pytest `parametrize` mark passes each value of
+    /// a parameter set by, in place of the `argnames` and `argvalues` call
+    /// argument names of the mark
+    ///
+    /// ```python
+    /// @pytest.mark.parametrize("a, b", [("a="1, "b="2)])
+    /// ```
+    pub parametrize_argument_names: bool,
+
     /// basedpython: whether to show the exception set inferred for a function
     /// that has no `raises` clause.
     ///
@@ -1613,6 +1653,7 @@ impl InlayHintSettings {
         Self {
             variable_types: false,
             call_argument_names: false,
+            parametrize_argument_names: false,
             inferred_raises: false,
             inferred_variance: false,
             inferred_reification: false,
@@ -1648,6 +1689,7 @@ impl InlayHintSettings {
         let Self {
             variable_types,
             call_argument_names,
+            parametrize_argument_names,
             inferred_raises,
             inferred_variance,
             inferred_reification,
@@ -1680,6 +1722,7 @@ impl InlayHintSettings {
 
         variable_types
             || call_argument_names
+            || parametrize_argument_names
             || inferred_raises
             || inferred_variance
             || inferred_reification
@@ -1716,6 +1759,7 @@ impl Default for InlayHintSettings {
         Self {
             variable_types: true,
             call_argument_names: true,
+            parametrize_argument_names: true,
             inferred_raises: true,
             inferred_variance: true,
             inferred_reification: true,
@@ -3364,6 +3408,33 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
         self.push(inlay_hint)
     }
 
+    /// hint the name `mark` passes each value of its parameter sets by, before the value, in the
+    /// sets the range asked about reaches. a value spelled as its name is not hinted, as an
+    /// argument spelled as its parameter is not
+    fn add_parametrize_argument_names(&mut self, mark: &ParametrizeMark<'a>) {
+        let file = self.model.file();
+        for set in mark.parameter_sets() {
+            if self.range.intersect(set.range()).is_none() {
+                continue;
+            }
+            let parent = match set {
+                Expr::Call(call) => AnyNodeRef::from(&call.arguments),
+                set => AnyNodeRef::from(set),
+            };
+            for (value, name) in mark.values(&self.model, set) {
+                if arg_matches_name(value, &name.name) {
+                    continue;
+                }
+                let position = grouped_start(value, parent, self.tokens);
+                self.push(InlayHint::parametrize_argument_name(
+                    position,
+                    &name.name,
+                    Some(NavigationTarget::from(FileRange::new(file, name.range))),
+                ));
+            }
+        }
+    }
+
     /// give each hinted positional argument of one argument list the edit that names it: `x=`
     /// before it, and before every positional argument after it, since one passed by position
     /// cannot follow one passed by name
@@ -3746,6 +3817,17 @@ impl<'a> SourceOrderVisitor<'a> for InlayHintVisitor<'a, '_> {
                 // writes, by position, so none of those can be named
                 let names_arguments = !std::mem::take(&mut self.in_trailing_lambda_callee);
 
+                // a `parametrize` mark names the values of its parameter sets in place of its
+                // own `argnames` and `argvalues`
+                let parametrize = if self
+                    .settings
+                    .enabled(InlayHintKind::ParametrizeArgumentName)
+                {
+                    parametrize_mark(&self.model, call)
+                } else {
+                    None
+                };
+
                 self.visit_expr(&call.func);
 
                 let mut positionals = Vec::new();
@@ -3759,6 +3841,12 @@ impl<'a> SourceOrderVisitor<'a> for InlayHintVisitor<'a, '_> {
                         let mut hint = None;
                         if let Some(parameter) = parameter
                             && !arg_matches_name(argument, &parameter.name)
+                            && !parametrize.as_ref().is_some_and(|mark| {
+                                argument.range() == mark.argnames.range()
+                                    || mark.argvalues.is_some_and(|argvalues| {
+                                        argument.range() == argvalues.range()
+                                    })
+                            })
                             && self.add_call_argument_name(
                                 argument,
                                 &call.arguments,
@@ -3791,6 +3879,9 @@ impl<'a> SourceOrderVisitor<'a> for InlayHintVisitor<'a, '_> {
 
                 if names_arguments {
                     self.name_positional_arguments(&positionals);
+                }
+                if let Some(mark) = parametrize {
+                    self.add_parametrize_argument_names(&mark);
                 }
             }
             _ => {
@@ -5267,7 +5358,7 @@ Source with applied edits:
             "def g(a: int) -> None: ...\ndef h() -> None: ...\n",
         );
 
-        // a pytest test, for the hints a fixture's parameter takes
+        // a pytest test, for the hints a fixture's parameter and a parametrize mark's values take
         let mut pytest = pytest_inlay_hint_test(
             "
             import pytest
@@ -5276,6 +5367,9 @@ Source with applied edits:
             def numbers() -> list[int]: ...
 
             def test_sum(numbers): ...
+
+            @pytest.mark.parametrize(\"a, b\", [(1, 2)])
+            def test_pair(a, b): ...
             ",
         );
 
@@ -17386,7 +17480,7 @@ def each(fn: (int) -> None) -> None:
     }
 
     /// a test of `source` as the pytest test module `test_example.py`, with the stand-in for
-    /// pytest the hint catalog's examples import, and its marks, installed
+    /// pytest the hint catalog's examples import installed
     fn pytest_inlay_hint_test(source: &str) -> InlayHintTest {
         pytest_inlay_hint_test_in("test_example.py", source, Options::default())
     }
@@ -17395,31 +17489,13 @@ def each(fn: (int) -> None) -> None:
     fn pytest_inlay_hint_test_in(file_name: &str, source: &str, options: Options) -> InlayHintTest {
         let mut test = inlay_hint_test_in(file_name, source, options);
         let site_packages = SystemPathBuf::from("/site-packages");
-        let marks = [
-            ("_pytest/mark/__init__.pyi", ""),
-            (
-                "_pytest/mark/structures.pyi",
-                "from typing import Any, TypeVar, overload\n\n\
-                 Markable = TypeVar(\"Markable\")\n\n\
-                 class MarkDecorator:\n    \
-                 @overload\n    def __call__(self, arg: Markable) -> Markable: ...\n    \
-                 @overload\n    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...\n\n\
-                 class MarkGenerator:\n    def __getattr__(self, name: str) -> MarkDecorator: ...\n",
-            ),
-            (
-                "pytest/__init__.pyi",
-                "from _pytest.fixtures import FixtureRequest as FixtureRequest, fixture as fixture\n\
-                 from _pytest.mark.structures import MarkGenerator\n\n\
-                 mark: MarkGenerator\n",
-            ),
-            // what an install of pytest records, which says `pytest` and `_pytest` are one
-            // distribution's
-            (
-                "pytest-8.3.0.dist-info/RECORD",
-                "_pytest/__init__.pyi,,\npytest/__init__.pyi,,\n",
-            ),
-        ];
-        for (path, source) in crate::inlay_hint_catalog::PYTEST.iter().chain(&marks) {
+        // what an install of pytest records, which says `pytest` and `_pytest` are one
+        // distribution's
+        let record = [(
+            "pytest-8.3.0.dist-info/RECORD",
+            "_pytest/__init__.pyi,,\npytest/__init__.pyi,,\n",
+        )];
+        for (path, source) in crate::inlay_hint_catalog::PYTEST.iter().chain(&record) {
             test.db
                 .write_file(site_packages.join(path), source)
                 .expect("write to memory file system to be successful");
@@ -17709,6 +17785,741 @@ def each(fn: (int) -> None) -> None:
            -     def test_backend(self, backend): ...
         12 +     def test_backend(self, backend: object): ...
            |
+        "#);
+    }
+
+    /// the call argument names and the names a `parametrize` mark passes its values by
+    fn parametrize_settings() -> InlayHintSettings {
+        InlayHintSettings {
+            call_argument_names: true,
+            parametrize_argument_names: true,
+            ..InlayHintSettings::none()
+        }
+    }
+
+    /// each value of a `parametrize` mark's parameter sets is hinted with the name the mark passes
+    /// it by, in a tuple, a list and a `pytest.param`, however the names are written. the mark's
+    /// own `argnames` and `argvalues` are not hinted, while a call among the values is, and a value
+    /// spelled as its name is not
+    #[test]
+    fn a_parametrize_marks_values_are_hinted_with_its_names() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            import pytest
+
+            def double(n: int) -> int: ...
+
+            expected = 4
+
+            @pytest.mark.parametrize(
+                "input_num, expected",
+                [(1, double(1)), [2, expected], pytest.param(5, 10, id="five")],
+            )
+            def test_double(input_num, expected): ...
+
+            @pytest.mark.parametrize(["x", "y"], [(1, 2)])
+            def test_list(x, y): ...
+
+            @pytest.mark.parametrize(argvalues=[(1, 2)], argnames=("x", "y"))
+            def test_keywords(x, y): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&parametrize_settings()), @r#"
+
+        import pytest
+
+        def double(n: int) -> int: ...
+
+        expected = 4
+
+        @pytest.mark.parametrize(
+            "input_num, expected",
+            [([input_num=]1, [expected=]double([n=]1)), [[input_num=]2, expected], pytest.param([input_num=]5, [expected=]10, id="five")],
+        )
+        def test_double(input_num, expected): ...
+
+        @pytest.mark.parametrize(["x", "y"], [([x=]1, [y=]2)])
+        def test_list(x, y): ...
+
+        @pytest.mark.parametrize(argvalues=[([x=]1, [y=]2)], argnames=("x", "y"))
+        def test_keywords(x, y): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:9:6
+          |
+        9 |     "input_num, expected",
+          |      ^^^^^^^^^
+        info: Source
+          --> main2.py:10:8
+           |
+        10 |     [([input_num=]1, [expected=]double([n=]1)), [[input_num=]2, expected], pytest.param([input_num=]5, [expected=]10, id="five")],
+           |        ^^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:9:17
+          |
+        9 |     "input_num, expected",
+          |                 ^^^^^^^^
+        info: Source
+          --> main2.py:10:23
+           |
+        10 |     [([input_num=]1, [expected=]double([n=]1)), [[input_num=]2, expected], pytest.param([input_num=]5, [expected=]10, id="five")],
+           |                       ^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:4:12
+          |
+        4 | def double(n: int) -> int: ...
+          |            ^
+        info: Source
+          --> main2.py:10:41
+           |
+        10 |     [([input_num=]1, [expected=]double([n=]1)), [[input_num=]2, expected], pytest.param([input_num=]5, [expected=]10, id="five")],
+           |                                         ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:9:6
+          |
+        9 |     "input_num, expected",
+          |      ^^^^^^^^^
+        info: Source
+          --> main2.py:10:51
+           |
+        10 |     [([input_num=]1, [expected=]double([n=]1)), [[input_num=]2, expected], pytest.param([input_num=]5, [expected=]10, id="five")],
+           |                                                   ^^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:9:6
+          |
+        9 |     "input_num, expected",
+          |      ^^^^^^^^^
+        info: Source
+          --> main2.py:10:90
+           |
+        10 |     [([input_num=]1, [expected=]double([n=]1)), [[input_num=]2, expected], pytest.param([input_num=]5, [expected=]10, id="five")],
+           |                                                                                          ^^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:9:17
+          |
+        9 |     "input_num, expected",
+          |                 ^^^^^^^^
+        info: Source
+          --> main2.py:10:105
+           |
+        10 |     [([input_num=]1, [expected=]double([n=]1)), [[input_num=]2, expected], pytest.param([input_num=]5, [expected=]10, id="five")],
+           |                                                                                                         ^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> test_example.py:14:28
+           |
+        14 | @pytest.mark.parametrize(["x", "y"], [(1, 2)])
+           |                            ^
+        info: Source
+          --> main2.py:14:41
+           |
+        14 | @pytest.mark.parametrize(["x", "y"], [([x=]1, [y=]2)])
+           |                                         ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> test_example.py:14:33
+           |
+        14 | @pytest.mark.parametrize(["x", "y"], [(1, 2)])
+           |                                 ^
+        info: Source
+          --> main2.py:14:48
+           |
+        14 | @pytest.mark.parametrize(["x", "y"], [([x=]1, [y=]2)])
+           |                                                ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> test_example.py:17:57
+           |
+        17 | @pytest.mark.parametrize(argvalues=[(1, 2)], argnames=("x", "y"))
+           |                                                         ^
+        info: Source
+          --> main2.py:17:39
+           |
+        17 | @pytest.mark.parametrize(argvalues=[([x=]1, [y=]2)], argnames=("x", "y"))
+           |                                       ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> test_example.py:17:62
+           |
+        17 | @pytest.mark.parametrize(argvalues=[(1, 2)], argnames=("x", "y"))
+           |                                                              ^
+        info: Source
+          --> main2.py:17:46
+           |
+        17 | @pytest.mark.parametrize(argvalues=[([x=]1, [y=]2)], argnames=("x", "y"))
+           |                                              ^
+
+        ---------------------------------------------
+        info[inlay-hint-edit]: Inlay hint edits
+        --> test_example.py:1:1
+           |
+        9  |     "input_num, expected",
+           -     [(1, double(1)), [2, expected], pytest.param(5, 10, id="five")],
+        10 +     [(1, double(n=1)), [2, expected], pytest.param(5, 10, id="five")],
+        11 | )
+           |
+        "#);
+    }
+
+    /// a mark of one name written as a string passes each parameter set whole, so its sets are not
+    /// hinted. a mark of one name written as a list unpacks each set, as one of several names does,
+    /// and a string of one name ending in a comma is read either way by different versions of
+    /// pytest, so neither of its readings is hinted
+    #[test]
+    fn a_parametrize_mark_of_one_name_hints_only_unpacked_sets() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize("x", [1, (2, 3), pytest.param(4)])
+            def test_whole(x): ...
+
+            @pytest.mark.parametrize(["x"], [(1,), pytest.param(2)])
+            def test_unpacked(x): ...
+
+            @pytest.mark.parametrize("x,", [(1,)])
+            def test_trailing_comma(x): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&parametrize_settings()), @r#"
+
+        import pytest
+
+        @pytest.mark.parametrize("x", [1, (2, 3), pytest.param(4)])
+        def test_whole(x): ...
+
+        @pytest.mark.parametrize(["x"], [([x=]1,), pytest.param([x=]2)])
+        def test_unpacked(x): ...
+
+        @pytest.mark.parametrize("x,", [(1,)])
+        def test_trailing_comma(x): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:7:28
+          |
+        7 | @pytest.mark.parametrize(["x"], [(1,), pytest.param(2)])
+          |                            ^
+        info: Source
+         --> main2.py:7:36
+          |
+        7 | @pytest.mark.parametrize(["x"], [([x=]1,), pytest.param([x=]2)])
+          |                                    ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:7:28
+          |
+        7 | @pytest.mark.parametrize(["x"], [(1,), pytest.param(2)])
+          |                            ^
+        info: Source
+         --> main2.py:7:58
+          |
+        7 | @pytest.mark.parametrize(["x"], [([x=]1,), pytest.param([x=]2)])
+          |                                                          ^
+        "#);
+    }
+
+    /// an unpacked value takes as many names as the checker knows it holds values, and the values
+    /// after one whose length is not known are not hinted
+    #[test]
+    fn a_parametrize_marks_unpacked_values_take_their_length_of_names() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            import pytest
+
+            pair = (1, 2)
+            numbers: list[int] = [1, 2]
+
+            @pytest.mark.parametrize(
+                "a, b, c",
+                [(*pair, 3), (0, *pair), pytest.param(*pair, 3), (*numbers, 3), (1, *numbers, 3)],
+            )
+            def test_unpacked(a, b, c): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&parametrize_settings()), @r#"
+
+        import pytest
+
+        pair = (1, 2)
+        numbers: list[int] = [1, 2]
+
+        @pytest.mark.parametrize(
+            "a, b, c",
+            [(*pair, [c=]3), ([a=]0, *pair), pytest.param(*pair, [c=]3), (*numbers, 3), ([a=]1, *numbers, 3)],
+        )
+        def test_unpacked(a, b, c): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:8:12
+          |
+        8 |     "a, b, c",
+          |            ^
+        info: Source
+         --> main2.py:9:15
+          |
+        9 |     [(*pair, [c=]3), ([a=]0, *pair), pytest.param(*pair, [c=]3), (*numbers, 3), ([a=]1, *numbers, 3)],
+          |               ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:8:6
+          |
+        8 |     "a, b, c",
+          |      ^
+        info: Source
+         --> main2.py:9:24
+          |
+        9 |     [(*pair, [c=]3), ([a=]0, *pair), pytest.param(*pair, [c=]3), (*numbers, 3), ([a=]1, *numbers, 3)],
+          |                        ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:8:12
+          |
+        8 |     "a, b, c",
+          |            ^
+        info: Source
+         --> main2.py:9:59
+          |
+        9 |     [(*pair, [c=]3), ([a=]0, *pair), pytest.param(*pair, [c=]3), (*numbers, 3), ([a=]1, *numbers, 3)],
+          |                                                           ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:8:6
+          |
+        8 |     "a, b, c",
+          |      ^
+        info: Source
+         --> main2.py:9:83
+          |
+        9 |     [(*pair, [c=]3), ([a=]0, *pair), pytest.param(*pair, [c=]3), (*numbers, 3), ([a=]1, *numbers, 3)],
+          |                                                                                   ^
+        "#);
+    }
+
+    /// the values of a set of the wrong length are hinted as far as there are names, and a set
+    /// that is neither a display nor a `pytest.param` is not hinted
+    #[test]
+    fn a_parametrize_marks_mismatched_sets_hint_what_lines_up() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            import pytest
+
+            row = (1, 2)
+
+            @pytest.mark.parametrize("a, b", [(1,), (1, 2, 3), row, "ab", {1, 2}])
+            def test_mismatched(a, b): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&parametrize_settings()), @r#"
+
+        import pytest
+
+        row = (1, 2)
+
+        @pytest.mark.parametrize("a, b", [([a=]1,), ([a=]1, [b=]2, 3), row, "ab", {1, 2}])
+        def test_mismatched(a, b): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:6:27
+          |
+        6 | @pytest.mark.parametrize("a, b", [(1,), (1, 2, 3), row, "ab", {1, 2}])
+          |                           ^
+        info: Source
+         --> main2.py:6:37
+          |
+        6 | @pytest.mark.parametrize("a, b", [([a=]1,), ([a=]1, [b=]2, 3), row, "ab", {1, 2}])
+          |                                     ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:6:27
+          |
+        6 | @pytest.mark.parametrize("a, b", [(1,), (1, 2, 3), row, "ab", {1, 2}])
+          |                           ^
+        info: Source
+         --> main2.py:6:47
+          |
+        6 | @pytest.mark.parametrize("a, b", [([a=]1,), ([a=]1, [b=]2, 3), row, "ab", {1, 2}])
+          |                                               ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:6:30
+          |
+        6 | @pytest.mark.parametrize("a, b", [(1,), (1, 2, 3), row, "ab", {1, 2}])
+          |                              ^
+        info: Source
+         --> main2.py:6:54
+          |
+        6 | @pytest.mark.parametrize("a, b", [([a=]1,), ([a=]1, [b=]2, 3), row, "ab", {1, 2}])
+          |                                                      ^
+        "#);
+    }
+
+    /// a mark is hinted wherever it is written: a class's decorator, a `pytestmark` and a variable,
+    /// with the names it passes to fixtures as well
+    #[test]
+    fn a_parametrize_mark_is_hinted_wherever_it_is_written() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            import pytest
+
+            pytestmark = [pytest.mark.parametrize("a, b", [(1, 2)])]
+
+            @pytest.mark.parametrize("c, d", [(3, 4)], indirect=["c"], ids=["one"])
+            class TestPairs:
+                def test_pair(self, a, b, c, d): ...
+
+            pair = pytest.mark.parametrize("e, f", [(5, 6)])
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&parametrize_settings()), @r#"
+
+        import pytest
+
+        pytestmark = [pytest.mark.parametrize("a, b", [([a=]1, [b=]2)])]
+
+        @pytest.mark.parametrize("c, d", [([c=]3, [d=]4)], indirect=["c"], ids=["one"])
+        class TestPairs:
+            def test_pair(self, a, b, c, d): ...
+
+        pair = pytest.mark.parametrize("e, f", [([e=]5, [f=]6)])
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:4:40
+          |
+        4 | pytestmark = [pytest.mark.parametrize("a, b", [(1, 2)])]
+          |                                        ^
+        info: Source
+         --> main2.py:4:50
+          |
+        4 | pytestmark = [pytest.mark.parametrize("a, b", [([a=]1, [b=]2)])]
+          |                                                  ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:4:43
+          |
+        4 | pytestmark = [pytest.mark.parametrize("a, b", [(1, 2)])]
+          |                                           ^
+        info: Source
+         --> main2.py:4:57
+          |
+        4 | pytestmark = [pytest.mark.parametrize("a, b", [([a=]1, [b=]2)])]
+          |                                                         ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:6:27
+          |
+        6 | @pytest.mark.parametrize("c, d", [(3, 4)], indirect=["c"], ids=["one"])
+          |                           ^
+        info: Source
+         --> main2.py:6:37
+          |
+        6 | @pytest.mark.parametrize("c, d", [([c=]3, [d=]4)], indirect=["c"], ids=["one"])
+          |                                     ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:6:30
+          |
+        6 | @pytest.mark.parametrize("c, d", [(3, 4)], indirect=["c"], ids=["one"])
+          |                              ^
+        info: Source
+         --> main2.py:6:44
+          |
+        6 | @pytest.mark.parametrize("c, d", [([c=]3, [d=]4)], indirect=["c"], ids=["one"])
+          |                                            ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> test_example.py:10:33
+           |
+        10 | pair = pytest.mark.parametrize("e, f", [(5, 6)])
+           |                                 ^
+        info: Source
+          --> main2.py:10:43
+           |
+        10 | pair = pytest.mark.parametrize("e, f", [([e=]5, [f=]6)])
+           |                                           ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> test_example.py:10:36
+           |
+        10 | pair = pytest.mark.parametrize("e, f", [(5, 6)])
+           |                                    ^
+        info: Source
+          --> main2.py:10:50
+           |
+        10 | pair = pytest.mark.parametrize("e, f", [([e=]5, [f=]6)])
+           |                                                  ^
+        "#);
+    }
+
+    /// a call is a mark, and a value a `pytest.param`, by what it resolves to, not by how it is
+    /// spelled: a `parametrize` method of another object is an ordinary call, and so is a
+    /// function named `param`
+    #[test]
+    fn a_parametrize_mark_is_known_by_resolution() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            from pytest import mark
+
+            class Marks:
+                def parametrize(self, argnames: str, argvalues: list[object]) -> object: ...
+
+            def param(*values: object) -> object: ...
+
+            marks = Marks()
+
+            @marks.parametrize("a, b", [(1, 2)])
+            def test_other(a, b): ...
+
+            @mark.parametrize("a, b", [(1, 2), param(3, 4)])
+            def test_aliased(a, b): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&parametrize_settings()), @r#"
+
+        from pytest import mark
+
+        class Marks:
+            def parametrize(self, argnames: str, argvalues: list[object]) -> object: ...
+
+        def param(*values: object) -> object: ...
+
+        marks = Marks()
+
+        @marks.parametrize([argnames=]"a, b", [argvalues=][(1, 2)])
+        def test_other(a, b): ...
+
+        @mark.parametrize("a, b", [([a=]1, [b=]2), param(3, 4)])
+        def test_aliased(a, b): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:5:27
+          |
+        5 |     def parametrize(self, argnames: str, argvalues: list[object]) -> object: ...
+          |                           ^^^^^^^^
+        info: Source
+          --> main2.py:11:21
+           |
+        11 | @marks.parametrize([argnames=]"a, b", [argvalues=][(1, 2)])
+           |                     ^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:5:42
+          |
+        5 |     def parametrize(self, argnames: str, argvalues: list[object]) -> object: ...
+          |                                          ^^^^^^^^^
+        info: Source
+          --> main2.py:11:40
+           |
+        11 | @marks.parametrize([argnames=]"a, b", [argvalues=][(1, 2)])
+           |                                        ^^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> test_example.py:14:20
+           |
+        14 | @mark.parametrize("a, b", [(1, 2), param(3, 4)])
+           |                    ^
+        info: Source
+          --> main2.py:14:30
+           |
+        14 | @mark.parametrize("a, b", [([a=]1, [b=]2), param(3, 4)])
+           |                              ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> test_example.py:14:23
+           |
+        14 | @mark.parametrize("a, b", [(1, 2), param(3, 4)])
+           |                       ^
+        info: Source
+          --> main2.py:14:37
+           |
+        14 | @mark.parametrize("a, b", [([a=]1, [b=]2), param(3, 4)])
+           |                                     ^
+
+        ---------------------------------------------
+        info[inlay-hint-edit]: Inlay hint edits
+        --> test_example.py:1:1
+           |
+        10 |
+           - @marks.parametrize("a, b", [(1, 2)])
+        11 + @marks.parametrize(argnames="a, b", argvalues=[(1, 2)])
+        12 | def test_other(a, b): ...
+           |
+        "#);
+    }
+
+    /// with the hints off, a mark's call is hinted as any other call is
+    #[test]
+    fn a_parametrize_mark_without_its_hints_is_an_ordinary_call() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize("a, b", [(1, 2)])
+            def test_pair(a, b): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            call_argument_names: true,
+            ..InlayHintSettings::none()
+        }), @r#"
+
+        import pytest
+
+        @pytest.mark.parametrize([argnames=]"a, b", [argvalues=][(1, 2)])
+        def test_pair(a, b): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> site-packages/_pytest/mark/structures.pyi:16:9
+           |
+        16 |         argnames: str | Sequence[str],
+           |         ^^^^^^^^
+        info: Source
+         --> main2.py:4:27
+          |
+        4 | @pytest.mark.parametrize([argnames=]"a, b", [argvalues=][(1, 2)])
+          |                           ^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> site-packages/_pytest/mark/structures.pyi:17:9
+           |
+        17 |         argvalues: Iterable[object],
+           |         ^^^^^^^^^
+        info: Source
+         --> main2.py:4:46
+          |
+        4 | @pytest.mark.parametrize([argnames=]"a, b", [argvalues=][(1, 2)])
+          |                                              ^^^^^^^^^
+
+        ---------------------------------------------
+        info[inlay-hint-edit]: Inlay hint edits
+        --> test_example.py:1:1
+          |
+        3 |
+          - @pytest.mark.parametrize("a, b", [(1, 2)])
+        4 + @pytest.mark.parametrize(argnames="a, b", argvalues=[(1, 2)])
+        5 | def test_pair(a, b): ...
+          |
+        "#);
+    }
+
+    /// a hint goes to where the mark's `argnames` writes its name, or to the whole string where
+    /// the string's text is not its value, and sits before the parentheses around a value
+    #[test]
+    fn a_parametrize_hint_goes_to_where_its_name_is_written() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize("\x61, b", [((1), (2))])
+            def test_escaped(a, b): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&parametrize_settings()), @r#"
+
+        import pytest
+
+        @pytest.mark.parametrize("/x61, b", [([a=](1), [b=](2))])
+        def test_escaped(a, b): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:4:26
+          |
+        4 | @pytest.mark.parametrize("/x61, b", [((1), (2))])
+          |                          ^^^^^^^^^
+        info: Source
+         --> main2.py:4:40
+          |
+        4 | @pytest.mark.parametrize("/x61, b", [([a=](1), [b=](2))])
+          |                                        ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:4:26
+          |
+        4 | @pytest.mark.parametrize("/x61, b", [((1), (2))])
+          |                          ^^^^^^^^^
+        info: Source
+         --> main2.py:4:49
+          |
+        4 | @pytest.mark.parametrize("/x61, b", [([a=](1), [b=](2))])
+          |                                                 ^
+        "#);
+    }
+
+    /// only the sets the range asked about reaches are hinted
+    #[test]
+    fn a_parametrize_mark_hints_the_sets_in_range() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize(
+                "a, b",
+                [
+                    (1, 2),
+                    <START>(3, 4),<END>
+                    (5, 6),
+                ],
+            )
+            def test_pair(a, b): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&parametrize_settings()), @r#"
+
+        import pytest
+
+        @pytest.mark.parametrize(
+            "a, b",
+            [
+                (1, 2),
+                ([a=]3, [b=]4),
+                (5, 6),
+            ],
+        )
+        def test_pair(a, b): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:5:6
+          |
+        5 |     "a, b",
+          |      ^
+        info: Source
+         --> main2.py:8:11
+          |
+        8 |         ([a=]3, [b=]4),
+          |           ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> test_example.py:5:9
+          |
+        5 |     "a, b",
+          |         ^
+        info: Source
+         --> main2.py:8:18
+          |
+        8 |         ([a=]3, [b=]4),
+          |                  ^
         "#);
     }
 

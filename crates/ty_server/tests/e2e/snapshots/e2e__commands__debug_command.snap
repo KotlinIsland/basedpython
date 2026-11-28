@@ -19,6 +19,7 @@ Settings: WorkspaceSettings {
     inlay_hints: InlayHintSettings {
         variable_types: true,
         call_argument_names: true,
+        parametrize_argument_names: true,
         inferred_raises: true,
         inferred_variance: true,
         inferred_reification: true,

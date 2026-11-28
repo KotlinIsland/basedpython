@@ -21,6 +21,7 @@ use ruff_db::files::FilePath;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast, HasNodeIndex};
+use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 use rustc_hash::FxHashSet;
 use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::definition::{Definition, DefinitionKind};
@@ -2253,28 +2254,61 @@ pub(in crate::types) fn injected_parameter_type<'db>(
 /// list/tuple of string literals — into the parametrized names. `None` when
 /// the argnames are not a static string literal (dynamic → not checkable).
 fn parametrize_names(argnames: &ast::Expr) -> Option<Vec<Name>> {
-    fn names_from_elements(elements: &[ast::Expr]) -> Option<Vec<Name>> {
+    Some(
+        parametrize_written_names(argnames)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect(),
+    )
+}
+
+/// the names [`parametrize_names`] reads from `argnames`, each with where it is written: its own
+/// text where a string of one part without escapes holds it, and the whole string otherwise
+fn parametrize_written_names(argnames: &ast::Expr) -> Option<Vec<(Name, TextRange)>> {
+    /// the range of the text of `literal`, when each character of its value is one written there
+    fn verbatim_content(literal: &ast::ExprStringLiteral) -> Option<TextRange> {
+        let [part] = literal.value.as_slice() else {
+            return None;
+        };
+        let content = ast::StringLikePart::String(part).content_range();
+        (part.value.len() == content.len().to_usize()).then_some(content)
+    }
+
+    fn names_from_elements(elements: &[ast::Expr]) -> Option<Vec<(Name, TextRange)>> {
         elements
             .iter()
             .map(|element| {
-                element
-                    .as_string_literal_expr()
-                    .map(|literal| Name::new(literal.value.to_str().trim()))
+                let literal = element.as_string_literal_expr()?;
+                Some((
+                    Name::new(literal.value.to_str().trim()),
+                    verbatim_content(literal).unwrap_or(literal.range()),
+                ))
             })
             .collect()
     }
 
     match argnames {
-        ast::Expr::StringLiteral(literal) => Some(
-            literal
-                .value
-                .to_str()
-                .split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(Name::new)
-                .collect(),
-        ),
+        ast::Expr::StringLiteral(literal) => {
+            let content = verbatim_content(literal);
+            let mut start = 0;
+            let mut names = Vec::new();
+            for segment in literal.value.to_str().split(',') {
+                let name = segment.trim();
+                let name_start = start + segment.len() - segment.trim_start().len();
+                start += segment.len() + 1;
+                if name.is_empty() {
+                    continue;
+                }
+                let range = content
+                    .and_then(|content| {
+                        let offset = TextSize::try_from(name_start).ok()?;
+                        Some(TextRange::at(content.start() + offset, name.text_len()))
+                    })
+                    .unwrap_or(literal.range());
+                names.push((Name::new(name), range));
+            }
+            Some(names)
+        }
         ast::Expr::List(list) => names_from_elements(&list.elts),
         ast::Expr::Tuple(tuple) => names_from_elements(&tuple.elts),
         _ => None,
@@ -2349,6 +2383,7 @@ mod marks;
 mod nodes;
 mod plugins;
 mod requesters;
+mod value_names;
 
 pub use arguments::ParameterSlot;
 pub(in crate::types) use arguments::requested_fixture_names;
@@ -2366,6 +2401,7 @@ pub use fixtures::{
     fixture_exposures_for_definition, pytest_global_plugin_files, pytest_registered_plugin_files,
 };
 pub use literal_requests::{LiteralFixtureRequest, literal_fixture_requests};
+pub use value_names::{ParametrizeMark, ParametrizedName, parametrize_mark};
 
 /// whether `definition` declares a fixture pytest certainly asks for on behalf of every test it
 /// serves, as `@pytest.fixture(autouse=True)` does

@@ -427,6 +427,7 @@ impl Combine for ConfigurationMap {
 pub struct InlayHintOptions {
     variable_types: Option<bool>,
     call_argument_names: Option<bool>,
+    parametrize_argument_names: Option<bool>,
     inferred_raises: Option<bool>,
     inferred_variance: Option<bool>,
     inferred_reification: Option<bool>,
@@ -462,6 +463,7 @@ impl InlayHintOptions {
         InlayHintSettings {
             variable_types: self.variable_types.unwrap_or(true),
             call_argument_names: self.call_argument_names.unwrap_or(true),
+            parametrize_argument_names: self.parametrize_argument_names.unwrap_or(true),
             inferred_raises: self.inferred_raises.unwrap_or(true),
             inferred_variance: self.inferred_variance.unwrap_or(true),
             inferred_reification: self.inferred_reification.unwrap_or(true),

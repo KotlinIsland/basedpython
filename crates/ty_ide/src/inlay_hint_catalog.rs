@@ -257,6 +257,16 @@ impl InlayHintKind {
                  argument.",
                 "def connect(host: str, port: int): ...\n\nconnect(\"localhost\", 8080)\n",
             ),
+            Self::ParametrizeArgumentName => about(
+                "Parametrize argument names",
+                Arguments,
+                Following,
+                "The name a pytest parametrize mark passes each value of a parameter set to the \
+                 test by, before the value.",
+                "import pytest\n\n\
+                 @pytest.mark.parametrize(\"base, square\", [(2, 4), pytest.param(3, 9, id=\"three\")])\n\
+                 def test_square(base, square):\n    assert base * base == square\n",
+            ),
             Self::ImplicitParameter => about(
                 "Implicit parameters",
                 Arguments,
@@ -483,6 +493,7 @@ pub const INLAY_HINT_CATALOG: &[AnyInlayHintKind] = {
         Source(K::NumericPromotion),
         // arguments
         Source(K::CallArgumentName),
+        Source(K::ParametrizeArgumentName),
         Source(K::ImplicitParameter),
         Source(K::ImplicitSelf),
         Source(K::ImplicitArgument),
@@ -533,8 +544,9 @@ const BASEDPYTHON_UI: &[(&str, &str)] = &[
 ];
 
 /// a stand-in for pytest, installed where the examples import it from. the checker knows a fixture
-/// by the module that declares `fixture`, and reads the plugins of a session from the core plugins
-/// pytest's configuration module names, of which this names none
+/// by the module that declares `fixture`, a mark by the module that declares `MarkGenerator`, and
+/// reads the plugins of a session from the core plugins pytest's configuration module names, of
+/// which this names none
 pub(crate) const PYTEST: &[(&str, &str)] = &[
     ("_pytest/__init__.pyi", ""),
     (
@@ -549,8 +561,33 @@ pub(crate) const PYTEST: &[(&str, &str)] = &[
          class FixtureRequest: ...\n",
     ),
     (
+        "_pytest/mark/__init__.pyi",
+        "from typing import Any\n\n\
+         from .structures import ParameterSet\n\n\
+         def param(*values: object, marks: Any = ..., id: str | None = ...) -> ParameterSet: ...\n",
+    ),
+    (
+        "_pytest/mark/structures.pyi",
+        "from typing import Any, Iterable, Sequence, TypeVar, overload\n\n\
+         Markable = TypeVar(\"Markable\")\n\n\
+         class ParameterSet: ...\n\n\
+         class MarkDecorator:\n    \
+         @overload\n    def __call__(self, arg: Markable) -> Markable: ...\n    \
+         @overload\n    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...\n\n\
+         class _ParametrizeMarkDecorator(MarkDecorator):\n    \
+         def __call__(\n        self,\n        argnames: str | Sequence[str],\n        \
+         argvalues: Iterable[object],\n        *,\n        \
+         indirect: bool | Sequence[str] = ...,\n        ids: Any = ...,\n    \
+         ) -> MarkDecorator: ...\n\n\
+         class MarkGenerator:\n    parametrize: _ParametrizeMarkDecorator\n\n    \
+         def __getattr__(self, name: str) -> MarkDecorator: ...\n",
+    ),
+    (
         "pytest/__init__.pyi",
-        "from _pytest.fixtures import FixtureRequest as FixtureRequest, fixture as fixture\n",
+        "from _pytest.fixtures import FixtureRequest as FixtureRequest, fixture as fixture\n\
+         from _pytest.mark import param as param\n\
+         from _pytest.mark.structures import MarkGenerator\n\n\
+         mark: MarkGenerator\n",
     ),
 ];
 
