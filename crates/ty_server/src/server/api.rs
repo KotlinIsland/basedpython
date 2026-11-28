@@ -30,7 +30,7 @@ pub(crate) use diagnostics::{
     publish_settings_diagnostics,
 };
 pub(crate) use requests::SuspendedWorkspaceRequestKind;
-pub(in crate::server) use requests::{check_static_test_items, warm_django_structure};
+pub(in crate::server) use requests::{check_edited_test_items, warm_django_structure};
 use ruff_db::panic::PanicError;
 
 /// Processes a request from the client to the server.

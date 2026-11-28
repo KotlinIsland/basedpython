@@ -104,12 +104,58 @@ struct State {
     /// the last generation given to a collection asked for, of any project: a project added
     /// again never takes a number a collection of the one before it had
     generation: u64,
-    /// when to look at whether the answer read from the text changed
-    static_check: Option<Instant>,
-    /// that answer, the tests of each file by its uri, as last looked at
-    static_answer: Option<BTreeMap<String, serde_json::Value>>,
-    /// whether a look at it has read the tests of every file, pytest's included
-    read_every_file: bool,
+    /// when to look at whether an edit changed the answer
+    edit_check: Option<Instant>,
+    /// the answer for every file of every project as the client last knew it, which an edit is
+    /// looked at against, with the revision of the session it was put together at
+    known: Option<(u64, Known)>,
+    /// the answer for each file a request for it alone was answered with, by its uri, as the
+    /// client last knew it, which an edit of it is looked at against
+    known_alone: BTreeMap<String, KnownAlone>,
+}
+
+/// a file a request for it alone was answered with
+#[derive(Debug)]
+struct KnownAlone {
+    /// the revision of the session the answer was put together at
+    revision: u64,
+    /// where the request asked for the tests to be taken from
+    asked: Option<TestCollection>,
+    file: KnownFile,
+}
+
+/// the files of a whole-project answer, by their uris
+pub(crate) type Known = BTreeMap<String, KnownFile>;
+
+/// a file of a whole-project answer
+#[derive(Debug, PartialEq)]
+pub(crate) struct KnownFile {
+    /// the generation of the collection its tests are pytest's from, `None` for tests read from
+    /// the text
+    pub(crate) collection: Option<u64>,
+    /// the file as the answer has it
+    pub(crate) file: serde_json::Value,
+    /// a hash of the file's text, see [`text_hash`]
+    pub(crate) text: u64,
+}
+
+impl KnownFile {
+    /// whether an edit changed the file from `before` to `after`, either absent from the answer.
+    /// from the one collection, that is whether the answer differs. a collection that finished
+    /// between the two changed the answer too, which the client is told of as it finishes, so
+    /// across collections it is whether the text differs, which its finishing tells nothing of.
+    /// only a collection starts or stops collecting a file, and only the text takes a file out of
+    /// the tests read from it or puts it in
+    fn edited(before: Option<&KnownFile>, after: Option<&KnownFile>) -> bool {
+        match (before, after) {
+            (Some(before), Some(after)) if before.collection == after.collection => {
+                before.file != after.file
+            }
+            (Some(before), Some(after)) => before.text != after.text,
+            (Some(only), None) | (None, Some(only)) => only.collection.is_none(),
+            (None, None) => false,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -236,6 +282,8 @@ pub(crate) struct CollectionError {
 /// what a request answers from: the last collection of a project, and whether another is coming
 pub(crate) struct ProjectView {
     pub(crate) result: Option<Arc<Collected>>,
+    /// the generation of the collection `result` is from
+    pub(crate) settled: u64,
     /// the generation of the collection coming, which the client is told of once it has finished
     pub(crate) coming: Option<u64>,
 }
@@ -279,12 +327,12 @@ impl TestCollections {
     }
 
     /// a client asked for the tests: from now on it is told when they change. the first time, the
-    /// answer read from the text is looked at soon, to know when it changes
+    /// answer is looked at soon, to know when an edit changes it
     pub(crate) fn asked(&self, now: Instant) {
         let mut state = self.state();
         if !state.asked {
             state.asked = true;
-            state.static_check = Some(now);
+            state.edit_check = Some(now);
         }
     }
 
@@ -315,11 +363,13 @@ impl TestCollections {
         let Some(project) = state.projects.get(key) else {
             return ProjectView {
                 result: None,
+                settled: 0,
                 coming: None,
             };
         };
         ProjectView {
             result: project.result.clone(),
+            settled: project.settled,
             coming: project
                 .due
                 .as_ref()
@@ -352,15 +402,6 @@ impl TestCollections {
         }
         project.owed = Some(project.owed.map_or(generation, |owed| owed.max(generation)));
         false
-    }
-
-    /// the last collection of the project registered under `key`, `None` before the first has
-    /// finished
-    pub(crate) fn peek(&self, key: &SystemPath) -> Option<Arc<Collected>> {
-        self.state()
-            .projects
-            .get(key)
-            .and_then(|project| project.result.clone())
     }
 
     /// asks for a collection of the project registered under `key` at `at`, in place of any
@@ -542,69 +583,78 @@ impl TestCollections {
         self.state().projects.retain(|key, _| keys.contains(key));
     }
 
-    /// when the main loop next has a collection to start, or the answer read from the text to
-    /// look at
+    /// when the main loop next has a collection to start, or the answer to look at for an edit
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         let state = self.state();
         state
             .projects
             .values()
             .filter_map(|project| project.due.as_ref().map(|due| due.at))
-            .chain(state.static_check)
+            .chain(state.edit_check)
             .min()
     }
 
-    /// the session changed: the answer read from the text is looked at again [`DEBOUNCE`] after
-    /// the last change, once a client has asked for the tests
+    /// the session changed: the answer is looked at again [`DEBOUNCE`] after the last change, once
+    /// a client has asked for the tests
     pub(crate) fn revision_changed(&self, now: Instant) {
         let mut state = self.state();
         if state.asked {
-            state.static_check = Some(now + DEBOUNCE);
+            state.edit_check = Some(now + DEBOUNCE);
         }
     }
 
-    /// whether a look at the answer read from the text has read the tests of every file
-    pub(crate) fn has_read_every_file(&self) -> bool {
-        self.state().read_every_file
-    }
-
-    /// a look at the answer read from the text read the tests of every file
-    pub(crate) fn read_every_file(&self) {
-        self.state().read_every_file = true;
-    }
-
-    /// whether the answer read from the text is due to be looked at, which this takes
-    pub(crate) fn take_static_check(&self, now: Instant) -> bool {
+    /// whether the answer is due to be looked at for an edit, which this takes
+    pub(crate) fn take_edit_check(&self, now: Instant) -> bool {
         let mut state = self.state();
-        match state.static_check {
+        match state.edit_check {
             Some(at) if at <= now => {
-                state.static_check = None;
+                state.edit_check = None;
                 true
             }
             _ => false,
         }
     }
 
-    /// keeps `answer`, the answer read from the text, and tells the client when it differs from
-    /// the one kept before: of the file whose tests alone changed, or of the project
-    pub(crate) fn replace_static_answer(
+    /// keeps `known`, the whole-project answer as the text now makes it, when the client was given
+    /// one, and `alone`, each file a request for it alone was answered with as the text now makes
+    /// it, and tells the client when an edit changed them from those kept before: of the file an
+    /// edit alone changed, or of the project
+    /// a whole-project answer put together at an earlier revision of the session than the one kept
+    /// is not looked at, nor kept
+    pub(crate) fn replace_known(
         &self,
-        answer: BTreeMap<String, serde_json::Value>,
+        revision: u64,
+        known: Option<Known>,
+        alone: Vec<(String, KnownFile)>,
         client: &Client,
     ) {
         let mut state = self.state();
-        let Some(previous) = state.static_answer.replace(answer) else {
-            return;
-        };
-        let Some(current) = &state.static_answer else {
-            return;
-        };
-        let changed: BTreeSet<&String> = previous
-            .iter()
-            .filter(|(uri, items)| current.get(*uri) != Some(items))
-            .map(|(uri, _)| uri)
-            .chain(current.keys().filter(|uri| !previous.contains_key(*uri)))
-            .collect();
+        let mut changed: BTreeSet<String> = BTreeSet::new();
+        if let Some(known) = known
+            && let Some((kept, previous)) = &mut state.known
+            && *kept <= revision
+        {
+            changed.extend(
+                previous
+                    .keys()
+                    .chain(known.keys())
+                    .filter(|uri| KnownFile::edited(previous.get(*uri), known.get(*uri)))
+                    .cloned(),
+            );
+            *kept = revision;
+            *previous = known;
+        }
+        for (uri, file) in alone {
+            if let Some(kept) = state.known_alone.get_mut(&uri)
+                && kept.revision <= revision
+            {
+                if KnownFile::edited(Some(&kept.file), Some(&file)) {
+                    changed.insert(uri);
+                }
+                kept.revision = revision;
+                kept.file = file;
+            }
+        }
         let uri = match changed.len() {
             0 => return,
             1 => changed.first().and_then(|uri| uri.parse::<Uri>().ok()),
@@ -617,10 +667,57 @@ impl TestCollections {
         }
     }
 
-    /// keeps the answer read from the text a whole-project request answered with, which is what
-    /// the client knows of it
-    pub(crate) fn answered_static(&self, answer: BTreeMap<String, serde_json::Value>) {
-        self.state().static_answer = Some(answer);
+    /// keeps `known`, the files a whole-project request answered with, which is what the client
+    /// knows of them
+    /// put together at the session's `revision`, unless what is kept is of a later one
+    pub(crate) fn answered_known(&self, revision: u64, known: Known) {
+        let mut state = self.state();
+        if state
+            .known
+            .as_ref()
+            .is_none_or(|(kept, _)| *kept <= revision)
+        {
+            state.known = Some((revision, known));
+        }
+    }
+
+    /// whether the client knows of the answer for every file, which an edit is looked at against
+    pub(crate) fn knows_every_file(&self) -> bool {
+        self.state().known.is_some()
+    }
+
+    /// keeps `file`, the file of `uri` a request for it alone, asking for the tests to be taken
+    /// from `asked`, answered with, put together at the session's `revision`, unless what is kept
+    /// of it is of a later one
+    pub(crate) fn answered_alone(
+        &self,
+        uri: String,
+        revision: u64,
+        asked: Option<TestCollection>,
+        file: KnownFile,
+    ) {
+        let mut state = self.state();
+        let kept = state.known_alone.get(&uri);
+        if kept.is_none_or(|kept| kept.revision <= revision) {
+            state.known_alone.insert(
+                uri,
+                KnownAlone {
+                    revision,
+                    asked,
+                    file,
+                },
+            );
+        }
+    }
+
+    /// each file a request for it alone was answered with, and where that request asked for the
+    /// tests to be taken from
+    pub(crate) fn known_alone(&self) -> Vec<(String, Option<TestCollection>)> {
+        self.state()
+            .known_alone
+            .iter()
+            .map(|(uri, kept)| (uri.clone(), kept.asked))
+            .collect()
     }
 
     /// the projects whose collection is due at `now`, taken out of what is due
@@ -1454,9 +1551,9 @@ mod tests {
             Collected::Unavailable("gone".to_owned()),
             &sender,
         );
-        assert_eq!(collections.peek(key), None);
+        assert_eq!(collections.view(key).result, None);
         collections.finish(key, added.generation, found(), &sender);
-        assert_eq!(collections.peek(key).as_deref(), Some(&found()));
+        assert_eq!(collections.view(key).result.as_deref(), Some(&found()));
     }
 
     /// a request that answered a collection was coming, which a later request ended before the

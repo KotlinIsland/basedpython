@@ -657,12 +657,12 @@ impl Session {
         }
     }
 
-    /// starts each test collection that is due, and asks for the answer read from the text to be
-    /// looked at again when that is due
+    /// starts each test collection that is due, and asks for the answer to be looked at for an
+    /// edit when that is due
     pub(crate) fn start_due_test_work(&self, client: &Client) {
         let now = std::time::Instant::now();
-        if self.test_collections.take_static_check(now) {
-            client.queue_action(Action::CheckStaticTestItems);
+        if self.test_collections.take_edit_check(now) {
+            client.queue_action(Action::CheckEditedTestItems);
         }
         // the files of a directory added are the project's from the change that added it
         let holds_module = |key: &SystemPath, directory: &SystemPath| {

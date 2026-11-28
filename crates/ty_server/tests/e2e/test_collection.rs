@@ -200,6 +200,23 @@ fn ids(items: &Value) -> Vec<String> {
         .collect()
 }
 
+/// waits for the client to be told to ask about the whole project again, after any news of one
+/// file alone: a file written and not collected yet is `unsaved`, which the client is told of
+/// before the collection comes
+fn whole_project_news(server: &mut TestServer) {
+    let started = std::time::Instant::now();
+    loop {
+        let left = Duration::from_secs(10).saturating_sub(started.elapsed());
+        let told = server
+            .try_await_notification::<TestItemsChanged>(Some(left))
+            .expect("the client is told to ask about the whole project");
+        if told == json!({}) {
+            return;
+        }
+        assert!(told["uri"].is_string(), "{told:#}");
+    }
+}
+
 /// how many collections the stand-in ran
 fn collections(server: &TestServer) -> Vec<String> {
     std::fs::read_to_string(server.file_path("by/collections").as_std_path())
@@ -622,6 +639,47 @@ fn a_save_collects_the_project_again_and_tells_the_client() -> Result<()> {
     Ok(())
 }
 
+/// an edit left unsaved changes what pytest collected from the file, which is `unsaved` and at the
+/// declarations the text has, and the client is told, for that file, though nothing is collected
+#[test]
+fn an_unsaved_edit_of_a_collected_file_tells_the_client() -> Result<()> {
+    let builder = builder(&json!({}), None)?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+
+    server.open_text_document("project/tests/test_a.py", TEST_A, 1);
+    server.change_text_document(
+        "project/tests/test_a.py",
+        vec![
+            TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
+                TextDocumentContentChangeWholeDocument {
+                    text: format!("\n\n{TEST_A}"),
+                },
+            ),
+        ],
+        2,
+    );
+    let changed = server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told the file's tests changed");
+    let uri = server.file_uri("project/tests/test_a.py");
+    assert_eq!(changed, json!({ "uri": uri.as_str() }));
+
+    let alone = server
+        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .expect("an answer");
+    assert_eq!(alone["files"][0]["unsaved"], json!(true), "{alone:#}");
+    assert_eq!(
+        outline(&alone["files"][0]["tests"])[..2],
+        ["function test_one @ 5", "function check_two @ -"],
+        "{alone:#}"
+    );
+    assert_eq!(collections(&server), ["collect"]);
+    Ok(())
+}
+
 /// the files are in pytest's order, which a hook may have changed: each where its first test is,
 /// whatever the files are called, and one that only failed to collect after them
 #[test]
@@ -809,10 +867,7 @@ fn a_save_collects_the_files_that_import_the_file_saved() -> Result<()> {
     server.write_file("project/tests/test_a.py", &renamed)?;
     server.open_text_document("project/tests/test_a.py", &renamed, 1);
     server.save_text_document("project/tests/test_a.py");
-    let changed = server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
-        .expect("the client is told the tests changed");
-    assert_eq!(changed, json!({}));
+    whole_project_news(&mut server);
 
     let all = settled(&mut server, &json!({}));
     let tests: Vec<Vec<String>> = all["files"]
@@ -1180,10 +1235,7 @@ fn the_news_a_request_waited_for_is_of_the_whole_project() -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
-    let told = server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
-        .expect("the client is told the collection has come");
-    assert_eq!(told, json!({}));
+    whole_project_news(&mut server);
     Ok(())
 }
 
@@ -1255,6 +1307,118 @@ fn the_news_follows_the_response_to_the_request_that_caused_it() -> Result<()> {
         "{arrivals:?}"
     );
     std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    Ok(())
+}
+
+/// changes the whole text of `path`, open in `server`, to `text`, as the client's edit `version`
+fn edit(server: &mut TestServer, path: &str, text: &str, version: i32) {
+    server.change_text_document(
+        path,
+        vec![
+            TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
+                TextDocumentContentChangeWholeDocument {
+                    text: text.to_owned(),
+                },
+            ),
+        ],
+        version,
+    );
+}
+
+/// takes every `by/testItemsChanged` the server sends until it has sent none for a while
+fn drain_news(server: &mut TestServer) {
+    while server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_millis(700)))
+        .is_ok()
+    {}
+}
+
+/// asks about `uri` alone until the stand-in has run `count` collections and no collection is
+/// coming
+fn until_collected_asking_about(server: &mut TestServer, uri: &Uri, count: usize) {
+    let started = std::time::Instant::now();
+    loop {
+        let answer = server
+            .send_request_await::<TestItems>(json!({ "uri": uri }))
+            .expect("an answer");
+        if collections(server).len() >= count && answer["collecting"] == json!(false) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{count} collections never came"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// an edit of a file pytest collected is told of whichever collection finished before it: one the
+/// client asked about one file of only, and one that finished between the edit and the look at
+/// it, though neither changed what was collected
+#[test]
+fn an_edit_is_told_of_after_any_collection() -> Result<()> {
+    let builder = builder(&json!({}), None)?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+    let uri = server.file_uri("project/tests/test_a.py");
+    server.open_text_document("project/tests/test_a.py", TEST_A, 1);
+
+    server.save_text_document("project/tests/test_a.py");
+    until_collected_asking_about(&mut server, &uri, 2);
+    drain_news(&mut server);
+    edit(
+        &mut server,
+        "project/tests/test_a.py",
+        &format!("\n{TEST_A}"),
+        2,
+    );
+    server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told of the edit after a collection it asked about one file of");
+
+    std::fs::write(server.file_path("by/hold").as_std_path(), "")?;
+    server.save_text_document("project/tests/test_a.py");
+    let started = std::time::Instant::now();
+    while collections(&server).len() < 3 {
+        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    edit(
+        &mut server,
+        "project/tests/test_a.py",
+        &format!("\n\n{TEST_A}"),
+        3,
+    );
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told of the edit a collection finished after");
+    drain_news(&mut server);
+    Ok(())
+}
+
+/// an edit right after the client's first answer, of one file, is told of
+#[test]
+fn an_edit_right_after_a_first_answer_of_one_file_is_told_of() -> Result<()> {
+    let builder = builder(&json!({}), Some(json!({"testCollection": "static"})))?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    server.open_text_document("project/tests/test_a.py", TEST_A, 1);
+    let uri = server.file_uri("project/tests/test_a.py");
+    server
+        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .expect("an answer");
+    edit(
+        &mut server,
+        "project/tests/test_a.py",
+        &format!("{TEST_A}\n\ndef test_added():\n    pass\n"),
+        2,
+    );
+    let changed = server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told of the edit");
+    assert_eq!(changed, json!({ "uri": uri.as_str() }));
     Ok(())
 }
 

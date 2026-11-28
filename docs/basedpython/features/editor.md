@@ -1920,10 +1920,11 @@ passes is left as it is
 
 a request never waits for a collection. it answers from the last one, with `collecting` `true`
 while another is coming, and before the first has finished it reads every file's tests from the
-text. the server sends `by/testItemsChanged` once a collection changed the answer, and after
-each answer that said one was coming, once it has come: with the `uri` of the file when the
-tests of that file were all that changed, and with none when the client should ask about the
-whole project again. a client is sent it only once it has asked for the tests. `initialize`
+text. the server sends `by/testItemsChanged` once a collection changed the answer, after each
+answer that said one was coming, once it has come, and once an edit, saved or not, changed it,
+as an edit of a file pytest collected makes the file `unsaved` and puts its tests at the
+declarations its text has: with the `uri` of the file when the tests of that file were all that
+changed, and with none when the client should ask about the whole project again. a client is sent it only once it has asked for the tests. `initialize`
 says the server sends it, and takes `testCollection` in a request, with `testItemsChanged`
 `true` under `experimental`
 
@@ -1999,8 +2000,7 @@ does not ask, and moves nothing, but for one that asks for `"pytest"` while the 
 from the text, which needs a collection and takes them to pytest's collection as a request for
 every file would. so in a session whose setting is `"static"`, a request for one file asking for
 `"pytest"` and a request for every file asking for nothing take the tests back and forth, and
-each ends the collection the other started. with the tests read from the text, the
-server sends `by/testItemsChanged` once an edit changes them, for the file they changed in
+each ends the collection the other started
 
 ### the autouse fixtures of a test
 

@@ -212,11 +212,11 @@ impl Server {
                     }
 
                     // a shutdown cancels the looking, which would ask for it again
-                    Action::CheckStaticTestItems if self.session.is_shutdown_requested() => {}
+                    Action::CheckEditedTestItems if self.session.is_shutdown_requested() => {}
 
-                    Action::CheckStaticTestItems => {
+                    Action::CheckEditedTestItems => {
                         match scheduler.dispatch(
-                            api::check_static_test_items(),
+                            api::check_edited_test_items(),
                             &mut self.session,
                             &client,
                         ) {
@@ -569,9 +569,9 @@ pub(crate) enum Action {
     /// `requests::django_structure::warm`
     WarmDjangoStructure,
 
-    /// look at whether the tests read from the text changed, see
-    /// `requests::test_items::check_static`
-    CheckStaticTestItems,
+    /// look at whether an edit changed the answer to `by/testItems`, see
+    /// `requests::test_items::check_edits`
+    CheckEditedTestItems,
 
     /// tell the client the answer to `by/testItems` changed, for the file or for the whole
     /// project, after the answers queued before it, see `session::test_collection`

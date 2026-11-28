@@ -25,7 +25,7 @@
 //! declarations, and which of them pytest collects depends on inheritance, constructors, fixtures
 //! and `__test__` flags that only the checker can resolve.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -53,7 +53,7 @@ use crate::server::api::traits::{
 use crate::server::schedule::{BackgroundSchedule, Task};
 use crate::session::client::Client;
 use crate::session::test_collection::{
-    Collected, CollectedFile, Found, Node, NodeKind, ProjectView, text_hash,
+    Collected, CollectedFile, Found, Known, KnownFile, Node, NodeKind, ProjectView, text_hash,
 };
 use crate::session::{Session, SessionSnapshot, TestCollection};
 use crate::system::file_to_uri;
@@ -285,14 +285,8 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
         answer.collection_unavailable = Some(UNTRUSTED.to_owned());
     }
     if let Some(uri) = params.uri {
-        let held = project_file(snapshot, &uri).and_then(|(db, file)| {
-            let (key, _) = snapshot
-                .projects_with_keys()
-                .find(|(_, project)| std::ptr::eq(*project, db))?;
-            Some((key, db, file))
-        });
         // a file no project holds is no project's test file, and in no file of the answer
-        let Some((key, db, file)) = held else {
+        let Some((key, db, file)) = held(snapshot, &uri) else {
             return Answered {
                 response: answer.into_response(),
                 coming,
@@ -301,29 +295,17 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
         };
         let source = source(key);
         answer.note(&source);
-        let test_file = match (source.found(), ty_ide::test_runner(db, file)) {
-            (Some(found), TestRunner::Pytest) => {
-                let collected = file
-                    .path(db)
-                    .as_system_path()
-                    .and_then(|path| found.files.get(path));
-                match collected {
-                    Some(collected) => pytest_file(db, file, uri, collected, encoding),
-                    None => TestFile {
-                        runner: runner(db, file),
-                        manage: manage(db, file),
-                        uri,
-                        source: PYTEST.to_owned(),
-                        unsaved: false,
-                        tests: Vec::new(),
-                    },
-                }
-            }
-            _ => static_file(db, file, uri, encoding),
-        };
+        let test_file = file_alone(db, file, uri.clone(), &source, encoding);
         if let Some(found) = source.found() {
             answer.errors(found);
         }
+        // what the client now knows of the file, which an edit of it is looked at against
+        collections.answered_alone(
+            uri.to_string(),
+            snapshot.revision(),
+            params.test_collection,
+            known_file(db, file, &test_file, &source),
+        );
         answer.files.push(test_file);
         return Answered {
             response: answer.into_response(),
@@ -332,12 +314,91 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
         };
     }
 
-    let mut static_answer = BTreeMap::new();
-    // pytest's files in the order of their first items, after the project's they are of
+    let sources: Vec<Source> = snapshot
+        .projects_with_keys()
+        .map(|(key, _)| source(key))
+        .collect();
+    let known = every_file(snapshot, encoding, &sources, &mut answer);
+    // what the client now knows of every file
+    collections.answered_known(snapshot.revision(), known);
+    Answered {
+        response: answer.into_response(),
+        coming,
+        tell,
+    }
+}
+
+/// the project that holds the file of `uri`, as the session registers it, its database and the
+/// file, `None` for a file no project holds
+fn held<'a>(
+    snapshot: &'a SessionSnapshot,
+    uri: &Uri,
+) -> Option<(&'a SystemPath, &'a ProjectDatabase, File)> {
+    let (db, file) = project_file(snapshot, uri)?;
+    let (key, _) = snapshot
+        .projects_with_keys()
+        .find(|(_, project)| std::ptr::eq(*project, db))?;
+    Some((key, db, file))
+}
+
+/// `file`, as a request for it alone answers it, its tests from `source`
+fn file_alone(
+    db: &ProjectDatabase,
+    file: File,
+    uri: Uri,
+    source: &Source,
+    encoding: PositionEncoding,
+) -> TestFile {
+    match (source.found(), ty_ide::test_runner(db, file)) {
+        (Some(found), TestRunner::Pytest) => {
+            let collected = file
+                .path(db)
+                .as_system_path()
+                .and_then(|path| found.files.get(path));
+            match collected {
+                Some(collected) => pytest_file(db, file, uri, collected, encoding),
+                None => TestFile {
+                    runner: runner(db, file),
+                    manage: manage(db, file),
+                    uri,
+                    source: PYTEST.to_owned(),
+                    unsaved: false,
+                    tests: Vec::new(),
+                },
+            }
+        }
+        _ => static_file(db, file, uri, encoding),
+    }
+}
+
+/// what an answer tells the client of `test_file`, `file` as it answers it from `source`
+fn known_file(
+    db: &ProjectDatabase,
+    file: File,
+    test_file: &TestFile,
+    source: &Source,
+) -> KnownFile {
+    KnownFile {
+        collection: source.collection().filter(|_| test_file.source == PYTEST),
+        file: serde_json::to_value(test_file).unwrap_or_default(),
+        text: text_hash(source_text(db, file).as_str()),
+    }
+}
+
+/// puts every file of every project that holds a test or failed to collect into `answer`, with the
+/// tests of each project from its place in `sources`: pytest's files in the order of their first
+/// items, after the project's they are of, and then the files read from the text by their uris.
+/// says what the answer tells the client of each file
+fn every_file(
+    snapshot: &SessionSnapshot,
+    encoding: PositionEncoding,
+    sources: &[Source],
+    answer: &mut Answer,
+) -> Known {
     let mut collected_files = Vec::new();
-    for (project, (key, db)) in snapshot.projects_with_keys().enumerate() {
-        let source = source(key);
-        answer.note(&source);
+    let mut read_files = Vec::new();
+    for ((project, (_, db)), source) in snapshot.projects_with_keys().enumerate().zip(sources) {
+        answer.note(source);
         let found = source.found();
         if let Some(found) = found {
             for (path, collected) in &found.files {
@@ -353,6 +414,7 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
                 collected_files.push((
                     (project, collected.order),
                     pytest_file(db, file, uri, collected, encoding),
+                    text_hash(source_text(db, file).as_str()),
                 ));
             }
             answer.errors(found);
@@ -368,35 +430,44 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
             let Some(uri) = file_to_uri(db, file) else {
                 continue;
             };
-            if let Ok(value) = serde_json::to_value(&tests) {
-                static_answer.insert(uri.to_string(), value);
-            }
-            answer.files.push(TestFile {
-                runner: runner(db, file),
-                manage: manage(db, file),
-                uri,
-                source: STATIC.to_owned(),
-                unsaved: false,
-                tests,
-            });
+            read_files.push((
+                TestFile {
+                    runner: runner(db, file),
+                    manage: manage(db, file),
+                    uri,
+                    source: STATIC.to_owned(),
+                    unsaved: false,
+                    tests,
+                },
+                text_hash(source_text(db, file).as_str()),
+            ));
         }
     }
-    // what the client now knows of the tests read from the text
-    collections.answered_static(static_answer);
-    // the files read from the text by their uris, after pytest's
-    answer
-        .files
-        .sort_by(|a, b| a.uri.as_str().cmp(b.uri.as_str()));
-    collected_files.sort_by_key(|(order, _)| *order);
-    answer.files.splice(
-        0..0,
-        collected_files.into_iter().map(|(_, test_file)| test_file),
-    );
-    Answered {
-        response: answer.into_response(),
-        coming,
-        tell,
+    collected_files.sort_by_key(|((project, order), _, _)| (*project, *order));
+    read_files.sort_by(|(a, _), (b, _)| a.uri.as_str().cmp(b.uri.as_str()));
+    let mut known = Known::new();
+    let files = collected_files
+        .into_iter()
+        .map(|((project, _), file, text)| (sources[project].collection(), file, text))
+        .chain(
+            read_files
+                .into_iter()
+                .map(|(file, text)| (None, file, text)),
+        );
+    for (collection, file, text) in files {
+        if let Ok(value) = serde_json::to_value(&file) {
+            known.insert(
+                file.uri.to_string(),
+                KnownFile {
+                    collection,
+                    file: value,
+                    text,
+                },
+            );
+        }
+        answer.files.push(file);
     }
+    known
 }
 
 /// what a project's tests are taken from
@@ -406,9 +477,11 @@ enum Source {
     /// read from the text, as pytest cannot collect them, for this reason
     Unavailable(String),
     /// pytest's collection: the last one, `None` before the first has finished, when the tests are
-    /// read from the text, and the generation of the one coming, if one is
+    /// read from the text, the generation of the collection it is, and the generation of the one
+    /// coming, if one is
     Pytest {
         result: Option<Arc<Collected>>,
+        settled: u64,
         coming: Option<u64>,
     },
 }
@@ -419,8 +492,17 @@ impl Source {
             Some(Collected::Unavailable(reason)) => Source::Unavailable(reason.clone()),
             _ => Source::Pytest {
                 result: view.result,
+                settled: view.settled,
                 coming: view.coming,
             },
+        }
+    }
+
+    /// the generation of the collection the tests are pytest's from, when they are
+    fn collection(&self) -> Option<u64> {
+        match self {
+            Source::Pytest { settled, .. } => self.found().map(|_| *settled),
+            Source::Static | Source::Unavailable(_) => None,
         }
     }
 
@@ -819,69 +901,92 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
     roots
 }
 
-/// looks at whether the tests read from the text changed since they were last looked at, in the
-/// files whose tests are read from it when nothing asks otherwise, and tells the client when they
-/// did. an edit cancels it, and the change it is asks for it again
-///
-/// until it has finished once, it reads the tests of every file, as a file pytest collected is at
-/// the places the text has for its tests: read while the first collection runs, they are not read
-/// by the first request that answers from it
-pub(in crate::server) fn check_static_test_items() -> Task {
+/// looks at whether an edit changed the answer since it was last looked at, and tells the client
+/// when it did: the tests read from the text, and what pytest collected from a file whose text
+/// now differs from the text it collected from, which is `unsaved` and at the declarations the
+/// text has. an edit cancels it, and the change it is asks for it again
+pub(in crate::server) fn check_edited_test_items() -> Task {
     Task::background(BackgroundSchedule::Worker, None, |session: &Session| {
         let snapshot = session.snapshot_session();
-        Box::new(move |client| check_static(&snapshot, client))
+        Box::new(move |client| check_edits(&snapshot, client))
     })
 }
 
-fn check_static(snapshot: &SessionSnapshot, client: &Client) {
-    let every_file = !snapshot.test_collections().has_read_every_file();
-    match ruff_db::panic::catch_unwind(|| static_answer(snapshot, every_file)) {
-        Ok(answer) => {
-            let collections = snapshot.test_collections();
-            if every_file {
-                collections.read_every_file();
-            }
-            collections.replace_static_answer(answer, client);
+fn check_edits(snapshot: &SessionSnapshot, client: &Client) {
+    let collections = snapshot.test_collections();
+    let answers = || {
+        let whole = collections
+            .knows_every_file()
+            .then(|| known_answer(snapshot));
+        (whole, files_alone(snapshot))
+    };
+    match ruff_db::panic::catch_unwind(answers) {
+        Ok((whole, alone)) => {
+            collections.replace_known(snapshot.revision(), whole, alone, client);
         }
         Err(error) if error.payload.downcast_ref::<salsa::Cancelled>().is_some() => {
-            tracing::debug!("Looking at the tests read from the text was cancelled");
+            tracing::debug!("Looking at the tests for an edit was cancelled");
         }
-        Err(error) => tracing::error!("Failed to look at the tests read from the text: {error}"),
+        Err(error) => tracing::error!("Failed to look at the tests for an edit: {error}"),
     }
 }
 
-/// the tests of each file whose tests are read from the text when nothing asks otherwise, by the
-/// file's uri, having read those of `every_file` too
-fn static_answer(
-    snapshot: &SessionSnapshot,
-    every_file: bool,
-) -> BTreeMap<String, serde_json::Value> {
+/// each file a request for it alone answered, as such a request, asking where that one did, would
+/// answer it now, from the collections that have finished, without asking for one. a file no
+/// project holds any more is nothing
+fn files_alone(snapshot: &SessionSnapshot) -> Vec<(String, KnownFile)> {
+    let collections = snapshot.test_collections();
+    let trusted = snapshot.is_workspace_trusted();
+    let setting = snapshot.global_settings().test_collection();
     let encoding = snapshot.position_encoding();
+    collections
+        .known_alone()
+        .into_iter()
+        .map(|(uri, asked)| {
+            let known = uri.parse::<Uri>().ok().and_then(|uri| {
+                let (key, db, file) = held(snapshot, &uri)?;
+                let wanted = asked.unwrap_or_else(|| collections.wanted(setting));
+                let source = if trusted && wanted == TestCollection::Pytest {
+                    Source::of(collections.view(key))
+                } else {
+                    Source::Static
+                };
+                let test_file = file_alone(db, file, uri, &source, encoding);
+                Some(known_file(db, file, &test_file, &source))
+            });
+            let nothing = || KnownFile {
+                collection: None,
+                file: serde_json::Value::Null,
+                text: 0,
+            };
+            (uri, known.unwrap_or_else(nothing))
+        })
+        .collect()
+}
+
+/// every file a whole-project request would answer now, from the collections that have finished,
+/// without asking for one
+fn known_answer(snapshot: &SessionSnapshot) -> Known {
     let collections = snapshot.test_collections();
     let pytest = snapshot.is_workspace_trusted()
         && collections.wanted(snapshot.global_settings().test_collection())
             == TestCollection::Pytest;
-    let mut answer = BTreeMap::new();
-    for (key, db) in snapshot.projects_with_keys() {
-        let collected =
-            pytest && matches!(collections.peek(key).as_deref(), Some(Collected::Found(_)));
-        for file in &db.project().files(db) {
-            let from_pytest = collected && ty_ide::test_runner(db, file) == TestRunner::Pytest;
-            if from_pytest && !every_file {
-                continue;
+    let sources: Vec<Source> = snapshot
+        .projects_with_keys()
+        .map(|(key, _)| {
+            if pytest {
+                Source::of(collections.view(key))
+            } else {
+                Source::Static
             }
-            let tests = test_items(db, file, encoding);
-            if from_pytest || tests.is_empty() {
-                continue;
-            }
-            if let Some(uri) = file_to_uri(db, file)
-                && let Ok(value) = serde_json::to_value(&tests)
-            {
-                answer.insert(uri.to_string(), value);
-            }
-        }
-    }
-    answer
+        })
+        .collect();
+    every_file(
+        snapshot,
+        snapshot.position_encoding(),
+        &sources,
+        &mut Answer::default(),
+    )
 }
 
 const CLASS: &str = "class";
