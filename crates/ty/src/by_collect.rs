@@ -8,8 +8,9 @@
 //!
 //! what it writes is always one json object, at the path it was given:
 //!
-//! - `{"unavailable": "<why>"}` when pytest cannot be run: the project does not check, so `by run`
-//!   runs none of it, the interpreter cannot import pytest, or its pytest is too old for by's plugin
+//! - `{"unavailable": "<why>"}` when pytest cannot be run: a `.by` module of the project does not
+//!   check, so `by run` runs none of it, the interpreter cannot import pytest, or its pytest is too
+//!   old for by's plugin
 //! - otherwise `{"items": [...], "errors": [...]}`, read by `ty_server`'s test collection, see
 //!   [`BY_COLLECT_SRC`]
 //!
@@ -92,8 +93,8 @@ pub(crate) fn cmd_collect_tests(
         Ok(Err(_)) => {
             return unavailable(
                 out,
-                "the project does not pass `by check`, and pytest collects its tests only as \
-                 `by run pytest` runs them, once it does",
+                "a `.by` module of the project does not pass `by check`, and pytest collects \
+                 the tests only as `by run pytest` runs them, once every one does",
             );
         }
         Err(error) => return unavailable(out, &format!("{error:#}")),

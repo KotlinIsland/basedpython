@@ -1971,8 +1971,9 @@ text by the server, which runs nothing. a file is one or the other, never both:
 
 when pytest cannot collect, the tests of every file are read from the text, and the answer says
 why as `collectionUnavailable`: the interpreter cannot import pytest, its pytest is older than
-8.0, or the project does not pass `by check`, as `by run` runs nothing of a project that does
-not. collecting imports every test module and `conftest`, which runs the project's code, so in a
+8.0, or a `.by` module of the project has an error `by check` reports. that is `by run`'s rule:
+it runs nothing of a project one of whose `.by` modules does not check, while an error in a `.py`
+module stops neither the run nor the collection. collecting imports every test module and `conftest`, which runs the project's code, so in a
 workspace the client does not trust (`untrustedWorkspace`) nothing is ever collected, and the
 answer says so the same way
 

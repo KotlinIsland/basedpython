@@ -821,14 +821,17 @@ fn before_the_first_collection_the_tests_are_read_from_the_text() -> Result<()> 
 }
 
 /// a module of the project changed on disk, one pytest collected nothing from among them,
-/// collects the project again: a fix that makes the project pass `by check` lets pytest collect
+/// collects the project again: a fix that makes a module pass `by check` lets pytest collect
 #[test]
 fn a_module_changed_on_disk_collects_the_project_again() -> Result<()> {
     let builder = builder(
-        &json!({"unavailable": "the project does not pass `by check`"}),
+        &json!({"unavailable": "a `.by` module of the project does not pass `by check`"}),
         None,
     )?
-    .with_file(SystemPath::new("project/src/helpers.py"), "x: int = ''\n")?;
+    .with_file(
+        SystemPath::new("project/src/helpers.by"),
+        "let x: int = ''\n",
+    )?;
     let answer = collected(&builder);
     write(&builder, "by/answer.2.json", &answer)?;
     let mut server = builder.build().wait_until_workspaces_are_initialized();
@@ -838,8 +841,8 @@ fn a_module_changed_on_disk_collects_the_project_again() -> Result<()> {
         "{unavailable:#}"
     );
 
-    server.write_file("project/src/helpers.py", "x: int = 1\n")?;
-    server.did_change_watched_file("project/src/helpers.py", lsp_types::FileChangeType::Changed);
+    server.write_file("project/src/helpers.by", "let x: int = 1\n")?;
+    server.did_change_watched_file("project/src/helpers.by", lsp_types::FileChangeType::Changed);
     server
         .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
         .expect("the client is told the tests changed");

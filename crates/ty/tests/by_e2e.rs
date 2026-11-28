@@ -22660,6 +22660,70 @@ fn the_server_says_why_pytest_cannot_collect() {
     assert_eq!(answer["files"][0]["tests"][0]["id"], "test_a", "{answer:#}");
 }
 
+/// pytest collects as `by run pytest` runs: an error `by check` reports in a `.py` module stops
+/// neither, and one in a `.by` module stops both, which the answer says
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_collects_what_by_run_runs() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    for (file, text, runs) in [
+        (
+            "tests/test_py.py",
+            "x: int = \"not an int\"\n\n\ndef test_py():\n    pass\n",
+            true,
+        ),
+        (
+            "tests/test_by.by",
+            "let x: int = \"not an int\"\n\n\ndef test_by():\n    pass\n",
+            false,
+        ),
+    ] {
+        let dir = tempdir().expect("tempdir");
+        let cache = tempdir().expect("tempdir");
+        collection_project(dir.path(), &python, "");
+        fs::write(dir.path().join(file), text).unwrap();
+        let checked = by_command()
+            .arg("check")
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to spawn by");
+        assert_eq!(checked.status.code(), Some(1), "{file}");
+        let ran = in_place(dir.path(), cache.path())
+            .args(["pytest", "-q", "-p", "no:cacheprovider"])
+            .output()
+            .expect("failed to spawn by");
+
+        let mut server = LspServer::start(dir.path(), cache.path());
+        let answer = server.settled_test_items(&serde_json::json!({}));
+        server.shutdown();
+        if runs {
+            assert!(
+                ran.status.success(),
+                "{}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            assert_eq!(answer.get("collectionUnavailable"), None, "{answer:#}");
+            assert_eq!(answer["files"][0]["source"], "pytest", "{answer:#}");
+        } else {
+            assert!(!ran.status.success());
+            assert!(
+                answer["collectionUnavailable"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with("a `.by` module of the project")),
+                "{answer:#}"
+            );
+            assert_eq!(answer["files"][0]["source"], "static", "{answer:#}");
+        }
+    }
+}
+
 /// a usage error, which stops pytest before it collects anything, is an error of the answer's own
 #[test]
 #[expect(
