@@ -481,7 +481,7 @@ fn usefixtures_strings<'db>(
 }
 
 /// the range of the content of `literal`, a string of one part, with the name it spells
-pub(super) fn single_part(literal: &ast::ExprStringLiteral) -> Option<(TextRange, Name)> {
+fn single_part(literal: &ast::ExprStringLiteral) -> Option<(TextRange, Name)> {
     let [part] = literal.value.as_slice() else {
         return None;
     };
@@ -543,19 +543,19 @@ impl<'db> Requests<'db> {
 ///     load = lambda: request.getfixturevalue("backend")  # `test_query`'s
 ///     request.getfixturevalue(NAME)  # whatever `NAME` holds
 /// ```
-pub(super) struct NamedRequest<'a, 'db> {
+struct NamedRequest<'a, 'db> {
     /// the argument, or the call when which argument names the fixture cannot be told
-    pub(super) range: TextRange,
-    pub(super) argument: Option<&'a ast::Expr>,
+    range: TextRange,
+    argument: Option<&'a ast::Expr>,
     /// the names the argument may hold, `None` when it may hold any
-    pub(super) names: Option<Vec<Name>>,
+    names: Option<Vec<Name>>,
     /// the test or the fixture whose `request` a `getfixturevalue` call is made on, when its
     /// receiver can be nothing else
-    pub(super) requester: Option<FunctionType<'db>>,
+    requester: Option<FunctionType<'db>>,
 }
 
 /// the requests by name `suite`, the body of `file`, makes anywhere in it (see [`NamedRequest`])
-pub(super) fn named_requests<'a, 'db>(
+fn named_requests<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     file: ProgramFile<'db>,

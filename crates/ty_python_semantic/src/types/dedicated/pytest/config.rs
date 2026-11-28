@@ -400,7 +400,7 @@ pub(super) struct ConfiguredAsyncioMode {
 
 impl ConfiguredAsyncioMode {
     /// the mode of a configuration that cannot be read
-    pub(super) fn unknown() -> Self {
+    fn unknown() -> Self {
         Self {
             option: Some(AsyncioMode::Unknown),
             ..Self::default()

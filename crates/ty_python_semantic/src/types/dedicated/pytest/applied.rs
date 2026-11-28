@@ -88,7 +88,7 @@ impl AppliedMarks {
 /// the marks the mark `mark`, written in the scope of `definition`, gives, or `None` when it is
 /// not a mark. a `parametrize` mark whose parameter sets may carry marks of their own may give any
 /// name, as `-m` reads those apart from the test's
-pub(super) fn mark_applied<'db>(
+fn mark_applied<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     definition: Definition<'db>,

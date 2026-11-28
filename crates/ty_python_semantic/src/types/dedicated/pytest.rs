@@ -214,8 +214,8 @@ pub(in crate::types) enum FixtureLookup<'db> {
 #[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(in crate::types) struct FoundFixture<'db> {
     /// the exposures it is found through
-    pub(in crate::types) exposures: Vec<fixtures::FixtureExposure<'db>>,
-    pub(in crate::types) source: FixtureSource,
+    exposures: Vec<fixtures::FixtureExposure<'db>>,
+    source: FixtureSource,
 }
 
 impl<'db> FixtureLookup<'db> {
@@ -1037,7 +1037,7 @@ fn parametrize_listed_names<'db>(
 
 /// the names `decorator` of the function or class `definition` defines passes directly, as a
 /// `parametrize` mark written there or held by a variable whose names are read
-pub(super) fn decorator_passed_names<'db>(
+fn decorator_passed_names<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     definition: Definition<'db>,
@@ -1083,7 +1083,7 @@ pub(super) fn decorator_expression_type<'db>(
 /// the functions `expression`, written in the scope of `definition`, may resolve to when it is
 /// applied as a decorator, those of the standard library left out: a function it holds, or what a
 /// call of one returns. `None` when what it holds is not read
-pub(super) fn decorator_functions<'db>(
+fn decorator_functions<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
     expression: &ast::Expr,
@@ -1204,7 +1204,7 @@ fn returned_functions<'db>(
 
 /// whether the function `function` defines returns what it is given as its first parameter, and
 /// nothing else
-pub(super) fn returns_first_parameter<'db>(db: &'db dyn Db, function: Definition<'db>) -> bool {
+fn returns_first_parameter<'db>(db: &'db dyn Db, function: Definition<'db>) -> bool {
     let DefinitionKind::Function(node) = function.kind(db) else {
         return false;
     };
@@ -1291,7 +1291,7 @@ pub(super) fn callable_definition<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option
 
 /// the name of the method of the builtin `list` class `callee` is, bound to a list or not: the
 /// function a `list` resolves that name to, wherever in its hierarchy that is defined
-pub(super) fn list_method_name<'db>(
+fn list_method_name<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     callee: Type<'db>,
@@ -1311,7 +1311,7 @@ pub(super) fn list_method_name<'db>(
 }
 
 /// whether `callee` is the method `name` of a `list` (see [`list_method_name`])
-pub(super) fn is_list_method<'db>(
+fn is_list_method<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     callee: Type<'db>,
@@ -1321,7 +1321,7 @@ pub(super) fn is_list_method<'db>(
 }
 
 /// whether `program_file` is a module of the standard library
-pub(super) fn is_standard_library(db: &dyn Db, program_file: ProgramFile<'_>) -> bool {
+fn is_standard_library(db: &dyn Db, program_file: ProgramFile<'_>) -> bool {
     file_to_module(db, program_file.resolver_file(db)).is_some_and(|module| {
         module
             .search_path(db)
@@ -1359,7 +1359,7 @@ fn is_standard_library_definition<'db>(db: &'db dyn Db, definition: Definition<'
 /// it sets the test's fixtures up: a `skip` mark, a `skipif` mark whose condition may hold, or an
 /// `xfail` mark whose `run` may be false. an expression that is not a mark gives no mark, and a mark
 /// that is not read may be any
-pub(super) fn mark_may_skip(
+fn mark_may_skip(
     db: &dyn Db,
     env: &ProgramEnvironment<'_>,
     definition: Definition<'_>,
@@ -2232,7 +2232,7 @@ pub(in crate::types) struct ParametrizedNames {
 
 impl ParametrizedNames {
     /// whether a mark may pass `name`
-    pub(in crate::types) fn may_pass(&self, name: &Name) -> bool {
+    fn may_pass(&self, name: &Name) -> bool {
         self.any || self.names.contains(name)
     }
 }

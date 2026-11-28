@@ -120,7 +120,7 @@ impl DirectNames {
 /// the tests collected under one node
 #[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct NodeTests<'db> {
-    pub(super) node: CollectionNode<'db>,
+    node: CollectionNode<'db>,
     /// the functions collected, by the definitions of their `def`s, each with whether pytest
     /// certainly collects it there (see [`Collected`])
     tests: Box<[(Definition<'db>, bool)]>,

@@ -64,7 +64,7 @@ pub(super) struct Supplies {
 }
 
 impl Supplies {
-    pub(super) fn may_supply(&self, name: &Name) -> bool {
+    fn may_supply(&self, name: &Name) -> bool {
         self.any
             || self.names.contains(name)
             || self.patterns.iter().any(|pattern| pattern.matches(name))
