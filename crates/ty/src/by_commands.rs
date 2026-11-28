@@ -23,6 +23,7 @@ use walkdir::WalkDir;
 
 use crate::ExitStatus;
 use crate::args::LoweringArgs;
+use crate::by_collect::{BY_COLLECT_FILENAME, BY_COLLECT_SRC};
 use crate::by_lowering::SettledLowering;
 use crate::by_reverse_packages::{NamespacePackages, redundant_initializers};
 use crate::by_signals::Forwarding;
@@ -493,6 +494,7 @@ pub(crate) fn stage_in_place(
                 BY_DJANGO_FILENAME,
                 BY_TEAMCITY_FILENAME,
                 BY_COVERAGE_PLUGIN_FILENAME,
+                BY_COLLECT_FILENAME,
                 BY_SITECUSTOMIZE_PATH,
                 BY_BOOT_PATH,
             ]
@@ -527,6 +529,10 @@ pub(crate) fn stage_in_place(
             (
                 PathBuf::from(BY_COVERAGE_PLUGIN_FILENAME),
                 BY_COVERAGE_PLUGIN_SRC.to_owned(),
+            ),
+            (
+                PathBuf::from(BY_COLLECT_FILENAME),
+                BY_COLLECT_SRC.to_owned(),
             ),
         ];
         files.extend(BY_PYTEST_DISTRIBUTION.iter().map(|(name, text)| {
@@ -2536,7 +2542,7 @@ fn py_source_files(root: &Path) -> Vec<PathBuf> {
 // ── traceback rewriting ────────────────────────────────────────────────────────
 
 /// filename of the python entry-point shim `by run` writes into the build dir
-const BY_RUNNER_FILENAME: &str = "_by_runner.py";
+pub(crate) const BY_RUNNER_FILENAME: &str = "_by_runner.py";
 
 /// the python half of a `by repl` session, which `by repl` runs out of the run's directory
 pub(crate) const BY_REPL_FILENAME: &str = "_by_repl.py";
@@ -5748,13 +5754,14 @@ const UNPACK_PLACEHOLDER: &str = "# the unpacking of the map's entries\n";
 
 /// the python `by` writes into the run directory to run the program, none of which is the
 /// program's: what a traceback and a profile leave out
-const MACHINERY_FILES: [&str; 7] = [
+const MACHINERY_FILES: [&str; 8] = [
     BY_RUNNER_FILENAME,
     BY_REPL_FILENAME,
     BY_PYTEST_PLUGIN_FILENAME,
     BY_DJANGO_FILENAME,
     BY_TEAMCITY_FILENAME,
     BY_COVERAGE_PLUGIN_FILENAME,
+    BY_COLLECT_FILENAME,
     BY_BOOT_PATH,
 ];
 
@@ -8956,9 +8963,10 @@ pub(crate) fn cmd_version_by(output_format: crate::args::HelpFormat) -> ExitStat
 #[cfg(test)]
 mod tests {
     use super::{
-        BY_BOOT_PATH, BY_COVERAGE_PLUGIN_FILENAME, BY_DJANGO_FILENAME, BY_PROJECT_FILENAME,
-        BY_PYTEST_PLUGIN_FILENAME, BY_REPL_FILENAME, BY_RUNNER_FILENAME, BY_TEAMCITY_FILENAME,
-        dotted_module_name, in_place_module_name, reverse_dir, reverse_dir_converting,
+        BY_BOOT_PATH, BY_COLLECT_FILENAME, BY_COVERAGE_PLUGIN_FILENAME, BY_DJANGO_FILENAME,
+        BY_PROJECT_FILENAME, BY_PYTEST_PLUGIN_FILENAME, BY_REPL_FILENAME, BY_RUNNER_FILENAME,
+        BY_TEAMCITY_FILENAME, dotted_module_name, in_place_module_name, reverse_dir,
+        reverse_dir_converting,
     };
     // the staging half of what these used to exercise lives in `by_stage` now,
     // because the language server needs the same answers and cannot depend on this
@@ -8980,6 +8988,7 @@ mod tests {
             BY_DJANGO_FILENAME,
             BY_TEAMCITY_FILENAME,
             BY_COVERAGE_PLUGIN_FILENAME,
+            BY_COLLECT_FILENAME,
             BY_BOOT_PATH,
             by_transforms::runtime::FILE_NAME,
         ] {

@@ -142,6 +142,7 @@ fn initialization_names_the_command_line_flags_an_editor_starts_by_with() -> Res
                 "notes": true,
                 "profile": true,
             },
+            "testItemsChanged": true,
         }))
     );
 
@@ -157,14 +158,17 @@ fn initialization_names_the_flags_by_command_line_flags_prints() -> Result<()> {
         .build()
         .wait_until_workspaces_are_initialized();
 
-    assert_eq!(
-        server
-            .initialization_result()
-            .unwrap()
-            .capabilities
-            .experimental,
-        Some(ty_server::command_line_capabilities())
-    );
+    let experimental = server
+        .initialization_result()
+        .unwrap()
+        .capabilities
+        .experimental
+        .clone()
+        .unwrap_or_default();
+    let flags_printed = ty_server::command_line_capabilities();
+    for (command, flags) in flags_printed.as_object().into_iter().flatten() {
+        assert_eq!(experimental.get(command), Some(flags), "{command}");
+    }
 
     Ok(())
 }

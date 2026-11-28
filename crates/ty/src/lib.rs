@@ -1,4 +1,5 @@
 mod args;
+mod by_collect;
 mod by_commands;
 mod by_coverage;
 mod by_init;
@@ -226,6 +227,12 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
         } => by_commands::cmd_restage(&build_directory, &files),
         Command::Retranspile { run, files } => by_commands::cmd_retranspile(&run, &files),
         Command::Flags => by_commands::cmd_command_line_flags(),
+        Command::CollectTests {
+            out,
+            python,
+            until_stdin_closes,
+            files,
+        } => by_collect::cmd_collect_tests(&out, python.as_deref(), &files, until_stdin_closes),
         Command::Build {
             min_version,
             wheels,

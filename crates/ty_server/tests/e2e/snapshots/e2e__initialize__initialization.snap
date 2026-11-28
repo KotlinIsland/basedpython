@@ -199,7 +199,8 @@ expression: initialization_result
         "launcher": true,
         "notes": true,
         "profile": true
-      }
+      },
+      "testItemsChanged": true
     }
   },
   "serverInfo": {

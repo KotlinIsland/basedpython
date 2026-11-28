@@ -1,6 +1,7 @@
 use lsp_types::{DidSaveTextDocumentNotification, DidSaveTextDocumentParams};
 use ty_project::ScriptEnvironmentAvailability;
 
+use crate::document::DocumentKey;
 use crate::server::Result;
 use crate::server::api::diagnostics::publish_all_document_diagnostics;
 use crate::server::api::traits::{NotificationHandler, SyncNotificationHandler};
@@ -25,6 +26,10 @@ impl SyncNotificationHandler for DidSaveTextDocumentHandler {
         }
 
         publish_all_document_diagnostics(session, client);
+
+        if let DocumentKey::File(path) = DocumentKey::from_uri(&params.text_document.uri) {
+            session.test_file_saved(&path);
+        }
 
         Ok(())
     }

@@ -348,6 +348,28 @@ pub(crate) enum Command {
         files: Vec<PathBuf>,
     },
 
+    /// Collect the project's tests with pytest, as `by run pytest --collect-only` collects
+    /// them, and write them as json.
+    ///
+    /// The language server runs this to draw its test tree. Collecting imports every test
+    /// module and `conftest`, which runs the project's code.
+    #[clap(hide = true, name = "collect-tests")]
+    CollectTests {
+        /// Where to write what was collected.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// The interpreter to collect on, or the environment holding it, as `by run` takes it.
+        #[arg(long, value_name = "PATH")]
+        python: Option<PathBuf>,
+        /// Stop collecting once standard input is closed, which is how the language server
+        /// cancels a collection a newer one replaces.
+        #[arg(long)]
+        until_stdin_closes: bool,
+        /// The test files to collect, rather than every test of the project.
+        #[arg(value_name = "FILE")]
+        files: Vec<PathBuf>,
+    },
+
     /// Print, as json, the flags of the commands an editor starts `by` with that this `by`
     /// takes: what its language server answers `initialize` with under `experimental`.
     ///

@@ -171,7 +171,7 @@ def test_top():
 
     let uri = server.file_uri(tests);
     let one = server
-        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .send_request_await::<TestItems>(json!({ "uri": uri, "testCollection": "static" }))
         .expect("the server answered nothing at all");
     let ids = |items: &Value| -> Vec<String> {
         fn walk(items: &Value, out: &mut Vec<String>) {
@@ -200,7 +200,7 @@ def test_top():
     );
 
     let all = server
-        .send_request_await::<TestItems>(json!({}))
+        .send_request_await::<TestItems>(json!({ "testCollection": "static" }))
         .expect("the server answered nothing at all");
     let files = all["files"].as_array().expect("files");
     assert_eq!(files.len(), 1, "only the test module holds tests: {all:#}");
@@ -252,7 +252,7 @@ fn listed(server: &mut crate::TestServer) -> Vec<(String, Vec<String>)> {
         }
     }
     let response = server
-        .send_request_await::<TestItems>(json!({}))
+        .send_request_await::<TestItems>(json!({ "testCollection": "static" }))
         .expect("the server answered nothing at all");
     response["files"]
         .as_array()
@@ -378,7 +378,7 @@ fn test_items_of_a_django_project_are_what_its_runner_collects() -> Result<()> {
     let mut server = server_for_django_discovery("")?;
     let uri = uri_of(&server);
     let alone = server
-        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .send_request_await::<TestItems>(json!({ "uri": uri, "testCollection": "static" }))
         .expect("the server answered nothing at all");
     assert_eq!(alone["files"][0]["runner"], "django");
     assert_eq!(alone["files"][0]["tests"][0]["name"], "T", "{alone:#}");
@@ -404,12 +404,14 @@ fn test_items_of_a_django_project_go_by_the_pattern_its_runner_sets() -> Result<
 /// for each file asked about alone
 fn runners(server: &mut crate::TestServer) -> Vec<(String, String)> {
     let response = server
-        .send_request_await::<TestItems>(json!({}))
+        .send_request_await::<TestItems>(json!({ "testCollection": "static" }))
         .expect("the server answered nothing at all");
     let mut runners = Vec::new();
     for file in response["files"].as_array().into_iter().flatten() {
         let alone = server
-            .send_request_await::<TestItems>(json!({ "uri": file["uri"] }))
+            .send_request_await::<TestItems>(
+                json!({ "uri": file["uri"], "testCollection": "static" }),
+            )
             .expect("the server answered nothing at all");
         assert_eq!(alone["files"][0]["runner"], file["runner"], "{file:#}");
         let uri = file["uri"].as_str().unwrap_or_default();
@@ -486,7 +488,7 @@ fn runners_of(
             .map(|path| path.trim_start_matches('/').to_owned())
     };
     let response = server
-        .send_request_await::<TestItems>(json!({}))
+        .send_request_await::<TestItems>(json!({ "testCollection": "static" }))
         .expect("the server answered nothing at all");
     Ok(response["files"]
         .as_array()

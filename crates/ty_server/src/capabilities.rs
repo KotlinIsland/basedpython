@@ -895,10 +895,28 @@ pub(crate) fn server_capabilities(
         }),
         type_hierarchy_provider: Some(true.into()),
         call_hierarchy_provider: Some(true.into()),
-        experimental: Some(command_line_capabilities()),
+        experimental: Some(experimental_capabilities()),
         ..Default::default()
     }
 }
+
+/// what `initialize` answers with under `experimental`: the flags of `by`'s commands, see
+/// [`command_line_capabilities`], and `testItemsChanged`, that the server sends
+/// `by/testItemsChanged` when the answer to `by/testItems` changes, and takes `testCollection` in
+/// its params
+fn experimental_capabilities() -> serde_json::Value {
+    let mut capabilities = command_line_capabilities();
+    if let Some(capabilities) = capabilities.as_object_mut() {
+        capabilities.insert(
+            TEST_ITEMS_CHANGED_CAPABILITY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    capabilities
+}
+
+/// the name of the capability `by/testItemsChanged` is advertised by
+const TEST_ITEMS_CHANGED_CAPABILITY: &str = "testItemsChanged";
 
 /// Which renames the client should ask about before it carries them out.
 ///

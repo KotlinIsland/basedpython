@@ -1080,7 +1080,7 @@ fn workspace_answers(server: &mut TestServer) -> Result<String> {
     let relative = |uri: &str| uri.replace(&root, "<root>");
 
     let all = server
-        .send_request_await::<TestItems>(json!({}))
+        .send_request_await::<TestItems>(json!({ "testCollection": "static" }))
         .expect("an answer for every project");
     let mut out = String::from("tests:\n");
     for file in all["files"].as_array().into_iter().flatten() {
@@ -1095,7 +1095,7 @@ fn workspace_answers(server: &mut TestServer) -> Result<String> {
     }
 
     let one = server.send_request_await::<TestItems>(
-        json!({ "uri": server.file_uri("project/test_project.py") }),
+        json!({ "uri": server.file_uri("project/test_project.py"), "testCollection": "static" }),
     );
     let one = one.map_or(Value::Null, |one| one["files"][0]["tests"][0]["id"].clone());
     writeln!(out, "tests of test_project.py: {one}")?;

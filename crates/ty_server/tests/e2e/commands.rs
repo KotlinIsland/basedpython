@@ -269,9 +269,11 @@ fn what_uv_installed_is_picked_up_when_it_finishes() -> Result<()> {
 }
 
 /// a stand-in for `by`, and for python, that records how it was called and then says what
-/// `manage.py makemigrations` says
+/// `manage.py makemigrations` says. the test collection the server starts in the background is
+/// none of what it records
 #[cfg(unix)]
 const MANAGE_STUB: &str = r#"#!/bin/sh
+[ "$1" = collect-tests ] && exit 0
 { pwd -P; printf '%s\n' "$@"; } > "$(dirname "$0")/recorded"
 echo "Migrations for 'app':"
 echo "  app/migrations/0001_initial.py"

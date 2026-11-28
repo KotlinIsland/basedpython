@@ -175,6 +175,7 @@ pub(super) use smart_completion::SmartCompletionRequestHandler;
 pub(super) use super_members::SuperMembersRequestHandler;
 pub(super) use syntax_outline::SyntaxOutlineRequestHandler;
 pub(super) use test_items::TestItemsHandler;
+pub(in crate::server) use test_items::check_static_test_items;
 pub(super) use test_subjects::{SubjectTestsRequestHandler, TestSubjectsRequestHandler};
 pub(super) use transpile::TranspileRequestHandler;
 pub(super) use transpile_for_build::TranspileForBuildRequestHandler;

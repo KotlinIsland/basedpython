@@ -162,9 +162,25 @@ class TestClass:
 /// a project whose environment holds the pytest whose `version_tuple` is `version`, with
 /// `test_cases.py` and the given other files
 fn server_with_pytest(version: &str, files: &[(&str, &str)]) -> Result<TestServer> {
+    let mut builder = with_pytest_environment(
+        TestServerBuilder::new()?.with_workspace(SystemPath::new("project"), None)?,
+        version,
+    )?
+    .with_file(SystemPath::new("project/test_cases.py"), TEST)?;
+    for (path, text) in files {
+        builder = builder.with_file(SystemPath::new("project").join(path), *text)?;
+    }
+    Ok(builder.build().wait_until_workspaces_are_initialized())
+}
+
+/// `builder`, with the project `project` configured for pytest and checked against an environment
+/// that holds the pytest whose `version_tuple` is `version`
+pub(crate) fn with_pytest_environment(
+    builder: TestServerBuilder,
+    version: &str,
+) -> Result<TestServerBuilder> {
     let site_packages = SystemPath::new("project").join(site_packages());
-    let mut builder = TestServerBuilder::new()?
-        .with_workspace(SystemPath::new("project"), None)?
+    builder
         .with_file(
             SystemPath::new("project/pyproject.toml"),
             "[tool.pytest.ini_options]\n\n[tool.ty.environment]\npython = \"env\"\n",
@@ -185,12 +201,7 @@ fn server_with_pytest(version: &str, files: &[(&str, &str)]) -> Result<TestServe
             site_packages.join("_pytest/fixtures.pyi"),
             "from typing import Any\n\ndef fixture(function: Any = ..., *, scope: str = ..., params: Any = ..., ids: Any = ..., autouse: bool = ..., name: str | None = ...) -> Any: ...\n",
         )?
-        .with_file(site_packages.join("pytest/__init__.pyi"), PYTEST)?
-        .with_file(SystemPath::new("project/test_cases.py"), TEST)?;
-    for (path, text) in files {
-        builder = builder.with_file(SystemPath::new("project").join(path), *text)?;
-    }
-    Ok(builder.build().wait_until_workspaces_are_initialized())
+        .with_file(site_packages.join("pytest/__init__.pyi"), PYTEST)
 }
 
 /// each class, test and case of `test_cases.py` by its id (see [`listing_of`])
@@ -227,7 +238,7 @@ fn listing_of(server: &mut TestServer, path: &str) -> String {
     }
     let uri = server.file_uri(SystemPath::new("project").join(path));
     let response = server
-        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .send_request_await::<TestItems>(json!({ "uri": uri, "testCollection": "static" }))
         .expect("the server answered nothing at all");
     let mut out = Vec::new();
     walk(&response["files"][0]["tests"], 0, &mut out);
@@ -250,7 +261,7 @@ fn a_case_is_an_item_of_its_own() -> Result<()> {
     let mut server = server(&[])?;
     let uri = server.file_uri(SystemPath::new("project/test_cases.py"));
     let response = server
-        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .send_request_await::<TestItems>(json!({ "uri": uri, "testCollection": "static" }))
         .expect("the server answered nothing at all");
     insta::assert_json_snapshot!(response["files"][0]["tests"][0]["children"][0]);
     Ok(())

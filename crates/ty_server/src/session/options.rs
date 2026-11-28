@@ -235,6 +235,10 @@ pub struct GlobalOptions {
     /// This is useful when using ty with other language servers, allowing the user to refer
     /// to syntax errors from only one source.
     pub show_syntax_errors: Option<bool>,
+
+    /// where `by/testItems` takes the tests from: pytest's own collection, or the server's
+    /// reading of the text
+    pub test_collection: Option<TestCollection>,
 }
 
 impl GlobalOptions {
@@ -247,8 +251,25 @@ impl GlobalOptions {
             diagnostic_mode: self.diagnostic_mode.unwrap_or_default(),
             experimental,
             show_syntax_errors: self.show_syntax_errors.unwrap_or(true),
+            test_collection: self.test_collection.unwrap_or_default(),
         }
     }
+}
+
+/// `testCollection`: where `by/testItems` takes the tests from
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TestCollection {
+    /// pytest's own collection, run in the background, which reads the project's configuration and
+    /// plugins as a run does
+    #[default]
+    Pytest,
+    /// the server's reading of the text, which runs nothing
+    Static,
+}
+
+impl Combine for TestCollection {
+    fn combine_with(&mut self, _other: Self) {}
 }
 
 /// Options that are specific to a workspace.

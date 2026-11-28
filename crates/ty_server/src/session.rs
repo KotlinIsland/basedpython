@@ -33,10 +33,12 @@ use ty_project::{
 
 use index::DocumentError;
 use ty_python_core::program::UseDefaultStrategy;
+use ty_python_semantic::SysPrefixPathOrigin;
 
 pub(crate) use self::options::InitializationOptions;
 pub use self::options::{
-    ClientOptions, DiagnosticMode, GlobalOptions, ImportStyleOption, WorkspaceOptions,
+    ClientOptions, DiagnosticMode, GlobalOptions, ImportStyleOption, TestCollection,
+    WorkspaceOptions,
 };
 pub(crate) use self::settings::{GlobalSettings, WorkspaceSettings};
 use crate::capabilities::{ResolvedClientCapabilities, server_diagnostic_options};
@@ -51,6 +53,7 @@ use crate::session::client::Client;
 use crate::session::file_watcher::LspFileWatcher;
 use crate::session::index::Document;
 use crate::session::request_queue::RequestQueue;
+use crate::session::test_collection::{Launch, Scope, TestCollections};
 use crate::system::{AnySystemPath, LSPSystem, WorkspaceTrust};
 use crate::{PositionEncoding, TextDocument};
 use index::Index;
@@ -61,6 +64,7 @@ pub(crate) mod index;
 mod options;
 mod request_queue;
 mod settings;
+pub(crate) mod test_collection;
 
 /// The global state for the LSP
 pub(crate) struct Session {
@@ -166,6 +170,9 @@ pub(crate) struct Session {
     /// The client's watcher, [`Self::file_watcher`], is registered only where this one cannot
     /// watch.
     own_watcher: OwnWatcher,
+
+    /// the tests pytest collects from each project, see [`test_collection`]
+    test_collections: Arc<TestCollections>,
 }
 
 /// Whether a [`Session`] learns of file system changes by watching the file system itself.
@@ -357,6 +364,7 @@ impl Session {
             } else {
                 OwnWatcher::Off
             },
+            test_collections: Arc::default(),
         })
     }
 
@@ -403,6 +411,9 @@ impl Session {
 
     pub(crate) fn set_shutdown_requested(&mut self, requested: bool) {
         self.shutdown_requested = requested;
+        if requested {
+            self.test_collections.cancel_all();
+        }
     }
 
     /// holds `request` open beside any others already held
@@ -562,12 +573,114 @@ impl Session {
     /// When the main loop next has something to do without a message: answer the longest-held
     /// request, or ask the client to refresh its diagnostics.
     pub(crate) fn next_deadline(&self) -> Option<std::time::Instant> {
-        match (
+        [
             self.held_requests_deadline(),
             self.diagnostic_refresh.deadline(),
-        ) {
-            (Some(held), Some(refresh)) => Some(held.min(refresh)),
-            (held, refresh) => held.or(refresh),
+            self.test_collections.next_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// whether pytest collects the tests of the session's projects in the background: never in a
+    /// workspace the client does not trust, as it runs the project's code, and otherwise when
+    /// the client's setting asks for it, or a request has
+    fn collects_tests(&self) -> bool {
+        self.is_workspace_trusted()
+            && (self.global_settings.test_collection() == TestCollection::Pytest
+                || self.test_collections.pytest_asked())
+    }
+
+    /// asks for a collection of `scope` of the project registered under `key` once changes stop
+    /// coming, when the session collects tests at all
+    fn schedule_test_collection(&self, key: &SystemPath, scope: Scope) {
+        if self.collects_tests() {
+            self.test_collections.schedule(
+                key,
+                scope,
+                std::time::Instant::now() + test_collection::DEBOUNCE,
+            );
+        }
+    }
+
+    /// asks for a collection of every project at once, as they are set up
+    fn schedule_test_collections(&self) {
+        let keys: std::collections::BTreeSet<SystemPathBuf> =
+            self.projects.keys().cloned().collect();
+        self.test_collections.retain_projects(&keys);
+        if !self.collects_tests() {
+            return;
+        }
+        for key in &keys {
+            self.test_collections
+                .schedule(key, Scope::Project, std::time::Instant::now());
+        }
+    }
+
+    /// the file at `path` was saved: its tests are collected again, alone when it is a test file
+    /// collected before, and otherwise those of its whole project, whose tests it may change
+    pub(crate) fn test_file_saved(&self, path: &SystemPath) {
+        for (key, project) in &self.projects {
+            let db = &project.db;
+            if path.starts_with(db.project().root(db)) {
+                let scope = self.test_collections.scope_of_change(key, path);
+                self.schedule_test_collection(key, scope);
+            }
+        }
+    }
+
+    /// `changes` reached the disk: the tests are collected again where they are of a test file, a
+    /// `conftest` or pytest's configuration
+    pub(crate) fn test_files_changed(&self, changes: &[ChangeEvent]) {
+        for (key, project) in &self.projects {
+            let db = &project.db;
+            let root = db.project().root(db);
+            for change in changes {
+                if let Some(scope) = self
+                    .test_collections
+                    .scope_of_disk_change(key, root, change)
+                {
+                    self.schedule_test_collection(key, scope);
+                }
+            }
+        }
+    }
+
+    /// starts each test collection that is due, and asks for the answer read from the text to be
+    /// looked at again when that is due
+    pub(crate) fn start_due_test_work(&self, client: &Client) {
+        let now = std::time::Instant::now();
+        if self.test_collections.take_static_check(now) {
+            client.queue_action(Action::CheckStaticTestItems);
+        }
+        let due = self.test_collections.take_due(now);
+        if due.is_empty() {
+            return;
+        }
+        if !self.collects_tests() {
+            self.test_collections.cancel_all();
+            return;
+        }
+        for starting in due {
+            let Some(project) = self.projects.get(&starting.key) else {
+                continue;
+            };
+            let Some(by) = self.by.executable.clone() else {
+                self.test_collections.set_unavailable(
+                    &starting.key,
+                    "this server was not started as a `by` it can collect tests with".to_owned(),
+                    client,
+                );
+                continue;
+            };
+            let db = &project.db;
+            let launch = Launch {
+                by,
+                root: db.project().root(db).to_path_buf(),
+                python: chosen_environment(db),
+            };
+            self.test_collections.start(starting, launch, client);
         }
     }
 
@@ -729,6 +842,8 @@ impl Session {
     /// any change to the document states (but also when the open workspaces change etc.).
     fn bump_revision(&mut self) {
         self.revision += 1;
+        self.test_collections
+            .revision_changed(std::time::Instant::now());
     }
 
     /// The LSP specification doesn't allow configuration requests during initialization,
@@ -1024,6 +1139,7 @@ impl Session {
         // after the projects are set up, so a document opened before its folder was added is
         // opened in the folder's project as a `didOpen` that comes now would open it
         self.synchronize_open_documents(client);
+        self.schedule_test_collections();
 
         self.watch_projects(client);
         self.register_capabilities(client);
@@ -1785,6 +1901,7 @@ impl Session {
             client_name: self.client_name,
             workspace_trusted: self.is_workspace_trusted(),
             native_system: self.native_system.clone(),
+            test_collections: self.test_collections.clone(),
         }
     }
 
@@ -2245,6 +2362,20 @@ fn select_project<'a, P>(
     .or_else(move || projects.next())
 }
 
+/// the environment the editor chose for the project, if it chose one: the python extension's
+/// active environment, or an `environment.python` sent as an editor setting
+///
+/// it is the one environment the server knows of that `by run` cannot find: `by run` discovers
+/// the rest from the project and the environment variables it inherits from the server, as the
+/// server does
+pub(crate) fn chosen_environment(db: &ProjectDatabase) -> Option<SystemPathBuf> {
+    let Ok(Some(environment)) = &db.project().program_settings(db).python_environment else {
+        return None;
+    };
+    matches!(environment.origin(), SysPrefixPathOrigin::Editor)
+        .then(|| environment.sys_prefix().to_path_buf())
+}
+
 /// An immutable snapshot of the current state of [`Session`].
 pub(crate) struct SessionSnapshot {
     index: Arc<Index>,
@@ -2257,6 +2388,9 @@ pub(crate) struct SessionSnapshot {
     /// whether the client trusts the files in the workspace, see
     /// [`Session::is_workspace_trusted`]
     workspace_trusted: bool,
+
+    /// the tests pytest collects from each project
+    test_collections: Arc<TestCollections>,
 
     /// The file system underneath the editor's buffers.
     ///
@@ -2320,6 +2454,21 @@ impl SessionSnapshot {
     /// code must never be run for
     pub(crate) fn is_workspace_trusted(&self) -> bool {
         self.workspace_trusted
+    }
+
+    /// the tests pytest collects from each project
+    pub(crate) fn test_collections(&self) -> &TestCollections {
+        &self.test_collections
+    }
+
+    /// each project, with the root the session registers it under
+    pub(crate) fn projects_with_keys(
+        &self,
+    ) -> impl Iterator<Item = (&SystemPath, &ProjectDatabase)> {
+        self.workspace_roots
+            .iter()
+            .map(SystemPathBuf::as_path)
+            .zip(&self.projects)
     }
 
     /// The project the session analyses the file at `path` in, as it would were the file open,

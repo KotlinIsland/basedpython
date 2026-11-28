@@ -210,6 +210,23 @@ impl Server {
                         }
                     }
 
+                    // a shutdown cancels the looking, which would ask for it again
+                    Action::CheckStaticTestItems if self.session.is_shutdown_requested() => {}
+
+                    Action::CheckStaticTestItems => {
+                        match scheduler.dispatch(
+                            api::check_static_test_items(),
+                            &mut self.session,
+                            &client,
+                        ) {
+                            // the next change asks again
+                            Ok(()) | Err(TrySendError::Full(())) => {}
+                            Err(TrySendError::Disconnected(())) => {
+                                anyhow::bail!("Worker pool disconnected")
+                            }
+                        }
+                    }
+
                     Action::RescanProjects => {
                         api::changes::apply(
                             &mut self.session,
@@ -268,6 +285,11 @@ impl Server {
         ));
 
         self.session.send_due_diagnostic_refresh(&Client::new(
+            self.main_loop_sender.clone(),
+            self.connection.sender.clone(),
+        ));
+
+        self.session.start_due_test_work(&Client::new(
             self.main_loop_sender.clone(),
             self.connection.sender.clone(),
         ));
@@ -542,6 +564,10 @@ pub(crate) enum Action {
     /// `requests::django_structure::warm`
     WarmDjangoStructure,
 
+    /// look at whether the tests read from the text changed, see
+    /// `requests::test_items::check_static`
+    CheckStaticTestItems,
+
     /// Re-read the file system, after the server itself changed something in it.
     RescanProjects,
 
@@ -567,8 +593,8 @@ pub(crate) enum Event {
         project_root: SystemPathBuf,
     },
 
-    /// A held request has waited as long as it may, or a diagnostic refresh is due. Each is
-    /// seen to on the way to the next event.
+    /// A held request has waited as long as it may, a diagnostic refresh is due, or a test
+    /// collection is. Each is seen to on the way to the next event.
     DeadlinePassed,
 }
 

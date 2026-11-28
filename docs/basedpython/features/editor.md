@@ -1862,6 +1862,103 @@ refuse it, and what cannot be reported is left out. what it writes:
     nothing, as a test of the project's file it is in, and of none where that is no file of
     the project's
 
+### the tests pytest collects
+
+`by/testItems` lists the tests pytest collects, as `by run pytest --collect-only` collects
+them, so a `python_functions` pattern, a `pytest_generate_tests` hook or a test a
+`pytest_collection_modifyitems` hook deselects is in it as pytest has it:
+
+```json
+{
+  "files": [
+    {
+      "uri": "file:///p/tests/test_calc.by",
+      "runner": "pytest",
+      "source": "pytest",
+      "tests": [
+        {
+          "kind": "function",
+          "id": "test_add",
+          "name": "test_add",
+          "range": {"start": {"line": 3, "character": 0}, "end": {"line": 4, "character": 25}},
+          "selectionRange": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 12}},
+          "unittest": false,
+          "children": []
+        }
+      ]
+    }
+  ],
+  "collecting": false,
+  "errors": []
+}
+```
+
+the collection runs in the background, in the project's root, on the interpreter `by run` runs
+on, with the project's `.by` modules imported where they are: as the server starts, once a test
+file, a `conftest` or a pytest configuration file changes on disk, a module or a directory is
+added or a module is removed, and once a file of the project is saved. a new test file that is
+no module, of a kind a plugin collects, is listed by the next collection. a burst of changes is one collection, a collection asked for while another runs takes
+its place, and a saved test file that was collected before is collected alone. it writes nothing
+into the project: pytest's cache and coverage.py's data file go to a directory of its own, and
+pytest-xdist distributes nothing while tests are collected, so a `-n` the configuration passes is
+left as it is
+
+a request never waits for a collection. it answers from the last one, with `collecting` `true`
+while another is coming, and before the first has finished it lists no file pytest would
+collect. the server sends `by/testItemsChanged` once a collection changed the answer, or came
+after a request said one was coming: with the `uri` of the file when a file collected alone was
+all that changed, and with none when the client should ask about the whole project again. a
+client is sent it only once it has asked for the tests. `initialize` says the server sends it,
+and takes `testCollection` in a request, with `testItemsChanged` `true` under `experimental`
+
+each file says where its tests are from as its `source`: `pytest`, or `static`, read from the
+text by the server, which runs nothing. a file is one or the other, never both:
+
+- in pytest's collection, an item is at the declaration the text has for its node id, or for a
+    class or a test, at the one pytest says it is at. a case is at the parameter set the text has
+    for it, and at none when the text has none, as for one a hook makes. the ids and the order
+    are pytest's: the files are in the order of their first tests, a file that only failed to
+    collect after them, and a file read from the text after those, by its uri
+
+- a file whose text differs from the text pytest collected from, an unsaved edit, has
+    `unsaved` `true`, and still lists what was collected
+
+- a file that failed to collect has an item of `kind` `error`, named by the file or the class
+    that failed, with pytest's report as its `message`, and as its `range` the line of the file
+    the error was raised at, where there is one:
+
+    ```json
+    {
+      "kind": "error",
+      "name": "test_calc.py",
+      "message": "ImportError while importing test module '/p/tests/test_calc.py'. ...",
+      "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
+      "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
+      "unittest": false,
+      "children": []
+    }
+    ```
+
+- what failed to collect that is no file's, a directory, or what stopped pytest before it
+    collected anything, such as an option pytest does not take, is in the answer's `errors`,
+    each with its `message`, and its `name` and the `uri` of its directory where it has them
+
+- the tests of a file django's runner runs are read from the text (see
+    [what runs a file's tests](#what-runs-a-files-tests))
+
+when pytest cannot collect, the tests of every file are read from the text, and the answer says
+why as `collectionUnavailable`: the interpreter cannot import pytest, its pytest is older than
+8.0, or the project does not pass `by check`, as `by run` runs nothing of a project that does
+not. collecting imports every test module and `conftest`, which runs the project's code, so in a
+workspace the client does not trust (`untrustedWorkspace`) nothing is ever collected, and the
+answer says so the same way
+
+the client setting `testCollection` chooses where the tests are from: `"pytest"`, the default,
+or `"static"`, which collects nothing. a request's own `testCollection` comes before the setting,
+and a request that asks for `"pytest"` has the tests collected from then on. with the tests read
+from the text, the server sends `by/testItemsChanged` once an edit changes them, for the file
+they changed in
+
 ### the autouse fixtures of a test
 
 `textDocument/codeLens` gives each test pytest collects one lens, on the test's
@@ -1883,7 +1980,8 @@ def test_x(x): ...
 ```
 
 in `by/testItems`, a test pytest parametrizes has its cases as children, each of `kind`
-`case`, named and identified as pytest names it, in the order pytest makes them:
+`case`, named and identified as pytest names it, in the order pytest makes them. this is what
+they are when the tests are read from the text, with `testCollection` `"static"`:
 
 ```json
 {
@@ -2645,7 +2743,7 @@ instead, from the same reading the transpiler and the checker use:
 | request            | answers                                                                     |
 | ------------------ | --------------------------------------------------------------------------- |
 | `by/entryPoint`    | whether a module has a `main`, and the command line the transpiler gives it |
-| `by/testItems`     | the tests collected from a document, with their node ids and their runner   |
+| `by/testItems`     | the tests pytest collects, with their node ids and their runner             |
 | `by/runModules`    | the modules `by run` can be given, and the one `run.main` names             |
 | `by/buildOutput`   | where a project's build writes, and which output came from which source     |
 | `by/syntaxOutline` | a document's suites, clause keywords, declared names, lists and strings     |

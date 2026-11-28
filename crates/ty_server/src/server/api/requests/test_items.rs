@@ -1,26 +1,42 @@
-//! `by/testItems` — the tests a run would collect, without running anything.
+//! `by/testItems` — the tests a run would collect.
 //!
-//! Collecting tests the way pytest does — `pytest --collect-only` — imports every test module, and
-//! importing a module runs whatever it does at the top level. That is a fine price for a user who
-//! asked to collect; it is not one an editor should pay on a user's behalf just to draw a gutter
-//! icon or a tree. The checker already models pytest's collection rules statically
-//! ([`ty_python_semantic::collected_pytest_tests`]) — a test nested in a function is not one, a
-//! `Test` class with an `__init__` holds none, a `unittest.TestCase` method is one whatever its
-//! class is called — so this answers from that model and executes nothing. For a file django's
-//! runner runs the tests of, it answers from the model of that one's collection, which is
-//! unittest's: [`ty_ide::collected_tests`] picks between them.
+//! By default the tests are pytest's own collection, run in the background in by's own staging of
+//! the project ([`crate::session::test_collection`]): no set of static rules matches what pytest's
+//! configuration, its plugins and hooks such as `pytest_generate_tests` and
+//! `pytest_collection_modifyitems` make of a project. A request never waits for a collection: it
+//! answers from the last one, with `collecting` while another is coming, and the client is sent
+//! `by/testItemsChanged` once it has come. A file whose text differs from the text it was collected
+//! from is marked `unsaved`, and still answered from what was collected.
 //!
-//! A parametrized test has the cases pytest makes of it as children, with the ids pytest gives
-//! them, read from its marks and fixtures by [`ty_python_semantic::pytest_test_cases`], and none
-//! where they cannot be known without running pytest.
+//! Collecting imports every test module, and importing a module runs whatever it does at the top
+//! level, so in a workspace the client does not trust, when the client asks for it with
+//! `testCollection: "static"`, and for a file django's runner runs the tests of, the answer is the
+//! checker's static model of the collection instead, read from the live text, which executes
+//! nothing ([`ty_python_semantic::collected_pytest_tests`], or the model of unittest's for a file
+//! django's runner runs: [`ty_ide::collected_tests`] picks between them). A file is answered one
+//! way or the other, never both, and says which as its `source`.
+//!
+//! A parametrized test has the cases pytest makes of it as children. In a static answer they are
+//! read from its marks and fixtures by [`ty_python_semantic::pytest_test_cases`], and none are
+//! listed where they cannot be known without running pytest.
 //!
 //! A standard `textDocument/documentSymbol` answer is not enough to derive this from: it lists
 //! declarations, and which of them pytest collects depends on inheritance, constructors, fixtures
 //! and `__test__` flags that only the checker can resolve.
 
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Instant;
+
 use lsp_types::{LspRequestMethod, MessageDirection, Range, Request, Uri};
-use ruff_db::files::File;
-use ruff_text_size::TextRange;
+use ruff_db::files::{File, system_path_to_file};
+use ruff_db::parsed::parsed_module;
+use ruff_db::source::{line_index, source_text};
+use ruff_db::system::SystemPath;
+use ruff_python_ast::{Stmt, StmtClassDef, StmtFunctionDef};
+use ruff_source_file::OneIndexed;
+use ruff_text_size::{Ranged as _, TextRange};
+use ty_ide::TestRunner;
 use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::{CollectedTest, Db as _};
 
@@ -30,8 +46,12 @@ use crate::server::api::program_files::project_file;
 use crate::server::api::traits::{
     BackgroundRequestHandler, RequestHandler, RetriableRequestHandler,
 };
-use crate::session::SessionSnapshot;
+use crate::server::schedule::{BackgroundSchedule, Task};
 use crate::session::client::Client;
+use crate::session::test_collection::{
+    Collected, CollectedFile, Found, Node, NodeKind, ProjectView, text_hash,
+};
+use crate::session::{Session, SessionSnapshot, TestCollection};
 use crate::system::file_to_uri;
 
 pub(crate) enum TestItemsRequest {}
@@ -50,6 +70,9 @@ pub(crate) struct TestItemsParams {
     /// One file — its buffer when it is open. Absent for every file of every project.
     #[serde(default)]
     uri: Option<Uri>,
+    /// Where to take the tests from, ahead of the client's `testCollection` setting.
+    #[serde(default)]
+    test_collection: Option<TestCollection>,
 }
 
 /// The tests found, per file.
@@ -57,8 +80,15 @@ pub(crate) struct TestItemsParams {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TestItemsResponse {
     /// For a request naming one file, that file, with an empty list when it holds no tests. For a
-    /// whole-project request, only the files that hold some.
+    /// whole-project request, only the files that hold some, or that failed to collect.
     files: Vec<TestFile>,
+    /// Whether a collection is coming, after which the client is sent `by/testItemsChanged`.
+    collecting: bool,
+    /// Why pytest cannot collect the tests, which are then read from the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collection_unavailable: Option<String>,
+    /// What failed to collect that is no file's: a directory, or the whole run.
+    errors: Vec<CollectionError>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -72,35 +102,59 @@ pub(crate) struct TestFile {
     /// file that is in none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manage: Option<Uri>,
-    /// The module-level classes and functions, in source order.
+    /// Where the tests are from: `pytest`'s collection, or `static`, read from the text.
+    source: String,
+    /// Whether the file's text differs from the text pytest collected it from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unsaved: bool,
+    /// The module-level classes and functions, in source order, or as pytest orders them.
     tests: Vec<TestItem>,
 }
 
-/// A test, a class tests are collected under, or a case of a parametrized test.
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
+/// A test, a class tests are collected under, a case of a parametrized test, or an error.
+#[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TestItem {
     /// The name pytest reports it under: for a case, the test's name with the case's id in
-    /// brackets, `test_b[two]`.
+    /// brackets, `test_b[two]`; for an error, what failed to collect.
     name: String,
-    /// `class`, `function` or `case`.
+    /// `class`, `function`, `case` or `error`.
     kind: String,
     /// The `::`-separated names after the file in the item's pytest node id: `TestA::test_b`, and
-    /// `TestA::test_b[two]` for a case.
-    id: String,
+    /// `TestA::test_b[two]` for a case. Absent for an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     /// The whole declaration; for a case, the parameter set it comes from, absent when it comes
-    /// from more than one, from a fixture's `params`, or from a mark written in another file.
+    /// from more than one, from a fixture's `params`, or from a mark written in another file; for
+    /// an error, the line it was raised at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     range: Option<Range>,
     /// The name; for a case, the same as `range`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selection_range: Option<Range>,
+    /// What the error was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
     /// Collected as a `unittest.TestCase` method, into which pytest injects no fixtures.
     unittest: bool,
-    /// The classes and tests collected under a class, in source order, and the cases of a
-    /// parametrized test, in the order pytest makes them. Empty for a test whose cases are not
-    /// known, as for one pytest does not parametrize, and for a case.
+    /// The classes and tests collected under a class, and the cases of a parametrized test, in
+    /// order. Empty for a test whose cases are not known, as for one pytest does not parametrize,
+    /// for a case and for an error.
     children: Vec<TestItem>,
+}
+
+/// An error that is no file's.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CollectionError {
+    message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// The directory it is of, when it is of one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uri: Option<Uri>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    range: Option<Range>,
 }
 
 pub(crate) struct TestItemsHandler;
@@ -116,23 +170,96 @@ impl BackgroundRequestHandler for TestItemsHandler {
         params: TestItemsParams,
     ) -> crate::server::Result<Option<TestItemsResponse>> {
         let encoding = snapshot.position_encoding();
+        let collections = snapshot.test_collections();
+        let asked_for_pytest = params.test_collection == Some(TestCollection::Pytest);
+        let wanted = params
+            .test_collection
+            .unwrap_or_else(|| snapshot.global_settings().test_collection());
+        let pytest = snapshot.is_workspace_trusted() && wanted == TestCollection::Pytest;
+        collections.asked(pytest && asked_for_pytest, Instant::now());
+        let source = |key: &SystemPath| -> Source {
+            if !pytest {
+                return Source::Static;
+            }
+            collections.ensure(key, Instant::now());
+            Source::of(collections.view(key))
+        };
+
+        let mut answer = Answer::default();
+        if wanted == TestCollection::Pytest && !pytest {
+            answer.collection_unavailable = Some(UNTRUSTED.to_owned());
+        }
         if let Some(uri) = params.uri {
             let Some((db, file)) = project_file(snapshot, &uri) else {
                 return Ok(None);
             };
-            return Ok(Some(TestItemsResponse {
-                files: vec![TestFile {
-                    uri,
-                    runner: runner(db, file),
-                    manage: manage(db, file),
-                    tests: test_items(db, file, encoding),
-                }],
-            }));
+            let Some((key, _)) = snapshot
+                .projects_with_keys()
+                .find(|(_, project)| std::ptr::eq(*project, db))
+            else {
+                return Ok(None);
+            };
+            let source = source(key);
+            answer.note(&source);
+            let test_file = match (source.is_pytest(), ty_ide::test_runner(db, file)) {
+                (true, TestRunner::Pytest) => {
+                    let collected = source.found().and_then(|found| {
+                        file.path(db)
+                            .as_system_path()
+                            .and_then(|path| found.files.get(path))
+                    });
+                    match collected {
+                        Some(collected) => pytest_file(db, file, uri, collected, encoding),
+                        None => TestFile {
+                            runner: runner(db, file),
+                            manage: manage(db, file),
+                            uri,
+                            source: PYTEST.to_owned(),
+                            unsaved: false,
+                            tests: Vec::new(),
+                        },
+                    }
+                }
+                _ => static_file(db, file, uri, encoding),
+            };
+            if let Some(found) = source.found() {
+                answer.errors(found);
+            }
+            answer.files.push(test_file);
+            return Ok(Some(answer.into_response()));
         }
 
-        let mut files = Vec::new();
-        for db in snapshot.projects() {
+        let automatic = snapshot.is_workspace_trusted()
+            && (snapshot.global_settings().test_collection() == TestCollection::Pytest
+                || collections.pytest_asked());
+        let mut static_answer = BTreeMap::new();
+        // pytest's files in the order of their first items, after the project's they are of
+        let mut collected_files = Vec::new();
+        for (project, (key, db)) in snapshot.projects_with_keys().enumerate() {
+            let source = source(key);
+            answer.note(&source);
+            if let Some(found) = source.found() {
+                for (path, collected) in &found.files {
+                    let Ok(file) = system_path_to_file(db, path) else {
+                        continue;
+                    };
+                    if ty_ide::test_runner(db, file) == TestRunner::Django {
+                        continue;
+                    }
+                    let Some(uri) = file_to_uri(db, file) else {
+                        continue;
+                    };
+                    collected_files.push((
+                        (project, collected.order),
+                        pytest_file(db, file, uri, collected, encoding),
+                    ));
+                }
+                answer.errors(found);
+            }
             for file in &db.project().files(db) {
+                if source.is_pytest() && ty_ide::test_runner(db, file) == TestRunner::Pytest {
+                    continue;
+                }
                 let tests = test_items(db, file, encoding);
                 if tests.is_empty() {
                     continue;
@@ -140,20 +267,324 @@ impl BackgroundRequestHandler for TestItemsHandler {
                 let Some(uri) = file_to_uri(db, file) else {
                     continue;
                 };
-                files.push(TestFile {
-                    uri,
+                if let Ok(value) = serde_json::to_value(&tests) {
+                    static_answer.insert(uri.to_string(), value);
+                }
+                answer.files.push(TestFile {
                     runner: runner(db, file),
                     manage: manage(db, file),
+                    uri,
+                    source: STATIC.to_owned(),
+                    unsaved: false,
                     tests,
                 });
             }
         }
-        files.sort_by(|a, b| a.uri.as_str().cmp(b.uri.as_str()));
-        Ok(Some(TestItemsResponse { files }))
+        // what the client now knows of the tests read from the text, when they are read from the
+        // files they are read from when nothing asks
+        if pytest == automatic {
+            collections.answered_static(static_answer);
+        }
+        // the files read from the text by their uris, after pytest's
+        answer
+            .files
+            .sort_by(|a, b| a.uri.as_str().cmp(b.uri.as_str()));
+        collected_files.sort_by_key(|(order, _)| *order);
+        answer.files.splice(
+            0..0,
+            collected_files.into_iter().map(|(_, test_file)| test_file),
+        );
+        Ok(Some(answer.into_response()))
     }
 }
 
 impl RetriableRequestHandler for TestItemsHandler {}
+
+/// what a project's tests are taken from
+enum Source {
+    /// read from the text
+    Static,
+    /// read from the text, as pytest cannot collect them, for this reason
+    Unavailable(String),
+    /// pytest's collection: the last one, `None` before the first has finished
+    Pytest {
+        result: Option<Arc<Collected>>,
+        collecting: bool,
+    },
+}
+
+impl Source {
+    fn of(view: ProjectView) -> Source {
+        match view.result.as_deref() {
+            Some(Collected::Unavailable(reason)) => Source::Unavailable(reason.clone()),
+            _ => Source::Pytest {
+                result: view.result,
+                collecting: view.collecting,
+            },
+        }
+    }
+
+    /// whether the tests are taken from pytest's collection
+    fn is_pytest(&self) -> bool {
+        matches!(self, Source::Pytest { .. })
+    }
+
+    /// what pytest collected, when the tests are taken from its collection and it has finished
+    fn found(&self) -> Option<&Found> {
+        match self {
+            Source::Pytest { result, .. } => match result.as_deref() {
+                Some(Collected::Found(found)) => Some(found),
+                Some(Collected::Unavailable(_)) | None => None,
+            },
+            Source::Static | Source::Unavailable(_) => None,
+        }
+    }
+}
+
+/// the answer as it is put together
+#[derive(Default)]
+struct Answer {
+    files: Vec<TestFile>,
+    collecting: bool,
+    collection_unavailable: Option<String>,
+    errors: Vec<CollectionError>,
+}
+
+impl Answer {
+    fn note(&mut self, source: &Source) {
+        match source {
+            Source::Static => {}
+            Source::Unavailable(reason) => {
+                self.collection_unavailable
+                    .get_or_insert_with(|| reason.clone());
+            }
+            Source::Pytest { collecting, .. } => self.collecting |= collecting,
+        }
+    }
+
+    /// the errors of `found` that are no file's
+    fn errors(&mut self, found: &Found) {
+        for error in &found.errors {
+            self.errors.push(CollectionError {
+                message: error.message.clone(),
+                name: error.name.clone(),
+                uri: error
+                    .path
+                    .as_ref()
+                    .and_then(|path| Uri::from_file_path(path.as_std_path()).ok()),
+                range: None,
+            });
+        }
+    }
+
+    fn into_response(self) -> TestItemsResponse {
+        TestItemsResponse {
+            files: self.files,
+            collecting: self.collecting,
+            collection_unavailable: self.collection_unavailable,
+            errors: self.errors,
+        }
+    }
+}
+
+/// `file`, its tests read from the text
+fn static_file(db: &ProjectDatabase, file: File, uri: Uri, encoding: PositionEncoding) -> TestFile {
+    TestFile {
+        runner: runner(db, file),
+        manage: manage(db, file),
+        uri,
+        source: STATIC.to_owned(),
+        unsaved: false,
+        tests: test_items(db, file, encoding),
+    }
+}
+
+/// `file`, its tests what pytest collected from it. an item is at the declaration the text has
+/// for its node id, and otherwise, for a class or a test, at the one pytest says it is at, while
+/// the text is what pytest collected from
+fn pytest_file(
+    db: &ProjectDatabase,
+    file: File,
+    uri: Uri,
+    collected: &CollectedFile,
+    encoding: PositionEncoding,
+) -> TestFile {
+    let unsaved = collected
+        .text_hash
+        .is_some_and(|hash| hash != text_hash(source_text(db, file).as_str()));
+    let mut known = HashMap::new();
+    declared_ranges(&test_items(db, file, encoding), &mut known);
+    let places = Places {
+        db,
+        file,
+        encoding,
+        known,
+        unsaved,
+    };
+    let mut classes = Vec::new();
+    TestFile {
+        runner: runner(db, file),
+        manage: manage(db, file),
+        uri,
+        source: PYTEST.to_owned(),
+        unsaved,
+        tests: collected
+            .nodes
+            .iter()
+            .map(|node| places.item(node, &mut classes))
+            .collect(),
+    }
+}
+
+/// every item of `items`, by its id, with its ranges
+fn declared_ranges(
+    items: &[TestItem],
+    known: &mut HashMap<String, (Option<Range>, Option<Range>)>,
+) {
+    for item in items {
+        if let Some(id) = &item.id {
+            known.insert(id.clone(), (item.range, item.selection_range));
+        }
+        declared_ranges(&item.children, known);
+    }
+}
+
+/// where the items pytest collected from a file are in its text
+struct Places<'a> {
+    db: &'a ProjectDatabase,
+    file: File,
+    encoding: PositionEncoding,
+    /// the ranges of each item read from the text, by its id
+    known: HashMap<String, (Option<Range>, Option<Range>)>,
+    /// whether the text differs from what pytest collected from, whose lines it then may not have
+    unsaved: bool,
+}
+
+impl Places<'_> {
+    /// `node`, collected in the classes `classes`
+    fn item(&self, node: &Node, classes: &mut Vec<String>) -> TestItem {
+        let (range, selection_range) = match node.kind {
+            NodeKind::Error => {
+                let range = node.line.and_then(|line| self.line_range(line));
+                (range, range)
+            }
+            NodeKind::Case => node
+                .id
+                .as_ref()
+                .and_then(|id| self.known.get(id).copied())
+                .unwrap_or_default(),
+            NodeKind::Class | NodeKind::Function => node
+                .id
+                .as_ref()
+                .and_then(|id| self.known.get(id).copied())
+                .or_else(|| self.declared_at(classes, &node.name, node.line?))
+                .unwrap_or_default(),
+        };
+        let pushed = node.kind == NodeKind::Class;
+        if pushed {
+            classes.push(node.name.clone());
+        }
+        let children = node
+            .children
+            .iter()
+            .map(|child| self.item(child, classes))
+            .collect();
+        if pushed {
+            classes.pop();
+        }
+        TestItem {
+            name: node.name.clone(),
+            kind: match node.kind {
+                NodeKind::Class => CLASS,
+                NodeKind::Function => FUNCTION,
+                NodeKind::Case => CASE,
+                NodeKind::Error => ERROR,
+            }
+            .to_owned(),
+            id: node.id.clone(),
+            range,
+            selection_range,
+            message: node.message.clone(),
+            unittest: node.unittest,
+            children,
+        }
+    }
+
+    /// the whole of the 0-based `line`, while the text is what pytest collected from
+    fn line_range(&self, line: u32) -> Option<Range> {
+        if self.unsaved {
+            return None;
+        }
+        let source = source_text(self.db, self.file);
+        let index = line_index(self.db, self.file);
+        let line = OneIndexed::from_zero_indexed(usize::try_from(line).ok()?);
+        let start = index.line_start(line, source.as_str());
+        let end = index.line_end(line, source.as_str());
+        TextRange::new(start, end)
+            .to_lsp_range(self.db, self.file, self.encoding)
+            .map(|range| range.local_range())
+    }
+
+    /// the declaration named `name` in the classes `classes` that starts, decorators included, on
+    /// the 0-based `line`, while the text is what pytest collected from
+    fn declared_at(
+        &self,
+        classes: &[String],
+        name: &str,
+        line: u32,
+    ) -> Option<(Option<Range>, Option<Range>)> {
+        if self.unsaved {
+            return None;
+        }
+        let parsed = parsed_module(
+            self.db,
+            self.db.program_file(self.file).python_file(self.db),
+        )
+        .load(self.db);
+        let index = line_index(self.db, self.file);
+        let source = source_text(self.db, self.file);
+        let line = OneIndexed::from_zero_indexed(usize::try_from(line).ok()?);
+        let start = index.line_start(line, source.as_str());
+        let (full, focus) = declaration_in(parsed.suite(), classes, name, &|range: TextRange| {
+            index.line_start(index.line_index(range.start()), source.as_str()) == start
+        })?;
+        let range = |range: TextRange| {
+            range
+                .to_lsp_range(self.db, self.file, self.encoding)
+                .map(|range| range.local_range())
+        };
+        Some((range(full), range(focus)))
+    }
+}
+
+/// the whole and the name of the function or class named `name`, in the classes `classes` of
+/// `body`, whose whole `starts` says is where pytest has it
+fn declaration_in(
+    body: &[Stmt],
+    classes: &[String],
+    name: &str,
+    starts: &dyn Fn(TextRange) -> bool,
+) -> Option<(TextRange, TextRange)> {
+    match classes.split_first() {
+        Some((class, inner)) => body.iter().find_map(|stmt| match stmt {
+            Stmt::ClassDef(StmtClassDef {
+                name: class_name,
+                body,
+                ..
+            }) if class_name.as_str() == class => declaration_in(body, inner, name, starts),
+            _ => None,
+        }),
+        None => body.iter().find_map(|stmt| match stmt {
+            Stmt::FunctionDef(StmtFunctionDef { name: declared, .. })
+            | Stmt::ClassDef(StmtClassDef { name: declared, .. })
+                if declared.as_str() == name && starts(stmt.range()) =>
+            {
+                Some((stmt.range(), declared.range()))
+            }
+            _ => None,
+        }),
+    }
+}
 
 fn runner(db: &ProjectDatabase, file: File) -> String {
     ty_ide::test_runner(db, file).as_str().to_owned()
@@ -205,9 +636,10 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
                     siblings.push(TestItem {
                         name: class.name,
                         kind: CLASS.to_owned(),
-                        id: id.clone(),
+                        id: Some(id.clone()),
                         range: Some(class_range),
                         selection_range: Some(class_selection),
+                        message: None,
                         unittest: false,
                         children: Vec::new(),
                     });
@@ -238,9 +670,10 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
                 TestItem {
                     name: format!("{name}{suffix}"),
                     kind: CASE.to_owned(),
-                    id: format!("{id}{suffix}"),
+                    id: Some(format!("{id}{suffix}")),
                     range,
                     selection_range: range,
+                    message: None,
                     unittest: false,
                     children: Vec::new(),
                 }
@@ -249,9 +682,10 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
         siblings.push(TestItem {
             name,
             kind: FUNCTION.to_owned(),
-            id,
+            id: Some(id),
             range: Some(test_range),
             selection_range: Some(test_selection),
+            message: None,
             unittest: is_unittest,
             children,
         });
@@ -259,15 +693,89 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
     roots
 }
 
+/// looks at whether the tests read from the text changed since they were last looked at, in the
+/// files whose tests are read from it when nothing asks otherwise, and tells the client when they
+/// did. an edit cancels it, and the change it is asks for it again
+///
+/// until it has finished once, it reads the tests of every file, as a file pytest collected is at
+/// the places the text has for its tests: read while the first collection runs, they are not read
+/// by the first request that answers from it
+pub(in crate::server) fn check_static_test_items() -> Task {
+    Task::background(BackgroundSchedule::Worker, None, |session: &Session| {
+        let snapshot = session.snapshot_session();
+        Box::new(move |client| check_static(&snapshot, client))
+    })
+}
+
+fn check_static(snapshot: &SessionSnapshot, client: &Client) {
+    let every_file = !snapshot.test_collections().has_read_every_file();
+    match ruff_db::panic::catch_unwind(|| static_answer(snapshot, every_file)) {
+        Ok(answer) => {
+            let collections = snapshot.test_collections();
+            if every_file {
+                collections.read_every_file();
+            }
+            collections.replace_static_answer(answer, client);
+        }
+        Err(error) if error.payload.downcast_ref::<salsa::Cancelled>().is_some() => {
+            tracing::debug!("Looking at the tests read from the text was cancelled");
+        }
+        Err(error) => tracing::error!("Failed to look at the tests read from the text: {error}"),
+    }
+}
+
+/// the tests of each file whose tests are read from the text when nothing asks otherwise, by the
+/// file's uri, having read those of `every_file` too
+fn static_answer(
+    snapshot: &SessionSnapshot,
+    every_file: bool,
+) -> BTreeMap<String, serde_json::Value> {
+    let encoding = snapshot.position_encoding();
+    let collections = snapshot.test_collections();
+    let pytest = snapshot.is_workspace_trusted()
+        && (snapshot.global_settings().test_collection() == TestCollection::Pytest
+            || collections.pytest_asked());
+    let mut answer = BTreeMap::new();
+    for (key, db) in snapshot.projects_with_keys() {
+        let collected = pytest
+            && !matches!(
+                collections.peek(key).as_deref(),
+                Some(Collected::Unavailable(_))
+            );
+        for file in &db.project().files(db) {
+            let from_pytest = collected && ty_ide::test_runner(db, file) == TestRunner::Pytest;
+            if from_pytest && !every_file {
+                continue;
+            }
+            let tests = test_items(db, file, encoding);
+            if from_pytest || tests.is_empty() {
+                continue;
+            }
+            if let Some(uri) = file_to_uri(db, file)
+                && let Ok(value) = serde_json::to_value(&tests)
+            {
+                answer.insert(uri.to_string(), value);
+            }
+        }
+    }
+    answer
+}
+
 const CLASS: &str = "class";
 const FUNCTION: &str = "function";
 const CASE: &str = "case";
+const ERROR: &str = "error";
+const PYTEST: &str = "pytest";
+/// why the tests of a workspace the client does not trust are read from the text
+const UNTRUSTED: &str = "the workspace is not trusted, and collecting its tests would run its code";
+const STATIC: &str = "static";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Both forms a client sends: one file, and the whole project.
+    /// Both forms a client sends: one file, and the whole project, each with or without where to
+    /// take the tests from
     #[test]
     fn the_params_a_client_sends_parse() {
         let one: TestItemsParams = serde_json::from_str(r#"{"uri":"file:///p/test_a.by"}"#)
@@ -275,5 +783,9 @@ mod tests {
         assert_eq!(one.uri.expect("a uri").as_str(), "file:///p/test_a.by");
         let all: TestItemsParams = serde_json::from_str("{}").expect("a client names nothing");
         assert!(all.uri.is_none());
+        let source: TestItemsParams = serde_json::from_str(r#"{"testCollection":"static"}"#)
+            .expect("a client says where to take the tests from");
+        assert_eq!(source.test_collection, Some(TestCollection::Static));
+        assert!(serde_json::from_str::<TestItemsParams>(r#"{"other":1}"#).is_err());
     }
 }

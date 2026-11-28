@@ -3,7 +3,7 @@ use ruff_db::system::SystemPathBuf;
 use ty_ide::{CompletionSettings, InlayHintSettings};
 use ty_project::metadata::Options;
 
-use super::options::DiagnosticMode;
+use super::options::{DiagnosticMode, TestCollection};
 
 /// Resolved client settings that are shared across all workspaces.
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -11,11 +11,17 @@ pub(crate) struct GlobalSettings {
     pub(super) diagnostic_mode: DiagnosticMode,
     pub(super) experimental: ExperimentalSettings,
     pub(super) show_syntax_errors: bool,
+    pub(super) test_collection: TestCollection,
 }
 
 impl GlobalSettings {
     pub(crate) fn diagnostic_mode(&self) -> DiagnosticMode {
         self.diagnostic_mode
+    }
+
+    /// where `by/testItems` takes the tests from, when a request does not say
+    pub(crate) fn test_collection(&self) -> TestCollection {
+        self.test_collection
     }
 
     /// Whether a diagnostic should be included in result IDs and LSP output.
@@ -24,6 +30,7 @@ impl GlobalSettings {
             diagnostic_mode: _,
             experimental: ExperimentalSettings {},
             show_syntax_errors,
+            test_collection: _,
         } = self;
 
         *show_syntax_errors || !diagnostic.is_invalid_syntax()

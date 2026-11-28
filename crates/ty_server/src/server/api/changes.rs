@@ -49,6 +49,9 @@ pub(crate) fn apply(session: &mut Session, client: &Client, changes: &[ChangeEve
     // naming other search paths
     session.update_file_watcher(client);
 
+    // what pytest collects is read from the disk, whatever the session answers from
+    session.test_files_changed(changes);
+
     if !changed {
         tracing::debug!("The changes changed nothing the session answers from");
         return;

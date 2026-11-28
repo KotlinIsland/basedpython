@@ -84,6 +84,7 @@ mod stub_counterparts;
 mod super_members;
 mod syntax_outline;
 mod test_cases;
+mod test_collection;
 mod test_subjects;
 mod transpile;
 mod type_hierarchy;

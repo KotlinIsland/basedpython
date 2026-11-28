@@ -22174,6 +22174,7 @@ fn run_declares_by_s_own_python_in_the_tree() {
         })
         .collect();
     let expected: Vec<String> = [
+        "_by_collect.py",
         "_by_coverage_plugin.py",
         "_by_django.py",
         "_by_project.py",
@@ -22313,6 +22314,388 @@ fn the_server_describes_by_s_own_command_line() {
         .and_then(|options| options.iter().find(|option| option["long"] == "python"))
         .unwrap_or_else(|| panic!("no `--python`:\n{run}"));
     assert_eq!(python["value"]["kind"], "path", "{python}");
+}
+
+/// a `by server` spoken to over its standard streams, with what it says read on a thread of its
+/// own so that a test gives up on a server that says nothing rather than waiting forever
+struct LspServer {
+    child: Child,
+    stdin: ChildStdin,
+    messages: std::sync::mpsc::Receiver<serde_json::Value>,
+    next_id: i64,
+}
+
+impl LspServer {
+    /// a server started in `dir`, initialized with `dir` as its one workspace folder, keeping
+    /// its run cache in `cache`
+    fn start(dir: &Path, cache: &Path) -> Self {
+        let mut child = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env("XDG_CACHE_HOME", cache)
+            .arg("server")
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn by server");
+        let stdin = child.stdin.take().expect("stdin");
+        let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        let (sender, messages) = std::sync::mpsc::channel();
+        std::thread::spawn(
+            move || {
+                while sender.send(receive_lsp(&mut stdout)).is_ok() {}
+            },
+        );
+        let mut server = LspServer {
+            child,
+            stdin,
+            messages,
+            next_id: 0,
+        };
+        let root = format!("file://{}", dunce::canonicalize(dir).unwrap().display());
+        server.request(
+            "initialize",
+            &serde_json::json!({
+                "processId": null,
+                "rootUri": root,
+                "workspaceFolders": [{"uri": root, "name": "project"}],
+                "capabilities": {},
+            }),
+        );
+        send_lsp(
+            &mut server.stdin,
+            &serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+        );
+        server
+    }
+
+    /// the server's answer to `method` with `params`: its result, or the error it answered with
+    fn request(&mut self, method: &str, params: &serde_json::Value) -> serde_json::Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        send_lsp(
+            &mut self.stdin,
+            &serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        );
+        loop {
+            let message = self
+                .messages
+                .recv_timeout(Duration::from_mins(2))
+                .unwrap_or_else(|_| panic!("no answer to `{method}`"));
+            match (message.get("id"), message.get("method")) {
+                (Some(answered), None) if *answered == id => {
+                    return message
+                        .get("result")
+                        .or_else(|| message.get("error"))
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                // a request of the server's own, which it waits on before it answers ours
+                (Some(request), Some(_)) => {
+                    let result = match message["params"]["items"].as_array() {
+                        Some(items) => {
+                            serde_json::Value::Array(vec![serde_json::Value::Null; items.len()])
+                        }
+                        None => serde_json::Value::Null,
+                    };
+                    let request = request.clone();
+                    send_lsp(
+                        &mut self.stdin,
+                        &serde_json::json!({"jsonrpc": "2.0", "id": request, "result": result}),
+                    );
+                }
+                // a notification, which none of these tests waits on
+                _ => {}
+            }
+        }
+    }
+
+    /// `by/testItems` for `params`, asked again until no collection is coming
+    fn settled_test_items(&mut self, params: &serde_json::Value) -> serde_json::Value {
+        let started = Instant::now();
+        loop {
+            let answer = self.request("by/testItems", params);
+            if answer["collecting"] != serde_json::json!(true) {
+                return answer;
+            }
+            assert!(
+                started.elapsed() < Duration::from_mins(3),
+                "the collection never came: {answer:#}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn shutdown(mut self) {
+        self.request("shutdown", &serde_json::Value::Null);
+        send_lsp(
+            &mut self.stdin,
+            &serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+        );
+        drop(self.stdin);
+        let _ = self.child.wait();
+    }
+}
+
+/// the pytest node id of each test and case of `answer`, as `<file relative to dir>::<id>`, and an
+/// error as `<file>::<error NAME>`, in order
+fn collected_ids(dir: &Path, answer: &serde_json::Value) -> Vec<String> {
+    fn walk(items: &serde_json::Value, file: &str, out: &mut Vec<String>) {
+        for item in items.as_array().into_iter().flatten() {
+            let children = item["children"].as_array().map_or(0, Vec::len);
+            match item["kind"].as_str() {
+                Some("error") => out.push(format!("{file}::<error {}>", item["name"])),
+                Some("function" | "case") if children == 0 => {
+                    out.push(format!(
+                        "{file}::{}",
+                        item["id"].as_str().unwrap_or_default()
+                    ));
+                }
+                _ => {}
+            }
+            walk(&item["children"], file, out);
+        }
+    }
+    let root = format!("file://{}/", dunce::canonicalize(dir).unwrap().display());
+    let mut out = Vec::new();
+    for file in answer["files"].as_array().into_iter().flatten() {
+        let uri = file["uri"].as_str().unwrap_or_default();
+        walk(
+            &file["tests"],
+            uri.strip_prefix(&root).unwrap_or(uri),
+            &mut out,
+        );
+    }
+    out
+}
+
+/// a project checked against and collected on `python`, whose pyproject has `pytest` as the
+/// `[tool.pytest.ini_options]` it gives pytest
+fn collection_project(dir: &Path, python: &str, pytest: &str) {
+    let executable = Command::new(python)
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("python runs");
+    let executable = String::from_utf8_lossy(&executable.stdout)
+        .trim()
+        .to_owned();
+    fs::write(
+        dir.join("pyproject.toml"),
+        format!(
+            "[tool.ty]\n\n[tool.basedpython.environment]\npython = {executable:?}\n\n\
+             [tool.pytest.ini_options]\n{pytest}"
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+}
+
+/// in pytest's own collection, the default, `by/testItems` lists what `by run pytest
+/// --collect-only` collects, in its order: the cases a `pytest_generate_tests` hook makes, which
+/// no static reading sees, and none of the tests a `pytest_collection_modifyitems` hook deselects,
+/// a `.by` test module under its own path, and a module that fails to import as an error at the
+/// line it failed at. nothing is written into the project
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_lists_the_tests_pytest_collects() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(
+        dir.path(),
+        &python,
+        "python_functions = [\"test_*\", \"check_*\"]\n",
+    );
+    fs::write(
+        dir.path().join("conftest.py"),
+        "def pytest_generate_tests(metafunc):\n    \
+             if \"n\" in metafunc.fixturenames:\n        \
+                 metafunc.parametrize(\"n\", [1, 2], ids=[\"one\", \"two\"])\n\n\n\
+         def pytest_collection_modifyitems(config, items):\n    \
+             deselected = [item for item in items if item.name == \"test_deselected\"]\n    \
+             config.hook.pytest_deselected(items=deselected)\n    \
+             items[:] = [item for item in items if item not in deselected]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_a.by"),
+        "def test_plain():\n    let x = 1\n    assert x == 1\n\n\n\
+         def test_deselected():\n    pass\n\n\n\
+         def check_named():\n    pass\n\n\n\
+         class TestGroup:\n    def test_method(self):\n        pass\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_gen.py"),
+        "def test_generated(n):\n    assert n\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_broken.py"),
+        "\nimport missing_module_of_the_collection_test\n\n\ndef test_never():\n    pass\n",
+    )
+    .unwrap();
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    let read = server.request(
+        "by/testItems",
+        &serde_json::json!({"uri": format!("file://{}", dunce::canonicalize(dir.path().join("tests/test_gen.py")).unwrap().display()), "testCollection": "static"}),
+    );
+    server.shutdown();
+
+    assert_eq!(
+        collected_ids(dir.path(), &answer),
+        [
+            "tests/test_a.by::test_plain",
+            "tests/test_a.by::check_named",
+            "tests/test_a.by::TestGroup::test_method",
+            "tests/test_gen.py::test_generated[one]",
+            "tests/test_gen.py::test_generated[two]",
+            "tests/test_broken.py::<error \"test_broken.py\">",
+        ],
+        "{answer:#}"
+    );
+    let collect_only = in_place(dir.path(), cache.path())
+        .args(["pytest", "--collect-only", "-q", "-p", "no:cacheprovider"])
+        .output()
+        .expect("failed to spawn by");
+    let pytest_ids: Vec<String> = String::from_utf8_lossy(&collect_only.stdout)
+        .lines()
+        .filter(|line| line.contains("::"))
+        .map(str::to_owned)
+        .collect();
+    let listed: Vec<String> = collected_ids(dir.path(), &answer)
+        .into_iter()
+        .filter(|id| !id.contains("<error"))
+        .collect();
+    assert_eq!(listed, pytest_ids);
+
+    let files = answer["files"].as_array().expect("files");
+    assert!(
+        files.iter().all(|file| file["source"] == "pytest"),
+        "{answer:#}"
+    );
+    let broken = files
+        .iter()
+        .find(|file| {
+            file["uri"]
+                .as_str()
+                .is_some_and(|uri| uri.ends_with("test_broken.py"))
+        })
+        .expect("the module that failed to import");
+    let error = &broken["tests"][0];
+    assert_eq!(error["range"]["start"]["line"], 1, "{error:#}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("missing_module_of_the_collection_test")),
+        "{error:#}"
+    );
+    // the text alone says nothing of the cases the hook makes
+    assert_eq!(read["files"][0]["source"], "static", "{read:#}");
+    assert_eq!(
+        read["files"][0]["tests"][0]["children"],
+        serde_json::json!([])
+    );
+
+    assert!(!dir.path().join(".pytest_cache").exists());
+    assert!(!dir.path().join("tests/__pycache__").exists());
+}
+
+/// when the interpreter cannot import pytest, every file's tests are read from the text, and the
+/// answer says why; what stops pytest before it collects anything is an error of the answer's own
+#[test]
+fn the_server_says_why_pytest_cannot_collect() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let venv = dir.path().join("venv");
+    let created = Command::new(&python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&venv)
+        .output()
+        .expect("failed to spawn python");
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let interpreter = venv.join(if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python"
+    });
+    let project = dir.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    collection_project(&project, &interpreter.display().to_string(), "");
+    fs::write(project.join("tests/test_a.py"), "def test_a():\n    pass\n").unwrap();
+
+    let mut server = LspServer::start(&project, cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    assert!(
+        answer["collectionUnavailable"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("pytest cannot be imported")),
+        "{answer:#}"
+    );
+    assert_eq!(answer["files"][0]["source"], "static", "{answer:#}");
+    assert_eq!(answer["files"][0]["tests"][0]["id"], "test_a", "{answer:#}");
+}
+
+/// a usage error, which stops pytest before it collects anything, is an error of the answer's own
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_says_what_stopped_pytest() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(
+        dir.path(),
+        &python,
+        "addopts = \"--no-such-option-of-the-collection-test\"\n",
+    );
+    fs::write(
+        dir.path().join("tests/test_a.py"),
+        "def test_a():\n    pass\n",
+    )
+    .unwrap();
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    assert_eq!(answer.get("collectionUnavailable"), None, "{answer:#}");
+    assert_eq!(answer["files"], serde_json::json!([]), "{answer:#}");
+    let [error] = answer["errors"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        panic!("one error: {answer:#}");
+    };
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("--no-such-option-of-the-collection-test")),
+        "{error:#}"
+    );
+    assert_eq!(error.get("uri"), None, "{error:#}");
 }
 
 /// the editor's lens for `manage.py makemigrations app` in a project whose model is a `.by`

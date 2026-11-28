@@ -10,6 +10,7 @@ Global settings: GlobalSettings {
     diagnostic_mode: OpenFilesOnly,
     experimental: ExperimentalSettings,
     show_syntax_errors: true,
+    test_collection: Pytest,
 }
 Open text documents: 0
 

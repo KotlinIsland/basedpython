@@ -91,7 +91,8 @@ use crate::db::Db;
 pub use crate::logging::{LogLevel, init_logging};
 pub use crate::server::Server;
 pub use crate::session::{
-    ClientOptions, DiagnosticMode, GlobalOptions, ImportStyleOption, WorkspaceOptions,
+    ClientOptions, DiagnosticMode, GlobalOptions, ImportStyleOption, TestCollection,
+    WorkspaceOptions,
 };
 pub use document::{NotebookDocument, PositionEncoding, TextDocument};
 pub(crate) use session::Session;

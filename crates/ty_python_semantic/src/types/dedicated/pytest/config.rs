@@ -21,7 +21,7 @@ use crate::Db;
 
 /// the configuration files pytest looks for in each directory, in its order of precedence
 /// (`_pytest.config.findpaths.CONFIG_LOADERS_BY_NAME`)
-const CONFIG_FILE_NAMES: [&str; 7] = [
+pub const PYTEST_CONFIG_FILE_NAMES: [&str; 7] = [
     "pytest.toml",
     ".pytest.toml",
     "pytest.ini",
@@ -85,7 +85,7 @@ pub(super) fn pytest_configurations<'db>(
     // the nearest `pyproject.toml`, whether or not it holds pytest configuration
     let mut nearest_pyproject = None;
     for base in directory.ancestors() {
-        for name in CONFIG_FILE_NAMES {
+        for name in PYTEST_CONFIG_FILE_NAMES {
             let Ok(file) = system_path_to_file(db, base.join(name)) else {
                 continue;
             };
@@ -205,7 +205,7 @@ pub fn nearest_pytest_configuration(
     directory: &SystemPath,
 ) -> Option<NearestPytestConfiguration> {
     directory.ancestors().find_map(|base| {
-        CONFIG_FILE_NAMES.iter().find_map(|name| {
+        PYTEST_CONFIG_FILE_NAMES.iter().find_map(|name| {
             let file = system_path_to_file(db, base.join(name)).ok()?;
             let names_django_settings = match pytest_config_file(db, file) {
                 ConfigFile::NoPytestConfiguration => return None,

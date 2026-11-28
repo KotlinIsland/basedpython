@@ -2523,7 +2523,9 @@ pub use completion::{
     FixtureCompletion, FixtureStringCompletions, fixture_parameter_completions,
     fixture_string_completions,
 };
-pub use config::{NearestPytestConfiguration, nearest_pytest_configuration};
+pub use config::{
+    NearestPytestConfiguration, PYTEST_CONFIG_FILE_NAMES, nearest_pytest_configuration,
+};
 pub use fixtures::{
     FixtureBinding, FixtureExposure, FixtureNameSource, fixture_bindings_for_parameter,
     fixture_exposures_for_definition, pytest_global_plugin_files, pytest_registered_plugin_files,

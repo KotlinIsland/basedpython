@@ -1,0 +1,398 @@
+//! `by collect-tests`: the tests pytest collects from a project, written as json for the language
+//! server, which draws its test tree from them
+//!
+//! the project is staged as `by run` stages it, so pytest imports its `.by` modules where they are,
+//! and collects them under their `.by` paths. collecting imports every test module and `conftest`,
+//! which runs the project's code: the server never asks for it in a workspace the client does not
+//! trust
+//!
+//! what it writes is always one json object, at the path it was given:
+//!
+//! - `{"unavailable": "<why>"}` when pytest cannot be run: the project does not check, so `by run`
+//!   runs none of it, the interpreter cannot import pytest, or its pytest is too old for by's plugin
+//! - otherwise `{"items": [...], "errors": [...]}`, read by `ty_server`'s test collection, see
+//!   [`BY_COLLECT_SRC`]
+//!
+//! nothing is written back into the project: pytest's cache goes to a directory of the run's own,
+//! and so does coverage.py's data file. pytest-xdist distributes nothing under `--collect-only`, so a
+//! `-n` of the project's configuration is left as it is
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Context as _;
+
+use crate::ExitStatus;
+use crate::args::LoweringArgs;
+use crate::by_commands::{
+    BY_RUNNER_FILENAME, InPlaceRun, RunTarget, runner_environment, stage_in_place,
+};
+
+/// the module of the run directory the collection runs as `__main__`
+pub(crate) const BY_COLLECT_FILENAME: &str = "_by_collect.py";
+
+/// how often a collection looks at whether it was cancelled while pytest runs
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// `by collect-tests`: stage the project around the working directory as `by run` does and have
+/// pytest collect its tests, the ones in `files` alone when any are named, writing what it found
+/// to `out`. with `until_stdin_closes`, closing its standard input cancels it, which is how the
+/// language server cancels a collection a newer one replaces
+pub(crate) fn cmd_collect_tests(
+    out: &Path,
+    python: Option<&Path>,
+    files: &[PathBuf],
+    until_stdin_closes: bool,
+) -> anyhow::Result<ExitStatus> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let running: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+    if until_stdin_closes {
+        let cancelled = cancelled.clone();
+        let running = running.clone();
+        std::thread::Builder::new()
+            .name("by:collect-stdin".to_owned())
+            .spawn(move || {
+                let mut buffer = [0u8; 64];
+                let mut stdin = std::io::stdin();
+                while matches!(stdin.read(&mut buffer), Ok(read) if read > 0) {}
+                cancelled.store(true, Ordering::Release);
+                if let Ok(mut running) = running.lock()
+                    && let Some(child) = running.as_mut()
+                {
+                    let _ = child.kill();
+                }
+            })
+            .context("could not watch for the collection being cancelled")?;
+    }
+
+    let InPlaceRun {
+        cwd,
+        interpreter,
+        config: _,
+        rebuilder: _,
+        run,
+        entry: _,
+        head,
+    } = match stage_in_place(
+        None,
+        &LoweringArgs::default(),
+        python,
+        false,
+        RunTarget::Module(Some(COLLECT_MODULE)),
+    ) {
+        Ok(Ok(run)) => run,
+        Ok(Err(_)) => {
+            return unavailable(
+                out,
+                "the project does not pass `by check`, and pytest collects its tests only as \
+                 `by run pytest` runs them, once it does",
+            );
+        }
+        Err(error) => return unavailable(out, &format!("{error:#}")),
+    };
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(ExitStatus::Success);
+    }
+
+    let scratch = tempfile::TempDir::new().context("failed to create temp directory")?;
+    let mut command = std::process::Command::new(&interpreter.path);
+    runner_environment(&mut command, &run);
+    command.arg(run.dir().join(BY_RUNNER_FILENAME));
+    for directory in &head {
+        command.arg("--path").arg(directory);
+    }
+    command
+        .arg(COLLECT_MODULE)
+        .arg(out)
+        .args(["--collect-only", "-q", "--maxfail=0", "-o"])
+        .arg(format!(
+            "cache_dir={}",
+            scratch.path().join("cache").display()
+        ))
+        .args(files)
+        .env_remove(ty_static::EnvVars::BY_TEST_REPORTER)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("COVERAGE_FILE", scratch.path().join(".coverage"))
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    let child = command.spawn().with_context(|| {
+        format!(
+            "could not run `{}`, the interpreter from {}",
+            interpreter.path, interpreter.origin
+        )
+    });
+    let child = match child {
+        Ok(child) => child,
+        Err(error) => return unavailable(out, &format!("{error:#}")),
+    };
+    {
+        let mut slot = running
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the collection's process was lost"))?;
+        *slot = Some(child);
+    }
+    // the cancellation may have come between the check above and the child being kept
+    if cancelled.load(Ordering::Acquire)
+        && let Ok(mut slot) = running.lock()
+        && let Some(child) = slot.as_mut()
+    {
+        let _ = child.kill();
+    }
+    let status = loop {
+        let finished = {
+            let mut slot = running
+                .lock()
+                .map_err(|_| anyhow::anyhow!("the collection's process was lost"))?;
+            match slot.as_mut() {
+                Some(child) => child.try_wait()?,
+                None => break None,
+            }
+        };
+        if let Some(status) = finished {
+            break Some(status);
+        }
+        std::thread::sleep(CANCEL_POLL);
+    };
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(ExitStatus::Success);
+    }
+    if !out.is_file() {
+        let status = status.map_or_else(|| "an unknown status".to_owned(), |s| s.to_string());
+        return unavailable(
+            out,
+            &format!(
+                "`{}` ended with {status} before pytest had collected anything",
+                interpreter.path
+            ),
+        );
+    }
+    drop(scratch);
+    drop(run);
+    Ok(ExitStatus::Success)
+}
+
+/// the module the runner runs, [`BY_COLLECT_FILENAME`] without its extension
+const COLLECT_MODULE: &str = "_by_collect";
+
+/// write that pytest cannot be run, and why
+fn unavailable(out: &Path, reason: &str) -> anyhow::Result<ExitStatus> {
+    let answer = serde_json::json!({ "unavailable": reason });
+    std::fs::write(out, serde_json::to_vec(&answer)?)
+        .with_context(|| format!("could not write {}", out.display()))?;
+    Ok(ExitStatus::Success)
+}
+
+/// the python that collects the tests, run as `__main__` by the runner with the path to write to
+/// and pytest's arguments
+///
+/// each item pytest collects, after `pytest_collection_modifyitems` has reordered and deselected
+/// them, is one row: its file's absolute `path`, its `id` after the file's node id, its `name`, the
+/// collectors between the file and it as `parents`, each with its own `id`, `name` and `line`, its
+/// own `line`, whether pytest collected it as a `unittest` method, and, for a function pytest
+/// parametrized, its `function` and `functionId`. a `line` is 0-based and only given where it is
+/// a line of the item's file. each collector that failed is an error, at the file it failed in,
+/// with the line the error was raised at in that file when there is one, and so is what stopped
+/// pytest before it collected anything
+pub(crate) const BY_COLLECT_SRC: &str = r#"# generated by `by collect-tests` — the tests pytest collects, as json
+import json
+import os
+import sys
+import traceback
+
+# the oldest pytest by's plugin takes part in collecting with
+_OLDEST_PYTEST = (8, 0)
+
+
+def _write(out, answer):
+    # written whole, or not at all: what reads it may look while it is written
+    partial = out + ".partial"
+    with open(partial, "w", encoding="utf-8") as handle:
+        json.dump(answer, handle)
+    os.replace(partial, out)
+
+
+_OUT = sys.argv[1]
+
+try:
+    import pytest
+except ImportError as error:
+    _write(_OUT, {"unavailable": f"pytest cannot be imported: {error}"})
+    sys.exit(0)
+
+if getattr(pytest, "version_tuple", (0,)) < _OLDEST_PYTEST:
+    _write(
+        _OUT,
+        {
+            "unavailable": f"`by run` runs pytest {'.'.join(map(str, _OLDEST_PYTEST))} or later, "
+            f"and this is pytest {pytest.__version__}"
+        },
+    )
+    sys.exit(0)
+
+
+def _same(left, right):
+    if left is None or right is None:
+        return False
+    return os.path.realpath(os.fspath(left)) == os.path.realpath(os.fspath(right))
+
+
+def _raised_at(error, path):
+    # the 0-based line of `path` that `error` was raised at, from the innermost of its frames in it
+    if isinstance(error, SyntaxError) and _same(error.filename, path) and error.lineno:
+        return error.lineno - 1
+    for frame in reversed(traceback.extract_tb(error.__traceback__)):
+        if _same(frame.filename, path) and frame.lineno:
+            return frame.lineno - 1
+    return None
+
+
+class _Stderr:
+    """standard error, with what is written to it kept: pytest writes what stops it before it
+    collects, a usage error, there and nowhere else"""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.written = []
+
+    def write(self, text):
+        self.written.append(text)
+        return self.stream.write(text)
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+class _Collection:
+    def __init__(self):
+        self.items = []
+        self.errors = []
+        self.finished = False
+        # where each collector that raised failed, by its node id
+        self._failed_at = {}
+        # the `conftest` that failed to import before pytest collected anything, and the line
+        self.conftest = None
+        self._rootpath = ""
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_load_initial_conftests(self, early_config):
+        try:
+            return (yield)
+        except Exception as error:
+            path = getattr(error, "path", None)
+            cause = getattr(error, "cause", None)
+            if path is not None and isinstance(cause, BaseException):
+                self.conftest = (os.fspath(path), _raised_at(cause, path))
+            raise
+
+    def pytest_configure(self, config):
+        self._rootpath = str(config.rootpath)
+
+    def pytest_exception_interact(self, node, call, report):
+        if not isinstance(report, pytest.CollectReport) or call.excinfo is None:
+            return
+        error = call.excinfo.value
+        path = getattr(node, "path", None)
+        cause = getattr(error, "cause", None)
+        # a `conftest` that failed to import is an error of the `conftest`'s
+        if type(error).__name__ == "ConftestImportFailure" and isinstance(cause, BaseException):
+            path = getattr(error, "path", path)
+            error = cause
+        elif isinstance(error, pytest.Collector.CollectError) and isinstance(
+            error.__cause__, BaseException
+        ):
+            error = error.__cause__
+        if path is None:
+            return
+        self._failed_at[report.nodeid] = (os.fspath(path), _raised_at(error, path))
+
+    def pytest_collectreport(self, report):
+        if not report.failed:
+            return
+        failed_at = self._failed_at.pop(report.nodeid, None)
+        if failed_at is None:
+            fspath = report.fspath
+            path = os.path.join(self._rootpath, fspath) if fspath else None
+            line = None
+        else:
+            path, line = failed_at
+        name = report.nodeid.rsplit("::", 1)[-1].rstrip("/").rsplit("/", 1)[-1] or None
+        self.errors.append(
+            {"path": path, "name": name, "message": str(report.longrepr), "line": line}
+        )
+
+    def pytest_internalerror(self, excrepr, excinfo):
+        self.errors.append({"path": None, "name": None, "message": str(excrepr), "line": None})
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_finish(self, session):
+        self.finished = True
+        self.items = [_row(item) for item in session.items]
+
+
+def _line(node, path):
+    # the 0-based line `node` is at, when it is a line of `path`
+    try:
+        location, line, _ = node.reportinfo()
+    except Exception:
+        return None
+    if line is None or line < 0 or not _same(location, path):
+        return None
+    return line
+
+
+def _row(item):
+    file = item.getparent(pytest.File)
+    path = os.fspath(item.path)
+    prefix = None if file is None else file.nodeid + "::"
+
+    def own(nodeid):
+        if prefix is not None and nodeid.startswith(prefix):
+            return nodeid[len(prefix):]
+        return nodeid
+
+    parents = []
+    node = item.parent
+    outside = (pytest.Session, pytest.Directory)
+    while node is not None and node is not file and not isinstance(node, outside):
+        parents.append({"id": own(node.nodeid), "name": node.name, "line": _line(node, path)})
+        node = node.parent
+    parents.reverse()
+    row = {
+        "path": path,
+        "id": own(item.nodeid),
+        "name": item.name,
+        "parents": parents,
+        "line": _line(item, path),
+        "unittest": type(item).__name__ == "TestCaseFunction",
+    }
+    original = getattr(item, "originalname", None)
+    if getattr(item, "callspec", None) is not None and original:
+        row["function"] = original
+        row["functionId"] = (parents[-1]["id"] + "::" if parents else "") + original
+    return row
+
+
+def main():
+    collection = _Collection()
+    stderr = _Stderr(sys.stderr)
+    sys.stderr = stderr
+    try:
+        code = pytest.main(sys.argv[2:], plugins=[collection])
+    finally:
+        sys.stderr = stderr.stream
+    errors = collection.errors
+    stopped = code in (pytest.ExitCode.USAGE_ERROR, pytest.ExitCode.INTERNAL_ERROR)
+    if not collection.finished and stopped and not errors:
+        message = "".join(stderr.written).strip() or f"pytest stopped with {code!r}"
+        path, line = collection.conftest if collection.conftest is not None else (None, None)
+        errors = [{"path": path, "name": None, "message": message, "line": line}]
+    _write(_OUT, {"items": collection.items, "errors": errors})
+
+
+main()
+"#;

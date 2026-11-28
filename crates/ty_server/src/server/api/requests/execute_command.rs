@@ -3,8 +3,8 @@ use crate::server;
 use crate::server::api::LSPResult;
 use crate::server::api::RequestHandler;
 use crate::server::api::traits::SyncRequestHandler;
-use crate::session::Session;
 use crate::session::client::Client;
+use crate::session::{Session, chosen_environment};
 use lsp_server::ErrorCode;
 use lsp_types::ExecuteCommandRequest;
 use lsp_types::{self as types, MessageType};
@@ -15,8 +15,7 @@ use std::str::FromStr;
 use std::sync::{Mutex, PoisonError};
 use ty_ide::{AddDependency, DependencyTarget};
 use ty_module_resolver::ModuleResolveMode;
-use ty_project::{Db as _, ProjectDatabase};
-use ty_python_semantic::SysPrefixPathOrigin;
+use ty_project::Db as _;
 
 pub(crate) struct ExecuteCommand;
 
@@ -450,20 +449,6 @@ impl ManageRun {
             line: format!("{command} in {directory}"),
         })
     }
-}
-
-/// the environment the editor chose for the project, if it chose one: the python extension's
-/// active environment, or an `environment.python` sent as an editor setting
-///
-/// it is the one environment the server knows of that `by run` cannot find: `by run` discovers
-/// the rest from the project and the environment variables it inherits from the server, as the
-/// server does
-fn chosen_environment(db: &ProjectDatabase) -> Option<SystemPathBuf> {
-    let Ok(Some(environment)) = &db.project().program_settings(db).python_environment else {
-        return None;
-    };
-    matches!(environment.origin(), SysPrefixPathOrigin::Editor)
-        .then(|| environment.sys_prefix().to_path_buf())
 }
 
 /// the command line `by run` runs a management command as, told the environment the editor chose
