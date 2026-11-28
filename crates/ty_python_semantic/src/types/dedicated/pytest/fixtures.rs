@@ -49,7 +49,6 @@ use itertools::Either;
 use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::helpers::TypeModifier;
-use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::visitor::{self, Visitor, walk_expr};
 use ruff_python_ast::{self as ast, PythonVersion, name::Name};
 use ruff_text_size::{Ranged, TextRange};
@@ -59,8 +58,12 @@ use ty_module_resolver::{
     resolve_module_for_import_from, resolve_real_module, resolve_real_module_confident,
     stub_file_to_real_module,
 };
-use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
+use ty_python_core::ast_ids::try_scoped_use_id;
+use ty_python_core::definition::{
+    Definition, DefinitionKind, DefinitionState, ParameterDefinitionNodeKind,
+};
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind};
+use ty_python_core::symbol::{ScopedSymbolId, Symbol};
 use ty_python_core::{
     Program, ProgramFile, Truthiness, global_scope, place_table, semantic_index, use_def_map,
 };
@@ -540,7 +543,8 @@ enum UnreadBinding {
 /// what a binding that is not a recognized fixture declaration, nor an alias of one, may expose:
 /// nothing when its kind of definition or its type rules out a fixture object, and otherwise a
 /// fixture of any name, since pytest names a fixture by the `name` its decorator gives before the
-/// attribute that holds it. a value typed `Any`, or that does not resolve, is one such
+/// attribute that holds it. a value typed `Any` is one such, while a name an import that fails
+/// binds is none (see [`ImportSource::Unresolved`])
 fn unread_binding<'db>(db: &'db dyn Db, definition: Definition<'db>) -> UnreadBinding {
     match unread_binding_by_kind(db, definition) {
         UnreadBinding::NotAFixture => UnreadBinding::NotAFixture,
@@ -582,8 +586,12 @@ fn unread_binding_by_kind<'db>(db: &'db dyn Db, definition: Definition<'db>) -> 
                     .iter()
                     .all(|decorator| super::is_mark(db, &env, definition, decorator))
             };
+            let file = definition.program_file(db);
             if decorators.is_empty()
                 || all_marks()
+                || decorators
+                    .iter()
+                    .any(|decorator| reads_failed_import(db, file, &decorator.expression))
                 || (fixture_object_type(db, program).is_none() && marks_none())
             {
                 UnreadBinding::NotAFixture
@@ -591,10 +599,20 @@ fn unread_binding_by_kind<'db>(db: &'db dyn Db, definition: Definition<'db>) -> 
                 UnreadBinding::AnyName
             }
         }
-        DefinitionKind::Assignment(assignment) => unread_value(assignment.value(&module)),
-        DefinitionKind::AnnotatedAssignment(assignment) => assignment
-            .value(&module)
-            .map_or(UnreadBinding::NotAFixture, unread_value),
+        DefinitionKind::Assignment(assignment) => {
+            let value = assignment.value(&module);
+            if reads_failed_import(db, definition.program_file(db), value) {
+                UnreadBinding::NotAFixture
+            } else {
+                unread_value(value)
+            }
+        }
+        DefinitionKind::AnnotatedAssignment(assignment) => match assignment.value(&module) {
+            Some(value) if !reads_failed_import(db, definition.program_file(db), value) => {
+                unread_value(value)
+            }
+            _ => UnreadBinding::NotAFixture,
+        },
         DefinitionKind::ImportFrom(_) | DefinitionKind::StarImport(_) => {
             imported_binding(db, definition, &mut FxHashSet::default())
         }
@@ -608,12 +626,12 @@ fn unread_binding_by_kind<'db>(db: &'db dyn Db, definition: Definition<'db>) -> 
 /// from helpers import make_value  # a function `helpers` defines: not a fixture
 /// from helpers import submodule  # a module: not a fixture
 /// from helpers import computed  # bound to what a call returns: may be a fixture
+/// from missing import anything  # an import that fails: not a fixture
 /// ```
 ///
-/// a name that may hold a fixture is then read by its type (see [`unread_binding`]), and one whose
-/// module does not resolve may hold a fixture of any name, save where [`unresolved_import_binding`]
-/// says. `visited` holds the imports followed so far: a name that only a cycle of imports binds is
-/// never bound at runtime
+/// a name that may hold a fixture is then read by its type (see [`unread_binding`]). `visited`
+/// holds the imports followed so far: a name that only a cycle of imports binds is never bound at
+/// runtime
 fn imported_binding<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
@@ -622,6 +640,65 @@ fn imported_binding<'db>(
     if !visited.insert(definition) {
         return UnreadBinding::NotAFixture;
     }
+    let Some(source) = import_source(db, definition) else {
+        return unread_binding(db, definition);
+    };
+    let (scope, symbol, imported_name) = match source {
+        ImportSource::Unresolved | ImportSource::NotAFixture => return UnreadBinding::NotAFixture,
+        ImportSource::Unseen => return UnreadBinding::OwnName,
+        ImportSource::Bound {
+            scope,
+            symbol,
+            name,
+        } => (scope, symbol, name),
+    };
+    let resolution = DefinitionResolution::from_bindings(
+        db,
+        use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
+    );
+    let mut binding = UnreadBinding::NotAFixture;
+    for source in resolution.definitions().iter().copied() {
+        if is_type_checking_only(db, source) {
+            continue;
+        }
+        if !exposures_contributed_by_definition(db, source, &imported_name).is_empty() {
+            return UnreadBinding::OwnName;
+        }
+        if !matches!(
+            imported_binding(db, source, visited),
+            UnreadBinding::NotAFixture
+        ) {
+            binding = UnreadBinding::OwnName;
+        }
+    }
+    binding
+}
+
+/// where a `from ... import` binding takes what it binds from
+enum ImportSource<'db> {
+    /// nowhere: its module does not resolve, or provides nothing of the name. such an import binds
+    /// nothing pytest reads, since pytest fails to import the module that makes it
+    Unresolved,
+    /// a module, or a name of a module that only the standard library's stubs declare, neither of
+    /// which holds a fixture
+    NotAFixture,
+    /// the bindings of `name` in the module's own scope
+    Bound {
+        scope: ScopeId<'db>,
+        symbol: ScopedSymbolId,
+        name: Name,
+    },
+    /// what the module provides under the name without a binding the model reads, through a
+    /// module `__getattr__` or a write to its own namespace (see [`unbound_fixtures`])
+    Unseen,
+}
+
+/// where the `from ... import` binding `definition` takes what it binds from, or `None` when it is
+/// no such binding
+///
+/// `from module import name` takes the attribute the module binds, and only without one imports
+/// the submodule of that name
+fn import_source<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<ImportSource<'db>> {
     let parsed = parsed_module(db, definition.python_file(db)).load(db);
     let (import, imported_name) = match definition.kind(db) {
         DefinitionKind::ImportFrom(import) => (
@@ -630,7 +707,7 @@ fn imported_binding<'db>(
         ),
         DefinitionKind::StarImport(import) => {
             let Some(symbol) = definition.place(db).as_symbol() else {
-                return UnreadBinding::OwnName;
+                return Some(ImportSource::Unseen);
             };
             (
                 import.import(&parsed),
@@ -640,14 +717,14 @@ fn imported_binding<'db>(
                     .clone(),
             )
         }
-        _ => return unread_binding(db, definition),
+        _ => return None,
     };
 
     let program_file = definition.program_file(db);
     let importing_file =
         ImportingFile::File(program_file.file(db), program_file.resolver_environment(db));
     let Ok(module_name) = ModuleName::from_import_statement(db, importing_file, import) else {
-        return unresolved_import_binding(db, program_file);
+        return Some(ImportSource::Unresolved);
     };
     let Some(module) = resolve_real_module(db, importing_file, &module_name).or_else(|| {
         // a module seen only through its stub binds what its stub says, save the standard
@@ -658,73 +735,119 @@ fn imported_binding<'db>(
                 .is_some_and(SearchPath::is_standard_library)
         })
     }) else {
-        return if resolve_module(db, importing_file, &module_name).is_some() {
-            UnreadBinding::NotAFixture
-        } else {
-            unresolved_import_binding(db, program_file)
-        };
+        return Some(
+            if resolve_module(db, importing_file, &module_name).is_some() {
+                ImportSource::NotAFixture
+            } else {
+                ImportSource::Unresolved
+            },
+        );
     };
+    let submodule_resolves = || {
+        ModuleName::new(&imported_name)
+            .and_then(|name| resolve_module(db, importing_file, &module_name.join(&name)))
+            .is_some()
+    };
+    // a namespace package binds nothing, and provides only its submodules
     let Some(file) = module.file(db) else {
-        return UnreadBinding::OwnName;
+        return Some(if submodule_resolves() {
+            ImportSource::NotAFixture
+        } else {
+            ImportSource::Unresolved
+        });
     };
     let file = ProgramFile::new(db, file, program_file.program(db));
-
-    // `from module import name` takes the attribute the module binds, and only without one imports
-    // the submodule of that name
     let scope = global_scope(db, file);
     let table = place_table(db, scope);
     if let Some(symbol) = table
         .symbol_id(&imported_name)
         .filter(|symbol| table.symbol(*symbol).is_bound())
     {
-        let resolution = DefinitionResolution::from_bindings(
-            db,
-            use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
-        );
-        let mut binding = UnreadBinding::NotAFixture;
-        for source in resolution.definitions().iter().copied() {
-            if is_type_checking_only(db, source) {
-                continue;
-            }
-            if !exposures_contributed_by_definition(db, source, &imported_name).is_empty() {
-                return UnreadBinding::OwnName;
-            }
-            if !matches!(
-                imported_binding(db, source, visited),
-                UnreadBinding::NotAFixture
-            ) {
-                binding = UnreadBinding::OwnName;
-            }
-        }
-        return binding;
+        return Some(ImportSource::Bound {
+            scope,
+            symbol,
+            name: imported_name,
+        });
     }
-    let submodule = ModuleName::new(&imported_name)
-        .and_then(|name| resolve_module(db, importing_file, &module_name.join(&name)));
-    if submodule.is_some() {
-        return UnreadBinding::NotAFixture;
+    if submodule_resolves() {
+        return Some(ImportSource::NotAFixture);
     }
-    // what a module binds without a statement the model reads, through a module `__getattr__` or
-    // `globals()`, is not known
-    UnreadBinding::OwnName
+    let unbound = unbound_fixtures(db, file);
+    let provides_unseen = table
+        .symbol_by_name("__getattr__")
+        .is_some_and(Symbol::is_bound)
+        || unbound
+            .written
+            .iter()
+            .any(|(written, _)| *written == imported_name)
+        || unbound.unread.may_expose(&imported_name);
+    Some(if provides_unseen {
+        ImportSource::Unseen
+    } else {
+        ImportSource::Unresolved
+    })
 }
 
-/// what a name imported in `file` from a module that does not resolve may expose: a fixture of
-/// any name, save in pytest's own modules, `pytest` and `_pytest`, pytest-asyncio's plugin and
-/// anyio's, where it is none. their only such imports are the backports they make below python
-/// 3.11, such as `exceptiongroup` and `backports.asyncio.runner`, which bind classes and which an
-/// environment of python 3.11 or later does not install, though a run on the configured python
-/// version may reach them
-fn unresolved_import_binding<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnreadBinding {
-    let holds_none = file_to_module(db, file.resolver_file(db)).is_some_and(|module| {
-        matches!(module.name(db).first_component(), "pytest" | "_pytest")
-            || module.is_known(db, KnownModule::PytestAsyncioPlugin)
-            || module.is_known(db, KnownModule::AnyioPytestPlugin)
-    });
-    if holds_none {
-        UnreadBinding::NotAFixture
-    } else {
-        UnreadBinding::OwnName
+/// whether the `from ... import` binding `definition` binds nothing, as its module does not
+/// resolve or provides nothing of the name (see [`ImportSource::Unresolved`])
+pub(super) fn is_unresolved_import<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    // `import a.b` imports `a.b` whole, whichever of `a` or `a.b` it binds
+    if let DefinitionKind::Import(import) = definition.kind(db) {
+        let parsed = parsed_module(db, definition.python_file(db)).load(db);
+        let file = definition.program_file(db);
+        let importing_file = ImportingFile::File(file.file(db), file.resolver_environment(db));
+        return ModuleName::new(&import.alias(&parsed).name.id)
+            .is_none_or(|name| resolve_module(db, importing_file, &name).is_none());
     }
+    matches!(
+        import_source(db, definition),
+        Some(ImportSource::Unresolved)
+    )
+}
+
+/// whether evaluating `expression`, written in `file`, fails at runtime, so that the statement it
+/// is in binds nothing: the name it starts from, which is read before anything else of it, is
+/// bound there only by imports that fail
+///
+/// ```py
+/// try:
+///     from missing import Factory
+///
+///     random = Factory.random  # never bound: the import before it fails
+/// except ImportError:
+///     random = None
+/// ```
+fn reads_failed_import<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    expression: &ast::Expr,
+) -> bool {
+    let mut first = expression;
+    let name = loop {
+        first = match first {
+            ast::Expr::Attribute(attribute) => &attribute.value,
+            ast::Expr::Call(call) => &call.func,
+            ast::Expr::Subscript(subscript) => &subscript.value,
+            ast::Expr::Name(name) => break name,
+            _ => return false,
+        };
+    };
+    let Some(scope) = semantic_index(db, file).try_expression_scope_id(&ast::ExprRef::Name(name))
+    else {
+        return false;
+    };
+    let Some(use_id) = try_scoped_use_id(db, file, ast::ExprRef::Name(name)) else {
+        return false;
+    };
+    // a name that may be unbound there may come from an enclosing scope or the builtins
+    let mut bindings = use_def_map(db, scope.to_scope_id(db, file))
+        .bindings_at_use(use_id)
+        .peekable();
+    bindings.peek().is_some()
+        && bindings.all(|binding| match binding.binding {
+            DefinitionState::Defined(definition) => is_unresolved_import(db, definition),
+            DefinitionState::Undefined | DefinitionState::Deleted => false,
+        })
 }
 
 fn unread_value(value: &ast::Expr) -> UnreadBinding {
@@ -795,43 +918,6 @@ fn makes_no_fixture<'db>(db: &'db dyn Db, file: ProgramFile<'db>, callee: Type<'
     };
     super::is_standard_library(db, file)
         || matches!(module.name(db).first_component(), "pluggy" | "_pytest")
-}
-
-/// Returns whether a star import among module-level statements does not resolve.
-pub(super) fn has_unresolved_star_import(
-    db: &dyn Db,
-    file: ProgramFile<'_>,
-    body: &[ast::Stmt],
-) -> bool {
-    struct StarImports<'a> {
-        unresolved: bool,
-        resolves: &'a dyn Fn(&ast::StmtImportFrom) -> bool,
-    }
-
-    impl<'ast> StatementVisitor<'ast> for StarImports<'_> {
-        fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
-            match statement {
-                ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => {}
-                ast::Stmt::ImportFrom(import) => {
-                    self.unresolved |= import.names.iter().any(|alias| &alias.name == "*")
-                        && !(self.resolves)(import);
-                }
-                statement => walk_stmt(self, statement),
-            }
-        }
-    }
-
-    let importing_file = ImportingFile::File(file.file(db), file.resolver_environment(db));
-    let resolves = |import: &ast::StmtImportFrom| {
-        ModuleName::from_import_statement(db, importing_file, import)
-            .is_ok_and(|name| resolve_module(db, importing_file, &name).is_some())
-    };
-    let mut visitor = StarImports {
-        unresolved: false,
-        resolves: &resolves,
-    };
-    visitor.visit_body(body);
-    visitor.unresolved
 }
 
 /// the bindings of a module's scope that expose a fixture as `name`, with only the exposures that
@@ -1715,12 +1801,6 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
     }
 
     if scope.node(db).scope_kind().is_module() {
-        // An unresolved star import may bind any name.
-        if has_unresolved_star_import(db, scope.program_file(db), module.suite()) {
-            any_name = true;
-            may_be_autouse = true;
-        }
-
         let declared = &unbound_fixtures(db, scope.program_file(db)).unread;
         any_name |= declared.any_name;
         may_be_autouse |= declared.may_be_autouse;
@@ -5510,7 +5590,9 @@ def resource(): ...
             def pytest_generate_tests(metafunc): ...
             "#,
             r#"
-            from elsewhere import pytest_generate_tests
+            def make_hook(): ...
+
+            pytest_generate_tests = make_hook()
             "#,
         ] {
             let test = conftest_session(conftest);
@@ -6661,9 +6743,9 @@ resource = None
     fn fixture_closure_is_unknown_when_something_unread_may_add_to_it() {
         for conftest in [
             r#"
-            from helpers import make_fixture
+            import json
 
-            automatic = make_fixture()
+            automatic = json.loads("{}")
             "#,
             r#"
             def pytest_generate_tests(metafunc):

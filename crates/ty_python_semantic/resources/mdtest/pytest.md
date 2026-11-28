@@ -261,16 +261,17 @@ def test_original_name(aliased) -> None:  # error: [unknown-fixture] "No fixture
     ...
 ```
 
-A name imported from a module that does not resolve may be a fixture of any name, so no name the
-module does not otherwise provide is reported:
+A name imported from a module that does not resolve is no fixture, since pytest fails to import the
+module that imports it:
 
 `test_unresolved.py`:
 
 ```py
 from unknown_module import unknown  # error: [import-not-found]
 
-def test_it(unknown, other) -> None:
-    reveal_type(unknown)  # revealed: unknown@test_it
+# error: [unknown-fixture] "No fixture named `unknown` is defined"
+def test_it(unknown, other) -> None:  # error: [unknown-fixture] "No fixture named `other` is defined"
+    ...
 ```
 
 pytest takes only a fixture object for a fixture, so a name imported from where it is bound to
@@ -9560,9 +9561,9 @@ def fixture(
 `unread/conftest.py`:
 
 ```py
-from helpers import make_fixture  # error: [import-not-found]
+import json
 
-automatic = make_fixture()
+automatic = json.loads("{}")
 ```
 
 `unread/test_unread.py`:
@@ -10746,8 +10747,8 @@ def test_it(resource) -> None:
 
 ### A plugin that cannot be read leaves unknown names unreported
 
-An entry point whose module the checker cannot resolve may provide any fixture, so a name no
-readable plugin provides is neither reported nor typed.
+An entry point whose object the checker cannot read, such as an attribute of a class, may provide
+any fixture, so a name no readable plugin provides is neither reported nor typed.
 
 ```toml
 [environment]
@@ -10807,11 +10808,11 @@ def widget() -> Widget:
 widgets = pytest_widgets
 ```
 
-`/.venv/<path-to-site-packages>/pytest_compiled-1.0.dist-info/entry_points.txt`:
+`/.venv/<path-to-site-packages>/pytest_nested-1.0.dist-info/entry_points.txt`:
 
 ```text
 [pytest11]
-compiled = pytest_compiled
+nested = pytest_widgets:Widget.plugin
 ```
 
 `test_widgets.py`:
@@ -10822,6 +10823,358 @@ from pytest_widgets import Widget
 def test_it(widget, anything) -> None:  # no diagnostic
     reveal_type(widget)  # revealed: Widget
     reveal_type(anything)  # revealed: anything@test_it
+```
+
+### A plugin whose module does not resolve provides no fixture
+
+pytest fails to load a plugin whose module it cannot import, so a plugin whose module does not
+resolve provides no fixture, whether one of pytest's own core plugins, an entry point, a `-p` in
+`addopts` or a `pytest_plugins` names it. One that is installed only as a compiled module, which the
+checker cannot read without a stub, is the same, and its fixtures are reported:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("absent",)
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_compiled-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+compiled = pytest_compiled
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+addopts = "-p missing_option_plugin"
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = ["missing_conftest_plugin"]
+```
+
+`test_plugins.py`:
+
+```py
+def test_it(anything) -> None:  # error: [unknown-fixture] "No fixture named `anything` is defined"
+    ...
+```
+
+A `pytest_plugins` an import that does not resolve binds names no plugin:
+
+`imported/conftest.py`:
+
+```py
+from missing import pytest_plugins  # error: [import-not-found]
+```
+
+`imported/test_imported.py`:
+
+```py
+def test_it(anything) -> None:  # error: [unknown-fixture] "No fixture named `anything` is defined"
+    ...
+```
+
+### An import that does not resolve binds no fixture
+
+A name an import binds from a module that does not resolve is no fixture, and neither is one a
+module that resolves provides nothing of: pytest fails to import the test module or `conftest.py`
+that imports it. A star import from a module that does not resolve binds no name at all:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`helpers/__init__.py`:
+
+```py
+```
+
+`test_imports.py`:
+
+```py
+import missing  # error: [import-not-found]
+from missing import imported  # error: [import-not-found]
+from missing.submodule import nested  # error: [import-not-found]
+from helpers import absent  # error: [missing-module-member]
+
+# error: [unknown-fixture] "No fixture named `imported` is defined"
+# error: [unknown-fixture] "No fixture named `nested` is defined"
+# error: [unknown-fixture] "No fixture named `absent` is defined"
+def test_it(missing, imported, nested, absent) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`star/test_star.py`:
+
+```py
+from missing import *  # error: [import-not-found]
+
+def test_it(anything) -> None:  # error: [unknown-fixture] "No fixture named `anything` is defined"
+    ...
+```
+
+`star_conftest/conftest.py`:
+
+```py
+from missing import *  # error: [import-not-found]
+```
+
+`star_conftest/test_star_conftest.py`:
+
+```py
+def test_it(anything) -> None:  # error: [unknown-fixture] "No fixture named `anything` is defined"
+    ...
+```
+
+A test class's body is read the same way:
+
+`test_class.py`:
+
+```py
+class TestImports:
+    from missing import imported  # error: [import-not-found]
+
+    def test_it(self, imported) -> None:  # error: [unknown-fixture] "No fixture named `imported` is defined"
+        ...
+```
+
+A statement that reads such a name first, as an assignment of an attribute of it, or of what calling
+it gives back, or a decorator made from it, fails before it binds anything, so it binds no fixture
+either. A fallback that runs when the import fails is read as any other binding:
+
+`derived/conftest.py`:
+
+```py
+import missing  # error: [import-not-found]
+from missing import Factory, make_fixture  # error: [import-not-found]
+
+try:
+    from missing import Random  # error: [import-not-found]
+
+    random = Random.instance
+except ImportError:
+    random = None
+
+made = make_fixture()
+attribute = Factory.instance
+annotated: object = missing.value
+
+@missing.fixture  # error: [dynamic-function-decorator-return]
+def decorated(): ...
+```
+
+`derived/test_derived.py`:
+
+```py
+def test_it(anything) -> None:  # error: [unknown-fixture] "No fixture named `anything` is defined"
+    ...
+```
+
+`fallback/conftest.py`:
+
+```py
+import json
+
+try:
+    from missing import loads  # error: [import-not-found]
+except ImportError:
+    loads = json.loads
+
+random = loads("{}")
+```
+
+`fallback/test_fallback.py`:
+
+```py
+def test_it(anything) -> None:  # no diagnostic
+    ...
+```
+
+A module that provides a name through a module `__getattr__` provides what it gives back, which,
+typed `Any`, may be a fixture of any name:
+
+`lazy.py`:
+
+```py
+from typing import Any
+
+def __getattr__(name: str) -> Any: ...
+```
+
+`lazy_typed.py`:
+
+```py
+def __getattr__(name: str) -> int:
+    return 0
+```
+
+`test_lazy.py`:
+
+```py
+from lazy import provided
+
+def test_it(provided, anything) -> None:  # no diagnostic
+    ...
+```
+
+`test_lazy_typed.py`:
+
+```py
+from lazy_typed import provided
+
+# error: [unknown-fixture] "No fixture named `provided` is defined"
+def test_it(provided, anything) -> None:  # error: [unknown-fixture] "No fixture named `anything` is defined"
+    ...
+```
+
+### A hook an import that does not resolve binds is not implemented
+
+A `pytest_generate_tests` hook may parametrize any name, and a `pytest_ignore_collect` hook may
+leave any test out, but one an import that does not resolve binds is neither:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`generated/conftest.py`:
+
+```py
+from missing import pytest_generate_tests  # error: [import-not-found]
+```
+
+`generated/test_generated.py`:
+
+```py
+def test_it(anything) -> None:  # error: [unknown-fixture] "No fixture named `anything` is defined"
+    ...
+```
+
+`ignored/conftest.py`:
+
+```py
+from missing import pytest_ignore_collect  # error: [import-not-found]
+```
+
+`ignored/test_ignored.py`:
+
+```py
+def test_it(anything) -> None:  # error: [unknown-fixture] "No fixture named `anything` is defined"
+    ...
 ```
 
 ### `pytest_plugins` that is not static leaves unknown names unreported
@@ -11177,9 +11530,9 @@ pytest_plugins = ["pytest_factory"]
 `/.venv/<path-to-site-packages>/pytest_factory.py`:
 
 ```py
-from missing import make
+import json
 
-resource = make("gadget")
+resource = json.loads("gadget")
 ```
 
 `made/test_made.py`:
@@ -11569,13 +11922,13 @@ def test_misspelled(remot) -> None:  # error: [unknown-fixture] "No fixture name
     ...
 ```
 
-### A value typed `Any` or that does not resolve may hold a fixture of any name
+### A value typed `Any` may hold a fixture of any name
 
-A value the checker cannot see, such as what `json.loads` gives back or a name imported from a
-module that does not resolve, may be a fixture, and pytest names a fixture by the `name` its
-decorator gives before the attribute that holds it. So a request that nothing else in the scope
-provides is neither reported nor typed, while a fixture the scope is found to provide keeps its
-type:
+A value the checker cannot see, such as what `json.loads` gives back, may be a fixture, and pytest
+names a fixture by the `name` its decorator gives before the attribute that holds it. So a request
+that nothing else in the scope provides is neither reported nor typed, while a fixture the scope is
+found to provide keeps its type. A name imported from a module that does not resolve is none, as
+pytest fails to import the plugin that imports it:
 
 ```toml
 [environment]
@@ -11638,7 +11991,8 @@ unseen = pytest_unseen
 `test_plugin.py`:
 
 ```py
-def test_it(imported, anything) -> None:  # no diagnostic
+# error: [unknown-fixture] "No fixture named `imported` is defined"
+def test_it(imported, anything) -> None:  # error: [unknown-fixture] "No fixture named `anything` is defined"
     ...
 ```
 
@@ -11671,8 +12025,8 @@ def test_known(known) -> None:
 Below python 3.11, pytest's own modules and anyio's plugin import `ExceptionGroup` from the
 `exceptiongroup` backport, and pytest-asyncio's plugin imports `Runner` from
 `backports.asyncio.runner`. An environment of a later python does not install either, so where the
-configured python version is older these imports do not resolve. They bind classes, so unlike a
-third-party module's import that does not resolve, they hide no missing fixture:
+configured python version is older these imports do not resolve. Like any import that does not
+resolve, they hold no fixture, so they hide no missing one:
 
 ```toml
 [environment]
@@ -12309,9 +12663,9 @@ def tmp_path() -> bytes:
 `/.venv/<path-to-site-packages>/pytest_shadowing.py`:
 
 ```py
-from missing import make
+import json
 
-tmp_path = make()
+tmp_path = json.loads("{}")
 ```
 
 `/.venv/<path-to-site-packages>/pytest_shadowing-1.0.dist-info/entry_points.txt`:

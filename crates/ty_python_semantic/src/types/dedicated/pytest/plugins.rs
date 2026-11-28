@@ -33,10 +33,11 @@
 //! path, which nothing records, so the entry-point plugins form one group whose fixtures are
 //! equally viable rather than an order the checker would have to guess
 //!
-//! a plugin the checker cannot read — an entry point or plugin name it cannot resolve to a module
-//! or class, a `pytest_plugins` that is not a static list of names, or a `pytest_generate_tests`
-//! hook that may parametrize any name (see [`super::generated`]) — leaves the session's fixtures
-//! undetermined, and [`SessionPlugins::unreadable`] says which. a hook that parametrizes only
+//! a plugin whose module does not resolve registers nothing, as pytest fails to import it. a plugin
+//! the checker cannot read — an entry point whose object is not a module or class it can read, a
+//! `pytest_plugins` that is not a static list of names, or a `pytest_generate_tests` hook that may
+//! parametrize any name (see [`super::generated`]) — leaves the session's fixtures undetermined,
+//! and [`SessionPlugins::unreadable`] says which. a hook that parametrizes only
 //! names it spells leaves only those undetermined. what a hook writes through `metafunc.definition`
 //! and `metafunc.config` is ignored by decision (see [`super::generated`])
 //!
@@ -64,18 +65,19 @@ use ty_module_resolver::{
     resolve_real_module_with_sys_path_additions,
 };
 use ty_python_core::definition::{Definition, DefinitionKind};
+use ty_python_core::scope::ScopeId;
 use ty_python_core::symbol::Symbol;
-use ty_python_core::{Program, ProgramFile, global_scope, place_table};
+use ty_python_core::{Program, ProgramFile, global_scope, place_table, use_def_map};
 
 use super::COLLECTED_EXTENSIONS;
 use super::config::{
     AsyncioMode, ConfiguredControls, ImportMode, PluginArgument, PytestConfiguration, project_root,
     pytest_configurations,
 };
-use super::fixtures::{end_of_scope_definition, has_unresolved_star_import};
+use super::fixtures::{end_of_scope_definition, is_unresolved_import};
 use super::generated::{GeneratedArguments, module_generated_arguments};
 use crate::Db;
-use crate::place::definitions::definitions_for_module_global;
+use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
 use crate::types::infer::original_class_type;
 use crate::types::{
     ClassBase, ClassLiteral, ProgramEnvironment, Type, binding_type, may_exist_at_runtime,
@@ -229,12 +231,13 @@ pub(super) enum UnreadablePlugin {
     Configuration,
     /// `_pytest.config.default_plugins` is not a static list of names
     CorePlugins,
-    /// a core plugin that does not resolve to a module
+    /// a plugin of pytest's own registers whose class cannot be read
     CorePlugin(Box<str>),
-    /// a plugin named by `-p` or `pytest_plugins` that resolves to neither an entry point nor a
-    /// module
+    /// a plugin named by `-p` or `pytest_plugins` that may or may not be one of pytest's own, as
+    /// `_pytest.config.builtin_plugins` cannot be read
     Name(Box<str>),
-    /// a `pytest11` entry point whose object does not resolve to a module or class
+    /// a `pytest11` entry point whose object, in a module that resolves, is not a module or class
+    /// that can be read
     EntryPoint(Box<str>),
     /// a module whose `pytest_plugins` is not a static list of names
     PluginsAttribute(Box<str>),
@@ -252,10 +255,13 @@ impl std::fmt::Display for UnreadablePlugin {
         match self {
             Self::Configuration => f.write_str("the pytest configuration file cannot be read"),
             Self::CorePlugins => f.write_str("pytest's `default_plugins` is not static"),
-            Self::CorePlugin(name) => write!(f, "the core plugin `{name}` does not resolve"),
-            Self::Name(name) => write!(f, "the plugin `{name}` does not resolve"),
+            Self::CorePlugin(name) => write!(f, "the core plugin `{name}` cannot be read"),
+            Self::Name(name) => write!(
+                f,
+                "whether the plugin `{name}` is pytest's own is not known"
+            ),
             Self::EntryPoint(name) => {
-                write!(f, "the `pytest11` entry point `{name}` does not resolve")
+                write!(f, "the `pytest11` entry point `{name}` cannot be read")
             }
             Self::PluginsAttribute(module) => {
                 write!(
@@ -713,7 +719,8 @@ impl<'db> Session<'db> {
                 self.consider_module(file);
             }
             Some(file) => self.register(name, PluginScope::Module(file)),
-            None => self.mark_unreadable(UnreadablePlugin::Name(name.into())),
+            // an import that fails registers nothing
+            None => {}
         }
     }
 
@@ -784,14 +791,12 @@ impl<'db> Session<'db> {
             } else {
                 format!("_pytest.{name}")
             };
-            match self.resolve_module(&import_name) {
-                // pytest's own `pytest_generate_tests` supplies what `parametrize` marks name
-                Some(file) => {
-                    self.registering = Provenance::Core;
-                    self.add_registration(name, PluginScope::Module(file));
-                    self.registering = Provenance::Other;
-                }
-                None => self.mark_unreadable(UnreadablePlugin::CorePlugin(name.clone())),
+            // pytest's own `pytest_generate_tests` supplies what `parametrize` marks name. an
+            // import that fails registers nothing
+            if let Some(file) = self.resolve_module(&import_name) {
+                self.registering = Provenance::Core;
+                self.add_registration(name, PluginScope::Module(file));
+                self.registering = Provenance::Other;
             }
         }
     }
@@ -859,22 +864,21 @@ impl<'db> Session<'db> {
     }
 
     fn load_entry_point(&mut self, entry_point: &EntryPoint) {
-        let scope = entry_point
-            .object_reference()
-            .and_then(|(module, attributes)| {
-                let file = self.resolve_module(module)?;
-                match attributes.as_slice() {
-                    [] => Some(PluginScope::Module(file)),
-                    [class] => {
-                        let class = original_class_type(
-                            self.db,
-                            end_of_scope_definition(self.db, file, class)?,
-                        )?;
-                        Some(PluginScope::Class(class))
-                    }
-                    _ => None,
-                }
-            });
+        let Some((module, attributes)) = entry_point.object_reference() else {
+            self.mark_unreadable(UnreadablePlugin::EntryPoint(entry_point.name.clone()));
+            return;
+        };
+        // an import that fails registers nothing
+        let Some(file) = self.resolve_module(module) else {
+            return;
+        };
+        let scope = match attributes.as_slice() {
+            [] => Some(PluginScope::Module(file)),
+            [class] => end_of_scope_definition(self.db, file, class)
+                .and_then(|definition| original_class_type(self.db, definition))
+                .map(PluginScope::Class),
+            _ => None,
+        };
         match scope {
             Some(scope) => self.register(&entry_point.name, scope),
             None => self.mark_unreadable(UnreadablePlugin::EntryPoint(entry_point.name.clone())),
@@ -1013,36 +1017,47 @@ pub(super) const FIXTURE_SETUP_HOOK: &str = "pytest_fixture_setup";
 /// the hook through which a plugin may make a test's item, or mark its function first
 pub(super) const ITEM_HOOK: &str = "pytest_pycollect_makeitem";
 
-/// whether the plugin `scope` may implement the hook `name`: it binds that name, a module binds a
-/// function a `hookimpl(specname=...)` decorator registers under it, or it binds names the checker
-/// cannot see
+/// whether the plugin `scope` may implement the hook `name`: it binds that name, other than through
+/// an import that fails, or a module binds a function a `hookimpl(specname=...)` decorator
+/// registers under it
 pub(super) fn implements_hook<'db>(db: &'db dyn Db, scope: PluginScope<'db>, name: &str) -> bool {
     match scope {
         PluginScope::Module(file) => {
-            place_table(db, global_scope(db, file))
-                .symbol_by_name(name)
-                .is_some_and(Symbol::is_bound)
+            binds_hook(db, global_scope(db, file), name)
                 || specnamed_hooks(db, file)
                     .implementing(name)
                     .next()
                     .is_some()
-                || {
-                    let module = parsed_module(db, file.python_file(db)).load(db);
-                    has_unresolved_star_import(db, file, module.suite())
-                }
         }
         PluginScope::Class(class) => class.iter_mro(db).any(|base| match base {
             ClassBase::Dynamic(_) => true,
             base => base
                 .into_class()
                 .and_then(|base| base.static_class_literal(db))
-                .is_some_and(|(base, _)| {
-                    place_table(db, base.body_scope(db))
-                        .symbol_by_name(name)
-                        .is_some_and(Symbol::is_bound)
-                }),
+                .is_some_and(|(base, _)| binds_hook(db, base.body_scope(db), name)),
         }),
     }
+}
+
+/// whether `scope` binds the hook `name`: an import that fails binds nothing (see
+/// [`is_unresolved_import`])
+fn binds_hook<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: &str) -> bool {
+    let table = place_table(db, scope);
+    let Some(symbol) = table
+        .symbol_id(name)
+        .filter(|symbol| table.symbol(*symbol).is_bound())
+    else {
+        return false;
+    };
+    let resolution = DefinitionResolution::from_bindings(
+        db,
+        use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
+    );
+    let definitions = resolution.definitions();
+    definitions.is_empty()
+        || definitions
+            .iter()
+            .any(|definition| !is_unresolved_import(db, *definition))
 }
 
 /// the names of `_pytest.config.default_plugins`, in registration order
@@ -1171,7 +1186,8 @@ type PluginNames = Box<[Box<str>]>;
 /// list for each different binding: none when it binds no `pytest_plugins`, and `None` when one of
 /// them is not a static sequence of names
 ///
-/// a binding only an `if TYPE_CHECKING:` block makes is none python makes
+/// a binding only an `if TYPE_CHECKING:` block makes is none python makes, and an import that fails
+/// binds nothing
 #[salsa::tracked(returns(as_deref), heap_size=ruff_memory_usage::heap_size)]
 fn module_plugin_names<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<Box<[PluginNames]>> {
     let scope = global_scope(db, file);
@@ -1190,7 +1206,7 @@ fn module_plugin_names<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<B
     let module = parsed_module(db, file.python_file(db)).load(db);
     let mut bindings: Vec<PluginNames> = Vec::new();
     for &definition in resolution.definitions() {
-        if !may_exist_at_runtime(db, definition) {
+        if !may_exist_at_runtime(db, definition) || is_unresolved_import(db, definition) {
             continue;
         }
         let names = binding_plugin_names(db, definition, &module, symbol)?;

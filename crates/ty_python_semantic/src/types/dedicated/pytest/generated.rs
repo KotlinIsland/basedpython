@@ -34,6 +34,7 @@ use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
 use ty_python_core::symbol::Symbol;
 use ty_python_core::{place_table, semantic_index, use_def_map};
 
+use super::fixtures::is_unresolved_import;
 use super::parametrize_names;
 use crate::Db;
 use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
@@ -226,8 +227,12 @@ pub(super) fn class_hook_effects<'db>(
     None
 }
 
-/// what one binding of the hook may do
+/// what one binding of the hook may do. an import that fails binds nothing, and any other binding
+/// that is not a function may do anything
 fn hook_effects<'db>(db: &'db dyn Db, definition: Definition<'db>) -> HookEffects {
+    if is_unresolved_import(db, definition) {
+        return HookEffects::none();
+    }
     let DefinitionKind::Function(function) = definition.kind(db) else {
         return HookEffects::any();
     };

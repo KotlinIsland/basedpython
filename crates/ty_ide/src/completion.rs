@@ -18355,6 +18355,27 @@ raise <CURSOR>
         assert_snapshot!(snapshot, @"tmp_path :: bytes");
     }
 
+    /// a value typed `Any` may hold a fixture of any name, so the fixtures found keep no type, but
+    /// it offers no name of its own: only fixtures that exist are offered
+    #[test]
+    fn fixture_parameter_offers_no_name_of_a_value_typed_any() {
+        let snapshot = pytest_completions(
+            r#"
+            import json
+
+            data = json.loads("{}")
+
+            def test_query(<CURSOR>): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        database :: Unavailable
+        monkeypatch :: Unavailable
+        request :: FixtureRequest
+        tmp_path :: Unavailable
+        ");
+    }
+
     /// what is being typed is not a complete `def` yet
     #[test]
     fn fixture_parameter_of_an_unfinished_def() {
