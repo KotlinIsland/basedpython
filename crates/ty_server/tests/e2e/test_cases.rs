@@ -372,3 +372,45 @@ def test_set_using_fixtures(x): ...
     insta::assert_snapshot!(listing_of(&mut server, "test_set_marks.py"));
     Ok(())
 }
+
+/// whether a function is a test is decided by its decorators, which may read a name whose value is
+/// not assignable to its declaration, or call a function whose body calls the test, and the test
+/// is listed either way
+#[test]
+fn a_decorator_reading_back_into_its_module_lists_the_test() -> Result<()> {
+    let mut server = server(&[
+        (
+            "test_mismatched.py",
+            r#"from typing import Literal
+
+import pytest
+
+DECLARED: Literal["a"] = "b"
+
+@pytest.mark.parametrize("x", [DECLARED])
+def test_mismatched(x): ...
+"#,
+        ),
+        (
+            "test_called.py",
+            r#"import pytest
+
+def cases():
+    test_called(1)
+    return [1]
+
+@pytest.mark.parametrize("x", cases())
+def test_called(x): ...
+"#,
+        ),
+    ])?;
+    insta::assert_snapshot!(format!(
+        "{}\n{}",
+        listing_of(&mut server, "test_mismatched.py"),
+        listing_of(&mut server, "test_called.py")
+    ), @"
+    test_mismatched
+    test_called
+    ");
+    Ok(())
+}

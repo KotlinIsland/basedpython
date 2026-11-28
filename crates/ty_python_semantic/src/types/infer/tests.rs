@@ -1338,6 +1338,30 @@ fn star_import_infers_unused_bindings_on_demand() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// whether a value that does not fit its declaration converts to it is read off the inference of
+/// the assignment, so typing the binding infers nothing else of the module
+#[test]
+fn a_value_not_fitting_its_declaration_infers_only_its_assignment() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_file("/src/main.by", "x: int = \"s\"\ny: list[int] = [\"s\"]\n")?;
+    let main = system_path_to_file(&db, "/src/main.by")?;
+
+    db.clear_salsa_events();
+    for name in ["x", "y"] {
+        infer_definition_types(&db, first_public_binding(&db, main, name));
+    }
+    let events = db.take_salsa_events();
+
+    let module = global_scope(&db, program_file(&db, main));
+    assert_function_query_was_not_run_by_name(
+        &db,
+        "infer_scope_types_impl",
+        Some(module.as_id()),
+        &events,
+    );
+    Ok(())
+}
+
 #[test]
 fn changing_a_name_use_keeps_an_imported_declaration_cached() -> anyhow::Result<()> {
     let mut db = setup_db();

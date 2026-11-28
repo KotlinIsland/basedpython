@@ -6133,8 +6133,9 @@ pub(super) fn report_invalid_assignment<'db>(
     target_node: AnyNodeRef,
     definition: Definition<'db>,
     declaration: AssignmentDeclaration<'db>,
-    target_ty: Type,
+    target_ty: Type<'db>,
     value_ty: Type<'db>,
+    expression_type: impl Fn(&ast::Expr) -> Option<Type<'db>>,
 ) {
     let env = context.program_environment();
     let db = context.db();
@@ -6157,19 +6158,19 @@ pub(super) fn report_invalid_assignment<'db>(
     // a conformance or a conversion dunder makes the value acceptable
     // where it otherwise is not, and the transpiler emits the conversion for the
     // value (or, for a collection literal, for each of its elements).
-    // `value_conversions` is the same answer the transpiler emits, so the two
-    // cannot disagree about what converts
+    // the transpiler asks `value_conversions` too, reading the same expression types
+    // off the finished inference that `expression_type` reads off the running one, so
+    // the two agree about what converts
     if let Some(value_node) = value_node
         && is_conversion_site(definition_kind, target_node)
     {
-        let model = crate::SemanticModel::new(context.db(), context.program_file());
         let conversions = crate::types::conversions::value_conversions(
             context.db(),
             env,
             context.file(),
-            &model,
             value_node,
             target_ty,
+            expression_type,
         );
         if let Some(((range, repair), rest)) = conversions.split_first() {
             crate::types::conversions::accept_conversion(context, *range, repair);

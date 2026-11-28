@@ -979,21 +979,26 @@ pub(crate) fn record_conversion_uses<'db>(
 ///   convert — one wrap per element. The whole value is tried first, so a target
 ///   with its own conversion for the collection wins and the choice never
 ///   depends on ordering
+///
+/// `expression_type` gives the type of `value` and of its elements. an assignment's
+/// inference answers it with the types it holds already: a [`crate::SemanticModel`]
+/// asked from there would infer the whole scope around the assignment from inside
+/// the inference of one of its definitions
 pub(crate) fn value_conversions<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     file: File,
-    model: &crate::SemanticModel<'db>,
     value: &ast::Expr,
     declared: Type<'db>,
+    expression_type: impl Fn(&ast::Expr) -> Option<Type<'db>>,
 ) -> Vec<(TextRange, ConversionRepair<'db>)> {
-    let Some(value_ty) = crate::HasType::inferred_type(value, model) else {
+    let Some(value_ty) = expression_type(value) else {
         return Vec::new();
     };
     if let Some(repair) = repair_conversion(db, env, file, value_ty, declared, Some(value)) {
         return vec![(value.range(), repair)];
     }
-    element_conversions(db, env, file, model, value, declared)
+    element_conversions(db, env, file, value, declared, &expression_type)
 }
 
 /// the per-element conversions a collection literal needs to satisfy `declared`.
@@ -1004,9 +1009,9 @@ fn element_conversions<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     file: File,
-    model: &crate::SemanticModel<'db>,
     value: &ast::Expr,
     declared: Type<'db>,
+    expression_type: &impl Fn(&ast::Expr) -> Option<Type<'db>>,
 ) -> Vec<(TextRange, ConversionRepair<'db>)> {
     let Some(elements) = addressable_elements(value) else {
         return Vec::new();
@@ -1014,12 +1019,12 @@ fn element_conversions<'db>(
     let Some(element_target) = declared_element_type(db, env, declared) else {
         return Vec::new();
     };
-    if !display_kind_fits(db, env, model, value, declared) {
+    if !display_kind_fits(db, env, value, declared, expression_type) {
         return Vec::new();
     }
     let mut conversions = Vec::new();
     for element in elements {
-        let Some(element_ty) = crate::HasType::inferred_type(element, model) else {
+        let Some(element_ty) = expression_type(element) else {
             return Vec::new();
         };
         if element_ty.is_assignable_to(db, env, element_target) {
@@ -1046,16 +1051,16 @@ fn element_conversions<'db>(
 fn display_kind_fits<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
-    model: &crate::SemanticModel<'db>,
     value: &ast::Expr,
     declared: Type<'db>,
+    expression_type: &impl Fn(&ast::Expr) -> Option<Type<'db>>,
 ) -> bool {
     let erased = |ty: Type<'db>| {
         ty.nominal_class(db, env).map(|class| {
             Type::instance(db, env, class.class_literal(db).unknown_specialization(db))
         })
     };
-    let Some(value_ty) = crate::HasType::inferred_type(value, model).and_then(erased) else {
+    let Some(value_ty) = expression_type(value).and_then(erased) else {
         return true;
     };
     // a target with no nominal class of its own — a union, a structural protocol

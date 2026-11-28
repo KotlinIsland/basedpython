@@ -670,7 +670,12 @@ impl<'db> AssignmentAttributeWriteEvaluator<'_, 'db, '_, '_> {
             == Some(target_ty)
         {
             crate::types::conversions::value_conversions(
-                db, env, file, &model, self.value, target_ty,
+                db,
+                env,
+                file,
+                self.value,
+                target_ty,
+                |expression| crate::HasType::inferred_type(expression, &model),
             )
         } else {
             Vec::new()

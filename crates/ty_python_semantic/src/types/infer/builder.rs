@@ -2648,6 +2648,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 declaration,
                 target_ty,
                 value_ty,
+                |expression| self.try_expression_type(expression),
             );
             return false;
         }

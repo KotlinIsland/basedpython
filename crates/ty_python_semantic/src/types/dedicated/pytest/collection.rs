@@ -310,7 +310,14 @@ pub(crate) enum PytestTestKind {
 /// scope determine collection eligibility; the underlying function may be defined elsewhere.
 /// Returns `None` for unavailable bindings, values whose function cannot be identified, fixtures,
 /// and bindings that fail the naming or enclosing-class rules.
-#[salsa::tracked(returns(as_ref))]
+///
+/// whether a function is a test depends on what its decorators evaluate to. a decorator may call a
+/// function whose return type is recovered from a body that calls the test, and the test's own
+/// return type is read off parameters that are fixtures only if it is a test. the fixpoint starts
+/// from a binding that is not a test, as [`function_framework_role`]'s does
+///
+/// [`function_framework_role`]: crate::types::dedicated::role::function_framework_role
+#[salsa::tracked(returns(as_ref), cycle_initial = |_, _, _, _| None)]
 pub(crate) fn pytest_test_for_binding<'db>(
     db: &'db dyn Db,
     binding: Definition<'db>,

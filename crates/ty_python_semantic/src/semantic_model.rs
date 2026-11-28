@@ -1054,9 +1054,9 @@ impl<'db> SemanticModel<'db> {
             db,
             env,
             self.file.file(db),
-            self,
             value,
             declared,
+            |expression| expression.inferred_type(self),
         )
         .into_iter()
         .map(|(range, repair)| {
