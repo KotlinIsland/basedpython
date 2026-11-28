@@ -62,7 +62,7 @@ pub(crate) enum TestItemsRequest {}
 
 impl Request for TestItemsRequest {
     type Params = TestItemsParams;
-    type Result = Option<TestItemsResponse>;
+    type Result = TestItemsResponse;
     const METHOD: LspRequestMethod<'static> = LspRequestMethod::Custom("by/testItems");
     const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
 }
@@ -83,8 +83,9 @@ pub(crate) struct TestItemsParams {
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TestItemsResponse {
-    /// For a request naming one file, that file, with an empty list when it holds no tests. For a
-    /// whole-project request, only the files that hold some, or that failed to collect.
+    /// For a request naming one file, that file, with an empty list when it holds no tests, and
+    /// none when no project holds it. For a whole-project request, only the files that hold some,
+    /// or that failed to collect.
     files: Vec<TestFile>,
     /// Whether a collection is coming, after which the client is sent `by/testItemsChanged`.
     collecting: bool,
@@ -172,7 +173,7 @@ impl BackgroundRequestHandler for TestItemsHandler {
         snapshot: &SessionSnapshot,
         _client: &Client,
         params: TestItemsParams,
-    ) -> crate::server::Result<Option<TestItemsResponse>> {
+    ) -> crate::server::Result<TestItemsResponse> {
         Ok(answer(snapshot, params, &mut Vec::new()))
     }
 
@@ -206,7 +207,7 @@ fn answer(
     snapshot: &SessionSnapshot,
     params: TestItemsParams,
     coming: &mut Vec<(SystemPathBuf, u64)>,
-) -> Option<TestItemsResponse> {
+) -> TestItemsResponse {
     let encoding = snapshot.position_encoding();
     let collections = snapshot.test_collections();
     let asked_for_pytest = params.test_collection == Some(TestCollection::Pytest);
@@ -236,10 +237,16 @@ fn answer(
         answer.collection_unavailable = Some(UNTRUSTED.to_owned());
     }
     if let Some(uri) = params.uri {
-        let (db, file) = project_file(snapshot, &uri)?;
-        let (key, _) = snapshot
-            .projects_with_keys()
-            .find(|(_, project)| std::ptr::eq(*project, db))?;
+        let held = project_file(snapshot, &uri).and_then(|(db, file)| {
+            let (key, _) = snapshot
+                .projects_with_keys()
+                .find(|(_, project)| std::ptr::eq(*project, db))?;
+            Some((key, db, file))
+        });
+        // a file no project holds is no project's test file, and in no file of the answer
+        let Some((key, db, file)) = held else {
+            return answer.into_response();
+        };
         let source = source(key);
         answer.note(&source);
         let test_file = match (source.found(), ty_ide::test_runner(db, file)) {
@@ -266,7 +273,7 @@ fn answer(
             answer.errors(found);
         }
         answer.files.push(test_file);
-        return Some(answer.into_response());
+        return answer.into_response();
     }
 
     let automatic = snapshot.is_workspace_trusted()
@@ -335,7 +342,7 @@ fn answer(
         0..0,
         collected_files.into_iter().map(|(_, test_file)| test_file),
     );
-    Some(answer.into_response())
+    answer.into_response()
 }
 
 /// what a project's tests are taken from

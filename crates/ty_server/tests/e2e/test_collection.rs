@@ -352,6 +352,36 @@ fn builder_pytest_setting_static_request() -> Result<TestServer> {
     Ok(builder.build().wait_until_workspaces_are_initialized())
 }
 
+/// a file no project holds is in no file of the answer, which says, as every answer does, whether
+/// a collection is coming
+#[test]
+fn a_file_no_project_holds_is_in_no_file() -> Result<()> {
+    let builder = builder(&json!({}), None)?.with_file(
+        SystemPath::new("elsewhere/test_x.py"),
+        "def test_x():\n    pass\n",
+    )?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+
+    let uri = server.file_uri("elsewhere/test_x.py");
+    for params in [
+        json!({ "uri": uri }),
+        json!({ "uri": uri, "testCollection": "static" }),
+    ] {
+        let alone = server
+            .send_request_await::<TestItems>(params)
+            .expect("an answer");
+        assert_eq!(
+            alone,
+            json!({"files": [], "collecting": false, "errors": []}),
+            "{alone:#}"
+        );
+    }
+    Ok(())
+}
+
 /// a collector that failed is an error item of the file it failed in, at the line it failed at,
 /// and an error of a directory or of the whole run is one of the answer's own
 #[test]

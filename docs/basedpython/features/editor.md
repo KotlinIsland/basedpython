@@ -1893,6 +1893,11 @@ them, so a `python_functions` pattern, a `pytest_generate_tests` hook or a test 
 }
 ```
 
+a request with the `uri` of a file answers that file alone, its `tests` empty when it holds none,
+and one without lists every file of every project that holds a test or failed to collect. a file
+no project holds is in no file of the answer: its `files` is empty. every answer has `files`,
+`collecting` and `errors`
+
 the collection runs in the background, in the project's root, on the interpreter `by run` runs
 on, with the project's `.by` modules imported where they are: as the server starts, once a
 module of the project, a pytest configuration file or a file pytest collected from changes on
