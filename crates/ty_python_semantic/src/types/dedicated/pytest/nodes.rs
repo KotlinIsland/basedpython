@@ -4081,6 +4081,57 @@ pub(super) fn fixture_nodes<'db>(
     db: &'db dyn Db,
     fixture: Definition<'db>,
 ) -> Box<[(CollectionNode<'db>, DirectNames)]> {
+    let seeing = seeing_nodes(db, fixture);
+    let using: Vec<(ProgramFile<'db>, usize)> = seeing
+        .iter()
+        .copied()
+        .filter(|(module, position)| {
+            node_fixtures(db, *module, *position).is_none_or(|used| used.contains(&fixture))
+        })
+        .collect();
+    let nodes = if using.is_empty() {
+        seeing.into_iter().collect()
+    } else {
+        using
+    };
+    nodes
+        .into_iter()
+        .filter_map(|(module, position)| {
+            let node = module_collection(db, module).nodes.get(position)?;
+            Some((
+                node.node.clone(),
+                node_direct_names(db, module, position).clone(),
+            ))
+        })
+        .collect()
+}
+
+/// every node that sees the fixture `fixture` declares, whether or not a fixture of the same name
+/// nearer its tests shadows it there (see [`fixture_nodes`])
+pub(super) fn nodes_seeing<'db>(
+    db: &'db dyn Db,
+    fixture: Definition<'db>,
+) -> Vec<CollectionNode<'db>> {
+    seeing_nodes(db, fixture)
+        .into_iter()
+        .filter_map(|(module, position)| {
+            Some(
+                module_collection(db, module)
+                    .nodes
+                    .get(position)?
+                    .node
+                    .clone(),
+            )
+        })
+        .collect()
+}
+
+/// the nodes that see the fixture `fixture` declares, each as its module and its position among the
+/// module's nodes (see [`fixture_nodes`])
+fn seeing_nodes<'db>(
+    db: &'db dyn Db,
+    fixture: Definition<'db>,
+) -> FxIndexSet<(ProgramFile<'db>, usize)> {
     let file = fixture.program_file(db);
     let program = file.program(db);
     let project = project_collection(db, program);
@@ -4122,29 +4173,7 @@ pub(super) fn fixture_nodes<'db>(
             (0..module_collection(db, holder).nodes.len()).map(|position| (holder, position)),
         );
     }
-
-    let using: Vec<(ProgramFile<'db>, usize)> = seeing
-        .iter()
-        .copied()
-        .filter(|(module, position)| {
-            node_fixtures(db, *module, *position).is_none_or(|used| used.contains(&fixture))
-        })
-        .collect();
-    let nodes = if using.is_empty() {
-        seeing.into_iter().collect()
-    } else {
-        using
-    };
-    nodes
-        .into_iter()
-        .filter_map(|(module, position)| {
-            let node = module_collection(db, module).nodes.get(position)?;
-            Some((
-                node.node.clone(),
-                node_direct_names(db, module, position).clone(),
-            ))
-        })
-        .collect()
+    seeing
 }
 
 /// for each test module a session of another test module registers as a plugin, the modules whose

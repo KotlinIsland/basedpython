@@ -2882,6 +2882,17 @@ value is computed by, as extracting a variable does, `user` for `get_user()`.
 every suggestion is a name the rename takes, none is a word basedpython reads as
 a keyword, and none is the name the symbol has
 
+## renaming a pytest fixture
+
+a pytest fixture is asked for by name, so renaming one renames its requests with
+it, from any of them: the parameters and strings that ask for it, and a `name=`
+string where it has one, as [pytest support](../frameworks/pytest.md#fixtures-and-dependency-injection)
+says. `textDocument/prepareRename` offers the fixture's name at each of them,
+the range a request's string or parameter, and refuses a fixture the project
+does not declare, or one that takes part in an override, whatever the new name.
+`textDocument/rename` refuses a new name that would change what a request is
+given, and `by/validateRenameName` answers `valid: false` with the same reason
+
 ## renaming a module
 
 renaming `util.by` to `helpers.by` renames the module `alpha.util`, and every

@@ -7,7 +7,9 @@ use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::token::TokenKind;
 use ruff_text_size::{Ranged, TextSize};
 use ty_python_core::ProgramFile;
-use ty_python_semantic::{FixtureNameSource, SemanticModel, fixture_exposures_for_definition};
+use ty_python_semantic::{
+    FixtureExposure, FixtureNameSource, SemanticModel, fixture_exposures_for_definition,
+};
 
 /// Find all references to a symbol at the given position.
 /// Search for references across all files in the project.
@@ -97,6 +99,17 @@ fn explicit_fixture_name_at_offset<'db>(
     module: &ParsedModuleRef,
     offset: TextSize,
 ) -> Option<FixtureReferenceTarget<'db>> {
+    let exposure = explicit_fixture_exposure_at_offset(model, module, offset)?;
+    Some(FixtureReferenceTarget::from_exposure(model.db(), &exposure))
+}
+
+/// the exposure of the fixture whose decorator's `name` the string at `offset` is (see
+/// [`explicit_fixture_name_at_offset`])
+pub(crate) fn explicit_fixture_exposure_at_offset<'db>(
+    model: &SemanticModel<'db>,
+    module: &ParsedModuleRef,
+    offset: TextSize,
+) -> Option<FixtureExposure<'db>> {
     let token = module
         .tokens()
         .at_offset(offset)
@@ -143,17 +156,18 @@ fn explicit_fixture_name_at_offset<'db>(
         .expect_single_definition(function);
     let exposures = fixture_exposures_for_definition(model.db(), definition);
 
-    let exposure = exposures.iter().find(|exposure| {
-        matches!(
-            exposure.name_source(model.db()),
-            FixtureNameSource::Explicit {
-                declaration: Some(declaration), ..
-            } if declaration.file() == model.file()
-                && declaration.range() == literal.content_range()
-        )
-    })?;
-
-    Some(FixtureReferenceTarget::from_exposure(model.db(), exposure))
+    exposures
+        .iter()
+        .find(|exposure| {
+            matches!(
+                exposure.name_source(model.db()),
+                FixtureNameSource::Explicit {
+                    declaration: Some(declaration), ..
+                } if declaration.file() == model.file()
+                    && declaration.range() == literal.content_range()
+            )
+        })
+        .cloned()
 }
 
 #[cfg(test)]

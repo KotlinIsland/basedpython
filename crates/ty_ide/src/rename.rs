@@ -1,4 +1,5 @@
 use crate::code_action::FileEdit;
+use crate::fixture_rename::{FixtureAtOffset, fixture_at_offset};
 use crate::goto::{ClassCallName, GotoTarget, find_goto_target};
 use crate::goto_implementation::implementations_at_each;
 use crate::module_rename::{FileMove, module_rename_edits};
@@ -55,6 +56,19 @@ pub fn prepare_rename(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> P
     let module = parsed.load(db);
     let source_file = file.file(db);
     let model = SemanticModel::new(db, file);
+
+    // a fixture is asked for by name, by its requests' parameters and strings, so renaming one
+    // of them is renaming the fixture
+    match fixture_at_offset(db, &model, &module, offset) {
+        FixtureAtOffset::Fixture(fixture) => {
+            return PreparedRename::Ready {
+                range: fixture.range,
+                placeholder: fixture.name().to_string(),
+            };
+        }
+        FixtureAtOffset::Refused(why) => return PreparedRename::Refused(why),
+        FixtureAtOffset::None => {}
+    }
 
     // Get the definitions for the symbol at the offset
     let Some(goto_target) = find_goto_target(&model, &module, offset) else {
@@ -155,6 +169,15 @@ fn keyword_literal(expression: ast::ExprRef<'_>) -> Option<&'static str> {
     }
 }
 
+/// what a rename edits, or why it is refused
+#[derive(Debug, Clone)]
+pub enum RenameOutcome {
+    /// every place that is renamed, each replaced with the new name
+    Edits(Vec<ReferenceTarget>),
+    /// the rename would change what the code means, and why
+    Refused(String),
+}
+
 /// Perform a rename operation on the symbol at the given position.
 /// Returns all locations that need to be updated with the new name.
 pub fn rename(
@@ -163,17 +186,63 @@ pub fn rename(
     offset: TextSize,
     new_name: &str,
 ) -> Option<Vec<ReferenceTarget>> {
+    match rename_checked(db, file, offset, new_name)? {
+        RenameOutcome::Edits(edits) => Some(edits),
+        RenameOutcome::Refused(_) => None,
+    }
+}
+
+/// why renaming the symbol at `offset` to `new_name` is refused once the new name is known, when
+/// [`prepare_rename`] offers it: a fixture's new name that changes what a request is given (see
+/// [`rename_checked`]). the new name is not checked to be an identifier, which
+/// [`invalid_new_name`] does
+pub fn rename_refusal(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    offset: TextSize,
+    new_name: &str,
+) -> Option<String> {
     let parsed = ruff_db::parsed::parsed_module(db, file.python_file(db));
     let module = parsed.load(db);
     let model = SemanticModel::new(db, file);
+    match fixture_at_offset(db, &model, &module, offset) {
+        FixtureAtOffset::Fixture(fixture) => fixture.refusal(db, file, new_name),
+        FixtureAtOffset::Refused(why) => Some(why),
+        FixtureAtOffset::None => None,
+    }
+}
 
-    // Get the definitions for the symbol at the offset
-    let goto_target = find_goto_target(&model, &module, offset)?;
+/// [`rename`], saying why when a rename that [`prepare_rename`] offers is refused once the new
+/// name is known: a fixture renamed to a name that changes what one of its requests, or another
+/// request, is given
+pub fn rename_checked(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    offset: TextSize,
+    new_name: &str,
+) -> Option<RenameOutcome> {
+    let parsed = ruff_db::parsed::parsed_module(db, file.python_file(db));
+    let module = parsed.load(db);
+    let model = SemanticModel::new(db, file);
 
     // Clients shouldn't call us with an empty new name, but just in case...
     if new_name.is_empty() {
         return None;
     }
+
+    match fixture_at_offset(db, &model, &module, offset) {
+        FixtureAtOffset::Fixture(fixture) => {
+            return Some(match fixture.edits(db, file, new_name) {
+                Ok(edits) => RenameOutcome::Edits(edits),
+                Err(why) => RenameOutcome::Refused(why),
+            });
+        }
+        FixtureAtOffset::Refused(why) => return Some(RenameOutcome::Refused(why)),
+        FixtureAtOffset::None => {}
+    }
+
+    // Get the definitions for the symbol at the offset
+    let goto_target = find_goto_target(&model, &module, offset)?;
 
     // Determine if we should do a multi-file rename or single-file rename
     // based on whether the current file is part of the project
@@ -189,7 +258,7 @@ pub fn rename(
     };
 
     // Find all references that need to be renamed
-    references(db, file, &goto_target, rename_mode)
+    references(db, file, &goto_target, rename_mode).map(RenameOutcome::Edits)
 }
 
 /// basedpython: a rename that goes with renaming a symbol, which the user decides on
@@ -525,7 +594,7 @@ fn module_named_after(
 }
 
 /// Helper function to check if a file is included in the project.
-fn is_file_in_project(db: &dyn Db, file: File) -> bool {
+pub(crate) fn is_file_in_project(db: &dyn Db, file: File) -> bool {
     file.path(db).is_system_virtual_path() || db.project().files(db).contains(file)
 }
 
@@ -3649,5 +3718,564 @@ class Outer:
         7 |             self.value = 1
           |                  ^^^^^
         "#);
+    }
+
+    impl CursorTest {
+        /// a fixture's rename as one line per edit, `file:line:column old`, in file order, or why
+        /// it is refused, whether by `prepare_rename` or once the new name is known
+        fn rename_fixture(&self, new_name: &str) -> String {
+            let file = self.program_file(self.cursor.file);
+            let outcome = salsa::attach(&self.db, || {
+                if let PreparedRename::Refused(why) =
+                    prepare_rename(&self.db, file, self.cursor.offset)
+                {
+                    return Some(RenameOutcome::Refused(why));
+                }
+                rename_checked(&self.db, file, self.cursor.offset, new_name)
+            });
+            match outcome {
+                None => "Cannot rename".to_string(),
+                Some(RenameOutcome::Refused(why)) => format!("Refused: {why}"),
+                Some(RenameOutcome::Edits(edits)) => {
+                    let mut lines: Vec<(String, TextSize, String)> = edits
+                        .iter()
+                        .map(|edit| {
+                            let source = source_text(&self.db, edit.file());
+                            let index = ruff_source_file::LineIndex::from_source_text(&source);
+                            let location = index.line_column(edit.range().start(), &source);
+                            let path = edit.file().path(&self.db).as_str().to_string();
+                            (
+                                path.clone(),
+                                edit.range().start(),
+                                format!(
+                                    "{path}:{}:{} {}",
+                                    location.line,
+                                    location.column,
+                                    &source[edit.range()]
+                                ),
+                            )
+                        })
+                        .collect();
+                    lines.sort();
+                    lines
+                        .into_iter()
+                        .map(|(_, _, line)| line)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            }
+        }
+    }
+
+    /// pytest, installed with what the checker reads of its fixtures and marks
+    fn pytest_builder() -> crate::tests::SitePackagesCursorTestBuilder {
+        let mut builder = CursorTest::builder().with_site_packages();
+        builder
+            .site_packages("_pytest/__init__.pyi", "")
+            .site_packages(
+                "_pytest/config/__init__.py",
+                "default_plugins = ()\nbuiltin_plugins = {*default_plugins}\n",
+            )
+            .site_packages("_pytest/mark/__init__.pyi", "")
+            .site_packages(
+                "_pytest/mark/structures.pyi",
+                "class MarkDecorator:\n    \
+                 def __call__(self, *args: object, **kwargs: object) -> object: ...\n\n\
+                 class MarkGenerator:\n    usefixtures: MarkDecorator\n    \
+                 parametrize: MarkDecorator\n",
+            )
+            .site_packages(
+                "_pytest/fixtures.pyi",
+                "from typing import Any, Callable\n\n\
+                 def fixture(\n    function: Callable[..., Any] | None = ...,\n    *,\n    \
+                 autouse: bool = ...,\n    name: str | None = ...,\n) -> Any: ...\n\n\
+                 class FixtureRequest:\n    def getfixturevalue(self, argname: str) -> Any: ...\n",
+            )
+            .site_packages(
+                "pytest/__init__.pyi",
+                "from _pytest.fixtures import fixture as fixture\n\
+                 from _pytest.fixtures import FixtureRequest as FixtureRequest\n\
+                 from _pytest.mark.structures import MarkGenerator\n\n\
+                 mark: MarkGenerator\n",
+            );
+        builder
+    }
+
+    const CONFTEST: &str = r#"
+import pytest
+
+@pytest.fixture
+def backend() -> str:
+    return "sqlite"
+
+@pytest.fixture
+def user(backend: str) -> dict[str, str]:
+    return {"backend": backend}
+"#;
+
+    const TEST_QUERY: &str = r#"
+import pytest
+
+def test_query(backend, user):
+    assert backend == user["backend"]
+
+@pytest.mark.usefixtures("backend")
+def test_marked(): ...
+
+def test_dynamic(request: pytest.FixtureRequest):
+    request.getfixturevalue("backend")
+
+class TestGroup:
+    def test_method(self, backend):
+        print(backend)
+"#;
+
+    /// renaming a fixture at its `def` renames every request that finds it, a parameter with its
+    /// uses, a fixture's own parameter, a `usefixtures` string and a `getfixturevalue` string
+    #[test]
+    fn rename_fixture_from_its_def_renames_its_requests() {
+        let test = pytest_builder()
+            .source(
+                "conftest.py",
+                CONFTEST.replace("def backend", "def back<CURSOR>end"),
+            )
+            .source("test_query.py", TEST_QUERY)
+            .build();
+        assert_snapshot!(test.rename_fixture("database"), @"
+        /src/conftest.py:5:5 backend
+        /src/conftest.py:9:10 backend
+        /src/conftest.py:10:24 backend
+        /src/test_query.py:4:16 backend
+        /src/test_query.py:5:12 backend
+        /src/test_query.py:7:27 backend
+        /src/test_query.py:11:30 backend
+        /src/test_query.py:14:27 backend
+        /src/test_query.py:15:15 backend
+        ");
+    }
+
+    /// renaming at a parameter that asks for the fixture renames the fixture, not just the
+    /// parameter, which would leave it asking for a fixture nothing provides
+    #[test]
+    fn rename_fixture_from_a_request() {
+        let test = pytest_builder()
+            .source("conftest.py", CONFTEST)
+            .source(
+                "test_query.py",
+                TEST_QUERY.replace("def test_query(backend", "def test_query(back<CURSOR>end"),
+            )
+            .build();
+        assert_snapshot!(test.rename_fixture("database"), @"
+        /src/conftest.py:5:5 backend
+        /src/conftest.py:9:10 backend
+        /src/conftest.py:10:24 backend
+        /src/test_query.py:4:16 backend
+        /src/test_query.py:5:12 backend
+        /src/test_query.py:7:27 backend
+        /src/test_query.py:11:30 backend
+        /src/test_query.py:14:27 backend
+        /src/test_query.py:15:15 backend
+        ");
+    }
+
+    /// a `usefixtures` string is a request like a parameter, and renames the fixture too
+    #[test]
+    fn rename_fixture_from_a_usefixtures_string() {
+        let test = pytest_builder()
+            .source("conftest.py", CONFTEST)
+            .source(
+                "test_query.py",
+                TEST_QUERY.replace(
+                    r#"usefixtures("backend")"#,
+                    r#"usefixtures("back<CURSOR>end")"#,
+                ),
+            )
+            .build();
+        assert_snapshot!(test.rename_fixture("database"), @"
+        /src/conftest.py:5:5 backend
+        /src/conftest.py:9:10 backend
+        /src/conftest.py:10:24 backend
+        /src/test_query.py:4:16 backend
+        /src/test_query.py:5:12 backend
+        /src/test_query.py:7:27 backend
+        /src/test_query.py:11:30 backend
+        /src/test_query.py:14:27 backend
+        /src/test_query.py:15:15 backend
+        ");
+    }
+
+    /// a fixture a `name=` names is asked for by that name: renaming it renames the string, and
+    /// leaves the function's name, which no request asks for, as it is
+    #[test]
+    fn rename_fixture_named_by_its_decorator() {
+        let test = pytest_builder()
+            .source(
+                "conftest.py",
+                r#"
+import pytest
+
+@pytest.fixture(name="backend")
+def make_backend() -> str:
+    return "sqlite"
+"#,
+            )
+            .source(
+                "test_query.py",
+                r#"
+import pytest
+
+def test_query(back<CURSOR>end):
+    print(backend)
+
+@pytest.mark.usefixtures("backend")
+def test_marked(): ...
+"#,
+            )
+            .build();
+        assert_snapshot!(test.rename_fixture("database"), @"
+        /src/conftest.py:4:23 backend
+        /src/test_query.py:4:16 backend
+        /src/test_query.py:5:11 backend
+        /src/test_query.py:7:27 backend
+        ");
+    }
+
+    /// a fixture of the same name in another directory is another fixture, and its requests stay,
+    /// a `parametrize` mark passing it with `indirect` among them
+    #[test]
+    fn rename_fixture_leaves_a_namesake_elsewhere() {
+        let test = pytest_builder()
+            .source(
+                "a/conftest.py",
+                "import pytest\n\n@pytest.fixture\ndef back<CURSOR>end(): ...\n",
+            )
+            .source("a/test_a.py", "def test_a(backend): ...\n")
+            .source(
+                "b/conftest.py",
+                "import pytest\n\n@pytest.fixture\ndef backend(): ...\n",
+            )
+            .source(
+                "b/test_b.py",
+                "import pytest\n\n@pytest.mark.parametrize(\"backend\", [1], indirect=True)\ndef test_b(backend): ...\n",
+            )
+            .build();
+        assert_snapshot!(test.rename_fixture("database"), @"
+        /src/a/conftest.py:4:5 backend
+        /src/a/test_a.py:1:12 backend
+        ");
+    }
+
+    /// a rename to a name a test that sees the fixture already finds another fixture by would have
+    /// its requests find that one
+    #[test]
+    fn rename_fixture_to_a_taken_name_is_refused() {
+        let test = pytest_builder()
+            .source(
+                "conftest.py",
+                CONFTEST.replace("def backend", "def back<CURSOR>end"),
+            )
+            .source("test_query.py", TEST_QUERY)
+            .build();
+        assert_snapshot!(test.rename_fixture("user"), @"Refused: cannot rename the fixture `backend`: the tests that see it already find the fixture at `conftest.py:9` by `user`");
+    }
+
+    /// a test that asks for the new name, where the fixture is seen, would be given the fixture
+    #[test]
+    fn rename_fixture_to_a_name_a_test_asks_for_is_refused() {
+        let test = pytest_builder()
+            .source(
+                "conftest.py",
+                CONFTEST.replace("def backend", "def back<CURSOR>end"),
+            )
+            .source("test_query.py", "def test_query(database): ...\n")
+            .build();
+        assert_snapshot!(test.rename_fixture("database"), @"Refused: cannot rename the fixture `backend`: `test_query.py:1` asks for `database`, and would be given this fixture");
+    }
+
+    /// a fixture that overrides another of its name, or is overridden by one, takes part in an
+    /// override that a rename of either would break
+    #[test]
+    fn rename_fixture_in_an_override_is_refused() {
+        let conftest = "import pytest\n\n@pytest.fixture\ndef backend(): ...\n";
+        let module = "import pytest\n\n@pytest.fixture\ndef backend(): ...\n\ndef test_query(backend): ...\n";
+
+        let overridden = pytest_builder()
+            .source(
+                "conftest.py",
+                conftest.replace("def backend", "def back<CURSOR>end"),
+            )
+            .source("test_query.py", module)
+            .build();
+        assert_snapshot!(overridden.rename_fixture("database"), @"Refused: cannot rename the fixture `backend`: the fixture at `test_query.py:4` overrides it for some of the tests that see it");
+
+        let overriding = pytest_builder()
+            .source("conftest.py", conftest)
+            .source(
+                "test_query.py",
+                module.replace("def backend", "def back<CURSOR>end"),
+            )
+            .build();
+        assert_snapshot!(overriding.rename_fixture("database"), @"Refused: cannot rename the fixture `backend`: it overrides the fixture at `conftest.py:4`, which the tests it serves would find in its place");
+    }
+
+    /// a fixture asking for its own name asks for the one it overrides
+    #[test]
+    fn rename_fixture_asking_for_its_own_name_is_refused() {
+        let test = pytest_builder()
+            .source("conftest.py", "import pytest\n\n@pytest.fixture\ndef backend(): ...\n")
+            .source(
+                "test_query.py",
+                "import pytest\n\n@pytest.fixture\ndef back<CURSOR>end(backend): ...\n\ndef test_query(backend): ...\n",
+            )
+            .build();
+        assert_snapshot!(test.rename_fixture("database"), @"Refused: cannot rename the fixture `backend`: it asks for its own name, which is a request of the fixture it overrides");
+    }
+
+    /// a parameter pytest gives `request` asks for it by that name
+    #[test]
+    fn rename_request_parameter_is_refused() {
+        let test = pytest_builder()
+            .source(
+                "test_query.py",
+                "def test_query(requ<CURSOR>est):\n    print(request)\n",
+            )
+            .build();
+        assert_snapshot!(test.rename_fixture("req"), @"Refused: pytest gives `request` itself, so it is asked for by this name");
+    }
+
+    /// a fixture a plugin outside the project declares is not the project's to rename, and
+    /// renaming a parameter asking for it would have it ask for something else
+    #[test]
+    fn rename_plugin_fixture_is_refused() {
+        let mut builder = pytest_builder();
+        builder.site_packages(
+            "extplugin.py",
+            "import pytest\n\n@pytest.fixture\ndef backend() -> str:\n    return ''\n",
+        );
+        let test = builder
+            .source("conftest.py", "pytest_plugins = [\"extplugin\"]\n")
+            .source("test_query.py", "def test_query(back<CURSOR>end): ...\n")
+            .build();
+        assert_snapshot!(test.rename_fixture("database"), @"Refused: `backend` is a fixture declared outside this project");
+    }
+
+    /// a name a `parametrize` mark passes directly asks for no fixture, and stays as it is. one it
+    /// passes to the fixture with `indirect` is written in the mark's names, which the rename does
+    /// not reach, so it is refused
+    #[test]
+    fn rename_fixture_passed_by_parametrize() {
+        let conftest = "import pytest\n\n@pytest.fixture\ndef back<CURSOR>end(request): ...\n";
+        let direct = r#"
+import pytest
+
+@pytest.mark.parametrize("backend", ["sqlite"])
+def test_direct(backend): ...
+
+def test_fixture(backend): ...
+"#;
+        let test = pytest_builder()
+            .source("conftest.py", conftest)
+            .source("test_query.py", direct)
+            .build();
+        assert_snapshot!(test.rename_fixture("database"), @"
+        /src/conftest.py:4:5 backend
+        /src/test_query.py:7:18 backend
+        ");
+
+        let indirect = r#"
+import pytest
+
+@pytest.mark.parametrize("backend", ["sqlite"], indirect=True)
+def test_indirect(backend): ...
+"#;
+        let test = pytest_builder()
+            .source("conftest.py", conftest)
+            .source("test_query.py", indirect)
+            .build();
+        assert_snapshot!(test.rename_fixture("database"), @"Refused: cannot rename the fixture `backend`: a `parametrize` mark of the test at `test_query.py:5` passes `backend` to it with `indirect`");
+    }
+
+    /// a fixture of a plugin module the project registers serves the tests of the sessions that
+    /// register it, and is renamed with their requests
+    #[test]
+    fn rename_project_plugin_fixture() {
+        let test = pytest_builder()
+            .source("conftest.py", "pytest_plugins = [\"myplugin\"]\n")
+            .source(
+                "myplugin.py",
+                "import pytest\n\n@pytest.fixture\ndef plug<CURSOR>ged() -> int:\n    return 1\n",
+            )
+            .source(
+                "test_query.py",
+                "def test_query(plugged):\n    print(plugged)\n",
+            )
+            .build();
+        assert_snapshot!(test.rename_fixture("plugin_value"), @"
+        /src/myplugin.py:4:5 plugged
+        /src/test_query.py:1:16 plugged
+        /src/test_query.py:2:11 plugged
+        ");
+    }
+
+    const BACKEND: &str = "import pytest\n\n@pytest.fixture\ndef back<CURSOR>end(): ...\n";
+
+    /// a `getfixturevalue` call made on a test's `request` asks on its behalf wherever it is made,
+    /// in a lambda or with the request passed, and its string is renamed
+    #[test]
+    fn rename_fixture_asked_for_on_a_tests_request() {
+        let test = pytest_builder()
+            .source("conftest.py", BACKEND)
+            .source(
+                "test_query.py",
+                r#"
+import pytest
+
+def test_lambda(request):
+    load = lambda: request.getfixturevalue("backend")
+    load()
+
+def test_unbound(request):
+    pytest.FixtureRequest.getfixturevalue(request, "backend")
+"#,
+            )
+            .build();
+        assert_snapshot!(test.rename_fixture("database"), @"
+        /src/conftest.py:4:5 backend
+        /src/test_query.py:5:45 backend
+        /src/test_query.py:9:53 backend
+        ");
+    }
+
+    /// a `getfixturevalue` call on a request that may be any test's asks for a fixture that cannot
+    /// be told, and so does a mark bound to a name that marks tests elsewhere
+    #[test]
+    fn rename_fixture_asked_for_by_an_unknown_requester_is_refused() {
+        let helper = pytest_builder()
+            .source("conftest.py", BACKEND)
+            .source(
+                "helpers.py",
+                r#"
+import pytest
+
+def load(request: pytest.FixtureRequest):
+    return request.getfixturevalue("backend")
+"#,
+            )
+            .source(
+                "test_query.py",
+                "from helpers import load\n\ndef test_query(request):\n    load(request)\n",
+            )
+            .build();
+        assert_snapshot!(helper.rename_fixture("database"), @"Refused: cannot rename the fixture `backend`: `helpers.py:5` asks for `backend` for tests or a fixture that cannot be told");
+
+        let mark = pytest_builder()
+            .source("conftest.py", BACKEND)
+            .source(
+                "marks.py",
+                "import pytest\n\nneeds_backend = pytest.mark.usefixtures(\"backend\")\n",
+            )
+            .source(
+                "test_query.py",
+                "from marks import needs_backend\n\n@needs_backend\ndef test_query(): ...\n",
+            )
+            .build();
+        assert_snapshot!(mark.rename_fixture("database"), @"Refused: cannot rename the fixture `backend`: which fixtures the tests that see it find by these names cannot be told");
+    }
+
+    /// a request whose name is not written as a string may ask for the fixture by a name the
+    /// rename does not reach, which refuses it unless its type says it asks for neither name
+    #[test]
+    fn rename_fixture_asked_for_by_a_name_not_written_is_refused() {
+        let rename = |source: &str| {
+            pytest_builder()
+                .source("conftest.py", BACKEND)
+                .source("test_query.py", source)
+                .build()
+                .rename_fixture("database")
+        };
+        assert_snapshot!(rename(r#"
+import pytest
+
+NAME = "backend"
+
+@pytest.mark.usefixtures(NAME)
+def test_marked(): ...
+"#), @"Refused: cannot rename the fixture `backend`: `test_query.py:6` asks for `backend` by a name that is not written as one string");
+        assert_snapshot!(rename(r#"
+def test_dynamic(request):
+    name = "back" + "end"
+    request.getfixturevalue(name)
+"#), @"Refused: cannot rename the fixture `backend`: `test_query.py:4` asks for `backend` by a name that is not written as one string");
+        assert_snapshot!(rename(r#"
+import pytest
+
+@pytest.fixture
+def any_store(request):
+    return request.getfixturevalue(request.param)
+
+def test_store(any_store): ...
+"#), @"Refused: cannot rename the fixture `backend`: `test_query.py:6` asks for a fixture by a name that cannot be read");
+        assert_snapshot!(rename(r#"
+import pytest
+
+NAME = "cache"
+
+@pytest.mark.usefixtures(NAME)
+def test_marked(backend): ...
+"#), @"
+        /src/conftest.py:4:5 backend
+        /src/test_query.py:7:17 backend
+        ");
+    }
+
+    /// a function whose parameter is renamed with its uses must not have the new name already, as
+    /// another parameter or as a name its body binds or reads, in a nested function too
+    #[test]
+    fn rename_fixture_to_a_name_its_requester_has_is_refused() {
+        let refused = |source: &str| {
+            pytest_builder()
+                .source("conftest.py", BACKEND)
+                .source("test_query.py", source)
+                .build()
+                .rename_fixture("database")
+        };
+        assert_snapshot!(refused(r#"
+import pytest
+
+@pytest.mark.parametrize("database", [1])
+def test_param(backend, database): ...
+"#), @"Refused: cannot rename the fixture `backend`: a function that asks for it already has a parameter `database`, at `test_query.py:5`");
+        assert_snapshot!(refused("def test_default(backend, database=1): ...\n"), @"Refused: cannot rename the fixture `backend`: a function that asks for it already has a parameter `database`, at `test_query.py:1`");
+        assert_snapshot!(refused(r#"
+def test_local(backend):
+    database = "x"
+    assert backend
+"#), @"Refused: cannot rename the fixture `backend`: the function asking for it at `test_query.py:2` already uses the name `database`, which its parameter would be renamed to");
+        assert_snapshot!(refused(r#"
+database = "global"
+
+def test_nested(backend):
+    def inner():
+        return database
+    assert backend == inner()
+"#), @"Refused: cannot rename the fixture `backend`: the function asking for it at `test_query.py:4` already uses the name `database`, which its parameter would be renamed to");
+    }
+
+    /// a place outside the project is shown from the search path its module is found on
+    #[test]
+    fn rename_fixture_refusal_shows_an_installed_place() {
+        let mut builder = pytest_builder();
+        builder.site_packages(
+            "extplugin.py",
+            "import pytest\n\n@pytest.fixture\ndef backend() -> str:\n    return ''\n",
+        );
+        let test = builder
+            .source(
+                "conftest.py",
+                format!("pytest_plugins = [\"extplugin\"]\n\n{BACKEND}"),
+            )
+            .source("test_query.py", "def test_query(backend): ...\n")
+            .build();
+        assert_snapshot!(test.rename_fixture("database"), @"Refused: cannot rename the fixture `backend`: it overrides the fixture at `extplugin.py:4`, which the tests it serves would find in its place");
     }
 }

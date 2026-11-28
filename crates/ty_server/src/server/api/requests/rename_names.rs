@@ -17,7 +17,7 @@ use lsp_types::{
 };
 use ty_ide::{
     PreparedRename, TemplateRenameOutcome, django_rename, invalid_new_name, name_suggestions,
-    prepare_rename,
+    prepare_rename, rename_refusal,
 };
 use ty_project::{ProjectDatabase, SemanticDb as _};
 
@@ -105,10 +105,14 @@ impl BackgroundDocumentRequestHandler for ValidateRenameNameHandler {
         // string or a template names, whose rule the django rename itself applies
         let python = (!template).then(|| prepare_rename(db, db.program_file(file), offset));
         if let Some(PreparedRename::Ready { .. }) = python {
-            return Ok(match invalid_new_name(&params.new_name) {
-                Some(why) => refused(why),
-                None => valid,
-            });
+            return Ok(
+                match invalid_new_name(&params.new_name)
+                    .or_else(|| rename_refusal(db, db.program_file(file), offset, &params.new_name))
+                {
+                    Some(why) => refused(why),
+                    None => valid,
+                },
+            );
         }
         Ok(
             match django_rename(db, file, offset, &params.new_name, template) {

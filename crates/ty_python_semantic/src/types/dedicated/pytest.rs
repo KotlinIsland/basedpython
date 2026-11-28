@@ -962,11 +962,23 @@ pub(super) fn mark_direct_names<'db>(
     definition: Definition<'db>,
     mark: &ast::Expr,
 ) -> MarkDirect {
+    mark_parametrize_names(db, env, definition, mark, parametrize_direct_names)
+}
+
+/// the names the `parametrize` marks `mark` makes give, each as `select` reads them from the mark's
+/// arguments, or `None` where it does not read them (see [`mark_direct_names`])
+fn mark_parametrize_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    mark: &ast::Expr,
+    select: fn(&'db dyn Db, &marks::MarkArguments<'_, 'db>) -> Option<Vec<Name>>,
+) -> MarkDirect {
     let mut agreed: Option<Vec<Name>> = None;
     let mut any = false;
     let reading = marks::read_mark(db, env, definition, mark, &mut |name, arguments| {
         let passed = if name == "parametrize" {
-            parametrize_direct_names(db, arguments)
+            select(db, arguments)
         } else {
             Some(Vec::new())
         };
@@ -1008,6 +1020,19 @@ fn parametrize_direct_names<'db>(
             .filter(|name| indirect.may_pass_directly(name))
             .collect(),
     )
+}
+
+/// every name a `parametrize` mark given `arguments` passes, directly or to the fixture of the
+/// name, or `None` when they are not read
+fn parametrize_listed_names<'db>(
+    _db: &'db dyn Db,
+    arguments: &marks::MarkArguments<'_, 'db>,
+) -> Option<Vec<Name>> {
+    if arguments.is_unreadable() {
+        return None;
+    }
+    let (_, argnames) = arguments.value("argnames", 0)?;
+    parametrize_names(argnames)
 }
 
 /// the names `decorator` of the function or class `definition` defines passes directly, as a
@@ -2152,14 +2177,33 @@ pub(in crate::types) fn parametrized_names(
     db: &dyn Db,
     function: FunctionType<'_>,
 ) -> ParametrizedNames {
+    marked_parametrize_names(db, function, parametrize_direct_names)
+}
+
+/// every name the `parametrize` marks of `function`, or of a class it is defined in, pass, whether
+/// to the function or to the fixture of the name (see [`parametrized_names`])
+pub(super) fn listed_parametrize_names(
+    db: &dyn Db,
+    function: FunctionType<'_>,
+) -> ParametrizedNames {
+    marked_parametrize_names(db, function, parametrize_listed_names)
+}
+
+/// the names the `parametrize` marks of `function`, or of a class it is defined in, give, each as
+/// `select` reads them from a mark's arguments
+fn marked_parametrize_names<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    select: fn(&'db dyn Db, &marks::MarkArguments<'_, 'db>) -> Option<Vec<Name>>,
+) -> ParametrizedNames {
     let env = &ProgramEnvironment::from_file(function.program_file(db));
     let file = function.file(db);
     let module = parsed_module(db, function.python_file(db)).load(db);
     let definition = function.definition(db);
     let mut parametrized = ParametrizedNames::default();
-    let mut read = |definition: Definition<'_>, decorators: &[ast::Decorator]| {
+    let mut read = |definition: Definition<'db>, decorators: &[ast::Decorator]| {
         for decorator in decorators {
-            match mark_direct_names(db, env, definition, &decorator.expression) {
+            match mark_parametrize_names(db, env, definition, &decorator.expression, select) {
                 MarkDirect::Names(passed) => parametrized.names.extend(passed),
                 MarkDirect::Any => parametrized.any = true,
                 MarkDirect::NotAMark => {}
@@ -2382,6 +2426,7 @@ mod literal_requests;
 mod marks;
 mod nodes;
 mod plugins;
+mod renaming;
 mod requesters;
 mod value_names;
 
@@ -2402,6 +2447,10 @@ pub use fixtures::{
     fixture_exposures_for_definition, pytest_global_plugin_files, pytest_registered_plugin_files,
 };
 pub use literal_requests::{LiteralFixtureRequest, literal_fixture_requests};
+pub use renaming::{
+    FixtureRenameConflict, ParameterRequest, fixture_rename_conflict,
+    fixture_rename_conflict_in_file, parameter_request, unread_fixture_request_conflict,
+};
 pub use value_names::{ParametrizeMark, ParametrizedName, parametrize_mark};
 
 /// the autouse fixtures pytest sets up for each test it collects from `file`, by the binding the

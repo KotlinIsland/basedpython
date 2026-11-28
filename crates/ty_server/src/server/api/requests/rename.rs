@@ -12,8 +12,8 @@ use lsp_types::{
 use ruff_db::files::FileRange;
 use ruff_text_size::Ranged;
 use ty_ide::{
-    PreparedRename, RangedValue, RenameExtra, TemplateRename, TemplateRenameOutcome, django_rename,
-    invalid_new_name, prepare_rename, rename, rename_extras,
+    PreparedRename, RangedValue, RenameExtra, RenameOutcome, TemplateRename, TemplateRenameOutcome,
+    django_rename, invalid_new_name, prepare_rename, rename_checked, rename_extras,
 };
 use ty_project::{ProjectDatabase, SemanticDb as _};
 
@@ -75,10 +75,16 @@ impl BackgroundDocumentRequestHandler for RenameRequestHandler {
         {
             return Err(Error::new(anyhow!(why), ErrorCode::RequestFailed));
         }
-        if let Some(PreparedRename::Ready { .. }) = python
-            && let Some(rename_results) =
-                rename(db, db.program_file(file), offset, &params.new_name)
-        {
+        let renamed = match python {
+            Some(PreparedRename::Ready { .. }) => {
+                rename_checked(db, db.program_file(file), offset, &params.new_name)
+            }
+            _ => None,
+        };
+        if let Some(RenameOutcome::Refused(why)) = renamed {
+            return Err(Error::new(anyhow!(why), ErrorCode::RequestFailed));
+        }
+        if let Some(RenameOutcome::Edits(rename_results)) = renamed {
             let edits = rename_results.into_iter().map(|reference| RangedValue {
                 range: reference.file_range(),
                 value: params.new_name.as_str(),

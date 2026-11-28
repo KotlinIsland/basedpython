@@ -26,6 +26,7 @@ mod endpoints;
 mod evaluatable_expression;
 mod expression_types;
 mod find_references;
+mod fixture_rename;
 mod folding_range;
 mod goto;
 mod goto_declaration;
@@ -155,8 +156,8 @@ pub use refactor::{
 };
 pub use references::ReferencesMode;
 pub use rename::{
-    PreparedRename, RenameExtra, can_rename, invalid_new_name, name_suggestions, prepare_rename,
-    rename, rename_extras,
+    PreparedRename, RenameExtra, RenameOutcome, can_rename, invalid_new_name, name_suggestions,
+    prepare_rename, rename, rename_checked, rename_extras, rename_refusal,
 };
 pub use selection_range::selection_range;
 pub use semantic_tokens::{

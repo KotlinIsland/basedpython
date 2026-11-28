@@ -12,33 +12,39 @@
 //! ```
 //!
 //! each string is resolved as a parameter of the same name would be, for every test the mark
-//! applies to or for the function the call is made in (see [`super::lookup_fixture`])
+//! applies to or for the function whose `request` the call is made on, wherever in it, a lambda or
+//! a nested function included (see [`super::lookup_fixture`])
+//!
+//! a request the strings leave out, whose name is not written as a string of one part or whose
+//! tests or fixture are not known, is listed apart (see [`unread_fixture_requests`])
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{self as ast, AnyNodeRef};
-use ruff_text_size::TextRange;
+use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
-use ty_module_resolver::KnownModule;
+use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_core::scope::NodeWithScopeRef;
+use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
 use ty_python_core::{Program, ProgramFile, global_scope, semantic_index};
 
 use super::collection::{PytestTestKind, pytest_tests_in_file};
 use super::fixtures::FixtureExposure;
 use super::nodes::{CollectionNode, collected_test_modules, module_collection, test_nodes};
+use super::renaming::{ParameterRequest, parameter_function, parameter_request};
 use super::{
     FixtureLookup, NodeLookup, Requester, callable_definition, has_unreadable_parametrize,
-    lookup_at_node, lookup_fixture, parametrized_names, pytestmark_elements,
+    is_mark_decorator, lookup_at_node, lookup_fixture, may_be_mark_decorator,
+    may_be_mark_generator, parametrized_names, pytestmark_elements,
 };
 use crate::place::{Place, known_module_symbol};
-use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
-use crate::types::infer::{infer_definition_types, original_class_type};
-use crate::types::{
-    ClassBase, FunctionType, ProgramEnvironment, Type, TypeContext, infer_scope_types,
+use crate::types::definition_resolution::visible_definitions_for_name;
+use crate::types::infer::{
+    infer_complete_scope_types, infer_definition_types, original_class_type,
 };
+use crate::types::{ClassBase, ClassType, FunctionType, KnownClass, ProgramEnvironment, Type};
 use crate::{Db, FxIndexMap, FxIndexSet};
 
 /// a string of a module that names a fixture pytest looks up for a test, with what it finds
@@ -64,8 +70,8 @@ impl<'db> LiteralFixtureRequest<'db> {
 
 /// the strings of `file` that name a fixture pytest looks up, in source order: each argument of a
 /// `usefixtures` mark of a test, of a class tests are collected under or of the module's or a
-/// class's `pytestmark`, and the argument of each `request.getfixturevalue` call a test or a
-/// fixture makes. a string pytest resolves to no fixture the checker reads is left out, and so is
+/// class's `pytestmark`, and the argument of each `request.getfixturevalue` call made on the
+/// `request` pytest gives a test or a fixture. a string pytest resolves to no fixture the checker reads is left out, and so is
 /// one a `parametrize` mark of the test passes directly, which pytest does not look up
 ///
 /// a mark applies to a test under each node it is collected under (see [`super::nodes`]): a mark
@@ -217,43 +223,14 @@ pub(super) fn fixture_strings<'db>(
         }
     }
 
-    // the `getfixturevalue` calls of a test or a fixture
+    // the `getfixturevalue` calls made on the `request` of a test or a fixture
     let module = parsed_module(db, file.python_file(db)).load(db);
-    let index = semantic_index(db, file);
-    let mut functions = FunctionCollector::default();
-    functions.visit_body(module.suite());
-    for function in functions.functions {
-        let definition = index.expect_single_definition(function);
-        let Some(function_type) = infer_definition_types(db, definition).function_type(definition)
-        else {
-            continue;
-        };
-        if !function_framework_role(db, function_type).is_some_and(FunctionFrameworkRole::is_pytest)
+    for request in named_requests(db, &env, file, module.suite()) {
+        if let Some(function) = request.requester
+            && let Some(ast::Expr::StringLiteral(literal)) = request.argument
+            && let Some((range, name)) = single_part(literal)
         {
-            continue;
-        }
-        let scope = index
-            .node_scope(NodeWithScopeRef::Function(function))
-            .to_scope_id(db, file);
-        let inference = infer_scope_types(db, scope, TypeContext::default());
-        let mut calls = CallCollector::default();
-        source_order::walk_body(&mut calls, &function.body);
-        for call in calls.calls {
-            let Some(callee) = inference.try_expression_type(&*call.func) else {
-                continue;
-            };
-            if !is_getfixturevalue(db, &env, callee) {
-                continue;
-            }
-            // `getfixturevalue(self, argname)`
-            let argument = call
-                .arguments
-                .find_argument_value("argname", 0)
-                .and_then(ast::Expr::as_string_literal_expr);
-            let Some((range, name)) = argument.and_then(single_part) else {
-                continue;
-            };
-            add(range, name, &[], StringRequester::Called(function_type));
+            add(range, name, &[], StringRequester::Called(function));
         }
     }
 
@@ -554,22 +531,325 @@ impl<'db> Requests<'db> {
     }
 }
 
-/// whether `callee` is pytest's `FixtureRequest.getfixturevalue`, bound to a request or not
-fn is_getfixturevalue<'db>(
+/// a request a module makes of pytest by a name, in a function of any kind or in none: an argument
+/// of a call of `FixtureRequest.getfixturevalue`, or of a call making a `usefixtures` mark or a mark
+/// whose name cannot be told, each found by the type of what is called
+///
+/// ```py
+/// def helper(request: pytest.FixtureRequest):
+///     return request.getfixturevalue("backend")  # whose `request` it is cannot be told
+///
+/// def test_query(request):
+///     load = lambda: request.getfixturevalue("backend")  # `test_query`'s
+///     request.getfixturevalue(NAME)  # whatever `NAME` holds
+/// ```
+pub(super) struct NamedRequest<'a, 'db> {
+    /// the argument, or the call when which argument names the fixture cannot be told
+    pub(super) range: TextRange,
+    pub(super) argument: Option<&'a ast::Expr>,
+    /// the names the argument may hold, `None` when it may hold any
+    pub(super) names: Option<Vec<Name>>,
+    /// the test or the fixture whose `request` a `getfixturevalue` call is made on, when its
+    /// receiver can be nothing else
+    pub(super) requester: Option<FunctionType<'db>>,
+}
+
+/// the requests by name `suite`, the body of `file`, makes anywhere in it (see [`NamedRequest`])
+pub(super) fn named_requests<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
-    callee: Type<'db>,
-) -> bool {
+    file: ProgramFile<'db>,
+    suite: &'a [ast::Stmt],
+) -> Vec<NamedRequest<'a, 'db>> {
+    let index = semantic_index(db, file);
+    let mut calls = CallCollector::default();
+    source_order::walk_body(&mut calls, suite);
+    let getfixturevalue = getfixturevalue_definition(db, env);
+    let usefixtures = usefixtures_mark_class(db, env);
+    let mut requests = Vec::new();
+    for call in calls.calls {
+        let Some(scope) = index.try_expression_scope_id(&ast::ExprRef::Call(call)) else {
+            continue;
+        };
+        let scope = scope.to_scope_id(db, file);
+        let inference = infer_complete_scope_types(db, scope);
+        let Some(callee) = inference.try_expression_type(&*call.func) else {
+            continue;
+        };
+        let type_of = |expression: &ast::Expr| inference.try_expression_type(expression);
+
+        if let Some(getfixturevalue) = getfixturevalue
+            && let Some(bound) = called_getfixturevalue(db, callee, getfixturevalue)
+        {
+            // `getfixturevalue(self, argname)`, called on a request or with one
+            let (argument, receiver) = if bound {
+                let receiver = match &*call.func {
+                    ast::Expr::Attribute(attribute) => Some(&*attribute.value),
+                    _ => None,
+                };
+                (call.arguments.find_argument_value("argname", 0), receiver)
+            } else {
+                (
+                    call.arguments.find_argument_value("argname", 1),
+                    call.arguments.find_argument_value("self", 0),
+                )
+            };
+            requests.push(NamedRequest {
+                range: argument.map_or(call.range(), Ranged::range),
+                argument,
+                names: argument.and_then(|argument| argument_names(db, env, argument, type_of)),
+                requester: receiver.and_then(|receiver| request_owner(db, scope, receiver)),
+            });
+            continue;
+        }
+
+        match called_mark(db, env, usefixtures, &call.func, &type_of) {
+            CalledMark::Usefixtures | CalledMark::Unknown => {}
+            CalledMark::Other | CalledMark::NotAMark => continue,
+        }
+        // `_getusefixturesnames` takes the mark's positional arguments
+        for argument in &call.arguments.args {
+            requests.push(NamedRequest {
+                range: argument.range(),
+                argument: (!argument.is_starred_expr()).then_some(argument),
+                names: if argument.is_starred_expr() {
+                    None
+                } else {
+                    argument_names(db, env, argument, type_of)
+                },
+                requester: None,
+            });
+        }
+    }
+    requests
+}
+
+/// a request by a name that [`fixture_strings`] does not read: one whose name is not written as a
+/// string of one part, or that is not tied to the tests or the fixture it asks on behalf of
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct UnreadRequest {
+    /// the argument, or the call when which argument names the fixture cannot be told
+    pub(super) range: TextRange,
+    /// the names it may ask for, `None` when it may ask for any
+    pub(super) names: Option<Box<[Name]>>,
+    /// whether its name is written as a string of one part
+    pub(super) written: bool,
+}
+
+/// the requests by name `file` makes that [`fixture_strings`] does not read (see
+/// [`UnreadRequest`])
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+pub(super) fn unread_fixture_requests<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Box<[UnreadRequest]> {
+    let env = ProgramEnvironment::from_file(file);
+    let strings = fixture_strings(db, file);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    named_requests(db, &env, file, module.suite())
+        .into_iter()
+        .filter_map(|request| {
+            let written = request
+                .argument
+                .and_then(ast::Expr::as_string_literal_expr)
+                .and_then(single_part);
+            if written
+                .as_ref()
+                .is_some_and(|(range, _)| strings.contains_key(range))
+            {
+                return None;
+            }
+            Some(UnreadRequest {
+                range: request.range,
+                names: request.names.map(Vec::into_boxed_slice),
+                written: written.is_some(),
+            })
+        })
+        .collect()
+}
+
+/// the names `argument` may hold: what its string spells, or each string its type says it may be,
+/// a value that cannot be a string holding none. `None` when it may hold any
+fn argument_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    argument: &ast::Expr,
+    type_of: impl Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> Option<Vec<Name>> {
+    if let ast::Expr::StringLiteral(literal) = argument {
+        return Some(vec![Name::new(literal.value.to_str())]);
+    }
+    let ty = type_of(argument)?;
+    let string = KnownClass::Str.to_instance(db, env);
+    let elements = match ty {
+        Type::Union(union) => union.elements(db).to_vec(),
+        ty => vec![ty],
+    };
+    let mut names = Vec::new();
+    for element in elements {
+        if let Some(literal) = element.as_string_literal() {
+            names.push(Name::new(literal.value(db)));
+        } else if !element.is_disjoint_from(db, env, string) {
+            return None;
+        }
+    }
+    Some(names)
+}
+
+/// the test or the fixture whose own `request` `receiver`, read in `scope`, is: the parameter
+/// pytest gives its `request`, where that parameter is every definition the name may be
+fn request_owner<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    receiver: &ast::Expr,
+) -> Option<FunctionType<'db>> {
+    let ast::Expr::Name(name) = receiver else {
+        return None;
+    };
+    let definitions = visible_definitions_for_name(db, scope, &name.id);
+    let (Some(parameter), 1) = (definitions.first(), definitions.len()) else {
+        return None;
+    };
+    match parameter_request(db, *parameter)? {
+        ParameterRequest::Request => parameter_function(db, *parameter),
+        ParameterRequest::Fixture(_)
+        | ParameterRequest::Fixtures
+        | ParameterRequest::Missing
+        | ParameterRequest::Undetermined => None,
+    }
+}
+
+/// the definition of pytest's `FixtureRequest.getfixturevalue`
+fn getfixturevalue_definition<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+) -> Option<Definition<'db>> {
     let Place::Defined(request) =
         known_module_symbol(db, env, KnownModule::PytestFixtures, "FixtureRequest").place
     else {
-        return false;
+        return None;
     };
     let Place::Defined(member) = request.ty.member(db, env, "getfixturevalue").place else {
-        return false;
+        return None;
     };
-    callable_definition(db, callee)
-        .is_some_and(|callee| Some(callee) == callable_definition(db, member.ty))
+    callable_definition(db, member.ty)
+}
+
+/// whether `callee` may be pytest's `FixtureRequest.getfixturevalue`, `getfixturevalue`: `true`
+/// when bound to a request, `false` when the request is passed to it
+fn called_getfixturevalue<'db>(
+    db: &'db dyn Db,
+    callee: Type<'db>,
+    getfixturevalue: Definition<'db>,
+) -> Option<bool> {
+    let elements = match callee {
+        Type::Union(union) => union.elements(db).to_vec(),
+        Type::Intersection(intersection) => intersection.positive(db).iter().copied().collect(),
+        callee => vec![callee],
+    };
+    elements
+        .into_iter()
+        .find(|element| callable_definition(db, *element) == Some(getfixturevalue))
+        .map(|element| matches!(element, Type::BoundMethod(_)))
+}
+
+/// what mark a call of `callee` makes, as far as `usefixtures` goes
+enum CalledMark {
+    Usefixtures,
+    /// a mark of another name
+    Other,
+    /// a mark whose name cannot be told
+    Unknown,
+    NotAMark,
+}
+
+/// the mark calling `callee` makes: `pytest.mark.usefixtures`, read by the type of `pytest.mark`
+/// as [`super::marks`] reads a mark, a call of it or its `with_args`, or a value of the class pytest
+/// declares that mark with. `usefixtures` is the class of `pytest.mark.usefixtures` when pytest
+/// declares one of its own for it
+fn called_mark<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    usefixtures: Option<ClassType<'db>>,
+    callee: &ast::Expr,
+    type_of: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> CalledMark {
+    let Some(ty) = type_of(callee) else {
+        return CalledMark::NotAMark;
+    };
+    if !may_be_mark_decorator(db, env, ty) {
+        return CalledMark::NotAMark;
+    }
+    match callee {
+        ast::Expr::Attribute(attribute)
+            if attribute.attr.as_str() == "with_args"
+                && type_of(&attribute.value)
+                    .is_some_and(|value| may_be_mark_decorator(db, env, value)) =>
+        {
+            return called_mark(db, env, usefixtures, &attribute.value, type_of);
+        }
+        ast::Expr::Attribute(attribute)
+            if type_of(&attribute.value)
+                .is_some_and(|value| may_be_mark_generator(db, env, value)) =>
+        {
+            return if attribute.attr.as_str() == "usefixtures" {
+                CalledMark::Usefixtures
+            } else {
+                CalledMark::Other
+            };
+        }
+        // calling a mark with what it cannot decorate makes the same mark, with more arguments
+        ast::Expr::Call(call) => return called_mark(db, env, usefixtures, &call.func, type_of),
+        _ => {}
+    }
+    let elements = match ty {
+        Type::Union(union) => union.elements(db).to_vec(),
+        ty => vec![ty],
+    };
+    let mut called = CalledMark::NotAMark;
+    for element in elements {
+        if !is_mark_decorator(db, env, element) {
+            continue;
+        }
+        let class = element.nominal_class(db, env);
+        if usefixtures.is_some() && class == usefixtures {
+            return CalledMark::Usefixtures;
+        }
+        // a class pytest declares for one of its other marks
+        let declared_for_other = class
+            .and_then(|class| class.static_class_literal(db))
+            .is_some_and(|(class, _)| {
+                class.name(db).as_str() != "MarkDecorator"
+                    && file_to_module(db, class.program_file(db).resolver_file(db))
+                        .and_then(|module| module.known(db))
+                        == Some(KnownModule::PytestMarkStructures)
+            });
+        called = if declared_for_other && !matches!(called, CalledMark::Unknown) {
+            CalledMark::Other
+        } else {
+            CalledMark::Unknown
+        };
+    }
+    called
+}
+
+/// the class of the marks `pytest.mark.usefixtures` gives, when pytest declares one for it alone
+fn usefixtures_mark_class<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+) -> Option<ClassType<'db>> {
+    let Place::Defined(generator) =
+        known_module_symbol(db, env, KnownModule::PytestMarkStructures, "MarkGenerator").place
+    else {
+        return None;
+    };
+    let generator = generator.ty.to_instance_approximation(db, env)?;
+    let Place::Defined(usefixtures) = generator.member(db, env, "usefixtures").place else {
+        return None;
+    };
+    let class = usefixtures.ty.nominal_class(db, env)?;
+    let (literal, _) = class.static_class_literal(db)?;
+    (literal.name(db).as_str() != "MarkDecorator").then_some(class)
 }
 
 /// the functions a module defines, in its body or in a class's, which is where a test or a fixture
@@ -588,8 +868,7 @@ impl<'a> StatementVisitor<'a> for FunctionCollector<'a> {
     }
 }
 
-/// the calls a function's body makes in its own scope, which is where its `request` is the one
-/// pytest passes it
+/// every call a module makes, in any scope
 #[derive(Default)]
 struct CallCollector<'a> {
     calls: Vec<&'a ast::ExprCall>,
@@ -597,19 +876,9 @@ struct CallCollector<'a> {
 
 impl<'a> SourceOrderVisitor<'a> for CallCollector<'a> {
     fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
-        match node {
-            AnyNodeRef::StmtFunctionDef(_)
-            | AnyNodeRef::StmtClassDef(_)
-            | AnyNodeRef::ExprLambda(_)
-            | AnyNodeRef::ExprListComp(_)
-            | AnyNodeRef::ExprSetComp(_)
-            | AnyNodeRef::ExprDictComp(_)
-            | AnyNodeRef::ExprGenerator(_) => TraversalSignal::Skip,
-            AnyNodeRef::ExprCall(call) => {
-                self.calls.push(call);
-                TraversalSignal::Traverse
-            }
-            _ => TraversalSignal::Traverse,
+        if let AnyNodeRef::ExprCall(call) = node {
+            self.calls.push(call);
         }
+        TraversalSignal::Traverse
     }
 }

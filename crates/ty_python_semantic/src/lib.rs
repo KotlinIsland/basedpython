@@ -87,14 +87,16 @@ pub use types::visibility::private_symbols;
 pub use types::{
     AnonNamedTupleClass, AnonNamedTupleId, AutouseFixture, CollectedTest, CollectedTestClass,
     DisplaySettings, FixtureBinding, FixtureCompletion, FixtureExposure, FixtureNameSource,
-    FixtureStringCompletions, LiteralFixtureRequest, NearestPytestConfiguration, ParameterSlot,
-    ParametrizeMark, ParametrizedName, ProgramEnvironment, PytestTest, TypeQualifiers,
-    autouse_fixtures_of_tests, collected_pytest_tests, collected_unittest_tests,
-    fixture_bindings_for_parameter, fixture_exposures_for_definition,
-    fixture_parameter_completions, fixture_string_completions, is_autouse_fixture,
+    FixtureRenameConflict, FixtureStringCompletions, LiteralFixtureRequest,
+    NearestPytestConfiguration, ParameterRequest, ParameterSlot, ParametrizeMark, ParametrizedName,
+    ProgramEnvironment, PytestTest, TypeQualifiers, autouse_fixtures_of_tests,
+    collected_pytest_tests, collected_unittest_tests, fixture_bindings_for_parameter,
+    fixture_exposures_for_definition, fixture_parameter_completions, fixture_rename_conflict,
+    fixture_rename_conflict_in_file, fixture_string_completions, is_autouse_fixture,
     is_collected_by_pytest, literal_fixture_requests, nearest_pytest_configuration,
-    parametrize_mark, pytest_global_plugin_files, pytest_registered_plugin_files,
-    pytest_tests_in_file, unread_import_removals, unread_imports,
+    parameter_request, parametrize_mark, pytest_global_plugin_files,
+    pytest_registered_plugin_files, pytest_tests_in_file, unread_fixture_request_conflict,
+    unread_import_removals, unread_imports,
 };
 
 /// the environment variable that turns fluid specializations off

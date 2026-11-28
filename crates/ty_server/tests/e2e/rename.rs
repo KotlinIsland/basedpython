@@ -835,3 +835,112 @@ fn rename_offers_refuse_what_the_rename_refuses() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// a project whose environment holds a pytest, with a fixture in its `conftest.py` that a test
+/// module asks for
+fn server_for_fixtures(test: &str) -> anyhow::Result<TestServer> {
+    let site_packages = SystemPath::new(if cfg!(windows) {
+        "project/env/Lib/site-packages"
+    } else {
+        "project/env/lib/python3.13/site-packages"
+    });
+    let mut server = TestServerBuilder::new()?
+        .with_initialization_options(&ClientOptions::default())
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_file(
+            SystemPath::new("project/pyproject.toml"),
+            "[tool.ty.environment]\npython = \"env\"\n",
+        )?
+        .with_file(SystemPath::new("project/env/pyvenv.cfg"), "home = bin\n")?
+        .with_file(site_packages.join("_pytest/__init__.py"), "")?
+        .with_file(
+            site_packages.join("_pytest/config/__init__.py"),
+            "default_plugins = ()\nbuiltin_plugins = {*default_plugins}\n",
+        )?
+        .with_file(site_packages.join("_pytest/mark/__init__.pyi"), "")?
+        .with_file(
+            site_packages.join("_pytest/mark/structures.pyi"),
+            "class MarkDecorator:\n    def __call__(self, *args: object, **kwargs: object) -> object: ...\n\n\
+             class MarkGenerator:\n    usefixtures: MarkDecorator\n",
+        )?
+        .with_file(
+            site_packages.join("_pytest/fixtures.pyi"),
+            "from typing import Any\n\ndef fixture(function: Any = ..., *, name: str | None = ...) -> Any: ...\n",
+        )?
+        .with_file(
+            site_packages.join("pytest/__init__.pyi"),
+            "from _pytest.fixtures import fixture as fixture\nfrom _pytest.mark.structures import MarkGenerator\n\nmark: MarkGenerator\n",
+        )?
+        .with_file(
+            SystemPath::new("project/conftest.py"),
+            "import pytest\n\n@pytest.fixture\ndef backend() -> str:\n    return ''\n\n@pytest.fixture\ndef database() -> str:\n    return ''\n",
+        )?
+        .with_file(SystemPath::new("project/test_query.py"), test)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    server.open_text_document("project/test_query.py", test, 1);
+    Ok(server)
+}
+
+/// renaming a fixture at a test's parameter renames the fixture and each request of it, the
+/// parameter's uses among them, in every file
+#[test]
+fn renaming_a_fixture_renames_its_requests() -> anyhow::Result<()> {
+    let test = "import pytest\n\ndef test_query(backend):\n    print(backend)\n\n@pytest.mark.usefixtures(\"backend\")\ndef test_marked(): ...\n";
+    let mut server = server_for_fixtures(test)?;
+
+    let edit = rename_at(
+        &mut server,
+        "project/test_query.py",
+        lsp_types::Position::new(2, 16),
+        "engine",
+    )?
+    .expect("a fixture can be renamed");
+    let changes = edit.changes.expect("plain changes");
+    let conftest = changes[&server.file_uri("project/conftest.py")].clone();
+    let module = changes[&server.file_uri("project/test_query.py")].clone();
+    assert_eq!(
+        apply(
+            "import pytest\n\n@pytest.fixture\ndef backend() -> str:\n    return ''\n",
+            conftest
+        ),
+        "import pytest\n\n@pytest.fixture\ndef engine() -> str:\n    return ''\n"
+    );
+    assert_eq!(
+        apply(test, module),
+        "import pytest\n\ndef test_query(engine):\n    print(engine)\n\n@pytest.mark.usefixtures(\"engine\")\ndef test_marked(): ...\n"
+    );
+
+    Ok(())
+}
+
+/// a rename that would change which fixture a request finds is refused, saying why
+#[test]
+fn renaming_a_fixture_to_a_taken_name_is_refused() -> anyhow::Result<()> {
+    let mut server = server_for_fixtures("def test_query(backend): ...\n")?;
+
+    let refused = rename_at(
+        &mut server,
+        "project/test_query.py",
+        lsp_types::Position::new(0, 16),
+        "database",
+    );
+    let message = "cannot rename the fixture `backend`: the tests that see it already find the fixture at `conftest.py:8` by `database`";
+    assert_eq!(refusal(refused), message);
+
+    // a client checking the name before it asks for the rename hears the same reason
+    let id = server.send_request_named(
+        "by/validateRenameName",
+        serde_json::json!({
+            "textDocument": { "uri": server.file_uri("project/test_query.py") },
+            "position": { "line": 0, "character": 16 },
+            "newName": "database",
+        }),
+    );
+    assert_eq!(
+        server.await_response::<RawResponse>(&id),
+        serde_json::json!({ "valid": false, "message": message })
+    );
+
+    Ok(())
+}
