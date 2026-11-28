@@ -22411,6 +22411,14 @@ impl LspServer {
         }
     }
 
+    /// sends the notification `method` with `params`
+    fn notify(&mut self, method: &str, params: &serde_json::Value) {
+        send_lsp(
+            &mut self.stdin,
+            &serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params}),
+        );
+    }
+
     /// `by/testItems` for `params`, asked again until no collection is coming
     fn settled_test_items(&mut self, params: &serde_json::Value) -> serde_json::Value {
         let started = Instant::now();
@@ -22696,6 +22704,311 @@ fn the_server_says_what_stopped_pytest() {
         "{error:#}"
     );
     assert_eq!(error.get("uri"), None, "{error:#}");
+}
+
+/// every file below `dir`, relative to it
+fn listing(dir: &Path) -> Vec<PathBuf> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            out.push(path.strip_prefix(root).unwrap().to_path_buf());
+            if path.is_dir() {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// collecting writes nothing into the project, whatever reports and logs the configuration asks
+/// pytest for
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_collects_without_writing_reports() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(
+        dir.path(),
+        &python,
+        "addopts = \"--junitxml=report.xml --debug=debug.log --log-file=cli.log\"\n\
+         log_file = \"pytest.log\"\n",
+    );
+    fs::write(
+        dir.path().join("tests/test_a.py"),
+        "def test_a():\n    pass\n",
+    )
+    .unwrap();
+    let before = listing(dir.path());
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    assert_eq!(
+        collected_ids(dir.path(), &answer),
+        ["tests/test_a.py::test_a"],
+        "{answer:#}"
+    );
+    assert_eq!(listing(dir.path()), before);
+}
+
+/// the collection ends once pytest has collected, so nothing pytest or a plugin does as a session
+/// finishes runs: not a removal of what no test used, as of a snapshot plugin's, not a report
+/// written as pytest is unconfigured. so too when collecting stops on an internal error, which is
+/// still in the answer
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_collects_without_finishing_the_session() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let ends = "import pathlib\n\n\n\
+                def pytest_sessionfinish(session):\n    \
+                    pathlib.Path(__file__).with_name(\"kept.txt\").unlink()\n\n\n\
+                def pytest_unconfigure(config):\n    \
+                    pathlib.Path(__file__).with_name(\"report.txt\").write_text(\"\")\n";
+    for broken in [false, true] {
+        let dir = tempdir().expect("tempdir");
+        let cache = tempdir().expect("tempdir");
+        collection_project(dir.path(), &python, "");
+        let hooks = if broken {
+            format!(
+                "{ends}\n\ndef pytest_collection_modifyitems(items):\n    \
+                     raise RuntimeError(\"a hook of the collection test failed\")\n"
+            )
+        } else {
+            ends.to_owned()
+        };
+        fs::write(dir.path().join("conftest.py"), hooks).unwrap();
+        fs::write(dir.path().join("kept.txt"), "").unwrap();
+        fs::write(
+            dir.path().join("tests/test_a.py"),
+            "def test_a():\n    pass\n",
+        )
+        .unwrap();
+        let before = listing(dir.path());
+
+        let mut server = LspServer::start(dir.path(), cache.path());
+        let answer = server.settled_test_items(&serde_json::json!({}));
+        server.shutdown();
+        assert_eq!(listing(dir.path()), before, "{answer:#}");
+        if broken {
+            assert!(
+                answer["errors"]
+                    .as_array()
+                    .is_some_and(|errors| errors.iter().any(|error| error["message"]
+                        .as_str()
+                        .is_some_and(
+                            |message| message.contains("a hook of the collection test failed")
+                        ))),
+                "{answer:#}"
+            );
+        } else {
+            assert_eq!(
+                collected_ids(dir.path(), &answer),
+                ["tests/test_a.py::test_a"],
+                "{answer:#}"
+            );
+        }
+    }
+}
+
+/// a saved file is collected with the rest of its project, under the project's configuration,
+/// whatever a configuration file nearer to it says
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_collects_a_saved_file_with_its_project() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, "");
+    fs::create_dir_all(dir.path().join("tests/sub")).unwrap();
+    fs::write(
+        dir.path().join("tests/sub/pytest.ini"),
+        "[pytest]\npython_functions = check_*\n",
+    )
+    .unwrap();
+    let saved = dir.path().join("tests/sub/test_s.py");
+    fs::write(
+        &saved,
+        "def test_s():\n    pass\n\n\ndef check_s():\n    pass\n",
+    )
+    .unwrap();
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let before = server.settled_test_items(&serde_json::json!({}));
+    let uri = format!("file://{}", dunce::canonicalize(&saved).unwrap().display());
+    server.notify(
+        "textDocument/didSave",
+        &serde_json::json!({"textDocument": {"uri": uri}}),
+    );
+    let collecting = server.request("by/testItems", &serde_json::json!({}));
+    let after = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    assert_eq!(
+        collected_ids(dir.path(), &before),
+        ["tests/sub/test_s.py::test_s"],
+        "{before:#}"
+    );
+    assert_eq!(collecting["collecting"], true, "{collecting:#}");
+    assert_eq!(
+        collected_ids(dir.path(), &after),
+        ["tests/sub/test_s.py::test_s"],
+        "{after:#}"
+    );
+}
+
+/// an item whose node id is not its file's followed by `::`, as a plugin may make one, is in no
+/// file of the answer, which lists only node ids pytest collects
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_lists_an_item_only_in_its_own_file() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, "");
+    fs::write(
+        dir.path().join("conftest.py"),
+        "import pytest\n\n\n\
+         class Item(pytest.Item):\n    \
+             def runtest(self):\n        \
+                 pass\n\n\n\
+         class Spec(pytest.File):\n    \
+             def collect(self):\n        \
+                 for line in self.path.read_text().splitlines():\n            \
+                     nodeid = \"elsewhere::\" + line if line == \"beta\" else None\n            \
+                     yield Item.from_parent(self, name=line, nodeid=nodeid)\n\n\n\
+         def pytest_collect_file(parent, file_path):\n    \
+             if file_path.suffix == \".spec\":\n        \
+                 return Spec.from_parent(parent, path=file_path)\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("tests/cases.spec"), "alpha\nbeta\n").unwrap();
+    fs::write(
+        dir.path().join("tests/test_t.py"),
+        "def test_t():\n    pass\n",
+    )
+    .unwrap();
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    assert_eq!(
+        collected_ids(dir.path(), &answer),
+        ["tests/cases.spec::alpha", "tests/test_t.py::test_t"],
+        "{answer:#}"
+    );
+    let collect_only = in_place(dir.path(), cache.path())
+        .args(["pytest", "--collect-only", "-q", "-p", "no:cacheprovider"])
+        .output()
+        .expect("failed to spawn by");
+    let pytest_ids: Vec<String> = String::from_utf8_lossy(&collect_only.stdout)
+        .lines()
+        .filter(|line| line.contains("::"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        pytest_ids,
+        [
+            "tests/cases.spec::alpha",
+            "elsewhere::beta",
+            "tests/test_t.py::test_t"
+        ]
+    );
+}
+
+/// a process a `conftest` starts and leaves running neither holds up the collection, though it
+/// holds what the collection writes to, nor outlives it
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_ends_what_a_collection_leaves_running() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let marker = tempdir().expect("tempdir");
+    let pid = marker.path().join("pid");
+    collection_project(dir.path(), &python, "addopts = \"-s\"\n");
+    fs::write(
+        dir.path().join("conftest.py"),
+        format!(
+            "import subprocess\nimport sys\n\n\
+             child = subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(300)\"])\n\
+             with open({:?}, \"w\") as handle:\n    \
+                 handle.write(str(child.pid))\n",
+            pid.display().to_string()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_a.py"),
+        "def test_a():\n    pass\n",
+    )
+    .unwrap();
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let started = Instant::now();
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    assert!(
+        started.elapsed() < Duration::from_mins(1),
+        "the collection waited on what it left running"
+    );
+    assert_eq!(
+        collected_ids(dir.path(), &answer),
+        ["tests/test_a.py::test_a"],
+        "{answer:#}"
+    );
+    let pid = fs::read_to_string(&pid).expect("the conftest ran");
+    let running = || {
+        Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let ended = Instant::now();
+    while running() && ended.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let left = running();
+    server.shutdown();
+    assert!(!left, "the process the conftest started is still running");
 }
 
 /// the editor's lens for `manage.py makemigrations app` in a project whose model is a `.by`

@@ -3960,6 +3960,7 @@ dependencies = [
  "by_transforms",
  "by_version",
  "crossbeam",
+ "dunce",
  "gen-lsp-types",
  "indexmap",
  "jiff",
@@ -3993,6 +3994,7 @@ dependencies = [
  "ty_python_core",
  "ty_python_semantic",
  "ty_static",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

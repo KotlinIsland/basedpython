@@ -231,8 +231,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             out,
             python,
             until_stdin_closes,
-            files,
-        } => by_collect::cmd_collect_tests(&out, python.as_deref(), &files, until_stdin_closes),
+        } => by_collect::cmd_collect_tests(&out, python.as_deref(), until_stdin_closes),
         Command::Build {
             min_version,
             wheels,

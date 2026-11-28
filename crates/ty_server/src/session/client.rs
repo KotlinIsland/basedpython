@@ -275,6 +275,12 @@ impl Client {
         self.queue_action(Action::HoldRequest { request, revision });
     }
 
+    /// what a thread that outlives a task queues actions through: unlike a client, it does not
+    /// keep the connection to the editor open, which the server's exit waits to be closed
+    pub(crate) fn main_loop_sender(&self) -> MainLoopSender {
+        self.main_loop_sender.clone()
+    }
+
     pub(crate) fn queue_action(&self, action: Action) {
         self.main_loop_sender.send(Event::Action(action)).unwrap();
     }

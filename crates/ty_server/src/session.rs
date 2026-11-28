@@ -53,7 +53,7 @@ use crate::session::client::Client;
 use crate::session::file_watcher::LspFileWatcher;
 use crate::session::index::Document;
 use crate::session::request_queue::RequestQueue;
-use crate::session::test_collection::{Launch, Scope, TestCollections};
+use crate::session::test_collection::{Launch, TestCollections, is_python_source};
 use crate::system::{AnySystemPath, LSPSystem, WorkspaceTrust};
 use crate::{PositionEncoding, TextDocument};
 use index::Index;
@@ -302,6 +302,15 @@ impl ProjectState {
     }
 }
 
+/// a server that ends, as asked to or not, ends the test collections it runs, with every process
+/// they started
+impl Drop for Session {
+    fn drop(&mut self) {
+        // there is no client left to tell of what was coming
+        let _owed = self.test_collections.cancel_all();
+    }
+}
+
 impl Session {
     #[expect(
         clippy::too_many_arguments,
@@ -411,8 +420,9 @@ impl Session {
 
     pub(crate) fn set_shutdown_requested(&mut self, requested: bool) {
         self.shutdown_requested = requested;
+        // a client that asked to shut down is not told of what was coming
         if requested {
-            self.test_collections.cancel_all();
+            let _owed = self.test_collections.cancel_all();
         }
     }
 
@@ -592,15 +602,12 @@ impl Session {
                 || self.test_collections.pytest_asked())
     }
 
-    /// asks for a collection of `scope` of the project registered under `key` once changes stop
-    /// coming, when the session collects tests at all
-    fn schedule_test_collection(&self, key: &SystemPath, scope: Scope) {
+    /// asks for a collection of the project registered under `key` once changes stop coming,
+    /// when the session collects tests at all
+    fn schedule_test_collection(&self, key: &SystemPath) {
         if self.collects_tests() {
-            self.test_collections.schedule(
-                key,
-                scope,
-                std::time::Instant::now() + test_collection::DEBOUNCE,
-            );
+            self.test_collections
+                .schedule(key, std::time::Instant::now() + test_collection::DEBOUNCE);
         }
     }
 
@@ -614,36 +621,36 @@ impl Session {
         }
         for key in &keys {
             self.test_collections
-                .schedule(key, Scope::Project, std::time::Instant::now());
+                .schedule(key, std::time::Instant::now());
         }
     }
 
-    /// the file at `path` was saved: its tests are collected again, alone when it is a test file
-    /// collected before, and otherwise those of its whole project, whose tests it may change
+    /// the file at `path` was saved: the tests of its project, which it may change, are
+    /// collected again
     pub(crate) fn test_file_saved(&self, path: &SystemPath) {
         for (key, project) in &self.projects {
             let db = &project.db;
             if path.starts_with(db.project().root(db)) {
-                let scope = self.test_collections.scope_of_change(key, path);
-                self.schedule_test_collection(key, scope);
+                self.schedule_test_collection(key);
             }
         }
     }
 
-    /// `changes` reached the disk: the tests are collected again where they are of a test file, a
-    /// `conftest` or pytest's configuration
+    /// `changes` reached the disk: the tests of each project they may change the tests of are
+    /// collected again
     pub(crate) fn test_files_changed(&self, changes: &[ChangeEvent]) {
+        if !self.collects_tests() {
+            return;
+        }
+        let at = std::time::Instant::now() + test_collection::DEBOUNCE;
         for (key, project) in &self.projects {
             let db = &project.db;
             let root = db.project().root(db);
-            for change in changes {
-                if let Some(scope) = self
-                    .test_collections
-                    .scope_of_disk_change(key, root, change)
-                {
-                    self.schedule_test_collection(key, scope);
-                }
-            }
+            let is_module = |path: &SystemPath| {
+                is_python_source(path) && db.project().is_file_included(db, path).is_included()
+            };
+            self.test_collections
+                .files_changed(key, root, changes, &is_module, at);
         }
     }
 
@@ -654,12 +661,25 @@ impl Session {
         if self.test_collections.take_static_check(now) {
             client.queue_action(Action::CheckStaticTestItems);
         }
-        let due = self.test_collections.take_due(now);
+        // the files of a directory added are the project's from the change that added it
+        let holds_module = |key: &SystemPath, directory: &SystemPath| {
+            self.projects.get(key).is_some_and(|project| {
+                let db = &project.db;
+                db.project().files(db).iter().any(|file| {
+                    file.path(db)
+                        .as_system_path()
+                        .is_some_and(|path| path.starts_with(directory) && is_python_source(path))
+                })
+            })
+        };
+        let due = self.test_collections.take_due(now, &holds_module);
         if due.is_empty() {
             return;
         }
         if !self.collects_tests() {
-            self.test_collections.cancel_all();
+            if self.test_collections.cancel_all() {
+                client.queue_action(Action::TestItemsChanged(None));
+            }
             return;
         }
         for starting in due {
@@ -667,8 +687,8 @@ impl Session {
                 continue;
             };
             let Some(by) = self.by.executable.clone() else {
-                self.test_collections.set_unavailable(
-                    &starting.key,
+                self.test_collections.unavailable(
+                    &starting,
                     "this server was not started as a `by` it can collect tests with".to_owned(),
                     client,
                 );

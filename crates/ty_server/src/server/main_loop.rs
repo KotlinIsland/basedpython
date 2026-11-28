@@ -3,6 +3,7 @@ use crate::project_server;
 use crate::server::schedule::{BackgroundSchedule, Scheduler, Task};
 use crate::server::{MAX_QUEUED_REQUESTS, Server, api};
 use crate::session::client::{Client, ClientResponseHandler};
+use crate::session::test_collection;
 use crate::session::{ClientOptions, Session, SuspendedWorkspaceDiagnosticRequest};
 use anyhow::anyhow;
 use crossbeam::channel::TrySendError;
@@ -225,6 +226,10 @@ impl Server {
                                 anyhow::bail!("Worker pool disconnected")
                             }
                         }
+                    }
+
+                    Action::TestItemsChanged(uri) => {
+                        test_collection::send_test_items_changed(&client, uri);
                     }
 
                     Action::RescanProjects => {
@@ -567,6 +572,10 @@ pub(crate) enum Action {
     /// look at whether the tests read from the text changed, see
     /// `requests::test_items::check_static`
     CheckStaticTestItems,
+
+    /// tell the client the answer to `by/testItems` changed, for the file or for the whole
+    /// project, after the answers queued before it, see `session::test_collection`
+    TestItemsChanged(Option<Uri>),
 
     /// Re-read the file system, after the server itself changed something in it.
     RescanProjects,

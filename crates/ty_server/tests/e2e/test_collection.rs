@@ -32,22 +32,33 @@ impl Notification for TestItemsChanged {
     const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ServerToClient;
 }
 
-/// a stand-in for `by`: each `by collect-tests` is a line of `collections` beside it, with the
-/// test files it was given, and writes `answer.<n>.json` for the `n`th, or `answer.json`
+/// a stand-in for `by`: each `by collect-tests` is a line of `collections` beside it, and writes
+/// `answer.<n>.json` for the `n`th, or `answer.json`. with a `spawn` beside it, it first starts a
+/// process that outlives it, whose pid it writes to `spawned.<n>`, with a `generate` beside it,
+/// it writes the same `gen_cases.py` into the project each time, and while there is a `hold`
+/// beside it, it waits
 const COLLECT_STUB: &str = r#"#!/bin/sh
 here="$(dirname "$0")"
 out=""
-files=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) out="$2"; shift 2 ;;
         --python) shift 2 ;;
-        collect-tests | --until-stdin-closes) shift ;;
-        *) files="$files $1"; shift ;;
+        *) shift ;;
     esac
 done
-echo "collect$files" >> "$here/collections"
+echo "collect" >> "$here/collections"
 n=$(wc -l < "$here/collections" | tr -d ' ')
+if [ -f "$here/generate" ]; then
+    echo "CASES = [1]" > "$here/../project/gen_cases.py"
+fi
+if [ -f "$here/spawn" ]; then
+    sleep 300 &
+    echo $! > "$here/spawned.$n"
+fi
+while [ -f "$here/hold" ]; do
+    sleep 0.05
+done
 if [ -f "$here/answer.$n.json" ]; then
     cp "$here/answer.$n.json" "$out"
 else
@@ -85,15 +96,26 @@ class TestGroup:
 /// the `by` at `by/by`, a [`COLLECT_STUB`] that answers `answer`, with the initialization options
 /// `options`
 fn builder(answer: &Value, options: Option<Value>) -> Result<TestServerBuilder> {
+    stand_in(
+        TestServerBuilder::new()?.with_workspace(SystemPath::new("project"), None)?,
+        answer,
+        options,
+    )
+}
+
+/// `builder` with the project of [`builder`] in its directory `project`, whichever workspace it
+/// opens
+fn stand_in(
+    builder: TestServerBuilder,
+    answer: &Value,
+    options: Option<Value>,
+) -> Result<TestServerBuilder> {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut builder = with_pytest_environment(
-        TestServerBuilder::new()?.with_workspace(SystemPath::new("project"), None)?,
-        "(9, 2, 0)",
-    )?
-    .with_file(SystemPath::new("project/tests/test_a.py"), TEST_A)?
-    .with_file(SystemPath::new("by/by"), COLLECT_STUB)?
-    .with_file(SystemPath::new("by/answer.json"), answer.to_string())?;
+    let mut builder = with_pytest_environment(builder, "(9, 2, 0)")?
+        .with_file(SystemPath::new("project/tests/test_a.py"), TEST_A)?
+        .with_file(SystemPath::new("by/by"), COLLECT_STUB)?
+        .with_file(SystemPath::new("by/answer.json"), answer.to_string())?;
     std::fs::set_permissions(
         builder.file_path(SystemPath::new("by/by")).as_std_path(),
         std::fs::Permissions::from_mode(0o755),
@@ -459,11 +481,11 @@ fn a_file_django_runs_is_read_from_the_text() -> Result<()> {
     Ok(())
 }
 
-/// saving a test file collects it again, alone, and the client is told its tests changed. until
-/// then, a text that differs from what was collected is `unsaved`, and still answered from the
-/// collection
+/// saving a test file collects the project again, and the client is told the tests of the file,
+/// the one file whose tests changed, changed. until then, a text that differs from what was
+/// collected is `unsaved`, and still answered from the collection
 #[test]
-fn a_save_collects_the_file_again_and_tells_the_client() -> Result<()> {
+fn a_save_collects_the_project_again_and_tells_the_client() -> Result<()> {
     let builder = builder(&json!({}), None)?;
     let first = collected(&builder);
     let file = path(&builder, "project/tests/test_a.py");
@@ -477,7 +499,7 @@ fn a_save_collects_the_file_again_and_tells_the_client() -> Result<()> {
         builder.file_path(SystemPath::new("by/answer.2.json")).as_std_path(),
         json!({
             "items": [
-                {"path": file, "id": "test_one", "name": "test_one", "parents": [], "line": 3, "unittest": false},
+                {"path": file, "id": "test_one", "name": "test_one", "parents": [], "line": 5, "unittest": false},
                 {"path": file, "id": "test_new", "name": "test_new", "parents": [], "line": 0, "unittest": false},
             ],
             "errors": [],
@@ -509,10 +531,7 @@ fn a_save_collects_the_file_again_and_tells_the_client() -> Result<()> {
         .expect("the client is told the file's tests changed");
     let uri = server.file_uri("project/tests/test_a.py");
     assert_eq!(changed, json!({ "uri": uri.as_str() }));
-    assert_eq!(
-        collections(&server),
-        ["collect".to_owned(), format!("collect {file}")]
-    );
+    assert_eq!(collections(&server), ["collect", "collect"]);
 
     let after = server
         .send_request_await::<TestItems>(json!({ "uri": uri }))
@@ -630,4 +649,464 @@ fn an_edit_that_changes_the_tests_read_from_the_text_tells_the_client() -> Resul
     assert_eq!(changed, json!({ "uri": uri.as_str() }));
     assert!(collections(&server).is_empty());
     Ok(())
+}
+
+/// writes `content` to `path`, below the test's directory
+fn write(builder: &TestServerBuilder, path: &str, content: &Value) -> Result<()> {
+    std::fs::write(
+        builder.file_path(SystemPath::new(path)).as_std_path(),
+        content.to_string(),
+    )?;
+    Ok(())
+}
+
+/// waits for the file at `path` to exist, and reads it
+fn wait_for(server: &TestServer, path: &str) -> String {
+    let path = server.file_path(path);
+    let started = std::time::Instant::now();
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path.as_std_path())
+            && !text.is_empty()
+        {
+            return text.trim().to_owned();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{path} never came"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// whether the process `pid` is running, waiting a while for it to end
+fn still_running(pid: &str) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(10) {
+        let running = std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !running {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// every collection is of the whole project: a save of a file whose tests another file imports
+/// changes the tests of both, and the client is told to ask about the whole project again
+#[test]
+fn a_save_collects_the_files_that_import_the_file_saved() -> Result<()> {
+    let builder = builder(&json!({}), None)?.with_file(
+        SystemPath::new("project/tests/test_b.py"),
+        "from test_a import TestGroup\n",
+    )?;
+    let a = path(&builder, "project/tests/test_a.py");
+    let b = path(&builder, "project/tests/test_b.py");
+    // pytest has `test_b.py`'s class, which it imports, at no line of `test_b.py`
+    let group = |file: &str, method: &str| {
+        let (class, test) = if file == a {
+            (json!(20), json!(21))
+        } else {
+            (Value::Null, Value::Null)
+        };
+        json!({"path": file, "id": format!("TestGroup::{method}"), "name": method, "parents": [{"id": "TestGroup", "name": "TestGroup", "line": class}], "line": test, "unittest": false})
+    };
+    write(
+        &builder,
+        "by/answer.json",
+        &json!({"items": [group(&a, "test_method"), group(&b, "test_method")], "errors": []}),
+    )?;
+    write(
+        &builder,
+        "by/answer.2.json",
+        &json!({"items": [group(&a, "test_renamed"), group(&b, "test_renamed")], "errors": []}),
+    )?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+
+    let renamed = TEST_A.replace("test_method", "test_renamed");
+    server.write_file("project/tests/test_a.py", &renamed)?;
+    server.open_text_document("project/tests/test_a.py", &renamed, 1);
+    server.save_text_document("project/tests/test_a.py");
+    let changed = server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told the tests changed");
+    assert_eq!(changed, json!({}));
+
+    let all = settled(&mut server, &json!({}));
+    let tests: Vec<Vec<String>> = all["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|file| ids(&file["tests"]))
+        .collect();
+    assert_eq!(
+        tests,
+        [
+            ["class TestGroup", "  function TestGroup::test_renamed"],
+            ["class TestGroup", "  function TestGroup::test_renamed"],
+        ],
+        "{all:#}"
+    );
+    Ok(())
+}
+
+/// before the first collection has finished, every file is read from the text, and the answer
+/// says one is coming. the client is told once it has come
+#[test]
+fn before_the_first_collection_the_tests_are_read_from_the_text() -> Result<()> {
+    let builder = builder(&json!({}), None)?.with_file(SystemPath::new("by/hold"), "")?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+
+    let read = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(read["collecting"], json!(true), "{read:#}");
+    assert_eq!(read["files"][0]["source"], "static", "{read:#}");
+    assert_eq!(
+        ids(&read["files"][0]["tests"])[1],
+        "function test_deselected",
+        "{read:#}"
+    );
+    let uri = server.file_uri("project/tests/test_a.py");
+    let alone = server
+        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .expect("an answer");
+    assert_eq!(alone["collecting"], json!(true), "{alone:#}");
+    assert_eq!(alone["files"][0]["source"], "static", "{alone:#}");
+
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    server.await_notification::<TestItemsChanged>();
+    let collected = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(collected["collecting"], json!(false), "{collected:#}");
+    assert_eq!(collected["files"][0]["source"], "pytest", "{collected:#}");
+    Ok(())
+}
+
+/// a module of the project changed on disk, one pytest collected nothing from among them,
+/// collects the project again: a fix that makes the project pass `by check` lets pytest collect
+#[test]
+fn a_module_changed_on_disk_collects_the_project_again() -> Result<()> {
+    let builder = builder(
+        &json!({"unavailable": "the project does not pass `by check`"}),
+        None,
+    )?
+    .with_file(SystemPath::new("project/src/helpers.py"), "x: int = ''\n")?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.2.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let unavailable = settled(&mut server, &json!({}));
+    assert!(
+        unavailable["collectionUnavailable"].is_string(),
+        "{unavailable:#}"
+    );
+
+    server.write_file("project/src/helpers.py", "x: int = 1\n")?;
+    server.did_change_watched_file("project/src/helpers.py", lsp_types::FileChangeType::Changed);
+    server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told the tests changed");
+    let all = settled(&mut server, &json!({}));
+    assert_eq!(all.get("collectionUnavailable"), None, "{all:#}");
+    assert_eq!(all["files"][0]["source"], "pytest", "{all:#}");
+    assert_eq!(collections(&server), ["collect", "collect"]);
+    Ok(())
+}
+
+const DECLARED_TWICE: &str = "\
+import os
+
+import pytest
+
+try:
+    import json
+
+    def test_dumps():
+        pass
+except ImportError:
+    def test_dumps():
+        pytest.skip(\"no json\")
+
+
+class TestK:
+    def test_m(self):
+        pass
+
+
+def _other(self):
+    pass
+
+
+TestK.test_m = _other
+
+if not os.environ.get(\"NEVER_SET\"):
+    @pytest.mark.parametrize(\"x\", [10, 20])
+    def test_q(x):
+        pass
+else:
+    @pytest.mark.parametrize(\"x\", [30, 10])
+    def test_q(x):
+        pass
+";
+
+/// a class or a test is at the declaration that starts on the line pytest has it at, whatever
+/// else the text declares under its name, and the cases of a test at the parameter sets the text
+/// has for that declaration, which here it has none of
+#[test]
+fn an_item_is_at_the_declaration_pytest_has_it_at() -> Result<()> {
+    let builder = builder(&json!({}), None)?
+        .with_file(SystemPath::new("project/tests/test_a.py"), DECLARED_TWICE)?;
+    let file = path(&builder, "project/tests/test_a.py");
+    let case = |id: &str| json!({"path": file, "id": id, "name": id, "parents": [], "line": 26, "unittest": false, "function": "test_q", "functionId": "test_q"});
+    write(
+        &builder,
+        "by/answer.json",
+        &json!({
+            "items": [
+                {"path": file, "id": "test_dumps", "name": "test_dumps", "parents": [], "line": 7, "unittest": false},
+                {"path": file, "id": "TestK::test_m", "name": "test_m", "parents": [{"id": "TestK", "name": "TestK", "line": 14}], "line": 19, "unittest": false},
+                case("test_q[10]"),
+                case("test_q[20]"),
+            ],
+            "errors": [],
+        }),
+    )?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+
+    let all = settled(&mut server, &json!({}));
+    assert_eq!(
+        outline(&all["files"][0]["tests"]),
+        [
+            "function test_dumps @ 7",
+            "class TestK @ 14",
+            "  function TestK::test_m @ 19",
+            "function test_q @ 26",
+            "  case test_q[10] @ -",
+            "  case test_q[20] @ -",
+        ],
+        "{all:#}"
+    );
+    Ok(())
+}
+
+/// a workspace opened through a symbolic link: pytest reports the paths with the link resolved,
+/// and each file is the workspace's own, which a request for it finds
+#[test]
+fn a_workspace_opened_through_a_link_finds_its_tests() -> Result<()> {
+    let context = TestServerBuilder::new()?;
+    let project = context.file_path(SystemPath::new("project"));
+    std::fs::create_dir_all(project.as_std_path())?;
+    std::os::unix::fs::symlink(
+        project.as_std_path(),
+        context.file_path(SystemPath::new("link")).as_std_path(),
+    )?;
+    let builder = stand_in(
+        context.with_workspace(SystemPath::new("link"), None)?,
+        &json!({}),
+        None,
+    )?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+
+    let uri = server.file_uri("link/tests/test_a.py");
+    let all = settled(&mut server, &json!({}));
+    let uris: Vec<&str> = all["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|file| file["source"] == "pytest")
+        .filter_map(|file| file["uri"].as_str())
+        .collect();
+    assert!(uris.contains(&uri.as_str()), "{all:#}");
+    let alone = server
+        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .expect("an answer");
+    assert_eq!(alone["files"][0]["source"], "pytest", "{alone:#}");
+    assert_eq!(
+        ids(&alone["files"][0]["tests"])[0],
+        "function test_one",
+        "{alone:#}"
+    );
+    Ok(())
+}
+
+/// a collection a later one replaces ends at once, with every process it started, and so does
+/// the one running when the server ends
+#[test]
+fn a_collection_ends_with_every_process_it_started() -> Result<()> {
+    let builder = builder(&json!({}), None)?
+        .with_file(SystemPath::new("by/hold"), "")?
+        .with_file(SystemPath::new("by/spawn"), "")?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    let first = wait_for(&server, "by/spawned.1");
+
+    server.save_text_document("project/tests/test_a.py");
+    let second = wait_for(&server, "by/spawned.2");
+    assert!(!still_running(&first), "the replaced collection's process");
+
+    drop(server);
+    assert!(!still_running(&second), "the process of the one running");
+    Ok(())
+}
+
+/// a process a collection started that outlives it neither holds up what it collected nor goes
+/// on running
+#[test]
+fn a_process_a_collection_leaves_running_ends_with_it() -> Result<()> {
+    let builder = builder(&json!({}), None)?.with_file(SystemPath::new("by/spawn"), "")?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+
+    let all = settled(&mut server, &json!({}));
+    assert_eq!(all["files"][0]["source"], "pytest", "{all:#}");
+    let left = wait_for(&server, "by/spawned.1");
+    assert!(!still_running(&left));
+    Ok(())
+}
+
+/// waits until the stand-in has run `count` collections and no collection is coming
+fn until_collected(server: &mut TestServer, count: usize) {
+    let started = std::time::Instant::now();
+    loop {
+        let answer = server
+            .send_request_await::<TestItems>(json!({}))
+            .expect("an answer");
+        if collections(server).len() >= count && answer["collecting"] == json!(false) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{count} collections never came: {:?}",
+            collections(server)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// a collection that writes a module of the project, as a `conftest` generating it does each
+/// time it is imported, asks for one more collection, and the one after it, writing the same
+/// text, asks for none
+#[test]
+fn a_collection_that_writes_the_same_module_again_settles() -> Result<()> {
+    let builder = builder(&json!({}), None)?.with_file(SystemPath::new("by/generate"), "")?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+
+    // each collection's write, as the client's watcher reports it
+    for count in [2, 2, 2] {
+        server.did_change_watched_file("project/gen_cases.py", lsp_types::FileChangeType::Changed);
+        std::thread::sleep(test_collection_debounce());
+        until_collected(&mut server, count);
+    }
+    assert_eq!(collections(&server), ["collect", "collect"]);
+    Ok(())
+}
+
+/// a directory added asks for a collection only if it still holds a module of the project once
+/// the collection is due: one a `conftest` makes and removes as it is imported asks for none
+#[test]
+fn a_directory_added_and_removed_asks_for_no_collection() -> Result<()> {
+    let builder = builder(&json!({}), None)?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+
+    let scratch = server.file_path("project/scratch");
+    std::fs::create_dir(scratch.as_std_path())?;
+    server.did_change_watched_file("project/scratch", lsp_types::FileChangeType::Created);
+    // answered after the server took the change, while the directory was there
+    server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    std::fs::remove_dir(scratch.as_std_path())?;
+    std::thread::sleep(test_collection_debounce());
+    until_collected(&mut server, 1);
+    assert_eq!(collections(&server), ["collect"]);
+
+    let tests = server.file_path("project/more");
+    std::fs::create_dir(tests.as_std_path())?;
+    std::fs::write(
+        tests.join("test_more.py").as_std_path(),
+        "def test_more():\n    pass\n",
+    )?;
+    server.did_change_watched_file("project/more", lsp_types::FileChangeType::Created);
+    std::thread::sleep(test_collection_debounce());
+    until_collected(&mut server, 2);
+    assert_eq!(collections(&server), ["collect", "collect"]);
+    Ok(())
+}
+
+/// a request that answered a collection was coming is told once it has come, of the whole
+/// project, though the collection changed the tests of another file than the one it asked about
+#[test]
+fn the_news_a_request_waited_for_is_of_the_whole_project() -> Result<()> {
+    let builder = builder(&json!({}), None)?.with_file(
+        SystemPath::new("project/tests/test_b.py"),
+        "def test_b():\n    pass\n",
+    )?;
+    let a = path(&builder, "project/tests/test_a.py");
+    let b = path(&builder, "project/tests/test_b.py");
+    let item = |file: &str, test: &str, line: u32| json!({"path": file, "id": test, "name": test, "parents": [], "line": line, "unittest": false});
+    write(
+        &builder,
+        "by/answer.json",
+        &json!({"items": [item(&a, "test_one", 3), item(&b, "test_b", 0)], "errors": []}),
+    )?;
+    write(
+        &builder,
+        "by/answer.2.json",
+        &json!({"items": [item(&a, "test_one", 3), item(&b, "test_b", 0), item(&b, "test_b2", 4)], "errors": []}),
+    )?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+
+    std::fs::write(server.file_path("by/hold").as_std_path(), "")?;
+    server.write_file(
+        "project/tests/test_b.py",
+        "def test_b():\n    pass\n\n\ndef test_b2():\n    pass\n",
+    )?;
+    server.did_change_watched_file(
+        "project/tests/test_b.py",
+        lsp_types::FileChangeType::Changed,
+    );
+    let uri = server.file_uri("project/tests/test_a.py");
+    let started = std::time::Instant::now();
+    loop {
+        let alone = server
+            .send_request_await::<TestItems>(json!({ "uri": uri }))
+            .expect("an answer");
+        if alone["collecting"] == json!(true) && collections(&server).len() == 2 {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "{alone:#}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    let told = server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told the collection has come");
+    assert_eq!(told, json!({}));
+    Ok(())
+}
+
+/// longer than the server waits after a change before it collects
+fn test_collection_debounce() -> Duration {
+    Duration::from_millis(600)
 }

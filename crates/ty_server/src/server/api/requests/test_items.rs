@@ -5,8 +5,9 @@
 //! configuration, its plugins and hooks such as `pytest_generate_tests` and
 //! `pytest_collection_modifyitems` make of a project. A request never waits for a collection: it
 //! answers from the last one, with `collecting` while another is coming, and the client is sent
-//! `by/testItemsChanged` once it has come. A file whose text differs from the text it was collected
-//! from is marked `unsaved`, and still answered from what was collected.
+//! `by/testItemsChanged` once it has come. Before the first has come, the files are read from the
+//! text. A file whose text differs from the text it was collected from is marked `unsaved`, and
+//! still answered from what was collected.
 //!
 //! Collecting imports every test module, and importing a module runs whatever it does at the top
 //! level, so in a workspace the client does not trust, when the client asks for it with
@@ -28,20 +29,23 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
+use lsp_server::RequestId;
 use lsp_types::{LspRequestMethod, MessageDirection, Range, Request, Uri};
 use ruff_db::files::{File, system_path_to_file};
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::{line_index, source_text};
-use ruff_db::system::SystemPath;
+use ruff_db::system::{SystemPath, SystemPathBuf};
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::{Stmt, StmtClassDef, StmtFunctionDef};
-use ruff_source_file::OneIndexed;
-use ruff_text_size::{Ranged as _, TextRange};
+use ruff_source_file::{LineIndex, OneIndexed};
+use ruff_text_size::{Ranged as _, TextRange, TextSize};
 use ty_ide::TestRunner;
 use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::{CollectedTest, Db as _};
 
 use crate::PositionEncoding;
 use crate::document::ToRangeExt;
+use crate::server::Action;
 use crate::server::api::program_files::project_file;
 use crate::server::api::traits::{
     BackgroundRequestHandler, RequestHandler, RetriableRequestHandler,
@@ -169,136 +173,170 @@ impl BackgroundRequestHandler for TestItemsHandler {
         _client: &Client,
         params: TestItemsParams,
     ) -> crate::server::Result<Option<TestItemsResponse>> {
-        let encoding = snapshot.position_encoding();
+        Ok(answer(snapshot, params, &mut Vec::new()))
+    }
+
+    /// answers, and then notes each collection the answer said was coming: the client is told
+    /// once it has come, after the answer, however soon it comes
+    fn handle_request(
+        id: &RequestId,
+        snapshot: SessionSnapshot,
+        client: &Client,
+        params: TestItemsParams,
+    ) {
+        let mut coming = Vec::new();
+        let answer = answer(&snapshot, params, &mut coming);
+        client.respond(id, Ok(answer));
         let collections = snapshot.test_collections();
-        let asked_for_pytest = params.test_collection == Some(TestCollection::Pytest);
-        let wanted = params
-            .test_collection
-            .unwrap_or_else(|| snapshot.global_settings().test_collection());
-        let pytest = snapshot.is_workspace_trusted() && wanted == TestCollection::Pytest;
-        collections.asked(pytest && asked_for_pytest, Instant::now());
-        let source = |key: &SystemPath| -> Source {
-            if !pytest {
-                return Source::Static;
+        let mut come = false;
+        for (key, generation) in coming {
+            come |= collections.answered_coming(&key, generation);
+        }
+        if come {
+            client.queue_action(Action::TestItemsChanged(None));
+        }
+    }
+}
+
+impl RetriableRequestHandler for TestItemsHandler {}
+
+/// the answer to `params`, each project whose collection it says is coming added to `coming`,
+/// with that collection's generation
+fn answer(
+    snapshot: &SessionSnapshot,
+    params: TestItemsParams,
+    coming: &mut Vec<(SystemPathBuf, u64)>,
+) -> Option<TestItemsResponse> {
+    let encoding = snapshot.position_encoding();
+    let collections = snapshot.test_collections();
+    let asked_for_pytest = params.test_collection == Some(TestCollection::Pytest);
+    let wanted = params
+        .test_collection
+        .unwrap_or_else(|| snapshot.global_settings().test_collection());
+    let pytest = snapshot.is_workspace_trusted() && wanted == TestCollection::Pytest;
+    collections.asked(pytest && asked_for_pytest, Instant::now());
+    let mut source = |key: &SystemPath| -> Source {
+        if !pytest {
+            return Source::Static;
+        }
+        collections.ensure(key, Instant::now());
+        let source = Source::of(collections.view(key));
+        if let Source::Pytest {
+            coming: Some(generation),
+            ..
+        } = &source
+        {
+            coming.push((key.to_path_buf(), *generation));
+        }
+        source
+    };
+
+    let mut answer = Answer::default();
+    if wanted == TestCollection::Pytest && !pytest {
+        answer.collection_unavailable = Some(UNTRUSTED.to_owned());
+    }
+    if let Some(uri) = params.uri {
+        let (db, file) = project_file(snapshot, &uri)?;
+        let (key, _) = snapshot
+            .projects_with_keys()
+            .find(|(_, project)| std::ptr::eq(*project, db))?;
+        let source = source(key);
+        answer.note(&source);
+        let test_file = match (source.found(), ty_ide::test_runner(db, file)) {
+            (Some(found), TestRunner::Pytest) => {
+                let collected = file
+                    .path(db)
+                    .as_system_path()
+                    .and_then(|path| found.files.get(path));
+                match collected {
+                    Some(collected) => pytest_file(db, file, uri, collected, encoding),
+                    None => TestFile {
+                        runner: runner(db, file),
+                        manage: manage(db, file),
+                        uri,
+                        source: PYTEST.to_owned(),
+                        unsaved: false,
+                        tests: Vec::new(),
+                    },
+                }
             }
-            collections.ensure(key, Instant::now());
-            Source::of(collections.view(key))
+            _ => static_file(db, file, uri, encoding),
         };
-
-        let mut answer = Answer::default();
-        if wanted == TestCollection::Pytest && !pytest {
-            answer.collection_unavailable = Some(UNTRUSTED.to_owned());
+        if let Some(found) = source.found() {
+            answer.errors(found);
         }
-        if let Some(uri) = params.uri {
-            let Some((db, file)) = project_file(snapshot, &uri) else {
-                return Ok(None);
-            };
-            let Some((key, _)) = snapshot
-                .projects_with_keys()
-                .find(|(_, project)| std::ptr::eq(*project, db))
-            else {
-                return Ok(None);
-            };
-            let source = source(key);
-            answer.note(&source);
-            let test_file = match (source.is_pytest(), ty_ide::test_runner(db, file)) {
-                (true, TestRunner::Pytest) => {
-                    let collected = source.found().and_then(|found| {
-                        file.path(db)
-                            .as_system_path()
-                            .and_then(|path| found.files.get(path))
-                    });
-                    match collected {
-                        Some(collected) => pytest_file(db, file, uri, collected, encoding),
-                        None => TestFile {
-                            runner: runner(db, file),
-                            manage: manage(db, file),
-                            uri,
-                            source: PYTEST.to_owned(),
-                            unsaved: false,
-                            tests: Vec::new(),
-                        },
-                    }
-                }
-                _ => static_file(db, file, uri, encoding),
-            };
-            if let Some(found) = source.found() {
-                answer.errors(found);
-            }
-            answer.files.push(test_file);
-            return Ok(Some(answer.into_response()));
-        }
+        answer.files.push(test_file);
+        return Some(answer.into_response());
+    }
 
-        let automatic = snapshot.is_workspace_trusted()
-            && (snapshot.global_settings().test_collection() == TestCollection::Pytest
-                || collections.pytest_asked());
-        let mut static_answer = BTreeMap::new();
-        // pytest's files in the order of their first items, after the project's they are of
-        let mut collected_files = Vec::new();
-        for (project, (key, db)) in snapshot.projects_with_keys().enumerate() {
-            let source = source(key);
-            answer.note(&source);
-            if let Some(found) = source.found() {
-                for (path, collected) in &found.files {
-                    let Ok(file) = system_path_to_file(db, path) else {
-                        continue;
-                    };
-                    if ty_ide::test_runner(db, file) == TestRunner::Django {
-                        continue;
-                    }
-                    let Some(uri) = file_to_uri(db, file) else {
-                        continue;
-                    };
-                    collected_files.push((
-                        (project, collected.order),
-                        pytest_file(db, file, uri, collected, encoding),
-                    ));
-                }
-                answer.errors(found);
-            }
-            for file in &db.project().files(db) {
-                if source.is_pytest() && ty_ide::test_runner(db, file) == TestRunner::Pytest {
+    let automatic = snapshot.is_workspace_trusted()
+        && (snapshot.global_settings().test_collection() == TestCollection::Pytest
+            || collections.pytest_asked());
+    let mut static_answer = BTreeMap::new();
+    // pytest's files in the order of their first items, after the project's they are of
+    let mut collected_files = Vec::new();
+    for (project, (key, db)) in snapshot.projects_with_keys().enumerate() {
+        let source = source(key);
+        answer.note(&source);
+        let found = source.found();
+        if let Some(found) = found {
+            for (path, collected) in &found.files {
+                let Ok(file) = system_path_to_file(db, path) else {
                     continue;
-                }
-                let tests = test_items(db, file, encoding);
-                if tests.is_empty() {
+                };
+                if ty_ide::test_runner(db, file) == TestRunner::Django {
                     continue;
                 }
                 let Some(uri) = file_to_uri(db, file) else {
                     continue;
                 };
-                if let Ok(value) = serde_json::to_value(&tests) {
-                    static_answer.insert(uri.to_string(), value);
-                }
-                answer.files.push(TestFile {
-                    runner: runner(db, file),
-                    manage: manage(db, file),
-                    uri,
-                    source: STATIC.to_owned(),
-                    unsaved: false,
-                    tests,
-                });
+                collected_files.push((
+                    (project, collected.order),
+                    pytest_file(db, file, uri, collected, encoding),
+                ));
             }
+            answer.errors(found);
         }
-        // what the client now knows of the tests read from the text, when they are read from the
-        // files they are read from when nothing asks
-        if pytest == automatic {
-            collections.answered_static(static_answer);
+        for file in &db.project().files(db) {
+            if found.is_some() && ty_ide::test_runner(db, file) == TestRunner::Pytest {
+                continue;
+            }
+            let tests = test_items(db, file, encoding);
+            if tests.is_empty() {
+                continue;
+            }
+            let Some(uri) = file_to_uri(db, file) else {
+                continue;
+            };
+            if let Ok(value) = serde_json::to_value(&tests) {
+                static_answer.insert(uri.to_string(), value);
+            }
+            answer.files.push(TestFile {
+                runner: runner(db, file),
+                manage: manage(db, file),
+                uri,
+                source: STATIC.to_owned(),
+                unsaved: false,
+                tests,
+            });
         }
-        // the files read from the text by their uris, after pytest's
-        answer
-            .files
-            .sort_by(|a, b| a.uri.as_str().cmp(b.uri.as_str()));
-        collected_files.sort_by_key(|(order, _)| *order);
-        answer.files.splice(
-            0..0,
-            collected_files.into_iter().map(|(_, test_file)| test_file),
-        );
-        Ok(Some(answer.into_response()))
     }
+    // what the client now knows of the tests read from the text, when they are read from the
+    // files they are read from when nothing asks
+    if pytest == automatic {
+        collections.answered_static(static_answer);
+    }
+    // the files read from the text by their uris, after pytest's
+    answer
+        .files
+        .sort_by(|a, b| a.uri.as_str().cmp(b.uri.as_str()));
+    collected_files.sort_by_key(|(order, _)| *order);
+    answer.files.splice(
+        0..0,
+        collected_files.into_iter().map(|(_, test_file)| test_file),
+    );
+    Some(answer.into_response())
 }
-
-impl RetriableRequestHandler for TestItemsHandler {}
 
 /// what a project's tests are taken from
 enum Source {
@@ -306,10 +344,11 @@ enum Source {
     Static,
     /// read from the text, as pytest cannot collect them, for this reason
     Unavailable(String),
-    /// pytest's collection: the last one, `None` before the first has finished
+    /// pytest's collection: the last one, `None` before the first has finished, when the tests are
+    /// read from the text, and the generation of the one coming, if one is
     Pytest {
         result: Option<Arc<Collected>>,
-        collecting: bool,
+        coming: Option<u64>,
     },
 }
 
@@ -319,17 +358,12 @@ impl Source {
             Some(Collected::Unavailable(reason)) => Source::Unavailable(reason.clone()),
             _ => Source::Pytest {
                 result: view.result,
-                collecting: view.collecting,
+                coming: view.coming,
             },
         }
     }
 
-    /// whether the tests are taken from pytest's collection
-    fn is_pytest(&self) -> bool {
-        matches!(self, Source::Pytest { .. })
-    }
-
-    /// what pytest collected, when the tests are taken from its collection and it has finished
+    /// what pytest collected, when the tests are taken from its collection and one has finished
     fn found(&self) -> Option<&Found> {
         match self {
             Source::Pytest { result, .. } => match result.as_deref() {
@@ -358,7 +392,7 @@ impl Answer {
                 self.collection_unavailable
                     .get_or_insert_with(|| reason.clone());
             }
-            Source::Pytest { collecting, .. } => self.collecting |= collecting,
+            Source::Pytest { coming, .. } => self.collecting |= coming.is_some(),
         }
     }
 
@@ -399,9 +433,10 @@ fn static_file(db: &ProjectDatabase, file: File, uri: Uri, encoding: PositionEnc
     }
 }
 
-/// `file`, its tests what pytest collected from it. an item is at the declaration the text has
-/// for its node id, and otherwise, for a class or a test, at the one pytest says it is at, while
-/// the text is what pytest collected from
+/// `file`, its tests what pytest collected from it. while the text is what pytest collected from,
+/// a class or a test is at the declaration that starts on the line pytest has it at, and a case at
+/// the parameter set the text has for it in that declaration. otherwise, and for an item pytest
+/// has at no line of the file, each is at the declaration the text has for its node id
 fn pytest_file(
     db: &ProjectDatabase,
     file: File,
@@ -412,16 +447,17 @@ fn pytest_file(
     let unsaved = collected
         .text_hash
         .is_some_and(|hash| hash != text_hash(source_text(db, file).as_str()));
+    let read = test_items(db, file, encoding);
     let mut known = HashMap::new();
-    declared_ranges(&test_items(db, file, encoding), &mut known);
+    declared_ranges(&read, &mut known);
     let places = Places {
         db,
         file,
         encoding,
+        read,
         known,
         unsaved,
     };
-    let mut classes = Vec::new();
     TestFile {
         runner: runner(db, file),
         manage: manage(db, file),
@@ -431,7 +467,7 @@ fn pytest_file(
         tests: collected
             .nodes
             .iter()
-            .map(|node| places.item(node, &mut classes))
+            .map(|node| places.item(node, Cases::ById))
             .collect(),
     }
 }
@@ -449,49 +485,71 @@ fn declared_ranges(
     }
 }
 
+/// the test of `items` declared at `range`, with the cases read from the text for it
+fn read_test(items: &[TestItem], range: Range) -> Option<&TestItem> {
+    items.iter().find_map(|item| {
+        if item.kind == FUNCTION && item.range == Some(range) {
+            Some(item)
+        } else {
+            read_test(&item.children, range)
+        }
+    })
+}
+
+/// where the cases of a test are in the text
+#[derive(Clone, Copy)]
+enum Cases<'a> {
+    /// at the parameter sets the text has for their ids
+    ById,
+    /// at the parameter sets of this test the text has for their ids, or at none when the text
+    /// has no test where pytest has it
+    Of(Option<&'a TestItem>),
+}
+
 /// where the items pytest collected from a file are in its text
 struct Places<'a> {
     db: &'a ProjectDatabase,
     file: File,
     encoding: PositionEncoding,
-    /// the ranges of each item read from the text, by its id
+    /// the tests read from the text
+    read: Vec<TestItem>,
+    /// the ranges of each of them, by its id
     known: HashMap<String, (Option<Range>, Option<Range>)>,
     /// whether the text differs from what pytest collected from, whose lines it then may not have
     unsaved: bool,
 }
 
 impl Places<'_> {
-    /// `node`, collected in the classes `classes`
-    fn item(&self, node: &Node, classes: &mut Vec<String>) -> TestItem {
+    /// `node`, a case of a test whose cases are where `cases` says
+    fn item(&self, node: &Node, cases: Cases<'_>) -> TestItem {
+        let by_id = || node.id.as_ref().and_then(|id| self.known.get(id).copied());
         let (range, selection_range) = match node.kind {
             NodeKind::Error => {
                 let range = node.line.and_then(|line| self.line_range(line));
                 (range, range)
             }
-            NodeKind::Case => node
-                .id
-                .as_ref()
-                .and_then(|id| self.known.get(id).copied())
-                .unwrap_or_default(),
-            NodeKind::Class | NodeKind::Function => node
-                .id
-                .as_ref()
-                .and_then(|id| self.known.get(id).copied())
-                .or_else(|| self.declared_at(classes, &node.name, node.line?))
-                .unwrap_or_default(),
+            NodeKind::Case => match cases {
+                Cases::ById => by_id(),
+                Cases::Of(test) => test.and_then(|test| {
+                    test.children
+                        .iter()
+                        .find(|case| case.id == node.id)
+                        .map(|case| (case.range, case.selection_range))
+                }),
+            }
+            .unwrap_or_default(),
+            NodeKind::Class | NodeKind::Function => match node.line {
+                Some(line) if !self.unsaved => self.declared_at(line),
+                _ => by_id(),
+            }
+            .unwrap_or_default(),
         };
-        let pushed = node.kind == NodeKind::Class;
-        if pushed {
-            classes.push(node.name.clone());
-        }
-        let children = node
-            .children
-            .iter()
-            .map(|child| self.item(child, classes))
-            .collect();
-        if pushed {
-            classes.pop();
-        }
+        let cases = match (node.kind, node.line) {
+            (NodeKind::Function, Some(_)) if !self.unsaved => {
+                Cases::Of(range.and_then(|range| read_test(&self.read, range)))
+            }
+            _ => Cases::ById,
+        };
         TestItem {
             name: node.name.clone(),
             kind: match node.kind {
@@ -506,7 +564,11 @@ impl Places<'_> {
             selection_range,
             message: node.message.clone(),
             unittest: node.unittest,
-            children,
+            children: node
+                .children
+                .iter()
+                .map(|child| self.item(child, cases))
+                .collect(),
         }
     }
 
@@ -517,7 +579,7 @@ impl Places<'_> {
         }
         let source = source_text(self.db, self.file);
         let index = line_index(self.db, self.file);
-        let line = OneIndexed::from_zero_indexed(usize::try_from(line).ok()?);
+        let line = line_of(&index, line)?;
         let start = index.line_start(line, source.as_str());
         let end = index.line_end(line, source.as_str());
         TextRange::new(start, end)
@@ -525,17 +587,10 @@ impl Places<'_> {
             .map(|range| range.local_range())
     }
 
-    /// the declaration named `name` in the classes `classes` that starts, decorators included, on
-    /// the 0-based `line`, while the text is what pytest collected from
-    fn declared_at(
-        &self,
-        classes: &[String],
-        name: &str,
-        line: u32,
-    ) -> Option<(Option<Range>, Option<Range>)> {
-        if self.unsaved {
-            return None;
-        }
+    /// the whole and the name of the class or function declared, decorators included, from the
+    /// 0-based `line`, at whatever depth: the one whose object pytest collected there, as at most
+    /// one declaration starts on a line
+    fn declared_at(&self, line: u32) -> Option<(Option<Range>, Option<Range>)> {
         let parsed = parsed_module(
             self.db,
             self.db.program_file(self.file).python_file(self.db),
@@ -543,11 +598,14 @@ impl Places<'_> {
         .load(self.db);
         let index = line_index(self.db, self.file);
         let source = source_text(self.db, self.file);
-        let line = OneIndexed::from_zero_indexed(usize::try_from(line).ok()?);
-        let start = index.line_start(line, source.as_str());
-        let (full, focus) = declaration_in(parsed.suite(), classes, name, &|range: TextRange| {
-            index.line_start(index.line_index(range.start()), source.as_str()) == start
-        })?;
+        let line = line_of(&index, line)?;
+        let mut finder = DeclarationAt {
+            starts: index.line_start(line, source.as_str()),
+            line_start: &|offset| index.line_start(index.line_index(offset), source.as_str()),
+            found: None,
+        };
+        finder.visit_body(parsed.suite());
+        let (full, focus) = finder.found?;
         let range = |range: TextRange| {
             range
                 .to_lsp_range(self.db, self.file, self.encoding)
@@ -557,32 +615,39 @@ impl Places<'_> {
     }
 }
 
-/// the whole and the name of the function or class named `name`, in the classes `classes` of
-/// `body`, whose whole `starts` says is where pytest has it
-fn declaration_in(
-    body: &[Stmt],
-    classes: &[String],
-    name: &str,
-    starts: &dyn Fn(TextRange) -> bool,
-) -> Option<(TextRange, TextRange)> {
-    match classes.split_first() {
-        Some((class, inner)) => body.iter().find_map(|stmt| match stmt {
-            Stmt::ClassDef(StmtClassDef {
-                name: class_name,
-                body,
-                ..
-            }) if class_name.as_str() == class => declaration_in(body, inner, name, starts),
+/// the 0-based `line`, when the text has it: a line pytest has an item at need not be one of the
+/// text, which may have changed since
+fn line_of(index: &LineIndex, line: u32) -> Option<OneIndexed> {
+    let line = usize::try_from(line).ok()?;
+    (line < index.line_count()).then(|| OneIndexed::from_zero_indexed(line))
+}
+
+/// finds the class or function whose declaration starts on the line that starts at `starts`
+struct DeclarationAt<'a> {
+    starts: TextSize,
+    /// where the line holding an offset starts
+    line_start: &'a dyn Fn(TextSize) -> TextSize,
+    /// the whole declaration and its name
+    found: Option<(TextRange, TextRange)>,
+}
+
+impl<'a> StatementVisitor<'a> for DeclarationAt<'_> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.found.is_some() {
+            return;
+        }
+        let name = match stmt {
+            Stmt::FunctionDef(StmtFunctionDef { name, .. })
+            | Stmt::ClassDef(StmtClassDef { name, .. }) => Some(name.range()),
             _ => None,
-        }),
-        None => body.iter().find_map(|stmt| match stmt {
-            Stmt::FunctionDef(StmtFunctionDef { name: declared, .. })
-            | Stmt::ClassDef(StmtClassDef { name: declared, .. })
-                if declared.as_str() == name && starts(stmt.range()) =>
-            {
-                Some((stmt.range(), declared.range()))
-            }
-            _ => None,
-        }),
+        };
+        if let Some(name) = name
+            && (self.line_start)(stmt.range().start()) == self.starts
+        {
+            self.found = Some((stmt.range(), name));
+            return;
+        }
+        walk_stmt(self, stmt);
     }
 }
 
@@ -737,11 +802,8 @@ fn static_answer(
             || collections.pytest_asked());
     let mut answer = BTreeMap::new();
     for (key, db) in snapshot.projects_with_keys() {
-        let collected = pytest
-            && !matches!(
-                collections.peek(key).as_deref(),
-                Some(Collected::Unavailable(_))
-            );
+        let collected =
+            pytest && matches!(collections.peek(key).as_deref(), Some(Collected::Found(_)));
         for file in &db.project().files(db) {
             let from_pytest = collected && ty_ide::test_runner(db, file) == TestRunner::Pytest;
             if from_pytest && !every_file {

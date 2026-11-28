@@ -6,37 +6,45 @@
 //! collected is what pytest collects, its configuration, plugins and hooks included. it runs the
 //! project's code, so none is ever run for a workspace the client does not trust
 //!
-//! a collection runs when the projects are set up, and again once a test file, a `conftest` or a
-//! pytest configuration file changes on disk, a module or a directory is added or a module is
-//! removed, and once any file of a project is saved. each waits
-//! [`DEBOUNCE`] after the last thing that asked for it, so a burst of changes is one collection,
-//! and one that is asked for while another runs cancels it and takes over what it was for. a test
-//! file that changes alone is collected alone, the rest of what was collected standing
+//! a collection runs when the projects are set up, and again once a module of the project, a
+//! pytest configuration file or a file collected from changes on disk to hold other text than
+//! before, a directory holding a module of the project is added or one holding a file collected
+//! from is removed, and once any file of a project is saved. each collects the whole project, and
+//! waits [`DEBOUNCE`] after the last thing that asked for it, so a burst of changes is one
+//! collection. one that is asked for while another runs ends it, with every process it started
 //!
-//! a request never waits for one: it answers from the last collection, and says one is coming
+//! a `conftest` may write a module each time it is imported, as a step generating code does, or
+//! make and remove a directory: a change on disk is looked at for what it changed, so that a
+//! collection that writes the same thing again does not ask for the next one
+//!
+//! a request never waits for one: it answers from the last collection, and says one is coming.
+//! the client is told once it has come, through the main loop, after the answer that said so
+
+mod process_tree;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::io::Read as _;
 use std::path::PathBuf;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStderr, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lsp_types::{LspNotificationMethod, MessageDirection, Notification, Uri};
 use ruff_db::system::{SystemPath, SystemPathBuf};
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::Deserialize;
 use ty_project::watch::{ChangeEvent, CreatedKind};
 
+use self::process_tree::ProcessTree;
+use crate::server::{Action, Event, MainLoopSender};
 use crate::session::client::Client;
 
 /// how long a collection waits after the last change that asked for it
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(300);
 
-/// the names pytest gives the modules that configure the tests of their directory, `conftest.by`
-/// being the one of a `.by` project
-const CONFTESTS: [&str; 2] = ["conftest.py", "conftest.by"];
+/// how much of what a collection writes on standard error is kept, for the log
+const STDERR_LIMIT: usize = 64 * 1024;
 
 /// `by/testItemsChanged`: the answer to `by/testItems` changed, for the file `uri`, or for the
 /// whole project when there is none
@@ -56,6 +64,23 @@ struct TestItemsChangedParams {
     uri: Option<Uri>,
 }
 
+/// sends `by/testItemsChanged`, for the file `uri` or for the whole project, which the main loop
+/// does in the order it was asked to, after the answers queued before it
+pub(crate) fn send_test_items_changed(client: &Client, uri: Option<Uri>) {
+    client.send_notification::<TestItemsChangedNotification>(TestItemsChangedParams { uri });
+}
+
+/// asks the main loop to send `by/testItemsChanged`
+fn queue_test_items_changed(sender: &MainLoopSender, uri: Option<Uri>) {
+    // the main loop is gone only once the server is, and the client with it
+    if sender
+        .send(Event::Action(Action::TestItemsChanged(uri)))
+        .is_err()
+    {
+        tracing::debug!("Not telling the client the tests changed: the main loop is closed");
+    }
+}
+
 /// every project's collection, shared by the main loop, the threads collections run on and the
 /// requests answered from them
 #[derive(Debug, Default)]
@@ -72,6 +97,9 @@ struct State {
     pytest_asked: bool,
     /// each project's, by the root the session registers it under
     projects: BTreeMap<SystemPathBuf, ProjectCollection>,
+    /// the last generation given to a collection asked for, of any project: a project added
+    /// again never takes a number a collection of the one before it had
+    generation: u64,
     /// when to look at whether the answer read from the text changed
     static_check: Option<Instant>,
     /// that answer, the tests of each file by its uri, as last looked at
@@ -84,48 +112,49 @@ struct State {
 struct ProjectCollection {
     /// what the last collection found, `None` before the first has finished
     result: Option<Arc<Collected>>,
+    /// every file it collected from, and every directory above one
+    collected_paths: FxHashSet<SystemPathBuf>,
     running: Option<Running>,
     /// the collection asked for and not started yet
     due: Option<Due>,
-    /// whether a request has answered that a collection is coming, which the client is told
-    /// about once it has come, whatever it found
-    seen_collecting: bool,
-    /// the last collection started, which a collection that finishes after a later one started
-    /// is not
-    generation: u64,
+    /// the latest generation a request answered was coming, which the client is told about once
+    /// it, or a later one, has finished
+    owed: Option<u64>,
+    /// the generation of the last collection that finished
+    settled: u64,
+    /// a hash of the text of each file a change on disk was last looked at for, see [`text_hash`]
+    seen: FxHashMap<SystemPathBuf, u64>,
 }
 
 #[derive(Debug)]
 struct Due {
     at: Instant,
-    scope: Scope,
+    generation: u64,
+    /// the directories added that asked for it, when nothing else has: it runs only if one of
+    /// them still holds a module of the project once it is due
+    added: Option<Vec<SystemPathBuf>>,
 }
 
+impl Due {
+    /// whether a request is told the collection is coming, which one asked for only by the
+    /// directories added may never be
+    fn is_coming(&self) -> bool {
+        self.added.is_none()
+    }
+}
+
+/// a collection running, whose processes are ended once it is let go of before it has finished
 #[derive(Debug)]
 struct Running {
     generation: u64,
-    scope: Scope,
-    /// the standard input of the `by collect-tests` running it, which closing cancels
-    stdin: Option<ChildStdin>,
+    /// its processes, once they are started
+    processes: Option<Arc<ProcessTree>>,
 }
 
-/// what a collection collects
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Scope {
-    /// every test of the project
-    Project,
-    /// the tests of these files, which the last collection collected from
-    Files(BTreeSet<SystemPathBuf>),
-}
-
-impl Scope {
-    fn merge(self, other: Scope) -> Scope {
-        match (self, other) {
-            (Scope::Files(mut files), Scope::Files(other)) => {
-                files.extend(other);
-                Scope::Files(files)
-            }
-            _ => Scope::Project,
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(processes) = &self.processes {
+            processes.kill();
         }
     }
 }
@@ -203,7 +232,8 @@ pub(crate) struct CollectionError {
 /// what a request answers from: the last collection of a project, and whether another is coming
 pub(crate) struct ProjectView {
     pub(crate) result: Option<Arc<Collected>>,
-    pub(crate) collecting: bool,
+    /// the generation of the collection coming, which the client is told of once it has finished
+    pub(crate) coming: Option<u64>,
 }
 
 /// a collection that is due, which is running from the moment it is taken out of what is due
@@ -211,7 +241,6 @@ pub(crate) struct Starting {
     /// the root the session registers the project under
     pub(crate) key: SystemPathBuf,
     generation: u64,
-    scope: Scope,
 }
 
 /// how a collection is run: by whom, where and on what
@@ -222,6 +251,22 @@ pub(crate) struct Launch {
     pub(crate) root: SystemPathBuf,
     /// the environment the editor chose for the project, which `by` cannot find for itself
     pub(crate) python: Option<SystemPathBuf>,
+}
+
+/// what a change on disk asks of a project
+enum Asks {
+    Nothing,
+    Collection,
+    /// a collection, if this directory added still holds a module of the project once it is due
+    IfItHoldsAModule(SystemPathBuf),
+}
+
+/// how the last collection's answer differs from the one before it
+enum Change {
+    Unchanged,
+    /// in the tests of this file alone
+    File(SystemPathBuf),
+    Project,
 }
 
 impl TestCollections {
@@ -246,22 +291,39 @@ impl TestCollections {
         self.state().pytest_asked
     }
 
-    /// the last collection of the project registered under `key`, and whether another is coming.
-    /// a request that answers so is noted, and the client told once it has come
+    /// the last collection of the project registered under `key`, and the one coming, if one is
     pub(crate) fn view(&self, key: &SystemPath) -> ProjectView {
-        let mut state = self.state();
-        let Some(project) = state.projects.get_mut(key) else {
+        let state = self.state();
+        let Some(project) = state.projects.get(key) else {
             return ProjectView {
                 result: None,
-                collecting: false,
+                coming: None,
             };
         };
-        let collecting = project.running.is_some() || project.due.is_some();
-        project.seen_collecting |= collecting;
         ProjectView {
             result: project.result.clone(),
-            collecting,
+            coming: project
+                .due
+                .as_ref()
+                .filter(|due| due.is_coming())
+                .map(|due| due.generation)
+                .or(project.running.as_ref().map(|running| running.generation)),
         }
+    }
+
+    /// a request answered that the collection `generation` of the project registered under `key`
+    /// was coming, and the answer was queued: says whether the client is to be told now, as that
+    /// collection, or a later one, has already finished. otherwise it is told once one has
+    pub(crate) fn answered_coming(&self, key: &SystemPath, generation: u64) -> bool {
+        let mut state = self.state();
+        let Some(project) = state.projects.get_mut(key) else {
+            return true;
+        };
+        if project.settled >= generation {
+            return true;
+        }
+        project.owed = Some(project.owed.map_or(generation, |owed| owed.max(generation)));
+        false
     }
 
     /// the last collection of the project registered under `key`, `None` before the first has
@@ -273,106 +335,181 @@ impl TestCollections {
             .and_then(|project| project.result.clone())
     }
 
-    /// asks for a collection of `scope` of the project registered under `key` at `at`, along with
-    /// any already asked for. a change asks [`DEBOUNCE`] after it happened
-    pub(crate) fn schedule(&self, key: &SystemPath, scope: Scope, at: Instant) {
+    /// asks for a collection of the project registered under `key` at `at`, in place of any
+    /// asked for already. a change asks [`DEBOUNCE`] after it happened
+    pub(crate) fn schedule(&self, key: &SystemPath, at: Instant) {
         let mut state = self.state();
+        state.generation += 1;
+        let generation = state.generation;
         let project = state.projects.entry(key.to_path_buf()).or_default();
-        let scope = match project.due.take() {
-            Some(due) => due.scope.merge(scope),
-            None => scope,
-        };
-        project.due = Some(Due { at, scope });
+        project.due = Some(Due {
+            at,
+            generation,
+            added: None,
+        });
+    }
+
+    /// asks for a collection of the project registered under `key` at `at` for the directories
+    /// `added`, which runs only if one of them holds a module of the project once it is due,
+    /// unless something else asks for it
+    fn schedule_for_added(&self, key: &SystemPath, added: Vec<SystemPathBuf>, at: Instant) {
+        let mut state = self.state();
+        state.generation += 1;
+        let generation = state.generation;
+        let project = state.projects.entry(key.to_path_buf()).or_default();
+        match &mut project.due {
+            Some(due) => {
+                due.at = at;
+                if let Some(directories) = &mut due.added {
+                    directories.extend(added);
+                }
+            }
+            None => {
+                project.due = Some(Due {
+                    at,
+                    generation,
+                    added: Some(added),
+                });
+            }
+        }
     }
 
     /// asks for a collection of the project registered under `key` at once, when it has none and
     /// none is coming
     pub(crate) fn ensure(&self, key: &SystemPath, now: Instant) {
-        let mut state = self.state();
-        let project = state.projects.entry(key.to_path_buf()).or_default();
-        if project.result.is_none() && project.running.is_none() && project.due.is_none() {
-            project.due = Some(Due {
-                at: now,
-                scope: Scope::Project,
-            });
+        let idle = self.state().projects.get(key).is_none_or(|project| {
+            project.result.is_none() && project.running.is_none() && project.due.is_none()
+        });
+        if idle {
+            self.schedule(key, now);
         }
     }
 
-    /// what a change of the file at `path`, which the project registered under `key` holds, asks
-    /// to be collected: that file alone when it is a test file the last collection collected from,
-    /// otherwise the whole project
-    pub(crate) fn scope_of_change(&self, key: &SystemPath, path: &SystemPath) -> Scope {
-        let state = self.state();
-        let collected = state
-            .projects
-            .get(key)
-            .and_then(|project| project.result.as_deref())
-            .is_some_and(|result| {
-                matches!(result, Collected::Found(found) if found.files.contains_key(path))
-            });
-        if collected && !is_conftest(path) {
-            Scope::Files(BTreeSet::from([path.to_path_buf()]))
-        } else {
-            Scope::Project
+    /// `changes` reached the disk: asks for a collection of the project registered under `key`,
+    /// whose root is `root` and whose modules `is_module` says are, at `at`, when they may change
+    /// what pytest collects from it
+    pub(crate) fn files_changed(
+        &self,
+        key: &SystemPath,
+        root: &SystemPath,
+        changes: &[ChangeEvent],
+        is_module: &dyn Fn(&SystemPath) -> bool,
+        at: Instant,
+    ) {
+        let mut collect = false;
+        let mut added = Vec::new();
+        // each change is looked at, as each notes the text it saw
+        for change in changes {
+            match self.asks(key, root, change, is_module) {
+                Asks::Collection => collect = true,
+                Asks::IfItHoldsAModule(directory) => added.push(directory),
+                Asks::Nothing => {}
+            }
+        }
+        if collect {
+            self.schedule(key, at);
+        } else if !added.is_empty() {
+            self.schedule_for_added(key, added, at);
         }
     }
 
-    /// what a change on disk asks to be collected of the project registered under `key`, whose
-    /// root is `root`: `None` for a change that cannot change what pytest collects
-    pub(crate) fn scope_of_disk_change(
+    /// what a change on disk asks of the project registered under `key`, whose root is `root` and
+    /// whose modules `is_module` says are
+    fn asks(
         &self,
         key: &SystemPath,
         root: &SystemPath,
         change: &ChangeEvent,
-    ) -> Option<Scope> {
+        is_module: &dyn Fn(&SystemPath) -> bool,
+    ) -> Asks {
+        let configures = |path: &SystemPath| {
+            path.starts_with(root) && (is_module(path) || is_pytest_configuration(path))
+        };
         match change {
-            ChangeEvent::Rescan => Some(Scope::Project),
-            // a module, or a directory, that may hold tests, or a configuration
-            ChangeEvent::Created { path, kind } => (path.starts_with(root)
-                && (matches!(kind, CreatedKind::Directory)
-                    || is_python_source(path)
-                    || is_pytest_configuration(path)))
-            .then_some(Scope::Project),
-            // a module that may have held tests, a configuration, or what held a file collected from
-            ChangeEvent::Deleted { path, .. } => (path.starts_with(root)
-                && (is_python_source(path)
-                    || is_pytest_configuration(path)
-                    || self.holds_collected_file(key, path)))
-            .then_some(Scope::Project),
+            ChangeEvent::Rescan => Asks::Collection,
+            ChangeEvent::Created { path, kind } => {
+                let directory = match kind {
+                    CreatedKind::Directory => true,
+                    CreatedKind::File => false,
+                    CreatedKind::Any => path.as_std_path().is_dir(),
+                };
+                if directory {
+                    if path.starts_with(root) {
+                        Asks::IfItHoldsAModule(path.clone())
+                    } else {
+                        Asks::Nothing
+                    }
+                } else if configures(path) && self.text_changed(key, path) {
+                    Asks::Collection
+                } else {
+                    Asks::Nothing
+                }
+            }
+            // a file collected from that is no module, or what held one
+            ChangeEvent::Deleted { path, .. } => {
+                self.forget_text(key, path);
+                if configures(path) || self.collected_from_or_below(key, path) {
+                    Asks::Collection
+                } else {
+                    Asks::Nothing
+                }
+            }
             ChangeEvent::Changed { path, .. } => {
-                if !path.starts_with(root) {
-                    return None;
-                }
-                if is_conftest(path) || is_pytest_configuration(path) {
-                    return Some(Scope::Project);
-                }
-                match self.scope_of_change(key, path) {
-                    files @ Scope::Files(_) => Some(files),
-                    Scope::Project => None,
+                if (configures(path) || self.collected_from(key, path))
+                    && self.text_changed(key, path)
+                {
+                    Asks::Collection
+                } else {
+                    Asks::Nothing
                 }
             }
             ChangeEvent::Opened(_)
             | ChangeEvent::CreatedVirtual(_)
             | ChangeEvent::ChangedVirtual(_)
-            | ChangeEvent::DeletedVirtual(_) => None,
+            | ChangeEvent::DeletedVirtual(_) => Asks::Nothing,
         }
+    }
+
+    /// whether the file at `path` holds other text than when a change to it was last looked at,
+    /// for the project registered under `key`, noting the text it holds now. a file not looked
+    /// at before has changed
+    fn text_changed(&self, key: &SystemPath, path: &SystemPath) -> bool {
+        let hash = std::fs::read(path.as_std_path())
+            .ok()
+            .map(|bytes| bytes_hash(&bytes));
+        let mut state = self.state();
+        let project = state.projects.entry(key.to_path_buf()).or_default();
+        match hash {
+            Some(hash) => project.seen.insert(path.to_path_buf(), hash) != Some(hash),
+            None => project.seen.remove(path).is_some(),
+        }
+    }
+
+    /// forgets the text of the file at `path`, which was removed
+    fn forget_text(&self, key: &SystemPath, path: &SystemPath) {
+        if let Some(project) = self.state().projects.get_mut(key) {
+            project.seen.remove(path);
+        }
+    }
+
+    /// whether the last collection of the project registered under `key` collected from `path`
+    fn collected_from(&self, key: &SystemPath, path: &SystemPath) -> bool {
+        self.state().projects.get(key).is_some_and(|project| {
+            matches!(project.result.as_deref(), Some(Collected::Found(found))
+                if found.files.contains_key(path))
+        })
     }
 
     /// whether the last collection of the project registered under `key` collected from `path`, or
     /// from a file below it
-    fn holds_collected_file(&self, key: &SystemPath, path: &SystemPath) -> bool {
-        let state = self.state();
-        state
+    fn collected_from_or_below(&self, key: &SystemPath, path: &SystemPath) -> bool {
+        self.state()
             .projects
             .get(key)
-            .and_then(|project| project.result.as_deref())
-            .is_some_and(|result| {
-                matches!(result, Collected::Found(found)
-                    if found.files.keys().any(|file| file.starts_with(path)))
-            })
+            .is_some_and(|project| project.collected_paths.contains(path))
     }
 
-    /// forgets the projects not among `keys`, cancelling their collections
+    /// forgets the projects not among `keys`, ending their collections
     pub(crate) fn retain_projects(&self, keys: &BTreeSet<SystemPathBuf>) {
         self.state().projects.retain(|key, _| keys.contains(key));
     }
@@ -448,8 +585,7 @@ impl TestCollections {
         let asked = state.asked;
         drop(state);
         if asked {
-            client
-                .send_notification::<TestItemsChangedNotification>(TestItemsChangedParams { uri });
+            client.queue_action(Action::TestItemsChanged(uri));
         }
     }
 
@@ -459,140 +595,110 @@ impl TestCollections {
         self.state().static_answer = Some(answer);
     }
 
-    /// the projects whose collection is due at `now`, each with what it collects, taken out of
-    /// what is due
+    /// the projects whose collection is due at `now`, taken out of what is due
     ///
-    /// each is running from now on, as a request sees it, and cancels the one that was running,
-    /// whose scope it takes on
-    pub(crate) fn take_due(&self, now: Instant) -> Vec<Starting> {
+    /// each is running from now on, as a request sees it, and ends the one that was running. one
+    /// asked for only by directories added runs only if one of them still is a directory that
+    /// `holds_module` says holds a module of the project registered under the key it is given
+    pub(crate) fn take_due(
+        &self,
+        now: Instant,
+        holds_module: &dyn Fn(&SystemPath, &SystemPath) -> bool,
+    ) -> Vec<Starting> {
         let mut state = self.state();
         let mut taken = Vec::new();
         for (key, project) in &mut state.projects {
-            if project.due.as_ref().is_none_or(|due| due.at > now) {
-                continue;
-            }
-            let Some(Due { mut scope, .. }) = project.due.take() else {
+            let Some(due) = project.due.take_if(|due| due.at <= now) else {
                 continue;
             };
-            // dropping its standard input cancels it
-            if let Some(running) = project.running.take() {
-                scope = scope.merge(running.scope);
+            if let Some(added) = &due.added
+                && !added.iter().any(|directory| {
+                    directory.as_std_path().is_dir() && holds_module(key, directory)
+                })
+            {
+                continue;
             }
-            // a file is collected alone only into a collection of the project
-            if !matches!(project.result.as_deref(), Some(Collected::Found(_))) {
-                scope = Scope::Project;
-            }
-            project.generation += 1;
             project.running = Some(Running {
-                generation: project.generation,
-                scope: scope.clone(),
-                stdin: None,
+                generation: due.generation,
+                processes: None,
             });
             taken.push(Starting {
                 key: key.clone(),
-                generation: project.generation,
-                scope,
+                generation: due.generation,
             });
         }
         taken
     }
 
-    /// cancels every collection running, and forgets those due
-    pub(crate) fn cancel_all(&self) {
+    /// ends every collection running, and forgets those due. says whether a request answered
+    /// that one of them was coming, which the client is then to be told has come, as none will
+    pub(crate) fn cancel_all(&self) -> bool {
         let mut state = self.state();
+        let mut owed = false;
         for project in state.projects.values_mut() {
             project.due = None;
             project.running = None;
+            owed |= project.owed.take().is_some();
         }
+        owed
     }
 
-    /// records that the project registered under `key` cannot be collected, for `reason`, and
-    /// tells the client when that is news
-    pub(crate) fn set_unavailable(&self, key: &SystemPath, reason: String, client: &Client) {
-        let mut state = self.state();
-        let asked = state.asked;
-        let project = state.projects.entry(key.to_path_buf()).or_default();
-        project.running = None;
-        let result = Arc::new(Collected::Unavailable(reason));
-        let changed = project.result.as_deref() != Some(&*result) || project.seen_collecting;
-        project.result = Some(result);
-        project.seen_collecting = false;
-        drop(state);
-        if asked && changed {
-            client.send_notification::<TestItemsChangedNotification>(TestItemsChangedParams {
-                uri: None,
-            });
-        }
+    /// records that `starting` cannot be run, for `reason`, as a collection that found so
+    pub(crate) fn unavailable(&self, starting: &Starting, reason: String, client: &Client) {
+        let sender = client.main_loop_sender();
+        self.finish(
+            &starting.key,
+            starting.generation,
+            Collected::Unavailable(reason),
+            &sender,
+        );
     }
 
     /// runs `starting` as `launch` says, on a thread of its own
     pub(crate) fn start(self: &Arc<Self>, starting: Starting, launch: Launch, client: &Client) {
         let collections = self.clone();
-        let client = client.clone();
-        let Starting {
-            key,
-            generation,
-            scope,
-        } = starting;
+        let sender = client.main_loop_sender();
+        let Starting { key, generation } = starting;
         let spawned = std::thread::Builder::new()
             .name("by:collect".to_owned())
             .spawn({
                 let key = key.clone();
+                let sender = sender.clone();
                 move || {
-                    let collected = collections.collect(&key, generation, &scope, &launch);
-                    collections.finish(&key, generation, &scope, collected, &client);
+                    let collected = collections.collect(&key, generation, &launch);
+                    collections.finish(&key, generation, collected, &sender);
                 }
             });
         if let Err(error) = spawned {
-            tracing::error!("Failed to start a test collection: {error}");
-            let mut state = self.state();
-            if let Some(project) = state.projects.get_mut(&key)
-                && project
-                    .running
-                    .as_ref()
-                    .is_some_and(|running| running.generation == generation)
-            {
-                project.running = None;
-            }
+            self.finish(
+                &key,
+                generation,
+                Collected::Unavailable(format!("the collection could not be started: {error}")),
+                &sender,
+            );
         }
     }
 
-    /// runs the collection `generation` of `scope` of the project registered under `key`, and
-    /// reads what it found
-    fn collect(
-        &self,
-        key: &SystemPath,
-        generation: u64,
-        scope: &Scope,
-        launch: &Launch,
-    ) -> Collected {
-        let out = match tempfile::Builder::new()
-            .prefix("by-collect-")
-            .suffix(".json")
-            .tempfile()
-        {
-            Ok(out) => out.into_temp_path(),
+    /// runs the collection `generation` of the project registered under `key`, and reads what it
+    /// found
+    fn collect(&self, key: &SystemPath, generation: u64, launch: &Launch) -> Collected {
+        let scratch = match tempfile::Builder::new().prefix("by-collect-").tempdir() {
+            Ok(scratch) => scratch,
             Err(error) => {
                 return Collected::Unavailable(format!(
-                    "could not make a file for the collection to write: {error}"
+                    "could not make a directory for the collection to write in: {error}"
                 ));
             }
         };
-        // the collection writes it whole, or not at all
-        if let Err(error) = std::fs::remove_file(&out) {
-            tracing::debug!("Could not clear the collection's file: {error}");
-        }
+        let out = scratch.path().join("collected.json");
         let mut command = Command::new(&launch.by);
         command
             .arg("collect-tests")
             .arg("--out")
-            .arg(&*out)
+            .arg(&out)
             .arg("--until-stdin-closes");
         if let Some(python) = &launch.python {
             command.arg("--python").arg(python.as_std_path());
-        }
-        if let Scope::Files(files) = scope {
-            command.args(files.iter().map(|file| file.as_std_path()));
         }
         command
             .current_dir(launch.root.as_std_path())
@@ -600,8 +706,8 @@ impl TestCollections {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         let started = Instant::now();
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        let (mut child, processes) = match ProcessTree::spawn(&mut command) {
+            Ok(spawned) => spawned,
             Err(error) => {
                 return Collected::Unavailable(format!(
                     "`{}` could not be run to collect the tests: {error}",
@@ -609,6 +715,9 @@ impl TestCollections {
                 ));
             }
         };
+        let processes = Arc::new(processes);
+        // held until it has finished: closing it, as the server's ending does, ends it
+        let stdin = child.stdin.take();
         {
             let mut state = self.state();
             let current = state
@@ -617,23 +726,23 @@ impl TestCollections {
                 .and_then(|project| project.running.as_mut())
                 .filter(|running| running.generation == generation);
             match current {
-                Some(running) => running.stdin = child.stdin.take(),
-                // a later collection started already, and this one's input is closed at once
-                None => drop(child.stdin.take()),
+                Some(running) => running.processes = Some(processes.clone()),
+                // a later collection started already
+                None => processes.kill(),
             }
         }
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take()
-            && let Err(error) = pipe.read_to_string(&mut stderr)
-        {
-            tracing::debug!("Could not read what the test collection wrote: {error}");
-        }
-        let status = child.wait();
+        let stderr = child.stderr.take().map(capture);
+        let status = processes.wait(&mut child);
+        drop(stdin);
+        let written = stderr.map(|stderr| {
+            let captured = stderr.lock().unwrap_or_else(PoisonError::into_inner);
+            String::from_utf8_lossy(&captured).into_owned()
+        });
         tracing::debug!(
             "Collected the tests of `{}` in {:?}: {status:?}\n{}",
             launch.root,
             started.elapsed(),
-            stderr.trim_end()
+            written.as_deref().unwrap_or_default().trim_end()
         );
         let text = match std::fs::read_to_string(&out) {
             Ok(text) => text,
@@ -645,23 +754,24 @@ impl TestCollections {
                 ));
             }
         };
+        let place = Place::new(&launch.root);
         match serde_json::from_str::<Written>(&text) {
-            Ok(written) => written.into_collected(),
+            Ok(written) => written.into_collected(&|path| place.of(path)),
             Err(error) => Collected::Unavailable(format!(
                 "what `by collect-tests` wrote could not be read: {error}"
             )),
         }
     }
 
-    /// keeps what the collection `generation` of `scope` found, unless a later one started, and
-    /// tells the client when the answer changed
+    /// keeps what the collection `generation` of the project registered under `key` found, unless
+    /// a later one started, and tells the client when the answer changed, or a request said it was
+    /// coming
     fn finish(
         &self,
         key: &SystemPath,
         generation: u64,
-        scope: &Scope,
         collected: Collected,
-        client: &Client,
+        sender: &MainLoopSender,
     ) {
         let mut state = self.state();
         let asked = state.asked;
@@ -676,81 +786,124 @@ impl TestCollections {
             return;
         }
         project.running = None;
-        let previous = project.result.take();
-        let (result, uri) = merge(previous.as_deref(), scope, collected);
-        let changed = previous.as_deref() != Some(&result);
-        project.result = Some(Arc::new(result));
-        let seen_collecting = std::mem::take(&mut project.seen_collecting);
+        let change = change(project.result.as_deref(), &collected);
+        let owed = project.owed.is_some_and(|owed| owed <= generation);
+        if owed {
+            project.owed = None;
+        }
+        project.settled = generation;
+        project.collected_paths = collected_paths(&collected);
+        project.result = Some(Arc::new(collected));
         drop(state);
-        if asked && (changed || seen_collecting) {
-            let uri = if changed { uri } else { None };
-            client
-                .send_notification::<TestItemsChangedNotification>(TestItemsChangedParams { uri });
+        // a request owed the news may have been of any file, or of the whole project
+        let uri = match change {
+            Change::Unchanged if !owed => return,
+            Change::File(path) if !owed => Uri::from_file_path(path.as_std_path()).ok(),
+            Change::Unchanged | Change::File(_) | Change::Project => None,
+        };
+        if asked {
+            queue_test_items_changed(sender, uri);
         }
     }
 }
 
-/// `collected`, of `scope`, taken into `previous`: the files collected alone replace what was
-/// collected from them before, beside the rest. with the uri of the one file whose tests changed,
-/// when a file collected alone was all that changed
-fn merge(
-    previous: Option<&Collected>,
-    scope: &Scope,
-    collected: Collected,
-) -> (Collected, Option<Uri>) {
-    match (scope, previous, collected) {
-        (Scope::Files(files), Some(Collected::Found(previous)), Collected::Found(mut found)) => {
-            // a file collected alone keeps its place among the others, and a new one goes last
-            let mut next = previous.files.values().map(|file| file.order + 1).max();
-            for (path, file) in &mut found.files {
-                file.order = match previous.files.get(path) {
-                    Some(before) => before.order,
-                    None => {
-                        let order = next.unwrap_or_default();
-                        next = Some(order + 1);
-                        order
-                    }
-                };
-            }
-            let changed: Vec<&SystemPathBuf> = files
-                .iter()
-                .filter(|path| previous.files.get(*path) != found.files.get(*path))
-                .collect();
-            let mut errors = previous.errors.clone();
-            for error in found.errors {
-                if !errors.contains(&error) {
-                    errors.push(error);
+/// where pytest's paths are in the project: python's working directory, and so every path pytest
+/// reports, is the project's root with its symbolic links resolved, which the project's own paths
+/// may not be
+struct Place<'a> {
+    root: &'a SystemPath,
+    resolved: Option<SystemPathBuf>,
+}
+
+impl<'a> Place<'a> {
+    fn new(root: &'a SystemPath) -> Self {
+        let resolved = dunce::canonicalize(root.as_std_path())
+            .ok()
+            .and_then(|resolved| SystemPathBuf::from_path_buf(resolved).ok())
+            .filter(|resolved| resolved.as_path() != root);
+        Self { root, resolved }
+    }
+
+    /// `path`, as pytest reports it, as a path of the project
+    fn of(&self, path: &str) -> SystemPathBuf {
+        let path = SystemPath::new(path);
+        match &self.resolved {
+            Some(resolved) => match path.strip_prefix(resolved) {
+                Ok(relative) => self.root.join(relative),
+                Err(_) => path.to_path_buf(),
+            },
+            None => path.to_path_buf(),
+        }
+    }
+}
+
+/// reads what a collection writes on standard error, on a thread of its own, keeping the first
+/// [`STDERR_LIMIT`] bytes: a process the collection started may hold it open after the collection
+/// has finished, which nothing waits for
+fn capture(mut pipe: ChildStderr) -> Arc<Mutex<Vec<u8>>> {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let spawned = std::thread::Builder::new()
+        .name("by:collect-stderr".to_owned())
+        .spawn({
+            let captured = captured.clone();
+            move || {
+                let mut buffer = [0u8; 8192];
+                while let Ok(read @ 1..) = pipe.read(&mut buffer) {
+                    let mut captured = captured.lock().unwrap_or_else(PoisonError::into_inner);
+                    let room = STDERR_LIMIT.saturating_sub(captured.len());
+                    captured.extend_from_slice(&buffer[..read.min(room)]);
                 }
             }
-            let uri = match changed.as_slice() {
-                [path] if errors.len() == previous.errors.len() => {
-                    Uri::from_file_path(path.as_std_path()).ok()
-                }
-                _ => None,
-            };
-            let mut merged: BTreeMap<SystemPathBuf, CollectedFile> = previous
+        });
+    if let Err(error) = spawned {
+        tracing::debug!("Could not read what the test collection writes: {error}");
+    }
+    captured
+}
+
+/// how `collected` differs from `previous`
+fn change(previous: Option<&Collected>, collected: &Collected) -> Change {
+    match (previous, collected) {
+        (Some(previous), collected) if previous == collected => Change::Unchanged,
+        (Some(Collected::Found(previous)), Collected::Found(found))
+            if previous.errors == found.errors =>
+        {
+            let mut changed = previous
                 .files
                 .iter()
-                .filter(|(path, _)| !files.contains(*path))
-                .map(|(path, file)| (path.clone(), file.clone()))
-                .collect();
-            merged.extend(found.files);
-            (
-                Collected::Found(Found {
-                    files: merged,
-                    errors,
-                }),
-                uri,
-            )
+                .filter(|(path, file)| found.files.get(*path) != Some(*file))
+                .map(|(path, _)| path)
+                .chain(
+                    found
+                        .files
+                        .keys()
+                        .filter(|path| !previous.files.contains_key(*path)),
+                );
+            match (changed.next(), changed.next()) {
+                (Some(path), None) => Change::File(path.clone()),
+                (None, None) => Change::Unchanged,
+                _ => Change::Project,
+            }
         }
-        (_, _, collected) => (collected, None),
+        _ => Change::Project,
     }
 }
 
-/// whether `path` names a `conftest`
-fn is_conftest(path: &SystemPath) -> bool {
-    path.file_name()
-        .is_some_and(|name| CONFTESTS.contains(&name))
+/// every file `collected` is from, and every directory above one
+fn collected_paths(collected: &Collected) -> FxHashSet<SystemPathBuf> {
+    let Collected::Found(found) = collected else {
+        return FxHashSet::default();
+    };
+    let mut paths = FxHashSet::default();
+    for file in found.files.keys() {
+        for path in file.ancestors() {
+            if !paths.insert(path.to_path_buf()) {
+                break;
+            }
+        }
+    }
+    paths.shrink_to_fit();
+    paths
 }
 
 /// whether `path` names a file pytest may read its configuration from
@@ -759,8 +912,9 @@ fn is_pytest_configuration(path: &SystemPath) -> bool {
         .is_some_and(|name| ty_python_semantic::PYTEST_CONFIG_FILE_NAMES.contains(&name))
 }
 
-/// whether `path` names a python or basedpython module, which may hold tests
-fn is_python_source(path: &SystemPath) -> bool {
+/// whether `path` names a python or basedpython module, which may hold tests, configure them as
+/// a `conftest` does, or be imported by either
+pub(crate) fn is_python_source(path: &SystemPath) -> bool {
     matches!(path.extension(), Some("py" | "by"))
 }
 
@@ -768,6 +922,13 @@ fn is_python_source(path: &SystemPath) -> bool {
 pub(crate) fn text_hash(text: &str) -> u64 {
     let mut hasher = FxHasher::default();
     text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// a hash of what a file holds, which tells it apart from what it held before
+fn bytes_hash(bytes: &[u8]) -> u64 {
+    let mut hasher = FxHasher::default();
+    bytes.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -824,13 +985,14 @@ struct ErrorRow {
 }
 
 impl Written {
-    fn into_collected(self) -> Collected {
+    /// what was collected, each path pytest reports placed in the project by `place`
+    fn into_collected(self, place: &dyn Fn(&str) -> SystemPathBuf) -> Collected {
         if let Some(reason) = self.unavailable {
             return Collected::Unavailable(reason);
         }
         let mut files: BTreeMap<SystemPathBuf, CollectedFile> = BTreeMap::new();
         for row in self.items {
-            let path = SystemPathBuf::from(row.path);
+            let path = place(&row.path);
             let order = files.len();
             let file = files.entry(path).or_insert_with(|| CollectedFile {
                 text_hash: None,
@@ -876,7 +1038,7 @@ impl Written {
         }
         let mut errors = Vec::new();
         for error in self.errors {
-            let path = error.path.map(SystemPathBuf::from);
+            let path = error.path.as_deref().map(place);
             match path {
                 Some(path) if path.as_std_path().is_file() => {
                     let order = files.len();
@@ -923,86 +1085,376 @@ fn position(siblings: &[Node], kind: NodeKind, id: &str) -> Option<usize> {
 mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
+    use std::time::Instant;
 
     use ruff_db::system::{SystemPath, SystemPathBuf};
     use ty_project::watch::{ChangeEvent, ChangedKind, CreatedKind, DeletedKind};
 
-    use super::{Scope, TestCollections, Written};
+    use super::{
+        Collected, Found, Place, TestCollections, Written, collected_paths, is_python_source,
+    };
+    use crate::server::{Action, Event};
 
-    /// collections whose last collection of the project at `/p` collected `/p/tests/test_a.py` and
-    /// `/p/tests/data.yaml`
-    fn collected() -> TestCollections {
-        let written: Written = serde_json::from_value(serde_json::json!({
-            "items": [
-                {"path": "/p/tests/test_a.py", "id": "test_a", "name": "test_a"},
-                {"path": "/p/tests/data.yaml", "id": "alpha", "name": "alpha"},
-            ],
-        }))
-        .unwrap_or_else(|error| panic!("what `by collect-tests` writes: {error}"));
-        let collections = TestCollections::default();
-        collections
-            .state()
-            .projects
-            .entry(SystemPathBuf::from("/p"))
-            .or_default()
-            .result = Some(Arc::new(written.into_collected()));
-        collections
+    /// a project in a directory of its own, whose last collection collected `tests/test_a.py` and
+    /// `tests/data.yaml`, with the files a test changes beside them
+    struct Project {
+        _directory: tempfile::TempDir,
+        root: SystemPathBuf,
+        collections: TestCollections,
     }
 
-    /// what each change on disk has collected: a test file collected from alone, and the whole
-    /// project for what may change which tests there are, and nothing for the rest
+    impl Project {
+        fn new() -> Project {
+            let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+            let root = dunce::canonicalize(directory.path())
+                .ok()
+                .and_then(|root| SystemPathBuf::from_path_buf(root).ok())
+                .unwrap_or_else(|| panic!("a path of the system"));
+            for file in [
+                "tests/test_a.py",
+                "tests/data.yaml",
+                "tests/conftest.py",
+                "pyproject.toml",
+                "src/helpers.py",
+                "README.md",
+                ".venv/lib/site.py",
+            ] {
+                let path = root.join(file);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent.as_std_path())
+                        .unwrap_or_else(|error| panic!("{error}"));
+                }
+                std::fs::write(path.as_std_path(), "x = 1\n")
+                    .unwrap_or_else(|error| panic!("{error}"));
+            }
+            let written: Written = serde_json::from_value(serde_json::json!({
+                "items": [
+                    {"path": root.join("tests/test_a.py").as_str(), "id": "test_a", "name": "test_a"},
+                    {"path": root.join("tests/data.yaml").as_str(), "id": "alpha", "name": "alpha"},
+                ],
+            }))
+            .unwrap_or_else(|error| panic!("what `by collect-tests` writes: {error}"));
+            let result = written.into_collected(&|path: &str| SystemPathBuf::from(path));
+            let collections = TestCollections::default();
+            {
+                let mut state = collections.state();
+                let project = state.projects.entry(root.clone()).or_default();
+                project.collected_paths = collected_paths(&result);
+                project.result = Some(Arc::new(result));
+            }
+            Project {
+                _directory: directory,
+                root,
+                collections,
+            }
+        }
+
+        fn path(&self, file: &str) -> SystemPathBuf {
+            self.root.join(file)
+        }
+
+        /// the collection `change` asks for, taken out of what is due: `Some(true)` for one that
+        /// runs, `Some(false)` for one that runs only if a directory added holds a module
+        fn asks(&self, change: ChangeEvent) -> Option<bool> {
+            let root = self.root.clone();
+            let is_module = move |path: &SystemPath| {
+                is_python_source(path) && !path.starts_with(root.join(".venv"))
+            };
+            self.collections.files_changed(
+                &self.root,
+                &self.root,
+                &[change],
+                &is_module,
+                Instant::now(),
+            );
+            let mut state = self.collections.state();
+            let due = state.projects.get_mut(&self.root)?.due.take()?;
+            Some(due.is_coming())
+        }
+
+        fn changed(&self, file: &str) -> ChangeEvent {
+            ChangeEvent::Changed {
+                path: self.path(file),
+                kind: ChangedKind::FileContent,
+            }
+        }
+    }
+
+    /// the whole project is collected again for a change on disk that may change which tests
+    /// there are: a module of the project, whether pytest collected from it or not, a pytest
+    /// configuration file, a file collected from, a directory added, when it holds a module, and
+    /// one removed that held a file collected from. nothing else is
     #[test]
     fn a_change_on_disk_collects_what_it_may_change() {
-        let collections = collected();
-        let root = SystemPath::new("/p");
-        let scope = |change: ChangeEvent| collections.scope_of_disk_change(root, root, &change);
-        let path = |file: &str| SystemPathBuf::from(file);
-        let alone = |file: &str| Some(Scope::Files(BTreeSet::from([path(file)])));
+        let project = Project::new();
+        let collects = |change| project.asks(change) == Some(true);
 
-        let changed = |file: &str| ChangeEvent::Changed {
-            path: path(file),
+        assert!(collects(project.changed("tests/test_a.py")));
+        assert!(collects(project.changed("tests/data.yaml")));
+        assert!(collects(project.changed("tests/conftest.py")));
+        assert!(collects(project.changed("pyproject.toml")));
+        assert!(collects(project.changed("src/helpers.py")));
+        assert!(!collects(project.changed("tests")));
+        assert!(!collects(project.changed("README.md")));
+        assert!(!collects(project.changed(".venv/lib/site.py")));
+        assert!(!collects(ChangeEvent::Changed {
+            path: SystemPathBuf::from("/elsewhere/conftest.py"),
             kind: ChangedKind::FileContent,
-        };
-        assert_eq!(
-            scope(changed("/p/tests/test_a.py")),
-            alone("/p/tests/test_a.py")
-        );
-        assert_eq!(
-            scope(changed("/p/tests/data.yaml")),
-            alone("/p/tests/data.yaml")
-        );
-        assert_eq!(scope(changed("/p/tests/conftest.py")), Some(Scope::Project));
-        assert_eq!(scope(changed("/p/pyproject.toml")), Some(Scope::Project));
-        assert_eq!(scope(changed("/p/src/helpers.py")), None);
-        assert_eq!(scope(changed("/elsewhere/conftest.py")), None);
+        }));
 
         let created = |file: &str, kind| ChangeEvent::Created {
-            path: path(file),
+            path: project.path(file),
             kind,
         };
+        std::fs::write(project.path("tests/test_b.by").as_std_path(), "x = 1\n")
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(collects(created("tests/test_b.by", CreatedKind::File)));
         assert_eq!(
-            scope(created("/p/tests/test_b.by", CreatedKind::File)),
-            Some(Scope::Project)
+            project.asks(created("tests/sub", CreatedKind::Directory)),
+            Some(false)
         );
-        assert_eq!(
-            scope(created("/p/tests/sub", CreatedKind::Directory)),
-            Some(Scope::Project)
-        );
-        assert_eq!(
-            scope(created("/p/tests/test_a.py___jb_tmp___", CreatedKind::File)),
-            None
-        );
+        assert!(!collects(created(
+            "tests/test_a.py___jb_tmp___",
+            CreatedKind::File
+        )));
 
         let deleted = |file: &str| ChangeEvent::Deleted {
-            path: path(file),
+            path: project.path(file),
             kind: DeletedKind::Any,
         };
-        assert_eq!(scope(deleted("/p/tests/helpers.py")), Some(Scope::Project));
-        assert_eq!(scope(deleted("/p/tests")), Some(Scope::Project));
-        assert_eq!(scope(deleted("/p/tests/data.yaml")), Some(Scope::Project));
-        assert_eq!(scope(deleted("/p/tests/test_a.py~")), None);
-        assert_eq!(scope(deleted("/p/docs")), None);
+        assert!(collects(deleted("tests/helpers.py")));
+        assert!(collects(deleted("tests")));
+        assert!(collects(deleted("tests/data.yaml")));
+        assert!(!collects(deleted("tests/test_a.py~")));
+        assert!(!collects(deleted("docs")));
 
-        assert_eq!(scope(ChangeEvent::Rescan), Some(Scope::Project));
+        assert!(collects(ChangeEvent::Rescan));
+    }
+
+    /// a module written again with the text it held, as a `conftest` generating it writes it each
+    /// time it is imported, or only touched, collects nothing, so a collection that writes it does
+    /// not ask for the next one
+    #[test]
+    fn a_module_written_with_the_same_text_collects_nothing() {
+        let project = Project::new();
+        let helpers = project.path("src/helpers.py");
+
+        assert_eq!(project.asks(project.changed("src/helpers.py")), Some(true));
+        std::fs::write(helpers.as_std_path(), "x = 1\n").unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(project.asks(project.changed("src/helpers.py")), None);
+        assert_eq!(
+            project.asks(ChangeEvent::Created {
+                path: helpers.clone(),
+                kind: CreatedKind::File,
+            }),
+            None
+        );
+        std::fs::write(helpers.as_std_path(), "x = 2\n").unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(project.asks(project.changed("src/helpers.py")), Some(true));
+    }
+
+    /// a directory added asks for a collection that no request is told is coming, and that runs
+    /// only if the directory is still there once it is due, and holds a module of the project.
+    /// a change that asks for one outright makes it run
+    #[test]
+    fn a_directory_added_is_collected_only_while_it_holds_a_module() {
+        let project = Project::new();
+        let key = project.root.as_path();
+        let scratch = project.path("scratch");
+        let added = || ChangeEvent::Created {
+            path: scratch.clone(),
+            kind: CreatedKind::Directory,
+        };
+        let is_module = |path: &SystemPath| is_python_source(path);
+        let collections = &project.collections;
+        let started = |holds: bool| collections.take_due(Instant::now(), &|_, _| holds).len();
+
+        // made and removed again before the collection was due
+        collections.files_changed(key, key, &[added()], &is_module, Instant::now());
+        assert_eq!(collections.view(key).coming, None);
+        assert_eq!(started(true), 0);
+
+        std::fs::create_dir(scratch.as_std_path()).unwrap_or_else(|error| panic!("{error}"));
+        collections.files_changed(key, key, &[added()], &is_module, Instant::now());
+        assert_eq!(started(false), 0);
+        collections.files_changed(key, key, &[added()], &is_module, Instant::now());
+        assert_eq!(started(true), 1);
+
+        collections.files_changed(key, key, &[added()], &is_module, Instant::now());
+        collections.files_changed(
+            key,
+            key,
+            &[project.changed("src/helpers.py")],
+            &is_module,
+            Instant::now(),
+        );
+        assert!(collections.view(key).coming.is_some());
+        assert_eq!(started(false), 1);
+    }
+
+    /// the news a request is owed is of the whole project, whatever file the collection changed
+    /// the tests of: the request may have been of another file, or of every file. and a
+    /// collection cancelled pays what it owed
+    #[test]
+    fn the_news_a_request_is_owed_is_of_the_whole_project() {
+        let key = SystemPath::new("/p");
+        let (sender, events) = crossbeam::channel::unbounded();
+        let told = || -> Vec<Option<String>> {
+            events
+                .try_iter()
+                .filter_map(|event| match event {
+                    Event::Action(Action::TestItemsChanged(uri)) => {
+                        Some(uri.map(|uri| uri.as_str().to_owned()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let collections = TestCollections::default();
+        collections.asked(true, Instant::now());
+        let found = |tests: &[&str]| {
+            let written: Written = serde_json::from_value(serde_json::json!({
+                "items": tests
+                    .iter()
+                    .map(|test| serde_json::json!({"path": "/p/tests/test_b.py", "id": test, "name": test}))
+                    .collect::<Vec<_>>(),
+            }))
+            .unwrap_or_else(|error| panic!("what `by collect-tests` writes: {error}"));
+            written.into_collected(&|path: &str| SystemPathBuf::from(path))
+        };
+        let run = |collected: Collected| {
+            collections.schedule(key, Instant::now());
+            let [starting] = &collections.take_due(Instant::now(), &|_, _| false)[..] else {
+                panic!("one collection is due");
+            };
+            collections.finish(key, starting.generation, collected, &sender);
+        };
+        run(found(&["test_b"]));
+        told();
+
+        // nothing owed: the one file whose tests changed
+        run(found(&["test_b", "test_b2"]));
+        assert_eq!(told(), [Some("file:///p/tests/test_b.py".to_owned())]);
+
+        // owed
+        collections.schedule(key, Instant::now());
+        let [starting] = &collections.take_due(Instant::now(), &|_, _| false)[..] else {
+            panic!("one collection is due");
+        };
+        let coming = collections.view(key).coming.expect("one is coming");
+        assert!(!collections.answered_coming(key, coming));
+        collections.finish(key, starting.generation, found(&["test_b"]), &sender);
+        assert_eq!(told(), [None]);
+
+        // cancelled while owed
+        collections.schedule(key, Instant::now());
+        let coming = collections.view(key).coming.expect("one is coming");
+        assert!(!collections.answered_coming(key, coming));
+        assert!(collections.cancel_all());
+        assert!(!collections.cancel_all());
+    }
+
+    /// what a request answered was coming is told of once a collection as late as it has
+    /// finished, whether the answer was queued before or after it finished, and a collection a
+    /// later one replaced, or one of a project since removed and added again, is never kept
+    #[test]
+    fn the_client_is_told_once_what_was_coming_has_come() {
+        let key = SystemPath::new("/p");
+        let (sender, events) = crossbeam::channel::unbounded();
+        let told = || {
+            events
+                .try_iter()
+                .filter(|event| matches!(event, Event::Action(Action::TestItemsChanged(_))))
+                .count()
+        };
+        let collections = TestCollections::default();
+        collections.asked(true, Instant::now());
+        let found = || Collected::Found(Found::default());
+
+        // answered while the collection ran, and queued before it finished
+        collections.schedule(key, Instant::now());
+        let [first] = &collections.take_due(Instant::now(), &|_, _| false)[..] else {
+            panic!("one collection is due");
+        };
+        let coming = collections.view(key).coming.expect("one is coming");
+        assert!(!collections.answered_coming(key, coming));
+        collections.finish(key, first.generation, found(), &sender);
+        assert_eq!(told(), 1);
+        assert_eq!(collections.view(key).coming, None);
+
+        // answered while it ran, and queued after it finished, with nothing changed
+        collections.schedule(key, Instant::now());
+        let [second] = &collections.take_due(Instant::now(), &|_, _| false)[..] else {
+            panic!("one collection is due");
+        };
+        let coming = collections.view(key).coming.expect("one is coming");
+        collections.finish(key, second.generation, found(), &sender);
+        assert_eq!(told(), 0);
+        assert!(collections.answered_coming(key, coming));
+
+        // answered while one was due behind the one running: the one running finishing tells
+        // nothing, as what the answer waits for has not come
+        collections.schedule(key, Instant::now());
+        let [third] = &collections.take_due(Instant::now(), &|_, _| false)[..] else {
+            panic!("one collection is due");
+        };
+        collections.schedule(key, Instant::now());
+        let coming = collections.view(key).coming.expect("one is coming");
+        assert!(!collections.answered_coming(key, coming));
+        collections.finish(key, third.generation, found(), &sender);
+        assert_eq!(told(), 0);
+        let [fourth] = &collections.take_due(Instant::now(), &|_, _| false)[..] else {
+            panic!("one collection is due");
+        };
+        collections.finish(key, fourth.generation, found(), &sender);
+        assert_eq!(told(), 1);
+
+        // the project removed while its collection runs, and added again
+        collections.schedule(key, Instant::now());
+        let [removed] = &collections.take_due(Instant::now(), &|_, _| false)[..] else {
+            panic!("one collection is due");
+        };
+        collections.retain_projects(&BTreeSet::new());
+        collections.ensure(key, Instant::now());
+        let [added] = &collections.take_due(Instant::now(), &|_, _| false)[..] else {
+            panic!("one collection is due");
+        };
+        assert_ne!(removed.generation, added.generation);
+        collections.finish(
+            key,
+            removed.generation,
+            Collected::Unavailable("gone".to_owned()),
+            &sender,
+        );
+        assert_eq!(collections.peek(key), None);
+        collections.finish(key, added.generation, found(), &sender);
+        assert_eq!(collections.peek(key).as_deref(), Some(&found()));
+    }
+
+    /// pytest reports the paths below the project's root with the root's symbolic links resolved,
+    /// and they are placed back below the root as the project has it
+    #[cfg(unix)]
+    #[test]
+    fn a_path_pytest_resolved_is_the_project_s_own() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let real = directory.path().join("real");
+        std::fs::create_dir(&real)?;
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&real, &link)?;
+        let root = SystemPathBuf::from_path_buf(link).unwrap_or_else(|path| {
+            panic!("a path of the system: {}", path.display());
+        });
+        let resolved = dunce::canonicalize(&real)?;
+
+        let place = Place::new(&root);
+        assert_eq!(
+            place.of(&resolved.join("tests/test_a.py").to_string_lossy()),
+            root.join("tests/test_a.py")
+        );
+        assert_eq!(
+            place.of("/elsewhere/test_b.py"),
+            SystemPathBuf::from("/elsewhere/test_b.py")
+        );
+        Ok(())
     }
 }

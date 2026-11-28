@@ -276,6 +276,7 @@ wasm-bindgen = { version = "0.2.92", default-features = false, features = ["std"
 wasm-bindgen-test = { version = "0.3.42", default-features = false, features = ["std"] }
 web-time = { version = "1.1.0", default-features = false }
 which = { version = "8.0.0", default-features = false, features = ["real-sys"] }
+windows-sys = { version = "0.61.2", default-features = false }
 wild = { version = "2", default-features = false }
 zip = { version = "9.5.1", default-features = false }
 

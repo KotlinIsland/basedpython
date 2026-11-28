@@ -14,15 +14,17 @@
 //!   [`BY_COLLECT_SRC`]
 //!
 //! nothing is written back into the project: pytest's cache goes to a directory of the run's own,
-//! and so does coverage.py's data file. pytest-xdist distributes nothing under `--collect-only`, so a
-//! `-n` of the project's configuration is left as it is
+//! beside the file it writes, and so does coverage.py's data file, the reports and logs pytest and
+//! the plugins best known for them open early are switched off whatever the configuration asks
+//! for, and the interpreter ends once pytest has collected, before anything pytest or a plugin
+//! does as a session finishes, such as writing a report or removing snapshots, runs. pytest-xdist
+//! distributes nothing under `--collect-only`, so a `-n` of the project's configuration is left as
+//! it is
 
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use anyhow::Context as _;
 
@@ -35,23 +37,18 @@ use crate::by_commands::{
 /// the module of the run directory the collection runs as `__main__`
 pub(crate) const BY_COLLECT_FILENAME: &str = "_by_collect.py";
 
-/// how often a collection looks at whether it was cancelled while pytest runs
-const CANCEL_POLL: Duration = Duration::from_millis(20);
-
 /// `by collect-tests`: stage the project around the working directory as `by run` does and have
-/// pytest collect its tests, the ones in `files` alone when any are named, writing what it found
-/// to `out`. with `until_stdin_closes`, closing its standard input cancels it, which is how the
-/// language server cancels a collection a newer one replaces
+/// pytest collect its tests, writing what it found to `out`. with `until_stdin_closes`, it leads a
+/// process group of its own, which closing its standard input ends whole, pytest and what pytest
+/// started included: that is how a collection ends with the language server that asked for it
 pub(crate) fn cmd_collect_tests(
     out: &Path,
     python: Option<&Path>,
-    files: &[PathBuf],
     until_stdin_closes: bool,
 ) -> anyhow::Result<ExitStatus> {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let running: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+    let running: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     if until_stdin_closes {
-        let cancelled = cancelled.clone();
+        let leads_group = process_group::lead();
         let running = running.clone();
         std::thread::Builder::new()
             .name("by:collect-stdin".to_owned())
@@ -59,12 +56,19 @@ pub(crate) fn cmd_collect_tests(
                 let mut buffer = [0u8; 64];
                 let mut stdin = std::io::stdin();
                 while matches!(stdin.read(&mut buffer), Ok(read) if read > 0) {}
-                cancelled.store(true, Ordering::Release);
+                if leads_group {
+                    process_group::end();
+                }
                 if let Ok(mut running) = running.lock()
                     && let Some(child) = running.as_mut()
                 {
                     let _ = child.kill();
                 }
+                #[expect(
+                    clippy::exit,
+                    reason = "nothing of a cancelled collection is waited for, staging included"
+                )]
+                std::process::exit(0);
             })
             .context("could not watch for the collection being cancelled")?;
     }
@@ -94,11 +98,12 @@ pub(crate) fn cmd_collect_tests(
         }
         Err(error) => return unavailable(out, &format!("{error:#}")),
     };
-    if cancelled.load(Ordering::Acquire) {
-        return Ok(ExitStatus::Success);
-    }
 
-    let scratch = tempfile::TempDir::new().context("failed to create temp directory")?;
+    let scratch = match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => tempfile::TempDir::new_in(parent),
+        _ => tempfile::TempDir::new(),
+    }
+    .context("failed to create temp directory")?;
     let mut command = std::process::Command::new(&interpreter.path);
     runner_environment(&mut command, &run);
     command.arg(run.dir().join(BY_RUNNER_FILENAME));
@@ -113,7 +118,6 @@ pub(crate) fn cmd_collect_tests(
             "cache_dir={}",
             scratch.path().join("cache").display()
         ))
-        .args(files)
         .env_remove(ty_static::EnvVars::BY_TEST_REPORTER)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("COVERAGE_FILE", scratch.path().join(".coverage"))
@@ -130,39 +134,8 @@ pub(crate) fn cmd_collect_tests(
         Ok(child) => child,
         Err(error) => return unavailable(out, &format!("{error:#}")),
     };
-    {
-        let mut slot = running
-            .lock()
-            .map_err(|_| anyhow::anyhow!("the collection's process was lost"))?;
-        *slot = Some(child);
-    }
-    // the cancellation may have come between the check above and the child being kept
-    if cancelled.load(Ordering::Acquire)
-        && let Ok(mut slot) = running.lock()
-        && let Some(child) = slot.as_mut()
-    {
-        let _ = child.kill();
-    }
-    let status = loop {
-        let finished = {
-            let mut slot = running
-                .lock()
-                .map_err(|_| anyhow::anyhow!("the collection's process was lost"))?;
-            match slot.as_mut() {
-                Some(child) => child.try_wait()?,
-                None => break None,
-            }
-        };
-        if let Some(status) = finished {
-            break Some(status);
-        }
-        std::thread::sleep(CANCEL_POLL);
-    };
-    if cancelled.load(Ordering::Acquire) {
-        return Ok(ExitStatus::Success);
-    }
+    let status = wait(&running, child)?;
     if !out.is_file() {
-        let status = status.map_or_else(|| "an unknown status".to_owned(), |s| s.to_string());
         return unavailable(
             out,
             &format!(
@@ -174,6 +147,60 @@ pub(crate) fn cmd_collect_tests(
     drop(scratch);
     drop(run);
     Ok(ExitStatus::Success)
+}
+
+/// waits for `child`, kept in `running` for the thread that ends it once the collection is
+/// cancelled, which is told of it under the lock it waits for
+fn wait(running: &Mutex<Option<Child>>, child: Child) -> anyhow::Result<std::process::ExitStatus> {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(20);
+    let lost = || anyhow::anyhow!("the collection's process was lost");
+    running.lock().map_err(|_| lost())?.replace(child);
+    loop {
+        let finished = match running.lock().map_err(|_| lost())?.as_mut() {
+            Some(child) => child.try_wait()?,
+            None => return Err(lost()),
+        };
+        if let Some(status) = finished {
+            return Ok(status);
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// the process group a collection the language server runs leads, which ends as a whole
+#[cfg(unix)]
+mod process_group {
+    /// makes this process the leader of a process group of its own, where it is not already, and
+    /// says whether it is one
+    pub(super) fn lead() -> bool {
+        // SAFETY: `setpgid`, `getpgrp` and `getpid` read and change nothing of this process's
+        // memory
+        #[expect(unsafe_code)]
+        unsafe {
+            libc::setpgid(0, 0);
+            libc::getpgrp() == libc::getpid()
+        }
+    }
+
+    /// ends every process of the group this process leads, this one among them
+    pub(super) fn end() {
+        // SAFETY: as for `lead`
+        #[expect(unsafe_code)]
+        unsafe {
+            libc::killpg(libc::getpgrp(), libc::SIGKILL);
+        }
+    }
+}
+
+/// on windows the language server ends a collection through the job it puts it in, so all this
+/// process ends of it is the interpreter it started
+#[cfg(not(unix))]
+mod process_group {
+    pub(super) fn lead() -> bool {
+        false
+    }
+
+    pub(super) fn end() {}
 }
 
 /// the module the runner runs, [`BY_COLLECT_FILENAME`] without its extension
@@ -195,9 +222,16 @@ fn unavailable(out: &Path, reason: &str) -> anyhow::Result<ExitStatus> {
 /// collectors between the file and it as `parents`, each with its own `id`, `name` and `line`, its
 /// own `line`, whether pytest collected it as a `unittest` method, and, for a function pytest
 /// parametrized, its `function` and `functionId`. a `line` is 0-based and only given where it is
-/// a line of the item's file. each collector that failed is an error, at the file it failed in,
-/// with the line the error was raised at in that file when there is one, and so is what stopped
-/// pytest before it collected anything
+/// a line of the item's file. an item is a row only when its node id, and each of its collectors',
+/// is its file's node id and `::` and what comes after, so the file and the `id` put together are
+/// pytest's node id. each collector that failed is an error, at the file it failed in, with the
+/// line the error was raised at in that file when there is one, and so is what stopped pytest
+/// before it collected anything
+///
+/// once pytest has collected, the interpreter ends at once, so nothing pytest or a plugin does as
+/// a session finishes or is unconfigured runs. what they write before that is switched off before
+/// it is opened: the junit report, the log file, the `--debug` trace, pytest-cov's measurement,
+/// pytest-reportlog's log and pytest-html's report
 pub(crate) const BY_COLLECT_SRC: &str = r#"# generated by `by collect-tests` — the tests pytest collects, as json
 import json
 import os
@@ -278,8 +312,17 @@ class _Collection:
         self.conftest = None
         self._rootpath = ""
 
+    @pytest.hookimpl(wrapper=True, trylast=True)
+    def pytest_cmdline_parse(self):
+        config = yield
+        # pytest's own wrapper, outside this one, opens the `--debug` file once parsing is done
+        config.option.debug = None
+        return config
+
     @pytest.hookimpl(wrapper=True)
     def pytest_load_initial_conftests(self, early_config):
+        # pytest-cov starts measuring, and later writes its reports, from these options
+        early_config.known_args_namespace.no_cov = True
         try:
             return (yield)
         except Exception as error:
@@ -289,8 +332,15 @@ class _Collection:
                 self.conftest = (os.fspath(path), _raised_at(cause, path))
             raise
 
+    @pytest.hookimpl(tryfirst=True)
     def pytest_configure(self, config):
         self._rootpath = str(config.rootpath)
+        # read by the `pytest_configure` of the junit and logging plugins, pytest-reportlog and
+        # pytest-html, which open or truncate their files there, and run after this
+        config.option.xmlpath = None
+        config.option.log_file = os.devnull
+        config.option.report_log = None
+        config.option.htmlpath = None
 
     def pytest_exception_interact(self, node, call, report):
         if not isinstance(report, pytest.CollectReport) or call.excinfo is None:
@@ -331,7 +381,26 @@ class _Collection:
     @pytest.hookimpl(trylast=True)
     def pytest_collection_finish(self, session):
         self.finished = True
-        self.items = [_row(item) for item in session.items]
+        self.items = [row for row in map(_row, session.items) if row is not None]
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_collection(self):
+        result = yield
+        self.end()
+        return result
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_sessionfinish(self):
+        # reached only when collecting stopped before it was done, as an internal error stops it
+        self.end()
+        return (yield)
+
+    def end(self):
+        # the session is never finished: what pytest and its plugins do as a session ends, write
+        # a report or remove the snapshots no test used, is not for a run that ran no test
+        _write(_OUT, {"items": self.items, "errors": self.errors})
+        sys.stderr.flush()
+        os._exit(0)
 
 
 def _line(node, path):
@@ -346,25 +415,29 @@ def _line(node, path):
 
 
 def _row(item):
+    # `None` for an item whose node id is not its file's and what comes after
     file = item.getparent(pytest.File)
+    if file is None:
+        return None
     path = os.fspath(item.path)
-    prefix = None if file is None else file.nodeid + "::"
-
-    def own(nodeid):
-        if prefix is not None and nodeid.startswith(prefix):
-            return nodeid[len(prefix):]
-        return nodeid
+    prefix = file.nodeid + "::"
+    if not item.nodeid.startswith(prefix):
+        return None
 
     parents = []
     node = item.parent
     outside = (pytest.Session, pytest.Directory)
     while node is not None and node is not file and not isinstance(node, outside):
-        parents.append({"id": own(node.nodeid), "name": node.name, "line": _line(node, path)})
+        if not node.nodeid.startswith(prefix):
+            return None
+        parents.append(
+            {"id": node.nodeid[len(prefix):], "name": node.name, "line": _line(node, path)}
+        )
         node = node.parent
     parents.reverse()
     row = {
         "path": path,
-        "id": own(item.nodeid),
+        "id": item.nodeid[len(prefix):],
         "name": item.name,
         "parents": parents,
         "line": _line(item, path),

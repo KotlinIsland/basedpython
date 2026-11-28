@@ -361,13 +361,10 @@ pub(crate) enum Command {
         /// The interpreter to collect on, or the environment holding it, as `by run` takes it.
         #[arg(long, value_name = "PATH")]
         python: Option<PathBuf>,
-        /// Stop collecting once standard input is closed, which is how the language server
-        /// cancels a collection a newer one replaces.
+        /// Run in a process group of its own, ended whole once standard input is closed, which
+        /// is how a collection ends with the language server that runs it.
         #[arg(long)]
         until_stdin_closes: bool,
-        /// The test files to collect, rather than every test of the project.
-        #[arg(value_name = "FILE")]
-        files: Vec<PathBuf>,
     },
 
     /// Print, as json, the flags of the commands an editor starts `by` with that this `by`

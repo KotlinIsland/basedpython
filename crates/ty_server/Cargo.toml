@@ -38,6 +38,7 @@ ty_static = { workspace = true }
 anyhow = { workspace = true }
 bitflags = { workspace = true }
 crossbeam = { workspace = true }
+dunce = { workspace = true }
 indexmap = { workspace = true }
 jiff = { workspace = true }
 jod-thread = { workspace = true }
@@ -55,13 +56,20 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 ruff_python_trivia = { workspace = true }
 
-dunce = { workspace = true }
 insta = { workspace = true, features = ["filters", "json"] }
 regex = { workspace = true }
 smallvec = { workspace = true }

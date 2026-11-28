@@ -1894,31 +1894,49 @@ them, so a `python_functions` pattern, a `pytest_generate_tests` hook or a test 
 ```
 
 the collection runs in the background, in the project's root, on the interpreter `by run` runs
-on, with the project's `.by` modules imported where they are: as the server starts, once a test
-file, a `conftest` or a pytest configuration file changes on disk, a module or a directory is
-added or a module is removed, and once a file of the project is saved. a new test file that is
-no module, of a kind a plugin collects, is listed by the next collection. a burst of changes is one collection, a collection asked for while another runs takes
-its place, and a saved test file that was collected before is collected alone. it writes nothing
-into the project: pytest's cache and coverage.py's data file go to a directory of its own, and
-pytest-xdist distributes nothing while tests are collected, so a `-n` the configuration passes is
-left as it is
+on, with the project's `.by` modules imported where they are: as the server starts, once a
+module of the project, a pytest configuration file or a file pytest collected from changes on
+disk to hold other text than before, whether pytest collected from the module or not, a
+directory that holds a module of the project is added or one holding a file pytest collected
+from is removed, and once a file of the project is saved. so a `conftest` that writes a module
+as it is imported, writing the same text each time, or makes a directory and removes it, does
+not have the project collected over and over. a new test file that is no module, of a kind a
+plugin collects, is listed by the next collection. each collection is of the whole project, a
+burst of changes is one collection, and a collection asked for while another runs takes its
+place, ending the one running and every process it started, as the server's own ending does,
+but for a process that started a session of its own (`start_new_session=True`). it writes
+nothing into the project: the collection ends as soon as pytest has collected, so nothing pytest
+or a plugin does as a session finishes runs, such as writing a report or removing the snapshots
+no test used, pytest's cache and coverage.py's data file go to a directory of its own, the junit
+report, the log file and the `--debug` trace pytest writes, pytest-cov's measuring,
+pytest-reportlog's log and pytest-html's report are switched off whatever the configuration asks
+for, and pytest-xdist distributes nothing while tests are collected, so a `-n` the configuration
+passes is left as it is
 
 a request never waits for a collection. it answers from the last one, with `collecting` `true`
-while another is coming, and before the first has finished it lists no file pytest would
-collect. the server sends `by/testItemsChanged` once a collection changed the answer, or came
-after a request said one was coming: with the `uri` of the file when a file collected alone was
-all that changed, and with none when the client should ask about the whole project again. a
-client is sent it only once it has asked for the tests. `initialize` says the server sends it,
-and takes `testCollection` in a request, with `testItemsChanged` `true` under `experimental`
+while another is coming, and before the first has finished it reads every file's tests from the
+text. the server sends `by/testItemsChanged` once a collection changed the answer, and after
+each answer that said one was coming, once it has come: with the `uri` of the file when the
+tests of that file were all that changed, and with none when the client should ask about the
+whole project again. a client is sent it only once it has asked for the tests. `initialize`
+says the server sends it, and takes `testCollection` in a request, with `testItemsChanged`
+`true` under `experimental`
 
 each file says where its tests are from as its `source`: `pytest`, or `static`, read from the
 text by the server, which runs nothing. a file is one or the other, never both:
 
-- in pytest's collection, an item is at the declaration the text has for its node id, or for a
-    class or a test, at the one pytest says it is at. a case is at the parameter set the text has
-    for it, and at none when the text has none, as for one a hook makes. the ids and the order
-    are pytest's: the files are in the order of their first tests, a file that only failed to
-    collect after them, and a file read from the text after those, by its uri
+- in pytest's collection, a class or a test is at the declaration that starts on the line pytest
+    has it at, whatever else the text declares under its name, and a case is at the parameter
+    set the text has for it in that declaration, and at none when the text has none, as for one
+    a hook makes. an item pytest has at no line of its file, and every item of a file with an
+    unsaved edit, is at the declaration the text has for its node id. the ids and the order are
+    pytest's: the files are in the order of their first tests, a file that only failed to collect
+    after them, and a file read from the text after those, by its uri. within a file the tests are
+    grouped under the classes they are collected in and the cases under their test, each group
+    where its first item is, so where pytest interleaves them, as a parametrized fixture of a
+    module's scope does, the cases of each test are in pytest's order under tests in the order of
+    their first cases. an item whose node id is not its file's followed by `::`, as a plugin may
+    make one, is in no file, and so not in the answer
 
 - a file whose text differs from the text pytest collected from, an unsaved edit, has
     `unsaved` `true`, and still lists what was collected
