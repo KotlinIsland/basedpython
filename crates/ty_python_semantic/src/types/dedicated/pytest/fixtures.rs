@@ -611,8 +611,9 @@ fn unread_binding_by_kind<'db>(db: &'db dyn Db, definition: Definition<'db>) -> 
 /// ```
 ///
 /// a name that may hold a fixture is then read by its type (see [`unread_binding`]), and one whose
-/// module does not resolve may hold a fixture of any name. `visited` holds the imports followed so
-/// far: a name that only a cycle of imports binds is never bound at runtime
+/// module does not resolve may hold a fixture of any name, save where [`unresolved_import_binding`]
+/// says. `visited` holds the imports followed so far: a name that only a cycle of imports binds is
+/// never bound at runtime
 fn imported_binding<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
@@ -646,7 +647,7 @@ fn imported_binding<'db>(
     let importing_file =
         ImportingFile::File(program_file.file(db), program_file.resolver_environment(db));
     let Ok(module_name) = ModuleName::from_import_statement(db, importing_file, import) else {
-        return UnreadBinding::OwnName;
+        return unresolved_import_binding(db, program_file);
     };
     let Some(module) = resolve_real_module(db, importing_file, &module_name).or_else(|| {
         // a module seen only through its stub binds what its stub says, save the standard
@@ -660,7 +661,7 @@ fn imported_binding<'db>(
         return if resolve_module(db, importing_file, &module_name).is_some() {
             UnreadBinding::NotAFixture
         } else {
-            UnreadBinding::OwnName
+            unresolved_import_binding(db, program_file)
         };
     };
     let Some(file) = module.file(db) else {
@@ -705,6 +706,25 @@ fn imported_binding<'db>(
     // what a module binds without a statement the model reads, through a module `__getattr__` or
     // `globals()`, is not known
     UnreadBinding::OwnName
+}
+
+/// what a name imported in `file` from a module that does not resolve may expose: a fixture of
+/// any name, save in pytest's own modules, `pytest` and `_pytest`, pytest-asyncio's plugin and
+/// anyio's, where it is none. their only such imports are the backports they make below python
+/// 3.11, such as `exceptiongroup` and `backports.asyncio.runner`, which bind classes and which an
+/// environment of python 3.11 or later does not install, though a run on the configured python
+/// version may reach them
+fn unresolved_import_binding<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnreadBinding {
+    let holds_none = file_to_module(db, file.resolver_file(db)).is_some_and(|module| {
+        matches!(module.name(db).first_component(), "pytest" | "_pytest")
+            || module.is_known(db, KnownModule::PytestAsyncioPlugin)
+            || module.is_known(db, KnownModule::AnyioPytestPlugin)
+    });
+    if holds_none {
+        UnreadBinding::NotAFixture
+    } else {
+        UnreadBinding::OwnName
+    }
 }
 
 fn unread_value(value: &ast::Expr) -> UnreadBinding {

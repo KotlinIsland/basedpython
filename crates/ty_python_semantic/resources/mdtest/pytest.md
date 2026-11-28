@@ -11666,6 +11666,120 @@ def test_known(known) -> None:
     reveal_type(known)  # revealed: int
 ```
 
+### pytest's own backports hold no fixture
+
+Below python 3.11, pytest's own modules and anyio's plugin import `ExceptionGroup` from the
+`exceptiongroup` backport, and pytest-asyncio's plugin imports `Runner` from
+`backports.asyncio.runner`. An environment of a later python does not install either, so where the
+configured python version is older these imports do not resolve. They bind classes, so unlike a
+third-party module's import that does not resolve, they hide no missing fixture:
+
+```toml
+[environment]
+python = "/.venv"
+python-version = "3.10"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("runner",)
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/runner.py`:
+
+```py
+import sys
+
+if sys.version_info < (3, 11):
+    from exceptiongroup import BaseExceptionGroup
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/plugin.py`:
+
+```py
+import sys
+
+if sys.version_info >= (3, 11):
+    from asyncio import Runner
+else:
+    from backports.asyncio.runner import Runner
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio-1.5.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+asyncio = pytest_asyncio.plugin
+```
+
+`/.venv/<path-to-site-packages>/anyio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
+
+```py
+import sys
+
+if sys.version_info < (3, 11):
+    from exceptiongroup import ExceptionGroup
+```
+
+`/.venv/<path-to-site-packages>/anyio-4.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+anyio = anyio.pytest_plugin
+```
+
+`test_backports.py`:
+
+```py
+def test_it(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
 ### What a binding holds is read by its type, in a module and in a class
 
 Whatever is called, its type says what a call gives back, so `getattr`, `typing.cast` or `copy.copy`
