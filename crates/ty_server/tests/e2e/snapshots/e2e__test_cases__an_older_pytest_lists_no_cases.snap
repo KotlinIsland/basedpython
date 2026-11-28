@@ -1,0 +1,18 @@
+---
+source: crates/ty_server/tests/e2e/test_cases.rs
+expression: listing(&mut server)
+---
+test_values
+test_ids
+test_stacked
+test_duplicates
+test_hidden
+test_fixture
+test_fixture_and_mark
+TestClass
+  TestClass::test_method
+TestBody
+  TestBody::test_body
+test_callable_ids
+test_module_scope
+test_plain

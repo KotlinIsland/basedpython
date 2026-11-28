@@ -903,10 +903,7 @@ fn marked_names<'db>(
     classes: Box<[Definition<'db>]>,
 ) -> Option<Box<[Name]>> {
     let env = &ProgramEnvironment::from_file(module);
-    if may_mark_parametrize(db, env, global_scope(db, module)) {
-        return None;
-    }
-    let mut names = Vec::new();
+    let mut names = pytestmark_direct_names(db, env, global_scope(db, module))?;
     for class in marking_classes_of(db, &classes)? {
         let DefinitionKind::Class(class_ref) = class.kind(db) else {
             return None;
@@ -924,9 +921,7 @@ fn marked_names<'db>(
         let body = semantic_index(db, class.program_file(db))
             .node_scope(NodeWithScopeRef::Class(class_node))
             .to_scope_id(db, class.program_file(db));
-        if may_mark_parametrize(db, env, body) {
-            return None;
-        }
+        names.extend(pytestmark_direct_names(db, env, body)?);
     }
     Some(names.into_boxed_slice())
 }
@@ -1020,6 +1015,57 @@ fn parametrize_direct_names<'db>(
             .filter(|name| indirect.may_pass_directly(name))
             .collect(),
     )
+}
+
+/// the names a `parametrize` mark given `arguments` certainly passes directly, or `None` when they
+/// are not read
+fn parametrize_certainly_direct_names<'db>(
+    db: &'db dyn Db,
+    arguments: &marks::MarkArguments<'_, 'db>,
+) -> Option<Vec<Name>> {
+    if arguments.is_unreadable() {
+        return None;
+    }
+    let (_, argnames) = arguments.value("argnames", 0)?;
+    let names = parametrize_names(argnames)?;
+    let indirect = match arguments.value("indirect", 2) {
+        Some((definition, indirect)) => Indirect::of_value(db, indirect, &|expression| {
+            Some(decorator_expression_type(db, definition, expression))
+        }),
+        None => Indirect::None,
+    };
+    Some(
+        names
+            .into_iter()
+            .filter(|name| indirect.passes_directly(name))
+            .collect(),
+    )
+}
+
+/// the names the `parametrize` marks of the `pytestmark` a module or class body binds certainly
+/// pass directly: none when what it holds is not known (see [`cases::ordered_pytestmark`])
+fn pytestmark_certainly_direct_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    scope: ScopeId<'db>,
+) -> Vec<Name> {
+    let mut names = Vec::new();
+    for (definition, node) in cases::ordered_pytestmark(db, scope).unwrap_or_default() {
+        let module = parsed_module(db, definition.python_file(db)).load(db);
+        let Ok(mark) = <&ast::Expr>::try_from(module.get_by_index(node)) else {
+            continue;
+        };
+        if let MarkDirect::Names(passed) = mark_parametrize_names(
+            db,
+            env,
+            definition,
+            mark,
+            parametrize_certainly_direct_names,
+        ) {
+            names.extend(passed);
+        }
+    }
+    names
 }
 
 /// every name a `parametrize` mark given `arguments` passes, directly or to the fixture of the
@@ -1576,7 +1622,7 @@ pub(super) fn pytestmark_elements<'db>(
         return false;
     }
     let mut read = true;
-    let mut holders = vec![Name::new_static("pytestmark")];
+    let mut holders = vec![(scope.program_file(db), Name::new_static("pytestmark"))];
     for marks in &definitions {
         let held = held_marks(db, *marks);
         read &= held.read;
@@ -1592,16 +1638,38 @@ pub(super) fn pytestmark_elements<'db>(
             }
         }
     }
-    holders.sort();
-    read && !list_may_be_mutated(db, scope.program_file(db), holders.into_boxed_slice())
+    read && !lists_may_be_mutated(db, holders)
+}
+
+/// whether a list one of `holders`, each a name in a module, holds may be changed after it is made
+/// (see [`list_may_be_mutated`])
+fn lists_may_be_mutated<'db>(db: &'db dyn Db, mut holders: Vec<(ProgramFile<'db>, Name)>) -> bool {
+    holders.sort_by(|(left_file, left), (right_file, right)| {
+        left_file
+            .file(db)
+            .path(db)
+            .as_str()
+            .cmp(right_file.file(db).path(db).as_str())
+            .then_with(|| left.cmp(right))
+    });
+    holders.dedup();
+    holders
+        .chunk_by(|(left, _), (right, _)| left == right)
+        .any(|group| {
+            list_may_be_mutated(
+                db,
+                group[0].0,
+                group.iter().map(|(_, name)| name.clone()).collect(),
+            )
+        })
 }
 
 /// the marks the value `definition` assigns holds, each with the definition whose value holds it,
-/// and the names the list is held under on the way to them
+/// and the names the list is held under on the way to them, each with the module it is a name of
 #[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 struct HeldMarks<'db> {
     elements: Box<[HeldElement<'db>]>,
-    holders: Box<[Name]>,
+    holders: Box<[(ProgramFile<'db>, Name)]>,
     /// `false` when what the value holds is not read: anything but a mark, or a list or tuple
     /// display of them, maybe joined with `+` or held by a name
     read: bool,
@@ -1627,7 +1695,7 @@ fn held_marks<'db>(db: &'db dyn Db, definition: Definition<'db>) -> HeldMarks<'d
         definition: Definition<'db>,
         value: &ast::Expr,
         elements: &mut Vec<HeldElement<'db>>,
-        holders: &mut Vec<Name>,
+        holders: &mut Vec<(ProgramFile<'db>, Name)>,
     ) -> bool {
         let push = |elements: &mut Vec<_>, element: HeldElement<'db>| {
             if !elements.contains(&element) {
@@ -1665,12 +1733,33 @@ fn held_marks<'db>(db: &'db dyn Db, definition: Definition<'db>) -> HeldMarks<'d
                     decorator_expression_type(db, definition, value),
                 ) =>
             {
-                let Some(held) = marks::reaching_definitions(db, definition.program_file(db), name)
+                let Some(reaching) =
+                    marks::reaching_definitions(db, definition.program_file(db), name)
                 else {
                     return false;
                 };
-                if !holders.contains(&name.id) {
-                    holders.push(name.id.clone());
+                let holder = (definition.program_file(db), name.id.clone());
+                if !holders.contains(&holder) {
+                    holders.push(holder);
+                }
+                let mut held = Vec::new();
+                for reaching in reaching {
+                    let Some(values) = marks::value_definitions(db, reaching) else {
+                        return false;
+                    };
+                    // a list imported from another module may be changed there, by its name
+                    // there
+                    for value in &values {
+                        if *value != reaching
+                            && let Some(name) = value.name(db)
+                        {
+                            let holder = (value.program_file(db), Name::new(name));
+                            if !holders.contains(&holder) {
+                                holders.push(holder);
+                            }
+                        }
+                    }
+                    held.extend(values);
                 }
                 let mut read = !held.is_empty();
                 for held in held {
@@ -1850,15 +1939,6 @@ fn is_unreadable_parametrize(
         mark_direct_names(db, env, definition, &decorator.expression),
         MarkDirect::Any
     )
-}
-
-/// whether the `pytestmark` a module or class body binds may hold a `parametrize` mark
-fn may_mark_parametrize<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    scope: ScopeId<'db>,
-) -> bool {
-    pytestmark_direct_names(db, env, scope).is_none_or(|names| !names.is_empty())
 }
 
 /// the names the `parametrize` marks of the `pytestmark` a module or class body binds pass
@@ -2416,6 +2496,7 @@ use crate::types::may_exist_at_runtime;
 
 mod applied;
 mod arguments;
+mod cases;
 mod closure;
 mod collection;
 mod completion;
@@ -2432,6 +2513,7 @@ mod value_names;
 
 pub use arguments::ParameterSlot;
 pub(in crate::types) use arguments::requested_fixture_names;
+pub use cases::TestCase;
 pub use closure::AutouseFixture;
 pub use collection::{
     CollectedTest, CollectedTestClass, PytestTest, collected_pytest_tests,
@@ -2452,6 +2534,18 @@ pub use renaming::{
     fixture_rename_conflict_in_file, parameter_request, unread_fixture_request_conflict,
 };
 pub use value_names::{ParametrizeMark, ParametrizedName, parametrize_mark};
+
+/// the cases pytest makes of `test`, in the order it makes them: none for a test it does not
+/// parametrize, or `None` when they are not known (see `cases::binding_cases`)
+pub fn pytest_test_cases<'db>(
+    db: &'db dyn Db,
+    test: &CollectedTest<'db>,
+) -> Option<&'db [TestCase]> {
+    if test.is_unittest {
+        return Some(&[]);
+    }
+    cases::binding_cases(db, test.binding)
+}
 
 /// the autouse fixtures pytest sets up for each test it collects from `file`, by the binding the
 /// test is collected through, in source order. a test whose autouse fixtures cannot be known is

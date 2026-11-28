@@ -38,13 +38,14 @@ pub use self::dedicated::pytest::{
     AutouseFixture, CollectedTest, CollectedTestClass, FixtureBinding, FixtureCompletion,
     FixtureExposure, FixtureNameSource, FixtureRenameConflict, FixtureStringCompletions,
     LiteralFixtureRequest, NearestPytestConfiguration, ParameterRequest, ParameterSlot,
-    ParametrizeMark, ParametrizedName, PytestTest, autouse_fixtures_of_tests,
+    ParametrizeMark, ParametrizedName, PytestTest, TestCase, autouse_fixtures_of_tests,
     collected_pytest_tests, collected_unittest_tests, fixture_bindings_for_parameter,
     fixture_exposures_for_definition, fixture_parameter_completions, fixture_rename_conflict,
     fixture_rename_conflict_in_file, fixture_string_completions, is_autouse_fixture,
     is_collected_by_pytest, literal_fixture_requests, nearest_pytest_configuration,
     parameter_request, parametrize_mark, pytest_global_plugin_files,
-    pytest_registered_plugin_files, pytest_tests_in_file, unread_fixture_request_conflict,
+    pytest_registered_plugin_files, pytest_test_cases, pytest_tests_in_file,
+    unread_fixture_request_conflict,
 };
 pub(crate) use self::diagnostic::TypeCheckDiagnostics;
 pub(crate) use self::diagnostic::register_lints;

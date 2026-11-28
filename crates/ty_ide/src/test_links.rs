@@ -299,7 +299,10 @@ impl<'ast> Subject<'ast> {
 
 /// the tests at `offset`: the test whose declaration it is in, else every test
 /// collected under the innermost class it is in, else every test there is
-fn tests_at(tests: &[CollectedTest], offset: TextSize) -> Vec<&CollectedTest> {
+fn tests_at<'a, 'db>(
+    tests: &'a [CollectedTest<'db>],
+    offset: TextSize,
+) -> Vec<&'a CollectedTest<'db>> {
     if let Some(test) = tests
         .iter()
         .find(|test| test.full_range.contains_inclusive(offset))

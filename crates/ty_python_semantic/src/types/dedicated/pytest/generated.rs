@@ -341,7 +341,7 @@ fn definition_body_scope<'db>(db: &'db dyn Db, definition: Definition<'db>) -> S
 ///
 /// pytest's fixture decorator gives back the function itself before pytest 8.4, and since then an
 /// object `functools.update_wrapper` gives the function's `__name__`
-fn function_name_attribute<'db>(
+pub(super) fn function_name_attribute<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     name: &Name,

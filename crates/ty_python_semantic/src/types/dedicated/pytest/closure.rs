@@ -217,7 +217,7 @@ fn closure_at<'db>(
         added_fixture_names(db, classes, file, &conftests, sessions)?
             .into_iter()
             .collect();
-    let ignored = certainly_direct_names(db, test, classes);
+    let ignored = certainly_direct_names(db, test, file, classes);
     let mut seen: FxHashSet<(Name, Definition<'db>)> = FxHashSet::default();
     let mut pending: Vec<(Name, FunctionType<'db>)> =
         initial.into_iter().map(|name| (name, test)).collect();
@@ -420,11 +420,12 @@ pub(super) fn pytestmark_usefixtures<'db>(
     (read && known).then_some(names)
 }
 
-/// the names a `parametrize` mark of `test`, or of a class it is defined in, certainly passes
-/// directly, which pytest does not look up among the fixtures
+/// the names a `parametrize` mark of `test`, of a class it is defined in or of its module `file`
+/// certainly passes directly, which pytest does not look up among the fixtures
 fn certainly_direct_names<'db>(
     db: &'db dyn Db,
     test: FunctionType<'db>,
+    file: ProgramFile<'db>,
     classes: &[Definition<'db>],
 ) -> FxHashSet<Name> {
     let env = &ProgramEnvironment::from_file(test.program_file(db));
@@ -442,15 +443,24 @@ fn certainly_direct_names<'db>(
             continue;
         };
         let module = parsed_module(db, class.python_file(db)).load(db);
+        let class_node = class_ref.node(&module);
         names.extend(
-            class_ref
-                .node(&module)
+            class_node
                 .decorator_list
                 .iter()
                 .filter_map(|decorator| parametrize_marker(db, env, class, decorator))
                 .flat_map(super::ParametrizeMarker::certainly_direct_names),
         );
+        let body = semantic_index(db, class.program_file(db))
+            .node_scope(NodeWithScopeRef::Class(class_node))
+            .to_scope_id(db, class.program_file(db));
+        names.extend(super::pytestmark_certainly_direct_names(db, env, body));
     }
+    names.extend(super::pytestmark_certainly_direct_names(
+        db,
+        env,
+        global_scope(db, file),
+    ));
     names
 }
 

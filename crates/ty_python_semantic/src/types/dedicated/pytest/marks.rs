@@ -68,6 +68,13 @@ impl<'a, 'db> MarkArguments<'a, 'db> {
     pub(super) fn is_unreadable(&self) -> bool {
         self.unreadable
     }
+
+    /// the name of each keyword argument, over every call
+    pub(super) fn keyword_names(&self) -> impl Iterator<Item = &str> {
+        self.keywords
+            .iter()
+            .filter_map(|(_, keyword)| keyword.arg.as_ref().map(ast::Identifier::as_str))
+    }
 }
 
 /// what an expression gives as a mark
@@ -364,21 +371,45 @@ fn imported_marks<'db>(
     import: &ast::StmtImportFrom,
     name: &Name,
 ) -> Marks<'db> {
+    match imported_definitions(db, definition, import, name) {
+        Some(definitions) => definitions_marks(db, &definitions),
+        None => Marks::unreadable(),
+    }
+}
+
+/// the definitions of `name` the module `from ... import name`, the statement of `definition`,
+/// imports from binds once it has run (see [`module_definitions`]), or `None` when the module does
+/// not resolve or what it binds is not read
+fn imported_definitions<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    import: &ast::StmtImportFrom,
+    name: &Name,
+) -> Option<Vec<Definition<'db>>> {
     let program_file = definition.program_file(db);
     let importing_file =
         ImportingFile::File(program_file.file(db), program_file.resolver_environment(db));
-    let Some(file) = ModuleName::from_import_statement(db, importing_file, import)
+    let file = ModuleName::from_import_statement(db, importing_file, import)
         .ok()
         .and_then(|module_name| resolve_module(db, importing_file, &module_name))
-        .and_then(|module| module.file(db))
-    else {
-        return Marks::unreadable();
-    };
+        .and_then(|module| module.file(db))?;
     let file = ProgramFile::new(db, file, program_file.program(db));
-    let Some(definitions) = module_definitions(db, file, name) else {
-        return Marks::unreadable();
+    module_definitions(db, file, name)
+}
+
+/// the definitions the value `definition` binds is read through: the definitions of the name a
+/// `from ... import` imports in the module it imports from, or `definition` itself for any other
+/// binding. `None` when what an import binds is not read
+pub(super) fn value_definitions<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> Option<Vec<Definition<'db>>> {
+    let DefinitionKind::ImportFrom(import) = definition.kind(db) else {
+        return Some(vec![definition]);
     };
-    definitions_marks(db, &definitions)
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let name = import.alias(&module).name.id.clone();
+    imported_definitions(db, definition, import.import(&module), &name)
 }
 
 /// the definitions of `name` a module binds once it has run that may run at runtime

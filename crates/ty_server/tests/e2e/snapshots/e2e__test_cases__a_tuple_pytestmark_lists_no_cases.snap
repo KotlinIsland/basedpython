@@ -1,0 +1,5 @@
+---
+source: crates/ty_server/tests/e2e/test_cases.rs
+expression: "listing_of(&mut server, \"test_tuple.py\")"
+---
+test_marked

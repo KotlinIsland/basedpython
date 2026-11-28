@@ -1,0 +1,374 @@
+//! the cases of a parametrized test in `by/testItems`, over the wire
+//!
+//! each case is a child of its test, with the id pytest gives it and the parameter set it comes
+//! from, and a test whose cases are not known has none
+
+use anyhow::Result;
+use lsp_types::{LspRequestMethod, MessageDirection, Request};
+use ruff_db::system::SystemPath;
+use serde_json::{Value, json};
+
+use crate::{TestServer, TestServerBuilder};
+
+enum TestItems {}
+
+impl Request for TestItems {
+    type Params = Value;
+    type Result = Option<Value>;
+    const METHOD: LspRequestMethod<'static> = LspRequestMethod::Custom("by/testItems");
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
+}
+
+const STRUCTURES: &str = r#"
+import enum
+from typing import Any
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    def __call__(self, *args: object, **kwargs: object) -> Any: ...
+
+class _ParametrizeMarkDecorator(MarkDecorator): ...
+
+class MarkGenerator:
+    parametrize: _ParametrizeMarkDecorator
+    skip: MarkDecorator
+    usefixtures: MarkDecorator
+
+def param(*values: object, marks: Any = ..., id: str | _HiddenParam | None = ...) -> Any: ...
+"#;
+
+const PYTEST: &str = "\
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+";
+
+const TEST: &str = r#"import pytest
+
+@pytest.fixture(params=[1, 2], ids=["one", "two"])
+def number(request):
+    return request.param
+
+@pytest.mark.parametrize("x", [1, "é", None, 2.5, [3]])
+def test_values(x): ...
+
+@pytest.mark.parametrize("x", [pytest.param(1, id="first"), 2], ids=["A", "B"])
+def test_ids(x): ...
+
+@pytest.mark.parametrize("x", [1, 2])
+@pytest.mark.parametrize("y", ["a", "a"])
+def test_stacked(x, y): ...
+
+@pytest.mark.parametrize("x", [1, 1, "a1", "a1", "b", "b"])
+def test_duplicates(x): ...
+
+@pytest.mark.parametrize("x", [1, 2], ids=[pytest.HIDDEN_PARAM, "b"])
+def test_hidden(x): ...
+
+def test_fixture(number): ...
+
+@pytest.mark.parametrize("x", ["a"])
+def test_fixture_and_mark(number, x): ...
+
+@pytest.mark.parametrize("x", [1, 2])
+class TestClass:
+    @pytest.mark.parametrize("y", [3])
+    def test_method(self, x, y): ...
+
+class TestBody:
+    pytestmark = [pytest.mark.parametrize("z", [9])]
+
+    def test_body(self, number, z): ...
+
+@pytest.mark.parametrize("x", [1, 2], ids=str)
+def test_callable_ids(x): ...
+
+@pytest.mark.parametrize("x", [1, 2], scope="module")
+def test_module_scope(x): ...
+
+@pytest.mark.skip
+def test_plain(): ...
+"#;
+
+/// a project whose environment holds a pytest 9.2, with `test_cases.py` and the given other files
+fn server(files: &[(&str, &str)]) -> Result<TestServer> {
+    server_with_pytest("(9, 2, 0)", files)
+}
+
+/// a project whose environment holds the pytest whose `version_tuple` is `version`, with
+/// `test_cases.py` and the given other files
+fn server_with_pytest(version: &str, files: &[(&str, &str)]) -> Result<TestServer> {
+    let site_packages = SystemPath::new(if cfg!(windows) {
+        "project/env/Lib/site-packages"
+    } else {
+        "project/env/lib/python3.13/site-packages"
+    });
+    let mut builder = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_file(
+            SystemPath::new("project/pyproject.toml"),
+            "[tool.pytest.ini_options]\n\n[tool.ty.environment]\npython = \"env\"\n",
+        )?
+        .with_file(SystemPath::new("project/env/pyvenv.cfg"), "home = bin\n")?
+        .with_file(site_packages.join("_pytest/__init__.py"), "")?
+        .with_file(
+            site_packages.join("_pytest/_version.py"),
+            format!("__version_tuple__ = version_tuple = {version}\n"),
+        )?
+        .with_file(
+            site_packages.join("_pytest/config/__init__.py"),
+            "default_plugins = ()\nbuiltin_plugins = {*default_plugins}\n",
+        )?
+        .with_file(site_packages.join("_pytest/mark/__init__.pyi"), "")?
+        .with_file(site_packages.join("_pytest/mark/structures.pyi"), STRUCTURES)?
+        .with_file(
+            site_packages.join("_pytest/fixtures.pyi"),
+            "from typing import Any\n\ndef fixture(function: Any = ..., *, scope: str = ..., params: Any = ..., ids: Any = ..., autouse: bool = ..., name: str | None = ...) -> Any: ...\n",
+        )?
+        .with_file(site_packages.join("pytest/__init__.pyi"), PYTEST)?
+        .with_file(SystemPath::new("project/test_cases.py"), TEST)?;
+    for (path, text) in files {
+        builder = builder.with_file(SystemPath::new("project").join(path), *text)?;
+    }
+    Ok(builder.build().wait_until_workspaces_are_initialized())
+}
+
+/// each class, test and case of `test_cases.py` by its id (see [`listing_of`])
+fn listing(server: &mut TestServer) -> String {
+    listing_of(server, "test_cases.py")
+}
+
+/// each class, test and case of the project's file at `path` by its id, each under the item it is
+/// collected under, and a case with its range as `line:column-line:column`, or `-` when it has none
+fn listing_of(server: &mut TestServer, path: &str) -> String {
+    fn walk(items: &Value, depth: usize, out: &mut Vec<String>) {
+        for item in items.as_array().into_iter().flatten() {
+            let range = match item.get("range") {
+                Some(range) => format!(
+                    "{}:{}-{}:{}",
+                    range["start"]["line"],
+                    range["start"]["character"],
+                    range["end"]["line"],
+                    range["end"]["character"]
+                ),
+                None => "-".to_owned(),
+            };
+            let id = item["id"].as_str().unwrap_or_default();
+            if item["kind"] == "case" {
+                assert_eq!(item["range"], item["selectionRange"], "{item:#}");
+                let name = item["name"].as_str().unwrap_or_default();
+                assert!(id.ends_with(name), "{item:#}");
+                out.push(format!("{}{id} {range}", "  ".repeat(depth)));
+            } else {
+                out.push(format!("{}{id}", "  ".repeat(depth)));
+            }
+            walk(&item["children"], depth + 1, out);
+        }
+    }
+    let uri = server.file_uri(SystemPath::new("project").join(path));
+    let response = server
+        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .expect("the server answered nothing at all");
+    let mut out = Vec::new();
+    walk(&response["files"][0]["tests"], 0, &mut out);
+    out.join("\n")
+}
+
+/// a case is named and identified as pytest names it, in pytest's order, and points at its
+/// parameter set when it comes from one alone. a test whose cases may be given ids by a callable
+/// or reordered by a wider scope has none
+#[test]
+fn a_parametrized_test_lists_its_cases() -> Result<()> {
+    let mut server = server(&[])?;
+    insta::assert_snapshot!(listing(&mut server));
+    Ok(())
+}
+
+/// a case is an item of its own kind, with no children of its own
+#[test]
+fn a_case_is_an_item_of_its_own() -> Result<()> {
+    let mut server = server(&[])?;
+    let uri = server.file_uri(SystemPath::new("project/test_cases.py"));
+    let response = server
+        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .expect("the server answered nothing at all");
+    insta::assert_json_snapshot!(response["files"][0]["tests"][0]["children"][0]);
+    Ok(())
+}
+
+/// a `pytest_generate_tests` hook may parametrize any test it serves, so none lists its cases
+#[test]
+fn a_generate_tests_hook_hides_every_case() -> Result<()> {
+    let mut server = server(&[(
+        "conftest.py",
+        "def pytest_generate_tests(metafunc):\n    pass\n",
+    )])?;
+    insta::assert_snapshot!(listing(&mut server));
+    Ok(())
+}
+
+/// the configuration decides how pytest tells ids apart and escapes them: duplicates fail the
+/// collection under `strict_parametrization_ids`, and an id is kept as written with escaping off
+#[test]
+fn the_configuration_decides_the_ids() -> Result<()> {
+    let mut server = server(&[(
+        "pytest.ini",
+        "[pytest]\nstrict_parametrization_ids = true\ndisable_test_id_escaping_and_forfeit_all_rights_to_community_support = true\n",
+    )])?;
+    insta::assert_snapshot!(listing(&mut server));
+    Ok(())
+}
+
+/// pytest 9.0 makes ids its own way, so a test lists no cases under it
+#[test]
+fn an_older_pytest_lists_no_cases() -> Result<()> {
+    let mut server = server_with_pytest("(9, 0, 2)", &[])?;
+    insta::assert_snapshot!(listing(&mut server));
+    Ok(())
+}
+
+/// an id is made only of a value written out where the test is: a literal, an operation on
+/// literals, or a name the module binds once to one. a test lists no cases where what a value holds
+/// when pytest runs may differ from what the checker says: under `TYPE_CHECKING` or a python
+/// version condition, through a declaration or a call's return type, or from a name another module
+/// binds, which a `conftest.py` may change. nor does it where the parser has lost a lone surrogate,
+/// or where a sequence of as many `indirect` names as there are argnames has pytest take the scope
+/// of a wider fixture
+#[test]
+fn an_id_is_made_only_of_a_value_written_out() -> Result<()> {
+    let mut server = server(&[
+        ("consts.py", "IMPORTED = \"i\"\n"),
+        // a name holding a value typed `Any` may be any fixture, which leaves every test of its
+        // module without cases, so it is written in a module of its own
+        (
+            "test_declared.py",
+            r#"from typing import Any, Literal, cast
+
+import pytest
+
+DECLARED: Literal["a"] = cast(Any, "b")
+
+@pytest.mark.parametrize("x", [DECLARED])
+def test_declared(x): ...
+"#,
+        ),
+        (
+            "test_values.py",
+            r#"import sys
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+import pytest
+from consts import IMPORTED
+
+WRITTEN = "w"
+
+def returns() -> Literal["a"]:
+    return cast(Any, "b")
+
+@pytest.fixture(scope="module")
+def shared(request):
+    return request.param
+
+@pytest.mark.parametrize("x", [WRITTEN, "a" + "b", -1])
+def test_written(x): ...
+
+@pytest.mark.parametrize("x", [TYPE_CHECKING])
+def test_type_checking(x): ...
+
+@pytest.mark.parametrize("x", [sys.version_info >= (3, 13)])
+def test_version(x): ...
+
+@pytest.mark.parametrize("x", [returns()])
+def test_returned(x): ...
+
+@pytest.mark.parametrize("x", [IMPORTED])
+def test_imported(x): ...
+
+@pytest.mark.parametrize("x", ["\ud800"])
+def test_surrogate(x): ...
+
+@pytest.mark.parametrize("x", [pytest.param(1, marks=pytest.mark.skip)])
+def test_skipped_set(x): ...
+
+@pytest.mark.parametrize("shared, y", [(1, 2)], indirect=["shared", "shared"])
+def test_indirect_twice(shared, y): ...
+"#,
+        ),
+    ])?;
+    insta::assert_snapshot!(format!(
+        "{}\n{}",
+        listing_of(&mut server, "test_values.py"),
+        listing_of(&mut server, "test_declared.py")
+    ));
+    Ok(())
+}
+
+/// pytest calls `pytest_make_parametrize_id` through its configuration, so a `conftest.py` in a
+/// directory the test is not in still gives its cases ids, and none lists its cases
+#[test]
+fn a_parametrize_id_hook_of_any_conftest_hides_every_case() -> Result<()> {
+    let mut server = server(&[
+        (
+            "sibling/conftest.py",
+            "def pytest_make_parametrize_id(config, val, argname):\n    return f\"sibling{val}\"\n",
+        ),
+        ("sibling/test_sibling.py", "def test_nothing(): ...\n"),
+    ])?;
+    insta::assert_snapshot!(listing(&mut server));
+    Ok(())
+}
+
+/// a plugin another test module registers through its `pytest_plugins` serves every module pytest
+/// collects after it, so its hooks hide the cases of every test
+#[test]
+fn a_plugin_another_module_registers_hides_every_case() -> Result<()> {
+    let mut server = server(&[
+        (
+            "plug.py",
+            "def pytest_make_parametrize_id(config, val, argname):\n    return f\"plug{val}\"\n",
+        ),
+        (
+            "test_registers.py",
+            "pytest_plugins = [\"plug\"]\n\ndef test_nothing(): ...\n",
+        ),
+    ])?;
+    insta::assert_snapshot!(listing(&mut server));
+    Ok(())
+}
+
+/// pytest takes a tuple `pytestmark` for a single mark and fails it, collecting nothing it marks
+#[test]
+fn a_tuple_pytestmark_lists_no_cases() -> Result<()> {
+    let mut server = server(&[(
+        "test_tuple.py",
+        "import pytest\n\npytestmark = (pytest.mark.parametrize(\"x\", [1, 2]),)\n\ndef test_marked(x): ...\n",
+    )])?;
+    insta::assert_snapshot!(listing_of(&mut server, "test_tuple.py"));
+    Ok(())
+}
+
+/// `pytest.param` fails a parameter set with a `usefixtures` mark as the module runs, so pytest
+/// collects nothing from it, and no test of the module lists its cases
+#[test]
+fn a_parameter_set_using_fixtures_hides_the_cases_of_its_module() -> Result<()> {
+    let mut server = server(&[(
+        "test_set_marks.py",
+        r#"import pytest
+
+@pytest.mark.parametrize("x", [pytest.param(1, marks=pytest.mark.skip)])
+def test_skipped_set(x): ...
+
+@pytest.mark.parametrize("x", [pytest.param(1, marks=pytest.mark.usefixtures("shared"))])
+def test_set_using_fixtures(x): ...
+"#,
+    )])?;
+    insta::assert_snapshot!(listing_of(&mut server, "test_set_marks.py"));
+    Ok(())
+}

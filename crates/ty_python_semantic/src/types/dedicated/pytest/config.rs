@@ -42,6 +42,8 @@ pub(super) struct PytestConfiguration<'db> {
     /// the options that decide what pytest collects, `None` when no configuration file gives any
     /// or the file cannot be read
     pub(super) options: Option<&'db ConfiguredOptions>,
+    /// whether only a pytest older than 9.0 uses it, looking past native toml configuration
+    pub(super) before_pytest_9: bool,
 }
 
 impl PytestConfiguration<'_> {
@@ -52,6 +54,7 @@ impl PytestConfiguration<'_> {
             controls: ConfiguredControls::Default,
             asyncio_mode: ConfiguredAsyncioMode::default(),
             options: None,
+            before_pytest_9: false,
         }
     }
 }
@@ -116,6 +119,7 @@ pub(super) fn pytest_configurations<'db>(
                 controls,
                 asyncio_mode,
                 options,
+                before_pytest_9: depends_on_version,
             });
             // a pytest older than 9.0 looks past native toml configuration
             if !native_toml {
@@ -154,9 +158,13 @@ pub(super) fn pytest_configurations<'db>(
                 controls: ConfiguredControls::Default,
                 asyncio_mode: ConfiguredAsyncioMode::default(),
                 options: None,
+                before_pytest_9: depends_on_version && !is_below_root,
             });
         }
-        configurations.push(PytestConfiguration::default());
+        configurations.push(PytestConfiguration {
+            before_pytest_9: depends_on_version && !is_below_root,
+            ..PytestConfiguration::default()
+        });
     }
     configurations
 }
@@ -234,6 +242,15 @@ enum ConfigFile {
 }
 
 impl ConfigFile {
+    /// the configuration, with the options that decide the ids of parametrized cases read through
+    /// `scalar`
+    fn with_id_options(mut self, addopts: &[String], scalar: &WrittenScalar<'_>) -> Self {
+        if let Self::Readable { options, .. } = &mut self {
+            options.ids = IdOptions::read(addopts, &read_addopts(addopts).overrides, scalar);
+        }
+        self
+    }
+
     /// `asyncio_mode` is the value the file gives the option of that name, `None` when it gives
     /// none. `written` gives the value of a list option (see [`ConfiguredOptions`]), `None` when
     /// the file gives none, or `Err` for one pytest refuses
@@ -288,6 +305,8 @@ pub(super) struct ConfiguredOptions {
     pub(super) testpaths: ListOption,
     /// the fixtures every test uses, as if every test had a `usefixtures` mark of them
     pub(super) usefixtures: ListOption,
+    /// the options that decide the ids of the cases of a parametrized test
+    pub(super) ids: IdOptions,
 }
 
 impl ConfiguredOptions {
@@ -312,7 +331,183 @@ impl ConfiguredOptions {
             norecursedirs: option("norecursedirs")?,
             testpaths: option("testpaths")?,
             usefixtures: option("usefixtures")?,
+            ids: IdOptions::default(),
         })
+    }
+}
+
+/// a scalar option as a configuration file writes it
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
+pub(super) enum Scalar {
+    /// a string, which is all an ini file holds
+    Text(Box<str>),
+    /// a toml string read in pytest's toml mode, which takes it for nothing but a string
+    TomlString(Box<str>),
+    /// a toml boolean
+    Bool(bool),
+}
+
+/// reads a scalar option of a configuration file by its name: `None` when the file does not give
+/// it, `Err` for a value of a type pytest refuses
+type WrittenScalar<'a> = dyn Fn(&str) -> Result<Option<Scalar>, ()> + 'a;
+
+/// a scalar option: what the configuration file writes, and whether an argument of its `addopts`
+/// may override it
+#[derive(Debug, Default, Clone, Eq, PartialEq, get_size2::GetSize)]
+struct ScalarOption {
+    written: Option<Scalar>,
+    /// the file gives a value pytest refuses
+    refused: bool,
+    overridden: bool,
+}
+
+impl ScalarOption {
+    fn read(name: &str, overrides: &[Adopt], scalar: &WrittenScalar<'_>) -> Self {
+        let (written, refused) = match scalar(name) {
+            Ok(written) => (written, false),
+            Err(()) => (None, true),
+        };
+        Self {
+            written,
+            refused,
+            overridden: overrides.iter().any(|adopt| adopt.may_override(name)),
+        }
+    }
+
+    /// what the file writes, `Ok(None)` when it writes nothing, or `Err` when the value is not
+    /// known: the file gives one pytest refuses, or `addopts` may override it
+    fn value(&self) -> Result<Option<&Scalar>, ()> {
+        if self.refused || self.overridden {
+            return Err(());
+        }
+        Ok(self.written.as_ref())
+    }
+
+    /// the value of an option of type `bool`, `Ok(None)` when the file gives none, or `Err` when it
+    /// is not known. an ini value is read as `_strtobool` does, a toml value in toml mode must be a
+    /// boolean, and one in ini mode is read as its string
+    fn boolean(&self) -> Result<Option<bool>, ()> {
+        match self.value()? {
+            None => Ok(None),
+            Some(Scalar::Bool(value)) => Ok(Some(*value)),
+            Some(Scalar::TomlString(_)) => Err(()),
+            Some(Scalar::Text(text)) => match text.trim().to_lowercase().as_str() {
+                "y" | "yes" | "t" | "true" | "on" | "1" => Ok(Some(true)),
+                "n" | "no" | "f" | "false" | "off" | "0" => Ok(Some(false)),
+                _ => Err(()),
+            },
+        }
+    }
+
+    /// the value of an option of a string type, `default` when the file gives none, or `None`
+    /// when it is not known
+    fn text<'a>(&'a self, default: &'a str) -> Option<&'a str> {
+        match self.value().ok()? {
+            None => Some(default),
+            Some(Scalar::Text(text) | Scalar::TomlString(text)) => Some(text),
+            Some(Scalar::Bool(_)) => None,
+        }
+    }
+}
+
+/// the options of pytest's configuration that decide the ids `Metafunc.parametrize` gives the
+/// cases of a parametrized test (`_pytest.python.IdMaker`), and whether it makes them
+#[derive(Debug, Default, Clone, Eq, PartialEq, get_size2::GetSize)]
+pub(super) struct IdOptions {
+    /// `disable_test_id_escaping_and_forfeit_all_rights_to_community_support`
+    escaping_disabled: ScalarOption,
+    strict_parametrization_ids: ScalarOption,
+    /// which `strict_parametrization_ids` falls back to
+    strict: ScalarOption,
+    parametrize_long_str_id_strategy: ScalarOption,
+    empty_parameter_set_mark: ScalarOption,
+}
+
+/// what pytest makes of a `str` or `bytes` value longer than 100 characters, as an id it generates
+/// (`parametrize_long_str_id_strategy`)
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum LongStringIds {
+    /// the value, escaped
+    Legacy,
+    /// the argument's name and the parameter set's index
+    Short,
+    /// the value's sha256 digest
+    Sha256,
+    /// none: pytest fails the test's collection
+    Disallow,
+}
+
+impl IdOptions {
+    fn read(addopts: &[String], overrides: &[Adopt], scalar: &WrittenScalar<'_>) -> Self {
+        let mut strict = ScalarOption::read("strict", overrides, scalar);
+        // `--strict` sets the `strict` option, as `-o strict=true` does
+        if addopts
+            .iter()
+            .take_while(|argument| *argument != "--")
+            .any(|argument| argument == "--strict")
+        {
+            strict.overridden = true;
+        }
+        Self {
+            escaping_disabled: ScalarOption::read(
+                "disable_test_id_escaping_and_forfeit_all_rights_to_community_support",
+                overrides,
+                scalar,
+            ),
+            strict_parametrization_ids: ScalarOption::read(
+                "strict_parametrization_ids",
+                overrides,
+                scalar,
+            ),
+            strict,
+            parametrize_long_str_id_strategy: ScalarOption::read(
+                "parametrize_long_str_id_strategy",
+                overrides,
+                scalar,
+            ),
+            empty_parameter_set_mark: ScalarOption::read(
+                "empty_parameter_set_mark",
+                overrides,
+                scalar,
+            ),
+        }
+    }
+
+    /// whether pytest escapes the strings it puts in ids, `None` when that is not known
+    pub(super) fn escapes(&self) -> Option<bool> {
+        let disabled = self.escaping_disabled.boolean().ok()?;
+        Some(disabled != Some(true))
+    }
+
+    /// whether pytest fails a parametrization that gives two parameter sets one id, rather than
+    /// telling them apart, `None` when that is not known
+    pub(super) fn refuses_duplicate_ids(&self) -> Option<bool> {
+        match self.strict_parametrization_ids.boolean().ok()? {
+            Some(strict) => Some(strict),
+            None => Some(self.strict.boolean().ok()? == Some(true)),
+        }
+    }
+
+    /// what pytest makes of a long `str` or `bytes` value as an id it generates, `None` when that
+    /// is not known or the option holds a value pytest refuses
+    pub(super) fn long_string_ids(&self) -> Option<LongStringIds> {
+        match self.parametrize_long_str_id_strategy.text("short")? {
+            "legacy" => Some(LongStringIds::Legacy),
+            "short" => Some(LongStringIds::Short),
+            "sha256" => Some(LongStringIds::Sha256),
+            "disallow" => Some(LongStringIds::Disallow),
+            _ => None,
+        }
+    }
+
+    /// whether pytest fails the collection of a test parametrized with no parameter set, as
+    /// `empty_parameter_set_mark = fail_at_collect` has it, `None` when that is not known
+    pub(super) fn fails_empty_parametrization(&self) -> Option<bool> {
+        match self.empty_parameter_set_mark.text("skip")? {
+            "" | "skip" | "xfail" => Some(false),
+            "fail_at_collect" => Some(true),
+            _ => None,
+        }
     }
 }
 
@@ -898,8 +1093,14 @@ fn ini_section(text: &str, section: &str) -> ConfigFile {
             .map(|value| shell_split(value).ok_or(()))
             .transpose()
     };
+    let scalar = |name: &str| {
+        Ok(section
+            .get(name)
+            .map(|value| Scalar::Text(value.as_str().into())))
+    };
     let Some(addopts) = section.get("addopts") else {
-        return ConfigFile::readable(&[], asyncio_mode, false, names_django_settings, &written);
+        return ConfigFile::readable(&[], asyncio_mode, false, names_django_settings, &written)
+            .with_id_options(&[], &scalar);
     };
     shell_split(addopts).map_or(ConfigFile::Unreadable, |addopts| {
         ConfigFile::readable(
@@ -909,6 +1110,7 @@ fn ini_section(text: &str, section: &str) -> ConfigFile {
             names_django_settings,
             &written,
         )
+        .with_id_options(&addopts, &scalar)
     })
 }
 
@@ -957,6 +1159,14 @@ fn pyproject_toml(text: &str) -> ConfigFile {
                 Some(toml::Value::Array(values)) => string_array(values).map(Some).ok_or(()),
                 Some(_) => Err(()),
             };
+            // a scalar that is not a string is read as its `str`, which for a boolean `True`
+            // or `False` reads back as one
+            let scalar = |name: &str| match options.get(name) {
+                None => Ok(None),
+                Some(toml::Value::String(value)) => Ok(Some(Scalar::Text(value.as_str().into()))),
+                Some(toml::Value::Boolean(value)) => Ok(Some(Scalar::Bool(*value))),
+                Some(_) => Err(()),
+            };
             addopts.map_or(ConfigFile::Unreadable, |addopts| {
                 ConfigFile::readable(
                     &addopts,
@@ -965,6 +1175,7 @@ fn pyproject_toml(text: &str) -> ConfigFile {
                     options.contains_key(DJANGO_SETTINGS_OPTION),
                     &written,
                 )
+                .with_id_options(&addopts, &scalar)
             })
         }
         Some(_) => ConfigFile::Unreadable,
@@ -986,6 +1197,12 @@ fn native_toml_options(options: &toml::Table) -> ConfigFile {
         Some(toml::Value::Array(values)) => string_array(values).map(Some).ok_or(()),
         Some(_) => Err(()),
     };
+    let scalar = |name: &str| match options.get(name) {
+        None => Ok(None),
+        Some(toml::Value::String(value)) => Ok(Some(Scalar::TomlString(value.as_str().into()))),
+        Some(toml::Value::Boolean(value)) => Ok(Some(Scalar::Bool(*value))),
+        Some(_) => Err(()),
+    };
     addopts.map_or(ConfigFile::Unreadable, |addopts| {
         ConfigFile::readable(
             &addopts,
@@ -994,6 +1211,7 @@ fn native_toml_options(options: &toml::Table) -> ConfigFile {
             options.contains_key(DJANGO_SETTINGS_OPTION),
             &written,
         )
+        .with_id_options(&addopts, &scalar)
     })
 }
 

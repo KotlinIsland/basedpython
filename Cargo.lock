@@ -5206,6 +5206,7 @@ dependencies = [
  "salsa",
  "schemars",
  "serde",
+ "sha2",
  "smallvec",
  "stacker",
  "static_assertions",

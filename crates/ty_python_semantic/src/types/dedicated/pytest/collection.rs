@@ -66,7 +66,7 @@
 //!
 //! - Inheriting a test method does not produce another result for the subclass.
 //! - A parametrized test function produces one result, regardless of how many parameter
-//!   combinations pytest would execute.
+//!   combinations pytest would execute. Those are its cases (see [`super::cases`]).
 //! - Two aliases of the same function produce separate results under their bound names.
 //!
 //! [test-discovery]: https://docs.pytest.org/en/stable/explanation/goodpractices.html#conventions-for-python-test-discovery
@@ -98,7 +98,9 @@ use crate::types::{
 
 /// A test pytest collects from a file, as an editor names and places it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CollectedTest {
+pub struct CollectedTest<'db> {
+    /// The definition that binds the test's name.
+    pub binding: Definition<'db>,
     /// The name pytest reports the test under: the name it is bound to, which for an alias is not
     /// the underlying function's.
     pub name: String,
@@ -126,7 +128,10 @@ pub struct CollectedTestClass {
 ///
 /// Statically: nothing is imported or run, so this is what an editor can show before anyone asks
 /// pytest itself.
-pub fn collected_pytest_tests<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Vec<CollectedTest> {
+pub fn collected_pytest_tests<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Vec<CollectedTest<'db>> {
     placed(db, file, pytest_tests_in_file(db, file))
 }
 
@@ -138,7 +143,7 @@ pub fn collected_pytest_tests<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> V
 pub fn collected_unittest_tests<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
-) -> Vec<CollectedTest> {
+) -> Vec<CollectedTest<'db>> {
     placed(db, file, unittest_tests_in_file(db, file))
 }
 
@@ -147,7 +152,7 @@ fn placed<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     tests: &[PytestTest<'db>],
-) -> Vec<CollectedTest> {
+) -> Vec<CollectedTest<'db>> {
     let module = parsed_module(db, file.python_file(db)).load(db);
     tests
         .iter()
@@ -167,6 +172,7 @@ fn placed<'db>(
             }
             classes.reverse();
             CollectedTest {
+                binding: test.binding,
                 name: test.binding.name(db).unwrap_or_default(),
                 classes,
                 full_range: test.binding.full_range(db, &module).range(),

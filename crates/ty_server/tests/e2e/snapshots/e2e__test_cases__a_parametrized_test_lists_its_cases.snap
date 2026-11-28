@@ -1,0 +1,45 @@
+---
+source: crates/ty_server/tests/e2e/test_cases.rs
+expression: listing(&mut server)
+---
+test_values
+  test_values[1] 6:31-6:32
+  test_values[\xe9] 6:34-6:37
+  test_values[None] 6:39-6:43
+  test_values[2.5] 6:45-6:48
+  test_values[x4] 6:50-6:53
+test_ids
+  test_ids[first] 9:31-9:58
+  test_ids[B] 9:60-9:61
+test_stacked
+  test_stacked[a0-1] -
+  test_stacked[a0-2] -
+  test_stacked[a1-1] -
+  test_stacked[a1-2] -
+test_duplicates
+  test_duplicates[1_0] 16:31-16:32
+  test_duplicates[1_1] 16:34-16:35
+  test_duplicates[a1_0] 16:37-16:41
+  test_duplicates[a1_1] 16:43-16:47
+  test_duplicates[b0] 16:49-16:52
+  test_duplicates[b1] 16:54-16:57
+test_hidden
+  test_hidden 19:31-19:32
+  test_hidden[b] 19:34-19:35
+test_fixture
+  test_fixture[one] -
+  test_fixture[two] -
+test_fixture_and_mark
+  test_fixture_and_mark[one-a] -
+  test_fixture_and_mark[two-a] -
+TestClass
+  TestClass::test_method
+    TestClass::test_method[3-1] -
+    TestClass::test_method[3-2] -
+TestBody
+  TestBody::test_body
+    TestBody::test_body[one-9] -
+    TestBody::test_body[two-9] -
+test_callable_ids
+test_module_scope
+test_plain

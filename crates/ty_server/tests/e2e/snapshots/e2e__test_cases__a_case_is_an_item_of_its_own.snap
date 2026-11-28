@@ -1,0 +1,31 @@
+---
+source: crates/ty_server/tests/e2e/test_cases.rs
+expression: "response[\"files\"][0][\"tests\"][0][\"children\"][0]"
+---
+{
+  "children": [],
+  "id": "test_values[1]",
+  "kind": "case",
+  "name": "test_values[1]",
+  "range": {
+    "end": {
+      "character": 32,
+      "line": 6
+    },
+    "start": {
+      "character": 31,
+      "line": 6
+    }
+  },
+  "selectionRange": {
+    "end": {
+      "character": 32,
+      "line": 6
+    },
+    "start": {
+      "character": 31,
+      "line": 6
+    }
+  },
+  "unittest": false
+}

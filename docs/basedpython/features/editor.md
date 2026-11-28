@@ -1875,6 +1875,49 @@ the fixtures are declared in other files, so when a change on disk changes what
 the server answers from, it sends `workspace/codeLens/refresh` to a client that
 supports it
 
+### the cases of a parametrized test
+
+```py
+@pytest.mark.parametrize("x", [1, pytest.param(2, id="two")])
+def test_x(x): ...
+```
+
+in `by/testItems`, a test pytest parametrizes has its cases as children, each of `kind`
+`case`, named and identified as pytest names it, in the order pytest makes them:
+
+```json
+{
+  "kind": "case",
+  "id": "test_x[two]",
+  "name": "test_x[two]",
+  "range": {"start": {"line": 0, "character": 34}, "end": {"line": 0, "character": 59}},
+  "selectionRange": {"start": {"line": 0, "character": 34}, "end": {"line": 0, "character": 59}},
+  "unittest": false,
+  "children": []
+}
+```
+
+nothing is run to find them: they are read from the test's `parametrize` marks, its class's
+and its module's `pytestmark`, and the `params` of a fixture it uses, as pytest 9.1 and later
+makes them, ids from `ids=` and `pytest.param(id=...)` included. `range` and
+`selectionRange` are the parameter set a case comes from, and are left out when it comes from
+more than one, as with stacked marks, from a fixture's `params`, or from a mark written in
+another file
+
+an id is made only of a value written out: a literal, an operation on literals, a name the
+module binds once to one, or a class, function or enum member it defines. a value read through
+a declaration, a `cast`, a call's return type, `TYPE_CHECKING`, the python version or platform,
+or a name another module binds gives the test no cases, as what it holds when pytest runs may
+not be what the checker says
+
+a test lists no cases when they cannot be known without running pytest: a
+`pytest_generate_tests` hook of a plugin, of a `conftest` serving its directory or of the
+module, a `pytest_make_parametrize_id` hook of a plugin or of any `conftest`, ids made by a
+callable, parameter sets made by code rather than written out, a `usefixtures` mark on a
+parameter set, which fails the module, a decorator that may change the test, a mark or fixture
+parametrizing with a scope wider than the function, whose cases pytest reorders across tests,
+more than one parametrized fixture, or a pytest older than 9.1
+
 ### what runs a file's tests
 
 each file `by/testItems` answers has a `runner`: `django` for `manage.py test`, and

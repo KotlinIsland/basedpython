@@ -1044,36 +1044,57 @@ fn fixture_object_type<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<Ty
     ))
 }
 
-/// returns whether the installed pytest is 8.4.0 or later, read off the `version_tuple` its
-/// `_pytest._version` module records, which is where `pytest.__version__` comes from:
+/// returns whether the installed pytest is 8.4.0 or later (see [`installed_pytest_version`])
+fn installed_pytest_decides_fixtures_by_type<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
+    installed_pytest_version(db, program).is_some_and(|version| version.is_at_least(8, 4))
+}
+
+/// the version of a pytest release, as its `version_tuple` records it
+#[derive(Debug, Clone, Copy, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct PytestVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    /// whether more follows the three numbers: `(8, 4, 0, "rc1")` is a pre-release of 8.4.0,
+    /// while `(8, 4, 1, "dev2")` comes after it
+    labelled: bool,
+}
+
+impl PytestVersion {
+    /// whether this is release `major.minor.0` or a later one
+    pub(super) fn is_at_least(self, major: u64, minor: u64) -> bool {
+        (self.major, self.minor) > (major, minor)
+            || ((self.major, self.minor) == (major, minor) && (self.patch > 0 || !self.labelled))
+    }
+}
+
+/// the version of the pytest installed in `program`'s environment, read off the `version_tuple`
+/// its `_pytest._version` module records, which is where `pytest.__version__` comes from:
 ///
 /// ```py
 /// __version_tuple__ = version_tuple = (9, 2, 0)
 /// ```
 ///
-/// a pre-release of 8.4.0 is not taken for one, nor is a version that is not a literal tuple
-fn installed_pytest_decides_fixtures_by_type<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
-    let Some(module) = resolve_real_module_confident(
+/// `None` when no pytest is installed, or its version is not a literal tuple
+#[salsa::tracked(returns(copy), heap_size = ruff_memory_usage::heap_size)]
+pub(super) fn installed_pytest_version<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> Option<PytestVersion> {
+    let module = resolve_real_module_confident(
         db,
         program.resolver_environment(db),
         &KnownModule::PytestVersion.name(),
     )
-    .filter(|module| module.is_known(db, KnownModule::PytestVersion)) else {
-        return false;
-    };
-    let Some(file) = module.file(db) else {
-        return false;
-    };
-    let file = program.program_file(db, file);
-    let Some(definition) = end_of_scope_definition(db, file, "version_tuple") else {
-        return false;
-    };
+    .filter(|module| module.is_known(db, KnownModule::PytestVersion))?;
+    let file = program.program_file(db, module.file(db)?);
+    let definition = end_of_scope_definition(db, file, "version_tuple")?;
     let DefinitionKind::Assignment(assignment) = definition.kind(db) else {
-        return false;
+        return None;
     };
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let ast::Expr::Tuple(tuple) = assignment.value(&parsed) else {
-        return false;
+        return None;
     };
     let number = |element: Option<&ast::Expr>| match element? {
         ast::Expr::NumberLiteral(ast::ExprNumberLiteral {
@@ -1082,15 +1103,12 @@ fn installed_pytest_decides_fixtures_by_type<'db>(db: &'db dyn Db, program: Prog
         }) => int.as_u64(),
         _ => None,
     };
-    let (Some(major), Some(minor), Some(patch)) = (
-        number(tuple.elts.first()),
-        number(tuple.elts.get(1)),
-        number(tuple.elts.get(2)),
-    ) else {
-        return false;
-    };
-    // `(8, 4, 0, "rc1")` is a pre-release of 8.4.0, while `(8, 4, 1, "dev2")` comes after it
-    (major, minor) > (8, 4) || ((major, minor) == (8, 4) && (patch > 0 || tuple.elts.len() == 3))
+    Some(PytestVersion {
+        major: number(tuple.elts.first())?,
+        minor: number(tuple.elts.get(1))?,
+        patch: number(tuple.elts.get(2))?,
+        labelled: tuple.elts.len() > 3,
+    })
 }
 
 /// finds the fixtures a module may hold that no binding of its scope declares, under the names

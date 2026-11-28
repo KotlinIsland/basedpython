@@ -103,7 +103,7 @@ pub fn test_runner(db: &dyn Db, file: File) -> TestRunner {
 
 /// the tests [`test_runner`] collects from `file` when no argument of the run names it, in
 /// source order
-pub fn collected_tests(db: &dyn Db, file: ProgramFile<'_>) -> Vec<CollectedTest> {
+pub fn collected_tests<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Vec<CollectedTest<'db>> {
     match test_runner(db, file.file(db)) {
         TestRunner::Pytest => collected_pytest_tests(db, file),
         TestRunner::Django if is_django_test_module(db, file.file(db)) => {

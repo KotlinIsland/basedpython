@@ -814,13 +814,38 @@ pub(super) fn collected_test_modules<'db>(
                 continue;
             };
             modules.extend(
-                test_modules(db, program, start, norecursedirs)
+                collected_files(db, program, start, norecursedirs)
+                    .test_modules
                     .iter()
                     .copied(),
             );
         }
     }
     modules.into_iter().collect()
+}
+
+/// the `conftest.py` files of the directories a run of pytest with no path given looks in for
+/// tests below the project's first-party roots (see [`walks`])
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+pub(super) fn collected_conftests<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> Box<[ProgramFile<'db>]> {
+    let mut conftests: FxIndexSet<ProgramFile<'db>> = FxIndexSet::default();
+    for root in program.search_paths(db).first_party_roots() {
+        for (start, norecursedirs) in walks(db, program, root) {
+            let Ok(start) = system_path_to_directory(db, &start) else {
+                continue;
+            };
+            conftests.extend(
+                collected_files(db, program, start, norecursedirs)
+                    .conftests
+                    .iter()
+                    .copied(),
+            );
+        }
+    }
+    conftests.into_iter().collect()
 }
 
 /// the configurations a run may use for `module` (see [`pytest_configurations`]), `None` when it is
@@ -3776,27 +3801,37 @@ fn glob_matches(pattern: &[&str], path: &[&str]) -> bool {
     }
 }
 
-/// the modules pytest collects tests from below `directory`, at any depth, leaving out the
-/// directories pytest does not look in: a virtual environment, and those `norecursedirs` names,
-/// as `_pytest.pathlib.fnmatch_ex` matches them. with `norecursedirs` not known, only the virtual
+/// the files pytest collects below a directory
+#[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+struct CollectedFiles<'db> {
+    /// the modules it collects tests from
+    test_modules: Box<[ProgramFile<'db>]>,
+    /// the `conftest.py` files of the directories it looks in
+    conftests: Box<[ProgramFile<'db>]>,
+}
+
+/// the files pytest collects below `directory`, at any depth, leaving out the directories pytest
+/// does not look in: a virtual environment, and those `norecursedirs` names, as
+/// `_pytest.pathlib.fnmatch_ex` matches them. with `norecursedirs` not known, only the virtual
 /// environments are left out
 #[allow(
     clippy::needless_pass_by_value,
     reason = "Salsa requires owned query keys, and lint expectations cannot observe diagnostics from the generated function"
 )]
-#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
-fn test_modules<'db>(
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn collected_files<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
     directory: File,
     norecursedirs: Option<Patterns>,
-) -> Box<[ProgramFile<'db>]> {
+) -> CollectedFiles<'db> {
     let mut modules = Vec::new();
+    let mut conftests = Vec::new();
     let FilePath::System(path) = directory.path(db) else {
-        return Box::default();
+        return CollectedFiles::default();
     };
     let Ok(listing) = directory_listing(db, path) else {
-        return Box::default();
+        return CollectedFiles::default();
     };
     for (name, _) in listing.iter() {
         let child = path.join(name);
@@ -3812,23 +3847,27 @@ fn test_modules<'db>(
             let Ok(subdirectory) = system_path_to_directory(db, &child) else {
                 continue;
             };
-            modules.extend(
-                test_modules(db, program, subdirectory, norecursedirs.clone())
-                    .iter()
-                    .copied(),
-            );
+            let below = collected_files(db, program, subdirectory, norecursedirs.clone());
+            modules.extend(below.test_modules.iter().copied());
+            conftests.extend(below.conftests.iter().copied());
         } else if child
             .extension()
             .is_some_and(|extension| COLLECTED_EXTENSIONS.contains(&extension))
             && let Ok(file) = system_path_to_file(db, &child)
         {
             let file = ProgramFile::new(db, file, program);
+            if child.file_stem() == Some("conftest") {
+                conftests.push(file);
+            }
             if is_pytest_test_file(db, file) {
                 modules.push(file);
             }
         }
     }
-    modules.into_boxed_slice()
+    CollectedFiles {
+        test_modules: modules.into_boxed_slice(),
+        conftests: conftests.into_boxed_slice(),
+    }
 }
 
 /// whether the directory at `path` is a virtual environment pytest does not collect from, as

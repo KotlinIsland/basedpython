@@ -1,0 +1,17 @@
+---
+source: crates/ty_server/tests/e2e/test_cases.rs
+expression: "format!(\"{}\\n{}\", listing_of(&mut server, \"test_values.py\"),\nlisting_of(&mut server, \"test_declared.py\"))"
+---
+test_written
+  test_written[w] 15:31-15:38
+  test_written[ab] 15:40-15:49
+  test_written[-1] 15:51-15:53
+test_type_checking
+test_version
+test_returned
+test_imported
+test_surrogate
+test_skipped_set
+  test_skipped_set[1] 33:31-33:70
+test_indirect_twice
+test_declared

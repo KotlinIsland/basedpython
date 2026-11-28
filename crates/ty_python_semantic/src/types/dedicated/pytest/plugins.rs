@@ -71,8 +71,8 @@ use ty_python_core::{Program, ProgramFile, global_scope, place_table, use_def_ma
 
 use super::COLLECTED_EXTENSIONS;
 use super::config::{
-    AsyncioMode, ConfiguredControls, ImportMode, PluginArgument, PytestConfiguration, project_root,
-    pytest_configurations,
+    AsyncioMode, ConfiguredControls, IdOptions, ImportMode, PluginArgument, PytestConfiguration,
+    project_root, pytest_configurations,
 };
 use super::fixtures::{end_of_scope_definition, is_unresolved_import};
 use super::generated::{GeneratedArguments, module_generated_arguments};
@@ -114,6 +114,15 @@ pub(super) struct SessionPlugins<'db> {
     /// the names the configuration's `usefixtures` option gives, which every test uses, or `None`
     /// when they are not known
     usefixtures: Option<Box<[Name]>>,
+    /// whether a plugin other than pytest's own may parametrize a test or give its cases ids:
+    /// it implements `pytest_generate_tests` or `pytest_make_parametrize_id`
+    case_hooks: bool,
+    /// the options of the configuration that decide the ids of a parametrized test's cases,
+    /// `None` when the configuration cannot be read
+    ids: Option<IdOptions>,
+    /// whether only a pytest older than 9.0 runs the session, under configuration it finds past
+    /// native toml configuration
+    before_pytest_9: bool,
 }
 
 /// what the `pytest_pycollect_makeitem` hooks of a session's plugins may do to the fixtures a test
@@ -203,6 +212,23 @@ impl<'db> SessionPlugins<'db> {
     /// `None` when they are not known
     pub(super) fn usefixtures(&self) -> Option<&[Name]> {
         self.usefixtures.as_deref()
+    }
+
+    /// whether a plugin other than pytest's own may parametrize a test or give its cases ids. a
+    /// `conftest.py` may too
+    pub(super) fn has_case_hooks(&self) -> bool {
+        self.case_hooks
+    }
+
+    /// the options of the configuration that decide the ids of a parametrized test's cases, `None`
+    /// when the configuration cannot be read
+    pub(super) fn id_options(&self) -> Option<&IdOptions> {
+        self.ids.as_ref()
+    }
+
+    /// whether only a pytest older than 9.0 runs the session
+    pub(super) fn is_before_pytest_9(&self) -> bool {
+        self.before_pytest_9
     }
 
     /// the module of every registered plugin
@@ -375,6 +401,12 @@ fn session<'db>(
     session.register_legacy_testdir_plugin();
 
     let mut plugins = session.finish(configuration.asyncio_mode.mode());
+    plugins.before_pytest_9 = configuration.before_pytest_9;
+    plugins.ids = match (&configuration.controls, configuration.options) {
+        (_, Some(options)) => Some(options.ids.clone()),
+        (ConfiguredControls::Unreadable, None) => None,
+        (_, None) => Some(IdOptions::default()),
+    };
     plugins.usefixtures = match configuration.options {
         Some(options) => options
             .usefixtures
@@ -980,9 +1012,22 @@ impl<'db> Session<'db> {
         hooks
     }
 
+    /// whether a registered plugin other than pytest's own implements a hook that may parametrize
+    /// a test or give its cases ids
+    fn case_hooks(&self) -> bool {
+        self.registrations.iter().any(|registration| {
+            registration.registered
+                && registration.provenance != Provenance::Core
+                && CASE_HOOKS
+                    .iter()
+                    .any(|hook| implements_hook(self.db, registration.scope, hook))
+        })
+    }
+
     fn finish(self, asyncio_mode: AsyncioMode) -> SessionPlugins<'db> {
         let awaited_fixtures = self.awaited_fixtures(asyncio_mode);
         let item_hooks = self.item_hooks(asyncio_mode);
+        let case_hooks = self.case_hooks();
         // the groups go latest first, while the plugins within one keep the index's order
         let groups: Vec<Box<[PluginScope<'db>]>> = self
             .registrations
@@ -1007,9 +1052,15 @@ impl<'db> Session<'db> {
             item_hooks,
             conftests: Box::default(),
             usefixtures: Some(Box::default()),
+            case_hooks,
+            ids: Some(IdOptions::default()),
+            before_pytest_9: false,
         }
     }
 }
+
+/// the hooks through which a plugin may parametrize a test, or give its cases ids
+pub(super) const CASE_HOOKS: [&str; 2] = ["pytest_generate_tests", "pytest_make_parametrize_id"];
 
 /// the hook through which a plugin may set a fixture up in pytest's place
 pub(super) const FIXTURE_SETUP_HOOK: &str = "pytest_fixture_setup";

@@ -10,6 +10,10 @@
 //! runner runs the tests of, it answers from the model of that one's collection, which is
 //! unittest's: [`ty_ide::collected_tests`] picks between them.
 //!
+//! A parametrized test has the cases pytest makes of it as children, with the ids pytest gives
+//! them, read from its marks and fixtures by [`ty_python_semantic::pytest_test_cases`], and none
+//! where they cannot be known without running pytest.
+//!
 //! A standard `textDocument/documentSymbol` answer is not enough to derive this from: it lists
 //! declarations, and which of them pytest collects depends on inheritance, constructors, fixtures
 //! and `__test__` flags that only the checker can resolve.
@@ -72,23 +76,30 @@ pub(crate) struct TestFile {
     tests: Vec<TestItem>,
 }
 
-/// A test, or a class tests are collected under.
+/// A test, a class tests are collected under, or a case of a parametrized test.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TestItem {
-    /// The name pytest reports it under.
+    /// The name pytest reports it under: for a case, the test's name with the case's id in
+    /// brackets, `test_b[two]`.
     name: String,
-    /// `class` or `function`.
+    /// `class`, `function` or `case`.
     kind: String,
-    /// The `::`-separated names after the file in the item's pytest node id: `TestA::test_b`.
+    /// The `::`-separated names after the file in the item's pytest node id: `TestA::test_b`, and
+    /// `TestA::test_b[two]` for a case.
     id: String,
-    /// The whole declaration.
-    range: Range,
-    /// The name.
-    selection_range: Range,
+    /// The whole declaration; for a case, the parameter set it comes from, absent when it comes
+    /// from more than one, from a fixture's `params`, or from a mark written in another file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    range: Option<Range>,
+    /// The name; for a case, the same as `range`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection_range: Option<Range>,
     /// Collected as a `unittest.TestCase` method, into which pytest injects no fixtures.
     unittest: bool,
-    /// The classes and tests collected under a class, in source order; empty for a function.
+    /// The classes and tests collected under a class, in source order, and the cases of a
+    /// parametrized test, in the order pytest makes them. Empty for a test whose cases are not
+    /// known, as for one pytest does not parametrize, and for a case.
     children: Vec<TestItem>,
 }
 
@@ -161,7 +172,9 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
     };
     let mut roots: Vec<TestItem> = Vec::new();
     for test in ty_ide::collected_tests(db, db.program_file(file)) {
+        let cases = ty_python_semantic::pytest_test_cases(db, &test);
         let CollectedTest {
+            binding: _,
             name,
             classes,
             full_range,
@@ -185,7 +198,7 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
             let index = match siblings.iter().position(|item| {
                 item.kind == CLASS
                     && item.name == class.name
-                    && item.selection_range == class_selection
+                    && item.selection_range.as_ref() == Some(&class_selection)
             }) {
                 Some(index) => index,
                 None => {
@@ -193,8 +206,8 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
                         name: class.name,
                         kind: CLASS.to_owned(),
                         id: id.clone(),
-                        range: class_range,
-                        selection_range: class_selection,
+                        range: Some(class_range),
+                        selection_range: Some(class_selection),
                         unittest: false,
                         children: Vec::new(),
                     });
@@ -212,14 +225,35 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
             id.push_str("::");
         }
         id.push_str(&name);
+        let children = cases
+            .unwrap_or_default()
+            .iter()
+            .map(|case| {
+                let suffix = case
+                    .id
+                    .as_ref()
+                    .map(|case| format!("[{case}]"))
+                    .unwrap_or_default();
+                let range = case.range.and_then(range);
+                TestItem {
+                    name: format!("{name}{suffix}"),
+                    kind: CASE.to_owned(),
+                    id: format!("{id}{suffix}"),
+                    range,
+                    selection_range: range,
+                    unittest: false,
+                    children: Vec::new(),
+                }
+            })
+            .collect();
         siblings.push(TestItem {
             name,
             kind: FUNCTION.to_owned(),
             id,
-            range: test_range,
-            selection_range: test_selection,
+            range: Some(test_range),
+            selection_range: Some(test_selection),
             unittest: is_unittest,
-            children: Vec::new(),
+            children,
         });
     }
     roots
@@ -227,6 +261,7 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
 
 const CLASS: &str = "class";
 const FUNCTION: &str = "function";
+const CASE: &str = "case";
 
 #[cfg(test)]
 mod tests {
