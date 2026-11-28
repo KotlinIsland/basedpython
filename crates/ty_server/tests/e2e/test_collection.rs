@@ -1032,6 +1032,80 @@ fn an_item_is_at_the_declaration_pytest_has_it_at() -> Result<()> {
     Ok(())
 }
 
+/// a case is at the parameter set the collection says it came from, the element of the argument
+/// of the call it names, though a `pytest_generate_tests` hook leaves the text with no cases of its
+/// own to read. a case it says no such thing of, one whose call is not in the text, and one whose
+/// call the text gives other arguments than the mark was made with, is at none
+#[test]
+fn a_case_is_at_the_parameter_set_pytest_says_it_came_from() -> Result<()> {
+    let builder = builder(&json!({}), None)?.with_file(
+        SystemPath::new("project/conftest.py"),
+        "def pytest_generate_tests(metafunc):\n    \
+             if \"n\" in metafunc.fixturenames:\n        \
+                 metafunc.parametrize(\"n\", [1, 2])\n",
+    )?;
+    let file = path(&builder, "project/tests/test_a.py");
+    let case = |id: &str, parameter_set: Value| json!({"path": file, "id": id, "name": id, "parents": [], "line": 15, "unittest": false, "function": "test_cases", "functionId": "test_cases", "parameterSet": parameter_set});
+    // `pytest.mark.parametrize("x", [1, 2])`, on the 16th line from its second column
+    let written = |index: usize, call: [u32; 4]| json!({"index": index, "call": call, "positional": 2, "keywords": [], "argument": 1});
+    write(
+        &builder,
+        "by/answer.json",
+        &json!({
+            "items": [
+                case("test_cases[2]", written(1, [16, 1, 16, 37])),
+                case("test_cases[1]", written(0, [16, 1, 16, 37])),
+                case("test_cases[hooked]", Value::Null),
+                case("test_cases[elsewhere]", written(0, [16, 2, 16, 37])),
+                case("test_cases[by name]", json!({"index": 0, "call": [16, 1, 16, 37], "positional": 2, "keywords": [], "argument": "argvalues"})),
+                case("test_cases[shifted]", json!({"index": 0, "call": [16, 1, 16, 37], "positional": 3, "keywords": [], "argument": 1})),
+                case("test_cases[named]", json!({"index": 0, "call": [16, 1, 16, 37], "positional": 2, "keywords": ["ids"], "argument": 1})),
+            ],
+            "errors": [],
+        }),
+    )?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+
+    let uri = server.file_uri("project/tests/test_a.py");
+    let read = server
+        .send_request_await::<TestItems>(json!({ "uri": uri, "testCollection": "static" }))
+        .expect("an answer");
+    let test_cases = read["files"][0]["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|test| test["id"] == "test_cases")
+        .expect("the test read from the text");
+    assert_eq!(test_cases["children"], json!([]), "{read:#}");
+
+    let all = settled(&mut server, &json!({}));
+    let cases = &all["files"][0]["tests"][0];
+    assert_eq!(
+        outline(&json!([cases])),
+        [
+            "function test_cases @ 15",
+            "  case test_cases[2] @ 15",
+            "  case test_cases[1] @ 15",
+            "  case test_cases[hooked] @ -",
+            "  case test_cases[elsewhere] @ -",
+            "  case test_cases[by name] @ -",
+            "  case test_cases[shifted] @ -",
+            "  case test_cases[named] @ -",
+        ],
+        "{all:#}"
+    );
+    let range = |case: usize| {
+        let range = &cases["children"][case]["range"];
+        (
+            range["start"]["character"].clone(),
+            range["end"]["character"].clone(),
+        )
+    };
+    assert_eq!(range(0), (json!(34), json!(35)), "{all:#}");
+    assert_eq!(range(1), (json!(31), json!(32)), "{all:#}");
+    Ok(())
+}
+
 /// a workspace opened through a symbolic link: pytest reports the paths with the link resolved,
 /// and each file is the workspace's own, which a request for it finds
 #[test]

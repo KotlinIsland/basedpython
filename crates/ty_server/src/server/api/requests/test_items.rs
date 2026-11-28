@@ -25,6 +25,7 @@
 //! declarations, and which of them pytest collects depends on inheritance, constructors, fixtures
 //! and `__test__` flags that only the checker can resolve.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -36,13 +37,16 @@ use ruff_db::parsed::parsed_module;
 use ruff_db::source::{line_index, source_text};
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
-use ruff_python_ast::{Stmt, StmtClassDef, StmtFunctionDef};
+use ruff_python_ast::visitor::{self, Visitor};
+use ruff_python_ast::{
+    Expr, ExprCall, HasNodeIndex, NodeIndex, PySourceType, Stmt, StmtClassDef, StmtFunctionDef,
+};
 use ruff_source_file::{LineIndex, OneIndexed};
-use ruff_text_size::{Ranged as _, TextRange, TextSize};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashMap;
 use ty_ide::TestRunner;
 use ty_project::{Db as _, ProjectDatabase};
-use ty_python_semantic::{CollectedTest, Db as _};
+use ty_python_semantic::{CollectedTest, Db as _, SemanticModel};
 
 use crate::PositionEncoding;
 use crate::document::ToRangeExt;
@@ -54,7 +58,8 @@ use crate::server::api::traits::{
 use crate::server::schedule::{BackgroundSchedule, Task};
 use crate::session::client::Client;
 use crate::session::test_collection::{
-    Collected, CollectedFile, Found, Known, KnownFile, Node, NodeKind, ProjectView, text_hash,
+    Collected, CollectedFile, Found, Known, KnownFile, Node, NodeKind, ProjectView, SetsArgument,
+    WrittenSet, text_hash,
 };
 use crate::session::{Session, SessionSnapshot, TestCollection};
 use crate::system::file_to_uri;
@@ -594,10 +599,10 @@ impl Answer {
 }
 
 /// `file`, its tests what pytest collected from it, where `read`, the tests read from its text, has
-/// them. while the text is what pytest collected from,
-/// a class or a test is at the declaration that starts on the line pytest has it at, and a case at
-/// the parameter set the text has for it in that declaration. otherwise, and for an item pytest
-/// has at no line of the file, each is at the declaration the text has for its node id
+/// them. while the text is what pytest collected from, a class or a test is at the declaration
+/// that starts on the line pytest has it at, and a case at the parameter set the collection says
+/// it came from, or else the one the text has for it in that declaration. otherwise, and for an
+/// item pytest has at no line of the file, each is at the declaration the text has for its node id
 fn pytest_file(
     db: &ProjectDatabase,
     file: File,
@@ -618,6 +623,7 @@ fn pytest_file(
         read,
         known,
         unsaved,
+        calls: OnceCell::new(),
     };
     TestFile {
         runner: runner(db, file),
@@ -678,6 +684,8 @@ struct Places<'a> {
     known: HashMap<String, (Option<Range>, Option<Range>)>,
     /// whether the text differs from what pytest collected from, whose lines it then may not have
     unsaved: bool,
+    /// the calls of the text, by where each is, once a case is looked for in one
+    calls: OnceCell<FxHashMap<TextRange, WrittenCall>>,
 }
 
 impl Places<'_> {
@@ -689,16 +697,23 @@ impl Places<'_> {
                 let range = node.line.and_then(|line| self.line_range(line));
                 (range, range)
             }
-            NodeKind::Case => match cases {
-                Cases::ById => by_id(),
-                Cases::Of(test) => test.and_then(|test| {
-                    test.children
-                        .iter()
-                        .find(|case| case.id == node.id)
-                        .map(|case| (case.range, case.selection_range))
-                }),
-            }
-            .unwrap_or_default(),
+            NodeKind::Case => match node
+                .parameter_set
+                .as_ref()
+                .and_then(|set| self.written(set))
+            {
+                Some(range) => (Some(range), Some(range)),
+                None => match cases {
+                    Cases::ById => by_id(),
+                    Cases::Of(test) => test.and_then(|test| {
+                        test.children
+                            .iter()
+                            .find(|case| case.id == node.id)
+                            .map(|case| (case.range, case.selection_range))
+                    }),
+                }
+                .unwrap_or_default(),
+            },
             NodeKind::Class | NodeKind::Function => match node.line {
                 Some(line) if !self.unsaved => self.declared_at(line),
                 _ => by_id(),
@@ -731,6 +746,67 @@ impl Places<'_> {
                 .map(|child| self.item(child, cases))
                 .collect(),
         }
+    }
+
+    /// where the parameter set `set` says is, while the text is what pytest collected from: the
+    /// element at its index of the list or tuple display the call it names gives as the argument
+    /// it names, where the call is one of `pytest.mark.parametrize` given as many arguments by
+    /// position as the set says and those by name it says, none of them starred, so that each
+    /// argument of the call is one the mark was made with. the call is where python says it ran, which is the text only of a python
+    /// source, not of the transpiled python of a `.by` module
+    fn written(&self, set: &WrittenSet) -> Option<Range> {
+        if self.unsaved || self.file.source_type(self.db) != PySourceType::Python {
+            return None;
+        }
+        let source = source_text(self.db, self.file);
+        let index = line_index(self.db, self.file);
+        let offset = |line: u32, column: u32| {
+            let line = OneIndexed::new(usize::try_from(line).ok()?)?;
+            if line.to_zero_indexed() >= index.line_count() {
+                return None;
+            }
+            let offset = index.line_start(line, source.as_str()) + TextSize::new(column);
+            (offset <= index.line_end(line, source.as_str())).then_some(offset)
+        };
+        let [line, column, end_line, end_column] = set.call;
+        let start = offset(line, column)?;
+        let end = offset(end_line, end_column)?;
+        if start > end {
+            return None;
+        }
+        let program_file = self.db.program_file(self.file);
+        let parsed = parsed_module(self.db, program_file.python_file(self.db)).load(self.db);
+        let calls = self.calls.get_or_init(|| {
+            let mut finder = Calls::default();
+            finder.visit_body(parsed.suite());
+            finder.calls
+        });
+        let call = calls.get(&TextRange::new(start, end))?;
+        let mut keywords: Vec<&str> = call
+            .keywords
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        keywords.sort_unstable();
+        if call.positional.len() != set.positional || keywords != set.keywords {
+            return None;
+        }
+        // python says only which call ran the one that made the mark: one that calls the mark from
+        // outside python, as `next(map(pytest.mark.parametrize, ...), ...)` does, is no call of it
+        let Ok(Expr::Call(node)) = <&Expr>::try_from(parsed.get_by_index(call.node)) else {
+            return None;
+        };
+        ty_python_semantic::parametrize_mark(&SemanticModel::new(self.db, program_file), node)?;
+        let sets = match &set.argument {
+            SetsArgument::Position(position) => call.positional.get(*position)?,
+            SetsArgument::Keyword(name) => {
+                &call.keywords.iter().find(|(keyword, _)| keyword == name)?.1
+            }
+        };
+        sets.as_ref()?
+            .get(set.index)?
+            .to_lsp_range(self.db, self.file, self.encoding)
+            .map(|range| range.local_range())
     }
 
     /// the whole of the 0-based `line`, while the text is what pytest collected from
@@ -781,6 +857,61 @@ impl Places<'_> {
 fn line_of(index: &LineIndex, line: u32) -> Option<OneIndexed> {
     let line = usize::try_from(line).ok()?;
     (line < index.line_count()).then(|| OneIndexed::from_zero_indexed(line))
+}
+
+/// a call of the text no argument of which is starred, as the parameter sets a case came from are
+/// read from one
+struct WrittenCall {
+    /// the call, among the nodes of the module
+    node: NodeIndex,
+    /// the elements of each argument given by position, where it is a list or tuple display that
+    /// holds no starred element
+    positional: Vec<Option<Vec<TextRange>>>,
+    /// the name of each argument given by name, with its elements as for one given by position
+    keywords: Vec<(String, Option<Vec<TextRange>>)>,
+}
+
+/// finds every call of the text no argument of which is starred, by where it is
+#[derive(Default)]
+struct Calls {
+    calls: FxHashMap<TextRange, WrittenCall>,
+}
+
+impl<'a> Visitor<'a> for Calls {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Call(ExprCall { arguments, .. }) = expr
+            && !arguments.args.iter().any(Expr::is_starred_expr)
+            && arguments
+                .keywords
+                .iter()
+                .all(|keyword| keyword.arg.is_some())
+        {
+            let elements = |argument: &Expr| {
+                let elements = match argument {
+                    Expr::List(list) => &list.elts,
+                    Expr::Tuple(tuple) => &tuple.elts,
+                    _ => return None,
+                };
+                (!elements.iter().any(Expr::is_starred_expr))
+                    .then(|| elements.iter().map(Ranged::range).collect())
+            };
+            self.calls.insert(
+                expr.range(),
+                WrittenCall {
+                    node: expr.node_index().load(),
+                    positional: arguments.args.iter().map(elements).collect(),
+                    keywords: arguments
+                        .keywords
+                        .iter()
+                        .filter_map(|keyword| {
+                            Some((keyword.arg.as_ref()?.to_string(), elements(&keyword.value)))
+                        })
+                        .collect(),
+                },
+            );
+        }
+        visitor::walk_expr(self, expr);
+    }
 }
 
 /// finds the class or function whose declaration starts on the line that starts at `starts`

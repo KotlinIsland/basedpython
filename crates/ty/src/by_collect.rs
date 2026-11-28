@@ -222,7 +222,15 @@ fn unavailable(out: &Path, reason: &str) -> anyhow::Result<ExitStatus> {
 /// them, is one row: its file's absolute `path`, its `id` after the file's node id, its `name`, the
 /// collectors between the file and it as `parents`, each with its own `id`, `name` and `line`, its
 /// own `line`, whether pytest collected it as a `unittest` method, and, for a function pytest
-/// parametrized, its `function` and `functionId`. a `line` is 0-based and only given where it is
+/// parametrized, its `function` and `functionId`, and its `parameterSet` where it came from one
+/// written in its file: the `index` of the set, the `call` that wrote it, as its first line, its
+/// column, its last line and its end column, the lines counted from 1 and the columns offsets into
+/// their utf-8 text, how many arguments it was given by `positional`, the names of those it was
+/// given by keyword as `keywords`, in order, and the `argument` of that call that gives the sets,
+/// `1` or `"argvalues"`.
+/// that is where the one parametrization made of the function was pytest's own of a `parametrize`
+/// mark that call made, given the very sets it wrote out, still holding what they held. a `line`
+/// is 0-based and only given where it is
 /// a line of the item's file. an item is a row only when its node id, and each of its collectors',
 /// is its file's node id and `::` and what comes after, so the file and the `id` put together are
 /// pytest's node id. each collector that failed is an error, at the file it failed in, with the
@@ -239,6 +247,7 @@ import json
 import os
 import sys
 import traceback
+import weakref
 
 # the oldest pytest by's plugin takes part in collecting with
 _OLDEST_PYTEST = (8, 0)
@@ -510,10 +519,138 @@ def _row(item):
         "unittest": type(item).__name__ == "TestCaseFunction",
     }
     original = getattr(item, "originalname", None)
-    if getattr(item, "callspec", None) is not None and original:
+    callspec = getattr(item, "callspec", None)
+    if callspec is not None and original:
         row["function"] = original
         row["functionId"] = (parents[-1]["id"] + "::" if parents else "") + original
+        parameter_set = _parameter_set(callspec, path)
+        if parameter_set is not None:
+            row["parameterSet"] = parameter_set
     return row
+
+
+# each `parametrize` mark a call wrote out made, by the mark: where the call is, how many
+# arguments it was given by position and the names of those it was given by name, the argument
+# that gave the parameter sets, and those sets, with what they held as the mark was made. python
+# says where the expression it runs is from 3.11, as lines and the columns of their utf-8 text
+_written = {}
+_mark_call = pytest.MarkDecorator.__call__
+
+
+def _recording_mark_call(self, *args, **kwargs):
+    __tracebackhide__ = True
+    made = _mark_call(self, *args, **kwargs)
+    # a mark given arguments before, as `pytest.mark.parametrize("x")([1])`, has arguments this
+    # call did not write
+    if (
+        isinstance(made, pytest.MarkDecorator)
+        and made.name == "parametrize"
+        and not self.mark.args
+        and not self.mark.kwargs
+    ):
+        if "argvalues" in kwargs:
+            argument, sets = "argvalues", kwargs["argvalues"]
+        elif len(args) > 1:
+            argument, sets = 1, args[1]
+        else:
+            argument, sets = None, None
+        site = _call_site(sys._getframe(1))
+        if argument is not None and type(sets) in (list, tuple) and site is not None:
+            given = (len(args), sorted(kwargs))
+            _written[id(made.mark)] = (made.mark, site, given, argument, sets, tuple(sets))
+    return made
+
+
+pytest.MarkDecorator.__call__ = _recording_mark_call
+
+
+# where each instruction of a code object is, as `co_positions` lists them, with the code object,
+# by its id: a code object's own hash reads all it holds
+_positions = {}
+
+
+def _call_site(frame):
+    # the file and the lines and columns of the call the code of `frame` is making
+    code = frame.f_code
+    kept = _positions.get(id(code))
+    if kept is None or kept[0] is not code:
+        listing = getattr(code, "co_positions", None)
+        if listing is None:
+            return None
+        kept = _positions[id(code)] = (code, list(listing()))
+    positions = kept[1]
+    instruction = frame.f_lasti // 2
+    if instruction >= len(positions) or None in positions[instruction]:
+        return None
+    line, end_line, column, end_column = positions[instruction]
+    return code.co_filename, [line, column, end_line, end_column]
+
+
+# the parametrizations made of each test function, by its `Metafunc`, and those each set of a
+# test's arguments came from, by the set
+_parametrizations = weakref.WeakKeyDictionary()
+_came_from = {}
+_parametrize = pytest.Metafunc.parametrize
+
+
+def _recording_parametrize(self, *args, **kwargs):
+    __tracebackhide__ = True
+    replaced = list(self._calls)
+    result = _parametrize(self, *args, **kwargs)
+    made = _parametrizations.setdefault(self, [])
+    made.append(_written_sets(kwargs.get("_param_mark"), args, kwargs))
+    for callspec in replaced:
+        _came_from.pop(id(callspec), None)
+    for callspec in self._calls:
+        # the set is kept, so that its id is no other object's
+        _came_from[id(callspec)] = (callspec, made)
+    return result
+
+
+pytest.Metafunc.parametrize = _recording_parametrize
+
+
+def _written_sets(mark, args, kwargs):
+    # where a call wrote the parameter sets of a parametrization: pytest's own of `mark`, as its
+    # `pytest_generate_tests` makes it, given the very sets the call that made the mark wrote out,
+    # holding what they held then, so that the n-th set is the n-th the call wrote
+    written = _written.get(id(mark)) if mark is not None else None
+    if written is None or written[0] is not mark:
+        return None
+    _, (path, call), (positional, keywords), argument, sets, held = written
+    given = kwargs.get("argvalues", args[1] if len(args) > 1 else None)
+    if given is not sets or len(sets) != len(held):
+        return None
+    if any(now is not then for now, then in zip(sets, held)):
+        return None
+    return {
+        "path": path,
+        "call": call,
+        "positional": positional,
+        "keywords": keywords,
+        "argument": argument,
+    }
+
+
+def _parameter_set(callspec, path):
+    # the parameter set `callspec` came from, where it came from one alone written in `path`: of
+    # the one parametrization made of its test, pytest's own of a mark the code made there
+    came_from = _came_from.get(id(callspec))
+    if came_from is None or came_from[0] is not callspec or len(came_from[1]) != 1:
+        return None
+    written = came_from[1][0]
+    if written is None or not _same(written["path"], path):
+        return None
+    indices = set(callspec.indices.values())
+    if len(indices) != 1:
+        return None
+    return {
+        "index": indices.pop(),
+        "call": written["call"],
+        "positional": written["positional"],
+        "keywords": written["keywords"],
+        "argument": written["argument"],
+    }
 
 
 def main():

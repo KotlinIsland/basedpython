@@ -244,6 +244,8 @@ pub(crate) struct Node {
     /// the 0-based line pytest has it at, or an error was raised at
     pub(crate) line: Option<u32>,
     pub(crate) unittest: bool,
+    /// for a case, where the parameter set it came from is written, where the collection says
+    pub(crate) parameter_set: Option<WrittenSet>,
     /// what the error was
     pub(crate) message: Option<String>,
     pub(crate) children: Vec<Node>,
@@ -257,10 +259,37 @@ impl Node {
             id: Some(id),
             line,
             unittest: false,
+            parameter_set: None,
             message: None,
             children: Vec::new(),
         }
     }
+}
+
+/// where the parameter set a case came from is written, as the collection says: it came from that
+/// set alone, of the one parametrization pytest made of its test, its own of a `parametrize` mark
+/// a call written out in the case's file made, given the very sets that call wrote
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct WrittenSet {
+    /// the index of the set among those the call wrote
+    pub(crate) index: usize,
+    /// how many arguments the call was given by position
+    pub(crate) positional: usize,
+    /// the names of the arguments the call was given by name, in order
+    pub(crate) keywords: Vec<String>,
+    /// the call: its first line, counted from 1, the column it starts at, its last line and the
+    /// column it ends at, the columns as offsets into the utf-8 text of their lines
+    pub(crate) call: [u32; 4],
+    /// the argument of the call that gives the sets
+    pub(crate) argument: SetsArgument,
+}
+
+/// an argument of a call, by its position or by its name
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum SetsArgument {
+    Position(usize),
+    Keyword(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1086,6 +1115,9 @@ struct Row {
     function: Option<String>,
     #[serde(default)]
     function_id: Option<String>,
+    /// where the parameter set a case came from is written, where the collection says
+    #[serde(default)]
+    parameter_set: Option<WrittenSet>,
 }
 
 /// a collector an item is collected under
@@ -1155,6 +1187,7 @@ impl Written {
                         }
                     };
                     test.kind = NodeKind::Case;
+                    test.parameter_set = row.parameter_set;
                     test.unittest = false;
                     siblings[index].children.push(test);
                 }
@@ -1178,6 +1211,7 @@ impl Written {
                         id: None,
                         line: error.line,
                         unittest: false,
+                        parameter_set: None,
                         message: Some(error.message),
                         children: Vec::new(),
                     });

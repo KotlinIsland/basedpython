@@ -1935,8 +1935,16 @@ text by the server, which runs nothing. a file is one or the other, never both:
 
 - in pytest's collection, a class or a test is at the declaration that starts on the line pytest
     has it at, whatever else the text declares under its name, and a case is at the parameter
-    set the text has for it in that declaration, and at none when the text has none, as for one
-    a hook makes. an item pytest has at no line of its file, and every item of a file with an
+    set it came from, wherever that is written, whatever a `pytest_generate_tests` hook does to
+    other tests: `test_eq[2-3]` is at `(2, 3)`. the collection says which set that is where the
+    one parametrization pytest made of the test was its own of a `parametrize` mark made in the
+    case's `.py` file by a call of `pytest.mark.parametrize` that is given the mark's own
+    arguments, none of them starred, and writes the sets out as a list or a tuple, which nothing
+    changed since, on python 3.11 or later, which says where in a file the code it runs is. a
+    `.by` module runs its transpiled python, whose places are not its text's. otherwise a case is
+    at the parameter set the text has for it, and at none when the text has none, as for one a
+    hook makes, one of a test a hook or a fixture's `params` parametrizes too, or one whose sets
+    a hook changed. an item pytest has at no line of its file, and every item of a file with an
     unsaved edit, is at the declaration the text has for its node id. the ids and the order are
     pytest's: the files are in the order of their first tests, a file that only failed to collect
     after them, and a file read from the text after those, by its uri. within a file the tests are

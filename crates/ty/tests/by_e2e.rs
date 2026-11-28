@@ -22784,6 +22784,142 @@ fn the_server_answers_first_from_the_collection_that_finished_meanwhile() {
     assert_eq!(first["files"][0]["source"], "pytest", "{first:#}");
 }
 
+/// each case of `items` and of their children, by its id, with the text of `lines` at its range
+fn placed_cases(
+    items: &serde_json::Value,
+    lines: &[&str],
+    placed: &mut Vec<(String, Option<String>)>,
+) {
+    for item in items.as_array().into_iter().flatten() {
+        if item["kind"] == "case" {
+            let range = &item["range"];
+            let at = range["start"]["line"].as_u64().map(|line| {
+                let line = lines[usize::try_from(line).unwrap()];
+                let start = usize::try_from(range["start"]["character"].as_u64().unwrap()).unwrap();
+                let end = usize::try_from(range["end"]["character"].as_u64().unwrap()).unwrap();
+                line[start..end].to_owned()
+            });
+            placed.push((item["id"].as_str().unwrap_or_default().to_owned(), at));
+        }
+        placed_cases(&item["children"], lines, placed);
+    }
+}
+
+/// each case of a test a `parametrize` mark parametrizes is at the parameter set it came from,
+/// under a `pytest_generate_tests` hook that leaves that test as it is: the set of the mark pytest
+/// parametrized with, wherever that is written, a class's, a module's, a base class's, the class's
+/// whose test another class takes, or the one a `pytestmark` written later holds. a case is at none
+/// where a hook parametrizes its test too, gives it a mark of its own, or changes the sets of its
+/// mark in place, and where the call at the place python says made the mark is not given the
+/// mark's own arguments, as a call of a `functools.partial` of it, of `operator.call` or of the
+/// unbound `MarkDecorator.__call__` is not, or is no call of the mark at all, as one of `next` is
+/// whose `map` called the mark
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_places_a_case_at_the_parameter_set_it_came_from() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, "");
+    fs::write(
+        dir.path().join("conftest.py"),
+        "import pytest\n\n\n\
+         @pytest.hookimpl(tryfirst=True)\n\
+         def pytest_generate_tests(metafunc):\n    \
+             for mark in metafunc.definition.iter_markers(\"parametrize\"):\n        \
+                 if \"slow\" in mark.args[1]:\n            \
+                     mark.args[1].remove(\"slow\")\n    \
+             if \"n\" in metafunc.fixturenames:\n        \
+                 metafunc.parametrize(\"n\", [1, 2])\n    \
+             if metafunc.function.__name__ == \"test_marked\":\n        \
+                 metafunc.definition.add_marker(pytest.mark.parametrize(\"q\", [7]))\n",
+    )
+    .unwrap();
+    let text = "import functools\nimport operator\n\nimport pytest\n\n\n\
+                @pytest.mark.parametrize(\n    \"a,b\",\n    [\n        (1, 2),\n        (2, 3),\n    ],\n)\n\
+                def test_eq(a, b):\n    assert a < b\n\n\n\
+                @pytest.mark.parametrize(\"a\", [1])\n\
+                def test_both(a, n):\n    pass\n\n\n\
+                def test_marked(q):\n    pass\n\n\n\
+                @pytest.mark.parametrize(\"s\", [\"slow\", \"fast\"])\n\
+                def test_filtered(s):\n    pass\n\n\n\
+                @pytest.mark.parametrize(\"c\", [10, 20])\n\
+                class TestClass:\n    def test_c(self, c):\n        pass\n\n\n\
+                @pytest.mark.parametrize(\"c\", [30])\n\
+                class TestTakes:\n    test_c = TestClass.test_c\n\n\n\
+                @pytest.mark.parametrize(\"i\", [5, 6])\n\
+                class Base:\n    pass\n\n\n\
+                class TestInherits(Base):\n    def test_i(self, i):\n        pass\n\n\n\
+                @pytest.mark.parametrize(\"r\", [1, 2])\n\
+                def test_replaced(r):\n    pass\n\n\n\
+                test_replaced.pytestmark = [pytest.mark.parametrize(\"r\", [9])]\n\n\n\
+                px = functools.partial(pytest.mark.parametrize, \"p\")\n\n\n\
+                @px([7, 8])\n\
+                def test_partial(p):\n    pass\n\n\n\
+                @operator.call(pytest.mark.parametrize, [\"o\"], [[1], [2]])\n\
+                def test_called(o):\n    pass\n\n\n\
+                @pytest.MarkDecorator.__call__(pytest.mark.parametrize, [\"u\"], [[4], [5]])\n\
+                def test_unbound(u):\n    pass\n\n\n\
+                mw = next(map(pytest.mark.parametrize, [\"w\"], [[1, 2]]), [9, 8])\n\n\n\
+                @mw\n\
+                def test_mapped(w):\n    pass\n";
+    fs::write(dir.path().join("tests/test_p.py"), text).unwrap();
+    let module = "import pytest\n\n\
+                  pytestmark = pytest.mark.parametrize(\"m\", [\"x\", \"y\"])\n\n\n\
+                  def test_m(m):\n    pass\n";
+    fs::write(dir.path().join("tests/test_q.py"), module).unwrap();
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    let mut placed = Vec::new();
+    for file in answer["files"].as_array().into_iter().flatten() {
+        let uri = file["uri"].as_str().unwrap_or_default();
+        let lines: Vec<&str> = if uri.ends_with("test_q.py") {
+            module.lines().collect()
+        } else {
+            text.lines().collect()
+        };
+        placed_cases(&file["tests"], &lines, &mut placed);
+    }
+    let at = |id: &str, text: Option<&str>| (id.to_owned(), text.map(str::to_owned));
+    assert_eq!(
+        placed,
+        [
+            at("test_eq[1-2]", Some("(1, 2)")),
+            at("test_eq[2-3]", Some("(2, 3)")),
+            at("test_both[1-1]", None),
+            at("test_both[2-1]", None),
+            at("test_marked[7]", None),
+            at("test_filtered[fast]", None),
+            at("TestClass::test_c[10]", Some("10")),
+            at("TestClass::test_c[20]", Some("20")),
+            at("TestTakes::test_c[30]", Some("30")),
+            at("TestInherits::test_i[5]", Some("5")),
+            at("TestInherits::test_i[6]", Some("6")),
+            at("test_replaced[9]", Some("9")),
+            at("test_partial[7]", None),
+            at("test_partial[8]", None),
+            at("test_called[1]", None),
+            at("test_called[2]", None),
+            at("test_unbound[4]", None),
+            at("test_unbound[5]", None),
+            at("test_mapped[1]", None),
+            at("test_mapped[2]", None),
+            at("test_m[x]", Some("\"x\"")),
+            at("test_m[y]", Some("\"y\"")),
+        ],
+        "{answer:#}"
+    );
+}
+
 /// what stops pytest before it collects anything, an option of `addopts` it does not take, a
 /// `conftest` that fails to import, or a `pytest_configure` that raises a usage error or exits,
 /// leaves the collection unavailable: every file's tests are read from the text, and the answer
