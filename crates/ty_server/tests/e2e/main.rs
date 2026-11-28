@@ -37,6 +37,7 @@ mod check_workspace;
 mod classified_references;
 mod closed_documents;
 mod code_actions;
+mod code_lenses;
 mod command_line;
 mod commands;
 mod complete_statement;
@@ -1690,6 +1691,17 @@ impl TestServerBuilder {
             .workspace
             .get_or_insert_default()
             .inlay_hint
+            .get_or_insert_default()
+            .refresh_support = Some(enabled);
+        self
+    }
+
+    /// Enable server-requested refreshes for code lenses.
+    pub(crate) fn enable_code_lens_refresh(mut self, enabled: bool) -> Self {
+        self.client_capabilities
+            .workspace
+            .get_or_insert_default()
+            .code_lens
             .get_or_insert_default()
             .refresh_support = Some(enabled);
         self

@@ -45,7 +45,8 @@ use super::generated::{AddedFixtureNames, HookEffects, class_hook_effects, modul
 use super::nodes::test_nodes;
 use super::plugins::{ITEM_HOOK, PluginScope, implements_hook, session_plugins};
 use super::{
-    FixtureLookup, lookup_fixture, marking_classes_of, parametrize_marker, searched_conftests,
+    FixtureLookup, lookup_fixture, marking_classes_of, parametrize_marker, parametrized_names,
+    requested_fixture_names, searched_conftests,
 };
 use crate::types::infer::original_class_type;
 use crate::types::{FunctionType, ProgramEnvironment, infer_definition_types};
@@ -76,6 +77,94 @@ pub(super) fn fixture_closure<'db>(
         closure.extend(closure_at(db, test, node.module, &node.classes)?);
     }
     Some(closure.into_iter().collect())
+}
+
+/// a name pytest autouses a fixture by for a test, with the fixtures it sets up for that name
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub struct AutouseFixture<'db> {
+    pub name: Name,
+    /// the fixture the test finds by the name, then each one a fixture before it overrides by
+    /// asking for its own name, which pytest sets up too
+    pub fixtures: Box<[Definition<'db>]>,
+}
+
+/// the autouse fixtures pytest sets up for `test`, by name in the order of its setup plan's
+/// `fixtures used`, or `None` when they cannot be known: under a node that is not seen, in a
+/// session the checker cannot read, from a scope that may hold an autouse fixture it does not
+/// read, or for a name whose lookup is undetermined
+///
+/// pytest autouses a name, not a fixture: the test looks the name up as it would a parameter, so
+/// a fixture of the same name nearer the test sets up in place of the autouse one, autouse or not.
+/// a name the test asks the fixtures for itself is left out, being in its signature already, and so
+/// is one a `parametrize` mark passes it directly, which `getfixtureclosure` sets no fixture up for.
+/// a parameter with a default asks for nothing, so the name it spells is autoused all the same
+#[salsa::tracked(
+    returns(as_deref),
+    cycle_initial = |_, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(super) fn test_autouse_fixtures<'db>(
+    db: &'db dyn Db,
+    test: FunctionType<'db>,
+) -> Option<Box<[AutouseFixture<'db>]>> {
+    let mut names: FxIndexSet<Name> = FxIndexSet::default();
+    for (node, _) in test_nodes(db, test.definition(db)) {
+        if node.open {
+            return None;
+        }
+        let sessions = session_plugins(db, node.module);
+        if sessions
+            .iter()
+            .any(|session| session.unreadable().is_some())
+        {
+            return None;
+        }
+        let conftests: Vec<ProgramFile<'db>> = searched_conftests(db, node.module)
+            .iter()
+            .map(|(conftest, _)| *conftest)
+            .collect();
+        for scope in serving_scopes(db, &node.classes, node.module, &conftests, sessions)? {
+            names.extend(autouse_fixtures(db, scope)?);
+        }
+    }
+    let parametrized = parametrized_names(db, test);
+    if parametrized.any {
+        return None;
+    }
+    let requested = requested_fixture_names(db, test);
+    names.retain(|name| !requested.contains(name) && !parametrized.may_pass(name));
+    names.sort_unstable();
+
+    let mut autoused = Vec::with_capacity(names.len());
+    for name in names {
+        let mut fixtures: FxIndexSet<Definition<'db>> = FxIndexSet::default();
+        let mut requesters = vec![test];
+        while let Some(requester) = requesters.pop() {
+            match lookup_fixture(db, requester, &name) {
+                FixtureLookup::Found(found) => {
+                    for (fixture, _) in found {
+                        if !fixtures.insert(*fixture) {
+                            continue;
+                        }
+                        if let (requests, Some(function)) = fixture_requests(db, *fixture)?
+                            && requests.contains(&name)
+                        {
+                            requesters.push(function);
+                        }
+                    }
+                }
+                FixtureLookup::Undetermined => return None,
+                FixtureLookup::Request | FixtureLookup::Missing => {}
+            }
+        }
+        if !fixtures.is_empty() {
+            autoused.push(AutouseFixture {
+                name,
+                fixtures: fixtures.into_iter().collect(),
+            });
+        }
+    }
+    Some(autoused.into_boxed_slice())
 }
 
 /// the names pytest computes for `test` collected from `file` under `classes`, or `None` when they

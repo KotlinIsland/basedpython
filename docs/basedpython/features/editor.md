@@ -1862,6 +1862,19 @@ refuse it, and what cannot be reported is left out. what it writes:
     nothing, as a test of the project's file it is in, and of none where that is no file of
     the project's
 
+### the autouse fixtures of a test
+
+`textDocument/codeLens` gives each test pytest collects one lens, on the test's
+first line, its decorators included, naming the autouse fixtures pytest sets up
+for it: `autouse: freeze_time, reset_cache`. which those are is said in
+[pytest support](../frameworks/pytest.md#fixtures-and-dependency-injection).
+its command is `editor.action.showReferences`, with the document, the lens's
+position and the place each fixture is declared, in the order of the names, so
+a client that knows that command goes to the one fixture or offers the several.
+the fixtures are declared in other files, so when a change on disk changes what
+the server answers from, it sends `workspace/codeLens/refresh` to a client that
+supports it
+
 ### what runs a file's tests
 
 each file `by/testItems` answers has a `runner`: `django` for `manage.py test`, and

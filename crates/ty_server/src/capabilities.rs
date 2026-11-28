@@ -56,6 +56,7 @@ bitflags::bitflags! {
         const UNREACHABLE_SEMANTIC_TOKEN_MODIFIER = 1 << 37;
         const WORKSPACE_EDIT_CHANGE_ANNOTATIONS = 1 << 38;
         const WORKSPACE_EDIT_RENAME_FILE = 1 << 39;
+        const CODE_LENS_REFRESH = 1 << 40;
     }
 }
 
@@ -132,6 +133,11 @@ impl ResolvedClientCapabilities {
     /// Returns `true` if the client supports inlay hint refresh.
     pub(crate) const fn supports_inlay_hint_refresh(self) -> bool {
         self.contains(Self::INLAY_HINT_REFRESH)
+    }
+
+    /// Returns `true` if the client supports code lens refresh.
+    pub(crate) const fn supports_code_lens_refresh(self) -> bool {
+        self.contains(Self::CODE_LENS_REFRESH)
     }
 
     /// Returns `true` if the client supports refreshing semantic tokens.
@@ -374,6 +380,13 @@ impl ResolvedClientCapabilities {
             .unwrap_or_default()
         {
             flags |= Self::INLAY_HINT_REFRESH;
+        }
+
+        if workspace
+            .and_then(|workspace| workspace.code_lens.as_ref()?.refresh_support)
+            .unwrap_or_default()
+        {
+            flags |= Self::CODE_LENS_REFRESH;
         }
 
         if workspace

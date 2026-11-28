@@ -61,6 +61,7 @@ mod stub_mapping;
 mod super_members;
 mod symbols;
 mod syntax_outline;
+mod test_lenses;
 mod test_links;
 mod test_runner;
 mod type_hierarchy;
@@ -172,6 +173,7 @@ pub use syntax_outline::{
     OutlineCall, OutlineClause, OutlineList, OutlineModifier, OutlineStatement, OutlineString,
     SyntaxOutline, syntax_outline,
 };
+pub use test_lenses::{AutouseLens, AutouseTarget, autouse_lenses};
 pub use test_links::{NewTest, SubjectTests, TestLink, subject_tests, test_subjects};
 pub use test_runner::{TestRunner, collected_tests, test_runner};
 pub use ty_python_semantic::types::ide_support::InheritedMethodKind;

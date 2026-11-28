@@ -660,6 +660,11 @@ impl Session {
             client.send_request::<lsp_types::InlayHintRefreshRequest>(self, (), |_, ()| {});
         }
 
+        // the autouse fixtures a test's lens names are declared in other files
+        if capabilities.supports_code_lens_refresh() {
+            client.send_request::<lsp_types::CodeLensRefreshRequest>(self, (), |_, ()| {});
+        }
+
         // a synchronized environment is new search paths to watch
         self.update_file_watcher(client);
     }

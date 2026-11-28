@@ -3,9 +3,10 @@ use std::borrow::Cow;
 use lsp_types::{CodeLens, CodeLensParams, CodeLensRequest, Uri};
 use ruff_db::files::FileRange;
 use ty_ide::{
-    DjangoLensAction, django_manage_script, django_python_code_lenses, django_template_code_lenses,
+    DjangoLensAction, autouse_lenses, django_manage_script, django_python_code_lenses,
+    django_template_code_lenses,
 };
-use ty_project::ProjectDatabase;
+use ty_project::{ProjectDatabase, SemanticDb as _};
 
 use crate::document::{FileRangeExt, ToRangeExt};
 use crate::server::api::requests::execute_command::manage_command;
@@ -64,7 +65,7 @@ impl BackgroundDocumentRequestHandler for CodeLensRequestHandler {
         let manage = django_manage_script(db)
             .and_then(|manage| Some(manage.path(db).as_system_path()?.to_path_buf()));
 
-        let lenses: Vec<CodeLens> = lenses
+        let mut lenses: Vec<CodeLens> = lenses
             .into_iter()
             .filter_map(|lens| {
                 let range = lens
@@ -88,21 +89,7 @@ impl BackgroundDocumentRequestHandler for CodeLensRequestHandler {
                             })
                             .collect();
 
-                        // a lens that would navigate nowhere is worse than no lens
-                        if locations.is_empty() {
-                            return None;
-                        }
-
-                        lsp_types::Command {
-                            title: lens.title,
-                            command: SHOW_REFERENCES_COMMAND.to_string(),
-                            tooltip: None,
-                            arguments: Some(vec![
-                                serde_json::to_value(&uri).ok()?,
-                                serde_json::to_value(range.start).ok()?,
-                                serde_json::to_value(&locations).ok()?,
-                            ]),
-                        }
+                        show_references(lens.title, &uri, range, &locations)?
                     }
                 };
 
@@ -114,12 +101,62 @@ impl BackgroundDocumentRequestHandler for CodeLensRequestHandler {
             })
             .collect();
 
+        if !snapshot.is_django_template() {
+            lenses.extend(
+                autouse_lenses(db, db.program_file(file))
+                    .into_iter()
+                    .filter_map(|lens| {
+                        let range = lens
+                            .range
+                            .to_lsp_range(db, file, snapshot.encoding())?
+                            .local_range();
+                        let locations: Vec<lsp_types::Location> = lens
+                            .fixtures
+                            .iter()
+                            .filter_map(|target| {
+                                FileRange::new(target.file, target.range)
+                                    .to_lsp_range(db, snapshot.encoding())?
+                                    .to_location()
+                            })
+                            .collect();
+                        Some(CodeLens {
+                            range,
+                            command: Some(show_references(lens.title(), &uri, range, &locations)?),
+                            data: None,
+                        })
+                    }),
+            );
+        }
+
         if lenses.is_empty() {
             Ok(None)
         } else {
             Ok(Some(lenses))
         }
     }
+}
+
+/// the command of a lens at `range` in the document `uri` that goes to `locations`, or `None` when
+/// there is nowhere to go: a lens that would navigate nowhere is worse than no lens
+fn show_references(
+    title: String,
+    uri: &Uri,
+    range: lsp_types::Range,
+    locations: &[lsp_types::Location],
+) -> Option<lsp_types::Command> {
+    if locations.is_empty() {
+        return None;
+    }
+    Some(lsp_types::Command {
+        title,
+        command: SHOW_REFERENCES_COMMAND.to_string(),
+        tooltip: None,
+        arguments: Some(vec![
+            serde_json::to_value(uri).ok()?,
+            serde_json::to_value(range.start).ok()?,
+            serde_json::to_value(locations).ok()?,
+        ]),
+    })
 }
 
 impl RetriableRequestHandler for CodeLensRequestHandler {}

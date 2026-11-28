@@ -380,6 +380,11 @@ impl FileWatcherCompletion {
             if capabilities.supports_inlay_hint_refresh() {
                 client.send_request::<lsp_types::InlayHintRefreshRequest>(session, (), |_, ()| {});
             }
+
+            // the autouse fixtures a test's lens names are declared in other files
+            if capabilities.supports_code_lens_refresh() {
+                client.send_request::<lsp_types::CodeLensRefreshRequest>(session, (), |_, ()| {});
+            }
         }
 
         if let Some(id) = self.old_id {

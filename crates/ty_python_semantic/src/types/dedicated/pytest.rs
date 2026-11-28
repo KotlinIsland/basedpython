@@ -2387,6 +2387,7 @@ mod value_names;
 
 pub use arguments::ParameterSlot;
 pub(in crate::types) use arguments::requested_fixture_names;
+pub use closure::AutouseFixture;
 pub use collection::{
     CollectedTest, CollectedTestClass, PytestTest, collected_pytest_tests,
     collected_unittest_tests, pytest_tests_in_file,
@@ -2402,6 +2403,25 @@ pub use fixtures::{
 };
 pub use literal_requests::{LiteralFixtureRequest, literal_fixture_requests};
 pub use value_names::{ParametrizeMark, ParametrizedName, parametrize_mark};
+
+/// the autouse fixtures pytest sets up for each test it collects from `file`, by the binding the
+/// test is collected through, in source order. a test whose autouse fixtures cannot be known is
+/// left out, and so is one that has none
+pub fn autouse_fixtures_of_tests<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Vec<(Definition<'db>, &'db [AutouseFixture<'db>])> {
+    pytest_tests_in_file(db, file)
+        .iter()
+        .filter_map(|test| {
+            let function = test.function();
+            let function =
+                crate::types::infer_definition_types(db, function).function_type(function)?;
+            let fixtures = closure::test_autouse_fixtures(db, function)?;
+            (!fixtures.is_empty()).then_some((test.binding(), fixtures))
+        })
+        .collect()
+}
 
 /// whether `definition` declares a fixture pytest certainly asks for on behalf of every test it
 /// serves, as `@pytest.fixture(autouse=True)` does

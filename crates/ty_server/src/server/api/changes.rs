@@ -67,4 +67,9 @@ pub(crate) fn apply(session: &mut Session, client: &Client, changes: &[ChangeEve
     if client_capabilities.supports_inlay_hint_refresh() {
         client.send_request::<types::InlayHintRefreshRequest>(session, (), |_, ()| {});
     }
+
+    // the autouse fixtures a test's lens names are declared in other files
+    if client_capabilities.supports_code_lens_refresh() {
+        client.send_request::<types::CodeLensRefreshRequest>(session, (), |_, ()| {});
+    }
 }
