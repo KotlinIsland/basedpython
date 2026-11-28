@@ -34,6 +34,7 @@ class MarkDecorator:
 class _ParametrizeMarkDecorator(MarkDecorator): ...
 
 class MarkGenerator:
+    asyncio: MarkDecorator
     parametrize: _ParametrizeMarkDecorator
     skip: MarkDecorator
     usefixtures: MarkDecorator
@@ -102,14 +103,66 @@ fn server(files: &[(&str, &str)]) -> Result<TestServer> {
     server_with_pytest("(9, 2, 0)", files)
 }
 
+/// the `site-packages` directory of the environment of the project [`server_with_pytest`] makes,
+/// relative to the project
+fn site_packages() -> &'static SystemPath {
+    SystemPath::new(if cfg!(windows) {
+        "env/Lib/site-packages"
+    } else {
+        "env/lib/python3.13/site-packages"
+    })
+}
+
+/// a project whose environment holds a pytest 9.2 and the pytest-asyncio release `version`, whose
+/// plugin pytest loads through its `pytest11` entry point, with `test_async.py`, `test_cases.py`
+/// and the given other files
+fn server_with_asyncio(version: &str, files: &[(&str, &str)]) -> Result<TestServer> {
+    let package = site_packages().join("pytest_asyncio/__init__.py");
+    let plugin = site_packages().join("pytest_asyncio/plugin.py");
+    let dist_info = site_packages().join(format!("pytest_asyncio-{version}.dist-info"));
+    let entry_points = dist_info.join("entry_points.txt");
+    let metadata = dist_info.join("METADATA");
+    let metadata_text =
+        format!("Metadata-Version: 2.4\nName: pytest-asyncio\nVersion: {version}\n");
+    let mut all = vec![
+        (package.as_str(), ""),
+        (
+            plugin.as_str(),
+            "def pytest_generate_tests(metafunc):\n    pass\n",
+        ),
+        (
+            entry_points.as_str(),
+            "[pytest11]\nasyncio = pytest_asyncio.plugin\n",
+        ),
+        (metadata.as_str(), metadata_text.as_str()),
+        ("test_async.py", ASYNC_TEST),
+    ];
+    all.extend_from_slice(files);
+    server(&all)
+}
+
+const ASYNC_TEST: &str = r#"import pytest
+
+@pytest.mark.parametrize("x", [1, 2])
+def test_sync(x): ...
+
+@pytest.mark.parametrize("x", [1, 2])
+async def test_unmarked(x): ...
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("x", [1, 2])
+async def test_marked(x): ...
+
+class TestClass:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("y", [3, 4])
+    async def test_method(self, y): ...
+"#;
+
 /// a project whose environment holds the pytest whose `version_tuple` is `version`, with
 /// `test_cases.py` and the given other files
 fn server_with_pytest(version: &str, files: &[(&str, &str)]) -> Result<TestServer> {
-    let site_packages = SystemPath::new(if cfg!(windows) {
-        "project/env/Lib/site-packages"
-    } else {
-        "project/env/lib/python3.13/site-packages"
-    });
+    let site_packages = SystemPath::new("project").join(site_packages());
     let mut builder = TestServerBuilder::new()?
         .with_workspace(SystemPath::new("project"), None)?
         .with_file(
@@ -412,5 +465,170 @@ def test_called(x): ...
     test_mismatched
     test_called
     ");
+    Ok(())
+}
+
+/// pytest-asyncio's `pytest_generate_tests` parametrizes an asynchronous test only by the loop
+/// factories a `pytest_asyncio_loop_factories` hook gives, so with none implemented every test,
+/// asynchronous or not, lists its cases, in either of its modes
+#[test]
+fn pytest_asyncio_without_loop_factories_lists_every_case() -> Result<()> {
+    let mut strict = server_with_asyncio("1.5.0", &[])?;
+    let mut auto = server_with_asyncio(
+        "1.4.0",
+        &[("pytest.ini", "[pytest]\nasyncio_mode = auto\n")],
+    )?;
+    insta::assert_snapshot!(format!(
+        "{}\n{}",
+        listing_of(&mut strict, "test_async.py"),
+        listing_of(&mut auto, "test_async.py")
+    ));
+    Ok(())
+}
+
+/// a `pytest_asyncio_loop_factories` hook has pytest-asyncio parametrize each asynchronous test it
+/// reads the `asyncio` mark of, which its strict mode does only for a test with one, so those list
+/// no cases while every other test lists its own
+#[test]
+fn loop_factories_hide_the_cases_of_asynchronous_tests() -> Result<()> {
+    let conftest = (
+        "conftest.py",
+        "def pytest_asyncio_loop_factories(config, item):\n    return None\n",
+    );
+    let mut strict = server_with_asyncio("1.5.0", &[conftest])?;
+    let mut auto = server_with_asyncio(
+        "1.5.0",
+        &[conftest, ("pytest.ini", "[pytest]\nasyncio_mode = auto\n")],
+    )?;
+    insta::assert_snapshot!(format!(
+        "{}\n{}",
+        listing_of(&mut strict, "test_async.py"),
+        listing_of(&mut auto, "test_async.py")
+    ));
+    Ok(())
+}
+
+/// pytest-asyncio fails the collection of a module whose asynchronous test has an `asyncio` mark
+/// it refuses, such as one selecting loop factories while no hook gives any, so no test of that
+/// module lists its cases, while those of other modules do
+#[test]
+fn an_asyncio_mark_pytest_asyncio_refuses_hides_the_cases_of_its_module() -> Result<()> {
+    let mut server = server_with_asyncio(
+        "1.5.0",
+        &[(
+            "test_refused.py",
+            r#"import pytest
+
+@pytest.mark.parametrize("x", [1, 2])
+def test_sync(x): ...
+
+@pytest.mark.asyncio(loop_factories=["uvloop"])
+async def test_selecting(): ...
+"#,
+        )],
+    )?;
+    insta::assert_snapshot!(format!(
+        "{}\n{}",
+        listing_of(&mut server, "test_refused.py"),
+        listing_of(&mut server, "test_async.py")
+    ));
+    Ok(())
+}
+
+/// the `pytest_generate_tests` of a pytest-asyncio older than 1.4 works otherwise, and that of a
+/// release after 1.5 is not known, so either hides the cases of every test
+#[test]
+fn another_pytest_asyncio_hides_every_case() -> Result<()> {
+    let mut older = server_with_asyncio("1.0.0", &[])?;
+    let mut newer = server_with_asyncio("1.6.0", &[])?;
+    insta::assert_snapshot!(format!(
+        "{}\n{}",
+        listing_of(&mut older, "test_async.py"),
+        listing_of(&mut newer, "test_async.py")
+    ));
+    Ok(())
+}
+
+/// pytest-asyncio's `pytest_configure` aborts the session for a default loop scope it does not
+/// take, so no test lists its cases under such a configuration: `fixture-scope` it takes for the
+/// fixtures' one from 1.5 only
+#[test]
+fn a_loop_scope_pytest_asyncio_refuses_hides_every_case() -> Result<()> {
+    let ini = |options: &str| format!("[pytest]\n{options}\n");
+    let fixture_scope = ini("asyncio_default_fixture_loop_scope = fixture-scope");
+    let fixture_bogus = ini("asyncio_default_fixture_loop_scope = bogus");
+    let test_bogus = ini(
+        "asyncio_default_fixture_loop_scope = function\nasyncio_default_test_loop_scope = bogus",
+    );
+    let mut taken = server_with_asyncio("1.5.0", &[("pytest.ini", &fixture_scope)])?;
+    let mut fixture = server_with_asyncio("1.5.0", &[("pytest.ini", &fixture_bogus)])?;
+    let mut test = server_with_asyncio("1.5.0", &[("pytest.ini", &test_bogus)])?;
+    let mut older = server_with_asyncio("1.4.0", &[("pytest.ini", &fixture_scope)])?;
+    insta::assert_snapshot!(format!(
+        "{}\n{}\n{}\n{}",
+        listing_of(&mut taken, "test_async.py"),
+        listing_of(&mut fixture, "test_async.py"),
+        listing_of(&mut test, "test_async.py"),
+        listing_of(&mut older, "test_async.py")
+    ));
+    Ok(())
+}
+
+/// pytest applies the warning filters of its configuration while pytest-asyncio configures and
+/// collects. one making an error of the warning of an unset default fixture loop scope aborts the
+/// session, unless a later filter ignores it, and one making an error of the warning of an
+/// asynchronous generator test pytest-asyncio runs fails its module, which in strict mode is one
+/// with an `asyncio` mark
+#[test]
+fn warnings_made_errors_hide_the_cases_pytest_asyncio_may_stop() -> Result<()> {
+    let generators = (
+        "test_generators.py",
+        r#"import pytest
+
+@pytest.mark.parametrize("x", [1, 2])
+def test_sync(x): ...
+
+async def test_generator():
+    yield
+"#,
+    );
+    let marked = (
+        "test_marked.py",
+        r#"import pytest
+
+@pytest.mark.parametrize("x", [1, 2])
+def test_sync(x): ...
+
+@pytest.mark.asyncio
+async def test_generator():
+    yield
+"#,
+    );
+    let mut unset = server_with_asyncio(
+        "1.5.0",
+        &[("pytest.ini", "[pytest]\nfilterwarnings = error\n")],
+    )?;
+    let mut ignored = server_with_asyncio(
+        "1.5.0",
+        &[(
+            "pytest.ini",
+            "[pytest]\nfilterwarnings =\n    error\n    ignore::pytest.PytestDeprecationWarning\n",
+        )],
+    )?;
+    let set = "asyncio_default_fixture_loop_scope = function\naddopts = -W error";
+    let auto = format!("[pytest]\n{set}\nasyncio_mode = auto\n");
+    let strict = format!("[pytest]\n{set}\n");
+    let mut auto = server_with_asyncio("1.5.0", &[("pytest.ini", &auto), generators, marked])?;
+    let mut strict = server_with_asyncio("1.5.0", &[("pytest.ini", &strict), generators, marked])?;
+    insta::assert_snapshot!(format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        listing_of(&mut unset, "test_async.py"),
+        listing_of(&mut ignored, "test_async.py"),
+        listing_of(&mut auto, "test_generators.py"),
+        listing_of(&mut auto, "test_async.py"),
+        listing_of(&mut strict, "test_generators.py"),
+        listing_of(&mut strict, "test_marked.py"),
+        listing_of(&mut strict, "test_async.py")
+    ));
     Ok(())
 }

@@ -60,9 +60,9 @@ use ruff_python_ast::name::Name;
 use ruff_python_stdlib::identifiers::{is_identifier_continuation, is_identifier_start};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{
-    EntryPoint, ImportingFile, KnownModule, ModuleName, SysPathAdditions, entry_point_index,
-    file_to_module, is_regular_package_at, resolve_module, resolve_real_module_confident,
-    resolve_real_module_with_sys_path_additions,
+    DistributionName, EntryPoint, ImportingFile, KnownModule, ModuleName, SysPathAdditions,
+    entry_point_index, file_to_module, installed_distribution_version, is_regular_package_at,
+    resolve_module, resolve_real_module_confident, resolve_real_module_with_sys_path_additions,
 };
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::ScopeId;
@@ -71,11 +71,12 @@ use ty_python_core::{Program, ProgramFile, global_scope, place_table, use_def_ma
 
 use super::COLLECTED_EXTENSIONS;
 use super::config::{
-    AsyncioMode, ConfiguredControls, IdOptions, ImportMode, PluginArgument, PytestConfiguration,
-    project_root, pytest_configurations,
+    AsyncioMode, AsyncioOptions, ConfiguredControls, IdOptions, ImportMode, IssuedWarning,
+    PluginArgument, PytestConfiguration, project_root, pytest_configurations,
 };
 use super::fixtures::{end_of_scope_definition, is_unresolved_import};
-use super::generated::{GeneratedArguments, module_generated_arguments};
+use super::generated::{GENERATE_TESTS_HOOK, GeneratedArguments, module_generated_arguments};
+use super::marks::MarkArguments;
 use crate::Db;
 use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
 use crate::types::infer::original_class_type;
@@ -115,8 +116,14 @@ pub(super) struct SessionPlugins<'db> {
     /// when they are not known
     usefixtures: Option<Box<[Name]>>,
     /// whether a plugin other than pytest's own may parametrize a test or give its cases ids:
-    /// it implements `pytest_generate_tests` or `pytest_make_parametrize_id`
+    /// it implements `pytest_generate_tests` or `pytest_make_parametrize_id`, other than the
+    /// `pytest_generate_tests` of pytest-asyncio that `asyncio_cases` describes
     case_hooks: bool,
+    /// which tests pytest-asyncio's `pytest_generate_tests` may parametrize
+    asyncio_cases: AsyncioCases,
+    /// whether a plugin other than pytest's own implements `pytest_asyncio_loop_factories`
+    loop_factories: bool,
+    asyncio_stops: AsyncioStops,
     /// the options of the configuration that decide the ids of a parametrized test's cases,
     /// `None` when the configuration cannot be read
     ids: Option<IdOptions>,
@@ -157,6 +164,61 @@ pub(super) enum AsyncioItems {
     Marked,
     /// every coroutine or asynchronous generator test, in its auto mode or a mode that is not known
     All,
+}
+
+/// which tests pytest-asyncio's `pytest_generate_tests` hook reads the `asyncio` mark of, and may
+/// parametrize
+///
+/// in pytest-asyncio 1.4 and 1.5 the hook returns at once for a test that is not a coroutine or an
+/// asynchronous generator function, and for one without an `asyncio` mark, which its auto mode
+/// gives every such test. it then reads the test's nearest `asyncio` mark, failing the collector of
+/// the test for one it refuses (see `_parse_asyncio_marker`), and parametrizes the test by the loop
+/// factories the `pytest_asyncio_loop_factories` hooks serving it give, only when such a hook is
+/// implemented. a test whose collector may fail lists no cases, nor does any other test of its
+/// module, as the collector may be the module's. the hook of an earlier version works otherwise,
+/// and one of a later version is not known, so either is a hook that may parametrize any test
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, get_size2::GetSize)]
+pub(super) enum AsyncioCases {
+    /// none: the plugin is not registered, or does not implement the hook
+    #[default]
+    None,
+    /// those that have an `asyncio` mark, in its strict mode
+    Marked,
+    /// every coroutine or asynchronous generator test, in its auto mode
+    All,
+}
+
+/// whether pytest-asyncio's `pytest_generate_tests` hook, as [`AsyncioCases`] describes it, accepts
+/// an `asyncio` mark given `arguments` while no `pytest_asyncio_loop_factories` hook is
+/// implemented: it fails the collection of the test's module for a positional argument, a keyword
+/// other than `loop_scope`, `scope` and `loop_factories`, a scope that is not one, or any
+/// `loop_factories` (`_parse_asyncio_marker`). `scope` it warns of as deprecated, and a warnings
+/// filter may make that warning an error
+pub(super) fn asyncio_accepts_mark(arguments: &MarkArguments<'_, '_>) -> bool {
+    !arguments.is_unreadable()
+        && arguments.positional().is_empty()
+        && arguments.keyword_names().all(|name| name == "loop_scope")
+        && match arguments.keyword("loop_scope") {
+            None | Some((_, ast::Expr::NoneLiteral(_))) => true,
+            Some((_, ast::Expr::StringLiteral(scope))) => matches!(
+                scope.value.to_str(),
+                "function" | "class" | "module" | "package" | "session"
+            ),
+            Some(_) => false,
+        }
+}
+
+/// what of pytest-asyncio 1.4 and 1.5 may stop pytest collecting tests in a session, beyond the
+/// `asyncio` marks their `pytest_generate_tests` refuses
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, get_size2::GetSize)]
+struct AsyncioStops {
+    /// its `pytest_configure` may abort the session, which then collects nothing (see
+    /// [`AsyncioOptions::may_abort_configure`])
+    configure: bool,
+    /// the warning filters may make an error of the warning it issues while it collects an
+    /// asynchronous generator test it runs, which fails the test's collector (see
+    /// [`ASYNC_GENERATOR_WARNING`])
+    generator_warning: bool,
 }
 
 /// which asynchronous fixtures pytest-asyncio is known to run in a session, which it awaits
@@ -214,10 +276,34 @@ impl<'db> SessionPlugins<'db> {
         self.usefixtures.as_deref()
     }
 
-    /// whether a plugin other than pytest's own may parametrize a test or give its cases ids. a
-    /// `conftest.py` may too
+    /// whether a plugin other than pytest's own may parametrize a test or give its cases ids,
+    /// other than as [`Self::asyncio_cases`] says pytest-asyncio's hook does. a `conftest.py` may
+    /// too
     pub(super) fn has_case_hooks(&self) -> bool {
         self.case_hooks
+    }
+
+    /// which tests pytest-asyncio's `pytest_generate_tests` hook may parametrize
+    pub(super) fn asyncio_cases(&self) -> AsyncioCases {
+        self.asyncio_cases
+    }
+
+    /// whether a plugin other than pytest's own implements `pytest_asyncio_loop_factories`, through
+    /// which pytest-asyncio parametrizes a test. a `conftest.py` may too
+    pub(super) fn has_loop_factories(&self) -> bool {
+        self.loop_factories
+    }
+
+    /// whether pytest-asyncio's `pytest_configure` may abort the session, which then collects
+    /// nothing
+    pub(super) fn asyncio_aborts(&self) -> bool {
+        self.asyncio_stops.configure
+    }
+
+    /// whether the warning filters may make an error of the warning pytest-asyncio issues while it
+    /// collects an asynchronous generator test it runs, which fails the test's collector
+    pub(super) fn asyncio_generator_warning_raises(&self) -> bool {
+        self.asyncio_stops.generator_warning
     }
 
     /// the options of the configuration that decide the ids of a parametrized test's cases, `None`
@@ -414,6 +500,19 @@ fn session<'db>(
             .map(|names| names.into_iter().map(Name::new).collect()),
         None => Some(Box::default()),
     };
+    if plugins.asyncio_cases != AsyncioCases::None
+        && let Some(release) = installed_loop_factory_release(db, request_file.program(db))
+    {
+        let default = AsyncioOptions::default();
+        let options = configuration
+            .options
+            .map_or(&default, |options| &options.asyncio);
+        plugins.asyncio_stops = AsyncioStops {
+            configure: options
+                .may_abort_configure(release.fixture_scopes(), &release.unset_scope_warning()),
+            generator_warning: options.filters.may_raise(&ASYNC_GENERATOR_WARNING),
+        };
+    }
     plugins
 }
 
@@ -584,7 +683,7 @@ impl<'db> Session<'db> {
             // `PytestPluginManager.register` considers a module's own `pytest_plugins`
             PluginScope::Module(file) => self.consider_module(file),
             PluginScope::Class(_) => {
-                if implements_hook(self.db, scope, "pytest_generate_tests") {
+                if implements_hook(self.db, scope, GENERATE_TESTS_HOOK) {
                     self.mark_unreadable(UnreadablePlugin::GeneratesArguments(name.into()));
                 }
             }
@@ -1012,22 +1111,64 @@ impl<'db> Session<'db> {
         hooks
     }
 
+    /// which tests pytest-asyncio's `pytest_generate_tests` hook may parametrize under `mode`,
+    /// with the plugin whose hook that is, or `None` when the hook may parametrize any test: its
+    /// version is not one [`AsyncioCases`] describes, or its mode is not known, which includes
+    /// one pytest-asyncio refuses
+    fn asyncio_cases(&self, mode: AsyncioMode) -> Option<(AsyncioCases, Option<PluginScope<'db>>)> {
+        let Some(asyncio) = self
+            .known_module_file(KnownModule::PytestAsyncioPlugin)
+            .map(PluginScope::Module)
+        else {
+            return Some((AsyncioCases::None, None));
+        };
+        let registered = self.registrations.iter().any(|registration| {
+            registration.registered
+                && registration.provenance != Provenance::Core
+                && registration.scope == asyncio
+        });
+        if !registered || !implements_hook(self.db, asyncio, GENERATE_TESTS_HOOK) {
+            return Some((AsyncioCases::None, None));
+        }
+        installed_loop_factory_release(self.db, self.program)?;
+        match mode {
+            AsyncioMode::Strict => Some((AsyncioCases::Marked, Some(asyncio))),
+            AsyncioMode::Auto => Some((AsyncioCases::All, Some(asyncio))),
+            AsyncioMode::Unknown => None,
+        }
+    }
+
     /// whether a registered plugin other than pytest's own implements a hook that may parametrize
-    /// a test or give its cases ids
-    fn case_hooks(&self) -> bool {
+    /// a test or give its cases ids, other than the `pytest_generate_tests` of `asyncio`
+    fn case_hooks(&self, asyncio: Option<PluginScope<'db>>) -> bool {
         self.registrations.iter().any(|registration| {
             registration.registered
                 && registration.provenance != Provenance::Core
-                && CASE_HOOKS
-                    .iter()
-                    .any(|hook| implements_hook(self.db, registration.scope, hook))
+                && CASE_HOOKS.iter().any(|hook| {
+                    !(*hook == GENERATE_TESTS_HOOK && Some(registration.scope) == asyncio)
+                        && implements_hook(self.db, registration.scope, hook)
+                })
+        })
+    }
+
+    /// whether a registered plugin other than pytest's own implements
+    /// `pytest_asyncio_loop_factories`
+    fn loop_factories(&self) -> bool {
+        self.registrations.iter().any(|registration| {
+            registration.registered
+                && registration.provenance != Provenance::Core
+                && implements_hook(self.db, registration.scope, LOOP_FACTORIES_HOOK)
         })
     }
 
     fn finish(self, asyncio_mode: AsyncioMode) -> SessionPlugins<'db> {
         let awaited_fixtures = self.awaited_fixtures(asyncio_mode);
         let item_hooks = self.item_hooks(asyncio_mode);
-        let case_hooks = self.case_hooks();
+        let (case_hooks, asyncio_cases) = match self.asyncio_cases(asyncio_mode) {
+            Some((asyncio_cases, asyncio)) => (self.case_hooks(asyncio), asyncio_cases),
+            None => (true, AsyncioCases::None),
+        };
+        let loop_factories = self.loop_factories();
         // the groups go latest first, while the plugins within one keep the index's order
         let groups: Vec<Box<[PluginScope<'db>]>> = self
             .registrations
@@ -1053,6 +1194,9 @@ impl<'db> Session<'db> {
             conftests: Box::default(),
             usefixtures: Some(Box::default()),
             case_hooks,
+            asyncio_cases,
+            loop_factories,
+            asyncio_stops: AsyncioStops::default(),
             ids: Some(IdOptions::default()),
             before_pytest_9: false,
         }
@@ -1060,7 +1204,123 @@ impl<'db> Session<'db> {
 }
 
 /// the hooks through which a plugin may parametrize a test, or give its cases ids
-pub(super) const CASE_HOOKS: [&str; 2] = ["pytest_generate_tests", "pytest_make_parametrize_id"];
+pub(super) const CASE_HOOKS: [&str; 2] = [GENERATE_TESTS_HOOK, "pytest_make_parametrize_id"];
+
+/// pytest-asyncio's hook giving the loop factories it parametrizes a test by (see
+/// [`AsyncioCases`])
+pub(super) const LOOP_FACTORIES_HOOK: &str = "pytest_asyncio_loop_factories";
+
+/// a release of pytest-asyncio whose `pytest_generate_tests` hook [`AsyncioCases`] describes
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+enum LoopFactoryRelease {
+    /// 1.4
+    V1_4,
+    /// 1.5
+    V1_5,
+}
+
+impl LoopFactoryRelease {
+    /// the release a version of pytest-asyncio is, as its distribution's `METADATA` spells it: a
+    /// final release of 1.4 or 1.5, whose version is numbers alone, not a pre-release, a
+    /// development or post release, or one with a local label
+    fn of_version(version: &str) -> Option<Self> {
+        if !version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return None;
+        }
+        let mut parts = version.split('.');
+        match (parts.next(), parts.next()) {
+            (Some("1"), Some("4")) => Some(Self::V1_4),
+            (Some("1"), Some("5")) => Some(Self::V1_5),
+            _ => None,
+        }
+    }
+
+    /// the values `pytest_configure` takes for `asyncio_default_fixture_loop_scope` beyond the
+    /// scopes
+    fn fixture_scopes(self) -> &'static [&'static str] {
+        match self {
+            Self::V1_4 => &[],
+            Self::V1_5 => &["fixture-scope"],
+        }
+    }
+
+    /// the warning `pytest_configure` issues when `asyncio_default_fixture_loop_scope` is unset
+    /// (`_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET`)
+    fn unset_scope_warning(self) -> IssuedWarning<'static> {
+        IssuedWarning {
+            categories: &[
+                "Warning",
+                "UserWarning",
+                "DeprecationWarning",
+                "pytest.PytestWarning",
+                "pytest.PytestDeprecationWarning",
+                "_pytest.warning_types.PytestWarning",
+                "_pytest.warning_types.PytestDeprecationWarning",
+            ],
+            message: match self {
+                Self::V1_4 => {
+                    "The configuration option \"asyncio_default_fixture_loop_scope\" is unset.\n\
+                     The event loop scope for asynchronous fixtures will default to the \"fixture\" \
+                     caching scope. Future versions of pytest-asyncio will default the loop scope \
+                     for asynchronous fixtures to \"function\" scope. Set the default fixture loop \
+                     scope explicitly in order to avoid unexpected behavior in the future. Valid \
+                     fixture loop scopes are: \"function\", \"class\", \"module\", \"package\", \
+                     \"session\"\n"
+                }
+                Self::V1_5 => {
+                    "The configuration option \"asyncio_default_fixture_loop_scope\" is unset.\n\
+                     The event loop scope for asynchronous fixtures will default to the fixture \
+                     scope. Future versions of pytest-asyncio will default the loop scope for \
+                     asynchronous fixtures to \"function\" scope. Set the default fixture loop \
+                     scope explicitly in order to avoid unexpected behavior in the future. Valid \
+                     fixture loop scopes are: \"function\", \"class\", \"module\", \"package\", \
+                     \"session\". Set it to \"fixture-scope\" to keep the current behavior.\n"
+                }
+            },
+            message_complete: true,
+            module: Some("pytest_asyncio.plugin"),
+        }
+    }
+}
+
+/// the warning pytest-asyncio 1.4 and 1.5 issue through the item of an asynchronous generator test
+/// they run as they collect it (`AsyncGenerator._from_function`), whose message ends with the
+/// test's name. `Node.warn` issues it from the module named after the test's file
+const ASYNC_GENERATOR_WARNING: IssuedWarning<'static> = IssuedWarning {
+    categories: &[
+        "Warning",
+        "UserWarning",
+        "pytest.PytestWarning",
+        "pytest.PytestCollectionWarning",
+        "_pytest.warning_types.PytestWarning",
+        "_pytest.warning_types.PytestCollectionWarning",
+    ],
+    message: "Tests based on asynchronous generators are not supported. ",
+    message_complete: false,
+    module: None,
+};
+
+/// the release of the installed pytest-asyncio, as the `METADATA` of its distribution records it,
+/// where it is one [`AsyncioCases`] describes. its version is read there because pytest-asyncio
+/// 1.1 and later records it nowhere else
+#[salsa::tracked(returns(copy), heap_size = ruff_memory_usage::heap_size)]
+fn installed_loop_factory_release<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> Option<LoopFactoryRelease> {
+    let module = resolve_real_module_confident(
+        db,
+        program.resolver_environment(db),
+        &KnownModule::PytestAsyncioPlugin.name(),
+    )
+    .filter(|module| module.is_known(db, KnownModule::PytestAsyncioPlugin))?;
+    let version =
+        installed_distribution_version(db, module, &DistributionName::new("pytest-asyncio"))?;
+    LoopFactoryRelease::of_version(&version)
+}
 
 /// the hook through which a plugin may set a fixture up in pytest's place
 pub(super) const FIXTURE_SETUP_HOOK: &str = "pytest_fixture_setup";
@@ -1530,4 +1790,38 @@ pub(super) fn module_hook_definitions<'db>(
         }
     }
     Some(definitions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LoopFactoryRelease;
+
+    #[test]
+    fn a_loop_factory_release_is_a_final_release_of_1_4_or_1_5() {
+        for (version, release) in [
+            ("1.4.0", Some(LoopFactoryRelease::V1_4)),
+            ("1.4.2", Some(LoopFactoryRelease::V1_4)),
+            ("1.5.0", Some(LoopFactoryRelease::V1_5)),
+            ("1.5", Some(LoopFactoryRelease::V1_5)),
+            ("1.5.0.1", Some(LoopFactoryRelease::V1_5)),
+            ("1.3.0", None),
+            ("1.6.0", None),
+            ("2.5.0", None),
+            ("1", None),
+            ("1.5.0rc1", None),
+            ("1.5.0a1", None),
+            ("1.5.0.dev3", None),
+            ("1.5.0.post1", None),
+            ("1.5.0+local", None),
+            ("1.5.", None),
+            ("1..5", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                LoopFactoryRelease::of_version(version),
+                release,
+                "{version}"
+            );
+        }
+    }
 }

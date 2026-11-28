@@ -1,0 +1,14 @@
+---
+source: crates/ty_server/tests/e2e/test_cases.rs
+expression: "format!(\"{}\\n{}\", listing_of(&mut older, \"test_async.py\"),\nlisting_of(&mut newer, \"test_async.py\"))"
+---
+test_sync
+test_unmarked
+test_marked
+TestClass
+  TestClass::test_method
+test_sync
+test_unmarked
+test_marked
+TestClass
+  TestClass::test_method

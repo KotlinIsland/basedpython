@@ -1918,6 +1918,21 @@ parameter set, which fails the module, a decorator that may change the test, a m
 parametrizing with a scope wider than the function, whose cases pytest reorders across tests,
 more than one parametrized fixture, or a pytest older than 9.1
 
+pytest-asyncio's own `pytest_generate_tests` is read rather than run, for its releases 1.4 and
+1.5: it parametrizes an `async` test only by the loop factories a
+`pytest_asyncio_loop_factories` hook gives. with no such hook every test lists its cases, and with
+one an `async` test pytest-asyncio runs lists none, while every other test still lists its own. any
+other release of pytest-asyncio hides every case
+
+what may have pytest-asyncio stop pytest collecting tests hides their cases too. an `asyncio` mark
+on an `async` test given anything but a `loop_scope` naming a scope may fail the collection of the
+test's module or class, and an asynchronous generator test pytest-asyncio runs fails it where
+`filterwarnings` or a `-W` of `addopts` may make an error of the warning it issues: no test of such
+a module lists its cases. a configuration whose `asyncio_default_fixture_loop_scope` or
+`asyncio_default_test_loop_scope` is not one pytest-asyncio takes, or whose `asyncio_default_fixture_loop_scope` is
+unset while the warning pytest-asyncio issues of that may be made an error, aborts the session, so
+no test lists its cases under it
+
 ### what runs a file's tests
 
 each file `by/testItems` answers has a `runner`: `django` for `manage.py test`, and

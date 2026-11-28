@@ -638,6 +638,47 @@ fn parse_entry_points(text: &str) -> impl Iterator<Item = (&str, EntryPoint)> {
         })
 }
 
+/// the version the `METADATA` of `distribution` gives, where it is installed into
+/// the `site-packages` directory `module` was resolved from
+///
+/// `None` unless the module came from a `site-packages` search path, that
+/// directory holds exactly one `.dist-info` directory of the distribution, and
+/// its `METADATA` has a `Version` field: a second one is left behind by an
+/// install that did not finish, and which of the two describes the installed
+/// files is not recorded
+pub fn installed_distribution_version<'db>(
+    db: &'db dyn Db,
+    module: Module<'db>,
+    distribution: &DistributionName,
+) -> Option<Box<str>> {
+    let search_path = module.search_path(db)?;
+    if !search_path.is_site_packages() {
+        return None;
+    }
+    let site_packages = search_path.as_system_path()?;
+    let listing = directory_listing(db, site_packages).ok()?;
+    let mut dist_infos = listing.iter().filter(|(name, file_type)| {
+        file_type.is_directory()
+            && distribution_name_from_dist_info(name).as_ref() == Some(distribution)
+    });
+    let (name, _) = dist_infos.next()?;
+    if dist_infos.next().is_some() {
+        return None;
+    }
+    let metadata = system_path_to_file(db, site_packages.join(name).join("METADATA")).ok()?;
+    metadata_version(&source_text(db, metadata)).map(Box::from)
+}
+
+/// the `Version` field of a `METADATA` file, whose fields end at the first empty
+/// line, as [`required_distributions`] reads them
+fn metadata_version(metadata: &str) -> Option<&str> {
+    metadata
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| Some(line.strip_prefix("Version:")?.trim()))
+}
+
 /// The distribution a `<name>-<version>.dist-info` directory belongs to.
 ///
 /// The escaping a wheel applies to the name (`absl-py` becomes `absl_py`) is not
@@ -1083,6 +1124,20 @@ Requires-Dist: not-a-field-down-here
 ";
 
             assert_eq!(required(metadata), ["numpy", "python-dateutil"]);
+        }
+
+        #[test]
+        fn the_version_is_read_from_the_fields_alone() {
+            let metadata = "\
+Metadata-Version: 2.4
+Name: pytest-asyncio
+Version: 1.5.0
+
+Version: 0.0.1
+";
+
+            assert_eq!(metadata_version(metadata), Some("1.5.0"));
+            assert_eq!(metadata_version("Name: x\n\nVersion: 1.0\n"), None);
         }
 
         #[test]

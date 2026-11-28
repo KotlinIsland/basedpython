@@ -42,7 +42,7 @@ use crate::types::infer::function_known_decorators;
 use crate::types::{ClassBase, ClassLiteral, ProgramEnvironment, Type, may_exist_at_runtime};
 
 /// the name pytest and pluggy call the hook by
-const HOOK: &str = "pytest_generate_tests";
+pub(super) const GENERATE_TESTS_HOOK: &str = "pytest_generate_tests";
 
 /// the argument pluggy passes the hook, by the name of its parameter
 const METAFUNC: &str = "metafunc";
@@ -152,14 +152,14 @@ pub(super) fn module_hook_effects<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Option<HookEffects> {
-    let binds = super::plugins::binds_symbol(db, file, HOOK);
+    let binds = super::plugins::binds_symbol(db, file, GENERATE_TESTS_HOOK);
     let specnamed = super::plugins::specnamed_hooks(db, file);
-    if !binds && specnamed.implementing(HOOK).next().is_none() {
+    if !binds && specnamed.implementing(GENERATE_TESTS_HOOK).next().is_none() {
         return None;
     }
     let mut effects = HookEffects::none();
     if binds {
-        let Some(resolution) = definitions_for_module_global(db, file, HOOK) else {
+        let Some(resolution) = definitions_for_module_global(db, file, GENERATE_TESTS_HOOK) else {
             return Some(HookEffects::any());
         };
         for &definition in resolution.definitions() {
@@ -170,7 +170,7 @@ pub(super) fn module_hook_effects<'db>(
         }
     }
     // a function a `hookimpl(specname=...)` decorator registers under the hook
-    for definition in specnamed.implementing(HOOK) {
+    for definition in specnamed.implementing(GENERATE_TESTS_HOOK) {
         effects = effects.union(hook_effects(db, definition));
     }
     Some(effects)
@@ -209,7 +209,7 @@ pub(super) fn class_hook_effects<'db>(
         let body = base.body_scope(db);
         let table = place_table(db, body);
         let Some(symbol) = table
-            .symbol_id(HOOK)
+            .symbol_id(GENERATE_TESTS_HOOK)
             .filter(|symbol| table.symbol(*symbol).is_bound())
         else {
             continue;

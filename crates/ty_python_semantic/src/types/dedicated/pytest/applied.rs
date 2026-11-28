@@ -20,6 +20,7 @@ use ty_python_core::scope::ScopeId;
 use ty_python_core::{ProgramFile, SemanticIndex, semantic_index};
 
 use super::marks::{self, MarkReading};
+use super::plugins::asyncio_accepts_mark;
 use crate::Db;
 use crate::types::{ClassBase, KnownClass, ProgramEnvironment, Type};
 
@@ -29,6 +30,9 @@ pub(super) struct AppliedMarks {
     /// whether one of them may have pytest skip a test before it sets the test's fixtures up (see
     /// [`super::mark_may_skip`])
     pub(super) may_skip: bool,
+    /// whether one of them may be an `asyncio` mark pytest-asyncio refuses (see
+    /// [`super::plugins::asyncio_accepts_mark`])
+    pub(super) may_refuse_asyncio: bool,
     /// the names of the marks, sorted, `None` when they may be any
     names: Option<Box<[Name]>>,
 }
@@ -37,6 +41,7 @@ impl Default for AppliedMarks {
     fn default() -> Self {
         Self {
             may_skip: false,
+            may_refuse_asyncio: false,
             names: Some(Box::default()),
         }
     }
@@ -47,6 +52,7 @@ impl AppliedMarks {
     pub(super) fn any() -> Self {
         Self {
             may_skip: true,
+            may_refuse_asyncio: true,
             names: None,
         }
     }
@@ -74,6 +80,7 @@ impl AppliedMarks {
 
     pub(super) fn add(&mut self, other: &Self) {
         self.may_skip |= other.may_skip;
+        self.may_refuse_asyncio |= other.may_refuse_asyncio;
         match &other.names {
             Some(names) => {
                 for name in names {
@@ -97,6 +104,7 @@ fn mark_applied<'db>(
     let mut applied = AppliedMarks::default();
     let reading = marks::read_mark(db, env, definition, mark, &mut |name, arguments| {
         applied.may_skip |= super::arguments_may_skip(db, env, name, arguments);
+        applied.may_refuse_asyncio |= name == "asyncio" && !asyncio_accepts_mark(arguments);
         applied.add_name(name);
         if name == "parametrize" && parameter_sets_may_carry_marks(db, arguments) {
             applied.open_names();

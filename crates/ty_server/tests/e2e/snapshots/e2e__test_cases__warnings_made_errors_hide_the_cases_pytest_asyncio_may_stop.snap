@@ -1,0 +1,56 @@
+---
+source: crates/ty_server/tests/e2e/test_cases.rs
+expression: "format!(\"{}\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}\", listing_of(&mut unset, \"test_async.py\"),\nlisting_of(&mut ignored, \"test_async.py\"),\nlisting_of(&mut auto, \"test_generators.py\"),\nlisting_of(&mut auto, \"test_async.py\"),\nlisting_of(&mut strict, \"test_generators.py\"),\nlisting_of(&mut strict, \"test_marked.py\"),\nlisting_of(&mut strict, \"test_async.py\"))"
+---
+test_sync
+test_unmarked
+test_marked
+TestClass
+  TestClass::test_method
+test_sync
+  test_sync[1] 2:31-2:32
+  test_sync[2] 2:34-2:35
+test_unmarked
+  test_unmarked[1] 5:31-5:32
+  test_unmarked[2] 5:34-5:35
+test_marked
+  test_marked[1] 9:31-9:32
+  test_marked[2] 9:34-9:35
+TestClass
+  TestClass::test_method
+    TestClass::test_method[3] 14:35-14:36
+    TestClass::test_method[4] 14:38-14:39
+test_sync
+test_generator
+test_sync
+  test_sync[1] 2:31-2:32
+  test_sync[2] 2:34-2:35
+test_unmarked
+  test_unmarked[1] 5:31-5:32
+  test_unmarked[2] 5:34-5:35
+test_marked
+  test_marked[1] 9:31-9:32
+  test_marked[2] 9:34-9:35
+TestClass
+  TestClass::test_method
+    TestClass::test_method[3] 14:35-14:36
+    TestClass::test_method[4] 14:38-14:39
+test_sync
+  test_sync[1] 2:31-2:32
+  test_sync[2] 2:34-2:35
+test_generator
+test_sync
+test_generator
+test_sync
+  test_sync[1] 2:31-2:32
+  test_sync[2] 2:34-2:35
+test_unmarked
+  test_unmarked[1] 5:31-5:32
+  test_unmarked[2] 5:34-5:35
+test_marked
+  test_marked[1] 9:31-9:32
+  test_marked[2] 9:34-9:35
+TestClass
+  TestClass::test_method
+    TestClass::test_method[3] 14:35-14:36
+    TestClass::test_method[4] 14:38-14:39

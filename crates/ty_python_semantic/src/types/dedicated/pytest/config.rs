@@ -242,11 +242,19 @@ enum ConfigFile {
 }
 
 impl ConfigFile {
-    /// the configuration, with the options that decide the ids of parametrized cases read through
-    /// `scalar`
-    fn with_id_options(mut self, addopts: &[String], scalar: &WrittenScalar<'_>) -> Self {
+    /// the configuration, with the options that decide the ids of parametrized cases and those
+    /// pytest-asyncio's `pytest_configure` reads read through `scalar`, and its warning filters
+    /// through `lines`, which reads an option of type `linelist`
+    fn with_scalar_options(
+        mut self,
+        addopts: &[String],
+        scalar: &WrittenScalar<'_>,
+        lines: &WrittenOption<'_>,
+    ) -> Self {
         if let Self::Readable { options, .. } = &mut self {
-            options.ids = IdOptions::read(addopts, &read_addopts(addopts).overrides, scalar);
+            let read = read_addopts(addopts);
+            options.ids = IdOptions::read(addopts, &read.overrides, scalar);
+            options.asyncio = AsyncioOptions::read(&read, scalar, lines);
         }
         self
     }
@@ -307,6 +315,8 @@ pub(super) struct ConfiguredOptions {
     pub(super) usefixtures: ListOption,
     /// the options that decide the ids of the cases of a parametrized test
     pub(super) ids: IdOptions,
+    /// the options pytest-asyncio's `pytest_configure` reads, and the warning filters
+    pub(super) asyncio: AsyncioOptions,
 }
 
 impl ConfiguredOptions {
@@ -332,6 +342,7 @@ impl ConfiguredOptions {
             testpaths: option("testpaths")?,
             usefixtures: option("usefixtures")?,
             ids: IdOptions::default(),
+            asyncio: AsyncioOptions::default(),
         })
     }
 }
@@ -396,6 +407,16 @@ impl ScalarOption {
                 "n" | "no" | "f" | "false" | "off" | "0" => Ok(Some(false)),
                 _ => Err(()),
             },
+        }
+    }
+
+    /// the value of an option of type `string`, `Ok(None)` when the file gives none, or `Err` when
+    /// it is not known
+    fn string(&self) -> Result<Option<&str>, ()> {
+        match self.value()? {
+            None => Ok(None),
+            Some(Scalar::Text(text) | Scalar::TomlString(text)) => Ok(Some(text)),
+            Some(Scalar::Bool(_)) => Err(()),
         }
     }
 
@@ -508,6 +529,325 @@ impl IdOptions {
             "fail_at_collect" => Some(true),
             _ => None,
         }
+    }
+}
+
+/// the options pytest-asyncio's `pytest_configure` reads, and the warning filters pytest applies
+/// while it configures its plugins and while it collects
+#[derive(Debug, Default, Clone, Eq, PartialEq, get_size2::GetSize)]
+pub(super) struct AsyncioOptions {
+    /// `asyncio_default_fixture_loop_scope`, which has no default
+    default_fixture_loop_scope: ScalarOption,
+    /// `asyncio_default_test_loop_scope`, which defaults to `function`
+    default_test_loop_scope: ScalarOption,
+    pub(super) filters: WarningFilters,
+}
+
+/// the scopes `_pytest.scope.Scope` names, which pytest-asyncio takes for a loop scope
+const LOOP_SCOPES: [&str; 5] = ["function", "class", "module", "package", "session"];
+
+impl AsyncioOptions {
+    fn read(read: &ReadAddopts, scalar: &WrittenScalar<'_>, lines: &WrittenOption<'_>) -> Self {
+        Self {
+            default_fixture_loop_scope: ScalarOption::read(
+                "asyncio_default_fixture_loop_scope",
+                &read.overrides,
+                scalar,
+            ),
+            default_test_loop_scope: ScalarOption::read(
+                "asyncio_default_test_loop_scope",
+                &read.overrides,
+                scalar,
+            ),
+            filters: WarningFilters {
+                configured: match lines(FILTERWARNINGS_OPTION) {
+                    _ if read
+                        .overrides
+                        .iter()
+                        .any(|adopt| adopt.may_override(FILTERWARNINGS_OPTION)) =>
+                    {
+                        None
+                    }
+                    Ok(lines) => Some(
+                        lines
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(Box::from)
+                            .collect(),
+                    ),
+                    Err(()) => None,
+                },
+                command_line: read
+                    .warning_filters
+                    .as_ref()
+                    .map(|filters| filters.iter().map(|filter| Box::from(&**filter)).collect()),
+            },
+        }
+    }
+
+    /// whether pytest-asyncio's `pytest_configure` may abort the session, which then collects
+    /// nothing: it refuses a default loop scope that is not a scope, beyond `fixture_scopes` for
+    /// the fixtures' one, and warns of an unset default fixture loop scope with `unset`, which the
+    /// warning filters may make an error. an option that is not known may be either
+    pub(super) fn may_abort_configure(
+        &self,
+        fixture_scopes: &[&str],
+        unset: &IssuedWarning,
+    ) -> bool {
+        let Ok(fixture_scope) = self.default_fixture_loop_scope.string() else {
+            return true;
+        };
+        let refuses_fixture_scope = match fixture_scope {
+            None => self.filters.may_raise(unset),
+            Some(scope) => !LOOP_SCOPES.contains(&scope) && !fixture_scopes.contains(&scope),
+        };
+        refuses_fixture_scope
+            || self.default_test_loop_scope.string().map_or(true, |scope| {
+                scope.is_some_and(|scope| !LOOP_SCOPES.contains(&scope))
+            })
+    }
+}
+
+/// the option of pytest's configuration holding its warning filters
+const FILTERWARNINGS_OPTION: &str = "filterwarnings";
+
+/// the warning filters pytest applies while it configures its plugins and while it collects
+/// (`Config._catch_configured_warnings`): the lines of `filterwarnings`, then the `-W` arguments of
+/// `addopts`, each applied as `warnings.filterwarnings` applies it, so that a later one is matched
+/// first. a filter of the interpreter's `-W` or of `PYTHONWARNINGS` is the invocation's choice, as
+/// a `-p` on the command line is
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
+pub(super) struct WarningFilters {
+    /// the lines of `filterwarnings`, `None` when pytest refuses its value or an `-o` of
+    /// `addopts` may give it another
+    configured: Option<Box<[Box<str>]>>,
+    /// the values of the `-W` arguments, `None` when one is given no value, which pytest refuses
+    command_line: Option<Box<[Box<str>]>>,
+}
+
+impl Default for WarningFilters {
+    fn default() -> Self {
+        Self {
+            configured: Some(Box::default()),
+            command_line: Some(Box::default()),
+        }
+    }
+}
+
+/// a warning pytest-asyncio issues, as the warning filters see it
+pub(super) struct IssuedWarning<'a> {
+    /// the names a filter's category may give the classes the warning is an instance of: those of
+    /// `builtins`, and of `pytest` and `_pytest.warning_types` for pytest's own
+    pub(super) categories: &'a [&'a str],
+    /// the message, or as much of its start as is known
+    pub(super) message: &'a str,
+    /// whether `message` is the whole of it
+    pub(super) message_complete: bool,
+    /// the name of the module it is issued from, `None` when it is not known
+    pub(super) module: Option<&'a str>,
+}
+
+/// whether a warning filter matches a warning
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FilterMatch {
+    Certain,
+    Maybe,
+    No,
+}
+
+impl FilterMatch {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::No, _) | (_, Self::No) => Self::No,
+            (Self::Certain, Self::Certain) => Self::Certain,
+            _ => Self::Maybe,
+        }
+    }
+}
+
+/// a warning filter as `_pytest.config.parse_warning_filter` reads it
+struct WarningFilter<'a> {
+    error: bool,
+    message: &'a str,
+    category: &'a str,
+    module: &'a str,
+    lineno: &'a str,
+    /// whether the filter is an `-W` argument, whose message and module pytest escapes, and whose
+    /// module it matches whole
+    escaped: bool,
+}
+
+/// the actions `warnings._getaction` takes a prefix of, in the order it tries them
+const WARNING_ACTIONS: [&str; 7] = [
+    "default", "always", "all", "ignore", "module", "once", "error",
+];
+
+/// the warning categories `builtins` holds
+const BUILTIN_WARNINGS: [&str; 12] = [
+    "Warning",
+    "UserWarning",
+    "DeprecationWarning",
+    "PendingDeprecationWarning",
+    "SyntaxWarning",
+    "RuntimeWarning",
+    "FutureWarning",
+    "ImportWarning",
+    "UnicodeWarning",
+    "BytesWarning",
+    "ResourceWarning",
+    "EncodingWarning",
+];
+
+impl<'a> WarningFilter<'a> {
+    /// the filter `arg` gives, `None` when pytest refuses it, which fails the session
+    fn parse(arg: &'a str, escaped: bool) -> Option<Self> {
+        let mut parts = arg.split(':').map(str::trim);
+        let mut next = || parts.next().unwrap_or_default();
+        let (action, message, category, module, lineno) = (next(), next(), next(), next(), next());
+        if parts.next().is_some() {
+            return None;
+        }
+        let action = if action.is_empty() {
+            "default"
+        } else {
+            WARNING_ACTIONS
+                .into_iter()
+                .find(|known| known.starts_with(action))?
+        };
+        if !lineno.is_empty() && !lineno.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        Some(Self {
+            error: action == "error",
+            message,
+            category,
+            module,
+            lineno,
+            escaped,
+        })
+    }
+
+    /// whether the filter matches `warning`, `None` when pytest refuses its category
+    fn matches(&self, warning: &IssuedWarning) -> Option<FilterMatch> {
+        let category = match self.category.rsplit_once('.') {
+            None if self.category.is_empty() => FilterMatch::Certain,
+            None | Some(("builtins", _)) => {
+                let name = self.category.trim_start_matches("builtins.");
+                if !BUILTIN_WARNINGS.contains(&name) {
+                    return None;
+                }
+                if warning.categories.contains(&name) {
+                    FilterMatch::Certain
+                } else {
+                    FilterMatch::No
+                }
+            }
+            Some(_) if warning.categories.contains(&self.category) => FilterMatch::Certain,
+            Some(_) => FilterMatch::Maybe,
+        };
+        let message = if self.message.is_empty() {
+            FilterMatch::Certain
+        } else if !self.escaped && !is_literal_pattern(self.message) || !self.message.is_ascii() {
+            FilterMatch::Maybe
+        } else {
+            let pattern = self.message.to_ascii_lowercase();
+            let message = warning.message.to_ascii_lowercase();
+            if message.starts_with(&pattern) {
+                FilterMatch::Certain
+            } else if !warning.message_complete && pattern.starts_with(&message) {
+                FilterMatch::Maybe
+            } else {
+                FilterMatch::No
+            }
+        };
+        let module = match (self.module, warning.module) {
+            ("", _) => FilterMatch::Certain,
+            (_, None) => FilterMatch::Maybe,
+            (pattern, Some(module)) if self.escaped => {
+                if pattern == module {
+                    FilterMatch::Certain
+                } else {
+                    FilterMatch::No
+                }
+            }
+            (pattern, Some(module)) => module_pattern_matches(pattern, module),
+        };
+        let lineno = if self.lineno.trim_start_matches('0').is_empty() {
+            FilterMatch::Certain
+        } else {
+            FilterMatch::Maybe
+        };
+        Some(category.and(message).and(module).and(lineno))
+    }
+}
+
+/// whether `pattern` holds none of the characters a regular expression gives a meaning
+fn is_literal_pattern(pattern: &str) -> bool {
+    !pattern.contains([
+        '\\', '.', '^', '$', '*', '+', '?', '{', '}', '[', ']', '|', '(', ')',
+    ])
+}
+
+/// whether the regular expression `pattern` of a filter's module, which `re.match` matches at the
+/// start of the module's name, matches `module`: read where it is made of letters, digits, `_`
+/// and `.`, which matches any character
+fn module_pattern_matches(pattern: &str, module: &str) -> FilterMatch {
+    if !pattern
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
+    {
+        return FilterMatch::Maybe;
+    }
+    let matches = pattern.len() <= module.len()
+        && pattern
+            .bytes()
+            .zip(module.bytes())
+            .all(|(pattern, module)| pattern == b'.' || pattern == module);
+    if matches {
+        FilterMatch::Certain
+    } else {
+        FilterMatch::No
+    }
+}
+
+impl WarningFilters {
+    /// whether the filters may make `warning` an error. the filter matched first decides; one
+    /// that may or may not match decides nothing, unless it makes the warning an error. a filter
+    /// pytest refuses fails the session, and one of a category whose module may not import has
+    /// pytest issue a warning while it applies the filters, which an earlier one may make an error
+    pub(super) fn may_raise(&self, warning: &IssuedWarning) -> bool {
+        let (Some(configured), Some(command_line)) = (&self.configured, &self.command_line) else {
+            return true;
+        };
+        let mut filters = Vec::with_capacity(configured.len() + command_line.len());
+        for (arg, escaped) in configured
+            .iter()
+            .map(|arg| (arg, false))
+            .chain(command_line.iter().map(|arg| (arg, true)))
+        {
+            let Some(filter) = WarningFilter::parse(arg, escaped) else {
+                return true;
+            };
+            filters.push(filter);
+        }
+        let may_fail_import = filters.iter().any(|filter| {
+            filter.category.rsplit_once('.').is_some_and(|(module, _)| {
+                !matches!(module, "builtins" | "pytest" | "_pytest.warning_types")
+            })
+        });
+        if may_fail_import && filters.iter().any(|filter| filter.error) {
+            return true;
+        }
+        for filter in filters.iter().rev() {
+            match filter.matches(warning) {
+                None => return true,
+                Some(FilterMatch::No) => {}
+                Some(_) if filter.error => return true,
+                Some(FilterMatch::Certain) => return false,
+                Some(FilterMatch::Maybe) => {}
+            }
+        }
+        false
     }
 }
 
@@ -628,6 +968,8 @@ struct ReadAddopts {
     asyncio_mode: Option<AsyncioMode>,
     /// the arguments that may override an option of the configuration, in order
     overrides: Vec<Adopt>,
+    /// the values of the `-W` arguments, in order, `None` when one is given no value
+    warning_filters: Option<Vec<String>>,
 }
 
 /// an argument of `addopts` that may override an option of the configuration with `-o`
@@ -663,11 +1005,25 @@ fn last_override(overrides: &[Adopt], name: &str) -> Result<Option<String>, ()> 
     Ok(last)
 }
 
+impl ReadAddopts {
+    fn add_warning_filter(&mut self, value: Option<String>) {
+        match value {
+            Some(value) => {
+                if let Some(filters) = &mut self.warning_filters {
+                    filters.push(value);
+                }
+            }
+            None => self.warning_filters = None,
+        }
+    }
+}
+
 /// reads `addopts` for what may change the configuration's options
 fn read_addopts(addopts: &[String]) -> ReadAddopts {
     let mut read = ReadAddopts {
         asyncio_mode: None,
         overrides: Vec::new(),
+        warning_filters: Some(Vec::new()),
     };
     let mut arguments = addopts.iter().peekable();
     while let Some(argument) = arguments.next() {
@@ -686,6 +1042,10 @@ fn read_addopts(addopts: &[String]) -> ReadAddopts {
                 AsyncioMode::from_value(&value)
             }));
             continue;
+        } else if argument == "--pythonwarnings" || argument.starts_with("--pythonwarnings=") {
+            let value = value_of(argument.strip_prefix("--pythonwarnings="));
+            read.add_warning_filter(value);
+            continue;
         } else if argument == "--override-ini" {
             value_of(None)
         } else if let Some(value) = argument.strip_prefix("--override-ini=") {
@@ -693,9 +1053,16 @@ fn read_addopts(addopts: &[String]) -> ReadAddopts {
         } else if let Some(flags) = argument.strip_prefix('-')
             && !flags.starts_with('-')
         {
-            match short_override(flags) {
-                ShortOverride::None => continue,
-                ShortOverride::Value(attached) => value_of(attached),
+            match short_cluster(flags) {
+                ShortCluster::Value('o', attached) => value_of(attached),
+                ShortCluster::Value('W', attached) => {
+                    let value = value_of(attached);
+                    read.add_warning_filter(value);
+                    continue;
+                }
+                ShortCluster::Value(..) | ShortCluster::NoValue | ShortCluster::Unknown(_) => {
+                    continue;
+                }
             }
         } else {
             continue;
@@ -709,27 +1076,6 @@ fn read_addopts(addopts: &[String]) -> ReadAddopts {
         );
     }
     read
-}
-
-/// what one argument of short options, without its `-`, says about `-o`
-enum ShortOverride<'a> {
-    /// it holds no `-o`
-    None,
-    /// it ends in an `-o` with this value attached, or without one, which the next argument gives
-    Value(Option<&'a str>),
-}
-
-/// reads an argument of short options as the parse pytest 9.2 takes the overrides of `addopts`
-/// from does (`Config._preparse`). that parse is made before the `pytest11` entry points load, so
-/// it knows pytest's own options and none a plugin adds: `parse_known_args` sets aside the rest of
-/// the argument from an option it does not know, as it does xdist's `-nauto`, so that holds no `-o`
-fn short_override(flags: &str) -> ShortOverride<'_> {
-    match short_cluster(flags) {
-        ShortCluster::Value('o', attached) => ShortOverride::Value(attached),
-        ShortCluster::Value(..) | ShortCluster::NoValue | ShortCluster::Unknown(_) => {
-            ShortOverride::None
-        }
-    }
 }
 
 /// what an argument of short options, without its `-`, holds, read by pytest's own options
@@ -1098,9 +1444,11 @@ fn ini_section(text: &str, section: &str) -> ConfigFile {
             .get(name)
             .map(|value| Scalar::Text(value.as_str().into())))
     };
+    // an ini value of a `linelist` option is split at its lines
+    let lines = |name: &str| Ok(section.get(name).map(|value| linelist(value)));
     let Some(addopts) = section.get("addopts") else {
         return ConfigFile::readable(&[], asyncio_mode, false, names_django_settings, &written)
-            .with_id_options(&[], &scalar);
+            .with_scalar_options(&[], &scalar, &lines);
     };
     shell_split(addopts).map_or(ConfigFile::Unreadable, |addopts| {
         ConfigFile::readable(
@@ -1110,7 +1458,7 @@ fn ini_section(text: &str, section: &str) -> ConfigFile {
             names_django_settings,
             &written,
         )
-        .with_id_options(&addopts, &scalar)
+        .with_scalar_options(&addopts, &scalar, &lines)
     })
 }
 
@@ -1167,6 +1515,13 @@ fn pyproject_toml(text: &str) -> ConfigFile {
                 Some(toml::Value::Boolean(value)) => Ok(Some(Scalar::Bool(*value))),
                 Some(_) => Err(()),
             };
+            // and a `linelist` one as a string, which it splits at its lines, or as a list
+            let lines = |name: &str| match options.get(name) {
+                None => Ok(None),
+                Some(toml::Value::String(value)) => Ok(Some(linelist(value))),
+                Some(toml::Value::Array(values)) => string_array(values).map(Some).ok_or(()),
+                Some(_) => Err(()),
+            };
             addopts.map_or(ConfigFile::Unreadable, |addopts| {
                 ConfigFile::readable(
                     &addopts,
@@ -1175,7 +1530,7 @@ fn pyproject_toml(text: &str) -> ConfigFile {
                     options.contains_key(DJANGO_SETTINGS_OPTION),
                     &written,
                 )
-                .with_id_options(&addopts, &scalar)
+                .with_scalar_options(&addopts, &scalar, &lines)
             })
         }
         Some(_) => ConfigFile::Unreadable,
@@ -1211,7 +1566,7 @@ fn native_toml_options(options: &toml::Table) -> ConfigFile {
             options.contains_key(DJANGO_SETTINGS_OPTION),
             &written,
         )
-        .with_id_options(&addopts, &scalar)
+        .with_scalar_options(&addopts, &scalar, &written)
     })
 }
 
@@ -1222,6 +1577,16 @@ fn toml_asyncio_mode(options: &toml::Table) -> Option<AsyncioMode> {
         mode.as_str()
             .map_or(AsyncioMode::Unknown, AsyncioMode::from_value)
     })
+}
+
+/// the lines of the value of a `linelist` option, stripped, those left empty left out
+fn linelist(value: &str) -> Vec<String> {
+    value
+        .split('\n')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn string_array(values: &[toml::Value]) -> Option<Vec<String>> {
@@ -1372,9 +1737,62 @@ fn shell_split(text: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AsyncioMode, ConfigFile, ConfiguredOptions, ImportMode, ListOption, PluginArgument,
-        PluginControls, ini_section, parse_ini, pyproject_toml, pytest_toml, shell_split,
+        AsyncioMode, ConfigFile, ConfiguredOptions, ImportMode, IssuedWarning, ListOption,
+        PluginArgument, PluginControls, WarningFilters, ini_section, parse_ini, pyproject_toml,
+        pytest_toml, shell_split,
     };
+
+    /// whether the filters of `filterwarnings`, then of `-W`, may make an error of a
+    /// `PytestDeprecationWarning` issued from `pytest_asyncio.plugin`
+    fn raises(configured: &[&str], command_line: &[&str]) -> bool {
+        let warning = IssuedWarning {
+            categories: &[
+                "Warning",
+                "UserWarning",
+                "DeprecationWarning",
+                "pytest.PytestDeprecationWarning",
+            ],
+            message: "The configuration option is unset.",
+            message_complete: true,
+            module: Some("pytest_asyncio.plugin"),
+        };
+        let boxed =
+            |filters: &[&str]| Some(filters.iter().map(|filter| Box::from(*filter)).collect());
+        WarningFilters {
+            configured: boxed(configured),
+            command_line: boxed(command_line),
+        }
+        .may_raise(&warning)
+    }
+
+    #[test]
+    fn the_warning_filter_matched_first_decides() {
+        assert!(!raises(&[], &[]));
+        assert!(raises(&["error"], &[]));
+        assert!(raises(&["e"], &[]));
+        assert!(!raises(&["error", "ignore::DeprecationWarning"], &[]));
+        assert!(raises(&["ignore::DeprecationWarning"], &["error"]));
+        assert!(!raises(&["error::RuntimeWarning"], &[]));
+        assert!(raises(&["error::pytest.PytestDeprecationWarning"], &[]));
+        assert!(raises(&["error:THE configuration"], &[]));
+        assert!(!raises(&["error:another message"], &[]));
+        assert!(!raises(&["error", "ignore:the configuration option"], &[]));
+        assert!(raises(&["error:::pytest_asyncio"], &[]));
+        assert!(!raises(&[], &["error:::pytest_asyncio"]));
+        assert!(!raises(&["error:::another_module"], &[]));
+    }
+
+    #[test]
+    fn a_warning_filter_that_may_match_does_not_hide_an_error() {
+        assert!(raises(&["error:.*unset"], &[]));
+        assert!(raises(&["error", "ignore:.*unset"], &[]));
+        assert!(raises(&["error", "ignore::mine.MyWarning"], &[]));
+        assert!(raises(&["error::4"], &[]));
+        assert!(raises(&["error::NotAWarning"], &[]));
+        assert!(raises(&["bogus"], &[]));
+        assert!(raises(&["a:b:c:d:e:f"], &[]));
+        assert!(!raises(&["ignore::mine.MyWarning"], &[]));
+    }
 
     fn split(text: &str) -> Option<Vec<String>> {
         shell_split(text)

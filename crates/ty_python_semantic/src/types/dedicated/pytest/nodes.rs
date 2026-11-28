@@ -127,6 +127,10 @@ pub(super) struct NodeTests<'db> {
 }
 
 impl<'db> NodeTests<'db> {
+    pub(super) fn node(&self) -> &CollectionNode<'db> {
+        &self.node
+    }
+
     /// the functions collected, by the definitions of their `def`s
     pub(super) fn tests(&self) -> impl Iterator<Item = Definition<'db>> + '_ {
         self.tests.iter().map(|(test, _)| *test)
@@ -2808,7 +2812,7 @@ fn test_mark_names<'db>(
 /// their bases', and its module's `pytestmark`, and those the bodies that bind the test and its
 /// classes give them after (see [`scope_applied`]). a class the checker cannot see around it may
 /// give it a mark of any name
-fn test_applied_marks<'db>(
+pub(super) fn test_applied_marks<'db>(
     db: &'db dyn Db,
     node: &CollectionNode<'db>,
     test: Definition<'db>,

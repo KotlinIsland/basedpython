@@ -25,7 +25,8 @@
 //! pytest runs
 //!
 //! the cases are not known, and none are given, when anything may add cases, change their ids or
-//! their order, or fail the test's collection: a `pytest_generate_tests` hook of a plugin, a
+//! their order, or fail the test's collection: a `pytest_generate_tests` hook of a plugin other
+//! than the pytest-asyncio releases whose hook is read (see [`AsyncioCases`]), a
 //! `conftest.py`, the module or the class, a `pytest_make_parametrize_id` hook, a decorator other
 //! than a mark that may give the test marks, a `pytestmark` that is not read, `ids` given by a
 //! callable or anything but a list, parameter sets or values that are not read, marks on a
@@ -56,8 +57,14 @@ use super::config::{IdOptions, LongStringIds};
 use super::fixtures::{enclosing_classes, installed_pytest_version};
 use super::generated::{class_hook_effects, function_name_attribute, module_hook_effects};
 use super::marks::{self, MarkArguments, MarkReading};
-use super::nodes::{collected_conftests, collected_test_modules};
-use super::plugins::{CASE_HOOKS, PluginScope, assigned_value, implements_hook, session_plugins};
+use super::nodes::{
+    CollectionNode, collected_conftests, collected_test_modules, module_collection,
+    test_applied_marks, test_nodes,
+};
+use super::plugins::{
+    AsyncioCases, CASE_HOOKS, LOOP_FACTORIES_HOOK, PluginScope, SessionPlugins, assigned_value,
+    implements_hook, session_plugins,
+};
 use super::{
     FixtureLookup, Indirect, decorator_expression_type, is_known_module_symbol,
     lists_may_be_mutated, lookup_fixture, may_be_mark_decorator,
@@ -97,7 +104,10 @@ pub(super) fn binding_cases<'db>(
     }
     let module = binding.program_file(db);
     let version = installed_pytest_version(db, module.program(db))?;
-    if !version.is_at_least(9, 1) || *import_may_fail_parameter_marks(db, module) {
+    if !version.is_at_least(9, 1)
+        || *import_may_fail_parameter_marks(db, module)
+        || !asyncio_leaves_cases(db, test.function())
+    {
         return None;
     }
     let function = infer_definition_types(db, test.function()).function_type(test.function())?;
@@ -202,7 +212,7 @@ fn case_options<'db>(
         .iter()
         .filter(|session| !session.is_before_pytest_9())
     {
-        if session.unreadable().is_some() || session.has_case_hooks() {
+        if session.unreadable().is_some() || session.has_case_hooks() || session.asyncio_aborts() {
             return None;
         }
         // pytest calls `pytest_generate_tests` through the hooks of the module's own path
@@ -247,6 +257,137 @@ fn session_may_change_cases<'db>(db: &'db dyn Db, program: Program<'db>) -> bool
             session_plugins(db, *file)
                 .iter()
                 .any(|session| session.unreadable().is_some() || session.has_case_hooks())
+        })
+}
+
+/// whether pytest-asyncio's `pytest_generate_tests` hook leaves the cases of the test `function`
+/// defines alone under every node that collects it (see [`AsyncioCases`]): it fails the collection
+/// of none of their modules, and parametrizes the test in no session that may run one
+fn asyncio_leaves_cases<'db>(db: &'db dyn Db, function: Definition<'db>) -> bool {
+    let is_async = may_be_coroutine_test(db, function);
+    test_nodes(db, function).iter().all(|(node, _)| {
+        !*asyncio_may_fail_collection(db, node.module)
+            && (!is_async
+                || session_plugins(db, node.module)
+                    .iter()
+                    .filter(|session| !session.is_before_pytest_9())
+                    .all(|session| match session.asyncio_cases() {
+                        AsyncioCases::None => true,
+                        AsyncioCases::Marked if !may_have_asyncio_mark(db, node, function) => true,
+                        AsyncioCases::Marked | AsyncioCases::All => {
+                            !may_have_loop_factories(db, node.module, session)
+                        }
+                    }))
+    })
+}
+
+/// whether the test the function `definition` defines may be a coroutine or an asynchronous
+/// generator function, which pytest-asyncio's `pytest_generate_tests` hook reads the `asyncio`
+/// mark of: an `async def`, or a `def` with a decorator that may make it one, which is any but a
+/// mark, a `staticmethod`, a `classmethod` or a `unittest.mock` patch (see [`decorators_may_mark`])
+fn may_be_coroutine_test<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    let DefinitionKind::Function(function) = definition.kind(db) else {
+        return true;
+    };
+    let parsed = parsed_module(db, definition.python_file(db)).load(db);
+    function.node(&parsed).is_async || decorators_may_mark(db, definition)
+}
+
+/// whether `test` collected under `node` may have an `asyncio` mark
+fn may_have_asyncio_mark<'db>(
+    db: &'db dyn Db,
+    node: &CollectionNode<'db>,
+    test: Definition<'db>,
+) -> bool {
+    test_applied_marks(db, node, test)
+        .names()
+        .is_none_or(|names| names.iter().any(|name| name == "asyncio"))
+}
+
+/// whether pytest-asyncio may fail the collection of `module`, or of a class in it, in a session
+/// that may run it, so that pytest collects none of the module's tests or only some
+///
+/// its `pytest_generate_tests` hook does for a coroutine or asynchronous generator test that may
+/// have an `asyncio` mark the hook refuses, which it reads whatever its mode, as a test without one
+/// it either leaves alone or gives one with no arguments. its `pytest_pycollect_makeitem` hook
+/// wrapper does for an asynchronous generator test it runs, which is any in its auto mode and one
+/// with an `asyncio` mark in its strict mode, where the warning filters may make an error of the
+/// warning it issues for it
+#[salsa::tracked]
+fn asyncio_may_fail_collection<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
+    let sessions: Vec<&SessionPlugins<'db>> = session_plugins(db, module)
+        .iter()
+        .filter(|session| {
+            !session.is_before_pytest_9() && session.asyncio_cases() != AsyncioCases::None
+        })
+        .collect();
+    if sessions.is_empty() {
+        return false;
+    }
+    module_collection(db, module).nodes.iter().any(|tests| {
+        tests.tests().any(|test| {
+            let applied = test_applied_marks(db, tests.node(), test);
+            (may_be_coroutine_test(db, test) && applied.may_refuse_asyncio)
+                || may_be_async_generator_test(db, test)
+                    && sessions.iter().any(|session| {
+                        session.asyncio_generator_warning_raises()
+                            && match session.asyncio_cases() {
+                                AsyncioCases::None => false,
+                                AsyncioCases::Marked => {
+                                    may_have_asyncio_mark(db, tests.node(), test)
+                                }
+                                AsyncioCases::All => true,
+                            }
+                    })
+        })
+    })
+}
+
+/// whether the test the function `definition` defines may be an asynchronous generator function:
+/// an `async def` that yields, or a `def` with a decorator that may make it one (see
+/// [`may_be_coroutine_test`])
+fn may_be_async_generator_test<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    let DefinitionKind::Function(function) = definition.kind(db) else {
+        return true;
+    };
+    let parsed = parsed_module(db, definition.python_file(db)).load(db);
+    let node = function.node(&parsed);
+    let index = semantic_index(db, definition.program_file(db));
+    node.is_async
+        && index
+            .node_scope(NodeWithScopeRef::Function(node))
+            .is_generator_function(index)
+        || decorators_may_mark(db, definition)
+}
+
+/// whether a `pytest_asyncio_loop_factories` hook may serve a test collected from `module` in
+/// `session`: one of a plugin the session, or any other a run may hold, registers, or of a
+/// `conftest.py` serving the module's directory, as pytest-asyncio calls the hook through the
+/// test's item (`item.ihook`)
+fn may_have_loop_factories<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+    session: &SessionPlugins<'db>,
+) -> bool {
+    session.has_loop_factories()
+        || *session_may_have_loop_factories(db, module.program(db))
+        || session.conftests().iter().any(|conftest| {
+            implements_hook(db, PluginScope::Module(*conftest), LOOP_FACTORIES_HOOK)
+        })
+}
+
+/// whether a plugin any module or conftest a session may collect registers implements
+/// `pytest_asyncio_loop_factories`, as the hooks of a plugin are called for every module collected
+/// once it is registered
+#[salsa::tracked]
+fn session_may_have_loop_factories<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
+    collected_test_modules(db, program)
+        .iter()
+        .chain(collected_conftests(db, program))
+        .any(|file| {
+            session_plugins(db, *file)
+                .iter()
+                .any(SessionPlugins::has_loop_factories)
         })
 }
 
