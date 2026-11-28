@@ -39,6 +39,7 @@ use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::{Stmt, StmtClassDef, StmtFunctionDef};
 use ruff_source_file::{LineIndex, OneIndexed};
 use ruff_text_size::{Ranged as _, TextRange, TextSize};
+use rustc_hash::FxHashMap;
 use ty_ide::TestRunner;
 use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::{CollectedTest, Db as _};
@@ -184,7 +185,8 @@ impl BackgroundRequestHandler for TestItemsHandler {
 
     /// answers, and then notes each collection the answer said was coming: the client is told
     /// once it has come, after the answer, however soon it comes. nothing is sent about the tests
-    /// before the response to the request that caused it
+    /// before the response to the request that caused it, or before the first answer, which is
+    /// put together from the collections that have finished
     fn handle_request(
         id: &RequestId,
         snapshot: SessionSnapshot,
@@ -198,6 +200,7 @@ impl BackgroundRequestHandler for TestItemsHandler {
         } = answer(&snapshot, params);
         client.respond(id, Ok(response));
         let collections = snapshot.test_collections();
+        collections.answered(Instant::now());
         for (key, generation) in coming {
             tell |= collections.answered_coming(&key, generation);
         }
@@ -263,7 +266,6 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
             .unwrap_or_else(|| collections.wanted(setting)),
     };
     let pytest = trusted && wanted == TestCollection::Pytest;
-    collections.asked(Instant::now());
     let mut source = |key: &SystemPath| -> Source {
         if !pytest {
             return Source::Static;
@@ -293,9 +295,11 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
                 tell,
             };
         };
+        // read before the collection is looked at, which may finish meanwhile
+        let read = test_items(db, file, encoding);
         let source = source(key);
         answer.note(&source);
-        let test_file = file_alone(db, file, uri.clone(), &source, encoding);
+        let test_file = file_alone(db, file, uri.clone(), read, &source, encoding);
         if let Some(found) = source.found() {
             answer.errors(found);
         }
@@ -314,11 +318,7 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
         };
     }
 
-    let sources: Vec<Source> = snapshot
-        .projects_with_keys()
-        .map(|(key, _)| source(key))
-        .collect();
-    let known = every_file(snapshot, encoding, &sources, &mut answer);
+    let known = every_file(snapshot, encoding, &mut source, &mut answer);
     // what the client now knows of every file
     collections.answered_known(snapshot.revision(), known);
     Answered {
@@ -341,11 +341,13 @@ fn held<'a>(
     Some((key, db, file))
 }
 
-/// `file`, as a request for it alone answers it, its tests from `source`
+/// `file`, as a request for it alone answers it, its tests from `source`, `read` being those read
+/// from its text
 fn file_alone(
     db: &ProjectDatabase,
     file: File,
     uri: Uri,
+    read: Vec<TestItem>,
     source: &Source,
     encoding: PositionEncoding,
 ) -> TestFile {
@@ -356,7 +358,7 @@ fn file_alone(
                 .as_system_path()
                 .and_then(|path| found.files.get(path));
             match collected {
-                Some(collected) => pytest_file(db, file, uri, collected, encoding),
+                Some(collected) => pytest_file(db, file, uri, collected, read, encoding),
                 None => TestFile {
                     runner: runner(db, file),
                     manage: manage(db, file),
@@ -367,7 +369,14 @@ fn file_alone(
                 },
             }
         }
-        _ => static_file(db, file, uri, encoding),
+        _ => TestFile {
+            runner: runner(db, file),
+            manage: manage(db, file),
+            uri,
+            source: STATIC.to_owned(),
+            unsaved: false,
+            tests: read,
+        },
     }
 }
 
@@ -386,18 +395,38 @@ fn known_file(
 }
 
 /// puts every file of every project that holds a test or failed to collect into `answer`, with the
-/// tests of each project from its place in `sources`: pytest's files in the order of their first
+/// tests of each project from where `source` says: pytest's files in the order of their first
 /// items, after the project's they are of, and then the files read from the text by their uris.
 /// says what the answer tells the client of each file
 fn every_file(
     snapshot: &SessionSnapshot,
     encoding: PositionEncoding,
-    sources: &[Source],
+    source: &mut dyn FnMut(&SystemPath) -> Source,
     answer: &mut Answer,
 ) -> Known {
+    let projects: Vec<(&SystemPath, &ProjectDatabase)> = snapshot.projects_with_keys().collect();
+    // the tests of every file are read before the collections are looked at, so the answer is
+    // from the last collection that finished while they were read
+    let mut read: Vec<FxHashMap<File, Vec<TestItem>>> = projects
+        .iter()
+        .map(|&(_, db)| {
+            db.project()
+                .files(db)
+                .iter()
+                .map(|file| (file, test_items(db, file, encoding)))
+                .collect()
+        })
+        .collect();
+    let sources: Vec<Source> = projects.iter().map(|&(key, _)| source(key)).collect();
     let mut collected_files = Vec::new();
     let mut read_files = Vec::new();
-    for ((project, (_, db)), source) in snapshot.projects_with_keys().enumerate().zip(sources) {
+    for (((project, &(_, db)), source), read) in
+        projects.iter().enumerate().zip(&sources).zip(&mut read)
+    {
+        let mut read = |file: File| {
+            read.remove(&file)
+                .unwrap_or_else(|| test_items(db, file, encoding))
+        };
         answer.note(source);
         let found = source.found();
         if let Some(found) = found {
@@ -413,7 +442,7 @@ fn every_file(
                 };
                 collected_files.push((
                     (project, collected.order),
-                    pytest_file(db, file, uri, collected, encoding),
+                    pytest_file(db, file, uri, collected, read(file), encoding),
                     text_hash(source_text(db, file).as_str()),
                 ));
             }
@@ -423,7 +452,7 @@ fn every_file(
             if found.is_some() && ty_ide::test_runner(db, file) == TestRunner::Pytest {
                 continue;
             }
-            let tests = test_items(db, file, encoding);
+            let tests = read(file);
             if tests.is_empty() {
                 continue;
             }
@@ -564,19 +593,8 @@ impl Answer {
     }
 }
 
-/// `file`, its tests read from the text
-fn static_file(db: &ProjectDatabase, file: File, uri: Uri, encoding: PositionEncoding) -> TestFile {
-    TestFile {
-        runner: runner(db, file),
-        manage: manage(db, file),
-        uri,
-        source: STATIC.to_owned(),
-        unsaved: false,
-        tests: test_items(db, file, encoding),
-    }
-}
-
-/// `file`, its tests what pytest collected from it. while the text is what pytest collected from,
+/// `file`, its tests what pytest collected from it, where `read`, the tests read from its text, has
+/// them. while the text is what pytest collected from,
 /// a class or a test is at the declaration that starts on the line pytest has it at, and a case at
 /// the parameter set the text has for it in that declaration. otherwise, and for an item pytest
 /// has at no line of the file, each is at the declaration the text has for its node id
@@ -585,12 +603,12 @@ fn pytest_file(
     file: File,
     uri: Uri,
     collected: &CollectedFile,
+    read: Vec<TestItem>,
     encoding: PositionEncoding,
 ) -> TestFile {
     let unsaved = collected
         .text_hash
         .is_some_and(|hash| hash != text_hash(source_text(db, file).as_str()));
-    let read = test_items(db, file, encoding);
     let mut known = HashMap::new();
     declared_ranges(&read, &mut known);
     let places = Places {
@@ -945,13 +963,14 @@ fn files_alone(snapshot: &SessionSnapshot) -> Vec<(String, KnownFile)> {
         .map(|(uri, asked)| {
             let known = uri.parse::<Uri>().ok().and_then(|uri| {
                 let (key, db, file) = held(snapshot, &uri)?;
+                let read = test_items(db, file, encoding);
                 let wanted = asked.unwrap_or_else(|| collections.wanted(setting));
                 let source = if trusted && wanted == TestCollection::Pytest {
                     Source::of(collections.view(key))
                 } else {
                     Source::Static
                 };
-                let test_file = file_alone(db, file, uri, &source, encoding);
+                let test_file = file_alone(db, file, uri, read, &source, encoding);
                 Some(known_file(db, file, &test_file, &source))
             });
             let nothing = || KnownFile {
@@ -971,20 +990,16 @@ fn known_answer(snapshot: &SessionSnapshot) -> Known {
     let pytest = snapshot.is_workspace_trusted()
         && collections.wanted(snapshot.global_settings().test_collection())
             == TestCollection::Pytest;
-    let sources: Vec<Source> = snapshot
-        .projects_with_keys()
-        .map(|(key, _)| {
+    every_file(
+        snapshot,
+        snapshot.position_encoding(),
+        &mut |key| {
             if pytest {
                 Source::of(collections.view(key))
             } else {
                 Source::Static
             }
-        })
-        .collect();
-    every_file(
-        snapshot,
-        snapshot.position_encoding(),
-        &sources,
+        },
         &mut Answer::default(),
     )
 }

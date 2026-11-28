@@ -91,8 +91,8 @@ pub(crate) struct TestCollections {
 
 #[derive(Debug, Default)]
 struct State {
-    /// whether a client has asked for the tests, which nothing is sent about until it has
-    asked: bool,
+    /// whether a client has been answered about the tests, which nothing is sent about until it has
+    answered: bool,
     /// where the latest request asked for the tests to be taken from, `None` when it did not say,
     /// which leaves it to the client's setting
     requested: Option<TestCollection>,
@@ -326,12 +326,12 @@ impl TestCollections {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// a client asked for the tests: from now on it is told when they change. the first time, the
-    /// answer is looked at soon, to know when an edit changes it
-    pub(crate) fn asked(&self, now: Instant) {
+    /// a client was answered about the tests: from now on it is told when they change. the first
+    /// time, the answer is looked at soon, to know when an edit changes it
+    pub(crate) fn answered(&self, now: Instant) {
         let mut state = self.state();
-        if !state.asked {
-            state.asked = true;
+        if !state.answered {
+            state.answered = true;
             state.edit_check = Some(now);
         }
     }
@@ -595,10 +595,10 @@ impl TestCollections {
     }
 
     /// the session changed: the answer is looked at again [`DEBOUNCE`] after the last change, once
-    /// a client has asked for the tests
+    /// a client has been answered about the tests
     pub(crate) fn revision_changed(&self, now: Instant) {
         let mut state = self.state();
-        if state.asked {
+        if state.answered {
             state.edit_check = Some(now + DEBOUNCE);
         }
     }
@@ -660,9 +660,9 @@ impl TestCollections {
             1 => changed.first().and_then(|uri| uri.parse::<Uri>().ok()),
             _ => None,
         };
-        let asked = state.asked;
+        let answered = state.answered;
         drop(state);
-        if asked {
+        if answered {
             client.queue_action(Action::TestItemsChanged(uri));
         }
     }
@@ -899,7 +899,7 @@ impl TestCollections {
         sender: &MainLoopSender,
     ) {
         let mut state = self.state();
-        let asked = state.asked;
+        let answered = state.answered;
         let Some(project) = state.projects.get_mut(key) else {
             return;
         };
@@ -926,7 +926,7 @@ impl TestCollections {
             Change::File(path) if !owed => Uri::from_file_path(path.as_std_path()).ok(),
             Change::Unchanged | Change::File(_) | Change::Project => None,
         };
-        if asked {
+        if answered {
             queue_test_items_changed(sender, uri);
         }
     }
@@ -1436,7 +1436,7 @@ mod tests {
                 .collect()
         };
         let collections = TestCollections::default();
-        collections.asked(Instant::now());
+        collections.answered(Instant::now());
         let found = |tests: &[&str]| {
             let written: Written = serde_json::from_value(serde_json::json!({
                 "items": tests
@@ -1493,7 +1493,7 @@ mod tests {
                 .count()
         };
         let collections = TestCollections::default();
-        collections.asked(Instant::now());
+        collections.answered(Instant::now());
         let found = || Collected::Found(Found::default());
 
         // answered while the collection ran, and queued before it finished

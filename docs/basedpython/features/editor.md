@@ -1918,15 +1918,17 @@ pytest-reportlog's log and pytest-html's report are switched off whatever the co
 for, and pytest-xdist distributes nothing while tests are collected, so a `-n` the configuration
 passes is left as it is
 
-a request never waits for a collection. it answers from the last one, with `collecting` `true`
-while another is coming, and before the first has finished it reads every file's tests from the
-text. the server sends `by/testItemsChanged` once a collection changed the answer, after each
-answer that said one was coming, once it has come, and once an edit, saved or not, changed it,
-as an edit of a file pytest collected makes the file `unsaved` and puts its tests at the
-declarations its text has: with the `uri` of the file when the tests of that file were all that
-changed, and with none when the client should ask about the whole project again. a client is sent it only once it has asked for the tests. `initialize`
-says the server sends it, and takes `testCollection` in a request, with `testItemsChanged`
-`true` under `experimental`
+a request never waits for a collection. it answers from the last one to have finished once the
+files' text is read, with `collecting` `true` while another is coming, and before the first has
+finished it reads every file's tests from the text. the server sends `by/testItemsChanged` once a
+collection changed the answer, after each answer that said one was coming, once it has come, and
+once an edit, saved or not, changed it, as an edit of a file pytest collected makes the file
+`unsaved` and puts its tests at the declarations its text has: with the `uri` of the file when
+the tests of that file were all that changed, and with none when the client should ask about the
+whole project again. a client is sent it only once it has been answered about the tests, never
+before its first answer, nor before the answer to a request that caused it. `initialize` says
+the server sends it, and takes `testCollection` in a request, with `testItemsChanged` `true`
+under `experimental`
 
 each file says where its tests are from as its `source`: `pytest`, or `static`, read from the
 text by the server, which runs nothing. a file is one or the other, never both:

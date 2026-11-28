@@ -22323,6 +22323,9 @@ struct LspServer {
     stdin: ChildStdin,
     messages: std::sync::mpsc::Receiver<serde_json::Value>,
     next_id: i64,
+    /// each notification received, by its method, and each answer, as `answer`, in the order they
+    /// came
+    heard: Vec<String>,
 }
 
 impl LspServer {
@@ -22352,6 +22355,7 @@ impl LspServer {
             stdin,
             messages,
             next_id: 0,
+            heard: Vec::new(),
         };
         let root = format!("file://{}", dunce::canonicalize(dir).unwrap().display());
         server.request(
@@ -22385,6 +22389,7 @@ impl LspServer {
                 .unwrap_or_else(|_| panic!("no answer to `{method}`"));
             match (message.get("id"), message.get("method")) {
                 (Some(answered), None) if *answered == id => {
+                    self.heard.push("answer".to_owned());
                     return message
                         .get("result")
                         .or_else(|| message.get("error"))
@@ -22405,7 +22410,10 @@ impl LspServer {
                         &serde_json::json!({"jsonrpc": "2.0", "id": request, "result": result}),
                     );
                 }
-                // a notification, which none of these tests waits on
+                (None, Some(notification)) => {
+                    self.heard
+                        .push(notification.as_str().unwrap_or_default().to_owned());
+                }
                 _ => {}
             }
         }
@@ -22722,6 +22730,58 @@ fn the_server_collects_what_by_run_runs() {
             assert_eq!(answer["files"][0]["source"], "static", "{answer:#}");
         }
     }
+}
+
+/// nothing is sent about the tests before the first answer, which is put together from the
+/// collection that finished while the files of the project were read: here a project of many
+/// modules, which pytest does not collect from and the server reads
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_answers_first_from_the_collection_that_finished_meanwhile() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, "testpaths = [\"tests\"]\n");
+    fs::write(
+        dir.path().join("tests/test_a.py"),
+        "def test_a():\n    pass\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("pkg")).unwrap();
+    let module = "import pytest\n\n\n\
+                  @pytest.mark.parametrize(\"a\", [1, 2, 3])\n\
+                  def test_f(a):\n    \
+                      assert a\n";
+    for index in 0..1500 {
+        fs::write(dir.path().join(format!("pkg/m{index}.py")), module).unwrap();
+    }
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let first = server.request("by/testItems", &serde_json::json!({}));
+    let heard = server.heard.clone();
+    server.shutdown();
+    let answered = heard.iter().position(|heard| heard == "answer");
+    let told = heard
+        .iter()
+        .position(|heard| heard == "by/testItemsChanged");
+    assert!(
+        told.is_none_or(|told| answered.is_some_and(|answered| told > answered)),
+        "{heard:?}"
+    );
+    assert_eq!(first["collecting"], false, "{first:#}");
+    assert_eq!(
+        collected_ids(dir.path(), &first),
+        ["tests/test_a.py::test_a"],
+        "{first:#}"
+    );
+    assert_eq!(first["files"][0]["source"], "pytest", "{first:#}");
 }
 
 /// what stops pytest before it collects anything, an option of `addopts` it does not take, a
