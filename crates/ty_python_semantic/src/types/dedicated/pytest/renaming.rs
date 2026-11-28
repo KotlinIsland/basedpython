@@ -368,7 +368,7 @@ pub fn fixture_rename_conflict_in_file<'db>(
 
 /// what keeps renaming a fixture from `old` to `new` from leaving the requests by name `file` makes
 /// that the checker does not read resolving as they do: one that may ask for either name (see
-/// [`unread_fixture_requests`])
+/// `unread_fixture_requests`)
 pub fn unread_fixture_request_conflict<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
