@@ -374,6 +374,7 @@ on
 | ---------------------------- | --------------------------------------------------------------- |
 | `variableTypes`              | the type of a variable the source does not annotate             |
 | `callArgumentNames`          | the parameter each positional argument fills                    |
+| `parametrizeArgumentNames`   | the name a pytest `parametrize` mark passes each value by       |
 | `inferredRaises`             | the [exception set](exceptions.md) of an undeclared `def`       |
 | `inferredVariance`           | the [variance](variance.md) inferred for a type parameter       |
 | `inferredReification`        | `reified` on a parameter the body reifies                       |
