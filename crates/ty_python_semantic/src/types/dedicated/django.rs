@@ -56,8 +56,8 @@ use crate::types::signatures::{Parameter, Parameters, Signature};
 use crate::types::{
     BindingContext, BoundTypeVarInstance, ClassBase, ClassLiteral, ClassType, GenericAlias,
     GenericContext, IntersectionType, KnownClass, KnownInstanceType, SelfTypeVarOrigin,
-    StaticClassLiteral, SubclassOfType, Type, TypeVarKind, UnionType, binding_type,
-    definition_expression_type,
+    StaticClassLiteral, SubclassOfType, Type, TypeVarBoundOrConstraints, TypeVarKind, UnionType,
+    binding_type, definition_expression_type,
 };
 use crate::{Db, FxIndexMap, FxIndexSet, ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
@@ -5987,14 +5987,14 @@ pub(in crate::types) fn extra_constructor_parameters<'db>(
 // risk a false positive on valid code (custom lookups, lazy references)
 // ---------------------------------------------------------------------------
 
-/// the model a manager or queryset instance is of: the `M` of the `Manager[M]` or
-/// `QuerySet[M, _]` its class derives from, `class ItemQuerySet(QuerySet[Item])` and the class
-/// `from_queryset` makes from it included
-pub(in crate::types) fn queryset_or_manager_model<'db>(
+/// the `M` of the `Manager[M]` or `QuerySet[M, _]` the class of a manager or queryset instance
+/// derives from, `class ItemQuerySet(QuerySet[Item])` and the class `from_queryset` makes from it
+/// included
+fn queryset_or_manager_model_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     self_instance: Type<'db>,
-) -> Option<StaticClassLiteral<'db>> {
+) -> Option<Type<'db>> {
     let class = nominal_class(db, env, self_instance)?;
     let base = class
         .iter_mro(db)
@@ -6006,14 +6006,83 @@ pub(in crate::types) fn queryset_or_manager_model<'db>(
     let ClassType::Generic(alias) = base else {
         return None;
     };
-    let model_instance = *alias.specialization(db).types(db).first()?;
-    // a queryset of a type variable is of whichever model the variable stands for, so it has no
-    // one model's fields: the mypy plugin reads a model only from a class instance
-    if matches!(model_instance.erase_restriction(db), Type::TypeVar(_)) {
-        return None;
+    alias
+        .specialization(db)
+        .types(db)
+        .first()
+        .map(|model| model.erase_restriction(db))
+}
+
+/// the model a manager or queryset instance is of, where that is one model: `None` for a queryset
+/// of a type variable, which is of whichever model the variable stands for
+pub(in crate::types) fn queryset_or_manager_model<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    self_instance: Type<'db>,
+) -> Option<StaticClassLiteral<'db>> {
+    match queryset_or_manager_model_type(db, env, self_instance)? {
+        Type::TypeVar(_) => None,
+        model_instance => instance_model(db, env, model_instance),
     }
+}
+
+/// the models a lookup through a manager or queryset instance is checked against: the model it is
+/// of, and for a queryset of a type variable, the model the variable is bound to, or each model
+/// it is constrained to, as attribute access on a value of the variable is checked
+///
+/// a type variable django-stubs' mypy plugin gave a queryset or manager class that names no model
+/// (`class CrateQuerySet(models.QuerySet)`) stands for whichever model the class is used with, so
+/// a lookup through it is checked against none, as the plugin checks it against none
+pub(in crate::types) fn queryset_or_manager_lookup_models<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    self_instance: Type<'db>,
+) -> Vec<StaticClassLiteral<'db>> {
+    let Some(model_instance) = queryset_or_manager_model_type(db, env, self_instance) else {
+        return Vec::new();
+    };
+    let Type::TypeVar(variable) = model_instance else {
+        return instance_model(db, env, model_instance)
+            .into_iter()
+            .collect();
+    };
+    if is_implicit_model_parameter(db, variable) {
+        return Vec::new();
+    }
+    match variable.typevar(db).bound_or_constraints(db, env) {
+        Some(TypeVarBoundOrConstraints::UpperBound(bound)) => {
+            instance_model(db, env, bound).into_iter().collect()
+        }
+        Some(TypeVarBoundOrConstraints::Constraints(constraints)) => constraints
+            .elements(db)
+            .iter()
+            .filter_map(|constraint| instance_model(db, env, *constraint))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// the model class `model_instance` is an instance of
+fn instance_model<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model_instance: Type<'db>,
+) -> Option<StaticClassLiteral<'db>> {
     let model = instance_static_class(db, env, model_instance)?;
     is_model(db, model).then_some(model)
+}
+
+/// whether `variable` is a type parameter of a queryset or manager class that names no model,
+/// one django-stubs' mypy plugin gave it with the type parameters of the base its header writes
+/// without type arguments ([`implicitly_generic_base`])
+fn is_implicit_model_parameter<'db>(db: &'db dyn Db, variable: BoundTypeVarInstance<'db>) -> bool {
+    let Some(definition) = variable.binding_context(db).definition() else {
+        return false;
+    };
+    matches!(definition.kind(db), DefinitionKind::Class(_))
+        && original_class_type(db, definition)
+            .and_then(ClassLiteral::as_static)
+            .is_some_and(|class| class.implicitly_generic_base_index(db).is_some())
 }
 
 /// how a `Manager`/`QuerySet` method treats its arguments, for validation
@@ -6058,6 +6127,54 @@ pub(in crate::types) enum FieldResolution<'db> {
     /// when the lookup has no statically-checkable operand (relations,
     /// iterables, chained transforms, custom lookups)
     Resolved { operand: Option<Type<'db>> },
+}
+
+/// the first of the models a lookup is checked against that it fails for, and how
+pub(in crate::types) enum LookupFailure<'db> {
+    /// the segment names no field of `model`
+    Unknown { model: Box<str>, segment: Box<str> },
+    /// the value, of type `value_ty`, isn't assignable to the `operand` the lookup on `model`
+    /// expects
+    Value {
+        model: Box<str>,
+        value_ty: Type<'db>,
+        operand: Type<'db>,
+    },
+}
+
+/// the first of `models` a lookup fails for, and how: `resolve` resolves its key against a model,
+/// and `value_ty` is the type of the value it is given, where it is given one. a lookup on
+/// `field=None` is always valid (isnull semantics), so the value of a `nullable` one may be `None`;
+/// a `create()` assignment's may not
+pub(in crate::types) fn lookup_failure<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    models: &[StaticClassLiteral<'db>],
+    resolve: impl Fn(StaticClassLiteral<'db>) -> FieldResolution<'db>,
+    value_ty: Option<Type<'db>>,
+    nullable: bool,
+) -> Option<LookupFailure<'db>> {
+    models.iter().find_map(|model| match resolve(*model) {
+        FieldResolution::Unknown { model, segment } => {
+            Some(LookupFailure::Unknown { model, segment })
+        }
+        FieldResolution::Resolved {
+            operand: Some(operand),
+        } => {
+            let value_ty = value_ty?;
+            let operand = if nullable {
+                UnionType::from_two_elements(db, env, operand, Type::none(db, env))
+            } else {
+                operand
+            };
+            (!value_ty.is_assignable_to(db, env, operand)).then(|| LookupFailure::Value {
+                model: model.name(db).as_str().into(),
+                value_ty,
+                operand,
+            })
+        }
+        FieldResolution::Resolved { operand: None } => None,
+    })
 }
 
 /// a field reachable by name from a model, for path walking
@@ -6558,19 +6675,32 @@ fn lookup_root_type<'db>(
 /// expression, in source order
 ///
 /// every gate here is a refusal: an argument this declines to classify keeps the
-/// meaning it has today, and the transpiler leaves it exactly as written
+/// meaning it has today, and the transpiler leaves it exactly as written. a lookup
+/// checked against several models is one only where it is one against each, and
+/// its leading name takes the type it takes in any of them
 pub(crate) fn lookup_expressions<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     file: File,
     scope: ScopeId<'db>,
-    model: StaticClassLiteral<'db>,
+    models: &[StaticClassLiteral<'db>],
     arguments: &'a ast::Arguments,
 ) -> Vec<LookupExpression<'a, 'db>> {
     let mut classified: Vec<Option<LookupExpression<'a, 'db>>> = arguments
         .args
         .iter()
-        .map(|argument| lookup_expression(db, env, file, scope, model, argument))
+        .map(|argument| {
+            let mut root_types = Vec::with_capacity(models.len());
+            let mut lookup = None;
+            for model in models {
+                let classified = lookup_expression(db, env, file, scope, *model, argument)?;
+                root_types.push(classified.root_type);
+                lookup = Some(classified);
+            }
+            let mut lookup = lookup?;
+            lookup.root_type = UnionType::from_elements(db, env, root_types);
+            Some(lookup)
+        })
         .collect();
 
     // a lookup lowers to a keyword argument, which python requires after every
@@ -6607,23 +6737,26 @@ pub(crate) fn lookup_expressions<'a, 'db>(
         .collect()
 }
 
-/// the model a call spells lookups against, when its callee is a queryset /
+/// the models a call spells lookups against, when its callee is a queryset /
 /// manager method that takes them as positional expressions
-pub(crate) fn lookup_call_model<'db>(
+pub(crate) fn lookup_call_models<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     callee: Type<'db>,
-) -> Option<StaticClassLiteral<'db>> {
+) -> Vec<StaticClassLiteral<'db>> {
     let Type::BoundMethod(bound_method) = callee else {
-        return None;
+        return Vec::new();
     };
-    let name = bound_method.function(db)?.name(db);
+    let Some(function) = bound_method.function(db) else {
+        return Vec::new();
+    };
+    let name = function.name(db);
     if queryset_method_kind(name.as_str()) != Some(QuerysetMethodKind::Lookup)
         || !accepts_lookup_expressions(name.as_str())
     {
-        return None;
+        return Vec::new();
     }
-    queryset_or_manager_model(db, env, bound_method.self_instance(db))
+    queryset_or_manager_lookup_models(db, env, bound_method.self_instance(db))
 }
 
 /// the keyword a lookup expression lowers to, as source ranges — the whole
@@ -6650,16 +6783,19 @@ pub(crate) fn lookup_call_lowering<'db>(
     callee: Type<'db>,
     call: &ast::ExprCall,
 ) -> Vec<LookupLowering> {
-    let Some(model) = lookup_call_model(db, env, callee) else {
+    let models = lookup_call_models(db, env, callee);
+    if models.is_empty() {
         return Vec::new();
-    };
-    lookup_expressions(db, env, file, scope, model, &call.arguments)
+    }
+    lookup_expressions(db, env, file, scope, &models, &call.arguments)
         .into_iter()
         .filter(|lookup| {
-            matches!(
-                resolve_lookup(db, env, model, &lookup.key),
-                FieldResolution::Resolved { .. }
-            )
+            models.iter().all(|model| {
+                matches!(
+                    resolve_lookup(db, env, *model, &lookup.key),
+                    FieldResolution::Resolved { .. }
+                )
+            })
         })
         .map(|lookup| LookupLowering {
             argument: lookup.argument.range(),

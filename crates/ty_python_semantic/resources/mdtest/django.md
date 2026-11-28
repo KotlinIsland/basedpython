@@ -3144,6 +3144,240 @@ class OwnQuerySet(models.QuerySet[M], Generic[M]): ...
 reveal_type(OwnQuerySet[models.Model]().filter())  # revealed: OwnQuerySet[Model]
 ```
 
+## Lookups through a queryset whose model is a type variable
+
+A lookup through a queryset or manager whose model is a type variable is checked as an attribute of
+a value of that variable is: against the model the variable is bound to, and against each model a
+constrained variable stands for, reported for the first it fails for:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, IntegerField as IntegerField
+from django.db.models.manager import BaseManager as BaseManager, Manager as Manager
+from django.db.models.query import QuerySet as QuerySet
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class IntegerField(Field[_ST, _GT]):
+    _pyi_private_set_type: int | str
+    _pyi_private_get_type: int
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/manager.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+from django.db.models.base import Model
+from django.db.models.query import QuerySet
+
+_T = TypeVar("_T", bound=Model, covariant=True)
+
+class BaseManager(Generic[_T]):
+    def get_queryset(self) -> QuerySet[_T]: ...
+
+class Manager(BaseManager[_T]):
+    def filter(self, *args: object, **kwargs: object) -> QuerySet[_T]: ...
+    def get(self, *args: object, **kwargs: object) -> _T: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/query.pyi`:
+
+```pyi
+from typing import Generic
+from typing_extensions import Self, TypeVar
+
+from django.db.models.base import Model
+
+_Model = TypeVar("_Model", bound=Model, covariant=True)
+_Row = TypeVar("_Row", covariant=True, default=_Model)
+
+class QuerySet(Generic[_Model, _Row]):
+    def filter(self, *args: object, **kwargs: object) -> Self: ...
+    def get(self, *args: object, **kwargs: object) -> _Row: ...
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    width = models.IntegerField()
+
+class Crate(models.Model):
+    depth = models.IntegerField()
+```
+
+`variables.py`:
+
+```py
+from typing import TypeVar
+
+from django.db import models
+from main import Crate, Shelf
+
+AnyModel = TypeVar("AnyModel", bound=models.Model)
+AnyShelf = TypeVar("AnyShelf", bound=Shelf)
+Storage = TypeVar("Storage", Shelf, Crate)
+
+def any_model(rows: models.QuerySet[AnyModel]) -> None:
+    rows.filter(pk=1)  # ok
+
+    # error: [invalid-field-lookup] "Model `Model` has no field `width`"
+    rows.filter(width=1)
+
+def shelves(shelves: models.QuerySet[AnyShelf]) -> None:
+    shelves.filter(width=1)  # ok
+
+    # error: [invalid-field-lookup] "Model `Shelf` has no field `nme`"
+    shelves.filter(nme=1)
+
+def storage(rows: models.QuerySet[Storage], manager: models.Manager[Storage]) -> None:
+    rows.filter(pk=1)  # ok
+
+    # error: [invalid-field-lookup] "Model `Crate` has no field `width`"
+    rows.filter(width=1)
+
+    # error: [invalid-field-lookup] "Model `Shelf` has no field `depth`"
+    manager.filter(depth=1)
+```
+
+A variable bound to no model is already an invalid type argument, and leaves the lookup unchecked:
+
+`unbounded.py`:
+
+```py
+from typing import TypeVar
+
+from django.db import models
+
+Unbounded = TypeVar("Unbounded")
+
+# error: [invalid-type-arguments]
+def unbounded(rows: models.QuerySet[Unbounded]) -> None:
+    rows.filter(width=1)
+```
+
+`Self` is bound to the class it is used in, so a manager read through `cls` is checked against that
+model:
+
+`own_class.py`:
+
+```py
+from django.db import models
+
+class PlainManager(models.Manager): ...
+
+class Bin(models.Model):
+    width = models.IntegerField()
+
+    plain = PlainManager()
+
+    @classmethod
+    def wide(cls) -> None:
+        reveal_type(cls.plain)  # revealed: PlainManager[Self@wide]
+        cls.plain.filter(width=1)  # ok
+
+        # error: [invalid-field-lookup] "Model `Bin` has no field `nme`"
+        cls.plain.filter(nme=1)
+```
+
+A queryset class written with a type variable for its model is checked against that variable, the
+stubs' own `_Model` included. A class that names no model stands for whichever model it is used
+with, and so does a class deriving from either without type arguments, so a lookup inside it isn't
+checked:
+
+`classes.py`:
+
+```py
+from typing import TypeVar
+
+from django.db import models
+from django.db.models.query import _Model, _Row
+
+AnyModel = TypeVar("AnyModel", bound=models.Model)
+
+class OwnQuerySet(models.QuerySet[AnyModel, AnyModel]):
+    def wide(self):
+        # error: [invalid-field-lookup] "Model `Model` has no field `width` (in lookup `width__gt`)"
+        return self.filter(width__gt=1)
+
+class StubParametersQuerySet(models.QuerySet[_Model, _Row]):
+    def wide(self):
+        # error: [invalid-field-lookup] "Model `Model` has no field `width` (in lookup `width__gt`)"
+        return self.filter(width__gt=1)
+
+class PlainQuerySet(models.QuerySet):
+    def wide(self):
+        return self.filter(width__gt=1)  # ok
+
+class SubPlainQuerySet(PlainQuerySet):
+    def wider(self):
+        return self.filter(width__gt=2)  # ok
+
+class SubOwnQuerySet(OwnQuerySet):
+    def wider(self):
+        return self.filter(width__gt=2)  # ok
+```
+
 ## Many-to-many reverse accessors
 
 The reverse of a `ManyToManyField` is a `ManyRelatedManager` on the target model, honoring

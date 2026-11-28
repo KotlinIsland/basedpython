@@ -4297,6 +4297,32 @@ def q():
     }
 
     #[test]
+    fn goto_definition_django_lookup_through_a_type_variable() {
+        let test = django_lookup_test(
+            r#"
+from django.db import models
+from blog.models import Book
+
+def q[B: Book](books: models.Manager[B]):
+    return books.filter(ti<CURSOR>tle == "x")
+"#,
+        );
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/blog/queries.by:6:25
+          |
+        6 |     return books.filter(title == "x")
+          |                         ^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/blog/models.py:8:5
+          |
+        8 |     title = models.CharField(max_length=200)
+          |     -----
+        "#);
+    }
+
+    #[test]
     fn goto_definition_django_lookup_json_field() {
         let test = django_lookup_test(
             r#"

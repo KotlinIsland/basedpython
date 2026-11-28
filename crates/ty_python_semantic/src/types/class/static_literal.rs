@@ -917,25 +917,7 @@ impl<'db> StaticClassLiteral<'db> {
 
             let class_definition =
                 semantic_index(db, program_file).expect_single_definition(class_stmt);
-            let is_basedpython = class.file(db).source_type(db).is_basedpython();
-            let mut bases: Vec<Type<'db>> =
-                expanded_class_base_entries(db, class.known(db), class_stmt, class_definition)
-                    .into_iter()
-                    .map(ExpandedClassBaseEntry::ty)
-                    .map(|base| {
-                        // basedpython: a generic base written without type arguments is
-                        // inherited at the ones the class body's overrides solve for
-                        if is_basedpython
-                            && let Type::ClassLiteral(ClassLiteral::Static(literal)) = base
-                            && let Some(specialization) =
-                                inferred_base_specialization(db, class, literal)
-                        {
-                            Type::from(literal.apply_specialization(db, |_| specialization))
-                        } else {
-                            base
-                        }
-                    })
-                    .collect();
+            let mut bases = written_bases(db, class, class_stmt, class_definition);
 
             // django-stubs' mypy plugin reads a queryset or manager class whose generic base
             // is written without type arguments as generic over that base's type parameters
@@ -992,6 +974,19 @@ impl<'db> StaticClassLiteral<'db> {
             return &[];
         }
         explicit_bases_inner(db, self)
+    }
+
+    /// the position of the base the class's header writes without type arguments that
+    /// django-stubs' mypy plugin reads as subscripted with the base's own type parameters, which
+    /// are then the class's (see [`django::implicitly_generic_base`])
+    #[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+    pub(crate) fn implicitly_generic_base_index(self, db: &'db dyn Db) -> Option<usize> {
+        if !self.file(db).source_type(db).is_basedpython() && !self.has_explicit_bases(db) {
+            return None;
+        }
+        let module = parsed_module(db, self.python_file(db)).load(db);
+        let bases = written_bases(db, self, self.node(db, &module), self.definition(db));
+        django::implicitly_generic_base(db, self, &bases).map(|(index, _)| index)
     }
 
     /// basedpython: whether the class inherits `base`, which its header writes without type
@@ -5065,6 +5060,31 @@ fn mro_ancestors_cycle_initial<'db>(
         &env,
         class.apply_optional_specialization(db, None),
     )))
+}
+
+/// the bases `class`'s header writes, as they are inherited: a basedpython class inherits a
+/// generic base written without type arguments at the ones its body's overrides solve for
+fn written_bases<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    class_stmt: &ast::StmtClassDef,
+    class_definition: Definition<'db>,
+) -> Vec<Type<'db>> {
+    let is_basedpython = class.file(db).source_type(db).is_basedpython();
+    expanded_class_base_entries(db, class.known(db), class_stmt, class_definition)
+        .into_iter()
+        .map(ExpandedClassBaseEntry::ty)
+        .map(|base| {
+            if is_basedpython
+                && let Type::ClassLiteral(ClassLiteral::Static(literal)) = base
+                && let Some(specialization) = inferred_base_specialization(db, class, literal)
+            {
+                Type::from(literal.apply_specialization(db, |_| specialization))
+            } else {
+                base
+            }
+        })
+        .collect()
 }
 
 fn explicit_bases_cycle_initial<'db>(

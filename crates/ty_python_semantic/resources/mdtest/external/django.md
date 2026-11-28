@@ -350,6 +350,102 @@ Box.objects.filter(nme="x")
 Box.objects.heavy().filter(crate.lable == "x")
 ```
 
+## Lookups through a queryset whose model is a type variable
+
+A lookup through a queryset or manager whose model is a type variable is checked against the model
+the variable is bound to, and against each model a constrained variable stands for. A queryset or
+manager class that doesn't name its model, and the class `from_queryset()` makes, stand for
+whichever model they are used with, so a lookup inside them isn't checked:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from typing import TypeVar
+
+from django.db import models
+
+class CrateQuerySet(models.QuerySet):
+    def heavy(self):
+        return self.filter(weight__gt=10)  # ok
+
+class FromCrateManager(models.Manager.from_queryset(CrateQuerySet)):
+    def heaviest(self):
+        return self.heavy().filter(weight__gt=100)  # ok
+
+class Box(models.Model):
+    weight = models.IntegerField()
+
+    objects = CrateQuerySet.as_manager()
+    made = FromCrateManager()
+
+    @classmethod
+    def heavy_boxes(cls):
+        # error: [invalid-field-lookup] "Model `Box` has no field `wieght` (in lookup `wieght__gt`)"
+        return cls.objects.filter(wieght__gt=10)
+
+class Shelf(models.Model):
+    label = models.CharField(max_length=10)
+
+M = TypeVar("M", bound=models.Model)
+Storage = TypeVar("Storage", Box, Shelf)
+
+def newest(rows: models.QuerySet[M]) -> models.QuerySet[M]:
+    # error: [invalid-field-lookup] "Model `Model` has no field `created` (in lookup `created__gt`)"
+    return rows.filter(created__gt=0)
+
+def labelled(rows: models.QuerySet[Storage]) -> None:
+    # error: [invalid-field-lookup] "Model `Box` has no field `label`"
+    rows.filter(label="x")
+```
+
+## Lookups through a queryset whose model is a type variable in a `.by` file
+
+A lookup written as an expression names the fields of the model a type variable is bound to:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```by
+from django.db import models
+
+class Crate(models.Model):
+    label = models.CharField(max_length=40)
+
+class Box(models.Model):
+    weight = models.IntegerField()
+    crate = models.ForeignKey(Crate, on_delete=models.CASCADE)
+
+def heavy[B: Box](boxes: models.QuerySet[B]) -> models.QuerySet[B]:
+    return boxes.filter(weight > 10)
+
+def labelled[B: Box](boxes: models.QuerySet[B]) -> models.QuerySet[B]:
+    # error: [invalid-field-lookup] "Model `Crate` has no field `lable` (in lookup `crate__lable`)"
+    return boxes.filter(crate.lable == "x")
+```
+
 ## Field descriptor reads
 
 Unannotated field assignments get their descriptor specialization pinned at the constructor call

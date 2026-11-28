@@ -603,9 +603,10 @@ pub fn definitions_for_django_lookup_root<'db>(
     let Some(callee) = call.func.inferred_type(model) else {
         return Vec::new();
     };
-    let Some(queried) = django::lookup_call_model(db, env, callee) else {
+    let queried = django::lookup_call_models(db, env, callee);
+    if queried.is_empty() {
         return Vec::new();
-    };
+    }
     let Some(scope) = model.scope(AnyNodeRef::from(call)) else {
         return Vec::new();
     };
@@ -614,7 +615,7 @@ pub fn definitions_for_django_lookup_root<'db>(
         env,
         file,
         scope.to_scope_id(db, db.program_file(file)),
-        queried,
+        &queried,
         &call.arguments,
     );
     let Some(root) = lookups
@@ -624,11 +625,20 @@ pub fn definitions_for_django_lookup_root<'db>(
     else {
         return Vec::new();
     };
-    definitions_for_attribute_in_class_hierarchy(
-        &ClassLiteral::Static(queried),
-        model,
-        root.id.as_str(),
-    )
+    // the models a constrained type variable stands for may share the base declaring the field
+    let mut definitions = Vec::new();
+    for class in queried {
+        for definition in definitions_for_attribute_in_class_hierarchy(
+            &ClassLiteral::Static(class),
+            model,
+            root.id.as_str(),
+        ) {
+            if !definitions.contains(&definition) {
+                definitions.push(definition);
+            }
+        }
+    }
+    definitions
 }
 
 /// A prepared implementation search.

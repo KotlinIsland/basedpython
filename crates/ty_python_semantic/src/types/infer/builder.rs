@@ -12972,11 +12972,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return false;
         }
         let db = self.db();
-        let Some(model) = django::lookup_call_model(db, env, callable_type) else {
+        let models = django::lookup_call_models(db, env, callable_type);
+        if models.is_empty() {
             return false;
-        };
+        }
         let lookups =
-            django::lookup_expressions(db, env, self.file(), self.scope(), model, arguments);
+            django::lookup_expressions(db, env, self.file(), self.scope(), &models, arguments);
         if lookups.is_empty() {
             return false;
         }
@@ -13026,22 +13027,35 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let Some(kind) = django::queryset_method_kind(method_name.as_str()) else {
             return;
         };
-        let Some(model) =
-            django::queryset_or_manager_model(db, env, bound_method.self_instance(db))
-        else {
+        let models =
+            django::queryset_or_manager_lookup_models(db, env, bound_method.self_instance(db));
+        if models.is_empty() {
             return;
-        };
-        let model_name = model.name(db);
+        }
 
-        let report_unknown = |range: TextRange, model_name: &str, segment: &str, key: &str| {
-            if let Some(builder) = self.context.report_lint(&INVALID_FIELD_LOOKUP, range) {
-                if key == segment {
+        let report = |range: TextRange, key: &str, failure: django::LookupFailure<'db>| {
+            let Some(builder) = self.context.report_lint(&INVALID_FIELD_LOOKUP, range) else {
+                return;
+            };
+            match failure {
+                django::LookupFailure::Unknown { model, segment } if *segment == *key => {
+                    builder
+                        .into_diagnostic(format_args!("Model `{model}` has no field `{segment}`"));
+                }
+                django::LookupFailure::Unknown { model, segment } => {
                     builder.into_diagnostic(format_args!(
-                        "Model `{model_name}` has no field `{segment}`"
+                        "Model `{model}` has no field `{segment}` (in lookup `{key}`)"
                     ));
-                } else {
+                }
+                django::LookupFailure::Value {
+                    model,
+                    value_ty,
+                    operand,
+                } => {
                     builder.into_diagnostic(format_args!(
-                        "Model `{model_name}` has no field `{segment}` (in lookup `{key}`)"
+                        "Value for `{key}` has type `{}`, but `{model}` expects `{}`",
+                        value_ty.display(db, env),
+                        operand.display(db, env),
                     ));
                 }
             }
@@ -13058,41 +13072,23 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     if django::is_method_own_keyword(method_name.as_str(), key) {
                         continue;
                     }
-                    let resolution = if is_create {
-                        django::resolve_create_kwarg(db, env, model, key)
-                    } else {
-                        django::resolve_lookup(db, env, model, key)
+                    let resolve = |model| {
+                        if is_create {
+                            django::resolve_create_kwarg(db, env, model, key)
+                        } else {
+                            django::resolve_lookup(db, env, model, key)
+                        }
                     };
-                    match resolution {
-                        django::FieldResolution::Unknown { model, segment } => {
-                            report_unknown(keyword.range(), &model, &segment, key);
-                        }
-                        django::FieldResolution::Resolved {
-                            operand: Some(operand),
-                        } => {
-                            // a lookup on `field=None` is always valid (isnull
-                            // semantics); a `create()` assignment is not
-                            let operand = if is_create {
-                                operand
-                            } else {
-                                UnionType::from_two_elements(db, env, operand, Type::none(db, env))
-                            };
-                            let value_ty = self.expression_type(&keyword.value);
-                            if !value_ty.is_assignable_to(db, env, operand) {
-                                if let Some(builder) =
-                                    self.context.report_lint(&INVALID_FIELD_LOOKUP, keyword)
-                                {
-                                    builder.into_diagnostic(format_args!(
-                                        "Value for `{key}` has type `{}`, \
-                                         but `{}` expects `{}`",
-                                        value_ty.display(db, env),
-                                        model_name,
-                                        operand.display(db, env),
-                                    ));
-                                }
-                            }
-                        }
-                        django::FieldResolution::Resolved { operand: None } => {}
+                    let value_ty = self.expression_type(&keyword.value);
+                    if let Some(failure) = django::lookup_failure(
+                        db,
+                        env,
+                        &models,
+                        resolve,
+                        Some(value_ty),
+                        !is_create,
+                    ) {
+                        report(keyword.range(), key, failure);
                     }
                 }
 
@@ -13104,37 +13100,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         env,
                         self.file(),
                         self.scope(),
-                        model,
+                        &models,
                         &call_expression.arguments,
                     ) {
-                        let range = lookup.argument.range();
-                        match django::resolve_lookup(db, env, model, &lookup.key) {
-                            django::FieldResolution::Unknown { model, segment } => {
-                                report_unknown(range, &model, &segment, &lookup.key);
-                            }
-                            django::FieldResolution::Resolved {
-                                operand: Some(operand),
-                            } => {
-                                let operand = UnionType::from_two_elements(
-                                    db,
-                                    env,
-                                    operand,
-                                    Type::none(db, env),
-                                );
-                                let value_ty = self.expression_type(lookup.value);
-                                if !value_ty.is_assignable_to(db, env, operand)
-                                    && let Some(builder) =
-                                        self.context.report_lint(&INVALID_FIELD_LOOKUP, range)
-                                {
-                                    builder.into_diagnostic(format_args!(
-                                        "Value for `{}` has type `{}`, but `{model_name}` expects `{}`",
-                                        lookup.key,
-                                        value_ty.display(db, env),
-                                        operand.display(db, env),
-                                    ));
-                                }
-                            }
-                            django::FieldResolution::Resolved { operand: None } => {}
+                        let resolve = |model| django::resolve_lookup(db, env, model, &lookup.key);
+                        let value_ty = self.expression_type(lookup.value);
+                        if let Some(failure) =
+                            django::lookup_failure(db, env, &models, resolve, Some(value_ty), true)
+                        {
+                            report(lookup.argument.range(), &lookup.key, failure);
                         }
                     }
                 }
@@ -13145,10 +13119,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         continue; // only literal field names are checkable
                     };
                     let name = literal.value.to_str();
-                    if let django::FieldResolution::Unknown { model, segment } =
-                        django::resolve_field_name(db, env, model, name)
+                    let resolve = |model| django::resolve_field_name(db, env, model, name);
+                    if let Some(django::LookupFailure::Unknown { model, segment }) =
+                        django::lookup_failure(db, env, &models, resolve, None, false)
                     {
-                        report_unknown(arg.range(), &model, &segment, &segment);
+                        report(
+                            arg.range(),
+                            &segment.clone(),
+                            django::LookupFailure::Unknown { model, segment },
+                        );
                     }
                 }
             }
