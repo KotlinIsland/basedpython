@@ -174,7 +174,7 @@ fn test_failures<'db>(
         db,
         env: ProgramEnvironment::from_file(module),
         file: module,
-        function,
+        function: Some(function),
         options: options.as_ref().unwrap_or(&unread_options),
         long_strings: if version.is_some_and(|version| version.is_at_least(9, 2)) {
             LongStrings::ByOption
@@ -472,7 +472,11 @@ impl<'db> MarkChecker<'_, 'db> {
             let parsed = parsed_module(db, self.test.python_file(db)).load(db);
             let function_node = function.node(&parsed);
             for name in &names {
-                if may_use_fixture_name(db, self.reader.function, name) {
+                if self
+                    .reader
+                    .function
+                    .is_none_or(|function| may_use_fixture_name(db, function, name))
+                {
                     continue;
                 }
                 let passes_indirectly = match &read_indirect {
@@ -1021,7 +1025,7 @@ fn given_names(count: usize) -> String {
 /// whether the test the function `definition` defines is a generator function, which pytest
 /// refuses to collect from 8.4, and before that leaves out with a warning, parametrizing it in
 /// neither case
-fn is_generator_test<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+pub(super) fn is_generator_test<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
     let DefinitionKind::Function(function) = definition.kind(db) else {
         return false;
     };
@@ -1036,7 +1040,7 @@ fn is_generator_test<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool 
 
 /// whether every argument of the mark given `arguments` is written in the expression at `site`, so
 /// that no name holds the mark, through which it may be changed
-fn written_at<'db>(
+pub(super) fn written_at<'db>(
     db: &'db dyn Db,
     site: MarkSite<'db>,
     arguments: &MarkArguments<'_, 'db>,
@@ -1059,7 +1063,7 @@ fn written_at<'db>(
 /// it is collected under, beyond their decorators, where the module or class body binds them: a mark
 /// applied to them, a `pytestmark` written to them, or a use of them that is not read and may write
 /// their attributes (see [`super::applied::scope_applied`])
-fn marks_may_be_changed<'db>(
+pub(super) fn marks_may_be_changed<'db>(
     db: &'db dyn Db,
     node: &CollectionNode<'db>,
     test: Definition<'db>,
@@ -1082,7 +1086,7 @@ fn marks_may_be_changed<'db>(
 /// serve the module, that may change the marks of `metafunc.definition` (see
 /// [`HookEffects::may_reach_definition`]), or a plugin that is not read for more than the arguments
 /// its hook may supply (see [`SessionPlugins::plugins_unread`])
-fn hooks_may_change_marks<'db>(
+pub(super) fn hooks_may_change_marks<'db>(
     db: &'db dyn Db,
     module: ProgramFile<'db>,
     classes: &[Definition<'db>],

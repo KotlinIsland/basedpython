@@ -18555,9 +18555,10 @@ raise <CURSOR>
         ");
     }
 
-    /// a name a `parametrize` mark passes the test directly is not looked up among the fixtures
+    /// a name a `parametrize` mark passes the test directly is offered with the type of its
+    /// values rather than looked up among the fixtures
     #[test]
-    fn fixture_parameter_leaves_out_a_name_parametrized_directly() {
+    fn fixture_parameter_offers_a_name_parametrized_directly() {
         let snapshot = pytest_completions(
             r#"
             import pytest
@@ -18566,11 +18567,12 @@ raise <CURSOR>
             def test_query(<CURSOR>): ...
             "#,
         );
-        assert_snapshot!(snapshot, @"
+        assert_snapshot!(snapshot, @r#"
+        database :: Literal["sqlite"]
         monkeypatch :: MonkeyPatch
         request :: FixtureRequest
         tmp_path :: Path
-        ");
+        "#);
     }
 
     /// pytest fills no parameter of a function it does not call, nor one with a default, nor the
@@ -18688,9 +18690,10 @@ def test_query(): ...
         assert_snapshot!(snapshot, @"database :: str");
     }
 
-    /// a name a `parametrize` mark passes to the test itself is no fixture's
+    /// a name a `parametrize` mark passes to the test itself is one of its parameters, rather than
+    /// a fixture's
     #[test]
-    fn fixture_name_in_direct_parametrize_is_a_plain_string() {
+    fn parameter_name_in_direct_parametrize() {
         let snapshot = pytest_completions(
             r#"
             import pytest
@@ -18699,7 +18702,57 @@ def test_query(): ...
             def test_query(database): ...
             "#,
         );
-        assert_snapshot!(snapshot, @"<No completions found>");
+        assert_snapshot!(snapshot, @"database :: Unavailable");
+    }
+
+    /// pytest refuses to parametrize `request`, and a name another `parametrize` mark of the test
+    /// passes too
+    #[test]
+    fn parameter_name_in_direct_parametrize_leaves_out_what_pytest_refuses() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize("<CURSOR>", [1])
+            @pytest.mark.parametrize("taken", [2])
+            def test_query(request, taken, free): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"free :: Unavailable");
+    }
+
+    /// a name a mark passes that no parameter could be named is not offered as one
+    #[test]
+    fn fixture_parameter_leaves_out_a_parametrized_name_that_is_no_identifier() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize("a b, class, 1x", [(1, 2, 3)])
+            def test_query(<CURSOR>): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        database :: str
+        monkeypatch :: MonkeyPatch
+        request :: FixtureRequest
+        tmp_path :: Path
+        ");
+    }
+
+    /// a parameter the mark's other names give, or one with a default, which pytest refuses to
+    /// parametrize, is not offered
+    #[test]
+    fn parameter_name_in_direct_parametrize_leaves_out_the_other_names() {
+        let snapshot = pytest_completions(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize("value, <CURSOR>", [(1, 2)])
+            def test_query(value, other, defaulted=1): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"other :: Unavailable");
     }
 
     /// a name the mark already gives is not offered again

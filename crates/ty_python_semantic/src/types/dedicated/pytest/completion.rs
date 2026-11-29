@@ -20,6 +20,8 @@ use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::statement_visitor::StatementVisitor;
 use ruff_python_ast::{self as ast, StringLikePart};
+use ruff_python_stdlib::identifiers::is_identifier;
+use ruff_python_stdlib::keyword::is_keyword;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use ty_module_resolver::KnownModule;
 use ty_python_core::definition::Definition;
@@ -34,7 +36,7 @@ use super::nodes::{fixture_nodes, test_nodes};
 use super::plugins::{SessionPlugins, session_plugins};
 use super::{
     FixtureResolution, ParametrizedNames, lookup_fixture, may_use_fixture_name, parametrize_marker,
-    parametrized_names, resolution_of, searched_conftests,
+    parametrized_names, passed_type, resolution_of, searched_conftests, values,
 };
 use crate::place::{Place, known_module_symbol};
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
@@ -55,7 +57,8 @@ pub struct FixtureCompletion<'db> {
 
 /// the fixtures a parameter of the function `function` defines may ask for, when it is one pytest
 /// fills from a fixture: a parameter of a test or a fixture that can be passed by keyword and has
-/// no default, which is not the receiver of a method or filled by a `mock.patch` decorator. only
+/// no default, which is not the receiver of a method or filled by a `mock.patch` decorator, and for
+/// a test the names its `parametrize` marks pass it directly, with the type of their values. only
 /// the names `wanted` takes are looked up
 pub fn fixture_parameter_completions<'db>(
     db: &'db dyn Db,
@@ -69,7 +72,35 @@ pub fn fixture_parameter_completions<'db>(
     if !fills_parameter(db, function, slot) {
         return Vec::new();
     }
-    function_completions(db, function, |name| wanted(name.as_str()))
+    let mut completions = function_completions(db, function, |name| wanted(name.as_str()));
+    // a name a `parametrize` mark of a test passes it directly is one of its parameters
+    if function_framework_role(db, function) == Some(FunctionFrameworkRole::PytestTest) {
+        let env = ProgramEnvironment::from_file(function.program_file(db));
+        let definition = function.definition(db);
+        for name in values::direct_names(db, definition) {
+            // pytest refuses to parametrize `request`, and a parameter is named by an identifier
+            if !wanted(name.as_str())
+                || name == "request"
+                || !is_identifier(name.as_str())
+                || is_keyword(name.as_str())
+            {
+                continue;
+            }
+            completions.retain(|completion| completion.name != *name);
+            let ty = match values::direct_values(db, definition, name) {
+                Some(values::DirectValues::Read(values)) => {
+                    passed_type(db, &env, values.iter().map(|value| value.ty))
+                }
+                Some(values::DirectValues::Unread) | None => None,
+            };
+            completions.push(FixtureCompletion {
+                name: name.clone(),
+                ty,
+                fixture: None,
+            });
+        }
+    }
+    completions
 }
 
 /// the fixtures a string asks for, with the range of the name being written in it
@@ -220,16 +251,50 @@ fn indirect_completions<'db>(
                 }
                 _ => continue,
             };
-            let function = infer_definition_types(db, definition).function_type(definition)?;
-            if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestTest) {
+            let function_type = infer_definition_types(db, definition).function_type(definition)?;
+            if function_framework_role(db, function_type) != Some(FunctionFrameworkRole::PytestTest)
+            {
                 return None;
             }
+            // pytest fails a name another `parametrize` mark of the test passes too
+            let mut stacked: Vec<&Name> = Vec::new();
+            for marks in values::test_marks(db, definition) {
+                for mark in &marks.marks {
+                    if mark.definition != definition
+                        || mark.expression != decorator.expression.range()
+                    {
+                        stacked.extend(mark.names());
+                    }
+                }
+            }
             // pytest fails a name passed to a fixture the test does not use
-            let completions = function_completions(db, function, |name| {
+            let mut completions = function_completions(db, function_type, |name| {
                 !others.contains(name)
+                    && !stacked.contains(&name)
                     && marker.passes_indirectly(name) == Some(true)
-                    && may_use_fixture_name(db, function, name)
+                    && may_use_fixture_name(db, function_type, name)
             });
+            // a name passed directly is one of the test's parameters, other than `request`, which
+            // pytest refuses to parametrize
+            for parameter in function.parameters.iter_non_variadic_params() {
+                let name = &parameter.parameter.name;
+                if others.contains(&name.id)
+                    || stacked.contains(&&name.id)
+                    || name.id == "request"
+                    || marker.passes_indirectly(&name.id) != Some(false)
+                    || !fills_parameter(db, function_type, ParameterSlot::Named(name.range))
+                    || completions
+                        .iter()
+                        .any(|completion| completion.name == name.id)
+                {
+                    continue;
+                }
+                completions.push(FixtureCompletion {
+                    name: name.id.clone(),
+                    ty: None,
+                    fixture: None,
+                });
+            }
             return Some(FixtureStringCompletions { typed, completions });
         }
     }

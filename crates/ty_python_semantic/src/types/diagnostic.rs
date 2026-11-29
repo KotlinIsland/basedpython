@@ -2191,13 +2191,21 @@ declare_lint! {
 declare_lint! {
     /// ## What it does
     /// Checks that a pytest test or fixture parameter's type annotation is
-    /// compatible with the type provided by the fixture of the same name.
+    /// compatible with what pytest passes it: the type provided by the fixture
+    /// of the same name, or each value a `parametrize` mark of the test passes
+    /// it directly, which is reported where the value is written.
+    ///
+    /// A mark's values are checked where every value it may pass the parameter
+    /// is read: written out where the mark is applied, each a value whose type
+    /// does not depend on what the mark's call expects of it, such as a literal
+    /// or a name, in every module that may collect the test. A value of a
+    /// gradual type is not checked.
     ///
     /// ## Why is this bad?
-    /// pytest fills the parameter by name from the fixture registry. If the
-    /// annotation drifts from the fixture's real type, the test body is
-    /// checked against a type the parameter never actually has, hiding real
-    /// errors.
+    /// pytest fills the parameter by name from the fixture registry, or from the
+    /// values of a `parametrize` mark. If the annotation drifts from what pytest
+    /// passes, the test body is checked against a type the parameter never
+    /// actually has, hiding real errors.
     ///
     /// ## Example
     ///
@@ -2210,9 +2218,13 @@ declare_lint! {
     ///
     /// def test_user(user: int) -> None:  # error: fixture provides `str`
     ///     ...
+    ///
+    /// @pytest.mark.parametrize("count", [1, "two"])  # error: `"two"` is not an `int`
+    /// def test_count(count: int) -> None:
+    ///     ...
     /// ```
     pub(crate) static INVALID_FIXTURE_TYPE = {
-        summary: "detects a pytest parameter annotation incompatible with its fixture",
+        summary: "detects a pytest parameter annotation incompatible with what pytest passes it",
         status: LintStatus::stable("0.0.1-alpha.36"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,

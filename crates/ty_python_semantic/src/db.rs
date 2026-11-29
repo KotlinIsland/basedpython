@@ -75,6 +75,16 @@ pub trait Db: PythonCoreDb {
         true
     }
 
+    /// basedpython: the files of the project, as `by check` checks a project, which is every module
+    /// a run of pytest may name on its command line and collect tests from. `None` where no project
+    /// is known, which leaves what depends on every such module unread.
+    ///
+    /// The implementation is expected to be a Salsa query, so that adding a file is seen by
+    /// everything that read this.
+    fn project_files(&self) -> Option<&[File]> {
+        None
+    }
+
     /// What the project `file` belongs to declares it depends on.
     ///
     /// Reading `pyproject.toml` — or the PEP 723 block of a script, which is why

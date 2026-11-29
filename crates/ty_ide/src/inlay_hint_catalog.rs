@@ -96,6 +96,9 @@ pub struct InlayHintAbout {
     /// the stub the example's hints are drawn from, written beside it, for a hint a runtime
     /// module takes from its stub
     pub example_stub: Option<&'static str>,
+    /// whether the example is a module pytest collects tests from, for a hint a test's parameters
+    /// take
+    pub example_is_test_module: bool,
 }
 
 /// the language of a kind's example
@@ -137,6 +140,7 @@ impl InlayHintKind {
                 example: Some(example),
                 example_language: InlayHintExampleLanguage::BasedPython,
                 example_stub: None,
+                example_is_test_module: false,
             }
         }
 
@@ -179,16 +183,23 @@ impl InlayHintKind {
                  it, written as the annotation that would declare it.",
                 "def greet(person):\n    name: str = person.name\n    return \"Hello, \" + name\n",
             ),
-            Self::FixtureParameterType => about(
-                "Fixture parameter types",
-                Types,
-                Preceding,
-                "The type of the fixture pytest passes a test's or a fixture's parameter, where the \
-                 parameter has no annotation.",
-                "import pytest\n\n@pytest.fixture\ndef numbers() -> list[int]:\n    \
-                 return [1, 2, 3]\n\n@pytest.fixture\ndef total(numbers) -> int:\n    \
-                 return sum(numbers)\n",
-            ),
+            Self::FixtureParameterType => InlayHintAbout {
+                example_is_test_module: true,
+                ..about(
+                    "Fixture parameter types",
+                    Types,
+                    Preceding,
+                    "The type of what pytest passes a test's or a fixture's parameter, where the \
+                     parameter has no annotation: the fixture of its name, or the values a \
+                     parametrize mark of the test passes it.",
+                    "import pytest\n\n@pytest.fixture\ndef numbers() -> list[int]:\n    \
+                     return [1, 2, 3]\n\n@pytest.fixture(params=[\"sqlite\", \"postgres\"])\n\
+                     def backend(request):\n    return request.param\n\n\
+                     @pytest.mark.parametrize(\"factor\", [2, 3])\n\
+                     def test_total(numbers, backend, factor):\n    \
+                     assert sum(numbers) * factor > 0\n",
+                )
+            },
             Self::PropertyType => about(
                 "Property types",
                 Types,
@@ -420,6 +431,7 @@ impl TemplateInlayHintKind {
                 example: None,
                 example_language: InlayHintExampleLanguage::BasedPython,
                 example_stub: None,
+                example_is_test_module: false,
             },
             Self::Template => InlayHintAbout {
                 title: "Resolved templates",
@@ -430,6 +442,7 @@ impl TemplateInlayHintKind {
                 example: None,
                 example_language: InlayHintExampleLanguage::BasedPython,
                 example_stub: None,
+                example_is_test_module: false,
             },
         }
     }
@@ -557,8 +570,8 @@ pub(crate) const PYTEST: &[(&str, &str)] = &[
         "_pytest/fixtures.pyi",
         "from typing import Any, Callable\n\n\
          def fixture(\n    function: Callable[..., Any] | None = ...,\n    *,\n    \
-         name: str | None = ...,\n) -> Any: ...\n\n\
-         class FixtureRequest: ...\n",
+         params: Any = ...,\n    name: str | None = ...,\n) -> Any: ...\n\n\
+         class FixtureRequest:\n    param: Any\n",
     ),
     (
         "_pytest/mark/__init__.pyi",
@@ -620,7 +633,12 @@ impl InlayHintExamples {
                 continue;
             };
             let path = root.join(format!(
-                "{}.{}",
+                "{}{}.{}",
+                if about.example_is_test_module {
+                    "test_"
+                } else {
+                    ""
+                },
                 kind.setting(),
                 about.example_language.extension()
             ));

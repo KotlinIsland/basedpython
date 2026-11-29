@@ -768,6 +768,10 @@ impl SemanticDb for ProjectDatabase {
         *project_declares_conformances(self, self.project())
     }
 
+    fn project_files(&self) -> Option<&[File]> {
+        Some(project_file_list(self, self.project?))
+    }
+
     fn dependency_manifest(&self, file: File) -> Option<&DependencyManifest> {
         // a script carries its own requirements and is not covered by the
         // project's
@@ -1200,6 +1204,10 @@ pub(crate) mod testing {
             *super::project_declares_conformances(self, self.project())
         }
 
+        fn project_files(&self) -> Option<&[File]> {
+            Some(super::project_file_list(self, self.project()))
+        }
+
         fn dependency_manifest(&self, file: File) -> Option<&DependencyManifest> {
             super::script_dependency_manifest(self, file)
                 .as_ref()
@@ -1491,6 +1499,13 @@ fn read_dependency_manifest(db: &dyn Db, file: File) -> Option<DependencyManifes
         })
         .ok()?
         .dependency_manifest()
+}
+
+/// basedpython: the files of the project (see [`ty_python_semantic::Db::project_files`]).
+/// Tracked, so that adding a file invalidates what read the list
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+fn project_file_list(db: &dyn Db, project: Project) -> Box<[File]> {
+    project.files(db).iter().collect()
 }
 
 /// basedpython: does any file in the project declare a protocol conformance?

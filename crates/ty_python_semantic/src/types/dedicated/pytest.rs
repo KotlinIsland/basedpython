@@ -33,7 +33,7 @@ use crate::place::known_module_symbol;
 use crate::types::context::InferContext;
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
 use crate::types::diagnostic::{INVALID_PARAMETRIZE, MARKED_FIXTURE, TypeCheckDiagnostics};
-use crate::types::infer::{function_known_decorators, original_class_type};
+use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
 use crate::types::{
     ClassBase, FunctionType, KnownClass, KnownFunction, Type, definition_expression_type,
 };
@@ -505,6 +505,58 @@ fn lookup_at_node<'db>(
         excluded,
         name,
         Some(requester),
+    ))
+}
+
+/// what the fixture `fixture`, found by `name` for the tests collected under `node`, finds when it
+/// asks for the name itself: the fixture it overrides. a fixture none of the node's classes or
+/// modules gives is a plugin's, behind which only other plugins' are found
+fn overridden_fixture<'db>(
+    db: &'db dyn Db,
+    node: &nodes::CollectionNode<'db>,
+    fixture: Definition<'db>,
+    name: &Name,
+) -> Option<FixtureLookup<'db>> {
+    let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((node.module, true))
+        .chain(searched_conftests(db, node.module).iter().copied())
+        .collect();
+    let position = registered_position(db, &node.classes, &modules, name, fixture)?;
+    Some(lookup_in_scopes(
+        db,
+        &ProgramEnvironment::from_file(node.module),
+        node.module,
+        &node.classes,
+        &modules,
+        position,
+        Some(fixture),
+        name,
+        None,
+    ))
+}
+
+/// what the fixture `fixture`, which the module `module` gives under `name`, finds when it asks
+/// for the name itself, for the tests of a module below it: the fixture it overrides, `None` where
+/// the module gives no fixture of the name
+fn overridden_in_module<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+    fixture: Definition<'db>,
+    name: &Name,
+) -> Option<FixtureLookup<'db>> {
+    let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((module, true))
+        .chain(searched_conftests(db, module).iter().copied())
+        .collect();
+    let position = registered_position(db, &[], &modules, name, fixture)?;
+    Some(lookup_in_scopes(
+        db,
+        &ProgramEnvironment::from_file(module),
+        module,
+        &[],
+        &modules,
+        position,
+        Some(fixture),
+        name,
+        None,
     ))
 }
 
@@ -2368,6 +2420,16 @@ pub(in crate::types) fn injected_parameter_type<'db>(
         return None;
     }
     let name = Name::new(name);
+    // a name a `parametrize` mark passes a test directly is the mark's value, whichever fixture
+    // of the name there is
+    if let Some(values) = parametrized_parameter_values(db, function, &name) {
+        return match values {
+            values::DirectValues::Read(values) => {
+                passed_type(db, env, values.iter().map(|value| value.ty))
+            }
+            values::DirectValues::Unread => None,
+        };
+    }
     if !is_fixture_request(db, function, &name) {
         return None;
     }
@@ -2375,6 +2437,118 @@ pub(in crate::types) fn injected_parameter_type<'db>(
         FixtureResolution::Resolved(fixture) => fixture.provided_type,
         FixtureResolution::Undetermined | FixtureResolution::Missing => None,
     }
+}
+
+/// the type of a parameter pytest passes one of `values`, `None` where that is a gradual type or
+/// one of type variables nothing solves
+fn passed_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    values: impl IntoIterator<Item = Type<'db>>,
+) -> Option<Type<'db>> {
+    let ty = UnionType::from_elements(db, env, values);
+    (!ty.is_dynamic() && !ty.has_typevar(db, env)).then_some(ty)
+}
+
+/// whether the `parametrize` marks of `function`, a test, pass its parameter `name` directly
+pub(in crate::types) fn is_parametrized_parameter<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: &Name,
+) -> bool {
+    parametrized_parameter_values(db, function, name).is_some()
+}
+
+/// what the `parametrize` marks of `function`, a test, pass its parameter `name` directly, where
+/// it is one pytest passes an argument for: one it would ask the fixtures for, which has no
+/// default and can be passed by keyword (see [`requested_fixture_names`])
+fn parametrized_parameter_values<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: &Name,
+) -> Option<&'db values::DirectValues<'db>> {
+    if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestTest)
+        || !requested_fixture_names(db, function).contains(name)
+    {
+        return None;
+    }
+    values::direct_values(db, function.definition(db), name)
+}
+
+/// a value a `parametrize` mark passes a test's parameter, at the expression that writes it
+pub(in crate::types) struct ParametrizedValue<'db> {
+    pub(in crate::types) file: ProgramFile<'db>,
+    pub(in crate::types) range: TextRange,
+    pub(in crate::types) ty: Type<'db>,
+}
+
+/// the values the `parametrize` marks of `function`, a test, pass its parameter `name` directly,
+/// where every one of them is read (see [`values`])
+pub(in crate::types) fn parametrized_values<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: &Name,
+) -> Option<Vec<ParametrizedValue<'db>>> {
+    let values::DirectValues::Read(values) = parametrized_parameter_values(db, function, name)?
+    else {
+        return None;
+    };
+    Some(
+        values
+            .iter()
+            .map(|value| ParametrizedValue {
+                file: value.definition.program_file(db),
+                range: value.range,
+                ty: value.ty,
+            })
+            .collect(),
+    )
+}
+
+/// the type of `request.param`, read off `receiver`, of type `receiver_type`, in `file`: the union
+/// of what pytest may pass the fixture as its parameter, where `receiver` is the `request`
+/// parameter pytest gives a fixture and that is all read (see [`values`]). `None` anywhere else
+pub(in crate::types) fn request_param_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: ProgramFile<'db>,
+    receiver: &ast::ExprName,
+    receiver_type: Type<'db>,
+) -> Option<Type<'db>> {
+    if receiver.id != "request" {
+        return None;
+    }
+    let request = known_module_symbol(db, env, KnownModule::PytestFixtures, "FixtureRequest")
+        .place
+        .ignore_possibly_undefined()?
+        .to_instance_approximation(db, env)?;
+    if !receiver_type.is_subtype_of(db, env, request) {
+        return None;
+    }
+    let [parameter] = marks::reaching_definitions(db, file, receiver)?[..] else {
+        return None;
+    };
+    let DefinitionKind::Parameter(_) = parameter.kind(db) else {
+        return None;
+    };
+    let ty_python_core::scope::NodeWithScopeKind::Function(function) = parameter.scope(db).node(db)
+    else {
+        return None;
+    };
+    let module = parsed_module(db, parameter.python_file(db)).load(db);
+    let fixture = semantic_index(db, parameter.program_file(db))
+        .expect_single_definition(function.node(&module));
+    let function = infer_definition_types(db, fixture).function_type(fixture)?;
+    if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestFixture)
+        || !matches!(
+            lookup_fixture(db, function, &receiver.id),
+            FixtureLookup::Request
+        )
+    {
+        return None;
+    }
+    let values = values::request_param_values(db, fixture)?;
+    passed_type(db, env, values.iter().map(|value| value.ty))
 }
 
 /// parse `@pytest.mark.parametrize` argnames — a comma-separated string or a
@@ -2511,9 +2685,11 @@ mod literal_requests;
 mod marks;
 mod nodes;
 mod plugins;
+mod project_index;
 mod renaming;
 mod requesters;
 mod value_names;
+mod values;
 
 pub use arguments::ParameterSlot;
 pub(in crate::types) use arguments::requested_fixture_names;

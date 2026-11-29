@@ -4647,15 +4647,22 @@ pub fn inherited_parameter_annotation<'db>(
     (!ty.is_unknown() && !ty.is_inferred_parameter_hole(db)).then_some(ty)
 }
 
-/// the type pytest's fixture gives `parameter`, an unannotated parameter of a test or a fixture
-/// that pytest fills from the fixture of its name, which the checker gives the parameter in the body
-/// where no override or default gives it another. `None` where pytest does not fill it from a
-/// fixture, where `parametrize` passes it, and where the fixture's type is not known or is a gradual
-/// one
+/// the type pytest gives `parameter`, an unannotated parameter of a test or a fixture
+pub struct PytestParameterType<'db> {
+    pub ty: Type<'db>,
+    /// whether a `parametrize` mark passes the parameter its values, rather than a fixture
+    pub parametrized: bool,
+}
+
+/// the type pytest gives `parameter`, an unannotated parameter of a test or a fixture that pytest
+/// fills from the fixture of its name, or of a test whose `parametrize` marks pass it directly,
+/// which the checker gives the parameter in the body where no override or default gives it
+/// another. `None` where pytest fills it from neither, and where the type is not known or is a
+/// gradual one
 pub fn pytest_fixture_parameter_type<'db>(
     model: &SemanticModel<'db>,
     parameter: &ast::Parameter,
-) -> Option<Type<'db>> {
+) -> Option<PytestParameterType<'db>> {
     if parameter.annotation.is_some() {
         return None;
     }
@@ -4664,12 +4671,20 @@ pub fn pytest_fixture_parameter_type<'db>(
     let definition = index.try_definition(parameter)?;
     let function = nearest_enclosing_function(db, index, definition.scope(db))?;
     let env = model.program_environment();
-    crate::types::dedicated::pytest::injected_parameter_type(
+    let ty = crate::types::dedicated::pytest::injected_parameter_type(
         db,
         &env,
         function,
         parameter.name.as_str(),
-    )
+    )?;
+    Some(PytestParameterType {
+        ty,
+        parametrized: crate::types::dedicated::pytest::is_parametrized_parameter(
+            db,
+            function,
+            &parameter.name.id,
+        ),
+    })
 }
 
 /// basedpython: `ty`, a type the stub of `function`'s module writes for it, as the runtime

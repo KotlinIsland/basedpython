@@ -144,9 +144,9 @@ def value() -> int:
 
 @pytest.mark.parametrize("value", ["a", "b"])
 def test_it(value) -> None:
-    # not `int`: the marker's name is an argument, so it is an ordinary unannotated
-    # parameter and opens its own hole rather than taking the fixture's type
-    reveal_type(value)  # revealed: value@test_it
+    # not `int`: the marker's name is an argument, so it takes the type of the marker's values
+    # rather than the fixture's
+    reveal_type(value)  # revealed: Literal["a", "b"]
 ```
 
 The same holds of a name a `pytest_generate_tests` hook parametrizes directly:
@@ -427,7 +427,7 @@ def test_all(number) -> None:
 @pytest.mark.parametrize("number, other", [(1, 2)], indirect=["number"])
 def test_some(number, other) -> None:
     reveal_type(number)  # revealed: str
-    reveal_type(other)  # revealed: other@test_some
+    reveal_type(other)  # revealed: Literal[2]
 
 @pytest.fixture
 def n(request: pytest.FixtureRequest) -> bytes:
@@ -437,7 +437,7 @@ def n(request: pytest.FixtureRequest) -> bytes:
 @pytest.mark.parametrize("n, other", [(1, 2)], indirect="n")
 def test_string(n, other) -> None:
     reveal_type(n)  # revealed: bytes
-    reveal_type(other)  # revealed: other@test_string
+    reveal_type(other)  # revealed: Literal[2]
 
 @pytest.mark.parametrize("missing", [1], indirect=True)
 def test_missing(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"

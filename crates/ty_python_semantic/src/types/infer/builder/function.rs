@@ -58,7 +58,7 @@ use crate::{
         list_members::all_members,
         relation::TypeRelation,
         signatures::{
-            DefaultFit, ReturnCallableTypeVarScope, default_fit,
+            DefaultFit, Parameter, ReturnCallableTypeVarScope, default_fit,
             function_signature_expression_type, relate_default,
         },
         stub_implementation::{stub_return_type, stub_signatures},
@@ -78,6 +78,7 @@ use ruff_db::{
     source::source_text,
 };
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::name::Name;
 use ruff_python_edits::unwrapped_call_argument;
 use ty_module_resolver::{ImportingFile, ModuleName, resolve_module};
 use ty_python_core::{
@@ -985,6 +986,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             let Some(name) = parameter.name() else {
                 continue;
             };
+            // a name a `parametrize` mark passes directly is no fixture's
+            if let Some(values) = pytest::parametrized_values(db, function, name) {
+                self.check_parametrized_values(parameter, name, &values);
+                continue;
+            }
             if !pytest::is_fixture_request(db, function, name) {
                 continue;
             }
@@ -1053,6 +1059,67 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             .into_diagnostic(format_args!("No fixture named `{name}` is defined"));
                     }
                 }
+            }
+        }
+    }
+
+    /// Check the values `parametrize` marks pass a test's parameter against its annotation, each
+    /// value reported where it is written. A value of a gradual type is not checked.
+    fn check_parametrized_values(
+        &self,
+        parameter: &Parameter<'db>,
+        name: &Name,
+        values: &[pytest::ParametrizedValue<'db>],
+    ) {
+        let env = self.program_environment();
+        let db = self.db();
+        // an unannotated parameter takes the values' type
+        if !parameter.should_annotation_be_displayed()
+            || parameter.annotated_type().is_inferred_parameter_hole(db)
+        {
+            return;
+        }
+        let declared = parameter.annotated_type();
+        // a type variable of the test is solved by what pytest passes it
+        if declared.has_typevar(db, env) {
+            return;
+        }
+        let Some(parameter_range) = parameter
+            .definition()
+            .map(|definition| definition.focus_range(db, self.module()).range())
+        else {
+            return;
+        };
+        for value in values {
+            if value.ty.is_dynamic() || value.ty.is_assignable_to(db, env, declared) {
+                continue;
+            }
+            // a value written in another module, as a mark a variable there holds is, is
+            // reported at the parameter
+            let in_file = value.file == self.program_file();
+            let range = if in_file {
+                value.range
+            } else {
+                parameter_range
+            };
+            let Some(builder) = self.context.report_lint(&INVALID_FIXTURE_TYPE, range) else {
+                continue;
+            };
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "`parametrize` passes `{}` to `{name}`, which is annotated `{}`",
+                value.ty.display(db, env),
+                declared.display(db, env),
+            ));
+            if in_file {
+                diagnostic.annotate(
+                    Annotation::secondary(self.context.span(parameter_range))
+                        .message("passed to this parameter"),
+                );
+            } else {
+                diagnostic.annotate(
+                    Annotation::secondary(Span::from(value.file.file(db)).with_range(value.range))
+                        .message("value passed here"),
+                );
             }
         }
     }

@@ -3673,7 +3673,7 @@ skipif = pytest.mark.skipif
 
 @parametrize("a", [1, 2])
 def test_called(a, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
-    reveal_type(a)  # revealed: a@test_called
+    reveal_type(a)  # revealed: Literal[1, 2]
 
 @skipif(True, reason="always")
 def test_skipped(missing) -> None:  # no diagnostic
@@ -8902,16 +8902,16 @@ def test_all(number) -> None:
 @pytest.mark.parametrize("number, other", [(1, 2)], indirect=["number"])  # error: [dynamic-function-decorator-return]
 def test_some(number, other) -> None:
     reveal_type(number)  # revealed: str
-    reveal_type(other)  # revealed: other@test_some
+    reveal_type(other)  # revealed: Literal[2]
 
 @pytest.mark.parametrize("n, number", [(1, 2)], indirect="n")  # error: [dynamic-function-decorator-return]
 def test_string(n, number) -> None:
     reveal_type(n)  # revealed: bytes
-    reveal_type(number)  # revealed: number@test_string
+    reveal_type(number)  # revealed: Literal[2]
 
 @pytest.mark.parametrize("number", [1], indirect=False)  # error: [dynamic-function-decorator-return]
 def test_none(number) -> None:
-    reveal_type(number)  # revealed: number@test_none
+    reveal_type(number)  # revealed: Literal[1]
 
 @pytest.mark.parametrize("number", [1], indirect=indirect())  # error: [dynamic-function-decorator-return]
 def test_unknown(number) -> None:
@@ -8923,6 +8923,1611 @@ def test_annotated(number: int) -> None: ...
 @pytest.mark.parametrize("missing", [1], indirect=True)  # error: [dynamic-function-decorator-return]
 def test_missing(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
     ...
+```
+
+## A parametrized name takes the types of its values
+
+An unannotated parameter a `parametrize` mark passes directly takes the union of the types of the
+values the mark passes it, each typed as written (see below). A row of a mark of several names gives
+each name the value at its position, and `pytest.param` gives its values the same way:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+    marks: tuple[Any, ...]
+    id: str | None
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_values.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("x", [1, 2, 3])
+def test_ints(x) -> None:
+    reveal_type(x)  # revealed: Literal[1, 2, 3]
+    x = "rebound"  # ok
+
+@pytest.mark.parametrize("x, y", [(1, "a"), (2.5, None)])
+def test_rows(x, y) -> None:
+    reveal_type(x)  # revealed: Literal[1] | float
+    reveal_type(y)  # revealed: Literal["a"] | None
+
+@pytest.mark.parametrize("x", [pytest.param(1, id="one"), (2, 3)])
+def test_param(x) -> None:
+    reveal_type(x)  # revealed: Literal[1] | tuple[Literal[2], Literal[3]]
+
+@pytest.mark.parametrize(["a", "b"], [pytest.param(b"x", 1.5)])
+def test_param_row(a, b) -> None:
+    reveal_type(a)  # revealed: Literal[b"x"]
+    reveal_type(b)  # revealed: float
+```
+
+A name parametrized directly shadows every fixture of its name, so the parameter takes the values'
+types rather than the fixture's:
+
+`test_shadowing.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def value() -> int:
+    return 1
+
+@pytest.mark.parametrize("value", ["a"])
+def test_shadowing(value) -> None:
+    reveal_type(value)  # revealed: Literal["a"]
+```
+
+The marks of the classes a test is collected under and of its module pass values too:
+
+`test_marked.py`:
+
+```py
+import pytest
+
+pytestmark = pytest.mark.parametrize("m", [b"m"])
+
+@pytest.mark.parametrize("c", [1])
+class TestMarked:
+    pytestmark = [pytest.mark.parametrize("b", [None])]
+
+    def test_method(self, m, c, b) -> None:
+        reveal_type(m)  # revealed: Literal[b"m"]
+        reveal_type(c)  # revealed: Literal[1]
+        reveal_type(b)  # revealed: None
+```
+
+A name is typed only where every value pytest may pass it is read. Values built by code, a mark a
+variable holds, whose lists may be changed through it, and a mark given no values, which pytest
+skips, leave the parameter as it was. So does an `indirect` that is not known, which may pass the
+name to the fixture instead:
+
+`test_unread.py`:
+
+```py
+import pytest
+
+def make() -> list[int]:
+    return [1]
+
+CASES = [1, 2]
+held = pytest.mark.parametrize("x", [1])
+
+def indirect() -> bool:
+    return False
+
+@pytest.mark.parametrize("x", [n for n in range(3)])
+def test_built(x) -> None:
+    reveal_type(x)  # revealed: x@test_built
+
+@pytest.mark.parametrize("x", make())
+def test_called(x) -> None:
+    reveal_type(x)  # revealed: x@test_called
+
+@pytest.mark.parametrize("x", CASES)
+def test_named(x) -> None:
+    reveal_type(x)  # revealed: x@test_named
+
+@held
+def test_held(x) -> None:
+    reveal_type(x)  # revealed: x@test_held
+
+@pytest.mark.parametrize("x", [])
+def test_empty(x) -> None:
+    reveal_type(x)  # revealed: x@test_empty
+
+@pytest.mark.parametrize("x", [1], indirect=indirect())
+def test_unknown_indirect(x) -> None:
+    reveal_type(x)  # revealed: x@test_unknown_indirect
+```
+
+A value of a mark of one name that may be a `ParameterSet` is taken apart by pytest, so it is not
+the value either:
+
+`test_parameter_set.py`:
+
+```py
+import pytest
+
+SET = pytest.param(1)
+
+@pytest.mark.parametrize("x", [SET])
+def test_parameter_set(x) -> None:
+    reveal_type(x)  # revealed: x@test_parameter_set
+```
+
+A `pytest_generate_tests` hook that may change the marks of the test before pytest applies them
+leaves its names untyped, as does a mark or a `pytestmark` written to a test by the module's code:
+
+`hooked/conftest.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    metafunc.definition.add_marker("slow")
+```
+
+`hooked/test_hooked.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("x", [1])
+def test_hooked(x) -> None:
+    reveal_type(x)  # revealed: x@test_hooked
+```
+
+`test_applied.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("x", [1])
+def test_applied(x) -> None:
+    reveal_type(x)  # revealed: x@test_applied
+
+pytest.mark.slow(test_applied)
+```
+
+A `.by` test module is read the same way:
+
+`test_based.by`:
+
+```by
+import pytest
+
+@pytest.mark.parametrize("x, y", [(1, "a"), (2, "b")])
+def test_based(x, y) -> None:
+    reveal_type(x)  # revealed: 1 | 2
+    reveal_type(y)  # revealed: "a" | "b"
+```
+
+## An annotated parametrized parameter is checked against its values
+
+A value of a type the parameter's annotation does not accept is reported where it is written. A
+value of a gradual type is not checked, and neither are the values of a name whose values are not
+all typed as written:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+    marks: tuple[Any, ...]
+    id: str | None
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_checked.py`:
+
+```py
+from typing import Any, TypeVar
+import pytest
+
+def anything() -> Any: ...
+
+T = TypeVar("T")
+
+# error: [invalid-fixture-type] "`parametrize` passes `Literal["a"]` to `x`, which is annotated `int`"
+@pytest.mark.parametrize("x", [1, "a"])
+def test_checked(x: int) -> None: ...
+
+# error: [invalid-fixture-type] "`parametrize` passes `Literal[b"b"]` to `y`, which is annotated `str`"
+@pytest.mark.parametrize("x, y", [(1, "a"), (anything(), b"b")])
+def test_row(x: int, y: str) -> None: ...
+@pytest.mark.parametrize("x", [1, None])
+def test_accepted(x: int | None) -> None: ...  # ok
+@pytest.mark.parametrize("x", [1, "a"])
+def test_generic(x: T) -> None: ...  # ok
+```
+
+Each value is reported with the parameter it is passed to:
+
+`test_snapshot.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize(
+    "number",
+    [
+        1,
+        # snapshot: invalid-fixture-type
+        "two",
+    ],
+)
+def test_number(number: int) -> None: ...
+```
+
+```snapshot
+error[invalid-fixture-type]: `parametrize` passes `Literal["two"]` to `number`, which is annotated `int`
+  --> src/test_snapshot.py:8:9
+   |
+ 8 |         "two",
+   |         ^^^^^
+ 9 |     ],
+10 | )
+11 | def test_number(number: int) -> None: ...
+   |                 ------ passed to this parameter
+```
+
+The values of a mark a variable holds are not all read, as they may be changed through it, so none
+is checked:
+
+`test_unchecked.py`:
+
+```py
+import pytest
+
+held = pytest.mark.parametrize("x", ["a"])
+
+@held
+def test_held(x: int) -> None: ...  # ok
+```
+
+## `request.param` holds what pytest passes the fixture
+
+pytest passes a fixture with `params` each of them as `request.param`, and a `parametrize` mark
+passes a fixture the values of the names it passes indirectly. `request.param` takes the union of
+their types, where the tests of every module a run may collect that may use the fixture are read,
+and the fixture's value then types the tests that use it:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+    marks: tuple[Any, ...]
+    id: str | None
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_request.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=[1, "a"])
+def number(request):
+    reveal_type(request.param)  # revealed: Literal[1, "a"]
+    return request.param
+
+def test_number(number) -> None:
+    reveal_type(number)  # revealed: Literal[1, "a"]
+
+@pytest.fixture
+def user(request):
+    reveal_type(request.param)  # revealed: Literal["ann", "bob"]
+    return {"name": request.param}
+
+@pytest.mark.parametrize("user", ["ann"], indirect=True)
+def test_ann(user) -> None:
+    reveal_type(user)  # revealed: dict[str, str]
+
+@pytest.mark.parametrize("user, other", [("bob", 1)], indirect=["user"])
+def test_bob(user, other) -> None:
+    reveal_type(user)  # revealed: dict[str, str]
+    reveal_type(other)  # revealed: Literal[1]
+```
+
+A fixture with `params` that a mark passes values indirectly is handed those instead:
+
+`test_level.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=[1])
+def level(request):
+    reveal_type(request.param)  # revealed: Literal[1, "high"]
+    return request.param
+
+@pytest.mark.parametrize("level", ["high"], indirect=True)
+def test_level(level) -> None:
+    reveal_type(level)  # revealed: Literal[1, "high"]
+```
+
+`request.param` is left as pytest declares it where a test that may use the fixture has marks that
+are not read, or a hook may parametrize the tests:
+
+`test_unread_request.py`:
+
+```py
+import pytest
+
+def passing(function):
+    return function
+
+@pytest.fixture
+def handle(request):
+    reveal_type(request.param)  # revealed: Any
+    return request.param
+
+@passing
+def test_handle(handle) -> None: ...
+```
+
+`generated/conftest.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    if "port" in metafunc.fixturenames:
+        metafunc.parametrize("port", [b"80"], indirect=True)
+```
+
+`generated/test_generated.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=[8080])
+def port(request):
+    reveal_type(request.param)  # revealed: Any
+    return request.param
+
+def test_port(port) -> None: ...
+```
+
+A fixture that overrides another of its name and asks for it is handed the parameter the overridden
+one is given, which is not read:
+
+`overriding/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=[1])
+def base(request):
+    return request.param
+```
+
+`overriding/test_overriding.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def base(base, request):
+    reveal_type(request.param)  # revealed: Any
+    return base
+
+def test_base(base) -> None: ...
+```
+
+## A parametrized value is typed as written
+
+A mark's arguments are typed by what the mark's call expects of them, so a value whose type depends
+on its context, as a list, set or dict display's, a comprehension's, a call's or a lambda's does, is
+not typed as it would be as a binding's value. Such a value leaves its name untyped, and is not
+checked against an annotation. A literal, a name, an attribute, an operation on such values and a
+tuple display of them are typed as written:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+    marks: tuple[Any, ...]
+    id: str | None
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_context.py`:
+
+```py
+from typing import Callable, TypedDict
+import pytest
+
+class Movie(TypedDict):
+    name: str
+    year: int
+
+def make() -> list[int]:
+    return [1]
+
+@pytest.mark.parametrize("t", [[]])
+def test_empty_list(t) -> None:
+    reveal_type(t)  # revealed: t@test_empty_list
+    t.append(1)  # ok
+
+@pytest.mark.parametrize("d", [{}])
+def test_empty_dict(d) -> None:
+    reveal_type(d)  # revealed: d@test_empty_dict
+
+@pytest.mark.parametrize("c", [make()])
+def test_called(c) -> None:
+    reveal_type(c)  # revealed: c@test_called
+
+@pytest.mark.parametrize("x, y", [([1, 2], "a")])
+def test_row(x, y) -> None:
+    reveal_type(x)  # revealed: x@test_row
+    reveal_type(y)  # revealed: Literal["a"]
+
+@pytest.mark.parametrize("x", [[1, 2]])
+def test_list(x: list[float]) -> None: ...  # ok
+@pytest.mark.parametrize("m", [{"name": "a", "year": 1}])
+def test_typeddict(m: Movie) -> None: ...  # ok
+@pytest.mark.parametrize("f", [lambda v: v + 1])
+def test_callable(f: Callable[[int], int]) -> None: ...  # ok
+@pytest.mark.parametrize("p", [(1, "a")])
+def test_tuple(p) -> None:
+    reveal_type(p)  # revealed: tuple[Literal[1], Literal["a"]]
+```
+
+A parameter pytest passes no argument, one with a default, which pytest refuses to parametrize, or
+one that can only be passed by position, takes nothing from a mark, and neither does `request`,
+which pytest refuses to parametrize:
+
+`test_unpassed.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize]
+@pytest.mark.parametrize("default", [1])
+def test_default(default=5) -> None:
+    reveal_type(default)  # revealed: default@test_default
+
+# error: [invalid-parametrize]
+@pytest.mark.parametrize("only", [1])
+def test_positional_only(only, /) -> None:
+    reveal_type(only)  # revealed: only@test_positional_only
+
+# error: [invalid-parametrize]
+@pytest.mark.parametrize("request", [1])
+def test_request(request) -> None:
+    reveal_type(request)  # revealed: request@test_request
+```
+
+## What may change what a test is passed
+
+The values a mark passes are what pytest passes the test only where nothing else may change them. A
+hook that reaches the marks of a test may change the lists their values are written in:
+`metafunc.function`, `metafunc.module` and `metafunc.cls` hold the test's function, module and
+class, and a collector or an item holds them too. A hook that reaches an item may change the
+parameters of its case, and a `pytest_fixture_setup` may set a direct parametrization's own fixture
+up in pytest's place. A name pytest passes the tests of a module such a hook serves is left untyped:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+    marks: tuple[Any, ...]
+    id: str | None
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`function/conftest.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    metafunc.function.pytestmark[0].args[1].append("s")
+```
+
+`function/test_function.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("x", [1])
+def test_function(x) -> None:
+    reveal_type(x)  # revealed: x@test_function
+```
+
+`module/conftest.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    metafunc.module.pytestmark[0].args[1].append("s")
+```
+
+`module/test_module.py`:
+
+```py
+import pytest
+
+pytestmark = [pytest.mark.parametrize("m", [1])]
+
+def test_module(m) -> None:
+    reveal_type(m)  # revealed: m@test_module
+```
+
+`item/conftest.py`:
+
+```py
+def pytest_pycollect_makeitem(collector, name, obj):
+    for mark in getattr(obj, "pytestmark", []):
+        mark.args[1].append("s")
+```
+
+`item/test_item.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("x", [1])
+def test_item(x) -> None:
+    reveal_type(x)  # revealed: x@test_item
+```
+
+`report/conftest.py`:
+
+```py
+def pytest_make_collect_report(collector):
+    for mark in collector.obj.pytestmark:
+        mark.args[1].append("s")
+```
+
+`report/test_report.py`:
+
+```py
+import pytest
+
+pytestmark = [pytest.mark.parametrize("m", [1])]
+
+def test_report(m) -> None:
+    reveal_type(m)  # revealed: m@test_report
+```
+
+`callspec/conftest.py`:
+
+```py
+def pytest_collection_modifyitems(items):
+    for item in items:
+        item.callspec.params["s"] = "modified"
+```
+
+`callspec/test_callspec.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("s", [1])
+def test_callspec(s) -> None:
+    reveal_type(s)  # revealed: s@test_callspec
+```
+
+`setup/conftest.py`:
+
+```py
+def pytest_fixture_setup(fixturedef, request):
+    fixturedef.cached_result = ("hooked", fixturedef.cache_key(request), None)
+    return "hooked"
+```
+
+`setup/test_setup.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("s", [1])
+def test_setup(s) -> None:
+    reveal_type(s)  # revealed: s@test_setup
+```
+
+A hook that reads a `pytestmark`, of any object, may change the marks it holds, however it reached
+the object:
+
+`namespace/conftest.py`:
+
+```py
+import sys
+
+def pytest_generate_tests(metafunc):
+    module = sys.modules[metafunc.function.__module__]
+    for mark in module.pytestmark:
+        mark.args[1].append("s")
+```
+
+`namespace/test_namespace.py`:
+
+```py
+import pytest
+
+pytestmark = [pytest.mark.parametrize("m", [1])]
+
+def test_namespace(m) -> None:
+    reveal_type(m)  # revealed: m@test_namespace
+```
+
+## A hook that only reads what the test's function, class or module hold
+
+A `pytest_generate_tests` hook that only reads what the test's function, class or module hold, other
+than their `pytestmark`, changes no mark. pytest's own example of a per-class configuration is one,
+and the errors pytest raises applying the marks are still reported:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+    marks: tuple[Any, ...]
+    id: str | None
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`reading/conftest.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    if metafunc.cls is None and metafunc.function.__name__ == "test_reading":
+        return
+    if getattr(metafunc.module, "EXTRA", None):
+        funcarglist = metafunc.cls.params.get(metafunc.function.__name__, [])
+        metafunc.parametrize("y", funcarglist)
+```
+
+`reading/test_reading.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("x", [1])
+def test_reading(x) -> None:
+    reveal_type(x)  # revealed: Literal[1]
+
+# error: [invalid-parametrize] "parametrize value set has 1 value, but 2 names were given"
+@pytest.mark.parametrize("x, z", [(1,)])
+def test_arity(x, z) -> None: ...
+```
+
+## The modules a run may collect a test from
+
+Which modules pytest collects depends on how it is run: a module outside `testpaths`, or one
+`python_files` does not name, is collected when a run names it. So the values of a name are those of
+every module of the project that may collect the test, and `request.param` holds what the tests of
+every module that may use the fixture pass it:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+    marks: tuple[Any, ...]
+    id: str | None
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def shared(request):
+    reveal_type(request.param)  # revealed: Literal[1, "root", "named"] | None
+    return request.param
+```
+
+`tests/__init__.py`:
+
+```py
+```
+
+`tests/test_one.py`:
+
+```py
+import pytest
+
+pytestmark = pytest.mark.parametrize("m", [1])
+
+class TestOne:
+    def test_method(self, m) -> None:
+        reveal_type(m)  # revealed: Literal[1, "b"]
+```
+
+`tests/test_shared.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("shared", [1], indirect=True)
+def test_one(shared) -> None: ...
+```
+
+`test_root.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("shared", ["root", None], indirect=True)
+def test_root(shared) -> None: ...
+```
+
+`checks.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("shared", ["named"], indirect=True)
+def test_named(shared) -> None: ...
+```
+
+`other/__init__.py`:
+
+```py
+```
+
+`other/test_b.py`:
+
+```py
+import pytest
+from tests.test_one import TestOne
+
+pytestmark = pytest.mark.parametrize("m", ["b"])
+```
+
+A module that imports a fixture under another name registers it under that name too, and passes it
+values by that name:
+
+`test_alias_a.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=[1, 2])
+def fx(request):
+    reveal_type(request.param)  # revealed: Literal[1, 2, "t", "u"]
+    return request.param
+
+fz = fx
+```
+
+`test_alias_b.py`:
+
+```py
+import pytest
+from test_alias_a import fx as fy
+
+@pytest.mark.parametrize("fy", ["t"], indirect=True)
+def test_fy(fy) -> None: ...
+```
+
+`test_alias_c.py`:
+
+```py
+import pytest
+from test_alias_a import fz
+
+@pytest.mark.parametrize("fz", ["u"], indirect=True)
+def test_fz(fz) -> None: ...
+```
+
+## `request.param` of a fixture a star import holds
+
+A module that holds a fixture through a star import is read by what the import binds, which infers
+the fixture, whose type is recovered from a body that reads `request.param`. The two are settled
+together, starting from a `request.param` that is not read:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+    marks: tuple[Any, ...]
+    id: str | None
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`tests/__init__.py`:
+
+```py
+```
+
+`tests/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def backend(request):
+    return request.param
+```
+
+`tests/test_db.py`:
+
+```py
+from tests.conftest import *
+
+def test_backend(backend) -> None:
+    reveal_type(backend)  # revealed: Literal["sqlite", "postgres"]
+```
+
+A value of a mark may call the test itself, whose type is recovered from its body:
+
+`tests/test_cycle.py`:
+
+```py
+import pytest
+
+def helper():
+    return test_a(1)
+
+@pytest.mark.parametrize("x", [helper()])
+def test_a(x):
+    return x
+
+@pytest.fixture
+def fx(request):
+    return request.param
+
+@pytest.mark.parametrize("fx", [1], indirect=True)
+def test_b(fx) -> None:
+    reveal_type(fx)  # revealed: Literal[1]
+```
+
+## `request.param` of a fixture another of its name overrides
+
+A fixture that overrides another of its name hands it its own parameter when it asks for it, by a
+parameter or through `request.getfixturevalue`, which may look any name up. So the fixture it
+overrides is handed what is passed the overriding one, and its `request.param` is left untyped:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+    marks: tuple[Any, ...]
+    id: str | None
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def shared(request):
+    reveal_type(request.param)  # revealed: Any
+    return request.param
+
+@pytest.fixture
+def other(request):
+    reveal_type(request.param)  # revealed: Literal[1]
+    return request.param
+```
+
+`test_overriding.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=["s"])
+def shared(request):
+    return request.getfixturevalue("shared")
+
+def test_overriding(shared) -> None: ...
+```
+
+`test_other.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def other() -> str:
+    return "own"
+
+@pytest.mark.parametrize("other", [1], indirect=True)
+def test_conftest(other) -> None: ...
+```
+
+`sub/test_sub.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("other", [1], indirect=True)
+def test_sub(other) -> None: ...
 ```
 
 ## A parametrized name is one the test uses

@@ -1564,8 +1564,8 @@
           ]
         },
         "invalid-fixture-type": {
-          "title": "detects a pytest parameter annotation incompatible with its fixture",
-          "description": "## What it does\nChecks that a pytest test or fixture parameter's type annotation is\ncompatible with the type provided by the fixture of the same name.\n\n## Why is this bad?\npytest fills the parameter by name from the fixture registry. If the\nannotation drifts from the fixture's real type, the test body is\nchecked against a type the parameter never actually has, hiding real\nerrors.\n\n## Example\n\n```py\nimport pytest\n\n@pytest.fixture\ndef user() -> str:\n    return \"alice\"\n\ndef test_user(user: int) -> None:  # error: fixture provides `str`\n    ...\n```",
+          "title": "detects a pytest parameter annotation incompatible with what pytest passes it",
+          "description": "## What it does\nChecks that a pytest test or fixture parameter's type annotation is\ncompatible with what pytest passes it: the type provided by the fixture\nof the same name, or each value a `parametrize` mark of the test passes\nit directly, which is reported where the value is written.\n\nA mark's values are checked where every value it may pass the parameter\nis read: written out where the mark is applied, each a value whose type\ndoes not depend on what the mark's call expects of it, such as a literal\nor a name, in every module that may collect the test. A value of a\ngradual type is not checked.\n\n## Why is this bad?\npytest fills the parameter by name from the fixture registry, or from the\nvalues of a `parametrize` mark. If the annotation drifts from what pytest\npasses, the test body is checked against a type the parameter never\nactually has, hiding real errors.\n\n## Example\n\n```py\nimport pytest\n\n@pytest.fixture\ndef user() -> str:\n    return \"alice\"\n\ndef test_user(user: int) -> None:  # error: fixture provides `str`\n    ...\n\n@pytest.mark.parametrize(\"count\", [1, \"two\"])  # error: `\"two\"` is not an `int`\ndef test_count(count: int) -> None:\n    ...\n```",
           "default": "error",
           "oneOf": [
             {

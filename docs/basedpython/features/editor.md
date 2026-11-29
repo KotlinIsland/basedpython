@@ -370,39 +370,39 @@ each kind of hint can be turned off on its own through the
 `ty.inlayHints.<name>` setting your editor passes to the server. all default to
 on
 
-| setting                      | shows                                                           |
-| ---------------------------- | --------------------------------------------------------------- |
-| `variableTypes`              | the type of a variable the source does not annotate             |
-| `callArgumentNames`          | the parameter each positional argument fills                    |
-| `parametrizeArgumentNames`   | the name a pytest `parametrize` mark passes each value by       |
-| `inferredRaises`             | the [exception set](exceptions.md) of an undeclared `def`       |
-| `inferredVariance`           | the [variance](variance.md) inferred for a type parameter       |
-| `inferredReification`        | `reified` on a parameter the body reifies                       |
-| `inferredOverride`           | `override` on a method that overrides without saying so         |
-| `inferredReads`              | the observables a `def` reads while composing (basedpython-ui)  |
-| `parameterStability`         | `unstable` on a composable parameter the runtime cannot compare |
-| `derivedDependencies`        | what a `derived(...)` computation depends on                    |
-| `inferredInvalidations`      | the composables and `derived` values a state write re-runs      |
-| `callTypeArguments`          | the type arguments inferred for a generic call                  |
-| `typeArgumentNames`          | the parameter a positional type argument fills                  |
-| `numericPromotions`          | the arms numeric promotion adds to `float` and `complex`        |
-| `revealedTypes`              | what a `reveal_type` call reveals, and what it narrowed         |
-| `implicitParameters`         | a [trailing lambda](trailing-lambdas.md)'s `it`                 |
-| `implicitSelf`               | the `self` an [`init(...)`](init-method.md) binds               |
-| `lambdaParameterTypes`       | the type of an unannotated `lambda` parameter                   |
-| `inheritedParameterTypes`    | the type a parameter takes from the method it overrides         |
-| `inheritedParameterDefaults` | the [default](inherited-defaults.md) it takes from that method  |
-| `returnTypes`                | the return type of a `def` that leaves it out                   |
-| `inferredParameterTypes`     | the `some` bound an unannotated parameter takes from its body   |
-| `fixtureParameterTypes`      | the type of the pytest fixture a parameter is given             |
-| `inferredBaseTypeArguments`  | the type arguments a generic base takes from its overrides      |
-| `propertyTypes`              | the type a [property](properties.md) leaves to its accessors    |
-| `implicitArguments`          | the [context arguments](context-parameters.md) a call fills     |
-| `enumValues`                 | the value an [enum](enums.md) member takes implicitly           |
-| `stubTypes`                  | an annotation or bases the module's stub declares and it lacks  |
-| `stubOnlyMembers`            | a member only the stub declares, drawn as lines of their own    |
-| `templateBindingTypes`       | a django template `{% for %}` binding's element type            |
-| `resolvedTemplates`          | the file a django `{% extends %}` name resolves to              |
+| setting                      | shows                                                                                         |
+| ---------------------------- | --------------------------------------------------------------------------------------------- |
+| `variableTypes`              | the type of a variable the source does not annotate                                           |
+| `callArgumentNames`          | the parameter each positional argument fills                                                  |
+| `parametrizeArgumentNames`   | the name a pytest `parametrize` mark passes each value by                                     |
+| `inferredRaises`             | the [exception set](exceptions.md) of an undeclared `def`                                     |
+| `inferredVariance`           | the [variance](variance.md) inferred for a type parameter                                     |
+| `inferredReification`        | `reified` on a parameter the body reifies                                                     |
+| `inferredOverride`           | `override` on a method that overrides without saying so                                       |
+| `inferredReads`              | the observables a `def` reads while composing (basedpython-ui)                                |
+| `parameterStability`         | `unstable` on a composable parameter the runtime cannot compare                               |
+| `derivedDependencies`        | what a `derived(...)` computation depends on                                                  |
+| `inferredInvalidations`      | the composables and `derived` values a state write re-runs                                    |
+| `callTypeArguments`          | the type arguments inferred for a generic call                                                |
+| `typeArgumentNames`          | the parameter a positional type argument fills                                                |
+| `numericPromotions`          | the arms numeric promotion adds to `float` and `complex`                                      |
+| `revealedTypes`              | what a `reveal_type` call reveals, and what it narrowed                                       |
+| `implicitParameters`         | a [trailing lambda](trailing-lambdas.md)'s `it`                                               |
+| `implicitSelf`               | the `self` an [`init(...)`](init-method.md) binds                                             |
+| `lambdaParameterTypes`       | the type of an unannotated `lambda` parameter                                                 |
+| `inheritedParameterTypes`    | the type a parameter takes from the method it overrides                                       |
+| `inheritedParameterDefaults` | the [default](inherited-defaults.md) it takes from that method                                |
+| `returnTypes`                | the return type of a `def` that leaves it out                                                 |
+| `inferredParameterTypes`     | the `some` bound an unannotated parameter takes from its body                                 |
+| `fixtureParameterTypes`      | the type of what pytest passes a parameter: a fixture's or the values of a `parametrize` mark |
+| `inferredBaseTypeArguments`  | the type arguments a generic base takes from its overrides                                    |
+| `propertyTypes`              | the type a [property](properties.md) leaves to its accessors                                  |
+| `implicitArguments`          | the [context arguments](context-parameters.md) a call fills                                   |
+| `enumValues`                 | the value an [enum](enums.md) member takes implicitly                                         |
+| `stubTypes`                  | an annotation or bases the module's stub declares and it lacks                                |
+| `stubOnlyMembers`            | a member only the stub declares, drawn as lines of their own                                  |
+| `templateBindingTypes`       | a django template `{% for %}` binding's element type                                          |
+| `resolvedTemplates`          | the file a django `{% extends %}` name resolves to                                            |
 
 every hint also carries its setting's name as `data.kind` —
 `{"kind": "revealedTypes"}` — so an editor can show each kind in its own way,

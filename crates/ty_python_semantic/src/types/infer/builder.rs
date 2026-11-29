@@ -79,7 +79,7 @@ use crate::types::constraints::{
 };
 use crate::types::context::{InferContext, InferContextResult};
 use crate::types::context_sensitive;
-use crate::types::dedicated::{django, pydantic};
+use crate::types::dedicated::{django, pydantic, pytest};
 use crate::types::deferred::{is_integer_operand, is_symbolic_operand};
 use crate::types::definition_resolution::AttributeRead;
 use crate::types::diagnostic::{
@@ -16539,7 +16539,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             && self
                 .inference_flags()
                 .contains(InferenceFlags::RESOLVING_DOTTED_TYPE_EXPRESSION));
+        // basedpython: pytest's `request.param` holds what pytest passes the fixture, which
+        // `FixtureRequest` declares as `Any`
+        let request_param = if attr.as_str() == "param"
+            && let ast::Expr::Name(receiver) = value.as_ref()
+        {
+            pytest::request_param_type(db, env, self.program_file(), receiver, value_type)
+        } else {
+            None
+        };
         let mut fallback_place = member_lookup.member(db).map_type(|ty| {
+            let ty = request_param.unwrap_or(ty);
             if narrows {
                 self.narrow_source_place(place_expr.as_ref(), ty, &constraint_keys)
             } else {

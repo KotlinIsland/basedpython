@@ -9,7 +9,10 @@
 //! as nothing else can reach `metafunc`. reading `metafunc.fixturenames` reaches a list of names,
 //! which supplies nothing. any other use of `metafunc` (passing it on, aliasing it, storing it or
 //! reading another attribute of it) and any use of `locals`, `vars`, `eval` or `exec`, which reach
-//! it without naming it, may parametrize through it, and leaves the hook able to supply any name
+//! it without naming it, may parametrize through it, and leaves the hook able to supply any name.
+//! the test's function, class and module, which `metafunc` holds, reach the marks pytest applies to
+//! the test through their `pytestmark`, which a hook may change before pytest applies them (see
+//! [`hook_reaches_test_marks`])
 //!
 //! reading `metafunc.definition` or `metafunc.config`, and passing what they hold on, supplies
 //! nothing: what a hook writes through either is ignored, by decision, but for the marks of the
@@ -34,7 +37,7 @@ use ty_python_core::definition::{Definition, DefinitionKind};
 
 use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
 use ty_python_core::symbol::Symbol;
-use ty_python_core::{place_table, semantic_index, use_def_map};
+use ty_python_core::{global_scope, place_table, semantic_index, use_def_map};
 
 use super::fixtures::is_unresolved_import;
 use super::parametrize_names;
@@ -69,8 +72,9 @@ pub(super) struct HookEffects {
     arguments: GeneratedArguments,
     /// the names they may add to `metafunc.fixturenames`
     pub(super) added: AddedFixtureNames,
-    /// whether they may reach `metafunc.definition`, the test's item, through which they may
-    /// change its marks before pytest applies them
+    /// whether they may reach the test's item, `metafunc.definition`, or the marks of its function,
+    /// class or module, through which they may change its marks, or the values written in them,
+    /// before pytest applies them
     reaches_definition: bool,
 }
 
@@ -304,7 +308,8 @@ fn hook_effects<'db>(db: &'db dyn Db, definition: Definition<'db>) -> HookEffect
 
     let mut visitor = HookBody::default();
     visitor.visit_body(&function.body);
-    let reaches_definition = visitor.reaches_definition;
+    let reaches_definition =
+        visitor.reaches_definition || hook_reaches_test_marks(db, definition, &function.body);
     let arguments = if visitor.any {
         GeneratedArguments::Any
     } else {
@@ -339,6 +344,243 @@ fn hook_effects<'db>(db: &'db dyn Db, definition: Definition<'db>) -> HookEffect
         arguments,
         added,
         reaches_definition,
+    }
+}
+
+/// the attributes of `metafunc` that hold the test's function, its module and its class, which hold
+/// the marks pytest applies to the test as their `pytestmark`
+const TEST_OBJECTS: [&str; 3] = ["function", "module", "cls"];
+
+/// the builtins that read what they are handed and give back what reaches none of its marks: a
+/// `bool`, a type, a number or a string
+const READING_BUILTINS: [&str; 9] = [
+    "isinstance",
+    "issubclass",
+    "hasattr",
+    "callable",
+    "id",
+    "type",
+    "len",
+    "repr",
+    "str",
+];
+
+/// whether a `pytest_generate_tests` hook may reach the marks pytest applies to a test through the
+/// test's function, class or module, which `metafunc` holds, and change the lists of values written
+/// in their arguments before pytest applies them
+///
+/// pytest keeps a mark it applies to a function, class or module in the object's `pytestmark`, and
+/// a mark's values are only read where they are written in the mark's arguments (see
+/// [`super::failures::written_at`]), and a `pytestmark` list another name holds is not read, so the
+/// lists are reached only through a `pytestmark`. a hook reaches them where its body reads a
+/// `pytestmark` of anything, or a namespace that holds one: an object's `__dict__` or a function's
+/// `__globals__`, `vars(...)`, or `getattr`, `setattr` or `delattr` given a name that is not written
+/// out, or that names a `pytestmark` or a namespace. it may reach them too where it hands the test's
+/// function, class or module, or a name that comes to hold one, to code it does not read: a call of
+/// it or of one of its methods, an argument of a call other than of a builtin that only reads it, an
+/// element of a display, or a store into an attribute or an item. comparing one, testing it, or
+/// reading an attribute of it other than its `pytestmark`, reaches no mark
+fn hook_reaches_test_marks<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    body: &[ast::Stmt],
+) -> bool {
+    let file = definition.program_file(db);
+    let mut reach = MarkReach {
+        db,
+        file,
+        scope: definition_body_scope(db, definition),
+        held: Vec::new(),
+        reaches: false,
+    };
+    // a name bound to a test object later in the body may be read earlier, in a loop
+    loop {
+        let held = reach.held.len();
+        reach.visit_body(body);
+        if reach.reaches || reach.held.len() == held {
+            break;
+        }
+    }
+    reach.reaches
+}
+
+struct MarkReach<'db> {
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    /// the hook's body
+    scope: ScopeId<'db>,
+    /// the names that may come to hold the test's function, class or module
+    held: Vec<Name>,
+    reaches: bool,
+}
+
+impl MarkReach<'_> {
+    /// whether `expression` may be the test's function, class or module
+    fn is_test_object(&self, expression: &ast::Expr) -> bool {
+        match expression {
+            ast::Expr::Attribute(attribute) => {
+                TEST_OBJECTS.contains(&attribute.attr.as_str()) && is_metafunc(&attribute.value)
+            }
+            ast::Expr::Name(name) => self.held.contains(&name.id),
+            ast::Expr::Named(named) => self.is_test_object(&named.value),
+            ast::Expr::If(if_expression) => {
+                self.is_test_object(&if_expression.body)
+                    || self.is_test_object(&if_expression.orelse)
+            }
+            ast::Expr::BoolOp(bool_op) => bool_op
+                .values
+                .iter()
+                .any(|value| self.is_test_object(value)),
+            _ => false,
+        }
+    }
+
+    /// whether `callee` is the builtin `builtin`, which neither the hook nor its module rebinds
+    fn is_builtin(&self, callee: &ast::Expr, builtin: &str) -> bool {
+        let ast::Expr::Name(name) = callee else {
+            return false;
+        };
+        let binds = |scope: ScopeId<'_>| {
+            place_table(self.db, scope)
+                .symbol_by_name(&name.id)
+                .is_some_and(Symbol::is_bound)
+        };
+        name.id == builtin && !binds(self.scope) && !binds(global_scope(self.db, self.file))
+    }
+
+    /// whether a name handed to `getattr`, `setattr` or `delattr` may name a `pytestmark` or a
+    /// namespace
+    fn may_name_marks(name: Option<&ast::Expr>) -> bool {
+        match name {
+            Some(ast::Expr::StringLiteral(literal)) => matches!(
+                literal.value.to_str(),
+                "pytestmark" | "__dict__" | "__globals__"
+            ),
+            _ => true,
+        }
+    }
+
+    fn hold(&mut self, target: &ast::Expr) {
+        match target {
+            ast::Expr::Name(name) => {
+                if !self.held.contains(&name.id) {
+                    self.held.push(name.id.clone());
+                }
+            }
+            ast::Expr::Starred(starred) => self.hold(&starred.value),
+            ast::Expr::Tuple(tuple) => {
+                for element in &tuple.elts {
+                    self.hold(element);
+                }
+            }
+            ast::Expr::List(list) => {
+                for element in &list.elts {
+                    self.hold(element);
+                }
+            }
+            // stored where code that is not read may find it
+            _ => self.reaches = true,
+        }
+    }
+}
+
+impl<'ast> Visitor<'ast> for MarkReach<'_> {
+    fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+        match statement {
+            ast::Stmt::Assign(assign) if self.is_test_object(&assign.value) => {
+                for target in &assign.targets {
+                    self.hold(target);
+                }
+            }
+            ast::Stmt::AnnAssign(assign)
+                if assign
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| self.is_test_object(value)) =>
+            {
+                self.hold(&assign.target);
+            }
+            _ => {}
+        }
+        walk_stmt(self, statement);
+    }
+
+    fn visit_expr(&mut self, expression: &'ast ast::Expr) {
+        match expression {
+            ast::Expr::Attribute(attribute)
+                if matches!(
+                    attribute.attr.as_str(),
+                    "pytestmark" | "__dict__" | "__globals__"
+                ) =>
+            {
+                self.reaches = true;
+            }
+            // reading or writing an attribute of a test object other than its `pytestmark`, or
+            // a namespace, reaches what it holds, not its marks
+            ast::Expr::Attribute(attribute) if self.is_test_object(&attribute.value) => {}
+            ast::Expr::Call(call) => {
+                let callee = call.func.as_ref();
+                if self.is_test_object(callee)
+                    || matches!(callee, ast::Expr::Attribute(method) if self.is_test_object(&method.value))
+                {
+                    self.reaches = true;
+                }
+                if self.is_builtin(callee, "vars") {
+                    self.reaches = true;
+                }
+                let names_attribute = ["getattr", "setattr", "delattr"]
+                    .iter()
+                    .any(|builtin| self.is_builtin(callee, builtin));
+                if names_attribute && Self::may_name_marks(call.arguments.args.get(1)) {
+                    self.reaches = true;
+                }
+                let reads = names_attribute
+                    || READING_BUILTINS
+                        .iter()
+                        .any(|builtin| self.is_builtin(callee, builtin));
+                if !reads
+                    && (call.arguments.args.iter().any(|argument| {
+                        self.is_test_object(match argument {
+                            ast::Expr::Starred(starred) => &starred.value,
+                            argument => argument,
+                        })
+                    }) || call
+                        .arguments
+                        .keywords
+                        .iter()
+                        .any(|keyword| self.is_test_object(&keyword.value)))
+                {
+                    self.reaches = true;
+                }
+                walk_expr(self, expression);
+            }
+            ast::Expr::List(ast::ExprList { elts, .. })
+            | ast::Expr::Tuple(ast::ExprTuple { elts, .. })
+            | ast::Expr::Set(ast::ExprSet { elts, .. })
+                if elts.iter().any(|element| self.is_test_object(element)) =>
+            {
+                self.reaches = true;
+            }
+            ast::Expr::Dict(dict)
+                if dict.items.iter().any(|item| {
+                    self.is_test_object(&item.value)
+                        || item
+                            .key
+                            .as_ref()
+                            .is_some_and(|key| self.is_test_object(key))
+                }) =>
+            {
+                self.reaches = true;
+            }
+            expression => walk_expr(self, expression),
+        }
+    }
+
+    fn visit_comprehension(&mut self, comprehension: &'ast ast::Comprehension) {
+        if self.is_test_object(&comprehension.iter) {
+            self.hold(&comprehension.target);
+        }
+        walk_comprehension(self, comprehension);
     }
 }
 
@@ -676,8 +918,8 @@ impl<'ast> Visitor<'ast> for HookBody {
                 if SUPPLYING_NOTHING.contains(&attribute.attr.as_str())
                     && attribute.ctx.is_load()
                     && is_metafunc(&attribute.value) => {}
-            // what else `metafunc` holds may parametrize, but it reaches no mark: the marks of the
-            // test's function, class and module were read into their nodes before the hook runs
+            // what else `metafunc` holds may parametrize. what the test's function, class and
+            // module reach of its marks is read on its own (see `hook_reaches_test_marks`)
             ast::Expr::Attribute(attribute) if is_metafunc(&attribute.value) => {
                 self.any = true;
                 self.reaches_definition |= attribute.attr.as_str() == "definition";

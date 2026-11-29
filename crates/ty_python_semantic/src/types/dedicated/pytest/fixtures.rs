@@ -2473,6 +2473,16 @@ impl FixtureDeclaration<'_> {
         }
     }
 
+    /// returns the name the fixture certainly has when bound as `binding_name`, `None` when that
+    /// is not known
+    pub(super) fn certain_name<'a>(&'a self, binding_name: &'a Name) -> Option<&'a Name> {
+        match &self.name {
+            FixtureName::Default => Some(binding_name),
+            FixtureName::Explicit { name, .. } => Some(name),
+            FixtureName::Pattern(_) | FixtureName::Unknown => None,
+        }
+    }
+
     /// returns whether pytest-asyncio's `fixture` declares it, which has pytest-asyncio run it in
     /// every mode
     pub(super) fn is_for_asyncio(&self) -> bool {

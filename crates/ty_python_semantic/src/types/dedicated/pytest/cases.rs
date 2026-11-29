@@ -36,7 +36,7 @@
 
 use std::fmt::Write;
 
-use ruff_db::parsed::parsed_module;
+use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, HasNodeIndex, NodeIndex};
@@ -118,7 +118,7 @@ pub(super) fn binding_cases<'db>(
         db,
         env: ProgramEnvironment::from_file(module),
         file: module,
-        function,
+        function: Some(function),
         options: &options,
         long_strings: if version.is_at_least(9, 2) {
             LongStrings::ByOption
@@ -239,7 +239,7 @@ pub(super) fn case_options<'db>(
 /// or either hook of a plugin any module or conftest it may collect registers, as the hooks of a
 /// plugin are called for every module collected once it is registered
 #[salsa::tracked]
-fn session_may_change_cases<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
+pub(super) fn session_may_change_cases<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
     let conftests = collected_conftests(db, program);
     if conftests.iter().any(|conftest| {
         implements_hook(
@@ -623,7 +623,11 @@ pub(super) struct Reader<'a, 'db> {
     pub(super) env: ProgramEnvironment<'db>,
     /// the file of the test's binding
     pub(super) file: ProgramFile<'db>,
-    pub(super) function: FunctionType<'db>,
+    /// the test's function, which the lookups of the fixtures it uses start from. `None` for a
+    /// reader of marks and their values alone, which must not infer the function: the values a
+    /// fixture is passed are read off the marks of tests whose types are recovered from bodies
+    /// that ask for the fixture. reading what needs the function then reads nothing
+    pub(super) function: Option<FunctionType<'db>>,
     pub(super) options: &'a IdOptions,
     pub(super) long_strings: LongStrings,
 }
@@ -871,7 +875,8 @@ impl<'db> Reader<'_, 'db> {
         // it passes its values to
         if arguments.keyword("scope").is_none() && every_name_indirect {
             for name in &names {
-                match lookup_fixture(db, self.function, name) {
+                // a reader of marks alone reads no parametrization through the fixtures
+                match lookup_fixture(db, self.function?, name) {
                     FixtureLookup::Found(fixtures) => {
                         for (fixture, _) in fixtures {
                             if !self.fixture_scope_is_function(*fixture)? {
@@ -937,7 +942,7 @@ impl<'db> Reader<'_, 'db> {
         index: usize,
     ) -> Option<ParameterSet> {
         let db = self.db;
-        let (values, given): (Vec<&ast::Expr>, GivenId<'_, 'db>) = match set {
+        let given = match set {
             ast::Expr::Call(call) if self.is_pytest_param(definition, &call.func) => {
                 let mut given = GivenId::None;
                 for keyword in &call.arguments.keywords {
@@ -948,18 +953,11 @@ impl<'db> Reader<'_, 'db> {
                         _ => return None,
                     }
                 }
-                if call.arguments.args.iter().any(ast::Expr::is_starred_expr) {
-                    return None;
-                }
-                (call.arguments.args.iter().collect(), given)
+                given
             }
-            set if whole_sets => (vec![set], GivenId::None),
-            set => (displayed_elements(set)?.iter().collect(), GivenId::None),
+            _ => GivenId::None,
         };
-        // pytest fails a set with as many values as names
-        if values.len() != names.len() {
-            return None;
-        }
+        let values = self.set_values(definition, set, names.len(), whole_sets)?;
         let given = match (given, listed) {
             (GivenId::None, Some((_, ast::Expr::NoneLiteral(_))) | None) => GivenId::None,
             (GivenId::None, Some((ids_definition, listed))) => {
@@ -995,6 +993,90 @@ impl<'db> Reader<'_, 'db> {
             id,
             range: (definition.program_file(db) == self.file).then(|| set.range()),
         })
+    }
+
+    /// the values pytest passes `names` names from the parameter set `set`, written in the scope
+    /// of `definition`, in order, each set being the value of the one name where `whole_sets`
+    /// says. `None` when they are not read: the set is not written out, or holds a number of values
+    /// other than the number of names, which pytest fails (`ParameterSet.extract_from`)
+    ///
+    /// a whole set that is not a call of `pytest.param` is the value as it is written, which the
+    /// caller has to tell apart from a `ParameterSet` (see [`Self::may_be_parameter_set`])
+    pub(super) fn set_values<'e>(
+        &self,
+        definition: Definition<'db>,
+        set: &'e ast::Expr,
+        names: usize,
+        whole_sets: bool,
+    ) -> Option<Vec<&'e ast::Expr>> {
+        let values: Vec<&ast::Expr> = match set {
+            ast::Expr::Call(call) if self.is_pytest_param(definition, &call.func) => {
+                if call.arguments.args.iter().any(ast::Expr::is_starred_expr) {
+                    return None;
+                }
+                call.arguments.args.iter().collect()
+            }
+            set if whole_sets => vec![set],
+            set => displayed_elements(set)?.iter().collect(),
+        };
+        (values.len() == names).then_some(values)
+    }
+
+    /// whether `value`, written in the scope of `definition` and typed `ty`, may be a
+    /// `ParameterSet`, which pytest takes as a parameter set of its own rather than as the value of
+    /// a parametrization of one name: anything but what a literal, a display, a comprehension or a
+    /// lambda makes, a call of a class that makes an instance of itself that is not a
+    /// `ParameterSet`, or a value of a type disjoint from it
+    pub(super) fn may_be_parameter_set(
+        &self,
+        definition: Definition<'db>,
+        value: &ast::Expr,
+        ty: Type<'db>,
+    ) -> bool {
+        let db = self.db;
+        match value {
+            ast::Expr::StringLiteral(_)
+            | ast::Expr::BytesLiteral(_)
+            | ast::Expr::FString(_)
+            | ast::Expr::TString(_)
+            | ast::Expr::NumberLiteral(_)
+            | ast::Expr::BooleanLiteral(_)
+            | ast::Expr::NoneLiteral(_)
+            | ast::Expr::EllipsisLiteral(_)
+            | ast::Expr::List(_)
+            | ast::Expr::Tuple(_)
+            | ast::Expr::Set(_)
+            | ast::Expr::Dict(_)
+            | ast::Expr::ListComp(_)
+            | ast::Expr::SetComp(_)
+            | ast::Expr::DictComp(_)
+            | ast::Expr::Generator(_)
+            | ast::Expr::Lambda(_) => return false,
+            _ => {}
+        }
+        let Some(parameter_set) = known_module_symbol(
+            db,
+            &self.env,
+            KnownModule::PytestMarkStructures,
+            "ParameterSet",
+        )
+        .place
+        .ignore_possibly_undefined() else {
+            return true;
+        };
+        if let ast::Expr::Call(call) = value
+            && self.holds_class(definition, &call.func, 0)
+            && let Type::ClassLiteral(class) = decorator_expression_type(db, definition, &call.func)
+            && makes_exact_instance(db, class)
+            && let Type::ClassLiteral(parameter_set) = parameter_set
+        {
+            return class.iter_mro(db).any(|base| {
+                matches!(base, ClassBase::Class(base) if base.class_literal(db) == parameter_set)
+            });
+        }
+        parameter_set
+            .to_instance_approximation(db, &self.env)
+            .is_none_or(|instance| !ty.is_disjoint_from(db, &self.env, instance))
     }
 
     /// the id `pytest.param(..., id=id)` gives its set, written in the scope of `definition`
@@ -1383,7 +1465,8 @@ impl<'db> Reader<'_, 'db> {
                 continue;
             }
             let FixtureParams::Parametrized(parametrization) =
-                self.fixture_params(self.function, name, 0)?
+                // a reader of marks alone reads no fixture's `params`
+                self.fixture_params(self.function?, name, 0)?
             else {
                 continue;
             };
@@ -1447,26 +1530,10 @@ impl<'db> Reader<'_, 'db> {
         let db = self.db;
         let parsed = parsed_module(db, definition.python_file(db)).load(db);
         let arguments = match definition.kind(db) {
-            DefinitionKind::Function(function) => {
-                let decorators = function_known_decorators(db, definition);
-                let mut arguments = None;
-                for decorator in &function.node(&parsed).decorator_list {
-                    let (callee, called) = match &decorator.expression {
-                        ast::Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments)),
-                        expression => (expression, None),
-                    };
-                    if let Some(Type::FunctionLiteral(decorator)) =
-                        decorators.expression_type(callee)
-                        && decorator
-                            .known(db)
-                            .is_some_and(KnownFunction::declares_pytest_fixture)
-                    {
-                        arguments = Some(called);
-                        break;
-                    }
-                }
-                arguments?
-            }
+            DefinitionKind::Function(_) => match fixture_decorator(db, definition, &parsed)? {
+                FixtureDecorator::Bare => None,
+                FixtureDecorator::Called(arguments) => Some(arguments),
+            },
             // `fixture(params=...)(function)`, as pytest-mock declares its fixtures, is not read
             _ => {
                 let value = assigned_value(db, definition, &parsed)?;
@@ -1583,6 +1650,50 @@ impl<'db> Reader<'_, 'db> {
         }
         None
     }
+}
+
+/// how pytest's fixture decorator is applied to a `def`
+pub(super) enum FixtureDecorator<'a> {
+    /// written without a call
+    Bare,
+    /// called with these arguments
+    Called(&'a ast::Arguments),
+}
+
+/// how pytest's fixture decorator declares the fixture the `def` `definition` defines, read from
+/// `parsed`, its module, or `None` where no decorator of it is the fixture decorator
+pub(super) fn fixture_decorator<'a, 'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    parsed: &'a ParsedModuleRef,
+) -> Option<FixtureDecorator<'a>> {
+    let DefinitionKind::Function(function) = definition.kind(db) else {
+        return None;
+    };
+    let decorators = function_known_decorators(db, definition);
+    function
+        .node(parsed)
+        .decorator_list
+        .iter()
+        .find_map(|decorator| {
+            let (callee, applied) = match &decorator.expression {
+                ast::Expr::Call(call) => (
+                    call.func.as_ref(),
+                    FixtureDecorator::Called(&call.arguments),
+                ),
+                expression => (expression, FixtureDecorator::Bare),
+            };
+            match decorators.expression_type(callee) {
+                Some(Type::FunctionLiteral(decorator))
+                    if decorator
+                        .known(db)
+                        .is_some_and(KnownFunction::declares_pytest_fixture) =>
+                {
+                    Some(applied)
+                }
+                _ => None,
+            }
+        })
 }
 
 /// whether `expression`, written in the scope of `definition`, is `pytest.HIDDEN_PARAM`

@@ -882,7 +882,8 @@ pub enum InlayHintKind {
     InferredReturnType,
     /// basedpython: the bound an unannotated parameter of a `def` takes from its body
     InferredParameterType,
-    /// the type of the fixture pytest passes an unannotated parameter of a test or a fixture
+    /// the type of what pytest passes an unannotated parameter of a test or a fixture: the fixture
+    /// of its name, or the values a `parametrize` mark passes it
     FixtureParameterType,
     /// basedpython: the type arguments a generic base takes from the class body
     InferredBaseTypeArguments,
@@ -1567,8 +1568,9 @@ pub struct InlayHintSettings {
     /// ```
     pub inferred_parameter_types: bool,
 
-    /// whether to show the type of the fixture pytest passes an unannotated
-    /// parameter of a test or a fixture
+    /// whether to show the type of what pytest passes an unannotated parameter
+    /// of a test or a fixture: the fixture of its name, or the values a
+    /// `parametrize` mark passes it
     ///
     /// ```python
     /// def test_write(tmp_path": Path"): ...
@@ -3150,8 +3152,9 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
         ));
     }
 
-    /// hint the type of the fixture pytest passes an unannotated parameter of a
-    /// test or a fixture
+    /// hint the type of what pytest passes an unannotated parameter of a test or
+    /// a fixture: the fixture of its name, or the values a `parametrize` mark
+    /// of the test passes it
     ///
     /// a parameter typed by the method it overrides has that type in the body
     /// rather than the fixture's, and is hinted with it under its own setting
@@ -3166,13 +3169,19 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
             return;
         }
 
-        let Some(ty) = pytest_fixture_parameter_type(&self.model, parameter) else {
+        let Some(provided) = pytest_fixture_parameter_type(&self.model, parameter) else {
             return;
         };
         let Some(function) = self.signature_of else {
             return;
         };
 
+        let name = inline_code(parameter.name.as_str());
+        let tooltip = if provided.parametrized {
+            format!("The values `parametrize` passes {name}")
+        } else {
+            format!("The fixture {name}")
+        };
         let type_params_in_scope = self.model.type_params_in_signature(function);
         self.push(InlayHint::inferred_annotation(
             self.import_context(),
@@ -3184,12 +3193,9 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
                 parenthesize: None,
             },
             ": ",
-            ty,
+            provided.ty,
             &type_params_in_scope,
-            Some(format!(
-                "The fixture {}",
-                inline_code(parameter.name.as_str())
-            )),
+            Some(tooltip),
         ));
     }
 
@@ -17629,10 +17635,10 @@ def each(fn: (int) -> None) -> None:
            |                                               ^^^
 
         info[inlay-hint-location]: Inlay Hint Target
-         --> site-packages/_pytest/fixtures.pyi:9:7
-          |
-        9 | class FixtureRequest: ...
-          |       ^^^^^^^^^^^^^^
+          --> site-packages/_pytest/fixtures.pyi:10:7
+           |
+        10 | class FixtureRequest:
+           |       ^^^^^^^^^^^^^^
         info: Source
           --> main2.py:17:64
            |
@@ -17657,10 +17663,10 @@ def each(fn: (int) -> None) -> None:
     }
 
     /// a name `parametrize` passes is the mark's value rather than a fixture's, in the test and in
-    /// every fixture that test uses, so neither the test's parameter nor the parameter of the
-    /// fixture asking for the name is hinted with the fixture's type
+    /// every fixture that test uses, so the test's parameter is hinted with the type of the values
+    /// and the parameter of the fixture asking for the name is not hinted
     #[test]
-    fn a_parametrized_parameter_is_not_hinted_as_a_fixture() {
+    fn a_parametrized_parameter_is_hinted_with_its_values() {
         let mut test = pytest_inlay_hint_test(
             r#"
             import pytest
@@ -17694,27 +17700,179 @@ def each(fn: (int) -> None) -> None:
             return backend
 
         @pytest.mark.parametrize("backend", ["a"])
-        def test_parametrized(backend, user[: str]): ...
+        def test_parametrized(backend[: Literal["a"]], user[: str]): ...
 
         ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/typing.byi:LL:1
+           |
+        LL | Literal: _SpecialForm
+           | ^^^^^^^
+        info: Source
+          --> main2.py:LL:33
+           |
+        LL | def test_parametrized(backend[: Literal["a"]], user[: str]): ...
+           |                                 ^^^^^^^
+
         info[inlay-hint-location]: Inlay Hint Target
           --> stdlib/builtins.byi:LL:7
            |
         LL | class str(Sequence[str]):
            |       ^^^
         info: Source
-          --> main2.py:LL:39
+          --> main2.py:LL:41
            |
-        LL | def test_parametrized(backend, user[: str]): ...
-           |                                       ^^^
+        LL | def test_parametrized(backend[: Literal["a"]], user[: str]): ...
+           |                                         ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:55
+           |
+        LL | def test_parametrized(backend[: Literal["a"]], user[: str]): ...
+           |                                                       ^^^
 
         ---------------------------------------------
         info[inlay-hint-edit]: Inlay hint edits
         --> test_example.py:1:1
            |
-        12 | @pytest.mark.parametrize("backend", ["a"])
+        1  |
+        2  + from typing import Literal
+        3  +
+        4  | import pytest
+        --------------------------------------------------------------------------------
+        14 | @pytest.mark.parametrize("backend", ["a"])
            - def test_parametrized(backend, user): ...
-        13 + def test_parametrized(backend, user: str): ...
+        15 + def test_parametrized(backend: Literal["a"], user: str): ...
+           |
+        "#);
+    }
+
+    /// pytest passes no argument to a parameter with a default, nor to one that can only be
+    /// passed by position, so a mark naming either gives it no hint
+    #[test]
+    fn a_parametrized_parameter_pytest_does_not_pass_is_not_hinted() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize("dflt", [1])
+            def test_default(dflt=5): ...
+
+            @pytest.mark.parametrize("only", [1])
+            def test_positional_only(only, /): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            fixture_parameter_types: true,
+            ..InlayHintSettings::none()
+        }), @r#"
+
+        import pytest
+
+        @pytest.mark.parametrize("dflt", [1])
+        def test_default(dflt=5): ...
+
+        @pytest.mark.parametrize("only", [1])
+        def test_positional_only(only, /): ...
+        "#);
+    }
+
+    /// a fixture with `params` is handed each of them as `request.param`, so what it returns of
+    /// them types the tests that use it
+    #[test]
+    fn a_fixture_with_params_is_hinted_with_their_type() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            import pytest
+
+            @pytest.fixture(params=["sqlite", "postgres"])
+            def backend(request):
+                return request.param
+
+            def test_backend(backend): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            fixture_parameter_types: true,
+            ..InlayHintSettings::none()
+        }), @r#"
+
+        import pytest
+
+        @pytest.fixture(params=["sqlite", "postgres"])
+        def backend(request[: FixtureRequest]):
+            return request.param
+
+        def test_backend(backend[: Literal["sqlite", "postgres"]]): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> site-packages/_pytest/fixtures.pyi:10:7
+           |
+        10 | class FixtureRequest:
+           |       ^^^^^^^^^^^^^^
+        info: Source
+         --> main2.py:5:23
+          |
+        5 | def backend(request[: FixtureRequest]):
+          |                       ^^^^^^^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/typing.byi:LL:1
+           |
+        LL | Literal: _SpecialForm
+           | ^^^^^^^
+        info: Source
+          --> main2.py:LL:28
+           |
+        LL | def test_backend(backend[: Literal["sqlite", "postgres"]]): ...
+           |                            ^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:36
+           |
+        LL | def test_backend(backend[: Literal["sqlite", "postgres"]]): ...
+           |                                    ^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:46
+           |
+        LL | def test_backend(backend[: Literal["sqlite", "postgres"]]): ...
+           |                                              ^^^^^^^^^^
+
+        ---------------------------------------------
+        info[inlay-hint-edit]: Inlay hint edits
+        --> test_example.py:1:1
+           |
+        1  |
+        2  + from typing import Literal
+        3  +
+        4  | import pytest
+        5  |
+        6  | @pytest.fixture(params=["sqlite", "postgres"])
+           - def backend(request):
+        7  + def backend(request: pytest.FixtureRequest):
+        8  |     return request.param
+        9  |
+           - def test_backend(backend): ...
+        10 + def test_backend(backend: Literal["sqlite", "postgres"]): ...
            |
         "#);
     }

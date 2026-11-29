@@ -1,0 +1,812 @@
+//! the values pytest passes a test's parameters from its `parametrize` marks, and a fixture's
+//! `request.param`
+//!
+//! ```py
+//! @pytest.mark.parametrize("x, y", [(1, "a"), pytest.param(2.5, None, id="b")])
+//! def test_pair(x, y): ...  # `x` is `Literal[1] | float`, `y` is `Literal["a"] | None`
+//! ```
+//!
+//! a type is given only where every run of pytest, whichever modules it collects, passes a value
+//! of it, as far as what is read below says; anywhere else the parameter is left as it was
+//!
+//! pytest's own `pytest_generate_tests` hands each `parametrize` mark of a test to
+//! `Metafunc.parametrize`, which gives every name the mark passes directly a fixture of its own,
+//! found before any other fixture of the name. a name takes the values a mark passes it only where
+//! every one of them is read:
+//!
+//! - the test is read under every node a run may collect it under: those of a run with no path
+//!   given, and those of every module of the project a run may name, which pytest collects whatever
+//!   its name and wherever it is, that may hold the test: one that imports its module, maybe
+//!   through others (see [`super::project_index`]). a name some of those nodes parametrize and
+//!   others leave to a fixture is not typed
+//! - the mark is read off the test, its classes or the module the test is collected from (see
+//!   [`Reader::each_mark`]), as one mark: an expression that may hold one of several marks may
+//!   pass the name or not
+//! - its arguments are written where it is applied, as a mark a variable holds, and the lists in it,
+//!   may be changed through the variable (see [`written_at`])
+//! - its value sets are a list or tuple display, each set a display or a call of `pytest.param`
+//!   that writes out as many values as there are names, and a value of one name is not a
+//!   `ParameterSet` held some other way (see [`Reader::may_be_parameter_set`])
+//! - each value is typed as written, as the checker would type it as a binding's value (see
+//!   [`is_typed_as_written`])
+//! - nothing may change the marks before pytest applies them, nor what pytest passes the test: no
+//!   code of the module or class body that binds the test (see [`marks_may_be_changed`]), no
+//!   `pytest_generate_tests` hook that reaches the test's item, function, class or module (see
+//!   [`hooks_may_change_marks`]), no hook or plugin that may collect the module in pytest's place,
+//!   or sees its collectors, items or reports and may write to what it reaches, and no
+//!   `pytest_fixture_setup` that may set the parametrization's own fixture up in pytest's place
+//!   (see [`values_may_be_changed`])
+//!
+//! a mark that is not read, and a `pytest_generate_tests` hook, cannot pass the name values of
+//! their own: pytest fails a name parametrized twice, and the test then never runs. what a hook
+//! that runs as a test is set up or called, such as `pytest_runtest_setup` or `pytest_pyfunc_call`,
+//! does to the arguments of a test it is handed is not read, as it is not for the fixtures a test
+//! is passed either
+//!
+//! `request.param` in a fixture holds what pytest passes the fixture's name indirectly: the values of
+//! the fixture's own `params`, and those of each `parametrize` mark of a test that may use the
+//! fixture and passes one of the names the fixture is registered under indirectly. it is typed
+//! where the tests of every module of the project that may pass one of those names, or that imports
+//! such a module, are read as above (see [`super::project_index`]), no `pytest_generate_tests` hook
+//! may parametrize them, and no nearer fixture of the name may hand the fixture its parameter by
+//! asking for the one it overrides, through a parameter or `request.getfixturevalue`
+//!
+//! the marks and values are read without inferring a test's signature or body, but reading the
+//! modules that may collect a test infers what they bind, a star import of the fixture's module
+//! among them, which may infer a fixture whose type is recovered from a body that reads
+//! `request.param`. the queries settle that cycle by fixpoint, starting from values that are not
+//! read
+
+use ruff_db::parsed::parsed_module;
+use ruff_python_ast::name::Name;
+use ruff_python_ast::{self as ast};
+use ruff_text_size::{Ranged, TextRange};
+use ty_python_core::definition::{Definition, DefinitionKind};
+use ty_python_core::{Program, ProgramFile, global_scope};
+
+use super::cases::{
+    FixtureDecorator, LongStrings, MarkOrigin, MarkSite, ReadMarks, Reader, displayed_elements,
+    fixture_decorator, parametrize_argnames, session_may_change_cases,
+};
+use super::config::IdOptions;
+use super::failures::{
+    hooks_may_change_marks, is_generator_test, marks_may_be_changed, written_at,
+};
+use super::fixtures::fixture_name_candidates;
+use super::fixtures::{
+    PytestVersion, declared_parameter_names, fixture_declaration, installed_pytest_version,
+};
+use super::generated::{GENERATE_TESTS_HOOK, class_hook_effects, module_hook_effects};
+use super::marks::{MarkArguments, MarkReading};
+use super::nodes::{
+    CollectionNode, collected_test_modules, collection_may_be_replaced,
+    fixture_setup_may_be_replaced, module_collection_when_named, project_conftests_may_change,
+    test_nodes,
+};
+use super::plugins::{PluginScope, implements_hook, session_plugins};
+use super::project_index::{bound_names, importing_modules, module_index, project_modules};
+use super::{
+    FixtureLookup, Indirect, decorator_expression_type, is_installed, is_test_file,
+    lookup_in_classes_then_modules, overridden_fixture, overridden_in_module, searched_conftests,
+};
+use crate::types::infer::original_class_type;
+use crate::types::{ProgramEnvironment, Type};
+use crate::{Db, FxIndexSet};
+
+/// a value pytest passes, at the expression that writes it
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct PassedValue<'db> {
+    /// the definition whose scope the expression is written in
+    pub(super) definition: Definition<'db>,
+    pub(super) range: TextRange,
+    pub(super) ty: Type<'db>,
+}
+
+/// what one `parametrize` mark passes one of its names
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+struct MarkName<'db> {
+    name: Name,
+    /// whether the mark passes the name to the fixture of the name, `None` when that is not known
+    indirect: Option<bool>,
+    /// what it passes, in the order of its value sets, `None` when that is not read
+    values: Option<Box<[PassedValue<'db>]>>,
+}
+
+/// what one `parametrize` mark passes, and the expression that holds it
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct MarkNames<'db> {
+    /// the definition whose scope the expression is written in
+    pub(super) definition: Definition<'db>,
+    pub(super) expression: TextRange,
+    names: Box<[MarkName<'db>]>,
+}
+
+impl MarkNames<'_> {
+    /// the names the mark passes
+    pub(super) fn names(&self) -> impl Iterator<Item = &Name> {
+        self.names.iter().map(|passed| &passed.name)
+    }
+}
+
+/// the `parametrize` marks pytest applies to a test collected under one node
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct NodeMarks<'db> {
+    node: CollectionNode<'db>,
+    /// what each mark that is read passes, in the order pytest applies them
+    pub(super) marks: Box<[MarkNames<'db>]>,
+    /// whether a source of marks is not read, which may parametrize any name
+    unread: bool,
+    /// whether something other than pytest's own collection may change the marks before pytest
+    /// applies them, or what pytest passes the test (see [`values_may_be_changed`])
+    changed: bool,
+}
+
+/// the `parametrize` marks of the test the function `test` defines under each node a run may
+/// collect it under: those a run with no path given collects it under (see [`test_nodes`]), and
+/// those of every module of the project that may hold the test, which a run may name, as one that
+/// imports the test's module, maybe through others (see [`importing_modules`]). none for a
+/// generator test, which pytest refuses or leaves out, and where the project's modules are not
+/// known, each node's marks are taken to be changed
+///
+/// reading the nodes infers the bindings of the modules that collect the test, a star import's
+/// among them, which may be a fixture whose type is recovered from a body that reads
+/// `request.param` (see [`request_param_values`]). the fixpoint starts from a test with no nodes,
+/// whose names are left to its fixtures
+#[salsa::tracked(
+    returns(deref),
+    cycle_initial = |_, _, _, _| Box::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(super) fn test_marks<'db>(db: &'db dyn Db, test: Definition<'db>) -> Box<[NodeMarks<'db>]> {
+    if is_generator_test(db, test) {
+        return Box::default();
+    }
+    let program = test.program_file(db).program(db);
+    let version = installed_pytest_version(db, program);
+    let mut nodes: FxIndexSet<&CollectionNode<'db>> =
+        test_nodes(db, test).iter().map(|(node, _)| node).collect();
+    let holders = importing_modules(db, program, [test.program_file(db)]);
+    // a run with no path given collects the modules it finds, whose nodes are the test's already
+    let found = collected_test_modules(db, program);
+    for module in holders
+        .iter()
+        .flatten()
+        .filter(|module| !found.contains(module))
+    {
+        for node_tests in &module_collection_when_named(db, *module).nodes {
+            if node_tests.tests().any(|collected| collected == test) {
+                nodes.insert(node_tests.node());
+            }
+        }
+    }
+    nodes
+        .into_iter()
+        .map(|node| {
+            let mut marks = node_marks(db, test, node, version);
+            marks.changed |= holders.is_none();
+            marks
+        })
+        .collect()
+}
+
+/// the `parametrize` marks of the test the function `test` defines, collected under `node`
+fn node_marks<'db>(
+    db: &'db dyn Db,
+    test: Definition<'db>,
+    node: &CollectionNode<'db>,
+    version: Option<PytestVersion>,
+) -> NodeMarks<'db> {
+    let options = IdOptions::default();
+    let reader = Reader {
+        db,
+        env: ProgramEnvironment::from_file(node.module),
+        file: node.module,
+        function: None,
+        options: &options,
+        long_strings: LongStrings::Kept,
+    };
+    let mut marks = Vec::new();
+    let mut unread = false;
+    reader.each_mark(
+        test,
+        &node.classes,
+        &mut |site, arguments| mark_names(&reader, version, site, arguments),
+        &mut |read| {
+            match read {
+                ReadMarks::Unknown => unread = true,
+                ReadMarks::Read {
+                    site,
+                    reading,
+                    marks: count,
+                    parametrize,
+                } => match reading {
+                    MarkReading::Unreadable => unread = true,
+                    // what `decorators_may_mark` lets through on a function gives it no mark
+                    MarkReading::NotAMark => unread |= site.origin != MarkOrigin::Function,
+                    MarkReading::Read => {
+                        for names in parametrize {
+                            let Some(mut names) = names else {
+                                unread = true;
+                                continue;
+                            };
+                            // the expression may hold one of several marks, which pass the
+                            // names or not
+                            if count > 1 {
+                                for name in &mut names {
+                                    name.indirect = None;
+                                    name.values = None;
+                                }
+                            }
+                            marks.push(MarkNames {
+                                definition: site.definition,
+                                expression: site.expression,
+                                names: names.into_boxed_slice(),
+                            });
+                        }
+                    }
+                },
+            }
+            Some(())
+        },
+    );
+    NodeMarks {
+        node: node.clone(),
+        marks: marks.into_boxed_slice(),
+        unread,
+        changed: node.open
+            || marks_may_be_changed(db, node, test)
+            || hooks_may_change_marks(db, node.module, &node.classes)
+            || values_may_be_changed(db, node.module),
+    }
+}
+
+/// whether something other than pytest's own collection may change what pytest passes the tests
+/// it collects from `module`: a hook or plugin that may collect the module in its place, or that
+/// sees its collectors, items or reports and may write to what it reaches, which holds the marks
+/// of the tests, the lists their values are written in and the parameters pytest passes (see
+/// [`collection_may_be_replaced`] and [`project_conftests_may_change`]), or a
+/// `pytest_fixture_setup` that may set a fixture up in pytest's place (see
+/// [`fixture_setup_may_be_replaced`])
+fn values_may_be_changed<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
+    collection_may_be_replaced(db, module)
+        || fixture_setup_may_be_replaced(db, module)
+        || *project_conftests_may_change(db, module.program(db))
+}
+
+/// what the `parametrize` mark given `arguments`, held at `site`, passes each of its names, `None`
+/// when its names are not read
+fn mark_names<'db>(
+    reader: &Reader<'_, 'db>,
+    version: Option<PytestVersion>,
+    site: MarkSite<'db>,
+    arguments: &MarkArguments<'_, 'db>,
+) -> Option<Vec<MarkName<'db>>> {
+    let db = reader.db;
+    // a third argument by position is `indirect` before pytest 9.2, and refused from then on
+    if arguments.is_unreadable() || arguments.positional().len() > 2 {
+        return None;
+    }
+    let (_, argnames) = arguments.value("argnames", 0)?;
+    let (names, whole_sets) = parametrize_argnames(argnames)?;
+    // one name written with a comma after it has each set taken as a sequence from pytest 9.1, and
+    // whole before
+    let whole_sets = if names.len() == 1 && !whole_sets && argnames.is_string_literal_expr() {
+        version.map(|version| !version.is_at_least(9, 1))
+    } else {
+        Some(whole_sets)
+    };
+    let indirect = match arguments.keyword("indirect") {
+        None => Indirect::None,
+        Some((definition, indirect)) => Indirect::of_value(db, indirect, &|expression| {
+            reader
+                .evaluates(definition, expression, 0)
+                .then(|| decorator_expression_type(db, definition, expression))
+        }),
+    };
+    // pytest refuses a mark naming `request`, its own fixture, and runs none of the test's cases
+    let refused = names.iter().any(|name| name == "request");
+    let values = whole_sets
+        .filter(|_| !refused && written_at(db, site, arguments))
+        .and_then(|whole_sets| mark_values(reader, arguments, names.len(), whole_sets));
+    Some(
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| MarkName {
+                name: name.clone(),
+                indirect: match &indirect {
+                    Indirect::None => Some(false),
+                    Indirect::All => Some(true),
+                    Indirect::Names(indirect) => Some(indirect.contains(name)),
+                    Indirect::Unknown => None,
+                },
+                values: values
+                    .as_ref()
+                    .and_then(|values| values.get(index)?.clone())
+                    .map(Vec::into_boxed_slice),
+            })
+            .collect(),
+    )
+}
+
+/// the values the `parametrize` mark given `arguments` passes each of its `names` names, in the
+/// order of its value sets, each set the value of the one name where `whole_sets` says, `None`
+/// when the sets are not read, and `None` for a name whose values are not all read. a mark given
+/// no value sets passes nothing, and pytest skips its test
+fn mark_values<'db>(
+    reader: &Reader<'_, 'db>,
+    arguments: &MarkArguments<'_, 'db>,
+    names: usize,
+    whole_sets: bool,
+) -> Option<Vec<Option<Vec<PassedValue<'db>>>>> {
+    let (definition, argvalues) = arguments.value("argvalues", 1)?;
+    let sets = displayed_elements(argvalues)?;
+    if sets.is_empty() {
+        return None;
+    }
+    let mut values = vec![Some(Vec::with_capacity(sets.len())); names];
+    for set in sets {
+        for (index, value) in reader
+            .set_values(definition, set, names, whole_sets)?
+            .into_iter()
+            .enumerate()
+        {
+            let passed = passed_value(reader, definition, set, value, whole_sets);
+            values[index] = values[index]
+                .take()
+                .zip(passed)
+                .map(|(mut values, passed)| {
+                    values.push(passed);
+                    values
+                });
+        }
+    }
+    Some(values)
+}
+
+/// the value `value` of the parameter set `set`, both written in the scope of `definition`, each
+/// set being the value of one name where `whole_sets` says, or `None` where its type is not read
+/// (see [`is_typed_as_written`]) or a whole set may be a `ParameterSet`, which pytest takes apart
+fn passed_value<'db>(
+    reader: &Reader<'_, 'db>,
+    definition: Definition<'db>,
+    set: &ast::Expr,
+    value: &ast::Expr,
+    whole_sets: bool,
+) -> Option<PassedValue<'db>> {
+    if !is_typed_as_written(value) {
+        return None;
+    }
+    let ty = decorator_expression_type(reader.db, definition, value);
+    let is_param =
+        matches!(set, ast::Expr::Call(call) if reader.is_pytest_param(definition, &call.func));
+    if whole_sets && !is_param && reader.may_be_parameter_set(definition, value, ty) {
+        return None;
+    }
+    Some(PassedValue {
+        definition,
+        range: value.range(),
+        ty,
+    })
+}
+
+/// whether the checker types `value` as it would were it the value of a binding of its own, so
+/// that its type is the one a parameter it is passed to is given: a literal, a name, an attribute
+/// of such a value, an operation on such values, or a tuple display of them
+///
+/// a mark's arguments are typed by what the mark's call expects of them, which gives a list, set or
+/// dict display, a comprehension, a call or a lambda a type that depends on the call: there `[[]]`
+/// holds a `list[Never]`, where a binding of `[]` holds a `list[Unknown]`
+fn is_typed_as_written(value: &ast::Expr) -> bool {
+    match value {
+        ast::Expr::StringLiteral(_)
+        | ast::Expr::BytesLiteral(_)
+        | ast::Expr::FString(_)
+        | ast::Expr::NumberLiteral(_)
+        | ast::Expr::BooleanLiteral(_)
+        | ast::Expr::NoneLiteral(_)
+        | ast::Expr::EllipsisLiteral(_)
+        | ast::Expr::Name(_) => true,
+        ast::Expr::Attribute(attribute) => is_typed_as_written(&attribute.value),
+        ast::Expr::UnaryOp(unary) => is_typed_as_written(&unary.operand),
+        ast::Expr::BinOp(binary) => {
+            is_typed_as_written(&binary.left) && is_typed_as_written(&binary.right)
+        }
+        ast::Expr::Tuple(tuple) => tuple.elts.iter().all(is_typed_as_written),
+        _ => false,
+    }
+}
+
+/// what `parametrize` marks pass a parameter directly
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) enum DirectValues<'db> {
+    /// these values, each of which is read
+    Read(Box<[PassedValue<'db>]>),
+    /// values that are not all read
+    Unread,
+}
+
+/// what the `parametrize` marks of the test the function `test` defines pass its parameter `name`
+/// directly, `None` where no mark that is read passes it so under any node, which leaves it to a
+/// fixture (see the module docs)
+pub(super) fn direct_values<'db>(
+    db: &'db dyn Db,
+    test: Definition<'db>,
+    name: &Name,
+) -> Option<&'db DirectValues<'db>> {
+    test_direct_values(db, test)
+        .iter()
+        .find(|(passed, _)| passed == name)
+        .map(|(_, values)| values)
+}
+
+/// the names the `parametrize` marks of the test the function `test` defines may pass it directly
+/// under some node, in the order the marks give them
+pub(super) fn direct_names<'db>(
+    db: &'db dyn Db,
+    test: Definition<'db>,
+) -> impl Iterator<Item = &'db Name> {
+    test_direct_values(db, test).iter().map(|(name, _)| name)
+}
+
+/// each name the `parametrize` marks of the test the function `test` defines may pass it directly
+/// under some node, with what they pass it (see [`direct_values`])
+#[salsa::tracked(
+    returns(deref),
+    cycle_initial = |_, _, _, _| Box::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn test_direct_values<'db>(
+    db: &'db dyn Db,
+    test: Definition<'db>,
+) -> Box<[(Name, DirectValues<'db>)]> {
+    let nodes = test_marks(db, test);
+    let mut names: FxIndexSet<&Name> = FxIndexSet::default();
+    for passed in nodes
+        .iter()
+        .flat_map(|node| node.marks.iter().flat_map(|mark| &mark.names))
+    {
+        // a mark whose `indirect` is not known may pass the name directly
+        if passed.indirect != Some(true) {
+            names.insert(&passed.name);
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            let mut known = true;
+            let mut values: FxIndexSet<PassedValue<'db>> = FxIndexSet::default();
+            for node in nodes {
+                let mut passing = node
+                    .marks
+                    .iter()
+                    .flat_map(|mark| &mark.names)
+                    .filter(|passed| passed.name == *name);
+                match (passing.next(), passing.next()) {
+                    (Some(passed), None) => match (&passed.values, passed.indirect, node.changed) {
+                        (Some(passed), Some(false), false) => {
+                            values.extend(passed.iter().copied());
+                        }
+                        _ => known = false,
+                    },
+                    // a node where no mark passes the name leaves it to a fixture, and pytest
+                    // fails a name parametrized twice
+                    _ => known = false,
+                }
+            }
+            let values = if known {
+                DirectValues::Read(values.into_iter().collect())
+            } else {
+                DirectValues::Unread
+            };
+            (name.clone(), values)
+        })
+        .collect()
+}
+
+/// what pytest may pass the fixture `fixture` declares as `request.param`, `None` where that is not
+/// all read (see the module docs)
+///
+/// pytest registers a fixture under the name of each binding that holds it, so the names it may be
+/// passed under are its own and those the modules that import its module bind it to. the modules
+/// read are those of the project that may pass one of those names indirectly, or may declare or bind
+/// a fixture of one of them that may hand it its parameter, and those that import them (see
+/// [`super::project_index`]). every `return None` below is a source of the parameter that is not
+/// read, which leaves `request.param` as pytest declares it
+///
+/// the fixture's body reads `request.param`, so the fixture's type is recovered from what this
+/// reads, and the modules read here may hold the fixture through a star import, which infers it.
+/// the fixpoint starts from a `request.param` that is not read
+#[salsa::tracked(
+    returns(as_deref),
+    cycle_initial = |_, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(super) fn request_param_values<'db>(
+    db: &'db dyn Db,
+    fixture: Definition<'db>,
+) -> Option<Box<[PassedValue<'db>]>> {
+    let file = fixture.program_file(db);
+    let program = file.program(db);
+    // a plugin's fixture serves the tests of any project that installs it
+    if !is_test_file(db, file) || is_installed(db, file) {
+        return None;
+    }
+    let declaration = fixture_declaration(db, fixture).as_ref()?;
+    let DefinitionKind::Function(function) = fixture.kind(db) else {
+        return None;
+    };
+    let module = parsed_module(db, fixture.python_file(db)).load(db);
+    let binding_name = &function.node(&module).name.id;
+    let own_name = declaration.certain_name(binding_name)?;
+    let names = fixture_names(db, program, fixture, binding_name, own_name)?;
+    let mut values: FxIndexSet<PassedValue<'db>> = FxIndexSet::default();
+    match fixture_params(db, fixture)? {
+        DeclaredParams::Values(params) => values.extend(params),
+        // a fixture asking for the one it overrides is handed what that one's `params` pass
+        DeclaredParams::None
+            if declared_parameter_names(db, fixture)?
+                .iter()
+                .any(|name| names.contains(name)) =>
+        {
+            return None;
+        }
+        DeclaredParams::None => {}
+    }
+    // a hook of the session may rewrite the parameters of any test it sees
+    if values_may_be_changed(db, file) {
+        return None;
+    }
+    // a nearer fixture of the name that may ask for the one it overrides, by a parameter or through
+    // the `request` it asks for, whose `getfixturevalue` may look any name up, hands it its
+    // parameter
+    let asks_for_name = |other: Definition<'db>, name: &Name| {
+        declared_parameter_names(db, other).is_none_or(|asked| {
+            asked
+                .iter()
+                .any(|asked| asked == name || asked == "request")
+        })
+    };
+    let selected: Vec<ProgramFile<'db>> = project_modules(db, program)?
+        .filter(|module| {
+            let index = module_index(db, *module);
+            index.indirect.may_contain(&names) || index.handing.may_contain(&names)
+        })
+        .collect();
+    for module in importing_modules(db, program, selected)? {
+        let nodes = &module_collection_when_named(db, module).nodes;
+        if nodes.is_empty() {
+            let index = module_index(db, module);
+            // a hook, or a helper, of a module that collects no test may pass the name indirectly
+            if index.indirect.may_contain(&names) {
+                return None;
+            }
+            // a `conftest.py` fixture of the name overrides the one further out, which tests of
+            // any module below the conftest's directory ask for through it
+            if index.handing.may_contain(&names)
+                && conftest_may_hand_on(db, module, fixture, &names, &asks_for_name)
+            {
+                return None;
+            }
+            continue;
+        }
+        for node_tests in nodes {
+            let node = node_tests.node();
+            // a class the checker cannot see may hold tests of its own
+            if node.open {
+                return None;
+            }
+            // the names the fixture may be found under for the tests of the node
+            let mut found_as: Vec<&Name> = Vec::new();
+            for name in &names {
+                match lookup_in_classes_then_modules(db, node.module, &node.classes, name) {
+                    FixtureLookup::Found(found)
+                        if !found.iter().any(|(other, _)| *other == fixture) =>
+                    {
+                        let nearer: Vec<Definition<'db>> =
+                            found.iter().map(|(other, _)| *other).collect();
+                        if may_hand_on(db, node, &nearer, fixture, name, &asks_for_name) {
+                            return None;
+                        }
+                    }
+                    FixtureLookup::Missing => {}
+                    FixtureLookup::Found(_)
+                    | FixtureLookup::Request
+                    | FixtureLookup::Undetermined => {
+                        found_as.push(name);
+                    }
+                }
+            }
+            if found_as.is_empty() {
+                continue;
+            }
+            if hooks_may_parametrize(db, node.module, &node.classes) {
+                return None;
+            }
+            // a test that does not use the fixture fails a mark passing its name, and is never run
+            for test in node_tests.tests() {
+                // the node is one of the test's own, unless the fixpoint has not reached it
+                let marks = test_marks(db, test)
+                    .iter()
+                    .find(|marks| marks.node == *node)?;
+                if marks.unread || marks.changed {
+                    return None;
+                }
+                for passed in marks.marks.iter().flat_map(|mark| &mark.names) {
+                    // a mark whose `indirect` or values are not read may pass the name anything
+                    if found_as.contains(&&passed.name) && passed.indirect? {
+                        values.extend(passed.values.as_deref()?.iter().copied());
+                    }
+                }
+            }
+        }
+    }
+    (!values.is_empty()).then(|| values.into_iter().collect())
+}
+
+/// the names pytest may find the fixture `fixture` declares under: the name its declaration gives
+/// it, or, where it gives none, the names its module and the modules of the project bind what the
+/// name of its `def` holds to (see [`bound_names`]). `None` where the project's modules are not
+/// known
+fn fixture_names<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    fixture: Definition<'db>,
+    binding_name: &Name,
+    own_name: &Name,
+) -> Option<Vec<Name>> {
+    if own_name != binding_name {
+        return Some(vec![own_name.clone()]);
+    }
+    bound_names(db, program, fixture.program_file(db), binding_name)
+}
+
+/// whether a fixture the `conftest.py` `conftest` declares under one of `names` may hand
+/// `fixture` its parameter: it may ask for the one it overrides, as `asks_for_name` says, and the
+/// lookup that asking makes may find `fixture`
+fn conftest_may_hand_on<'db>(
+    db: &'db dyn Db,
+    conftest: ProgramFile<'db>,
+    fixture: Definition<'db>,
+    names: &[Name],
+    asks_for_name: &dyn Fn(Definition<'db>, &Name) -> bool,
+) -> bool {
+    let scope = global_scope(db, conftest);
+    names.iter().any(|name| {
+        fixture_name_candidates(db, scope)
+            .iter()
+            .flat_map(|candidate| &*candidate.exposures)
+            .filter(|exposure| exposure.name() == name && exposure.fixture() != fixture)
+            .any(|exposure| {
+                asks_for_name(exposure.fixture(), name)
+                    && match overridden_in_module(db, conftest, exposure.fixture(), name) {
+                        None | Some(FixtureLookup::Missing) => false,
+                        Some(FixtureLookup::Found(found)) => {
+                            found.iter().any(|(found, _)| *found == fixture)
+                        }
+                        Some(FixtureLookup::Request | FixtureLookup::Undetermined) => true,
+                    }
+            })
+    })
+}
+
+/// whether one of the fixtures `nearer`, found by `name` for the tests collected under `node` in
+/// place of `fixture`, may hand `fixture` the parameter pytest passes the name: one that may ask for
+/// the fixture it overrides, as `asks_for_name` says, where that one is `fixture` or may hand it on
+/// in turn, or is not known
+///
+/// each fixture it overrides is found in a scope further out than its own, so the chain ends where
+/// the lookup runs out of scopes; a fixture met again ends it too
+fn may_hand_on<'db>(
+    db: &'db dyn Db,
+    node: &CollectionNode<'db>,
+    nearer: &[Definition<'db>],
+    fixture: Definition<'db>,
+    name: &Name,
+    asks_for_name: &dyn Fn(Definition<'db>, &Name) -> bool,
+) -> bool {
+    let mut pending: Vec<Definition<'db>> = nearer.to_vec();
+    let mut seen: Vec<Definition<'db>> = Vec::new();
+    while let Some(other) = pending.pop() {
+        if seen.contains(&other) {
+            continue;
+        }
+        seen.push(other);
+        if !asks_for_name(other, name) {
+            continue;
+        }
+        match overridden_fixture(db, node, other, name) {
+            // a plugin's fixture overrides none of the project's
+            None | Some(FixtureLookup::Missing) => {}
+            Some(FixtureLookup::Found(found)) => {
+                for (overridden, _) in &found {
+                    if *overridden == fixture {
+                        return true;
+                    }
+                    pending.push(*overridden);
+                }
+            }
+            Some(FixtureLookup::Request | FixtureLookup::Undetermined) => return true,
+        }
+    }
+    false
+}
+
+/// the `params` a fixture declares
+enum DeclaredParams<'db> {
+    None,
+    /// the values they pass `request.param`
+    Values(Vec<PassedValue<'db>>),
+}
+
+/// the `params` the fixture `definition` declares, `None` where they are not read
+fn fixture_params<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> Option<DeclaredParams<'db>> {
+    // `fixture(params=...)(function)`, as pytest-mock declares its fixtures, is not read
+    let DefinitionKind::Function(_) = definition.kind(db) else {
+        return None;
+    };
+    let parsed = parsed_module(db, definition.python_file(db)).load(db);
+    let FixtureDecorator::Called(arguments) = fixture_decorator(db, definition, &parsed)? else {
+        return Some(DeclaredParams::None);
+    };
+    if arguments
+        .keywords
+        .iter()
+        .any(|keyword| keyword.arg.is_none())
+    {
+        return None;
+    }
+    let params = match arguments.find_keyword("params") {
+        None => return Some(DeclaredParams::None),
+        Some(keyword) if keyword.value.is_none_literal_expr() => {
+            return Some(DeclaredParams::None);
+        }
+        Some(keyword) => displayed_elements(&keyword.value)?,
+    };
+    if params.is_empty() {
+        return None;
+    }
+    let options = IdOptions::default();
+    let reader = Reader {
+        db,
+        env: ProgramEnvironment::from_file(definition.program_file(db)),
+        file: definition.program_file(db),
+        function: None,
+        options: &options,
+        long_strings: LongStrings::Kept,
+    };
+    let mut values = Vec::with_capacity(params.len());
+    for param in params {
+        let [value] = reader.set_values(definition, param, 1, true)?[..] else {
+            return None;
+        };
+        values.push(passed_value(&reader, definition, param, value, true)?);
+    }
+    Some(DeclaredParams::Values(values))
+}
+
+/// whether a `pytest_generate_tests` hook other than pytest's own may parametrize a test collected
+/// from `module` under `classes`, innermost first, and so pass a fixture its parameter: one of the
+/// module, of its innermost class, of a `conftest.py` that serves it, or of a plugin that is not
+/// read or other than the pytest-asyncio releases whose hook parametrizes a name of its own
+fn hooks_may_parametrize<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+    classes: &[Definition<'db>],
+) -> bool {
+    module_hook_effects(db, module).is_some()
+        || classes.first().is_some_and(|class| {
+            original_class_type(db, *class)
+                .is_none_or(|class| class_hook_effects(db, class).is_some())
+        })
+        || searched_conftests(db, module).iter().any(|(conftest, _)| {
+            implements_hook(db, PluginScope::Module(*conftest), GENERATE_TESTS_HOOK)
+        })
+        || session_plugins(db, module).iter().any(|session| {
+            session.unreadable().is_some() || session.plugins_unread() || session.has_case_hooks()
+        })
+        || *session_may_change_cases(db, module.program(db))
+}

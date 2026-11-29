@@ -72,9 +72,9 @@ use super::fixtures::{
 };
 use super::generated::{AddedFixtureNames, HookEffects, class_hook_effects, module_hook_effects};
 use super::plugins::{
-    AsyncioItems, ITEM_HOOK, PluginScope, SessionPlugins, binds_symbol, implements_hook,
-    is_hookimpl_marker, is_instance_of, module_class, module_hook_definitions, pluggy_class,
-    session_plugins, specnamed_hooks,
+    AsyncioItems, FIXTURE_SETUP_HOOK, ITEM_HOOK, PluginScope, SessionPlugins, binds_symbol,
+    implements_hook, is_hookimpl_marker, is_instance_of, module_class, module_hook_definitions,
+    pluggy_class, session_plugins, specnamed_hooks,
 };
 use super::{COLLECTED_EXTENSIONS, decorator_direct_names, marking_classes_of, searched_conftests};
 use crate::place::definitions::DefinitionResolution;
@@ -183,6 +183,38 @@ pub(super) fn module_collection<'db>(
     if !is_pytest_test_file(db, file) {
         return ModuleCollection::default();
     }
+    collect_module(db, file)
+}
+
+/// the tests pytest collects from `file` when a run names it on its command line, which pytest
+/// collects whatever its name, by the `python_functions` and `python_classes` that apply to it
+pub(super) fn module_collection_when_named<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> &'db ModuleCollection<'db> {
+    if is_pytest_test_file(db, file) {
+        module_collection(db, file)
+    } else {
+        unnamed_module_collection(db, file)
+    }
+}
+
+/// the tests pytest collects from `file`, a module not named as a test module, when a run names
+/// it (see [`module_collection_when_named`])
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| ModuleCollection::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn unnamed_module_collection<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> ModuleCollection<'db> {
+    collect_module(db, file)
+}
+
+/// the tests pytest collects from `file` under each node, whatever its name
+fn collect_module<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ModuleCollection<'db> {
     let mut collector = Collector {
         db,
         module: file,
@@ -1449,6 +1481,62 @@ fn collection_hooks_may_affect<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -
         .iter()
         .any(|hook| hooks_may_affect(db, session, hook))
         || hooks_may_affect(db, session, CONFIGURE_HOOK)
+}
+
+/// whether a `conftest.py` of the project that a run with no path given does not load, which a
+/// run that names its directory or a module below it loads, has a collection hook every plugin of
+/// the session sees, through which it may change any test the run collects (see
+/// [`SESSION_COLLECTION_HOOKS`] and [`hooks_may_affect`]). where the project's modules are not
+/// known one may
+#[salsa::tracked(heap_size = ruff_memory_usage::heap_size)]
+pub(super) fn project_conftests_may_change<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
+    let Some(modules) = super::project_index::project_modules(db, program) else {
+        return true;
+    };
+    let loaded = collected_conftests(db, program);
+    let scopes: Vec<PluginScope<'db>> = modules
+        .filter(|module| {
+            module
+                .file(db)
+                .path(db)
+                .as_system_path()
+                .is_some_and(|path| path.file_stem() == Some("conftest"))
+                && !loaded.contains(module)
+        })
+        .map(PluginScope::Module)
+        .collect();
+    let Some(scopes) = with_registered(db, scopes) else {
+        return true;
+    };
+    SESSION_COLLECTION_HOOKS
+        .iter()
+        .any(|hook| hooks_may_affect(db, &scopes, hook))
+}
+
+/// whether a `pytest_fixture_setup` hook that serves the tests of `module` may set a fixture up in
+/// pytest's place, as a direct parametrization's own fixture is: one of a `conftest.py` that applies
+/// to it, or of a plugin of its sessions, whose body may write to what it is given (see
+/// [`hooks_may_affect`]), or that is not read. pytest-asyncio's and anyio's set up only the
+/// asynchronous fixtures they run, and pytest-asyncio's event loops
+pub(super) fn fixture_setup_may_be_replaced<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+) -> bool {
+    let Some(path) = with_registered(db, module_hook_scopes(db, module)) else {
+        return true;
+    };
+    let scopes: Vec<PluginScope<'db>> =
+        path.into_iter()
+            .filter(|scope| match scope {
+                PluginScope::Module(file) => !file_to_module(db, file.resolver_file(db))
+                    .is_some_and(|plugin| {
+                        plugin.is_known(db, KnownModule::PytestAsyncioPlugin)
+                            || plugin.is_known(db, KnownModule::AnyioPytestPlugin)
+                    }),
+                PluginScope::Class(_) => true,
+            })
+            .collect();
+    hooks_may_affect(db, &scopes, FIXTURE_SETUP_HOOK)
 }
 
 /// the hooks of pytest-django's plugin that give a test the marks its django test class or method

@@ -292,6 +292,10 @@ impl SemanticDb for Db {
         self.settings().experimental(self)
     }
 
+    fn project_files(&self) -> Option<&[File]> {
+        Some(self.settings().project_files(self))
+    }
+
     fn dependency_manifest(&self, _file: File) -> Option<&DependencyManifest> {
         self.settings().dependency_manifest(self).as_ref()
     }
