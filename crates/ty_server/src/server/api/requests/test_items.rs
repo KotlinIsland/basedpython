@@ -59,7 +59,7 @@ use crate::server::schedule::{BackgroundSchedule, Task};
 use crate::session::client::Client;
 use crate::session::test_collection::{
     Collected, CollectedFile, Found, Known, KnownFile, Node, NodeKind, ProjectView, SetsArgument,
-    WrittenSet, text_hash,
+    WrittenMark, WrittenSet, text_hash,
 };
 use crate::session::{Session, SessionSnapshot, TestCollection};
 use crate::system::file_to_uri;
@@ -140,7 +140,8 @@ pub(crate) struct TestItem {
     id: Option<String>,
     /// The whole declaration; for a case, the parameter set it comes from, absent when it comes
     /// from more than one, from a fixture's `params`, or from a mark written in another file; for
-    /// an error, the line it was raised at.
+    /// an error, the line it was raised at, or for one pytest raised applying a `parametrize`
+    /// mark made in the file, the call that made the mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     range: Option<Range>,
     /// The name; for a case, the same as `range`.
@@ -719,7 +720,16 @@ impl Places<'_> {
         let by_id = || node.id.as_ref().and_then(|id| self.known.get(id).copied());
         let (range, selection_range) = match node.kind {
             NodeKind::Error => {
-                let range = node.line.and_then(|line| self.line_range(line));
+                let range = node
+                    .mark
+                    .as_ref()
+                    .and_then(|mark| self.mark_call(mark))
+                    .and_then(|(range, _)| {
+                        range
+                            .to_lsp_range(self.db, self.file, self.encoding)
+                            .map(|range| range.local_range())
+                    })
+                    .or_else(|| node.line.and_then(|line| self.line_range(line)));
                 (range, range)
             }
             NodeKind::Case => match node
@@ -775,12 +785,29 @@ impl Places<'_> {
     }
 
     /// where the parameter set `set` says is, while the text is what pytest collected from: the
-    /// element at its index of the list or tuple display the call it names gives as the argument
-    /// it names, where the call is one of `pytest.mark.parametrize` given as many arguments by
-    /// position as the set says and those by name it says, none of them starred, so that each
-    /// argument of the call is one the mark was made with. the call is where python says it ran, which is the text only of a python
-    /// source, not of the transpiled python of a `.by` module
+    /// element at its index of the list or tuple display the call that wrote it gives as the
+    /// argument it names, the call [`Self::mark_call`] finds
     fn written(&self, set: &WrittenSet) -> Option<Range> {
+        let (_, call) = self.mark_call(&set.mark)?;
+        let sets = match &set.argument {
+            SetsArgument::Position(position) => call.positional.get(*position)?,
+            SetsArgument::Keyword(name) => {
+                &call.keywords.iter().find(|(keyword, _)| keyword == name)?.1
+            }
+        };
+        sets.as_ref()?
+            .get(set.index)?
+            .to_lsp_range(self.db, self.file, self.encoding)
+            .map(|range| range.local_range())
+    }
+
+    /// the call of the text that made the `parametrize` mark `mark`, with where it is, while the
+    /// text is what pytest collected from: the call at the place `mark` says, where it is one of
+    /// `pytest.mark.parametrize` given as many arguments by position as `mark` says and those by
+    /// name it says, none of them starred, so that each argument of the call is one the mark was
+    /// made with. the call is where python says it ran, which is the text only of a python
+    /// source, not of the transpiled python of a `.by` module
+    fn mark_call(&self, mark: &WrittenMark) -> Option<(TextRange, &WrittenCall)> {
         if self.unsaved || self.file.source_type(self.db) != PySourceType::Python {
             return None;
         }
@@ -794,7 +821,7 @@ impl Places<'_> {
             let offset = index.line_start(line, source.as_str()) + TextSize::new(column);
             (offset <= index.line_end(line, source.as_str())).then_some(offset)
         };
-        let [line, column, end_line, end_column] = set.call;
+        let [line, column, end_line, end_column] = mark.call;
         let start = offset(line, column)?;
         let end = offset(end_line, end_column)?;
         if start > end {
@@ -807,14 +834,15 @@ impl Places<'_> {
             finder.visit_body(parsed.suite());
             finder.calls
         });
-        let call = calls.get(&TextRange::new(start, end))?;
+        let range = TextRange::new(start, end);
+        let call = calls.get(&range)?;
         let mut keywords: Vec<&str> = call
             .keywords
             .iter()
             .map(|(name, _)| name.as_str())
             .collect();
         keywords.sort_unstable();
-        if call.positional.len() != set.positional || keywords != set.keywords {
+        if call.positional.len() != mark.positional || keywords != mark.keywords {
             return None;
         }
         // python says only which call ran the one that made the mark: one that calls the mark from
@@ -823,16 +851,7 @@ impl Places<'_> {
             return None;
         };
         ty_python_semantic::parametrize_mark(&SemanticModel::new(self.db, program_file), node)?;
-        let sets = match &set.argument {
-            SetsArgument::Position(position) => call.positional.get(*position)?,
-            SetsArgument::Keyword(name) => {
-                &call.keywords.iter().find(|(keyword, _)| keyword == name)?.1
-            }
-        };
-        sets.as_ref()?
-            .get(set.index)?
-            .to_lsp_range(self.db, self.file, self.encoding)
-            .map(|range| range.local_range())
+        Some((range, call))
     }
 
     /// the whole of the 0-based `line`, while the text is what pytest collected from

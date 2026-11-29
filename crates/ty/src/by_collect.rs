@@ -235,8 +235,14 @@ fn unavailable(out: &Path, reason: &str) -> anyhow::Result<ExitStatus> {
 /// is its file's node id and `::` and what comes after, so the file and the `id` put together are
 /// pytest's node id. each collector that failed is an error, at the file it failed in, with the
 /// line the error was raised at in that file when there is one, and so is what stopped pytest as it
-/// collected. an error's `message` is pytest's report of it. its `summary` is the error in one
-/// line, `null` where there is none:
+/// collected. an error pytest raised itself as it applied a `parametrize` mark a call in that file
+/// made, in `Metafunc.parametrize` or as it read the names the mark parametrizes, with no code of
+/// the project's between, has the call as its `mark`: where it is, as a parameter set's `call`
+/// is, how many arguments it was given by `positional` and the names of those it was given by
+/// keyword as `keywords`. of a `.by` module, a `call` is where its transpiled python ran, which
+/// is no place of the module's text, and the language server reads it as none. an error's
+/// `message` is pytest's report of it. its `summary` is the error in one line, `null` where there
+/// is none:
 ///
 /// - for a collector that failed, what pytest's short test summary shows of its report, and for a
 ///   module that failed to import or to compile, or a `SyntaxError` the report ends with, the line
@@ -258,6 +264,8 @@ import sys
 import traceback
 import weakref
 
+import _by_runner
+
 # the oldest pytest by's plugin takes part in collecting with
 _OLDEST_PYTEST = (8, 0)
 
@@ -274,6 +282,7 @@ _OUT = sys.argv[1]
 
 try:
     import pytest
+    import _pytest.fixtures as _pytest_fixtures
     import _pytest.python as _pytest_python
     from _pytest.config import ConftestImportFailure as _ConftestImportFailure
     from _pytest.pathlib import ImportPathMismatchError as _ImportPathMismatchError
@@ -426,7 +435,11 @@ class _Collection:
             error = error.__cause__
         if path is None:
             return
-        self._failed_at[report.nodeid] = (os.fspath(path), _raised_at(error, path))
+        self._failed_at[report.nodeid] = (
+            os.fspath(path),
+            _raised_at(error, path),
+            _made_at(_applied_mark(error), path),
+        )
 
     @pytest.hookimpl(wrapper=True, trylast=True)
     def pytest_make_collect_report(self, collector):
@@ -451,8 +464,9 @@ class _Collection:
             fspath = report.fspath
             path = os.path.join(self._rootpath, fspath) if fspath else None
             line = None
+            mark = None
         else:
-            path, line = failed_at
+            path, line, mark = failed_at
         name = report.nodeid.rsplit("::", 1)[-1].rstrip("/").rsplit("/", 1)[-1] or None
         # what a plugin made the report instead is summarised as pytest's short test summary
         # reads it
@@ -467,6 +481,7 @@ class _Collection:
                 "message": str(report.longrepr),
                 "summary": summary,
                 "line": line,
+                "mark": mark,
             }
         )
 
@@ -698,10 +713,11 @@ def _row(item):
     return row
 
 
-# each `parametrize` mark a call wrote out made, by the mark: where the call is, how many
-# arguments it was given by position and the names of those it was given by name, the argument
-# that gave the parameter sets, and those sets, with what they held as the mark was made. python
-# says where the expression it runs is from 3.11, as lines and the columns of their utf-8 text
+# each `parametrize` mark a call made, by the mark: where the call is, how many arguments it was
+# given by position and the names of those it was given by name, and where it wrote the parameter
+# sets out as a list or a tuple, the argument that gave them, and those sets, with what they held
+# as the mark was made. python says where the expression it runs is from 3.11, as lines and the
+# columns of their utf-8 text
 _written = {}
 _mark_call = pytest.MarkDecorator.__call__
 
@@ -723,10 +739,13 @@ def _recording_mark_call(self, *args, **kwargs):
             argument, sets = 1, args[1]
         else:
             argument, sets = None, None
+        if type(sets) not in (list, tuple):
+            argument, sets = None, None
         site = _call_site(sys._getframe(1))
-        if argument is not None and type(sets) in (list, tuple) and site is not None:
+        if site is not None:
             given = (len(args), sorted(kwargs))
-            _written[id(made.mark)] = (made.mark, site, given, argument, sets, tuple(sets))
+            held = None if sets is None else tuple(sets)
+            _written[id(made.mark)] = (made.mark, site, given, argument, sets, held)
     return made
 
 
@@ -784,7 +803,7 @@ def _written_sets(mark, args, kwargs):
     # `pytest_generate_tests` makes it, given the very sets the call that made the mark wrote out,
     # holding what they held then, so that the n-th set is the n-th the call wrote
     written = _written.get(id(mark)) if mark is not None else None
-    if written is None or written[0] is not mark:
+    if written is None or written[0] is not mark or written[3] is None:
         return None
     _, (path, call), (positional, keywords), argument, sets, held = written
     given = kwargs.get("argvalues", args[1] if len(args) > 1 else None)
@@ -799,6 +818,62 @@ def _written_sets(mark, args, kwargs):
         "keywords": keywords,
         "argument": argument,
     }
+
+
+def _made_at(mark, path):
+    # the call that made the `parametrize` mark `mark`, where it is in `path`
+    written = _written.get(id(mark)) if mark is not None else None
+    if written is None or written[0] is not mark:
+        return None
+    _, (site, call), (positional, keywords), _, _, _ = written
+    if not _same(site, path):
+        return None
+    return {"call": call, "positional": positional, "keywords": keywords}
+
+
+def _applying():
+    # the code of each function that applies a `parametrize` mark as pytest collects, by its id,
+    # with how the mark it is applying is read from the locals of a call of it:
+    # `Metafunc.parametrize`, as pytest's `pytest_generate_tests` calls it with each mark of a test
+    # and the one that records what it makes takes it, and, before, pytest's reading of the names
+    # a test's marks parametrize, which pytest 9 also checks the `indirect` of. a code object's
+    # own equality reads what it holds, which another function's can hold too
+    reads = [(_recording_parametrize.__code__, lambda local: local["kwargs"].get("_param_mark"))]
+    direct = getattr(_pytest_fixtures, "_get_direct_parametrize_args", None)
+    if direct is not None:
+        reads.append((direct.__code__, lambda local: local.get("marker")))
+    generate = getattr(_pytest_fixtures.FixtureManager, "pytest_generate_tests", None)
+    for code in getattr(getattr(generate, "__code__", None), "co_consts", ()):
+        if getattr(code, "co_name", None) == "get_parametrize_mark_argnames":
+            reads.append((code, lambda local: local.get("mark")))
+    return {id(code): (code, read) for code, read in reads}
+
+
+_APPLYING = _applying()
+# the directory of pytest's own code
+_PYTEST_DIR = os.path.dirname(os.path.realpath(_pytest_python.__file__))
+
+
+def _applied_mark(error):
+    # the `parametrize` mark pytest was applying as it raised `error` itself: that of the innermost
+    # of the frames `error` was raised through that applies one, where every frame from there in
+    # is pytest's own, or by's, so that no code of the project's raised it, as a generator of the
+    # parameter sets does that raises as pytest reads it
+    frames = []
+    raised = error.__traceback__
+    while raised is not None:
+        frames.append(raised.tb_frame)
+        raised = raised.tb_next
+    for frame in reversed(frames):
+        applying = _APPLYING.get(id(frame.f_code))
+        if applying is not None and applying[0] is frame.f_code:
+            mark = applying[1](frame.f_locals)
+            return mark if isinstance(mark, pytest.Mark) else None
+        filename = os.path.realpath(frame.f_code.co_filename)
+        in_pytest = filename.startswith(_PYTEST_DIR + os.sep)
+        if not in_pytest and filename not in _by_runner._MACHINERY:
+            return None
+    return None
 
 
 def _parameter_set(callspec, path):

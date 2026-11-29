@@ -23075,6 +23075,150 @@ fn the_server_places_a_case_at_the_parameter_set_it_came_from() {
     );
 }
 
+/// an error pytest raises as it applies a `parametrize` mark, as of a name the test takes no
+/// argument for or an `indirect` name the mark does not parametrize, is at the call that made the
+/// mark, a test's or a class's, the one of a test's marks pytest was applying, where the call is in
+/// the file that failed and the text is what pytest collected from, on python 3.11 or later,
+/// which says where in a file the code it runs is. a mark made in another file, and a file with
+/// an unsaved edit, have the error at no place, and an error the project's code raises as pytest
+/// reads the parameter sets, as a generator of them does, is at the line it was raised at
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_places_an_error_of_a_parametrize_mark_at_the_mark() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let says_where = Command::new(&python)
+        .args(["-c", "import sys; print(sys.version_info >= (3, 11))"])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "True");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, "");
+    let test = "import pytest\n\n\n@pytest.mark.parametrize(\"x\", [1])\ndef test_c():\n    pass\n";
+    let class = "import pytest\n\n\n@pytest.mark.parametrize(\"y\", range(2))\n\
+                 class TestK:\n    def test_k(self):\n        pass\n";
+    for (path, text) in [
+        ("tests/test_noarg.py", test),
+        ("tests/test_class.py", class),
+        (
+            "tests/test_stacked.py",
+            "import pytest\n\n\n@pytest.mark.parametrize(\"s\", [1])\n\
+             @pytest.mark.parametrize(\"t\", [2])\ndef test_s(s):\n    pass\n",
+        ),
+        (
+            "tests/test_indirect.py",
+            "import pytest\n\n\n@pytest.mark.parametrize(\"i\", [1], indirect=[\"j\"])\n\
+             def test_i(i):\n    pass\n",
+        ),
+        (
+            "tests/test_generated.py",
+            "import pytest\n\n\ndef sets():\n    raise RuntimeError(\"the sets fail\")\n    \
+             yield 1\n\n\n@pytest.mark.parametrize(\"g\", sets())\ndef test_g(g):\n    pass\n",
+        ),
+        (
+            "tests/marks.py",
+            "import pytest\n\nm = pytest.mark.parametrize(\"z\", [1])\n",
+        ),
+        (
+            "tests/test_other.py",
+            "from marks import m\n\n\n@m\ndef test_z():\n    pass\n",
+        ),
+    ] {
+        fs::write(dir.path().join(path), text).unwrap();
+    }
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    let error = |answer: &serde_json::Value, name: &str| {
+        answer["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|file| file["uri"].as_str().is_some_and(|uri| uri.ends_with(name)))
+            .map(|file| file["tests"][0].clone())
+            .unwrap_or_default()
+    };
+    let mark = |line: u64, end: u64| {
+        says_where.then(|| {
+            serde_json::json!({
+                "start": {"line": line, "character": 1},
+                "end": {"line": line, "character": end},
+            })
+        })
+    };
+    let raised = serde_json::json!({
+        "start": {"line": 4, "character": 0},
+        "end": {"line": 5, "character": 0},
+    });
+    for (name, said, range) in [
+        (
+            "tests/test_noarg.py",
+            "function uses no argument 'x'",
+            mark(3, 34),
+        ),
+        (
+            "tests/test_class.py",
+            "function uses no argument 'y'",
+            mark(3, 39),
+        ),
+        (
+            "tests/test_stacked.py",
+            "function uses no argument 't'",
+            mark(4, 34),
+        ),
+        (
+            "tests/test_indirect.py",
+            "indirect fixture 'j' doesn't exist",
+            mark(3, 50),
+        ),
+        ("tests/test_other.py", "function uses no argument 'z'", None),
+        (
+            "tests/test_generated.py",
+            "RuntimeError: the sets fail",
+            Some(raised),
+        ),
+    ] {
+        let error = error(&answer, name);
+        assert_eq!(error["kind"], "error", "{name}: {answer:#}");
+        assert!(
+            error["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.ends_with(said)),
+            "{name}: {answer:#}"
+        );
+        assert_eq!(error.get("range"), range.as_ref(), "{name}: {answer:#}");
+        assert_eq!(
+            error.get("selectionRange"),
+            range.as_ref(),
+            "{name}: {answer:#}"
+        );
+    }
+
+    let path = dunce::canonicalize(dir.path().join("tests/test_noarg.py")).unwrap();
+    let uri = format!("file://{}", path.display());
+    server.notify(
+        "textDocument/didOpen",
+        &serde_json::json!({"textDocument": {
+            "uri": uri,
+            "languageId": "python",
+            "version": 1,
+            "text": format!("\n{test}"),
+        }}),
+    );
+    let edited = server.settled_test_items(&serde_json::json!({"uri": uri}));
+    server.shutdown();
+    let file = &edited["files"][0];
+    assert_eq!(file["unsaved"], true, "{edited:#}");
+    assert_eq!(file["tests"][0]["kind"], "error", "{edited:#}");
+    assert_eq!(file["tests"][0].get("range"), None, "{edited:#}");
+}
+
 /// what stops pytest before it collects anything, an option of `addopts` it does not take, a
 /// `conftest` that fails to import, or a `pytest_configure` that raises a usage error or exits,
 /// leaves the collection unavailable: every file's tests are read from the text, and the answer

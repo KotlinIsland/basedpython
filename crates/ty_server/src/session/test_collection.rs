@@ -246,6 +246,9 @@ pub(crate) struct Node {
     pub(crate) unittest: bool,
     /// for a case, where the parameter set it came from is written, where the collection says
     pub(crate) parameter_set: Option<WrittenSet>,
+    /// for an error pytest raised as it applied a `parametrize` mark, the call that made the
+    /// mark, where the collection says
+    pub(crate) mark: Option<WrittenMark>,
     /// what the error was
     pub(crate) message: Option<String>,
     /// the error's message in a line, where pytest gives one
@@ -262,6 +265,7 @@ impl Node {
             line,
             unittest: false,
             parameter_set: None,
+            mark: None,
             message: None,
             summary: None,
             children: Vec::new(),
@@ -276,6 +280,16 @@ impl Node {
 pub(crate) struct WrittenSet {
     /// the index of the set among those the call wrote
     pub(crate) index: usize,
+    /// the call that wrote the sets
+    #[serde(flatten)]
+    pub(crate) mark: WrittenMark,
+    /// the argument of the call that gives the sets
+    pub(crate) argument: SetsArgument,
+}
+
+/// the call in a file that made a `parametrize` mark, as the collection says where python ran it
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct WrittenMark {
     /// how many arguments the call was given by position
     pub(crate) positional: usize,
     /// the names of the arguments the call was given by name, in order
@@ -283,8 +297,6 @@ pub(crate) struct WrittenSet {
     /// the call: its first line, counted from 1, the column it starts at, its last line and the
     /// column it ends at, the columns as offsets into the utf-8 text of their lines
     pub(crate) call: [u32; 4],
-    /// the argument of the call that gives the sets
-    pub(crate) argument: SetsArgument,
 }
 
 /// an argument of a call, by its position or by its name
@@ -1147,6 +1159,9 @@ struct ErrorRow {
     summary: Option<String>,
     #[serde(default)]
     line: Option<u32>,
+    /// the call that made the `parametrize` mark pytest was applying as it raised the error
+    #[serde(default)]
+    mark: Option<WrittenMark>,
 }
 
 impl Written {
@@ -1220,6 +1235,7 @@ impl Written {
                         line: error.line,
                         unittest: false,
                         parameter_set: None,
+                        mark: error.mark,
                         message: Some(error.message),
                         summary: error.summary,
                         children: Vec::new(),

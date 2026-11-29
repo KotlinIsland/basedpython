@@ -1380,6 +1380,95 @@ fn a_case_is_at_the_parameter_set_pytest_says_it_came_from() -> Result<()> {
     Ok(())
 }
 
+/// an error pytest raised as it applied a `parametrize` mark is at the call the collection says
+/// made the mark, where the text has that call there, given the arguments the mark was made with,
+/// and otherwise at the line it was raised at, where there is one. once the text differs from what
+/// pytest collected from, it is at none
+#[test]
+fn an_error_of_a_parametrize_mark_is_at_the_mark() -> Result<()> {
+    const MARKED: &str =
+        "import pytest\n\n\n@pytest.mark.parametrize(\"x\", [1])\ndef test_c():\n    pass\n";
+    let builder = builder(&json!({}), None)?
+        .with_file(SystemPath::new("project/tests/test_mark.py"), MARKED)?
+        .with_file(SystemPath::new("project/tests/test_moved.py"), MARKED)?
+        .with_file(SystemPath::new("project/tests/test_shifted.py"), MARKED)?;
+    // `pytest.mark.parametrize("x", [1])`, on the 4th line from its second column
+    let error = |file: &str, line: Value, mark: Value| {
+        json!({
+            "path": path(&builder, file),
+            "name": file.rsplit('/').next(),
+            "message": "In test_c: function uses no argument 'x'",
+            "summary": "Failed: In test_c: function uses no argument 'x'",
+            "line": line,
+            "mark": mark,
+        })
+    };
+    write(
+        &builder,
+        "by/answer.json",
+        &json!({
+            "items": [],
+            "errors": [
+                error(
+                    "project/tests/test_mark.py",
+                    Value::Null,
+                    json!({"call": [4, 1, 4, 34], "positional": 2, "keywords": []}),
+                ),
+                error(
+                    "project/tests/test_moved.py",
+                    json!(1),
+                    json!({"call": [4, 2, 4, 34], "positional": 2, "keywords": []}),
+                ),
+                error(
+                    "project/tests/test_shifted.py",
+                    Value::Null,
+                    json!({"call": [4, 1, 4, 34], "positional": 2, "keywords": ["ids"]}),
+                ),
+            ],
+        }),
+    )?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+
+    let all = settled(&mut server, &json!({}));
+    let error = |answer: &Value, name: &str| {
+        answer["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|file| file["uri"].as_str().is_some_and(|uri| uri.ends_with(name)))
+            .map(|file| file["tests"][0].clone())
+            .unwrap_or_default()
+    };
+    let range = |line: u32, start: u32, end_line: u32, end: u32| json!({"start": {"line": line, "character": start}, "end": {"line": end_line, "character": end}});
+    for (name, at) in [
+        ("tests/test_mark.py", Some(range(3, 1, 3, 34))),
+        ("tests/test_moved.py", Some(range(1, 0, 2, 0))),
+        ("tests/test_shifted.py", None),
+    ] {
+        let error = error(&all, name);
+        assert_eq!(error["kind"], "error", "{name}: {all:#}");
+        assert_eq!(error.get("range"), at.as_ref(), "{name}: {all:#}");
+        assert_eq!(error.get("selectionRange"), at.as_ref(), "{name}: {all:#}");
+    }
+
+    server.open_text_document("project/tests/test_mark.py", format!("\n{MARKED}"), 1);
+    let uri = server.file_uri("project/tests/test_mark.py");
+    let edited = server
+        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .expect("an answer");
+    assert_eq!(edited["files"][0]["unsaved"], json!(true), "{edited:#}");
+    assert_eq!(
+        edited["files"][0]["tests"][0]["kind"], "error",
+        "{edited:#}"
+    );
+    assert_eq!(
+        edited["files"][0]["tests"][0].get("range"),
+        None,
+        "{edited:#}"
+    );
+    Ok(())
+}
+
 /// a workspace opened through a symbolic link: pytest reports the paths with the link resolved,
 /// and each file is the workspace's own, which a request for it finds
 #[test]

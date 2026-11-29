@@ -1959,12 +1959,18 @@ text by the server, which runs nothing. a file is one or the other, never both:
 
 - a file that failed to collect has an item of `kind` `error`, named by the file or the class
     that failed, with pytest's report as its `message`, its `summary` where pytest gives one,
-    and as its `range` the line of the file the error was raised at, where there is one. the
-    report is as pytest alone makes it: by's own frames, through which `by run` imports a test
-    module, loads a `conftest` or runs a package's `setup_module`, are left out as pytest leaves
-    out a frame that sets `__tracebackhide__`, and taken for pytest's own where pytest leaves out
-    its own, as its report of a `conftest` it cannot load starts after them. under `--fulltrace`
-    and `--tb=native`, which show every frame, pytest's and by's are shown:
+    and as its `range` the line of the file the error was raised at, where there is one, or of
+    an error pytest raised itself as it applied a `parametrize` mark, as of a name the test takes
+    no argument for or an `indirect` name the mark does not parametrize, the call that made the
+    mark, where that call is in the file, is given the mark's own arguments, none of them
+    starred, and nothing changed the text since, on python 3.11 or later. an error the project's
+    code raises as pytest reads the parameter sets, as a generator of them does, is at the line
+    it was raised at. a `.by` module runs its transpiled python, whose places are not its text's.
+    the report is as pytest alone makes it: by's own frames, through which `by run` imports a
+    test module, loads a `conftest` or runs a package's `setup_module`, are left out as pytest
+    leaves out a frame that sets `__tracebackhide__`, and taken for pytest's own where pytest
+    leaves out its own, as its report of a `conftest` it cannot load starts after them. under
+    `--fulltrace` and `--tb=native`, which show every frame, pytest's and by's are shown:
 
     ```json
     {
@@ -1974,6 +1980,22 @@ text by the server, which runs nothing. a file is one or the other, never both:
       "summary": "KeyError: 'tolerance'",
       "range": {"start": {"line": 2, "character": 0}, "end": {"line": 3, "character": 0}},
       "selectionRange": {"start": {"line": 2, "character": 0}, "end": {"line": 3, "character": 0}},
+      "unittest": false,
+      "children": []
+    }
+    ```
+
+    and for `@pytest.mark.parametrize("x", [1])` on the fourth line of `tests/test_noarg.py`,
+    above a `def test_c():` that takes no `x`, as pytest 9 words it:
+
+    ```json
+    {
+      "kind": "error",
+      "name": "test_noarg.py",
+      "message": "In tests/test_noarg.py::test_c: function uses no argument 'x'",
+      "summary": "Failed: In tests/test_noarg.py::test_c: function uses no argument 'x'",
+      "range": {"start": {"line": 3, "character": 1}, "end": {"line": 3, "character": 34}},
+      "selectionRange": {"start": {"line": 3, "character": 1}, "end": {"line": 3, "character": 34}},
       "unittest": false,
       "children": []
     }
