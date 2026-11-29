@@ -448,7 +448,8 @@ fn a_file_no_project_holds_is_in_no_file() -> Result<()> {
 }
 
 /// a collector that failed is an error item of the file it failed in, at the line it failed at,
-/// and an error of a directory or of the whole run is one of the answer's own
+/// and an error of a directory or of the whole run is one of the answer's own, each with the
+/// summary the collection gives of it, where it gives one
 #[test]
 fn errors_are_items_of_their_files_or_of_the_answer() -> Result<()> {
     let builder = builder(&json!({}), None)?;
@@ -459,9 +460,9 @@ fn errors_are_items_of_their_files_or_of_the_answer() -> Result<()> {
         json!({
             "items": [],
             "errors": [
-                {"path": file, "name": "test_a.py", "message": "E   NameError: name 'x' is not defined", "line": 3},
-                {"path": directory, "name": "tests", "message": "a directory failed", "line": null},
-                {"path": null, "name": null, "message": "INTERNALERROR> RuntimeError: a hook failed", "line": null},
+                {"path": file, "name": "test_a.py", "message": "E   NameError: name 'x' is not defined", "summary": "NameError: name 'x' is not defined", "line": 3},
+                {"path": directory, "name": "tests", "message": "a directory failed", "summary": null, "line": null},
+                {"path": null, "name": null, "message": "INTERNALERROR> RuntimeError: a hook failed", "summary": "RuntimeError: a hook failed", "line": null},
             ],
         })
         .to_string(),
@@ -476,6 +477,7 @@ fn errors_are_items_of_their_files_or_of_the_answer() -> Result<()> {
             "kind": "error",
             "name": "test_a.py",
             "message": "E   NameError: name 'x' is not defined",
+            "summary": "NameError: name 'x' is not defined",
             "range": {"start": {"line": 3, "character": 0}, "end": {"line": 4, "character": 0}},
             "selectionRange": {"start": {"line": 3, "character": 0}, "end": {"line": 4, "character": 0}},
             "unittest": false,
@@ -488,7 +490,7 @@ fn errors_are_items_of_their_files_or_of_the_answer() -> Result<()> {
         all["errors"],
         json!([
             {"message": "a directory failed", "name": "tests", "uri": directory.as_str()},
-            {"message": "INTERNALERROR> RuntimeError: a hook failed"},
+            {"message": "INTERNALERROR> RuntimeError: a hook failed", "summary": "RuntimeError: a hook failed"},
         ])
     );
     Ok(())
@@ -789,7 +791,8 @@ fn an_edit_that_changes_the_tests_read_from_the_text_tells_the_client() -> Resul
 
 /// the tests read from the text of a module pytest fails to collect, as the checker proves it
 /// does, are an error in place of the module's tests, and those of a class pytest fails to
-/// collect an error in place of the class, after the rest, as pytest's collection has them
+/// collect an error in place of the class, after the rest, as pytest's collection has them. the
+/// summary of each is its message, which is a line
 #[test]
 fn a_static_answer_gives_what_pytest_fails_to_collect_as_an_error() -> Result<()> {
     let mut server = builder(&json!({}), Some(json!({"testCollection": "static"})))?
@@ -827,6 +830,7 @@ fn a_static_answer_gives_what_pytest_fails_to_collect_as_an_error() -> Result<()
             "kind": "error",
             "name": "test_ids.py",
             "message": "`ids` gives 1 id for 2 value sets",
+            "summary": "`ids` gives 1 id for 2 value sets",
             "range": {"start": {"line": 3, "character": 42}, "end": {"line": 3, "character": 47}},
             "selectionRange": {"start": {"line": 3, "character": 42}, "end": {"line": 3, "character": 47}},
             "unittest": false,
@@ -853,6 +857,10 @@ fn a_static_answer_gives_what_pytest_fails_to_collect_as_an_error() -> Result<()
     assert_eq!(
         class_file["tests"][2]["message"],
         "`test_ignores` uses no argument `x` to parametrize"
+    );
+    assert_eq!(
+        class_file["tests"][2]["summary"],
+        class_file["tests"][2]["message"]
     );
 
     let uri = server.file_uri("project/tests/test_ids.py");

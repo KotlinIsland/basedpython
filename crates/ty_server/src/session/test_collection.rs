@@ -248,6 +248,8 @@ pub(crate) struct Node {
     pub(crate) parameter_set: Option<WrittenSet>,
     /// what the error was
     pub(crate) message: Option<String>,
+    /// the error's message in a line, where pytest gives one
+    pub(crate) summary: Option<String>,
     pub(crate) children: Vec<Node>,
 }
 
@@ -261,6 +263,7 @@ impl Node {
             unittest: false,
             parameter_set: None,
             message: None,
+            summary: None,
             children: Vec::new(),
         }
     }
@@ -304,6 +307,8 @@ pub(crate) enum NodeKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CollectionError {
     pub(crate) message: String,
+    /// the message in a line, where pytest gives one
+    pub(crate) summary: Option<String>,
     pub(crate) name: Option<String>,
     pub(crate) path: Option<SystemPathBuf>,
 }
@@ -1137,6 +1142,9 @@ struct ErrorRow {
     #[serde(default)]
     name: Option<String>,
     message: String,
+    /// the error's message in a line, where pytest gives one
+    #[serde(default)]
+    summary: Option<String>,
     #[serde(default)]
     line: Option<u32>,
 }
@@ -1213,11 +1221,13 @@ impl Written {
                         unittest: false,
                         parameter_set: None,
                         message: Some(error.message),
+                        summary: error.summary,
                         children: Vec::new(),
                     });
                 }
                 path => errors.push(CollectionError {
                     message: error.message,
+                    summary: error.summary,
                     name: error.name,
                     path,
                 }),

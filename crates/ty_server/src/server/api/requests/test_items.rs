@@ -149,6 +149,12 @@ pub(crate) struct TestItem {
     /// What the error was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    /// What the error was, in a line: of an error of pytest's collection, what pytest's short
+    /// test summary shows of its report, or for a module that fails to import or to compile, or a
+    /// `SyntaxError`, the line python writes the error as, and of one read from the text, the
+    /// message. Absent where there is no such line, as for a module that skips outside a test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
     /// Collected as a `unittest.TestCase` method, into which pytest injects no fixtures.
     unittest: bool,
     /// The classes and tests collected under a class, and the cases of a parametrized test, in
@@ -162,6 +168,11 @@ pub(crate) struct TestItem {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CollectionError {
     message: String,
+    /// The message in a line, where there is one: of a directory's error, as for an error item,
+    /// of a usage error, the first line of pytest's error, and of an internal error, the line
+    /// python writes its exception as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     /// The directory it is of, when it is of one.
@@ -591,6 +602,7 @@ impl Answer {
         for error in &found.errors {
             self.errors.push(CollectionError {
                 message: error.message.clone(),
+                summary: error.summary.clone(),
                 name: error.name.clone(),
                 uri: error
                     .path
@@ -752,6 +764,7 @@ impl Places<'_> {
             range,
             selection_range,
             message: node.message.clone(),
+            summary: node.summary.clone(),
             unittest: node.unittest,
             children: node
                 .children
@@ -992,6 +1005,7 @@ fn static_tests(
             range,
             selection_range: range,
             message: Some(error.message.clone()),
+            summary: Some(error.message.clone()),
             unittest: false,
             children: Vec::new(),
         };
@@ -1082,6 +1096,7 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
                         range: Some(class_range),
                         selection_range: Some(class_selection),
                         message: None,
+                        summary: None,
                         unittest: false,
                         children: Vec::new(),
                     });
@@ -1116,6 +1131,7 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
                     range,
                     selection_range: range,
                     message: None,
+                    summary: None,
                     unittest: false,
                     children: Vec::new(),
                 }
@@ -1128,6 +1144,7 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
             range: Some(test_range),
             selection_range: Some(test_selection),
             message: None,
+            summary: None,
             unittest: is_unittest,
             children,
         });

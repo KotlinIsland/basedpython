@@ -23070,6 +23070,382 @@ fn the_server_lists_what_pytest_collected_before_it_stopped() {
     }
 }
 
+/// an error's `summary` is pytest's own line of it: what pytest's short test summary shows of its
+/// report, or for a module that fails to import or to compile, or an error that is a
+/// `SyntaxError`, the line python writes the error as, which pytest's report ends with, without
+/// the error's notes. a module that skips outside a test, a module pytest imports as another of
+/// the same name, a collector that gives its own report or raises its own `CollectError`, and a
+/// report a plugin replaces, have none
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_summarises_an_error_as_pytest_does() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, "");
+    fs::write(
+        dir.path().join("conftest.py"),
+        "import pytest\n\n\n\
+         class OwnReport(pytest.Module):\n    \
+             def repr_failure(self, excinfo):\n        \
+                 return \"the summary test's own report\"\n\n\n\
+         class OwnCollectError(pytest.Module):\n    \
+             def collect(self):\n        \
+                 raise self.CollectError(\"the summary test's collector failed\") from \
+                     ImportError(\"not pytest's import\")\n\n\n\
+         def pytest_pycollect_makemodule(module_path, parent):\n    \
+             if module_path.name == \"test_own.py\":\n        \
+                 return OwnReport.from_parent(parent, path=module_path)\n    \
+             if module_path.name == \"test_collector.py\":\n        \
+                 return OwnCollectError.from_parent(parent, path=module_path)\n\n\n\
+         @pytest.hookimpl(wrapper=True)\n\
+         def pytest_make_collect_report(collector):\n    \
+             report = yield\n    \
+             if report.failed and collector.path.name == \"test_replaced.py\":\n        \
+                 report.longrepr = \"the summary test's plugin report\"\n    \
+             return report\n",
+    )
+    .unwrap();
+    for (path, text) in [
+        (
+            "tests/test_import.py",
+            "import missing_module_of_the_summary_test\n",
+        ),
+        (
+            "tests/test_import_lines.py",
+            "raise ImportError(\"the first line\\nthe second line\")\n",
+        ),
+        (
+            "tests/test_import_break.py",
+            "raise ImportError(\"\\nafter a line break\")\n",
+        ),
+        (
+            "tests/test_notes.py",
+            "error = ImportError(\"noted\")\nerror.add_note(\"a note\")\nraise error\n",
+        ),
+        ("tests/test_syntax.py", "def test_x(:\n    pass\n"),
+        (
+            "tests/test_skip.py",
+            "import pytest\n\npytest.skip(\"the summary test skips\")\n",
+        ),
+        (
+            "tests/test_replaced.py",
+            "import missing_module_of_the_plugin\n",
+        ),
+        ("tests/test_collector.py", "def test_c():\n    pass\n"),
+        (
+            "tests/test_own.py",
+            "raise ValueError(\"reported by the collector\")\n",
+        ),
+        (
+            "tests/test_fail.py",
+            "import pytest\n\n\n\
+             @pytest.mark.parametrize(\"unregistered\", [1])\n\
+             def test_c():\n    pass\n",
+        ),
+        (
+            "tests/test_raise.py",
+            "raise ValueError(\"the first line\\nthe second line\")\n",
+        ),
+        ("tests/sub/conftest.py", "x = (\n"),
+        ("tests/sub/test_sub.py", "def test_sub():\n    pass\n"),
+        ("a/test_same.py", "def test_a():\n    pass\n"),
+        ("b/test_same.py", "def test_b():\n    pass\n"),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    let error = |name: &str| {
+        answer["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|file| file["uri"].as_str().is_some_and(|uri| uri.ends_with(name)))
+            .map(|file| file["tests"][0].clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        error("tests/test_import.py")["summary"],
+        "ModuleNotFoundError: No module named 'missing_module_of_the_summary_test'",
+        "{answer:#}"
+    );
+    assert_eq!(
+        error("tests/test_import_lines.py")["summary"],
+        "ImportError: the first line",
+        "{answer:#}"
+    );
+    assert_eq!(
+        error("tests/test_notes.py")["summary"],
+        "ImportError: noted",
+        "{answer:#}"
+    );
+    assert!(
+        error("tests/test_syntax.py")["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.starts_with("SyntaxError: ")),
+        "{answer:#}"
+    );
+    for (name, message) in [
+        ("tests/test_import_break.py", None),
+        ("tests/test_skip.py", None),
+        ("b/test_same.py", None),
+        (
+            "tests/test_replaced.py",
+            Some("the summary test's plugin report"),
+        ),
+        (
+            "tests/test_collector.py",
+            Some("the summary test's collector failed"),
+        ),
+        ("tests/test_own.py", Some("the summary test's own report")),
+    ] {
+        let error = error(name);
+        assert_eq!(error["kind"], "error", "{name}: {answer:#}");
+        assert_eq!(error.get("summary"), None, "{name}: {answer:#}");
+        if let Some(message) = message {
+            assert_eq!(error["message"], message, "{name}: {answer:#}");
+        }
+    }
+    assert!(
+        error("tests/test_fail.py")["summary"]
+            .as_str()
+            .is_some_and(|summary| {
+                summary.starts_with("Failed: In ")
+                    && summary.ends_with("function uses no argument 'unregistered'")
+            }),
+        "{answer:#}"
+    );
+    assert_eq!(
+        error("tests/test_raise.py")["summary"],
+        "ValueError: the first line",
+        "{answer:#}"
+    );
+    // pytest 8.0 reports a `conftest` that fails to import as its directory's error, and later
+    // pytest as the `conftest`'s
+    let conftest = match error("tests/sub/conftest.py") {
+        serde_json::Value::Null => answer["errors"][0].clone(),
+        conftest => conftest,
+    };
+    assert!(
+        conftest["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.starts_with("SyntaxError: ")),
+        "{answer:#}"
+    );
+}
+
+/// under `--fulltrace` pytest reports a module that fails to import with the traceback of the
+/// error it raised of it, and its summary is still the line python writes the error it failed on
+/// as
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_summarises_a_module_that_fails_to_import_under_fulltrace() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, "addopts = \"--fulltrace\"\n");
+    for (path, text) in [
+        (
+            "tests/test_import.py",
+            "import missing_module_of_the_summary_test\n",
+        ),
+        ("tests/test_syntax.py", "def test_x(:\n    pass\n"),
+        (
+            "tests/test_skip.py",
+            "import pytest\n\npytest.skip(\"the summary test skips\")\n",
+        ),
+    ] {
+        fs::write(dir.path().join(path), text).unwrap();
+    }
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    let summary = |name: &str| {
+        answer["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|file| file["uri"].as_str().is_some_and(|uri| uri.ends_with(name)))
+            .map(|file| file["tests"][0]["summary"].clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        summary("tests/test_import.py"),
+        "ModuleNotFoundError: No module named 'missing_module_of_the_summary_test'",
+        "{answer:#}"
+    );
+    assert!(
+        summary("tests/test_syntax.py")
+            .as_str()
+            .is_some_and(|summary| summary.starts_with("SyntaxError: ")),
+        "{answer:#}"
+    );
+    assert_eq!(
+        summary("tests/test_skip.py"),
+        serde_json::Value::Null,
+        "{answer:#}"
+    );
+}
+
+/// summarising an error runs nothing of the project: python works out the suggestion it adds to
+/// an `ImportError` of a name from a module by importing the module, which the summary leaves out,
+/// so a module of a circular import runs as many times as pytest alone runs it
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_summarises_an_error_without_running_the_project() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, "");
+    // outside the project, whose files the server watches
+    let record = tempdir().expect("tempdir");
+    let runs = record.path().join("runs.log");
+    fs::write(
+        dir.path().join("tests/circular_a.py"),
+        format!(
+            "with open({:?}, \"a\") as runs:\n    runs.write(\"ran\\n\")\nimport circular_b\n",
+            runs.display().to_string()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/circular_b.py"),
+        "from circular_a import missing\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_circular.py"),
+        "import circular_a\n",
+    )
+    .unwrap();
+    let count = || {
+        fs::read_to_string(&runs)
+            .map(|runs| runs.lines().count())
+            .unwrap_or_default()
+    };
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    let collected = count();
+    assert!(
+        answer["files"][0]["tests"][0]["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.starts_with("ImportError: cannot import name 'missing'")),
+        "{answer:#}"
+    );
+    fs::remove_file(&runs).unwrap();
+    let alone = Command::new(&python)
+        .args([
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ])
+        .current_dir(dir.path())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("failed to spawn python");
+    assert!(!alone.status.success(), "{alone:?}");
+    assert_eq!(collected, count(), "{answer:#}");
+}
+
+/// the summary of an error of the whole run: of a usage error, the first line of pytest's error,
+/// none where the error says nothing, and of an internal error, the line python writes its
+/// exception as
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_summarises_an_error_of_the_whole_run() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    for (pytest, conftest, summary) in [
+        (
+            "addopts = \"-k 'foo and'\"\n",
+            "",
+            Some("Wrong expression passed to '-k': foo and: at column 8"),
+        ),
+        (
+            "",
+            "import pytest\n\n\n\
+             def pytest_collection_modifyitems(items):\n    \
+                 raise pytest.UsageError()\n",
+            None,
+        ),
+        (
+            "",
+            "def pytest_collection_modifyitems(items):\n    \
+                 raise RuntimeError(\"a hook of the summary test failed\\nits second line\")\n",
+            Some("RuntimeError: a hook of the summary test failed"),
+        ),
+        (
+            "",
+            "def pytest_collection_modifyitems(items):\n    \
+                 compile(\"a b\", \"<hook>\", \"exec\")\n",
+            Some("SyntaxError: "),
+        ),
+    ] {
+        let dir = tempdir().expect("tempdir");
+        let cache = tempdir().expect("tempdir");
+        collection_project(dir.path(), &python, pytest);
+        fs::write(dir.path().join("conftest.py"), conftest).unwrap();
+        fs::write(
+            dir.path().join("tests/test_a.py"),
+            "def test_a():\n    pass\n",
+        )
+        .unwrap();
+
+        let mut server = LspServer::start(dir.path(), cache.path());
+        let answer = server.settled_test_items(&serde_json::json!({}));
+        server.shutdown();
+        let errors = answer["errors"].as_array().cloned().unwrap_or_default();
+        assert_eq!(errors.len(), 1, "{answer:#}");
+        match summary {
+            Some(summary) => assert!(
+                errors[0]["summary"]
+                    .as_str()
+                    .is_some_and(|line| line.starts_with(summary) && !line.contains('\n')),
+                "{answer:#}"
+            ),
+            None => assert_eq!(errors[0].get("summary"), None, "{answer:#}"),
+        }
+    }
+}
+
 /// every file below `dir`, relative to it
 fn listing(dir: &Path) -> Vec<PathBuf> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {

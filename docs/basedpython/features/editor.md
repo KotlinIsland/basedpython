@@ -1958,25 +1958,38 @@ text by the server, which runs nothing. a file is one or the other, never both:
     `unsaved` `true`, and still lists what was collected
 
 - a file that failed to collect has an item of `kind` `error`, named by the file or the class
-    that failed, with pytest's report as its `message`, and as its `range` the line of the file
-    the error was raised at, where there is one:
+    that failed, with pytest's report as its `message`, its `summary` where pytest gives one,
+    and as its `range` the line of the file the error was raised at, where there is one:
 
     ```json
     {
       "kind": "error",
       "name": "test_calc.py",
-      "message": "ImportError while importing test module '/p/tests/test_calc.py'. ...",
-      "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
-      "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
+      "message": "tests/test_calc.py:3: in <module>\n    TOLERANCE = SETTINGS[\"tolerance\"]\n                ^^^^^^^^^^^^^^^^^^^^^\nE   KeyError: 'tolerance'",
+      "summary": "KeyError: 'tolerance'",
+      "range": {"start": {"line": 2, "character": 0}, "end": {"line": 3, "character": 0}},
+      "selectionRange": {"start": {"line": 2, "character": 0}, "end": {"line": 3, "character": 0}},
       "unittest": false,
       "children": []
     }
     ```
 
+- an error's `summary` is what it was in one line, for a client to show where the whole
+    `message` does not fit. it is what pytest's short test summary shows of the report after
+    `ERROR <file> -`, and for a module that fails to import or to compile, of which that summary
+    shows nothing, or an error that is a `SyntaxError`, the line python writes the error as, which
+    pytest's report ends with, as `ModuleNotFoundError: No module named 'x'`. where there is no
+    such line, as for a module that calls `pytest.skip` outside a test without
+    `allow_module_level`, a module pytest imports as another of the same name, or a collector
+    that gives its own report, there is no `summary`
+
 - what failed to collect that is no file's, a directory, or what stopped pytest as it
     collected or once it had, such as a hook that raised, a `-k` it cannot read or an option
     `--strict-config` refuses, is in the answer's `errors`, beside what was collected, each with
-    its `message`, and its `name` and the `uri` of its directory where it has them
+    its `message`, and its `summary`, its `name` and the `uri` of its directory where it has
+    them. the `summary` of a directory's error is as a file's, of a usage error, such as the `-k`
+    or the option, the first line of pytest's error, and of an internal error, as a hook that
+    raised, the line python writes its exception as
 
 - read from the text, a file is what a run of pytest given no path, from the project's root as
     the collection is run, collects: an answer for every file leaves out a test module outside its
@@ -1987,8 +2000,9 @@ text by the server, which runs nothing. a file is one or the other, never both:
     answers, as a run given its path collects it. where `by check` proves pytest fails to collect
     a file, as `invalid-parametrize` or `marked-fixture` reports, its tests are one item of `kind`
     `error` in their place, named by the file, with what `by check` says as its `message` and
-    where it says it as its `range`, and where it proves pytest fails to collect a class, the
-    class is such an item, named by the class, after the other items collected where it is
+    its `summary`, and where it says it as its `range`, and where it proves pytest fails to
+    collect a class, the class is such an item, named by the class, after the other items
+    collected where it is
 
 - the tests of a file django's runner runs are read from the text (see
     [what runs a file's tests](#what-runs-a-files-tests))

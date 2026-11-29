@@ -235,8 +235,17 @@ fn unavailable(out: &Path, reason: &str) -> anyhow::Result<ExitStatus> {
 /// is its file's node id and `::` and what comes after, so the file and the `id` put together are
 /// pytest's node id. each collector that failed is an error, at the file it failed in, with the
 /// line the error was raised at in that file when there is one, and so is what stopped pytest as it
-/// collected. what stopped it before it collected anything, an option it does not take or a
-/// `conftest` that failed to import, is written as `unavailable`, with pytest's error first
+/// collected. an error's `message` is pytest's report of it. its `summary` is the error in one
+/// line, `null` where there is none:
+///
+/// - for a collector that failed, what pytest's short test summary shows of its report, and for a
+///   module that failed to import or to compile, or a `SyntaxError` the report ends with, the line
+///   python writes the error as
+/// - for an internal error, the line python writes its exception as
+/// - for a usage error, the first line of pytest's error
+///
+/// what stopped pytest before it collected anything, an option it does not take or a `conftest`
+/// that failed to import, is written as `unavailable`, with pytest's error first
 ///
 /// once pytest has collected, the interpreter ends at once, so nothing pytest or a plugin does as
 /// a session finishes or is unconfigured runs. what they write before that is switched off before
@@ -265,6 +274,9 @@ _OUT = sys.argv[1]
 
 try:
     import pytest
+    import _pytest.python as _pytest_python
+    from _pytest.config import ConftestImportFailure as _ConftestImportFailure
+    from _pytest.pathlib import ImportPathMismatchError as _ImportPathMismatchError
 except ImportError as error:
     _write(_OUT, {"unavailable": f"pytest cannot be imported: {error}"})
     sys.exit(0)
@@ -324,6 +336,9 @@ class _Collection:
         self.stderr = None
         # where each collector that raised failed, by its node id
         self._failed_at = {}
+        # the report pytest made of each collector that failed and the summary of it, by its node
+        # id, see `pytest_make_collect_report`
+        self._summaries = {}
         self._rootpath = ""
         # the parser of pytest's arguments, and the usage error it raised
         self._parser = None
@@ -413,10 +428,25 @@ class _Collection:
             return
         self._failed_at[report.nodeid] = (os.fspath(path), _raised_at(error, path))
 
+    @pytest.hookimpl(wrapper=True, trylast=True)
+    def pytest_make_collect_report(self, collector):
+        # the summary of a collector's failure is read from the report pytest's own implementation
+        # of the hook makes, in this wrapper, the innermost, before another plugin's wrapper may
+        # change it, with the exception it was made of, which pytest keeps on it as `call`
+        report = yield
+        excinfo = getattr(getattr(report, "call", None), "excinfo", None)
+        if report.failed and excinfo is not None:
+            self._summaries[report.nodeid] = (
+                report.longrepr,
+                _collect_summary(collector, excinfo.value, report.longrepr),
+            )
+        return report
+
     def pytest_collectreport(self, report):
         if not report.failed:
             return
         failed_at = self._failed_at.pop(report.nodeid, None)
+        made = self._summaries.pop(report.nodeid, None)
         if failed_at is None:
             fspath = report.fspath
             path = os.path.join(self._rootpath, fspath) if fspath else None
@@ -424,13 +454,33 @@ class _Collection:
         else:
             path, line = failed_at
         name = report.nodeid.rsplit("::", 1)[-1].rstrip("/").rsplit("/", 1)[-1] or None
+        # what a plugin made the report instead is summarised as pytest's short test summary
+        # reads it
+        if made is not None and made[0] is report.longrepr:
+            summary = made[1]
+        else:
+            summary = _summary(_crash(report.longrepr))
         self.errors.append(
-            {"path": path, "name": name, "message": str(report.longrepr), "line": line}
+            {
+                "path": path,
+                "name": name,
+                "message": str(report.longrepr),
+                "summary": summary,
+                "line": line,
+            }
         )
 
     def pytest_internalerror(self, excrepr, excinfo):
         self._internal.append((excinfo.exconly(), str(excrepr)))
-        self.errors.append({"path": None, "name": None, "message": str(excrepr), "line": None})
+        self.errors.append(
+            {
+                "path": None,
+                "name": None,
+                "message": str(excrepr),
+                "summary": _exception_line(excinfo.value),
+                "line": None,
+            }
+        )
 
     def pytest_collectstart(self, collector):
         # the session's own collecting is of the arguments, which may name nothing that is there
@@ -451,8 +501,15 @@ class _Collection:
             # the answer's, beside what was collected
             self.usage_error = error
             if self.collecting:
+                usage = self.usage()
                 self.errors.append(
-                    {"path": None, "name": None, "message": self.usage(), "line": None}
+                    {
+                        "path": None,
+                        "name": None,
+                        "message": usage,
+                        "summary": _summary(usage),
+                        "line": None,
+                    }
                 )
             self.end()
         self.end()
@@ -476,6 +533,118 @@ class _Collection:
         if self.collecting:
             return {"items": self.items, "errors": self.errors}
         return self.stopped("".join(self.stderr.written), code)
+
+
+def _crash(longrepr):
+    # the message of the crash pytest's report of a failure has, as its short test summary reads it.
+    # a report given as a plain string, as a plugin's `repr_failure` may give it, has none, and nor
+    # has a collector's `CollectError`, which pytest reports as the text it was raised with
+    message = getattr(getattr(longrepr, "reprcrash", None), "message", None)
+    return message if isinstance(message, str) else None
+
+
+def _collect_summary(collector, error, longrepr):
+    # the summary of `longrepr`, the report pytest made of `collector` failing on `error`. pytest's
+    # own `repr_failure` of a collector reports a `CollectError` as the text it was raised with,
+    # and another error as its traceback, that of its cause for a `conftest` that failed to import:
+    # what that text or traceback is of is known, and summarised as python writes it where pytest's
+    # short test summary has no line of it. of a collector that reports its failures itself, the
+    # summary is what pytest's short test summary reads
+    if type(collector).repr_failure is not pytest.Collector.repr_failure:
+        return _summary(_crash(longrepr))
+    imported = _importtestmodule_error(error)
+    if imported is not None:
+        return _imported_summary(imported)
+    if isinstance(error, _ConftestImportFailure):
+        error = _conftest_cause(error)
+    if isinstance(error, SyntaxError) and _crash(longrepr) is not None:
+        # whose crash line pytest writes as python does, after where in the source it is
+        return _exception_line(error)
+    return _summary(_crash(longrepr))
+
+
+def _conftest_cause(failure):
+    # the error a `conftest` failed to import on, which pytest reports in place of `failure`: its
+    # `cause` from pytest 8.1, and the exception of its `excinfo` before
+    cause = getattr(failure, "cause", None)
+    if cause is None:
+        excinfo = getattr(failure, "excinfo", None)
+        if isinstance(excinfo, tuple) and len(excinfo) == 3:
+            cause = excinfo[1]
+    return cause
+
+
+def _importtestmodule_error(error):
+    # the error pytest's `importtestmodule` raised `error`, a `CollectError`, from, where it did:
+    # the text of the `CollectError` is what pytest writes of that error, as `--fulltrace` has its
+    # traceback in place of the text
+    if not isinstance(error, pytest.Collector.CollectError):
+        return None
+    importtestmodule = getattr(getattr(_pytest_python, "importtestmodule", None), "__code__", None)
+    raised = error.__traceback__
+    while raised is not None and raised.tb_next is not None:
+        raised = raised.tb_next
+    if importtestmodule is None or raised is None or raised.tb_frame.f_code is not importtestmodule:
+        return None
+    return error.__cause__
+
+
+def _imported_summary(error):
+    # what `importtestmodule` writes of `error`, as it tells them apart, in order: a `SyntaxError`
+    # and an `ImportError` with python's traceback of them, which ends with the line python writes
+    # the error as, and a mismatch of the module imported with the file, and a skip outside a test,
+    # with text of pytest's own
+    if isinstance(error, SyntaxError):
+        return _exception_line(error)
+    if isinstance(error, _ImportPathMismatchError):
+        return None
+    if isinstance(error, ImportError):
+        return _exception_line(error)
+    return None
+
+
+def _exception_line(error):
+    # the line python writes `error` as, `ModuleNotFoundError: No module named 'x'`, last of what
+    # `traceback` writes of it but for its notes, cut at its first line break: the name of the
+    # error's type and `str` of it, or for a `SyntaxError`, its `msg`. it is made here as
+    # `traceback` makes it, as a `traceback.TracebackException` of the error would also work out
+    # the suggestion python adds to an `ImportError` of a name from a module, which it does by
+    # importing the module, running the project's code once more: the suggestion is left out. a
+    # line with nothing after the name, as of an error whose `str` starts with a line break, is
+    # none
+    kind = type(error)
+    name = kind.__qualname__
+    module = kind.__module__
+    if module not in ("__main__", "builtins"):
+        name = f"{module if isinstance(module, str) else '<unknown>'}.{name}"
+    if isinstance(error, SyntaxError):
+        suffix = ""
+        if error.lineno is None and error.filename is not None:
+            suffix = f" ({error.filename})"
+        line = f"{name}: {error.msg or '<no detail available>'}{suffix}"
+    else:
+        # `traceback`'s own, which takes the name and the error from python 3.10 to 3.14, and
+        # writes what it writes when `str` of the error fails as each of them does
+        final_line = getattr(traceback, "_format_final_exc_line", None)
+        if final_line is None:
+            return None
+        try:
+            line = final_line(name, error)
+        except TypeError:
+            return None
+    line = line.split("\n", 1)[0]
+    if line != name and not line[len(name) + 1 :].strip():
+        return None
+    return line
+
+
+def _summary(message):
+    # the first line of an error's message, the line of it pytest's short test summary shows, where
+    # it has anything on it
+    if message is None:
+        return None
+    line = message.split("\n", 1)[0]
+    return line if line.strip() else None
 
 
 def _line(node, path):
