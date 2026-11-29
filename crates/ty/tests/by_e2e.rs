@@ -7292,6 +7292,297 @@ fn run_in_place_pytest_reports_teamcity_messages_of_tests_in_xdist_workers() {
     }
 }
 
+/// a pytest project whose configuration asks pytest-xdist for a worker on every cpu, and the
+/// interpreter to run it with: `None`, having said so, for one that cannot import xdist
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn xdist_pytest_project(dir: &Path) -> Option<String> {
+    let python = in_place_pytest_project(dir)?;
+    if !imports(&python, "xdist") {
+        eprintln!("skipping: {python} cannot import xdist");
+        return None;
+    }
+    let mut pyproject = fs::read_to_string(dir.join("pyproject.toml")).unwrap();
+    pyproject.push_str("\n[tool.pytest.ini_options]\naddopts = \"-n auto\"\n");
+    fs::write(dir.join("pyproject.toml"), pyproject).unwrap();
+    fs::write(
+        dir.join("tests/test_where.py"),
+        "def test_one(worker_id):\n    print(\"ran in\", worker_id)\n\n\n\
+         def test_two():\n    pass\n\n\ndef test_three():\n    pass\n",
+    )
+    .unwrap();
+    Some(python)
+}
+
+/// a run that names one test by node id, in a project whose configuration asks pytest-xdist for
+/// workers, runs it in the pytest `by run` starts, as `-n 0` runs it: no worker is started, and
+/// the test is the same test, with the same outcome
+#[test]
+fn run_in_place_pytest_runs_one_selected_test_without_xdist_workers() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = xdist_pytest_project(dir.path()) else {
+        return;
+    };
+
+    for (selected, outcome) in [
+        ("tests/test_where.py::test_one", "PASSED"),
+        ("tests/test_calc.by::test_sum", "FAILED"),
+    ] {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[],
+            &["-p", "no:cacheprovider", "-s", "-rA", selected],
+        );
+        assert_eq!(code, Some(i32::from(outcome == "FAILED")), "{stdout}");
+        assert!(!stdout.contains("workers ["), "{stdout}");
+        assert!(
+            stdout.contains(&format!("{outcome} {selected}")),
+            "{stdout}"
+        );
+    }
+    let (_, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[],
+        &[
+            "-p",
+            "no:cacheprovider",
+            "-s",
+            "tests/test_where.py::test_one",
+        ],
+    );
+    assert!(stdout.contains("ran in master"), "{stdout}");
+}
+
+/// how many workers pytest-xdist said it created, from its `created: K/K workers` line
+fn xdist_workers(stdout: &str) -> Option<usize> {
+    let created = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("created: "))?;
+    created.split('/').next()?.parse().ok()
+}
+
+/// a run that names a few tests by node id starts a pytest-xdist worker for each, however the
+/// workers were asked for, and runs the tests they select. a node id counts once whatever `-k`
+/// leaves of it, as pytest-xdist's workers are the ones that collect. `--dist each`, which runs
+/// every test in every worker, starts the workers it asks for
+#[test]
+fn run_in_place_pytest_starts_no_more_xdist_workers_than_named_tests() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = xdist_pytest_project(dir.path()) else {
+        return;
+    };
+    let named = [
+        "tests/test_calc.by::test_add",
+        "tests/test_calc.by::test_sum",
+        "tests/test_where.py::test_one",
+        "tests/test_where.py::test_two",
+        "tests/test_where.py::test_three",
+    ];
+    let outcomes = ["PASSED", "FAILED", "PASSED", "PASSED", "PASSED"];
+
+    for asked in [
+        &["-n", "8"][..],
+        &["--numprocesses", "8", "--dist", "loadfile"],
+    ] {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[],
+            &[&["-p", "no:cacheprovider", "-rA"][..], asked, &named].concat(),
+        );
+        assert_eq!(code, Some(1), "{asked:?}: {stdout}");
+        assert!(
+            stdout.contains("5 workers [5 items]"),
+            "{asked:?}: {stdout}"
+        );
+        for (id, outcome) in named.iter().zip(outcomes) {
+            assert!(
+                stdout.contains(&format!("{outcome} {id}")),
+                "{asked:?}: {id}\n{stdout}"
+            );
+        }
+    }
+
+    // `-n auto` from the configuration, which asks for no more than the cpus there are
+    let (code, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[],
+        &["-p", "no:cacheprovider", named[2], named[3]],
+    );
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(
+        xdist_workers(&stdout).is_some_and(|workers| (1..=2).contains(&workers)),
+        "{stdout}"
+    );
+
+    let (code, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[("PYTEST_ADDOPTS", "-n 8")],
+        &[&["-p", "no:cacheprovider", "-k", "one or two"][..], &named].concat(),
+    );
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.contains("5 workers [2 items]"), "{stdout}");
+
+    let (code, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[],
+        &[
+            "-p",
+            "no:cacheprovider",
+            "-n",
+            "2",
+            "--dist",
+            "each",
+            "tests/test_where.py::test_one",
+            "tests/test_where.py::test_two",
+            "tests/test_where.py::test_three",
+        ],
+    );
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(
+        stdout.contains("2 workers [3 items]") && stdout.contains("6 passed"),
+        "{stdout}"
+    );
+
+    // the workers a run that names a module that fails to collect starts stop it as they stop
+    // a run of `-n 2`
+    fs::write(dir.path().join("tests/test_broken.py"), "def test_bad(:\n").unwrap();
+    let (code, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[],
+        &[
+            "-p",
+            "no:cacheprovider",
+            "-n",
+            "8",
+            "-x",
+            "tests/test_broken.py::test_bad",
+            "tests/test_where.py::test_one",
+        ],
+    );
+    assert_eq!(code, Some(2), "{stdout}");
+    assert_eq!(xdist_workers(&stdout), Some(2), "{stdout}");
+    assert!(
+        stdout.contains("xdist.dsession.Interrupted: stopping after 1 failures"),
+        "{stdout}"
+    );
+}
+
+/// a run that does not name its tests by node id, of the whole project, of a directory or of a
+/// file, narrowed by `-k` or not, starts the workers it asks for, and the pytest that starts
+/// them collects nothing, whichever run it is
+#[test]
+fn run_in_place_pytest_leaves_xdist_alone_for_a_run_that_names_no_tests() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let marks = tempdir().expect("tempdir");
+    let Some(python) = xdist_pytest_project(dir.path()) else {
+        return;
+    };
+    // where each process that collected the tests says so
+    fs::write(
+        dir.path().join("conftest.py"),
+        "import os\n\n\n\
+         def pytest_collection_modifyitems(config, items):\n    \
+             where = os.environ.get(\"PYTEST_XDIST_WORKER\", \"controller\")\n    \
+             open(os.path.join(os.environ[\"MARKS\"], where), \"w\").close()\n",
+    )
+    .unwrap();
+    let marks_dir = marks.path().to_str().expect("a utf-8 path");
+
+    for (selected, workers) in [
+        (&[][..], "8 workers [5 items]"),
+        (&["tests"], "8 workers [5 items]"),
+        (&["tests/test_where.py"], "8 workers [3 items]"),
+        (&["tests", "-k", "one or two"], "8 workers [2 items]"),
+        (
+            &["tests/test_where.py::test_one", "tests"],
+            "8 workers [5 items]",
+        ),
+        (
+            &[
+                "tests/test_where.py::test_one",
+                "tests/test_where.py::test_two",
+            ],
+            "2 workers [2 items]",
+        ),
+    ] {
+        for entry in fs::read_dir(marks.path()).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        let (_, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[("MARKS", marks_dir)],
+            &[&["-p", "no:cacheprovider", "-n", "8"][..], selected].concat(),
+        );
+        assert!(stdout.contains(workers), "{selected:?}: {stdout}");
+        assert!(
+            !marks.path().join("controller").exists() && marks.path().join("gw0").exists(),
+            "{selected:?}: {stdout}"
+        );
+    }
+}
+
+/// a run that names several tests by node id under pytest-xdist is reported as any run in its
+/// workers is: counted once, each test started and finished under its own node id
+#[test]
+fn run_in_place_pytest_reports_teamcity_messages_of_named_tests_in_fewer_workers() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = xdist_pytest_project(dir.path()) else {
+        return;
+    };
+    let named = [
+        "tests/test_where.py::test_one",
+        "tests/test_where.py::test_two",
+        "tests/test_calc.by::test_sum",
+    ];
+
+    let (code, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+        &[&["-p", "no:cacheprovider", "-n", "8"][..], &named].concat(),
+    );
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(stdout.contains("3 workers [3 items]"), "{stdout}");
+    let messages = service_messages(&stdout);
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.kind == "testCount")
+            .filter_map(|message| message.get("count"))
+            .collect::<Vec<_>>(),
+        ["3"],
+        "{stdout}"
+    );
+    for id in named {
+        message_of(&messages, "testStarted", id);
+        message_of(&messages, "testFinished", id);
+    }
+    message_of(&messages, "testFailed", "tests/test_calc.by::test_sum");
+}
+
 /// a django project in `dir` with a `.by` and a `.py` module of tests, and the interpreter to run
 /// it with, `$PYTHON`: `None`, having said so, for one that cannot import django
 #[expect(
@@ -8337,6 +8628,70 @@ fn run_in_place_coverage_of_a_pytest_run_reports_test_modules_at_their_by_lines(
         lcov_lines(&report, &project_file(&project, "tests/conftest.by")),
         Some(vec!["DA:1,1", "DA:4,1", "DA:5,1", "DA:6,1", "DA:7,1"]),
         "{report}"
+    );
+}
+
+/// the tests pytest-xdist runs in its workers are measured there, and the report holds what every
+/// worker ran, mapped to the `.by` lines, as a run without workers reports it: the bodies of the
+/// tests and what they called ran in the workers alone
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_coverage_of_a_pytest_run_measures_xdist_workers() {
+    let (python, importable) = coverage_interpreter();
+    if !importable {
+        eprintln!("skipping: {python} cannot import coverage");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let reports = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    if !imports(&python, "xdist") {
+        eprintln!("skipping: {python} cannot import xdist");
+        return;
+    }
+    let project = dunce::canonicalize(dir.path()).unwrap();
+    let measure = |name: &str, workers: &[&str]| {
+        let report = reports.path().join(name);
+        let output = in_place(dir.path(), cache.path())
+            .args(["--python", &python, "--coverage"])
+            .arg(&report)
+            .args(["pytest", "-p", "no:cacheprovider"])
+            .args(workers)
+            .output()
+            .expect("failed to spawn by");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{workers:?}: {stdout}");
+        assert_eq!(
+            stdout.contains("2 workers ["),
+            !workers.is_empty(),
+            "{workers:?}: {stdout}"
+        );
+        fs::read_to_string(&report).expect("a report")
+    };
+
+    let without = measure("without.lcov", &[]);
+    for workers in [&["-n", "2"][..], &["-n", "2", "--dist", "each"]] {
+        let report = measure("workers.lcov", workers);
+        for file in ["tests/test_calc.by", "tests/conftest.by", "pkg/calc.by"] {
+            let file = project_file(&project, file);
+            assert_eq!(
+                lcov_lines(&report, &file),
+                lcov_lines(&without, &file),
+                "{workers:?}: {}\n{report}",
+                file.display()
+            );
+        }
+    }
+    assert_eq!(
+        lcov_lines(&without, &project_file(&project, "pkg/calc.by")),
+        Some(vec!["DA:1,1", "DA:2,1", "DA:3,0", "DA:4,1"]),
+        "{without}"
     );
 }
 
@@ -10755,6 +11110,163 @@ fn run_coverage_measures_threads_and_exit_handlers() {
     for ran in ["DA:6,1", "DA:7,1", "DA:10,1"] {
         assert!(lines.contains(&ran), "{ran} is not covered:\n{report}");
     }
+}
+
+/// a python the program starts is measured as the program is, with the coverage
+/// configuration the program read wherever it starts, here outside the project, and
+/// the report holds what it ran: the program itself imports neither module
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_coverage_measures_a_python_the_program_starts() {
+    let (python, importable) = coverage_interpreter();
+    if !importable {
+        eprintln!("skipping: {python} cannot import coverage");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[tool.coverage.run]\nomit = [\"*omitted.by\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("helper.by"),
+        "def child():\n    print(\"child\")\n\n\ndef never():\n    print(\"never\")\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("omitted.by"),
+        "def child():\n    print(\"omitted\")\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.by"),
+        "import subprocess\nimport sys\n\n\
+         code = \"import helper, omitted; helper.child(); omitted.child()\"\n\
+         subprocess.run([sys.executable, \"-c\", code], cwd=\"..\", check=True)\n",
+    )
+    .unwrap();
+    let project = dunce::canonicalize(dir.path()).unwrap();
+
+    let report = coverage_report(dir.path(), &python, "child\nomitted\n");
+    assert_eq!(
+        lcov_lines(&report, &project.join("helper.by")),
+        Some(vec!["DA:1,1", "DA:2,1", "DA:5,1", "DA:6,0"]),
+        "{report}"
+    );
+    assert_eq!(
+        lcov_lines(&report, &project.join("omitted.by")),
+        None,
+        "{report}"
+    );
+}
+
+/// with coverage.py's `concurrency = ["multiprocessing"]`, what a process `multiprocessing`
+/// starts runs is reported with the program's, whether it is a python of its own or forked off
+/// the program, and no data file of coverage.py's is left in the project
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_coverage_measures_the_processes_multiprocessing_starts() {
+    let (python, importable) = coverage_interpreter();
+    if !importable {
+        eprintln!("skipping: {python} cannot import coverage");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[tool.coverage.run]\nconcurrency = [\"multiprocessing\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("helper.by"),
+        "def spawned():\n    print(\"spawned\")\n\n\ndef forked():\n    print(\"forked\")\n",
+    )
+    .unwrap();
+    // fork is a method on posix alone
+    fs::write(
+        dir.path().join("main.by"),
+        "import multiprocessing\nimport sys\n\nimport helper\n\n\
+         if __name__ == \"__main__\":\n    \
+             spawned = multiprocessing.get_context(\"spawn\").Process(target=helper.spawned)\n    \
+             spawned.start()\n    \
+             spawned.join()\n    \
+             if sys.platform != \"win32\":\n        \
+                 forked = multiprocessing.get_context(\"fork\").Process(target=helper.forked)\n        \
+                 forked.start()\n        \
+                 forked.join()\n",
+    )
+    .unwrap();
+    let project = dunce::canonicalize(dir.path()).unwrap();
+
+    let expected = if cfg!(unix) {
+        "spawned\nforked\n"
+    } else {
+        "spawned\n"
+    };
+    let report = coverage_report(dir.path(), &python, expected);
+    let lines = lcov_lines(&report, &project.join("helper.by")).expect("helper.by is reported");
+    assert!(lines.contains(&"DA:2,1"), "{report}");
+    if cfg!(unix) {
+        assert!(lines.contains(&"DA:6,1"), "{report}");
+    }
+    let left: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".coverage"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// a python the program starts that outlives `by run` finds nowhere to write what it
+/// measured, and says nothing of it
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_coverage_lets_a_python_that_outlives_the_run_end_quietly() {
+    let (python, importable) = coverage_interpreter();
+    if !importable {
+        eprintln!("skipping: {python} cannot import coverage");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("main.by"),
+        "import subprocess\nimport sys\n\n\
+         subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(1)\"])\n",
+    )
+    .unwrap();
+
+    // the output is read until the child, which holds it too, ends
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args([
+            "run",
+            "--python",
+            &python,
+            "--coverage",
+            "report.lcov",
+            "main",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("Traceback") && !stderr.contains("Exception ignored"),
+        "{stderr}"
+    );
+    assert!(dir.path().join("report.lcov").is_file(), "{stderr}");
 }
 
 /// a test runner compiles a test module itself, rewriting its assertions, and the

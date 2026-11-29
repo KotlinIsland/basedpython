@@ -881,10 +881,15 @@ pub(crate) fn runner_environment(command: &mut Command, run: &PublishedRun) {
         command.env(ty_static::EnvVars::PYTHONPATH, joined);
     }
     command.env("_BY_RUNNER", "1");
+    // where the pythons of a program run under `--coverage` write what they measured, which the
+    // runner sets for the program's own: one this program inherited is another run's
+    command.env_remove("_BY_COVERAGE");
+    command.env_remove("_BY_COVERAGE_CONFIG");
 }
 
 /// where the runner `command` starts writes what it measured for `--coverage`, which it is told,
-/// in a temporary directory outside anything the program can see. `None` without `--coverage`
+/// in a temporary directory outside anything the program can see, where each python the program
+/// starts writes what it measured too. `None` without `--coverage`
 fn measured_file(
     command: &mut Command,
     coverage: Option<&Path>,
@@ -899,9 +904,10 @@ fn measured_file(
 }
 
 /// write the `--coverage` report, at `report` relative to `cwd`, of what the runner measured into
-/// `measured`, as [`crate::by_coverage::write_report`] writes it from what ran out of `own`, by's
-/// own directory. a report that could not be written fails a program that succeeded, and one the
-/// program left no measurement for is noted
+/// `measured` and what each python the program started measured beside it, as
+/// [`crate::by_coverage::write_report`] writes it from what ran out of `own`, by's own directory.
+/// a report that could not be written fails a program that succeeded, and one the program left no
+/// measurement for is noted, as is each interpreter of the program's that measured nothing
 fn report_coverage(
     report: Option<&Path>,
     measured: Option<&(tempfile::TempDir, PathBuf)>,
@@ -910,17 +916,31 @@ fn report_coverage(
     code: &mut i32,
     notes: &mut Vec<Note>,
 ) {
-    let (Some(report), Some((_, file))) = (report, measured) else {
+    let (Some(report), Some((dir, file))) = (report, measured) else {
         return;
     };
     if file.is_file() {
-        if let Err(error) = crate::by_coverage::write_report(file, &cwd.join(report), own) {
-            notes.push(Note::new(
-                Level::Error,
-                format!("no coverage report was written: {error:#}"),
-            ));
-            if *code == 0 {
-                *code = 1;
+        let written = measured_files(dir.path(), file).and_then(|measured| {
+            crate::by_coverage::write_report(&measured, &cwd.join(report), own)
+        });
+        match written {
+            Ok(unmeasured) => notes.extend(unmeasured.into_iter().map(|interpreter| {
+                Note::new(
+                    Level::Warning,
+                    format!(
+                        "a python the program started, {interpreter}, cannot import coverage.py, \
+                         so what it ran is not in the coverage report"
+                    ),
+                )
+            })),
+            Err(error) => {
+                notes.push(Note::new(
+                    Level::Error,
+                    format!("no coverage report was written: {error:#}"),
+                ));
+                if *code == 0 {
+                    *code = 1;
+                }
             }
         }
     } else if *code != 2 {
@@ -932,6 +952,28 @@ fn report_coverage(
              signal does",
         ));
     }
+}
+
+/// what the pythons of a run wrote into `dir`, the program's own python's, `program`, first: a
+/// python still writing has written none, and one that ended before it finished, a part
+fn measured_files(dir: &Path, program: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut others = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("could not read {}", dir.display()))? {
+        let path = entry
+            .with_context(|| format!("could not read {}", dir.display()))?
+            .path();
+        if path != program
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+        {
+            others.push(path);
+        }
+    }
+    others.sort();
+    Ok(std::iter::once(program.to_path_buf())
+        .chain(others)
+        .collect())
 }
 
 /// the file `--notes` names, ready for this run: its directory made, and notes an earlier run
@@ -3600,6 +3642,50 @@ def pytest_configure(config):
         config.pluginmanager.register(_Described(names), "_by_described")
     else:
         config.pluginmanager.register(_TeamCity(config, names, comparisons), "_by_teamcity")
+
+
+# a run that names its tests by node id, as an IDE runs the tests it shows, starts no more
+# pytest-xdist workers than it names tests, and one that names one test runs it with none, as
+# `-n 0` runs it. pytest-xdist turns `-n` into its workers in its `pytest_cmdline_main`, asking
+# `pytest_xdist_auto_num_workers` for `auto` and `logical`, so a number is cut before that runs,
+# and what the hook answers as it answers. what the node ids select is known only once the
+# tests are collected, which pytest-xdist leaves to its workers: a node id of a parametrized
+# test counts as one, as VS Code's test runner counts it
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_cmdline_main(config):
+    named = _named_tests(config)
+    workers = getattr(config.option, "numprocesses", None)
+    if named is not None and isinstance(workers, int):
+        config.option.numprocesses = _workers_for(workers, named)
+    return (yield)
+
+
+@pytest.hookimpl(wrapper=True, optionalhook=True)
+def pytest_xdist_auto_num_workers(config):
+    workers = yield
+    named = _named_tests(config)
+    return workers if named is None else _workers_for(workers, named)
+
+
+def _named_tests(config):
+    """How many tests a run that names its tests by node id names, on its command line, in
+    `addopts` or in `PYTEST_ADDOPTS`, or `None` for any other run, for a pytest-xdist worker,
+    and for a run of `--dist each`, which runs every test in every worker."""
+    if (
+        hasattr(config, "workerinput")
+        or getattr(config.option, "dist", None) == "each"
+        or config.args_source is not pytest.Config.ArgsSource.ARGS
+        or not all("::" in argument for argument in config.args)
+    ):
+        return None
+    return len(config.args)
+
+
+def _workers_for(workers, named):
+    # one test runs where `-n 0` runs it, and a run asked for one worker for more keeps it
+    return 0 if named == 1 else min(workers, named)
 
 
 class _Names:
@@ -7762,6 +7848,7 @@ def install_in_child():
     python, which names a `.by` module's frames at its lines already."""
     sys.meta_path.insert(0, _ByFinder())
     _install_finders()
+    _measure_child()
 
 
 # each `.by` and the digest of what it held that `by` could not transpile, with why: said once for
@@ -8404,10 +8491,25 @@ def _run_script(origin, file, argv0, profiler=None):
     exec(code, main_module.__dict__)
 
 
+# where each python the program starts writes what it measured, beside what the program's own
+# python measured, and the coverage.py configuration file the program's own python read, empty
+# for none: set in the program's environment under `by run --coverage`, which every python it
+# starts inherits, as coverage.py's own measuring of subprocesses has them inherit
+# `COVERAGE_PROCESS_START`
+_COVERAGE_INTO = "_BY_COVERAGE"
+_COVERAGE_CONFIG = "_BY_COVERAGE_CONFIG"
+# whether the configuration asks for the processes `multiprocessing` starts to be measured
+# (see `_measure_processes`), and the processes that have written what they measured
+_MEASURES_PROCESSES = False
+_WROTE = set()
+
+
 def _start_coverage(report):
     """Measure the program with coverage.py, and write what ran to `report` once the
     program has ended: after its other threads and its own `atexit` handlers, which
-    python runs before the ones registered ahead of them."""
+    python runs before the ones registered ahead of them. Every python the program starts
+    that imports its modules is measured too (see `_measure_child`), and writes what it ran
+    beside `report`."""
     # started `_on_installation`, so what it imports as it starts is the installation's too, and
     # kept in `sys.modules`, with all it imported: coverage.py imports itself by name as it runs and
     # as it reports, as the plugin does, and measures the program's threads through the
@@ -8421,11 +8523,82 @@ def _start_coverage(report):
             f"`{sys.executable} -m pip install coverage`\n"
         )
         sys.exit(2)
-    atexit.register(_write_coverage, measurement, report)
+    os.environ[_COVERAGE_INTO] = os.path.dirname(report)
+    os.environ[_COVERAGE_CONFIG] = measurement.config.config_file or ""
+    if _MEASURES_PROCESSES:
+        _measure_processes(measurement, os.path.dirname(report))
+    atexit.register(_write_coverage, measurement, report, os.getpid())
 
 
-def _coverage_started():
-    """coverage.py measuring the program, started, or `None` when it cannot be imported."""
+def _measure_child():
+    """Measure a python the program started, as the program is measured, when the program is:
+    with the coverage.py configuration the program read, and what ran written beside what the
+    program ran once this python has ended. One that cannot import coverage.py says so there,
+    for `by run` to note."""
+    into = os.environ.get(_COVERAGE_INTO)
+    if not into:
+        return
+    config = os.environ.get(_COVERAGE_CONFIG) or False
+    measurement = _on_installation(lambda: _coverage_started(config))
+    report = _beside(into)
+    if measurement is None:
+        _write_measured(report, {"files": {}, "unmeasured": sys.executable})
+        return
+    if _MEASURES_PROCESSES:
+        _measure_processes(measurement, into)
+    atexit.register(_write_coverage, measurement, report, os.getpid())
+
+
+def _measure_processes(measurement, into):
+    """Write what a process `multiprocessing` starts measured beside what the program measured,
+    as its run ends, as coverage.py's `concurrency = multiprocessing` has it written: a process
+    forked off one that is measured goes on measuring with it, and ends without running its
+    `atexit` handlers. coverage.py's own starts a second measurement in each such process,
+    which writes a data file of its own and leaves the first one paused, so the configuration
+    asks for it here and coverage.py is not asked (see `_coverage_started`). A process that is
+    a python of its own, as the spawn and forkserver methods start, is measured as every python
+    the program starts is."""
+    process = _on_installation(_process_class)
+    bootstrap = process._bootstrap
+
+    def _bootstrap(self, *args, **kwargs):
+        try:
+            return bootstrap(self, *args, **kwargs)
+        finally:
+            _write_coverage(measurement, _beside(into), os.getpid())
+
+    process._bootstrap = _bootstrap
+
+
+def _process_class():
+    import multiprocessing.process
+
+    return multiprocessing.process.BaseProcess
+
+
+def _beside(into):
+    # a file of its own in the directory `into`, for a python whose process id may be one an
+    # earlier python had
+    return os.path.join(into, f"{os.getpid()}-{os.urandom(8).hex()}.json")
+
+
+def _write_measured(report, measured):
+    # whole or not at all, for a python that ends as it writes
+    written = report + ".part"
+    try:
+        with open(written, "w", encoding="utf-8") as handle:
+            handle.write(_to_json(measured))
+        os.replace(written, report)
+    except FileNotFoundError:
+        # a python that outlived `by run`, which took the directory with it as it reported what
+        # the program ran
+        if os.path.isdir(os.path.dirname(report)):
+            raise
+
+
+def _coverage_started(config_file=True):
+    """coverage.py measuring the program, started with the configuration `config_file` names as
+    coverage.py's own `config_file` does, or `None` when it cannot be imported."""
     try:
         import coverage
         import warnings
@@ -8441,10 +8614,17 @@ def _coverage_started():
     # module runs as, and is read, and its relative paths resolved, in the directory the program
     # runs in, as coverage.py reads it. no data file: what was measured is read back below, and a
     # `.coverage` left in the directory the program ran in would be a second, unmapped report of it
-    measurement = coverage.Coverage(data_file=None)
+    measurement = coverage.Coverage(data_file=None, config_file=config_file)
     measurement.set_option(
         "run:plugins", [*measurement.get_option("run:plugins"), "_by_coverage_plugin"]
     )
+    global _MEASURES_PROCESSES
+    concurrency = measurement.get_option("run:concurrency") or []
+    _MEASURES_PROCESSES = "multiprocessing" in concurrency
+    if _MEASURES_PROCESSES:
+        measurement.set_option(
+            "run:concurrency", [kind for kind in concurrency if kind != "multiprocessing"]
+        )
     with warnings.catch_warnings():
         # a core that runs no plugin's tracer says so, and the plugin traces nothing: it only
         # lists the `.by` files, which coverage.py asks it for whatever the core
@@ -8484,8 +8664,10 @@ def _generated_analysis(measurement, filename, lines):
     return statements, reporter.translate_lines(lines) & statements
 
 
-def _write_coverage(measurement, report):
-    """What ran, with every line of a transpiled module moved to its `.by` line.
+def _write_coverage(measurement, report, measuring):
+    """What ran, with every line of a transpiled module moved to its `.by` line, written to
+    `report` by the python whose process id is `measuring`, and beside it by a python forked from
+    that one, which measured what that one ran before it forked as well.
 
     coverage.py records a module by the filename and lines of its code objects. one
     `_by_code` compiled is already the `.by` with its lines, and one compiled at the
@@ -8498,6 +8680,9 @@ def _write_coverage(measurement, report):
     every other file is reported as coverage.py measured it, and `by run` leaves out
     what is by's own once the run ends.
     """
+    if os.getpid() in _WROTE:
+        return
+    _WROTE.add(os.getpid())
     measurement.stop()
     data = measurement.get_data()
     ran = {}
@@ -8541,8 +8726,9 @@ def _write_coverage(measurement, report):
         entry = files.setdefault(by_path, {"statements": [], "executed": []})
         entry["statements"] = sorted(statements.union(entry["statements"]))
         entry["executed"] = sorted(executed.union(entry["executed"]))
-    with open(report, "w", encoding="utf-8") as handle:
-        handle.write(_to_json({"files": files}))
+    if os.getpid() != measuring:
+        report = _beside(os.path.dirname(report))
+    _write_measured(report, {"files": files})
 
 
 def _start_profile(snapshot):

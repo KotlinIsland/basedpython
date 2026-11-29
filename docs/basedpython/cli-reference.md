@@ -266,6 +266,20 @@ pytest's import modes, and `--doctest-modules` collects the doctests of each `.b
 module as it does a `.py` module's, a failing example reported at its `.by` line.
 running pytest needs pytest 8.0 or later: an older one is refused, saying so
 
+a run that names its tests by node id, as an editor runs the tests it shows, starts no more
+pytest-xdist workers than it names node ids, however `-n` asks for them, in `addopts`, in
+`PYTEST_ADDOPTS` or on the command line, as a number, `auto` or `logical`: it runs as `-n`
+with that number runs it, and a run that names one node id runs as `-n 0` runs it, so a
+test debugged alone runs where the debugger is. a node id counts once whatever it selects,
+the cases of a parametrized test and what `-k` leaves of them alike, since pytest-xdist's
+workers are the ones that collect. a run of one node id is a run without pytest-xdist, so
+what only a worker has doesn't apply to it: no `pytest_configure_node` runs and there is no
+`workerinput`, the `worker_id` fixture is `master` and `PYTEST_XDIST_WORKER` is unset, and a
+test that ends the interpreter ends the run, where pytest-xdist would report the worker's
+crash as the test's failure. a run given a file, a directory or nothing starts the workers
+it asks for, and so do `--dist each`, which runs every test in every worker, and workers
+`--tx` names alone
+
 `--in-build`, which ran a program in a staged copy of the project so that a test runner
 given the project's files could find them, is refused, saying so: pytest collects the
 `.by` test modules where they are. `--in-place` is how `by run` always runs a program,
@@ -366,11 +380,22 @@ coverage.py reports a `.py` that never ran. what ran out of `by run`'s cache, th
 runner and the runtime's helpers among it, is not reported. coverage.py is imported
 from the environment, and stays imported with every module it imports, which it imports
 again by name as it measures and reports: under `--coverage`, a module of the project
-named as one of those is the environment's, where the checker reads the project's. only
-the program's own process is measured, not a python it starts. a program that leaves without returning
-to `by run` — on `os._exit`, an `os.exec*` or a signal — leaves no report, and
-`--compiled` cannot be combined with it, since a native module runs no python lines
-to measure
+named as one of those is the environment's, where the checker reads the project's. every
+python the program starts with its environment, which gives it the import support, is
+measured too: one started with `sys.executable` through `subprocess`, pytest-xdist's
+workers, and the processes of `multiprocessing`'s spawn and forkserver methods. each is
+measured with the coverage.py configuration the program read, wherever it starts, as
+coverage.py measures a subprocess given `COVERAGE_PROCESS_START`, and the report holds what
+any of them ran: a line counts as run when one of them ran it. a process forked off one that
+is measured, as `multiprocessing`'s fork method starts one, is measured as coverage.py
+measures it, where the configuration's `concurrency` holds `multiprocessing`, and leaves no
+data file. a python started without the program's environment isn't measured, nor is a
+program that `by run` runs from within the program, which is a program of its own. one that
+cannot import coverage.py is noted, and what it ran isn't reported, one that leaves on
+`os._exit`, an `os.exec*` or a signal leaves nothing of what it ran, and neither does one
+that outlives `by run`. a program that leaves without returning to `by run` that way leaves
+no report, and `--compiled` cannot be combined with it, since a native module runs no
+python lines to measure
 
 `--profile PATH` profiles the program with cProfile and writes the snapshot to
 `PATH`, in the `pstats` format `cProfile` writes — the `.pstat` file python's

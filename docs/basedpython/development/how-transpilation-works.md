@@ -702,9 +702,23 @@ pytest's own rules about the `.py` a build writes for each, at its path with `.p
     registered under, so a `conftest.by` is registered under its `conftest.py`'s
 
 the plugin is loaded in each python started with the program's environment, which is
-how pytest-xdist's workers get it. `--coverage` measures the program with the runner's
-`_start_coverage` and `_write_coverage`, and the report drops what ran out of the
-project's part of the run cache
+how pytest-xdist's workers get it. a run whose every argument is a node id
+(`_named_tests`) asks pytest-xdist for no more workers than it has node ids, and for none
+when it has one: the plugin cuts a number given to `-n` in a wrapper of
+`pytest_cmdline_main`, before pytest-xdist's own turns it into workers, and what
+`pytest_xdist_auto_num_workers` answers for `auto` and `logical`, as VS Code's test runner
+does, so the run is the one `-n` with that number makes
+
+`--coverage` measures the program with the runner's `_start_coverage` and
+`_write_coverage`, and every python the program starts with the import support with
+`_measure_child`, told where to write through `_BY_COVERAGE` and which configuration to
+read through `_BY_COVERAGE_CONFIG`, as coverage.py tells a subprocess through
+`COVERAGE_PROCESS_START`. each writes its own file beside the program's, and `by run`
+reports them together, dropping what ran out of the project's part of the run cache. a
+configuration whose `concurrency` holds `multiprocessing` is not given to coverage.py with
+it: coverage.py would start a second measurement in each process `multiprocessing` starts,
+writing a data file of its own and pausing the first. `_measure_processes` writes what such
+a process measured as its run ends instead
 
 ### unittest's discovery
 
