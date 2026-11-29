@@ -17,6 +17,7 @@
 //! session registers, and typed from their declarations, so an upgrade of one
 //! updates them for free. see `docs/basedpython/frameworks/pytest.md`
 
+use ruff_db::diagnostic::{Annotation, Span};
 use ruff_db::files::{File, FilePath};
 use ruff_db::parsed::parsed_module;
 use ruff_db::system::SystemPath;
@@ -30,10 +31,10 @@ use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
 use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index};
 
 use crate::place::known_module_symbol;
-use crate::types::context::InferContext;
+use crate::types::context::{InferContext, LintDiagnosticGuardBuilder};
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
 use crate::types::diagnostic::{
-    INVALID_PARAMETRIZE, MARKED_FIXTURE, TypeCheckDiagnostics, UNKNOWN_MARK,
+    INVALID_PARAMETRIZE, MARKED_FIXTURE, TypeCheckDiagnostics, UNKNOWN_FIXTURE, UNKNOWN_MARK,
 };
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
 use crate::types::{
@@ -269,6 +270,15 @@ pub(in crate::types) fn missing_under<'db>(
     let node = fixture_lookup(db, function, name.clone())
         .missing_under
         .as_ref()?;
+    node_id(db, node)
+}
+
+/// the id pytest spells `node` by, the module's path then the names it finds the classes by, and
+/// the binding it finds the innermost class through
+fn node_id<'db>(
+    db: &'db dyn Db,
+    node: &nodes::CollectionNode<'db>,
+) -> Option<(String, Option<Definition<'db>>)> {
     let path = node.module.file(db).path(db).as_system_path()?;
     let relative = node
         .module
@@ -322,33 +332,14 @@ fn fixture_lookup<'db>(
     let name = &name;
     let definition = function.definition(db);
     let role = function_framework_role(db, function);
-    let mut missing_under = None;
-    // whether a node pytest's default run certainly collects the test under fails it
-    let mut fails_certainly = false;
     let lookups: Vec<NodeLookup<'db>> = match role {
-        Some(FunctionFrameworkRole::PytestTest) => nodes::test_nodes(db, definition)
-            .iter()
-            .map(|(node, certain)| {
-                let lookup = lookup_at_node(
-                    db,
-                    env,
-                    node,
-                    function,
-                    name,
-                    &Requester::Function(function),
-                    false,
-                );
-                // a node the test is collected under only maybe types its requests, but never
-                // fails them
-                if *certain && matches!(lookup, NodeLookup::Lookup(FixtureLookup::Missing)) {
-                    fails_certainly = true;
-                    if missing_under.is_none() {
-                        missing_under = Some(node.clone());
-                    }
-                }
-                lookup
-            })
-            .collect(),
+        Some(FunctionFrameworkRole::PytestTest) => {
+            return test_resolution(db, env, function, name, nodes::test_nodes(db, definition))
+                .unwrap_or_else(|| RequestResolution {
+                    lookup: lookup_from_declaration(db, env, function, name),
+                    missing_under: None,
+                });
+        }
         Some(FunctionFrameworkRole::PytestFixture) => {
             let is_own_name = fixtures::fixture_declaration(db, definition)
                 .as_ref()
@@ -366,7 +357,15 @@ fn fixture_lookup<'db>(
                     .iter()
                     .map(|(node, direct)| {
                         let requester = Requester::Fixture(direct);
-                        lookup_at_node(db, env, node, function, name, &requester, is_own_name)
+                        let lookup =
+                            lookup_at_node(db, env, node, function, name, &requester, is_own_name);
+                        if !is_own_name
+                            && asked_while_overriding(db, node, definition, name, &lookup)
+                        {
+                            NodeLookup::Lookup(FixtureLookup::Undetermined)
+                        } else {
+                            lookup
+                        }
                     })
                     .collect()
             }
@@ -384,23 +383,85 @@ fn fixture_lookup<'db>(
         {
             FixtureLookup::Undetermined
         }
-        // a test missing the name everywhere it may be collected fails only where it certainly is
-        Some(FixtureLookup::Missing)
-            if role == Some(FunctionFrameworkRole::PytestTest) && !fails_certainly =>
-        {
-            FixtureLookup::Undetermined
-        }
         Some(lookup) => lookup,
         None => lookup_from_declaration(db, env, function, name),
+    };
+    RequestResolution {
+        lookup,
+        missing_under: None,
+    }
+}
+
+/// whether the fixture `fixture` may make its request of `name`, which `lookup` finds for the tests
+/// collected under `node`, while a fixture found overrides another of that name and is still being
+/// set up: the overriding fixture asks, itself or through the fixtures it asks for, for `fixture`,
+/// which pytest then gives the overridden one (see [`chains`])
+fn asked_while_overriding<'db>(
+    db: &'db dyn Db,
+    node: &nodes::CollectionNode<'db>,
+    fixture: Definition<'db>,
+    name: &Name,
+    lookup: &NodeLookup<'db>,
+) -> bool {
+    let NodeLookup::Lookup(FixtureLookup::Found(found)) = lookup else {
+        return false;
+    };
+    found.iter().any(|(overriding, _)| {
+        overridden_fixture(db, node, *overriding, name)
+            .is_some_and(|overridden| !matches!(overridden, FixtureLookup::Missing))
+            && chains::may_ask_for(db, node, *overriding, fixture)
+    })
+}
+
+/// what a request of `name` that `function`, a test, makes under each of `nodes` resolves to, each
+/// node with whether pytest's default run certainly collects the test under it (see
+/// [`lookup_fixture`]). `None` when there is no node
+fn test_resolution<'a, 'db: 'a>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    function: FunctionType<'db>,
+    name: &Name,
+    nodes: impl IntoIterator<Item = &'a (nodes::CollectionNode<'db>, bool)>,
+) -> Option<RequestResolution<'db>> {
+    let mut missing_under = None;
+    // whether a node pytest's default run certainly collects the test under fails it
+    let mut fails_certainly = false;
+    let lookups: Vec<NodeLookup<'db>> = nodes
+        .into_iter()
+        .map(|(node, certain)| {
+            let lookup = lookup_at_node(
+                db,
+                env,
+                node,
+                function,
+                name,
+                &Requester::Function(function),
+                false,
+            );
+            // a node the test is collected under only maybe types its requests, but never fails
+            // them
+            if *certain && matches!(lookup, NodeLookup::Lookup(FixtureLookup::Missing)) {
+                fails_certainly = true;
+                if missing_under.is_none() {
+                    missing_under = Some(node.clone());
+                }
+            }
+            lookup
+        })
+        .collect();
+    let lookup = match combine(lookups)? {
+        // a test missing the name everywhere it may be collected fails only where it certainly is
+        FixtureLookup::Missing if !fails_certainly => FixtureLookup::Undetermined,
+        lookup => lookup,
     };
     // a request missing everywhere is reported as missing
     if matches!(lookup, FixtureLookup::Missing) {
         missing_under = None;
     }
-    RequestResolution {
+    Some(RequestResolution {
         lookup,
         missing_under,
-    }
+    })
 }
 
 /// what a request resolves to for the tests of one node
@@ -2188,6 +2249,16 @@ impl Indirect {
             Self::Names(names) => !names.contains(name),
         }
     }
+
+    /// whether the mark passes `name` to the fixture of that name: `None` when that is not known
+    fn passes_indirectly(&self, name: &Name) -> Option<bool> {
+        match self {
+            Self::None => Some(false),
+            Self::All => Some(true),
+            Self::Names(names) => Some(names.contains(name)),
+            Self::Unknown => None,
+        }
+    }
 }
 
 impl ParametrizeMarker<'_> {
@@ -2201,12 +2272,7 @@ impl ParametrizeMarker<'_> {
 
     /// whether the marker passes `name` to the fixture of that name: `None` when that is not known
     fn passes_indirectly(&self, name: &Name) -> Option<bool> {
-        match &self.indirect {
-            Indirect::None => Some(false),
-            Indirect::All => Some(true),
-            Indirect::Names(names) => Some(names.contains(name)),
-            Indirect::Unknown => None,
-        }
+        self.indirect.passes_indirectly(name)
     }
 }
 
@@ -2568,6 +2634,26 @@ fn parametrize_names(argnames: &ast::Expr) -> Option<Vec<Name>> {
 /// the names [`parametrize_names`] reads from `argnames`, each with where it is written: its own
 /// text where a string of one part without escapes holds it, and the whole string otherwise
 fn parametrize_written_names(argnames: &ast::Expr) -> Option<Vec<(Name, TextRange)>> {
+    Some(
+        parametrize_argnames(argnames)?
+            .into_iter()
+            .map(|written| (written.name, written.range))
+            .collect(),
+    )
+}
+
+/// a name `parametrize` argnames give, with where it is written
+struct WrittenArgname {
+    name: Name,
+    /// its own text where a string of one part without escapes holds it, and the whole string
+    /// otherwise
+    range: TextRange,
+    /// whether `range` holds the name's text and nothing else
+    exact: bool,
+}
+
+/// the names [`parametrize_names`] reads from `argnames`, each with where it is written
+fn parametrize_argnames(argnames: &ast::Expr) -> Option<Vec<WrittenArgname>> {
     /// the range of the text of `literal`, when each character of its value is one written there
     fn verbatim_content(literal: &ast::ExprStringLiteral) -> Option<TextRange> {
         let [part] = literal.value.as_slice() else {
@@ -2577,15 +2663,18 @@ fn parametrize_written_names(argnames: &ast::Expr) -> Option<Vec<(Name, TextRang
         (part.value.len() == content.len().to_usize()).then_some(content)
     }
 
-    fn names_from_elements(elements: &[ast::Expr]) -> Option<Vec<(Name, TextRange)>> {
+    fn names_from_elements(elements: &[ast::Expr]) -> Option<Vec<WrittenArgname>> {
         elements
             .iter()
             .map(|element| {
                 let literal = element.as_string_literal_expr()?;
-                Some((
-                    Name::new(literal.value.to_str().trim()),
-                    verbatim_content(literal).unwrap_or(literal.range()),
-                ))
+                let value = literal.value.to_str();
+                let content = verbatim_content(literal);
+                Some(WrittenArgname {
+                    name: Name::new(value.trim()),
+                    range: content.unwrap_or(literal.range()),
+                    exact: content.is_some() && value.trim().len() == value.len(),
+                })
             })
             .collect()
     }
@@ -2602,13 +2691,15 @@ fn parametrize_written_names(argnames: &ast::Expr) -> Option<Vec<(Name, TextRang
                 if name.is_empty() {
                     continue;
                 }
-                let range = content
-                    .and_then(|content| {
-                        let offset = TextSize::try_from(name_start).ok()?;
-                        Some(TextRange::at(content.start() + offset, name.text_len()))
-                    })
-                    .unwrap_or(literal.range());
-                names.push((Name::new(name), range));
+                let text = content.and_then(|content| {
+                    let offset = TextSize::try_from(name_start).ok()?;
+                    Some(TextRange::at(content.start() + offset, name.text_len()))
+                });
+                names.push(WrittenArgname {
+                    name: Name::new(name),
+                    range: text.unwrap_or(literal.range()),
+                    exact: text.is_some(),
+                });
             }
             Some(names)
         }
@@ -2676,11 +2767,13 @@ use crate::types::may_exist_at_runtime;
 mod applied;
 mod arguments;
 mod cases;
+mod chains;
 mod closure;
 mod collection;
 mod completion;
 mod config;
 mod failures;
+mod fixture_values;
 mod fixtures;
 mod generated;
 mod literal_requests;
@@ -2709,11 +2802,15 @@ pub use completion::{
 pub use config::{
     NearestPytestConfiguration, PYTEST_CONFIG_FILE_NAMES, nearest_pytest_configuration,
 };
+pub(in crate::types) use fixture_values::{fixture_value_request, is_getfixturevalue};
 pub use fixtures::{
     FixtureBinding, FixtureExposure, FixtureNameSource, fixture_bindings_for_parameter,
     fixture_exposures_for_definition, pytest_global_plugin_files, pytest_registered_plugin_files,
 };
-pub use literal_requests::{LiteralFixtureRequest, literal_fixture_requests};
+pub use literal_requests::{
+    LiteralFixtureRequest, indirect_fixture_requests, literal_fixture_request_type,
+    literal_fixture_requests, literal_fixture_string_at,
+};
 pub use renaming::{
     FixtureRenameConflict, ParameterRequest, fixture_rename_conflict,
     fixture_rename_conflict_in_file, parameter_request, unread_fixture_request_conflict,
@@ -2960,6 +3057,154 @@ pub(in crate::types) fn report_collection_failures(
         }
     }
     diagnostics.extend(&context.finish().diagnostics);
+}
+
+/// reports in `file` each string of a `usefixtures` mark that names a fixture pytest finds none of
+/// for a test the mark applies to, as `unknown-fixture` (see
+/// [`literal_requests::unknown_fixture_strings`])
+pub(in crate::types) fn report_unknown_fixture_strings(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    diagnostics: &mut TypeCheckDiagnostics,
+) {
+    let unknown = literal_requests::unknown_fixture_strings(db, file);
+    if unknown.is_empty() {
+        return;
+    }
+    let env = ProgramEnvironment::from_file(file);
+    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    let context = InferContext::new(
+        db,
+        &env,
+        global_scope(db, file),
+        file.file(db),
+        file,
+        &parsed,
+    );
+    for string in unknown {
+        let missing = match &string.missing_under {
+            None => UnknownFixture::Anywhere,
+            Some(node) => match node_id(db, node) {
+                Some((id, binding)) => UnknownFixture::Under(id, binding),
+                None => continue,
+            },
+        };
+        // a test is collected only from code that runs, which ty may take for unreachable
+        if let Some(builder) = context.report_lint_in_any_code(&UNKNOWN_FIXTURE, string.range) {
+            report_unknown_fixture(db, builder, &string.name, missing);
+        }
+    }
+    diagnostics.extend(&context.finish().diagnostics);
+}
+
+/// where pytest finds no fixture of a name a test asks for
+pub(in crate::types) enum UnknownFixture<'db> {
+    /// under no node it collects the test under
+    Anywhere,
+    /// under the node of this id, the binding it finds the innermost class through with it, though
+    /// it finds one under another node
+    Under(String, Option<Definition<'db>>),
+    /// it finds one that declares `params`, which it gives one only for a test that parametrizes
+    /// it, and the test does not ask for it before it runs
+    NoParameter,
+}
+
+/// whether the marks of `test` collected under `node` may come from what [`parametrized_names`]
+/// does not read: a decorator other than a mark that may give it marks (see
+/// [`decorators_may_add_marks`]), or code of the bodies that bind the test or its classes that
+/// marks them (see [`failures::marks_may_be_changed`]). what a `pytest_generate_tests` hook may
+/// pass is read apart (see [`lookup_in_scopes`])
+fn marks_may_be_unread<'db>(
+    db: &'db dyn Db,
+    node: &nodes::CollectionNode<'db>,
+    test: Definition<'db>,
+) -> bool {
+    decorators_may_add_marks(db, test) || failures::marks_may_be_changed(db, node, test)
+}
+
+/// whether a decorator of the function `test` defines that is not a mark may give it marks: what
+/// the function it resolves to gives what it decorates is read (see
+/// [`applied::decorator_applied`]), and a decorator that gives back what it decorates and marks
+/// nothing gives none
+fn decorators_may_add_marks<'db>(db: &'db dyn Db, test: Definition<'db>) -> bool {
+    let DefinitionKind::Function(function) = test.kind(db) else {
+        return true;
+    };
+    let env = ProgramEnvironment::from_file(test.program_file(db));
+    let module = parsed_module(db, test.python_file(db)).load(db);
+    function
+        .node(&module)
+        .decorator_list
+        .iter()
+        .any(|decorator| {
+            !is_mark(db, &env, test, decorator)
+                && applied::decorator_applied(db, &env, test, &decorator.expression)
+                    .names()
+                    .is_none_or(|names| !names.is_empty())
+        })
+}
+
+/// whether pytest may expect `test`, collected under `node`, to fail, which it reports as an
+/// expected failure rather than an error: an `xfail` mark may apply to it, or its marks are not all
+/// read (see [`nodes::test_applied_marks`])
+fn may_be_xfailed<'db>(
+    db: &'db dyn Db,
+    node: &nodes::CollectionNode<'db>,
+    test: Definition<'db>,
+) -> bool {
+    nodes::test_applied_marks(db, node, test)
+        .names()
+        .is_none_or(|names| names.iter().any(|name| name == "xfail"))
+}
+
+/// whether a mark of `function`, a test, may pass a parameter of it that [`parametrized_names`]
+/// does not read: one a decorator other than a mark gives it (see [`decorators_may_add_marks`]), or
+/// one the bodies that bind the test or its classes give them, under a node pytest collects it
+/// under
+pub(in crate::types) fn test_marks_may_be_unread<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+) -> bool {
+    let test = function.definition(db);
+    function_framework_role(db, function) == Some(FunctionFrameworkRole::PytestTest)
+        && nodes::test_nodes(db, test)
+            .iter()
+            .any(|(node, _)| marks_may_be_unread(db, node, test))
+}
+
+/// what `builder` reports of a request of `name`, a fixture pytest finds none of
+pub(in crate::types) fn report_unknown_fixture<'db>(
+    db: &'db dyn Db,
+    builder: LintDiagnosticGuardBuilder<'db, '_>,
+    name: &Name,
+    missing: UnknownFixture<'db>,
+) {
+    match missing {
+        UnknownFixture::Anywhere => {
+            builder.into_diagnostic(format_args!("No fixture named `{name}` is defined"));
+        }
+        UnknownFixture::Under(node, class) => {
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "No fixture named `{name}` is defined for the test collected under `{node}`"
+            ));
+            if let Some(binding) = class {
+                let binding_module =
+                    parsed_module(db, binding.program_file(db).python_file(db)).load(db);
+                diagnostic.annotate(
+                    Annotation::secondary(Span::from(binding.focus_range(db, &binding_module)))
+                        .message("pytest collects the test through this name"),
+                );
+            }
+        }
+        UnknownFixture::NoParameter => {
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "Fixture `{name}` declares `params`, but the test does not parametrize it"
+            ));
+            diagnostic.info(
+                "pytest gives a fixture with `params` a parameter only for a test that asks for it before it runs",
+            );
+        }
+    }
 }
 
 /// the autouse fixtures pytest sets up for each test it collects from `file`, by the binding the

@@ -979,6 +979,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let Some(signature) = callable.iter().last() else {
             return;
         };
+        let mut marks_unread: Option<bool> = None;
         for parameter in signature.parameters() {
             if parameter.is_variadic() || parameter.is_keyword_variadic() {
                 continue;
@@ -1002,19 +1003,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             };
 
             if let Some((node, class)) = pytest::missing_under(db, function, name)
+                && !*marks_unread
+                    .get_or_insert_with(|| pytest::test_marks_may_be_unread(db, function))
                 && let Some(builder) = self.context.report_lint(&UNKNOWN_FIXTURE, range)
             {
-                let mut diagnostic = builder.into_diagnostic(format_args!(
-                    "No fixture named `{name}` is defined for the test collected under `{node}`"
-                ));
-                if let Some(binding) = class {
-                    let binding_module =
-                        parsed_module(db, binding.program_file(db).python_file(db)).load(db);
-                    diagnostic.annotate(
-                        Annotation::secondary(Span::from(binding.focus_range(db, &binding_module)))
-                            .message("pytest collects the test through this name"),
-                    );
-                }
+                pytest::report_unknown_fixture(
+                    db,
+                    builder,
+                    name,
+                    pytest::UnknownFixture::Under(node, class),
+                );
             }
 
             match pytest::resolve_fixture(db, env, function, name) {
@@ -1054,9 +1052,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
                 pytest::FixtureResolution::Undetermined => {}
                 pytest::FixtureResolution::Missing => {
-                    if let Some(builder) = self.context.report_lint(&UNKNOWN_FIXTURE, range) {
-                        builder
-                            .into_diagnostic(format_args!("No fixture named `{name}` is defined"));
+                    // a mark the checker does not read may pass the name
+                    if !*marks_unread
+                        .get_or_insert_with(|| pytest::test_marks_may_be_unread(db, function))
+                        && let Some(builder) = self.context.report_lint(&UNKNOWN_FIXTURE, range)
+                    {
+                        pytest::report_unknown_fixture(
+                            db,
+                            builder,
+                            name,
+                            pytest::UnknownFixture::Anywhere,
+                        );
                     }
                 }
             }

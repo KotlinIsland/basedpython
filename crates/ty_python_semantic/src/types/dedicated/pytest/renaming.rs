@@ -43,6 +43,7 @@
 
 use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
+use ruff_db::source::source_text;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::statement_visitor::StatementVisitor;
 use ruff_text_size::Ranged;
@@ -81,6 +82,8 @@ pub enum FixtureRenameConflict<'db> {
     /// a `parametrize` mark of the test making this request passes the name to the fixture with
     /// `indirect`, or may
     PassedIndirectly(FileRange),
+    /// this string names the fixture with escapes, whose text is not the name
+    Escaped(FileRange),
     /// what pytest gives this request, or a request of the fixture, cannot be told
     Undetermined(Option<FileRange>),
     /// this request asks for a name the checker does not read: `name` when it reads which of the
@@ -343,14 +346,20 @@ pub fn fixture_rename_conflict_in_file<'db>(
         }
     }
 
+    let source = source_text(db, file.file(db));
     for (range, string) in fixture_strings(db, file) {
         if string.name != *old && string.name != *new {
             continue;
         }
+        // a string written with escapes is renamed only by its text, which is not the name
+        let escaped = &source[range] != string.name.as_str();
         let range = FileRange::new(file.file(db), range);
         for requester in &string.requesters {
             if parametrized_names(db, requester.function()).may_pass(&string.name) {
                 continue;
+            }
+            if escaped && (string.name == *new || finds(&requester.lookup(db, old), fixture)) {
+                return Some(FixtureRenameConflict::Escaped(range));
             }
             if let Some(conflict) = request_conflict(
                 fixture,
@@ -368,13 +377,26 @@ pub fn fixture_rename_conflict_in_file<'db>(
 
 /// what keeps renaming a fixture from `old` to `new` from leaving the requests by name `file` makes
 /// that the checker does not read resolving as they do: one that may ask for either name (see
-/// `unread_fixture_requests`)
+/// `unread_fixture_requests`), or a string that names either with escapes, whose text spells
+/// neither
 pub fn unread_fixture_request_conflict<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     old: &Name,
     new: &Name,
 ) -> Option<FixtureRenameConflict<'db>> {
+    let source = source_text(db, file.file(db));
+    if let Some((range, _)) = fixture_strings(db, file)
+        .into_iter()
+        .find(|(range, string)| {
+            (string.name == *old || string.name == *new) && &source[*range] != string.name.as_str()
+        })
+    {
+        return Some(FixtureRenameConflict::Escaped(FileRange::new(
+            file.file(db),
+            range,
+        )));
+    }
     unread_fixture_requests(db, file)
         .iter()
         .find_map(|request| {

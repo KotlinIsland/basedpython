@@ -4533,6 +4533,16 @@ pub(super) fn fixture_nodes<'db>(
         .collect()
 }
 
+/// whether a test of a node that sees the fixture `fixture` declares may use it, which pytest sets
+/// it up for (see [`fixture_nodes`])
+pub(super) fn fixture_may_be_used<'db>(db: &'db dyn Db, fixture: Definition<'db>) -> bool {
+    seeing_nodes(db, fixture)
+        .into_iter()
+        .any(|(module, position)| {
+            node_fixtures(db, module, position).is_none_or(|used| used.contains(&fixture))
+        })
+}
+
 /// every node that sees the fixture `fixture` declares, whether or not a fixture of the same name
 /// nearer its tests shadows it there (see [`fixture_nodes`])
 pub(super) fn nodes_seeing<'db>(

@@ -23,7 +23,7 @@ use ruff_python_ast::name::Name;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{self as ast, AnyNodeRef};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::definition::{Definition, DefinitionKind};
@@ -31,20 +31,26 @@ use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
 use ty_python_core::{Program, ProgramFile, global_scope, semantic_index};
 
 use super::collection::{PytestTestKind, pytest_tests_in_file};
+use super::fixture_values::named_value;
 use super::fixtures::FixtureExposure;
+use super::marks::MarkArguments;
 use super::nodes::{CollectionNode, collected_test_modules, module_collection, test_nodes};
 use super::renaming::{ParameterRequest, parameter_function, parameter_request};
 use super::{
-    FixtureLookup, NodeLookup, Requester, callable_definition, has_unreadable_parametrize,
-    is_mark_decorator, lookup_at_node, lookup_fixture, may_be_mark_decorator,
-    may_be_mark_generator, parametrized_names, pytestmark_elements,
+    FixtureLookup, Indirect, NodeLookup, Requester, callable_definition, decorator_expression_type,
+    has_unreadable_parametrize, is_mark_decorator, lookup_at_node, lookup_fixture,
+    marks_may_be_unread, may_be_mark_decorator, may_be_mark_generator, may_be_xfailed,
+    parametrize_argnames, parametrized_names, pytestmark_elements, test_resolution,
 };
 use crate::place::{Place, known_module_symbol};
+use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
 use crate::types::definition_resolution::visible_definitions_for_name;
 use crate::types::infer::{
     infer_complete_scope_types, infer_definition_types, original_class_type,
 };
-use crate::types::{ClassBase, ClassType, FunctionType, KnownClass, ProgramEnvironment, Type};
+use crate::types::{
+    ClassBase, ClassType, FunctionType, KnownClass, ProgramEnvironment, Type, UnionType,
+};
 use crate::{Db, FxIndexMap, FxIndexSet};
 
 /// a string of a module that names a fixture pytest looks up for a test, with what it finds
@@ -52,6 +58,8 @@ use crate::{Db, FxIndexMap, FxIndexSet};
 pub struct LiteralFixtureRequest<'db> {
     /// the string's content, without its quotes
     range: TextRange,
+    /// the name it spells, its escapes read
+    name: Name,
     /// the exposures of every fixture the name resolves to, for any test the string asks for
     exposures: Box<[FixtureExposure<'db>]>,
 }
@@ -60,6 +68,11 @@ impl<'db> LiteralFixtureRequest<'db> {
     /// the string's content, without its quotes
     pub fn range(&self) -> TextRange {
         self.range
+    }
+
+    /// the name it spells, its escapes read
+    pub fn name(&self) -> &Name {
+        &self.name
     }
 
     /// the exposures of every fixture the name resolves to, for any test the string asks for
@@ -85,8 +98,35 @@ pub fn literal_fixture_requests<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Box<[LiteralFixtureRequest<'db>]> {
+    found_requests(db, fixture_strings(db, file))
+}
+
+/// the names of `file` that a `parametrize` mark passes to the fixtures of those names, `indirect`,
+/// written as text of their own in its `argnames`, in source order, each with the fixtures pytest
+/// finds for it as it does for a `usefixtures` mark in its place (see [`literal_fixture_requests`])
+///
+/// ```py
+/// @pytest.mark.parametrize("database", [1], indirect=True)
+/// ```
+///
+/// the test asks for these fixtures by its parameters, or the strings of its `usefixtures` marks,
+/// which name them again, so these are not requests of their own
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+pub fn indirect_fixture_requests<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Box<[LiteralFixtureRequest<'db>]> {
+    found_requests(db, strings_of(db, file, StringKind::Indirect))
+}
+
+/// the strings of `strings` that pytest resolves to a fixture the checker reads, with every fixture
+/// each resolves to, less those a `parametrize` mark passes directly, which pytest does not look up
+fn found_requests<'db>(
+    db: &'db dyn Db,
+    strings: FxIndexMap<TextRange, FixtureString<'db>>,
+) -> Box<[LiteralFixtureRequest<'db>]> {
     let mut requests = Requests::default();
-    for (range, string) in fixture_strings(db, file) {
+    for (range, string) in strings {
         for requester in &string.requesters {
             if parametrized_names(db, requester.function()).may_pass(&string.name) {
                 continue;
@@ -94,12 +134,157 @@ pub fn literal_fixture_requests<'db>(
             if let FixtureLookup::Found(fixtures) = requester.lookup(db, &string.name) {
                 requests.add(
                     range,
+                    &string.name,
                     fixtures.iter().flat_map(|(_, found)| &found.exposures),
                 );
             }
         }
     }
     requests.finish()
+}
+
+/// the string of `file` naming a fixture whose content holds `offset`, with the name it spells: an
+/// argument of a `usefixtures` mark or of a `request.getfixturevalue` call, or a name a
+/// `parametrize` mark passes to the fixtures, whatever pytest finds for it
+pub fn literal_fixture_string_at<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    offset: TextSize,
+) -> Option<(TextRange, Name)> {
+    let holds = |range: &TextRange| range.contains_inclusive(offset);
+    fixture_strings(db, file)
+        .into_iter()
+        .find(|(range, _)| holds(range))
+        .or_else(|| {
+            strings_of(db, file, StringKind::Indirect)
+                .into_iter()
+                .find(|(range, _)| holds(range))
+        })
+        .map(|(range, string)| (range, string.name))
+}
+
+/// what the string whose content is at `range` of `file` is given by every test or fixture it asks
+/// on behalf of, as `request.getfixturevalue` is given it: what the fixture of the name provides,
+/// or the values a `parametrize` mark passes a test under the name directly. a string
+/// [`fixture_strings`] or the indirect names read. `None` where any of them is given what the
+/// checker cannot tell
+pub fn literal_fixture_request_type<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    range: TextRange,
+) -> Option<Type<'db>> {
+    let string = fixture_strings(db, file)
+        .swap_remove(&range)
+        .or_else(|| strings_of(db, file, StringKind::Indirect).swap_remove(&range))?;
+    let env = ProgramEnvironment::from_file(file);
+    let mut provided = Vec::new();
+    for requester in &string.requesters {
+        let value = named_value(db, &env, requester.function(), &string.name, || {
+            requester.lookup(db, &string.name)
+        });
+        match (value.ty, value.failure) {
+            (Some(ty), _) => provided.push(ty),
+            // a request that fails gives nothing
+            (None, Some(_)) => {}
+            (None, None) => return None,
+        }
+    }
+    (!provided.is_empty()).then(|| UnionType::from_elements(db, &env, provided))
+}
+
+/// a `usefixtures` string of a module that pytest finds no fixture of for a test the mark applies
+/// to, where a parameter of the test of that name is reported (see [`unknown_fixture_strings`])
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct UnknownFixtureString<'db> {
+    /// the string's content
+    pub(super) range: TextRange,
+    pub(super) name: Name,
+    /// a node pytest collects a test under that finds no fixture of the name, where another node
+    /// does, or the string asks for the tests of other nodes too. `None` where it asks for the
+    /// tests of one node only, which finds none
+    pub(super) missing_under: Option<CollectionNode<'db>>,
+}
+
+/// the strings of the `usefixtures` marks written in `file` that name a fixture pytest finds none
+/// of for a test a mark applies to, where a parameter of the test of that name is reported as an
+/// `unknown-fixture`: under every node the mark applies to the test under, or under a node the
+/// test is certainly collected under while another finds one (see [`super::test_resolution`]). a
+/// string a `parametrize` mark of the test may pass directly is not looked up, and neither is one
+/// of a test whose marks may come from what is not read, or that pytest may expect to fail (see
+/// [`super::marks_may_be_unread`] and [`super::may_be_xfailed`])
+///
+/// the strings of `request.getfixturevalue` calls are reported as their calls are inferred
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+pub(super) fn unknown_fixture_strings<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Box<[UnknownFixtureString<'db>]> {
+    // which tests a mark applies to is read off where the whole project collects them, which a
+    // module that writes no `usefixtures` string has no need of
+    if !may_write_usefixtures_strings(db, file) {
+        return Box::default();
+    }
+    let mut unknown = Vec::new();
+    for (range, string) in strings_of(db, file, StringKind::Usefixtures) {
+        // the tests the mark applies to, each with the nodes it applies to them under
+        let mut tests: FxIndexMap<FunctionType<'db>, Vec<&CollectionNode<'db>>> =
+            FxIndexMap::default();
+        for requester in &string.requesters {
+            if let StringRequester::Marked(function, node) = requester {
+                tests.entry(*function).or_default().push(node);
+            }
+        }
+        // a string that asks for the tests of one node only names no node, as a parameter does
+        let shared = tests.values().flatten().collect::<FxHashSet<_>>().len() > 1;
+        let mut missing: Option<Option<CollectionNode<'db>>> = None;
+        for (function, marked) in tests {
+            let definition = function.definition(db);
+            if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestTest)
+                || parametrized_names(db, function).may_pass(&string.name)
+                || marked.iter().any(|node| {
+                    marks_may_be_unread(db, node, definition)
+                        || may_be_xfailed(db, node, definition)
+                })
+            {
+                continue;
+            }
+            let env = ProgramEnvironment::from_file(function.program_file(db));
+            let nodes: Vec<&(CollectionNode<'db>, bool)> = test_nodes(db, definition)
+                .iter()
+                .filter(|(node, _)| marked.contains(&node))
+                .collect();
+            let Some(resolution) =
+                test_resolution(db, &env, function, &string.name, nodes.iter().copied())
+            else {
+                continue;
+            };
+            match (resolution.lookup, resolution.missing_under) {
+                // under every node: the first pytest certainly collects the test under fails it
+                (FixtureLookup::Missing, _) => {
+                    let first = nodes
+                        .iter()
+                        .find(|(_, certain)| *certain)
+                        .map(|(node, _)| node.clone());
+                    missing = Some(first.filter(|_| shared));
+                    if !shared {
+                        break;
+                    }
+                }
+                (_, Some(node)) => {
+                    missing.get_or_insert(Some(node));
+                }
+                (_, None) => {}
+            }
+        }
+        if let Some(missing_under) = missing {
+            unknown.push(UnknownFixtureString {
+                range,
+                name: string.name,
+                missing_under,
+            });
+        }
+    }
+    unknown.into_boxed_slice()
 }
 
 /// a string of a module that names a fixture, with what it asks for it on behalf of
@@ -180,6 +365,29 @@ pub(super) fn fixture_strings<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> FxIndexMap<TextRange, FixtureString<'db>> {
+    strings_of(db, file, StringKind::Request)
+}
+
+/// which strings naming a fixture are read
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringKind {
+    /// those that ask for the fixture: the arguments of `usefixtures` marks and of
+    /// `request.getfixturevalue` calls
+    Request,
+    /// the arguments of `usefixtures` marks
+    Usefixtures,
+    /// the names a `parametrize` mark passes to the fixtures of those names, `indirect`, each
+    /// written as text of its own
+    Indirect,
+}
+
+/// the strings of `file` of the kind `kind`, by the range of their content, each with every test
+/// or fixture it is looked up for (see [`fixture_strings`])
+fn strings_of<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    kind: StringKind,
+) -> FxIndexMap<TextRange, FixtureString<'db>> {
     let env = ProgramEnvironment::from_file(file);
     let mut strings: FxIndexMap<TextRange, FixtureString<'db>> = FxIndexMap::default();
     let mut add =
@@ -195,8 +403,13 @@ pub(super) fn fixture_strings<'db>(
                 .push(requester);
         };
 
-    // the `usefixtures` marks that apply to a test under a node
-    let mut marks = MarkStrings::default();
+    // the marks that apply to a test under a node
+    let mut marks = MarkStrings {
+        kind,
+        functions: FxHashMap::default(),
+        classes: FxHashMap::default(),
+        module: None,
+    };
     for (test, node) in tests_marked_in(db, file) {
         let Some(function) = infer_definition_types(db, test).function_type(test) else {
             continue;
@@ -221,6 +434,10 @@ pub(super) fn fixture_strings<'db>(
                 StringRequester::Marked(function, node.clone()),
             );
         }
+    }
+
+    if kind != StringKind::Request {
+        return strings;
     }
 
     // the `getfixturevalue` calls made on the `request` of a test or a fixture
@@ -356,10 +573,10 @@ struct MarkString {
     others: Vec<Name>,
 }
 
-/// the strings of the `usefixtures` marks written in a module, read once for every test they apply
-/// to
-#[derive(Default)]
+/// the strings of the marks written in a module that name fixtures, of one kind, read once for
+/// every test they apply to
 struct MarkStrings<'db> {
+    kind: StringKind,
     functions: FxHashMap<Definition<'db>, Vec<MarkString>>,
     classes: FxHashMap<Definition<'db>, Vec<MarkString>>,
     module: Option<Vec<MarkString>>,
@@ -374,15 +591,17 @@ impl<'db> MarkStrings<'db> {
         file: ProgramFile<'db>,
         definition: Definition<'db>,
     ) -> &[MarkString] {
+        let kind = self.kind;
         self.functions.entry(definition).or_insert_with(|| {
             let mut names = Vec::new();
             if let DefinitionKind::Function(function) = definition.kind(db) {
                 let module = parsed_module(db, file.python_file(db)).load(db);
                 for decorator in &function.node(&module).decorator_list {
-                    usefixtures_strings(
+                    mark_strings(
                         db,
                         env,
                         file,
+                        kind,
                         definition,
                         &decorator.expression,
                         &mut names,
@@ -401,16 +620,18 @@ impl<'db> MarkStrings<'db> {
         file: ProgramFile<'db>,
         definition: Definition<'db>,
     ) -> &[MarkString] {
+        let kind = self.kind;
         self.classes.entry(definition).or_insert_with(|| {
             let mut names = Vec::new();
             if let DefinitionKind::Class(class) = definition.kind(db) {
                 let module = parsed_module(db, file.python_file(db)).load(db);
                 let class = class.node(&module);
                 for decorator in &class.decorator_list {
-                    usefixtures_strings(
+                    mark_strings(
                         db,
                         env,
                         file,
+                        kind,
                         definition,
                         &decorator.expression,
                         &mut names,
@@ -420,7 +641,7 @@ impl<'db> MarkStrings<'db> {
                     .node_scope(NodeWithScopeRef::Class(class))
                     .to_scope_id(db, file);
                 pytestmark_elements(db, body, &mut |definition, mark| {
-                    usefixtures_strings(db, env, file, definition, mark, &mut names);
+                    mark_strings(db, env, file, kind, definition, mark, &mut names);
                 });
             }
             names
@@ -434,29 +655,37 @@ impl<'db> MarkStrings<'db> {
         env: &ProgramEnvironment<'db>,
         file: ProgramFile<'db>,
     ) -> &[MarkString] {
+        let kind = self.kind;
         self.module.get_or_insert_with(|| {
             let mut names = Vec::new();
             pytestmark_elements(db, global_scope(db, file), &mut |definition, mark| {
-                usefixtures_strings(db, env, file, definition, mark, &mut names);
+                mark_strings(db, env, file, kind, definition, mark, &mut names);
             });
             names
         })
     }
 }
 
-/// pushes the strings written in `file` that the `usefixtures` mark `expression`, written in the
-/// scope of `definition`, names fixtures with onto `names`
-fn usefixtures_strings<'db>(
+/// pushes the strings of the kind `kind` written in `file` that the mark `expression`, written in
+/// the scope of `definition`, names fixtures with onto `names`: the arguments of a `usefixtures`
+/// mark, or the names a `parametrize` mark passes to the fixtures
+fn mark_strings<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     file: ProgramFile<'db>,
+    kind: StringKind,
     definition: Definition<'db>,
     expression: &ast::Expr,
     names: &mut Vec<MarkString>,
 ) {
     super::marks::read_mark(db, env, definition, expression, &mut |name, arguments| {
-        if name != "usefixtures" {
-            return;
+        match (kind, name) {
+            (StringKind::Request | StringKind::Usefixtures, "usefixtures") => {}
+            (StringKind::Indirect, "parametrize") => {
+                indirect_strings(db, file, arguments, names);
+                return;
+            }
+            _ => return,
         }
         // `_getusefixturesnames` takes the mark's positional arguments
         let strings: Vec<(TextRange, Name)> = arguments
@@ -480,6 +709,62 @@ fn usefixtures_strings<'db>(
     });
 }
 
+/// pushes the names written in `file` that a `parametrize` mark given `arguments` passes to the
+/// fixtures of those names onto `names`, each written as text of its own in the mark's `argnames`
+fn indirect_strings<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    arguments: &MarkArguments<'_, 'db>,
+    names: &mut Vec<MarkString>,
+) {
+    if arguments.is_unreadable() {
+        return;
+    }
+    let Some((written_in, argnames)) = arguments.value("argnames", 0) else {
+        return;
+    };
+    if written_in.program_file(db) != file {
+        return;
+    }
+    let Some(argnames) = parametrize_argnames(argnames) else {
+        return;
+    };
+    let indirect = match arguments.value("indirect", 2) {
+        Some((definition, indirect)) => Indirect::of_value(db, indirect, &|expression| {
+            Some(decorator_expression_type(db, definition, expression))
+        }),
+        None => Indirect::None,
+    };
+    // the names an `indirect` list or tuple gives, each a string of its own
+    if let Some((
+        written_in,
+        ast::Expr::List(ast::ExprList { elts, .. }) | ast::Expr::Tuple(ast::ExprTuple { elts, .. }),
+    )) = arguments.value("indirect", 2)
+        && written_in.program_file(db) == file
+    {
+        for element in elts {
+            if let Some((range, name)) = element.as_string_literal_expr().and_then(single_part)
+                && argnames.iter().any(|argname| argname.name == name)
+            {
+                names.push(MarkString {
+                    range,
+                    name,
+                    others: Vec::new(),
+                });
+            }
+        }
+    }
+    for argname in argnames {
+        if argname.exact && indirect.passes_indirectly(&argname.name) == Some(true) {
+            names.push(MarkString {
+                range: argname.range,
+                name: argname.name,
+                others: Vec::new(),
+            });
+        }
+    }
+}
+
 /// the range of the content of `literal`, a string of one part, with the name it spells
 fn single_part(literal: &ast::ExprStringLiteral) -> Option<(TextRange, Name)> {
     let [part] = literal.value.as_slice() else {
@@ -495,7 +780,7 @@ fn single_part(literal: &ast::ExprStringLiteral) -> Option<(TextRange, Name)> {
 /// to
 #[derive(Default)]
 struct Requests<'db> {
-    exposures: FxIndexMap<TextRange, Vec<FixtureExposure<'db>>>,
+    exposures: FxIndexMap<TextRange, (Name, Vec<FixtureExposure<'db>>)>,
 }
 
 impl<'db> Requests<'db> {
@@ -504,11 +789,15 @@ impl<'db> Requests<'db> {
     fn add<'a>(
         &mut self,
         range: TextRange,
+        name: &Name,
         exposures: impl IntoIterator<Item = &'a FixtureExposure<'db>>,
     ) where
         'db: 'a,
     {
-        let known = self.exposures.entry(range).or_default();
+        let (_, known) = self
+            .exposures
+            .entry(range)
+            .or_insert_with(|| (name.clone(), Vec::new()));
         for exposure in exposures {
             if !known.contains(exposure) {
                 known.push(exposure.clone());
@@ -520,9 +809,10 @@ impl<'db> Requests<'db> {
         let mut requests: Vec<_> = self
             .exposures
             .into_iter()
-            .filter(|(_, exposures)| !exposures.is_empty())
-            .map(|(range, exposures)| LiteralFixtureRequest {
+            .filter(|(_, (_, exposures))| !exposures.is_empty())
+            .map(|(range, (name, exposures))| LiteralFixtureRequest {
                 range,
+                name,
                 exposures: exposures.into_boxed_slice(),
             })
             .collect();
@@ -579,26 +869,15 @@ fn named_requests<'a, 'db>(
         let type_of = |expression: &ast::Expr| inference.try_expression_type(expression);
 
         if let Some(getfixturevalue) = getfixturevalue
-            && let Some(bound) = called_getfixturevalue(db, callee, getfixturevalue)
+            && let Some(called) = getfixturevalue_call(db, scope, call, callee, getfixturevalue)
         {
-            // `getfixturevalue(self, argname)`, called on a request or with one
-            let (argument, receiver) = if bound {
-                let receiver = match &*call.func {
-                    ast::Expr::Attribute(attribute) => Some(&*attribute.value),
-                    _ => None,
-                };
-                (call.arguments.find_argument_value("argname", 0), receiver)
-            } else {
-                (
-                    call.arguments.find_argument_value("argname", 1),
-                    call.arguments.find_argument_value("self", 0),
-                )
-            };
             requests.push(NamedRequest {
-                range: argument.map_or(call.range(), Ranged::range),
-                argument,
-                names: argument.and_then(|argument| argument_names(db, env, argument, type_of)),
-                requester: receiver.and_then(|receiver| request_owner(db, scope, receiver)),
+                range: called.argument.map_or(call.range(), Ranged::range),
+                argument: called.argument,
+                names: called
+                    .argument
+                    .and_then(|argument| argument_names(db, env, argument, type_of)),
+                requester: called.requester,
             });
             continue;
         }
@@ -622,6 +901,38 @@ fn named_requests<'a, 'db>(
         }
     }
     requests
+}
+
+/// whether `file` makes a call that may make a `usefixtures` mark of a string: the strings
+/// [`mark_strings`] reads in `file` are the arguments of calls written there, and a call that makes
+/// a `usefixtures` mark is one [`called_mark`] takes for `usefixtures` or a mark whose name cannot
+/// be told, as [`named_requests`] does
+fn may_write_usefixtures_strings<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> bool {
+    let env = ProgramEnvironment::from_file(file);
+    let index = semantic_index(db, file);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let mut calls = CallCollector::default();
+    source_order::walk_body(&mut calls, module.suite());
+    let usefixtures = usefixtures_mark_class(db, &env);
+    calls.calls.into_iter().any(|call| {
+        if !call
+            .arguments
+            .args
+            .iter()
+            .any(ast::Expr::is_string_literal_expr)
+        {
+            return false;
+        }
+        let Some(scope) = index.try_expression_scope_id(&ast::ExprRef::Call(call)) else {
+            return false;
+        };
+        let inference = infer_complete_scope_types(db, scope.to_scope_id(db, file));
+        let type_of = |expression: &ast::Expr| inference.try_expression_type(expression);
+        matches!(
+            called_mark(db, &env, usefixtures, &call.func, &type_of),
+            CalledMark::Usefixtures | CalledMark::Unknown
+        )
+    })
 }
 
 /// a request by a name that [`fixture_strings`] does not read: one whose name is not written as a
@@ -719,8 +1030,46 @@ fn request_owner<'db>(
     }
 }
 
+/// a call of pytest's `FixtureRequest.getfixturevalue`
+pub(super) struct GetfixturevalueCall<'a, 'db> {
+    /// the argument naming the fixture, `None` when the call gives none
+    pub(super) argument: Option<&'a ast::Expr>,
+    /// the test or the fixture whose `request` it is called on, when its receiver can be nothing
+    /// else (see [`request_owner`])
+    pub(super) requester: Option<FunctionType<'db>>,
+}
+
+/// what `call`, made in `scope` on a callee of type `callee`, asks of `getfixturevalue`, the
+/// definition of `FixtureRequest.getfixturevalue`, when it may call it
+pub(super) fn getfixturevalue_call<'a, 'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    call: &'a ast::ExprCall,
+    callee: Type<'db>,
+    getfixturevalue: Definition<'db>,
+) -> Option<GetfixturevalueCall<'a, 'db>> {
+    let bound = called_getfixturevalue(db, callee, getfixturevalue)?;
+    // `getfixturevalue(self, argname)`, called on a request or with one
+    let (argument, receiver) = if bound {
+        let receiver = match &*call.func {
+            ast::Expr::Attribute(attribute) => Some(&*attribute.value),
+            _ => None,
+        };
+        (call.arguments.find_argument_value("argname", 0), receiver)
+    } else {
+        (
+            call.arguments.find_argument_value("argname", 1),
+            call.arguments.find_argument_value("self", 0),
+        )
+    };
+    Some(GetfixturevalueCall {
+        argument,
+        requester: receiver.and_then(|receiver| request_owner(db, scope, receiver)),
+    })
+}
+
 /// the definition of pytest's `FixtureRequest.getfixturevalue`
-fn getfixturevalue_definition<'db>(
+pub(super) fn getfixturevalue_definition<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
 ) -> Option<Definition<'db>> {
@@ -737,7 +1086,7 @@ fn getfixturevalue_definition<'db>(
 
 /// whether `callee` may be pytest's `FixtureRequest.getfixturevalue`, `getfixturevalue`: `true`
 /// when bound to a request, `false` when the request is passed to it
-fn called_getfixturevalue<'db>(
+pub(super) fn called_getfixturevalue<'db>(
     db: &'db dyn Db,
     callee: Type<'db>,
     getfixturevalue: Definition<'db>,

@@ -31,9 +31,9 @@ use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind};
 use ty_python_semantic::{
     Db as SemanticDb, FixtureExposure, FixtureNameSource, HasDefinition, ImportAliasResolution,
-    ResolvedDefinition, SemanticModel, fixture_bindings_for_parameter,
-    fixture_exposures_for_definition, literal_fixture_requests, pytest_global_plugin_files,
-    pytest_registered_plugin_files,
+    LiteralFixtureRequest, ResolvedDefinition, SemanticModel, fixture_bindings_for_parameter,
+    fixture_exposures_for_definition, indirect_fixture_requests, literal_fixture_requests,
+    pytest_global_plugin_files, pytest_registered_plugin_files,
 };
 
 /// Salsa snapshots coordinate clone and drop through shared state. For cached files that don't
@@ -635,11 +635,27 @@ impl<'db> FixtureReferenceTarget<'db> {
 
     /// Creates a reference target from a fixture exposure.
     pub(crate) fn from_exposure(db: &'db dyn SemanticDb, exposure: &FixtureExposure<'db>) -> Self {
+        Self::from_exposures(db, exposure.name(), std::slice::from_ref(exposure))
+    }
+
+    /// a target of the fixtures a request of `name` finds through `exposures`
+    pub(crate) fn from_exposures(
+        db: &'db dyn SemanticDb,
+        name: &Name,
+        exposures: &[FixtureExposure<'db>],
+    ) -> Self {
         let mut resolution = FixtureReferenceResolution::default();
-        collect_fixture_reference_roots(db, exposure, &mut FxHashSet::default(), &mut resolution);
+        for exposure in exposures {
+            collect_fixture_reference_roots(
+                db,
+                exposure,
+                &mut FxHashSet::default(),
+                &mut resolution,
+            );
+        }
 
         Self {
-            name: exposure.name().clone(),
+            name: name.clone(),
             resolution,
         }
     }
@@ -1110,8 +1126,9 @@ impl<'a> LocalReferencesFinder<'a> {
             })
     }
 
-    /// checks a string literal that may ask pytest for the target fixture by name: an argument of
-    /// a `usefixtures` mark or of `request.getfixturevalue`
+    /// checks a string literal that may name the target fixture: an argument of a `usefixtures`
+    /// mark or of `request.getfixturevalue`, which asks pytest for it, or the `argnames` of a
+    /// `parametrize` mark that passes the names to the fixtures
     fn check_fixture_request_literal(&mut self, string_expr: &ast::ExprStringLiteral) {
         let Some(fixture_resolution) = &self.search.fixture_resolution else {
             return;
@@ -1119,34 +1136,52 @@ impl<'a> LocalReferencesFinder<'a> {
         let [part] = string_expr.value.as_slice() else {
             return;
         };
-        if !fixture_resolution.names.contains(part.value.as_ref()) {
-            return;
-        }
-        let range = ast::StringLikePart::String(part).content_range();
+        let content = ast::StringLikePart::String(part).content_range();
         let db = self.model.db();
-        let Some(request) = literal_fixture_requests(db, self.model.program_file())
-            .iter()
-            .find(|request| request.range() == range)
-        else {
-            return;
-        };
-        let mut resolution = FixtureReferenceResolution::default();
-        for exposure in request.exposures() {
-            collect_fixture_reference_roots(
-                db,
-                exposure,
-                &mut FxHashSet::default(),
-                &mut resolution,
+        let file = self.model.program_file();
+        let mut named: Vec<&LiteralFixtureRequest<'_>> = Vec::new();
+        if fixture_resolution.names.contains(part.value.as_ref()) {
+            named.extend(
+                literal_fixture_requests(db, file)
+                    .iter()
+                    .find(|request| request.range() == content),
             );
         }
-        if resolution.roots.is_disjoint(&fixture_resolution.roots) {
-            return;
+        // a name passed to a fixture is no request of its own, and a fixture passed one is not
+        // renamed (see `FixtureRenameConflict::PassedIndirectly`)
+        if !matches!(
+            self.mode,
+            ReferencesMode::Rename | ReferencesMode::RenameMultiFile
+        ) && fixture_resolution
+            .names
+            .iter()
+            .any(|name| part.value.contains(name.as_str()))
+        {
+            named.extend(
+                indirect_fixture_requests(db, file)
+                    .iter()
+                    .filter(|request| content.contains_range(request.range())),
+            );
         }
-        self.references.push(ReferenceTarget::new(
-            self.model.file(),
-            range,
-            ReferenceKind::Other,
-        ));
+        for request in named {
+            let mut resolution = FixtureReferenceResolution::default();
+            for exposure in request.exposures() {
+                collect_fixture_reference_roots(
+                    db,
+                    exposure,
+                    &mut FxHashSet::default(),
+                    &mut resolution,
+                );
+            }
+            if resolution.roots.is_disjoint(&fixture_resolution.roots) {
+                continue;
+            }
+            self.references.push(ReferenceTarget::new(
+                self.model.file(),
+                request.range(),
+                ReferenceKind::Other,
+            ));
+        }
     }
 
     /// Checks a string literal that may be an entry in a class's `__slots__`.

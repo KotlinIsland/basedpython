@@ -1,6 +1,7 @@
 use crate::annotation_expression::is_in_annotation_expression;
 use crate::declaration::{Declaration, DeclaredKind, declared_definitions, single_declaration};
 use crate::docstring::{Docstring, DocstringFragment};
+use crate::fixture_strings::fixture_string_at;
 use crate::goto::{
     Definitions, GotoTarget, docstring_for_call_definition, docstring_for_parameter_field,
     find_goto_target, find_goto_target_impl,
@@ -47,6 +48,21 @@ fn hover_inner<'db>(
 ) -> Option<RangedValue<Hover<'db>>> {
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let model = SemanticModel::new(db, file);
+
+    // a string naming a pytest fixture shows the fixture pytest finds for it
+    if let Some(fixture) = fixture_string_at(db, file, offset)
+        && let contents = fixture.hover_contents(db)
+        && !contents.is_empty()
+    {
+        return Some(RangedValue {
+            range: FileRange::new(file.file(db), fixture.range()),
+            value: Hover {
+                program_file: file,
+                type_params_in_scope: Vec::new(),
+                contents,
+            },
+        });
+    }
 
     // a format spec is text rather than code, so it has no goto target of its
     // own and has to be recognised before one is looked for
@@ -849,6 +865,153 @@ mod tests {
             .snapshot_filter("  \n", "<HB>\n")
             .source("main.py", source)
             .build()
+    }
+
+    /// a string naming a fixture shows what the fixture pytest finds for it provides, and what its
+    /// function documents
+    #[test]
+    fn hover_fixture_named_by_a_string() {
+        let test = crate::goto_definition::test::pytest_cursor_test_builder()
+            .source(
+                "conftest.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def database() -> str:
+                    """the conftest's database"""
+                    return ""
+                "#,
+            )
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def database() -> int:
+                    """the module's database"""
+                    return 1
+
+                @pytest.mark.usefixtures("data<CURSOR>base")
+                def test_query(): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.hover(), @r#"
+        int
+        ---------------------------------------------
+        the module's database
+
+        ---------------------------------------------
+        ```python
+        int
+        ```
+        ---
+        the module's database
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/test_example.py:9:27
+          |
+        9 | @pytest.mark.usefixtures("database")
+          |                           ^^^^-^^^
+          |                           |   |
+          |                           |   Cursor offset
+          |                           source
+        "#);
+    }
+
+    /// a string a test collected under two nodes asks for each finds a fixture under, shows each
+    /// one's docs
+    #[test]
+    fn hover_fixture_named_by_a_string_under_several_nodes() {
+        let test = crate::goto_definition::test::pytest_cursor_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                class Base:
+                    @pytest.mark.usefixtures("<CURSOR>backend")
+                    def test_query(self): ...
+
+                class TestSqlite(Base):
+                    @pytest.fixture
+                    def backend(self) -> int:
+                        """an in-memory database"""
+                        return 1
+
+                class TestPostgres(Base):
+                    @pytest.fixture
+                    def backend(self) -> str:
+                        """a database server"""
+                        return ""
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.hover(), @r#"
+        int | str
+        ---------------------------------------------
+        an in-memory database
+
+        ---------------------------------------------
+        a database server
+
+        ---------------------------------------------
+        ```python
+        int | str
+        ```
+        ---
+        an in-memory database
+        ---
+        a database server
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/test_example.py:5:31
+          |
+        5 |     @pytest.mark.usefixtures("backend")
+          |                               -^^^^^^
+          |                               |
+          |                               source
+          |                               Cursor offset
+        "#);
+    }
+
+    /// a name a `parametrize` mark passes a test directly is the mark's value, which
+    /// `getfixturevalue` gives too, though no fixture is looked up for it
+    #[test]
+    fn hover_getfixturevalue_string_of_a_parametrized_name() {
+        let test = crate::goto_definition::test::pytest_cursor_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.mark.parametrize("value", [1, 2])
+                def test_value(value, request):
+                    request.getfixturevalue("<CURSOR>value")
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.hover(), @r#"
+        Literal[1, 2]
+        ---------------------------------------------
+        ```python
+        Literal[1, 2]
+        ```
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/test_example.py:6:30
+          |
+        6 |     request.getfixturevalue("value")
+          |                              -^^^^
+          |                              |
+          |                              source
+          |                              Cursor offset
+        "#);
     }
 
     #[test]

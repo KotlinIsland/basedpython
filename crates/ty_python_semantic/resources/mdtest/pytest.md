@@ -2829,6 +2829,379 @@ def test_dynamic(request) -> None:
     request.getfixturevalue("impl")
 ```
 
+## A fixture named by a string
+
+A test also asks for a fixture by naming it in a string: an argument of a `usefixtures` mark, which
+pytest looks up for each test the mark applies to as it looks up a parameter of the test, and the
+argument of `request.getfixturevalue`, which it looks up as the call runs, from the node the test is
+collected under, for the test or the fixture whose `request` it is:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureLookupError as FixtureLookupError
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureLookupError(LookupError): ...
+
+class FixtureRequest:
+    param: Any
+    fixturenames: list[str]
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def base() -> str:
+    return ""
+```
+
+A name pytest finds no fixture of is reported as a parameter of that name would be. pytest fails the
+test a mark applies to as it sets it up, and the call as it runs:
+
+`test_unknown.py`:
+
+```py
+import pytest
+
+pytestmark = pytest.mark.usefixtures("module_wide")  # error: [unknown-fixture] "No fixture named `module_wide` is defined"
+
+@pytest.mark.usefixtures("base", "nosuch")  # error: [unknown-fixture] "No fixture named `nosuch` is defined"
+def test_marked() -> None: ...
+
+@pytest.mark.usefixtures("on_class")  # error: [unknown-fixture] "No fixture named `on_class` is defined"
+class TestMarked:
+    pytestmark = [pytest.mark.usefixtures("in_class")]  # error: [unknown-fixture] "No fixture named `in_class` is defined"
+
+    def test_method(self) -> None: ...
+
+def test_called(request) -> None:
+    request.getfixturevalue("base")  # ok
+    request.getfixturevalue("missing")  # error: [unknown-fixture] "No fixture named `missing` is defined"
+```
+
+`request.getfixturevalue` returns what the fixture provides, the type a parameter of the name is
+given. Only a name written as a string is looked up, on the `request` pytest gives a test or a
+fixture, wherever in it the call is made. The `request` a helper is handed may be any test's:
+
+`test_typed.py`:
+
+```py
+import pytest
+
+def test_typed(request) -> None:
+    reveal_type(request.getfixturevalue("base"))  # revealed: str
+    reveal_type(request.getfixturevalue("request"))  # revealed: FixtureRequest
+    load = lambda: request.getfixturevalue("base")
+    reveal_type(load())  # revealed: str
+
+NAME: str = "base"
+
+def test_unread(request) -> None:
+    reveal_type(request.getfixturevalue(NAME))  # revealed: Any
+
+def helper(request: pytest.FixtureRequest) -> None:
+    reveal_type(request.getfixturevalue("base"))  # revealed: Any
+    request.getfixturevalue("missing")  # ok
+```
+
+A name a `parametrize` mark passes the test directly is given the mark's value, as the parameter is:
+
+`test_parametrized.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("x", [1, 2])
+def test_parametrized(x, request) -> None:
+    reveal_type(request.getfixturevalue("x"))  # revealed: Literal[1, 2]
+```
+
+A fixture that overrides another of its name finds it when it asks for its own name, and the one a
+nearer module gives is found over the conftest's:
+
+`test_override.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def base(request) -> int:
+    reveal_type(request.getfixturevalue("base"))  # revealed: str
+    return 1
+
+@pytest.fixture
+def derived(request):
+    request.getfixturevalue("absent")  # error: [unknown-fixture] "No fixture named `absent` is defined"
+    return request.getfixturevalue("base")
+
+@pytest.mark.usefixtures("base")
+def test_derived(derived) -> None:
+    reveal_type(derived)  # revealed: int
+```
+
+A test collected under several nodes is reported where one of them finds no fixture of the name,
+though another does:
+
+`test_abstract.py`:
+
+```py
+import pytest
+
+class TestAbstract:
+    # error: [unknown-fixture] "No fixture named `only_in_subclass` is defined for the test collected under `test_abstract.py::TestAbstract`"
+    @pytest.mark.usefixtures("only_in_subclass")
+    def test_marked(self) -> None: ...
+    def test_called(self, request) -> None:
+        # error: [unknown-fixture] "No fixture named `only_in_subclass` is defined for the test collected under `test_abstract.py::TestAbstract`"
+        reveal_type(request.getfixturevalue("only_in_subclass"))  # revealed: int
+
+class TestConcrete(TestAbstract):
+    @pytest.fixture
+    def only_in_subclass(self) -> int:
+        return 1
+```
+
+`request.getfixturevalue` raises `FixtureLookupError` where it finds no fixture, at the call, which
+code may catch or may not reach, so a call is reported only where the failure certainly fails the
+test: the call runs whenever the function runs on past what comes before it, in no `try` or `with`,
+and pytest does not expect the test to fail, as an `xfail` mark has it do:
+
+`test_escapes.py`:
+
+```py
+import pytest
+
+def test_caught(request) -> None:
+    try:
+        request.getfixturevalue("caught")  # ok
+    except pytest.FixtureLookupError:
+        pass
+
+def test_guarded(request) -> None:
+    if "guarded" in request.fixturenames:
+        request.getfixturevalue("guarded")  # ok
+    found = "either" in request.fixturenames and request.getfixturevalue("either")  # ok
+
+EARLY: bool = True
+
+def test_returns_first(request) -> None:
+    if EARLY:
+        return
+    request.getfixturevalue("late")  # ok
+
+def test_nested(request) -> None:
+    load = lambda: request.getfixturevalue("deferred")  # ok
+
+@pytest.mark.xfail(raises=pytest.FixtureLookupError)
+def test_expected(request) -> None:
+    request.getfixturevalue("expected")  # ok
+```
+
+pytest refuses to set a fixture declared with `params` up for a test that does not parametrize it,
+which it does only for a name the test asks for before it runs:
+
+`test_params.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=[1, "a"])
+def choice(request):
+    return request.param
+
+def test_outside(request) -> None:
+    # error: [unknown-fixture] "Fixture `choice` declares `params`, but the test does not parametrize it"
+    reveal_type(request.getfixturevalue("choice"))  # revealed: Any
+
+def test_inside(request, choice) -> None:
+    reveal_type(request.getfixturevalue("choice"))  # revealed: Literal[1, "a"]
+```
+
+A name a module's `pytestmark` parametrizes is given its values, as the parameter is:
+
+`test_module_parametrized.py`:
+
+```py
+import pytest
+
+pytestmark = pytest.mark.parametrize("ratio", [1.5])
+
+def test_ratio(request, ratio) -> None:
+    reveal_type(request.getfixturevalue("ratio"))  # revealed: float
+    reveal_type(ratio)  # revealed: float
+```
+
+A test whose marks come from something besides the marks written above it may be parametrized by the
+names its strings ask for, so they are not reported: a module that applies a mark to what it binds
+the test to, or a decorator that applies one. Neither is a parameter of such a test:
+
+`test_marked_later.py`:
+
+```py
+import pytest
+
+@pytest.mark.usefixtures("rebound")  # ok
+def test_rebound(request) -> None:
+    request.getfixturevalue("rebound")  # ok
+
+test_rebound = pytest.mark.parametrize("rebound", [5])(test_rebound)
+
+def parametrizing(function):
+    return pytest.mark.parametrize("decorated", [4])(function)
+
+@parametrizing
+@pytest.mark.usefixtures("decorated")  # ok
+def test_decorated(request, decorated) -> None:  # ok
+    request.getfixturevalue("decorated")  # ok
+```
+
+pytest gives a fixture what it asks for against the fixtures it is setting up as it asks: a fixture
+asked for by a fixture that overrides another of its name is given the overridden one when it asks
+for that name, as the overriding one is still being set up. A request that may be made so is left
+untyped, by a parameter or by `getfixturevalue`, and so is one that takes part in a cycle, which
+pytest refuses:
+
+`test_chain.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def helper(request):
+    reveal_type(request.getfixturevalue("base"))  # revealed: Any
+    return 1
+
+@pytest.fixture
+def helper_parameter(base):
+    reveal_type(base)  # revealed: base@helper_parameter
+    return 1
+
+@pytest.fixture
+def base(helper, helper_parameter) -> int:
+    return 1
+
+def test_chain(base) -> None: ...
+@pytest.fixture
+def ping(request):
+    return [request.getfixturevalue("pong")]
+
+@pytest.fixture
+def pong(request):
+    return request.getfixturevalue("ping")
+
+def test_cycle(request) -> None:
+    reveal_type(request.getfixturevalue("pong"))  # revealed: Any
+```
+
+A string of a class's mark asks for the tests of each class that collects them, and is reported
+naming the node pytest finds no fixture under:
+
+`test_shared_mark.py`:
+
+```py
+import pytest
+
+class Mixin:
+    # error: [unknown-fixture] "No fixture named `mixed` is defined for the test collected under `test_shared_mark.py::TestWithout`"
+    pytestmark = pytest.mark.usefixtures("mixed")
+
+class TestWith(Mixin):
+    @pytest.fixture
+    def mixed(self) -> int:
+        return 1
+
+    def test_with(self) -> None: ...
+
+class TestWithout(Mixin):
+    def test_without(self) -> None: ...
+```
+
+A `.by` module names fixtures the same way:
+
+`test_based.by`:
+
+```by
+import pytest
+
+@pytest.mark.usefixtures("nosuch")  # error: [unknown-fixture] "No fixture named `nosuch` is defined"
+def test_marked() -> None: ...
+
+def test_called(request) -> None:
+    reveal_type(request.getfixturevalue("base"))  # revealed: str
+```
+
 ## A test module another names as a plugin gives its fixtures there
 
 A session that registers a test module as a plugin, as `pytest_plugins` in a `conftest.py` does,

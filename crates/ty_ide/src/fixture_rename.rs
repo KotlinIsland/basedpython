@@ -86,11 +86,10 @@ pub(crate) fn fixture_at_offset<'db>(
         .iter()
         .find(|request| request.range().contains_inclusive(offset))
     {
-        let name = &source_text(db, file.file(db))[request.range()];
         let exposures: Vec<FixtureExposure<'db>> = request
             .exposures()
             .iter()
-            .filter(|exposure| exposure.name() == name)
+            .filter(|exposure| exposure.name() == request.name())
             .cloned()
             .collect();
         return checked(db, file, &exposures, request.range());
@@ -403,6 +402,10 @@ fn refusal(
         ),
         FixtureRenameConflict::PassedIndirectly(request) => format!(
             "a `parametrize` mark of the test at `{}` passes `{old}` to it with `indirect`",
+            place(*request)
+        ),
+        FixtureRenameConflict::Escaped(request) => format!(
+            "`{}` names `{old}` with escapes, which the rename would not keep",
             place(*request)
         ),
         FixtureRenameConflict::Undetermined(Some(request)) => format!(

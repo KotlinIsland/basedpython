@@ -42,8 +42,9 @@ pub use self::dedicated::pytest::{
     PytestTest, TestCase, autouse_fixtures_of_tests, collected_pytest_tests,
     collected_unittest_tests, fixture_bindings_for_parameter, fixture_exposures_for_definition,
     fixture_parameter_completions, fixture_rename_conflict, fixture_rename_conflict_in_file,
-    fixture_string_completions, is_autouse_fixture, is_collected_by_pytest,
-    is_pytest_mark_generator, literal_fixture_requests, nearest_pytest_configuration,
+    fixture_string_completions, indirect_fixture_requests, is_autouse_fixture,
+    is_collected_by_pytest, is_pytest_mark_generator, literal_fixture_request_type,
+    literal_fixture_requests, literal_fixture_string_at, nearest_pytest_configuration,
     parameter_request, parametrize_mark, pytest_collection_errors, pytest_global_plugin_files,
     pytest_markers, pytest_registered_plugin_files, pytest_run_may_collect, pytest_test_cases,
     pytest_tests_in_file, unread_fixture_request_conflict,
@@ -370,6 +371,9 @@ pub(crate) fn check_types_with(
     // basedpython: what pytest refuses as it collects a test module is read off every node it
     // collects a test under, which may be a class the test is not defined in
     dedicated::pytest::report_collection_failures(db, file, &mut diagnostics);
+    // basedpython: a `usefixtures` mark of a class or a module applies to tests it does not
+    // decorate, each under the nodes it applies to them under
+    dedicated::pytest::report_unknown_fixture_strings(db, file, &mut diagnostics);
 
     diagnostics.extend_diagnostics(
         index

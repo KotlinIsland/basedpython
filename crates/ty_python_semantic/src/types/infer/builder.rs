@@ -258,6 +258,7 @@ mod named_tuple;
 mod new_class;
 mod paramspec_validation;
 mod post_inference;
+mod pytest_fixture_value;
 mod return_value_use;
 mod subscript;
 mod suspicious_conditions;
@@ -13404,6 +13405,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.infer_call_expression_inner(call_expression, callable_type, call_expression_tcx);
         let return_type = self
             .django_queryset_manager(call_expression, callable_type, return_type)
+            .unwrap_or(return_type);
+        let return_type = self
+            .pytest_fixture_value(call_expression, callable_type)
             .unwrap_or(return_type);
         self.basedpython_exact_construction(callable_type, return_type)
     }

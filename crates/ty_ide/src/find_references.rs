@@ -1,3 +1,4 @@
+use crate::fixture_strings::fixture_string_at;
 use crate::goto::find_goto_target;
 use crate::references::{FixtureReferenceTarget, ReferencesMode, references, references_to_each};
 use crate::{Db, ReferenceTarget};
@@ -34,6 +35,12 @@ pub fn find_references(
     if let Some(target) = explicit_fixture_name_at_offset(&model, &module, offset) {
         return target.references(db, file, mode);
     }
+    // so does a string that asks for a fixture, whose requests are searched for
+    if let Some(fixture) = fixture_string_at(db, file, offset)
+        && let Some(references) = fixture.references(db, mode)
+    {
+        return Some(references);
+    }
 
     // Get the definitions for the symbol at the cursor position
     let goto_target = find_goto_target(&model, &module, offset)?;
@@ -64,6 +71,11 @@ pub(crate) fn find_references_to_each(
     for (index, &offset) in offsets.iter().enumerate() {
         if let Some(target) = explicit_fixture_name_at_offset(&model, &module, offset) {
             found[index] = target.references(db, file, mode);
+            goto_targets.push(None);
+        } else if let Some(references) =
+            fixture_string_at(db, file, offset).and_then(|fixture| fixture.references(db, mode))
+        {
+            found[index] = Some(references);
             goto_targets.push(None);
         } else {
             goto_targets.push(find_goto_target(&model, &module, offset));
@@ -3847,6 +3859,92 @@ class C:
         5 | def test_plain(request):
         6 |     request.getfixturevalue("resource")
           |                              --------
+        "#);
+    }
+
+    /// a search from a string that asks for a fixture finds every request of the fixture pytest
+    /// finds for it, as one from a parameter of its name does, and leaves out those of a fixture
+    /// it overrides
+    #[test]
+    fn references_from_a_string_requesting_a_fixture() {
+        let mut builder = pytest_cursor_test_builder();
+        builder
+            .source(
+                "conftest.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def resource(): ...
+
+                def test_conftest(resource): ...
+                "#,
+            )
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def resource(): ...
+
+                @pytest.mark.usefixtures("<CURSOR>resource")
+                def test_marked(): ...
+
+                def test_parameter(resource): ...
+
+                def test_dynamic(request):
+                    request.getfixturevalue("resource")
+                "#,
+            );
+
+        assert_snapshot!(builder.build().references(), @r#"
+        info[references]: Found 4 references
+          --> src/test_example.py:5:5
+           |
+         5 | def resource(): ...
+           |     --------
+         6 |
+         7 | @pytest.mark.usefixtures("resource")
+           |                           --------
+         8 | def test_marked(): ...
+         9 |
+        10 | def test_parameter(resource): ...
+           |                    --------
+        11 |
+        12 | def test_dynamic(request):
+        13 |     request.getfixturevalue("resource")
+           |                              --------
+        "#);
+    }
+
+    /// a name a `parametrize` mark passes to a fixture with `indirect` names that fixture, so a
+    /// search from it finds the fixture's requests, and one from the fixture finds the name
+    #[test]
+    fn references_of_a_fixture_passed_indirectly() {
+        let test = pytest_cursor_test(
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def number(request): ...
+
+            @pytest.mark.parametrize("num<CURSOR>ber", [1], indirect=True)
+            def test_use(number): ...
+            "#,
+        );
+
+        assert_snapshot!(test.references(), @r#"
+        info[references]: Found 3 references
+         --> src/test_example.py:5:5
+          |
+        5 | def number(request): ...
+          |     ------
+        6 |
+        7 | @pytest.mark.parametrize("number", [1], indirect=True)
+          |                           ------
+        8 | def test_use(number): ...
+          |              ------
         "#);
     }
 

@@ -732,6 +732,63 @@ fn may_hand_on<'db>(
     false
 }
 
+/// whether a fixture declares `params`, with which pytest refuses to set it up for a test that
+/// does not parametrize it (`FixtureRequest._compute_fixture_value`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParamsDeclaration {
+    /// it declares none, or `params=None`
+    None,
+    /// it declares a list or a tuple of them
+    Certain,
+    /// it may declare some
+    Maybe,
+}
+
+impl ParamsDeclaration {
+    /// what one of two fixtures that are equally viable declares
+    pub(super) fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, Self::None) => Self::None,
+            (Self::Certain, Self::Certain) => Self::Certain,
+            _ => Self::Maybe,
+        }
+    }
+}
+
+/// whether the fixture `definition` declares `params`
+pub(super) fn params_declaration<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> ParamsDeclaration {
+    let DefinitionKind::Function(_) = definition.kind(db) else {
+        return ParamsDeclaration::Maybe;
+    };
+    let parsed = parsed_module(db, definition.python_file(db)).load(db);
+    let Some(decorator) = fixture_decorator(db, definition, &parsed) else {
+        return ParamsDeclaration::Maybe;
+    };
+    let FixtureDecorator::Called(arguments) = decorator else {
+        return ParamsDeclaration::None;
+    };
+    if arguments
+        .keywords
+        .iter()
+        .any(|keyword| keyword.arg.is_none())
+    {
+        return ParamsDeclaration::Maybe;
+    }
+    // `params` is keyword-only
+    match arguments
+        .find_keyword("params")
+        .map(|keyword| &keyword.value)
+    {
+        None => ParamsDeclaration::None,
+        Some(params) if params.is_none_literal_expr() => ParamsDeclaration::None,
+        Some(ast::Expr::List(_) | ast::Expr::Tuple(_)) => ParamsDeclaration::Certain,
+        Some(_) => ParamsDeclaration::Maybe,
+    }
+}
+
 /// the `params` a fixture declares
 enum DeclaredParams<'db> {
     None,

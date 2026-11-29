@@ -1,4 +1,5 @@
 use crate::django_template::django_string_definition;
+use crate::fixture_strings::fixture_string_at;
 use crate::goto::{django_lookup_definitions, find_goto_target};
 use crate::pytest_markers::named_marker_registrations;
 use crate::{Db, NavigationTarget, NavigationTargets, RangedValue};
@@ -25,6 +26,13 @@ pub fn goto_definition(
     // for one is whatever `str` is — which is never where the user wanted to go
     if let Some(named) = django_string_definition(db, file.file(db), &module, offset) {
         return Some(named);
+    }
+
+    // a string naming a pytest fixture goes to the fixture pytest finds for it
+    if let Some(fixture) = fixture_string_at(db, file, offset)
+        && let Some(targets) = fixture.goto_definition(db)
+    {
+        return Some(targets);
     }
 
     let model = SemanticModel::new(db, file);
@@ -163,7 +171,7 @@ def f(items):
         ");
     }
 
-    fn pytest_cursor_test_builder() -> SitePackagesCursorTestBuilder {
+    pub(crate) fn pytest_cursor_test_builder() -> SitePackagesCursorTestBuilder {
         let mut builder = CursorTest::builder().with_site_packages();
         builder
             .site_packages(
@@ -190,6 +198,9 @@ def f(items):
                     *,
                     name: str | None = ...,
                 ) -> Any: ...
+
+                class FixtureRequest:
+                    def getfixturevalue(self, argname: str) -> Any: ...
                 "#,
             )
             .site_packages(
@@ -418,6 +429,267 @@ def f(items):
         5 | def v(request): ...
           |     -
         ");
+    }
+
+    /// a `usefixtures` string goes to the fixture pytest finds for the test, the module's over the
+    /// conftest's it overrides
+    #[test]
+    fn goto_definition_of_usefixtures_string_uses_nearest_fixture() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "conftest.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def database(): ...
+                "#,
+            )
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def database(database): ...
+
+                @pytest.mark.usefixtures("data<CURSOR>base")
+                def test_query(): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:7:27
+          |
+        7 | @pytest.mark.usefixtures("database")
+          |                           ^^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/test_example.py:5:5
+          |
+        5 | def database(database): ...
+          |     --------
+        "#);
+    }
+
+    /// a fixture asking `getfixturevalue` for its own name is given the fixture it overrides
+    #[test]
+    fn goto_definition_of_getfixturevalue_string_in_overriding_fixture() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "conftest.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def database(): ...
+                "#,
+            )
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def database(request):
+                    return request.getfixturevalue("data<CURSOR>base")
+
+                def test_query(database): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:6:37
+          |
+        6 |     return request.getfixturevalue("database")
+          |                                     ^^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/conftest.py:5:5
+          |
+        5 | def database(): ...
+          |     --------
+        "#);
+    }
+
+    /// a test pytest collects under two classes that give it different fixtures of the name goes
+    /// to both
+    #[test]
+    fn goto_definition_of_usefixtures_string_under_several_nodes() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                class Base:
+                    @pytest.mark.usefixtures("back<CURSOR>end")
+                    def test_query(self): ...
+
+                class TestSqlite(Base):
+                    @pytest.fixture
+                    def backend(self): ...
+
+                class TestPostgres(Base):
+                    @pytest.fixture
+                    def backend(self): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:5:31
+          |
+        5 |     @pytest.mark.usefixtures("backend")
+          |                               ^^^^^^^ Clicking here
+        info: Found 2 definitions
+          --> src/test_example.py:10:9
+           |
+        10 |     def backend(self): ...
+           |         -------
+        11 |
+        12 | class TestPostgres(Base):
+        13 |     @pytest.fixture
+        14 |     def backend(self): ...
+           |         -------
+        "#);
+    }
+
+    /// a name a `parametrize` mark passes to a fixture with `indirect` goes to that fixture
+    #[test]
+    fn goto_definition_of_indirect_argname() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def number(request): ...
+
+                @pytest.mark.parametrize("label, num<CURSOR>ber", [("a", 1)], indirect=["number"])
+                def test_use(label, number): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:7:34
+          |
+        7 | @pytest.mark.parametrize("label, number", [("a", 1)], indirect=["number"])
+          |                                  ^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/test_example.py:5:5
+          |
+        5 | def number(request): ...
+          |     ------
+        "#);
+    }
+
+    /// a name an `indirect` list gives is a name the mark passes to the fixture
+    #[test]
+    fn goto_definition_of_name_an_indirect_list_gives() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def number(request): ...
+
+                @pytest.mark.parametrize("number", [1], indirect=["<CURSOR>number"])
+                def test_use(number): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:7:52
+          |
+        7 | @pytest.mark.parametrize("number", [1], indirect=["number"])
+          |                                                    ^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/test_example.py:5:5
+          |
+        5 | def number(request): ...
+          |     ------
+        "#);
+    }
+
+    /// a string written with escapes names the fixture its value spells
+    #[test]
+    fn goto_definition_of_escaped_usefixtures_string() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def base(): ...
+
+                @pytest.mark.usefixtures("<CURSOR>ba\x73e")
+                def test_use(): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:7:27
+          |
+        7 | @pytest.mark.usefixtures("ba/x73e")
+          |                           ^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/test_example.py:5:5
+          |
+        5 | def base(): ...
+          |     ----
+        "#);
+    }
+
+    #[test]
+    fn goto_definition_of_usefixtures_string_in_by_module() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "conftest.by",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def from_by() -> int:
+                    return 1
+                "#,
+            )
+            .source(
+                "test_example.by",
+                r#"
+                import pytest
+
+                def test_use(request):
+                    request.getfixturevalue("from<CURSOR>_by")
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/test_example.by:5:30
+          |
+        5 |     request.getfixturevalue("from_by")
+          |                              ^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/conftest.by:5:5
+          |
+        5 | def from_by() -> int:
+          |     -------
+        "#);
     }
 
     /// a name a `pytest_generate_tests` hook parametrizes directly gets a fixture of its own, which

@@ -1,0 +1,396 @@
+//! what `request.getfixturevalue("name")` returns, and where it certainly fails
+//!
+//! pytest looks the name up as the call runs, from the node the test is collected under, as it
+//! looks up a parameter of that name of the test or the fixture whose `request` it is
+//! (`FixtureRequest._get_active_fixturedef`). a name a `parametrize` mark passes the test directly
+//! is the mark's value
+//!
+//! where it finds no fixture it raises `FixtureLookupError` at the call, which code may catch, so
+//! a call is reported only where that certainly fails the test: the call runs whenever the
+//! function runs on past what comes before it, outside any `try` and any `with`, and pytest does
+//! not expect the test to fail, as an `xfail` mark has it do
+//!
+//! ```py
+//! def test_query(request):
+//!     request.getfixturevalue("missing")  # fails the test
+//!     try:
+//!         request.getfixturevalue("optional")  # caught
+//!     except pytest.FixtureLookupError:
+//!         pass
+//! ```
+
+use ruff_db::parsed::parsed_module;
+use ruff_python_ast::name::Name;
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::{self as ast};
+use ruff_text_size::{Ranged, TextRange};
+use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
+use ty_python_core::semantic_index;
+
+use super::chains::may_ask_for;
+use super::closure::fixture_closure;
+use super::fixtures::fixture_declaration;
+use super::nodes::{NodeTests, fixture_may_be_used, fixture_nodes, module_collection, test_nodes};
+use super::values::{ParamsDeclaration, direct_values, params_declaration};
+use super::{
+    FixtureLookup, FixtureResolution, UnknownFixture, literal_requests, lookup_fixture,
+    marks_may_be_unread, may_be_xfailed, missing_under, parametrized_names, passed_type,
+    resolution_of, values,
+};
+use crate::Db;
+use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
+use crate::types::{FunctionType, ProgramEnvironment, Type};
+
+/// what pytest gives a call of `FixtureRequest.getfixturevalue` that names a fixture with a string
+pub(in crate::types) struct FixtureValueRequest<'db> {
+    /// the string naming the fixture: the range of its content, or of the whole string where it is
+    /// written in several parts
+    pub(in crate::types) range: TextRange,
+    pub(in crate::types) name: Name,
+    /// the type of what it returns, `None` where the checker cannot tell
+    pub(in crate::types) ty: Option<Type<'db>>,
+    /// how pytest certainly fails the call, where it does
+    pub(in crate::types) unknown: Option<UnknownFixture<'db>>,
+}
+
+/// what pytest gives `call`, made in `scope` on a callee of type `callee`, when it calls
+/// `FixtureRequest.getfixturevalue` on the `request` pytest gives a test or a fixture, with a
+/// string literal (see the module docs)
+pub(in crate::types) fn fixture_value_request<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    scope: ScopeId<'db>,
+    call: &ast::ExprCall,
+    callee: Type<'db>,
+) -> Option<FixtureValueRequest<'db>> {
+    if !may_be_getfixturevalue(db, callee) {
+        return None;
+    }
+    let getfixturevalue = literal_requests::getfixturevalue_definition(db, env)?;
+    let called = literal_requests::getfixturevalue_call(db, scope, call, callee, getfixturevalue)?;
+    let function = called.requester?;
+    let ast::Expr::StringLiteral(literal) = called.argument? else {
+        return None;
+    };
+    let name = Name::new(literal.value.to_str());
+    let range = match literal.value.as_slice() {
+        [part] => ast::StringLikePart::String(part).content_range(),
+        _ => literal.range(),
+    };
+    let value = named_value(db, env, function, &name, || {
+        lookup_fixture(db, function, &name).clone()
+    });
+    let unknown = value
+        .failure
+        .filter(|_| fails_where_called(db, function, scope, call));
+    Some(FixtureValueRequest {
+        range,
+        name,
+        ty: value.ty,
+        unknown,
+    })
+}
+
+/// whether `callee` may be pytest's `FixtureRequest.getfixturevalue`, read by its name: every call
+/// of every module is asked about, and only a function of this name may be it
+fn may_be_getfixturevalue<'db>(db: &'db dyn Db, callee: Type<'db>) -> bool {
+    let elements = match callee {
+        Type::Union(union) => union.elements(db).to_vec(),
+        Type::Intersection(intersection) => intersection.positive(db).iter().copied().collect(),
+        callee => vec![callee],
+    };
+    elements.into_iter().any(|element| {
+        let function = match element {
+            Type::FunctionLiteral(function) => Some(function),
+            Type::BoundMethod(method) => method.function(db),
+            _ => None,
+        };
+        function.is_some_and(|function| function.name(db) == "getfixturevalue")
+    })
+}
+
+/// whether `callee` is pytest's `FixtureRequest.getfixturevalue`, which pytest documents calling
+/// for its side effect, setting the fixture up
+pub(in crate::types) fn is_getfixturevalue<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+) -> bool {
+    may_be_getfixturevalue(db, callee)
+        && literal_requests::getfixturevalue_definition(db, env).is_some_and(|getfixturevalue| {
+            literal_requests::called_getfixturevalue(db, callee, getfixturevalue).is_some()
+        })
+}
+
+/// what a request of `name` by `function` gives, as `getfixturevalue` makes it
+pub(super) struct NamedValue<'db> {
+    /// the type of what it gives, `None` where the checker cannot tell
+    pub(super) ty: Option<Type<'db>>,
+    /// how pytest fails the request, where it certainly does wherever it is made
+    pub(super) failure: Option<UnknownFixture<'db>>,
+}
+
+/// what a request of `name`, made by `function` as `getfixturevalue` makes it, gives: the values of
+/// a `parametrize` mark that passes a test the name directly, and otherwise what `lookup` finds
+pub(super) fn named_value<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    function: FunctionType<'db>,
+    name: &Name,
+    lookup: impl FnOnce() -> FixtureLookup<'db>,
+) -> NamedValue<'db> {
+    let undetermined = NamedValue {
+        ty: None,
+        failure: None,
+    };
+    let is_test = function_framework_role(db, function) == Some(FunctionFrameworkRole::PytestTest);
+    if is_test {
+        match direct_values(db, function.definition(db), name) {
+            Some(values::DirectValues::Read(values)) => {
+                return NamedValue {
+                    ty: passed_type(db, env, values.iter().map(|value| value.ty)),
+                    failure: None,
+                };
+            }
+            Some(values::DirectValues::Unread) => return undetermined,
+            None if parametrized_names(db, function).may_pass(name) => return undetermined,
+            None => {}
+        }
+    }
+    let lookup = lookup();
+    // a fixture asking for its own name with none of it to override asks for itself, which pytest
+    // refuses as a recursive dependency, and gives nothing
+    if matches!(lookup, FixtureLookup::Missing)
+        && fixture_declaration(db, function.definition(db))
+            .as_ref()
+            .is_some_and(|declaration| declaration.is_named(function.name(db), name))
+    {
+        return undetermined;
+    }
+    let failure = match &lookup {
+        FixtureLookup::Missing => Some(UnknownFixture::Anywhere),
+        _ => missing_under(db, function, name)
+            .map(|(node, binding)| UnknownFixture::Under(node, binding)),
+    };
+    if let FixtureLookup::Found(found) = &lookup {
+        // a fixture declared with `params` is given one only for a test that parametrizes it,
+        // which pytest does only for a name the test asks for before it runs
+        let params = found
+            .iter()
+            .map(|(fixture, _)| params_declaration(db, *fixture))
+            .reduce(ParamsDeclaration::or)
+            .unwrap_or(ParamsDeclaration::None);
+        if params != ParamsDeclaration::None {
+            // the names a test may ask for before it runs, `None` where they are not bounded
+            let closure = if is_test {
+                fixture_closure(db, function)
+            } else {
+                None
+            };
+            match closure {
+                Some(closure) if closure.contains(name) => {}
+                Some(_) => {
+                    return NamedValue {
+                        ty: None,
+                        failure: (params == ParamsDeclaration::Certain)
+                            .then_some(UnknownFixture::NoParameter),
+                    };
+                }
+                None => return undetermined,
+            }
+        }
+        // a fixture asking, through the fixtures it asks for, for the one asking for it takes part
+        // in a cycle, which pytest refuses, and whose value the checker does not follow
+        if !is_test {
+            let definition = function.definition(db);
+            let cyclic = fixture_nodes(db, definition).iter().any(|(node, _)| {
+                found
+                    .iter()
+                    .any(|(fixture, _)| may_ask_for(db, node, *fixture, definition))
+            });
+            if cyclic {
+                return undetermined;
+            }
+        }
+    }
+    let file = env.program_file_of(db, function.file(db));
+    let ty = match resolution_of(db, env, file, &lookup) {
+        FixtureResolution::Resolved(resolved) => resolved.provided_type,
+        FixtureResolution::Undetermined | FixtureResolution::Missing => None,
+    };
+    NamedValue { ty, failure }
+}
+
+/// whether a failure of `call`, made in `scope` on the `request` of `function`, certainly fails
+/// the tests that run it (see the module docs)
+fn fails_where_called<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    scope: ScopeId<'db>,
+    call: &ast::ExprCall,
+) -> bool {
+    let module = parsed_module(db, function.python_file(db)).load(db);
+    let node = function.node(db, function.file(db), &module);
+    let index = semantic_index(db, function.program_file(db));
+    if index.node_scope(NodeWithScopeRef::Function(node)) != scope.file_scope_id(db) {
+        return false;
+    }
+    let Some(position) = node
+        .body
+        .iter()
+        .position(|statement| statement.range().contains_range(call.range()))
+    else {
+        return false;
+    };
+    let statement = &node.body[position];
+    // what comes before may return before the call runs
+    let mut returns = Returns::default();
+    for before in &node.body[..position] {
+        returns.visit_stmt(before);
+    }
+    if returns.found || !runs_unconditionally(statement, call.range()) {
+        return false;
+    }
+    !may_be_expected_to_fail(db, function)
+}
+
+/// whether `statement`, a statement of a function's body, evaluates the call at `call` whenever it
+/// runs: an expression, an assignment or a `return`, where the call is no operand a condition
+/// decides on. an `assert` runs nothing under `python -O`
+fn runs_unconditionally(statement: &ast::Stmt, call: TextRange) -> bool {
+    let mut finder = Unconditional {
+        call,
+        conditional: false,
+        found: None,
+    };
+    match statement {
+        ast::Stmt::Expr(expression) => finder.visit_expr(&expression.value),
+        ast::Stmt::Assign(assign) => {
+            finder.visit_expr(&assign.value);
+            for target in &assign.targets {
+                finder.visit_expr(target);
+            }
+        }
+        // the annotation of a local is never evaluated
+        ast::Stmt::AnnAssign(assign) => {
+            if let Some(value) = &assign.value {
+                finder.visit_expr(value);
+            }
+            finder.visit_expr(&assign.target);
+        }
+        ast::Stmt::AugAssign(assign) => {
+            finder.visit_expr(&assign.value);
+            finder.visit_expr(&assign.target);
+        }
+        ast::Stmt::Return(ret) => {
+            if let Some(value) = &ret.value {
+                finder.visit_expr(value);
+            }
+        }
+        _ => return false,
+    }
+    finder.found == Some(true)
+}
+
+/// finds whether a call is evaluated whenever the expression around it is
+struct Unconditional {
+    call: TextRange,
+    /// whether what is visited is evaluated only on a condition
+    conditional: bool,
+    /// whether the call is evaluated whenever, once it is found
+    found: Option<bool>,
+}
+
+impl Unconditional {
+    fn visit_conditionally(&mut self, expression: &ast::Expr) {
+        let outer = std::mem::replace(&mut self.conditional, true);
+        self.visit_expr(expression);
+        self.conditional = outer;
+    }
+}
+
+impl<'ast> Visitor<'ast> for Unconditional {
+    fn visit_expr(&mut self, expression: &'ast ast::Expr) {
+        if self.found.is_some() || !expression.range().contains_range(self.call) {
+            return;
+        }
+        match expression {
+            ast::Expr::Call(call) if call.range() == self.call => {
+                self.found = Some(!self.conditional);
+            }
+            ast::Expr::BoolOp(bool_op) => {
+                if let Some((first, rest)) = bool_op.values.split_first() {
+                    self.visit_expr(first);
+                    for value in rest {
+                        self.visit_conditionally(value);
+                    }
+                }
+            }
+            ast::Expr::If(if_expression) => {
+                self.visit_expr(&if_expression.test);
+                self.visit_conditionally(&if_expression.body);
+                self.visit_conditionally(&if_expression.orelse);
+            }
+            // a chained comparison stops at the first that fails
+            ast::Expr::Compare(compare) => {
+                for (index, operand) in compare.operands.iter().enumerate() {
+                    if index < 2 {
+                        self.visit_expr(operand);
+                    } else {
+                        self.visit_conditionally(operand);
+                    }
+                }
+            }
+            ast::Expr::Lambda(_)
+            | ast::Expr::ListComp(_)
+            | ast::Expr::SetComp(_)
+            | ast::Expr::DictComp(_)
+            | ast::Expr::Generator(_) => self.found = Some(false),
+            _ => walk_expr(self, expression),
+        }
+    }
+}
+
+/// finds a `return` in statements, outside the functions and classes they define
+#[derive(Default)]
+struct Returns {
+    found: bool,
+}
+
+impl<'ast> StatementVisitor<'ast> for Returns {
+    fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+        match statement {
+            ast::Stmt::Return(_) => self.found = true,
+            ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => {}
+            _ => walk_stmt(self, statement),
+        }
+    }
+}
+
+/// whether pytest may expect a test that runs `function`, a test or a fixture, to fail, or may not
+/// run it: an `xfail` mark may apply to it, or its marks are not all read. for a fixture, no test
+/// may use it, or a test of a node that may does
+fn may_be_expected_to_fail<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> bool {
+    let definition = function.definition(db);
+    match function_framework_role(db, function) {
+        Some(FunctionFrameworkRole::PytestTest) => {
+            test_nodes(db, definition).iter().any(|(node, _)| {
+                may_be_xfailed(db, node, definition) || marks_may_be_unread(db, node, definition)
+            })
+        }
+        // a fixture no test may use is never set up
+        Some(FunctionFrameworkRole::PytestFixture) => {
+            !fixture_may_be_used(db, definition)
+                || fixture_nodes(db, definition).iter().any(|(node, _)| {
+                    module_collection(db, node.module)
+                        .nodes
+                        .iter()
+                        .filter(|tests| tests.node() == node)
+                        .flat_map(NodeTests::tests)
+                        .any(|test| may_be_xfailed(db, node, test))
+                })
+        }
+        Some(FunctionFrameworkRole::Composable) | None => true,
+    }
+}

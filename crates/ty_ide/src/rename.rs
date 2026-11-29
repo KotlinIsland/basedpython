@@ -3979,6 +3979,23 @@ def test_marked(): ...
         assert_snapshot!(test.rename_fixture("user"), @"Refused: cannot rename the fixture `backend`: the tests that see it already find the fixture at `conftest.py:9` by `user`");
     }
 
+    /// a string that names the fixture with escapes spells the name with other text, which the
+    /// rename would leave asking for the old name
+    #[test]
+    fn rename_fixture_named_by_an_escaped_string_is_refused() {
+        let test = pytest_builder()
+            .source(
+                "conftest.py",
+                CONFTEST.replace("def backend", "def back<CURSOR>end"),
+            )
+            .source(
+                "test_escaped.py",
+                "import pytest\n\n@pytest.mark.usefixtures(\"back\\x65nd\")\ndef test_marked(): ...\n",
+            )
+            .build();
+        assert_snapshot!(test.rename_fixture("engine"), @"Refused: cannot rename the fixture `backend`: `test_escaped.py:3` names `backend` with escapes, which the rename would not keep");
+    }
+
     /// a test that asks for the new name, where the fixture is seen, would be given the fixture
     #[test]
     fn rename_fixture_to_a_name_a_test_asks_for_is_refused() {

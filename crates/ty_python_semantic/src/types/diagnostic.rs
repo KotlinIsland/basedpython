@@ -2263,12 +2263,25 @@ declare_lint! {
 declare_lint! {
     /// ## What it does
     /// Checks a pytest test or fixture parameter that resolves to no known
-    /// fixture.
+    /// fixture, and a fixture's name written as a string where pytest looks
+    /// it up as it looks up a parameter of that name: an argument of a
+    /// `usefixtures` mark, and the argument of `request.getfixturevalue`
+    /// called on the `request` pytest gives a test or a fixture.
     ///
     /// ## Why is this bad?
-    /// pytest fails such a request at collection time with a "fixture not
-    /// found" error. A renamed or misspelled fixture leaves a parameter that
-    /// no provider satisfies.
+    /// pytest fails such a request with a "fixture not found" error, as it
+    /// sets the test up, or for `getfixturevalue`, as the call runs. A renamed
+    /// or misspelled fixture leaves a request that no provider satisfies.
+    ///
+    /// `getfixturevalue` raises `FixtureLookupError`, which code may catch, so
+    /// a call is reported only where that certainly fails the test: the call
+    /// runs whenever the function runs on past what comes before it, in no
+    /// `try` or `with`, and the test may not be marked `xfail`. A string is
+    /// not reported for a test whose marks may come from something besides the
+    /// marks written on it, such as a decorator or a module that applies a
+    /// `parametrize` mark to it. A fixture declared with `params` that the test
+    /// does not parametrize, as what the test asks for before it runs shows, is
+    /// reported too, as pytest refuses to set it up.
     ///
     /// ## Plugins
     /// A fixture can come from a plugin rather than the project: pytest's own
@@ -2307,9 +2320,13 @@ declare_lint! {
     /// ```py
     /// def test_thing(no_such_fixture) -> None:  # requests an unknown fixture
     ///     ...
+    ///
+    /// @pytest.mark.usefixtures("no_such_fixture")  # so does this mark
+    /// def test_marked(request) -> None:
+    ///     request.getfixturevalue("no_such_fixture")  # and this call
     /// ```
     pub(crate) static UNKNOWN_FIXTURE = {
-        summary: "detects a pytest parameter that resolves to no known fixture",
+        summary: "detects a pytest fixture request that resolves to no known fixture",
         status: LintStatus::stable("0.0.1-alpha.36"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,

@@ -27,6 +27,7 @@ mod evaluatable_expression;
 mod expression_types;
 mod find_references;
 mod fixture_rename;
+mod fixture_strings;
 mod folding_range;
 mod goto;
 mod goto_declaration;
