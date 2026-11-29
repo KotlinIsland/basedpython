@@ -6232,6 +6232,161 @@ fn run_in_place_pytest_imports_the_packages_holding_a_test_module_in_each_import
     }
 }
 
+/// pytest's report of an error of a run of by's is the one pytest alone makes of it: the frames
+/// of by's pytest plugin, which a test module is imported, a `conftest` is loaded and a package's
+/// `setup_module` is run through, are left out, as pytest leaves out a frame that sets
+/// `__tracebackhide__`, and pytest takes them for its own where it leaves out its own, as it
+/// starts a report of a `conftest` it refuses or cannot import after them
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_reports_an_error_as_pytest_alone_does() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    for (path, text) in [
+        (
+            "tests/test_import.py",
+            "import missing_module_of_the_frames_test\n",
+        ),
+        ("tests/test_syntax.py", "def test_x(:\n    pass\n"),
+        (
+            "tests/test_raise.py",
+            "raise ValueError(\"the module raises\")\n",
+        ),
+        (
+            "tests/refused/conftest.py",
+            "def pytest_collection_modifyitems(not_a_hook_argument):\n    pass\n",
+        ),
+        ("tests/refused/test_refused.py", "def test_r():\n    pass\n"),
+        (
+            "tests/broken/conftest.py",
+            "raise ImportError(\"the conftest is broken\")\n",
+        ),
+        ("tests/broken/test_broken.py", "def test_b():\n    pass\n"),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    for mode in ["prepend", "importlib"] {
+        let args = [
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--continue-on-collection-errors",
+            &format!("--import-mode={mode}"),
+        ];
+        let (status, stdout) = in_place_pytest(dir.path(), cache.path(), &python, &[], &args);
+        assert_eq!(status, Some(1), "{mode}: {stdout}");
+        let alone = Command::new(&python)
+            .args(["-m", "pytest"])
+            .args(args)
+            .current_dir(dir.path())
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .expect("python runs");
+        let alone = String::from_utf8_lossy(&alone.stdout).replace("\r\n", "\n");
+        let reported = errors_reported(&stdout);
+        for error in [
+            "ModuleNotFoundError: No module named 'missing_module_of_the_frames_test'",
+            "SyntaxError: ",
+            "ValueError: the module raises",
+            "not_a_hook_argument",
+            "ImportError: the conftest is broken",
+        ] {
+            assert!(reported.contains(error), "{mode}: {error}: {stdout}");
+        }
+        assert_eq!(reported, errors_reported(&alone), "{mode}");
+    }
+}
+
+/// what pytest's report of a run's errors and failures says, between its `ERRORS` or `FAILURES`
+/// heading and its short test summary
+fn errors_reported(output: &str) -> String {
+    let mut reported = String::new();
+    let mut within = false;
+    for line in output.lines() {
+        let heading = line.trim_matches('=').trim();
+        if line.starts_with('=') && matches!(heading, "ERRORS" | "FAILURES") {
+            within = true;
+        } else if line.starts_with('=') && heading == "short test summary info" {
+            within = false;
+        }
+        if within {
+            reported.push_str(line);
+            reported.push('\n');
+        }
+    }
+    reported
+}
+
+/// pytest's report of an error of a `.by` module leaves out the frames of by's pytest plugin, which
+/// a package's `setup_module` is run through and a `.by` module is collected through, by a
+/// `conftest`'s `pytest_pycollect_makemodule`
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_reports_an_error_of_a_by_module_without_by_s_frames() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    for (path, text) in [
+        (
+            "pkg/__init__.by",
+            "def setup_module() -> None:\n    raise RuntimeError(\"the package's setup failed\")\n",
+        ),
+        ("pkg/test_set_up.by", "def test_set_up():\n    pass\n"),
+        (
+            "made/conftest.py",
+            "def pytest_pycollect_makemodule(module_path, parent):\n    \
+                 raise RuntimeError(\"the module is not made\")\n",
+        ),
+        ("made/test_made.by", "def test_m():\n    pass\n"),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    for mode in ["prepend", "importlib"] {
+        let (status, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[],
+            &[
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                "--continue-on-collection-errors",
+                &format!("--import-mode={mode}"),
+            ],
+        );
+        assert_eq!(status, Some(1), "{mode}: {stdout}");
+        for reported in [
+            "RuntimeError: the package's setup failed",
+            "RuntimeError: the module is not made",
+        ] {
+            assert!(stdout.contains(reported), "{mode}: {reported}: {stdout}");
+        }
+        assert!(!stdout.contains("_by_pytest.py"), "{mode}: {stdout}");
+    }
+}
+
 /// `-p no:doctest` leaves pytest's doctest plugin out, and with it the doctests of the `.by`
 /// modules, whose collection is by's: the tests run as they do without it
 #[test]
@@ -23075,7 +23230,7 @@ fn the_server_lists_what_pytest_collected_before_it_stopped() {
 /// `SyntaxError`, the line python writes the error as, which pytest's report ends with, without
 /// the error's notes. a module that skips outside a test, a module pytest imports as another of
 /// the same name, a collector that gives its own report or raises its own `CollectError`, and a
-/// report a plugin replaces, have none
+/// report a plugin replaces, have none. the `message` is pytest's report, with no frame of by's
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -23244,6 +23399,14 @@ fn the_server_summarises_an_error_as_pytest_does() {
             .is_some_and(|summary| summary.starts_with("SyntaxError: ")),
         "{answer:#}"
     );
+    // as pytest alone reports them, without a frame of by's plugin, which imports a test module
+    assert!(
+        error("tests/test_import.py")["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("missing_module_of_the_summary_test")),
+        "{answer:#}"
+    );
+    assert!(!answer.to_string().contains("_by_pytest.py"), "{answer:#}");
 }
 
 /// under `--fulltrace` pytest reports a module that fails to import with the traceback of the
