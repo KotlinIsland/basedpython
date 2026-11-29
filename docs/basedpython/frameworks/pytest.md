@@ -188,6 +188,17 @@ by run pytest tests/test_calc.by::test_add
 by run --coverage coverage.lcov pytest
 ```
 
+under pytest-xdist, a run that names its tests by node id, as an editor runs the tests
+it shows, starts no more workers than it names node ids, however `-n` asks for them, and
+one that names a single node id runs as `-n 0` runs it, so a test debugged alone runs
+where the debugger is. a node id counts once, whatever cases or `-k` selection it holds.
+a run of one node id is a run without pytest-xdist: `worker_id` is `master`, there is no
+`workerinput`, no `pytest_configure_node` runs, and a test that ends the interpreter ends
+the run. a run of a file, a directory or the whole project starts the workers it asks
+for, and so do `--dist each`, which runs every test in every worker, and workers `--tx`
+names alone. what ran in the workers is in the `--coverage` report. see
+[`by run`](../cli-reference.md#tests)
+
 a `conftest.by` holds fixtures as a `conftest.py` does, and a failure is reported at
 the `.by` line. see [`by run`](../cli-reference.md#tests) for what it covers. `.by`
 test files can also be run from a build, where their node ids are the transpiled
